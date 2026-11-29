@@ -24,6 +24,15 @@ def snapshot(db, subject, now):
             FROM {table} d JOIN workspace_query_destinations p USING(question_id)
             WHERE p.subject=? GROUP BY p.host,d.state ORDER BY p.host,d.state""", (now,subject)).fetchall()
         ledgers[mode] = {"available": True, "states": [dict(row) for row in rows]}
+        if mode == "workspace_query_v2" and "card_reason" in {
+            col[1] for col in db.execute("PRAGMA table_info(workspace_query_deliveries)")
+        }:
+            card_rows = db.execute("""SELECT p.host, d.state, d.card_issued,
+                COALESCE(d.card_reason, 'unobserved') AS card_reason, COUNT(*) AS count
+                FROM workspace_query_deliveries d JOIN workspace_query_destinations p USING(question_id)
+                WHERE p.subject=? GROUP BY p.host, d.state, d.card_issued, COALESCE(d.card_reason, 'unobserved')
+                ORDER BY p.host, d.state, d.card_issued, card_reason""", (subject,)).fetchall()
+            ledgers[mode]["card_issuance"] = [dict(row) for row in card_rows]
     decisions_available = "workspace_text_projection_decisions" in tables
     decisions = []
     unclassified = None

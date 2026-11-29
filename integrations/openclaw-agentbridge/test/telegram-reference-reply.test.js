@@ -133,3 +133,59 @@ test('unavailable and transport failure only send fixed public explanations, nev
   h.resolve = async () => { throw Error('secret detail'); }; h.receive('18'); await h.ask();
   assert.match(h.sends[1].text, /暂时无法/); assert.doesNotMatch(h.sends[1].text, /secret detail/);
 });
+test('permanent Central rejection of reference-reply projection does not mark projected or erase local text while queue drains', async t => {
+  const { TimelinePublisher } = await import('../lib/timeline.js');
+  const { TimelineLocalStore } = await import('../lib/timeline-storage.js');
+  const h = fixture(t);
+  const projHome = mkdtempSync(path.join(os.tmpdir(), 'oc-ref-proj-'));
+  const projStore = new TimelineLocalStore(projHome);
+  t.after(() => { projStore.close(); rmSync(projHome, { recursive: true, force: true }); });
+  h.extraTool = async (name, args) => {
+    if (name === 'agentbridge_host_cross_endpoint_context') return summary;
+    if (name === 'agentbridge_host_timeline_append') {
+      if (args.role === 'assistant') {
+        return { isError: true, content: [{ type: 'text', text: 'Only public conversation text can be projected' }] };
+      }
+      return {
+        status: 'succeeded',
+        endpoint: { endpointId: 'ep-tg' },
+        entry: { entryId: 'entry-ok' },
+        projectionReceipt: {
+          entryId: 'entry-ok',
+          sourceEndpointId: 'ep-tg',
+          messageKey: args.message_key,
+          textSha256: (await import('node:crypto')).createHash('sha256').update(args.text, 'utf8').digest('hex'),
+          role: args.role,
+        },
+      };
+    }
+  };
+  const projRouter = {
+    ...h.reference.router,
+    configuredIdentities: () => [{ binding: h.binding, client: h.reference.router.clientForSession(h.sessionKey) }],
+  };
+  h.bridge.timelinePublisher = new TimelinePublisher({
+    identityRouter: projRouter,
+    logger: h.api.logger,
+    api: h.api,
+    projectionStore: projStore,
+    sleep: async () => {},
+  });
+  h.receive();
+  await h.ask();
+  const followUpOk = await h.bridge.timelinePublisher.capture({
+    sessionKey: h.sessionKey,
+    role: 'user',
+    text: '后续公开消息正常同步',
+    event: { messageId: '502', to: '1001' },
+    context: { channelId: 'telegram', conversationId: '1001', accountId: 'default' },
+  });
+  assert.equal(followUpOk, true);
+  const stored = h.referenceStore.entries()[0].value;
+  assert.equal(stored.state, 'sent');
+  assert.equal(stored.projected, undefined);
+  assert.match(stored.text, /网页原消息摘要/);
+  assert.equal(projStore.entries().filter(e => e.value?.state === 'rejected').length, 1);
+  assert.equal(projStore.entries().filter(e => e.value?.state === 'sent').length, 1);
+});
+

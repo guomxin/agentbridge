@@ -260,7 +260,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
             return []
         if not registered(db, subject, host, scope, token):
             return []
-        db.execute("""UPDATE telegram_notification_deliveries SET state='unknown',outcome='delivery_unknown'
+        db.execute("""UPDATE telegram_notification_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=? AND protocol=?
               AND state='sending' AND due<=?""",
             (subject, host, scope[1], endpoint, token, MODE, now.isoformat()))

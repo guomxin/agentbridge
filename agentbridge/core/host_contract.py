@@ -364,10 +364,12 @@ class HostContractStore:
             ("pi", "0.1.7", "L3", "sha256:7ce89797fea1904dd53e9e8c40d57686b4fe2fa1d23eeefb21b4e65de3039a48"),
             ("pi", "0.1.8", "L3", "sha256:9424fb322b69f67fda40eec125150d70095af3d7b7439e2ffef187551a44ac35"),
             ("pi", "0.1.9", "L3", "sha256:53ab4e3e393c2609539cb803a0267fb7b651c90cd646b05512be9bd2c2691814"),
+            ("pi", "0.1.10", "L3", "sha256:8c1e3c5fc00eb5a60414733380ed51c4df29d519087dae3f11c923d598364019"),
             ("nanobot", "0.2.0", "L2", "nanobot-private-credential-poll-resume-v1"),
             ("nanobot", "0.3.0", "L3", "sha256:9046f611fd05c7a8ebafb4a3af979c77cdf12019d1309ca2be0c0e6b6d8beb34"),
             ("nanobot", "0.3.1", "L3", "sha256:561700f14fccd1b8e8d13f61919a83bf8094ef91a3a2592f4b760d99678c20aa"),
             ("nanobot", "0.3.2", "L3", "sha256:d09e6f356685f3aad7916be90190d4cb4ca8581f2bd32c48966ebda852e00a89"),
+            ("nanobot", "0.3.3", "L3", "sha256:be12c960b039dfbc0fa98cc414b98a2962b415827b993cf03ab8563571c06a20"),
             ("openclaw", "0.4.71", "L3", "shared-contract-h01-h29-task-plan-v1"),
             (
                 "openclaw",
@@ -621,6 +623,7 @@ class HostContractStore:
             ("openclaw", "0.4.134", "L3", "sha256:2900d9eb0c5cce44f6a0863d546146c47b75577e8f1dd32efcaac8db8c9a9f08"),
             ("openclaw", "0.4.135", "L3", "sha256:5629655b40443a2c58e427cd42ec1ff72c90edb36056e84e0431926a35970bd4"),
             ("openclaw", "0.4.136", "L3", "sha256:721ae22f6acc4f04c3574571b732ce210bc628969c004306011b0b368fcda753"),
+            ("openclaw", "0.4.137", "L3", "sha256:43dc970f0234b2c31a2363d2b2f8ca97956592669061d0e25218c4c23cc17d70"),
         )
         for name, version, level, evidence in builtins:
             connection.execute(

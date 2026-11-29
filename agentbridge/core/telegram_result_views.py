@@ -16,7 +16,7 @@ from urllib.parse import urlsplit, urlunsplit, urlencode
 
 from agentbridge.core import actionable_results as actions
 from agentbridge.core.store_transactions import store_transaction
-from agentbridge.core.workspace_result_views import checked_source, direct_source
+from agentbridge.core.workspace_result_views import checked_source, direct_source, validate_ticket_source
 from agentbridge.core.trusted_flow_presentation import continuous_flow_presentation
 from agentbridge.core.task_state_rules import TERMINAL_TASK_STATUSES, BATCH_STATES, ACTIVE_BATCH_STATES
 from agentbridge.core.task_projections import trusted_batch_projection
@@ -38,7 +38,8 @@ class ResultViewService:
     def __init__(self, service):
         self.service = service
 
-    def issue(self, subject, task_id, endpoint_id, host_context=None, *, workspace_delivery_id=None, connection=None):
+    def issue(self, subject, task_id, endpoint_id, host_context=None, *, workspace_delivery_id=None,
+              renewed_from=None, connection=None):
         """Host-only issuer. The MCP boundary validates the L3 registration."""
         service = self.service
         token = secrets.token_urlsafe(32)
@@ -47,29 +48,59 @@ class ResultViewService:
             endpoint = actions._telegram_endpoint(connection, subject, endpoint_id)
             task = actions._owned_task(connection, subject, task_id)
             workspace_source = None
+            if renewed_from is not None and (host_context is not None or workspace_delivery_id is not None):
+                actions._fail("ACTION_ENDPOINT_INVALID", "内部续签参数无效。")
             if workspace_delivery_id:
                 workspace_source = checked_source(connection, subject, endpoint, task_id, workspace_delivery_id)
             else:
                 direct_source(connection, subject, endpoint, task)
+            if renewed_from is not None:
+                validate_ticket_source(connection, subject, endpoint, renewed_from["sourceTaskId"], renewed_from["tokenHash"])
             if host_context and (host_context.get("endpointId") != endpoint_id
                     or host_context.get("tokenId") != endpoint["token_id"]):
                 actions._fail("ACTION_ENDPOINT_INVALID", "宿主身份与办理入口不一致。")
-            if endpoint["agent_host"] in {"nanobot", "pi"} and not workspace_delivery_id:
+            current_pair_proof = None
+            if endpoint["agent_host"] in {"nanobot", "pi"}:
                 from agentbridge.core.endpoint_instances import endpoint_instances
-                from agentbridge.workspace.telegram_pair_migration import grant_generation, private_telegram_allowed
+                from agentbridge.workspace.telegram_pair_migration import (
+                    grant_generation, independent, private_telegram_allowed, supports_independent,
+                )
+                from agentbridge.workspace.telegram_pilot_links import mirror_binding, mirror_pair_proof, verified_pair
+                ownership = endpoint_instances(connection, subject)
                 owner_scope = ((endpoint["agent_host"], endpoint["_instance_id"]) if "_instance_id" in endpoint
-                               else endpoint_instances(connection, subject).get(endpoint["endpoint_id"]))
+                               else ownership.get(endpoint["endpoint_id"]))
                 instance_id = (host_context or {}).get("hostInstanceId") or (owner_scope[1] if owner_scope else None)
                 if not instance_id or (owner_scope and owner_scope != (endpoint["agent_host"], instance_id)):
                     actions._fail("ACTION_ENDPOINT_INVALID", "宿主实例与办理入口不一致。")
-                protocol = (host_context or {}).get("pairingProtocol")
-                if not private_telegram_allowed(connection, endpoint["agent_host"], subject, instance_id,
-                                                endpoint, endpoint["token_id"], protocol):
-                    actions._fail("ACTION_ENDPOINT_INVALID", "原 Telegram 配对或协议已变化。")
-                if endpoint["agent_host"] == "nanobot":
-                    grant = grant_generation(connection, subject, instance_id, endpoint["account_id"], endpoint["external_subject"])
-                    if grant and actions._date(task["created_at"]).timestamp() <= grant["confirmed_at"]:
-                        actions._fail("ACTION_ENDPOINT_INVALID", "该任务属于旧配对代次，无法在当前配对打开。")
+                binding = mirror_binding(connection, subject, instance_id, ownership)
+                if binding and binding["bot"] == endpoint["account_id"]:
+                    current_pair_proof = mirror_pair_proof(connection, subject, binding, endpoint["external_subject"])
+                if not workspace_delivery_id:
+                    if renewed_from is None:
+                        protocol = (host_context or {}).get("pairingProtocol")
+                        if not private_telegram_allowed(connection, endpoint["agent_host"], subject, instance_id,
+                                                        endpoint, endpoint["token_id"], protocol):
+                            actions._fail("ACTION_ENDPOINT_INVALID", "原 Telegram 配对或协议已变化。")
+                    else:
+                        if (connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_host_instances'").fetchone()
+                                and connection.execute("SELECT 1 FROM workspace_host_instances WHERE instance_id=?", (instance_id,)).fetchone()
+                                and not verified_pair(connection, subject, instance_id, endpoint["account_id"],
+                                                      endpoint["external_subject"], allow_new_pair=True)):
+                            actions._fail("ACTION_ENDPOINT_INVALID", "原 Telegram 配对已失效。")
+                        if (endpoint["agent_host"] == "nanobot"
+                                and independent(connection, subject, instance_id, endpoint["account_id"])
+                                and not supports_independent(connection, subject, instance_id, endpoint["account_id"], endpoint["token_id"])):
+                            actions._fail("ACTION_ENDPOINT_INVALID", "独立配对凭据已变化。")
+                        if renewed_from.get("pairingRef") is not None and current_pair_proof != renewed_from.get("pairingRef"):
+                            actions._fail("ACTION_ENDPOINT_INVALID", "原 Telegram 配对代次已变化。")
+                    if endpoint["agent_host"] == "nanobot":
+                        grant = grant_generation(connection, subject, instance_id, endpoint["account_id"], endpoint["external_subject"])
+                        if grant and actions._date(task["created_at"]).timestamp() <= grant["confirmed_at"]:
+                            actions._fail("ACTION_ENDPOINT_INVALID", "该任务属于旧配对代次，无法在当前配对打开。")
+                        if grant and renewed_from is not None and "workspaceDeliveryId" not in renewed_from:
+                            source_task = actions._owned_task(connection, subject, renewed_from["sourceTaskId"])
+                            if actions._date(source_task["created_at"]).timestamp() <= grant["confirmed_at"]:
+                                actions._fail("ACTION_ENDPOINT_INVALID", "原入口属于旧配对代次，无法在当前配对续签。")
             groups = self._groups(subject, task_id)
             if workspace_source:
                 groups = [group for group in groups if group["operationId"] == workspace_source["operationId"]]
@@ -99,6 +130,8 @@ class ResultViewService:
                 "sources": sources, "sourceExpiresAt": source_expires, "expiresAt": expires}
             if workspace_source:
                 payload["workspaceDeliveryId"] = workspace_delivery_id
+            if current_pair_proof:
+                payload["pairingRef"] = current_pair_proof
             service.tasks._append_event(connection, task_id=task_id, user_subject=subject,
                 event_type=_EVENT, payload=payload, causation_ref=token_hash, created_at=created.isoformat())
         base = str(service.trusted_card_base_url or "").rstrip("/")
@@ -257,7 +290,8 @@ class ResultViewService:
         result = {**queued, "query": state}
         if state["state"] == "succeeded" and state.get("entryAvailable"):
             # Ticket issuance is a POST effect; read/status never issue tickets.
-            result["resultView"] = self.issue(context["subject"], queued["taskId"], context["endpointId"])["resultView"]
+            result["resultView"] = self.issue(context["subject"], queued["taskId"], context["endpointId"],
+                                              renewed_from=context)["resultView"]
         return result
 
     def remaining_query(self, token, body):
@@ -272,7 +306,8 @@ class ResultViewService:
         state = self.query_status(token, queued["taskId"])
         result = {**queued, "query":state}
         if state["state"] == "succeeded" and state.get("entryAvailable"):
-            result["resultView"] = self.issue(context["subject"], queued["taskId"], context["endpointId"])["resultView"]
+            result["resultView"] = self.issue(context["subject"], queued["taskId"], context["endpointId"],
+                                              renewed_from=context)["resultView"]
         return result
 
     def query_status(self, token, task_id):

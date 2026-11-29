@@ -54,7 +54,7 @@ def test_text_delivery_overdue_sending_and_expired_part_unblock_subsequent_answe
     with service.tasks._connect() as db:
         row = db.execute("SELECT state, outcome FROM workspace_text_deliveries WHERE delivery_id=?",
                          (q_item["deliveryId"],)).fetchone()
-        assert tuple(row) == ("unknown", "delivery_unknown")
+        assert tuple(row) == ("unknown", "sending_timeout")
 
     # Case 2: multi-part entry expiring at attempt>=5 blocks its later parts so a later status is not deadlocked.
     part1 = next_items[0]
@@ -162,7 +162,7 @@ def test_query_and_notification_overdue_sending_and_expired_coverage(openclaw):
     with service.tasks._connect() as db:
         assert tuple(db.execute(
             "SELECT state, outcome FROM telegram_notification_deliveries WHERE delivery_id=?", (item["deliveryId"],)
-        ).fetchone()) == ("unknown", "delivery_unknown")
+        ).fetchone()) == ("unknown", "sending_timeout")
 
 
 def test_status_delivery_resolves_by_telegram_receipt(openclaw):

@@ -7,8 +7,12 @@ const hash = value => createHash('sha256').update(value, 'utf8').digest('hex');
 const NAMESPACE = 'agentbridge.timeline.projection.v2';
 const MAXIMUM_TEXT = 200_000;
 const PRIVATE = /\/(?:flow\/)?(?:auth|authorize|input|download|media|results|result-view)\/[a-z0-9_-]+|\/api\/(?:enrollment|private-cards?)\/|[?&#](?:start|ticket|presentation|token|code|signature|sig|key)=[^\s&]+|\bBearer\s+[^\s,;]+|\b(?:set-cookie|cookie|authorization)\s*:|io\.agentbridge\/(?:interaction|telegram-confirmation)|(?:\/agentbridge\s+link|\/start)\s+\S+|(?:确认码|验证码|配对码)\s*[:：]?\s*[0-9]{4,8}|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
-const SECRET_LABEL = '(?:账号|帐号|用户名|帐密|账密|密码|口令|密钥|(?:[A-Za-z0-9]+[_-])*(?:user(?:name)?|password|passwd|pwd|access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?key)?|api[_ -]?key|token|bearer))';
-const SECRET = new RegExp(`(?<![\\p{L}\\p{N}_])${SECRET_LABEL}["']?[ \\t]*[:：=][ \\t]*\\S|\\|[ *\u0060]*${SECRET_LABEL}[ *\u0060]*\\||\\b[a-z][a-z0-9+.-]*:\\/\\/[^/\\s:@]+:[^@\\s/]+@`, 'imu');
+const STRONG_ZH_SECRET_LABEL = '(?:帐密|账密|密码|口令|密钥)';
+const WEAK_ZH_SECRET_LABEL = '(?:账号|帐号|用户名)';
+const ASCII_SECRET_LABEL = '(?:[A-Za-z0-9]+[_-])*(?:user(?:name)?|password|passwd|pwd|access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?key)?|api[_ -]?key|token|bearer)';
+const SECRET_LABEL = `(?:${WEAK_ZH_SECRET_LABEL}|${STRONG_ZH_SECRET_LABEL}|${ASCII_SECRET_LABEL})`;
+const BOUNDED_SECRET_LABEL = `(?:${STRONG_ZH_SECRET_LABEL}|(?<![\\p{L}\\p{N}_])${WEAK_ZH_SECRET_LABEL}|(?<![A-Za-z0-9_])${ASCII_SECRET_LABEL})`;
+const SECRET = new RegExp(`${BOUNDED_SECRET_LABEL}["']?[ \\t]*[:：=][ \\t]*\\S|\\|[ *\u0060]*${SECRET_LABEL}[ *\u0060]*\\||\\b[a-z][a-z0-9+.-]*:\\/\\/[^/\\s:@]+:[^@\\s/]+@`, 'imu');
 const PERMANENT_TIMELINE_REJECTION = /(?:History task belongs to another source|Original history identity or payload changed|Existing history has a different source or payload|Only public conversation text can be projected|Invalid private history key)/i;
 
 function toolErrorText(result) {
@@ -197,16 +201,31 @@ export class DurableTimelineProjection {
         throw new Error('TIMELINE_SOURCE_ROUTE_CONFLICT');
       }
       const request={agent_host:'openclaw',projection_v2:true,endpoint_key:endpointKey,client_type:'telegram',external_subject:binding.senderId,
-        conversation_ref:sessionKey,message_key:messageKey,role,text:selected,account_id:binding.accountId,label:binding.label,
-        route:{channel:'telegram',to,accountId:binding.accountId,threadId:null},task_id:taskId};
+        conversation_ref:sessionKey,message_key:messageKey,role,text:selected,account_id:binding.accountId ?? null,label:binding.label ?? null,
+        route:{channel:'telegram',to,accountId:binding.accountId ?? null,threadId:null},task_id:taskId ?? null};
       record=this.journal.reserve({schemaVersion:NAMESPACE,namespace,messageKey,bindingKey:binding.key,sessionKey,endpointKey,
         payloadHash:requestHash(request,hash(text)),sourceTextSha256:hash(text),textSha256:hash(selected),request,createdAt:this.now()});
-      if (record.state==='sent') return Promise.resolve(true);
+      if (record.state==='sent') return Promise.resolve(this.hasMatchingReceipt(record,record));
       if (record.state==='rejected') return Promise.resolve(false);
     } catch(error) {this.warn(error);return Promise.resolve(false);}
     // reserve above is synchronous: no network or async hook continuation can
     // precede durable admission once this observation callback has been invoked.
-    return this.schedule(record.namespace);
+    const key=this.journal.key(record.messageKey);
+    return this.schedule(record.namespace).then(async drained=>{
+      let stored=this.journal.store.lookup(key);
+      if (drained && stored?.state==='pending') {
+        await this.schedule(record.namespace);
+        stored=this.journal.store.lookup(key);
+      }
+      return this.hasMatchingReceipt(stored,record);
+    });
+  }
+  hasMatchingReceipt(stored, expected) {
+    return Boolean(
+      stored && stored.state==='sent' && stored.payloadHash===expected.payloadHash &&
+      stored.receipt?.messageKey===expected.messageKey && stored.receipt?.textSha256===expected.textSha256 &&
+      stored.receipt?.entryId && stored.receipt?.sourceEndpointId
+    );
   }
   resolve(record) {
     const identity=this.router.configuredIdentities().find(value=>value.binding.key===record.bindingKey);
@@ -247,12 +266,18 @@ export class DurableTimelineProjection {
   schedule(namespace) {
     if (this.queues.has(namespace)) return this.queues.get(namespace);
     const work=Promise.resolve().then(async()=>{
-      for (;;) {
-        const record=this.journal.pending(namespace)[0];
-        if (!record) return true;
-        if (!await this.send(record)) return false;
+      try {
+        for (;;) {
+          const record=this.journal.pending(namespace)[0];
+          if (!record) return true;
+          if (!await this.send(record)) return false;
+        }
+      } catch(error) {
+        this.warn(error);return false;
+      } finally {
+        this.queues.delete(namespace);
       }
-    }).catch(error=>{this.warn(error);return false;}).finally(()=>this.queues.delete(namespace));
+    });
     this.queues.set(namespace,work);return work;
   }
   async recover() {

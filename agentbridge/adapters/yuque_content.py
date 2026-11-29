@@ -10,15 +10,22 @@ import zlib
 from agentbridge.adapters.base import AdapterSessionCheckUnavailable
 
 # Shared by text, OCR, metadata and structured field redaction.
-_SECRET_LABEL = (
-    r"(?:账号|帐号|用户名|帐密|账密|密码|口令|密钥|"
+_STRONG_ZH_SECRET_LABEL = r"(?:帐密|账密|密码|口令|密钥)"
+_WEAK_ZH_SECRET_LABEL = r"(?:账号|帐号|用户名)"
+_ASCII_SECRET_LABEL = (
     r"(?:[A-Za-z0-9]+[_-])*(?:user(?:name)?|password|passwd|pwd|"
-    r"access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?key)?|api[_ -]?key|token|bearer))"
+    r"access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?key)?|api[_ -]?key|token|bearer)"
+)
+_SECRET_LABEL = rf"(?:{_WEAK_ZH_SECRET_LABEL}|{_STRONG_ZH_SECRET_LABEL}|{_ASCII_SECRET_LABEL})"
+_BOUNDED_SECRET_LABEL = (
+    rf"(?:{_STRONG_ZH_SECRET_LABEL}"
+    rf"|(?<![\w]){_WEAK_ZH_SECRET_LABEL}"
+    rf"|(?<![A-Za-z0-9_]){_ASCII_SECRET_LABEL})"
 )
 _SECRET_FIELD = re.compile(r"^" + _SECRET_LABEL + r"$", re.I)
 _SECRET_PATTERNS = (
     ("credential", re.compile(
-        r"(?im)(?<![\w])(" + _SECRET_LABEL + r"[\"']?)([ \t]*[:：=][ \t]*)"
+        r"(?im)(" + _BOUNDED_SECRET_LABEL + r"[\"']?)([ \t]*[:：=][ \t]*)"
         r'''(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,，;；<>{}\[\]|]+)'''
     )),
     ("url_credential", re.compile(

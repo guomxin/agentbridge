@@ -222,7 +222,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
             AND p.token_id=? AND d.state='sending' AND d.due<=?""",
             (subject, host, scope[1], endpoint, token, now.isoformat())).fetchall()
         for row in overdue:
-            db.execute("UPDATE workspace_text_deliveries SET state='unknown',outcome='delivery_unknown' WHERE delivery_id=?",
+            db.execute("UPDATE workspace_text_deliveries SET state='unknown',outcome='sending_timeout' WHERE delivery_id=?",
                        (row["delivery_id"],))
             _block_later_parts(db, row)
         rows = db.execute(_JOIN + """ WHERE p.subject=? AND p.host=? AND p.instance=? AND p.endpoint_key=?

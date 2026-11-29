@@ -121,7 +121,7 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
         if (not query.registered(db,subject,host,scope,token) or
                 not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol)):
             return []
-        db.execute('''UPDATE workspace_media_deliveries SET state='unknown',outcome='delivery_unknown'
+        db.execute('''UPDATE workspace_media_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE state='sending' AND due<=? AND question_id IN
             (SELECT question_id FROM workspace_query_destinations WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=?)''',
             (now.isoformat(),subject,host,scope[1],endpoint,token))

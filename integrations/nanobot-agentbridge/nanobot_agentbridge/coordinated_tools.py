@@ -72,9 +72,9 @@ async def run_governed(request, context, tool_name, arguments, skill_pin, *, pla
                 "trustedCardOrigins",
             )
         }
-        for key in ("workspaceEndpointId","workspaceEndpointKey"):
+        for key in ("workspaceEndpointId", "workspaceEndpointKey", "pairingRef"):
             if key in request:
-                payload[key]=request[key]
+                payload[key] = request[key]
         if skill_pin:
             payload["skillPin"]=skill_pin
         payload.update(task=meta["io.agentbridge/task"], tool=tool_name, arguments=arguments)

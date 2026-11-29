@@ -10,12 +10,19 @@ from .store_transactions import store_transaction
 
 MODE = "workspace_query_v2"
 SUPPORTED_VERSIONS = {
-    "openclaw": ("0.4.134", "0.4.135", "0.4.136"),
-    "nanobot": ("0.3.1", "0.3.2"),
-    "pi": ("0.1.8", "0.1.9"),
+    "openclaw": ("0.4.134", "0.4.135", "0.4.136", "0.4.137"),
+    "nanobot": ("0.3.1", "0.3.2", "0.3.3"),
+    "pi": ("0.1.8", "0.1.9", "0.1.10"),
 }
 VERSIONS = {host: versions[-1] for host, versions in SUPPORTED_VERSIONS.items()}
 CAPABILITY = "oa.workflow.pending.list"
+_CARD_ERROR_REASONS = {
+    "ACTION_SOURCE_UNAVAILABLE": "card_no_actionable_items",
+    "ACTION_PREPARATION_BUSY": "card_issue_busy",
+    "ACTION_SOURCE_LIMIT": "card_source_limit",
+    "ACTION_ENDPOINT_INVALID": "card_endpoint_invalid",
+    "RESULT_VIEW_UNAVAILABLE": "card_view_unavailable",
+}
 
 
 def initialize(db):
@@ -30,9 +37,11 @@ def initialize(db):
             operation_id TEXT, source_hash TEXT NOT NULL, source_finished TEXT NOT NULL,
             source_kind TEXT NOT NULL, request_id TEXT NOT NULL, state TEXT NOT NULL,
             attempt INTEGER NOT NULL DEFAULT 0, due TEXT NOT NULL, issued INTEGER NOT NULL DEFAULT 0,
-            card_issued INTEGER NOT NULL DEFAULT 0, receipt INTEGER, outcome TEXT);
+            card_issued INTEGER NOT NULL DEFAULT 0, card_reason TEXT, receipt INTEGER, outcome TEXT);
         CREATE INDEX IF NOT EXISTS workspace_query_pending ON workspace_query_deliveries(state,due);
     """)
+    if "card_reason" not in {row[1] for row in db.execute("PRAGMA table_info(workspace_query_deliveries)")}:
+        db.execute("ALTER TABLE workspace_query_deliveries ADD COLUMN card_reason TEXT")
 
 
 def registered(db, subject, host, scope, token):
@@ -305,7 +314,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
             return []
         if not registered(db, subject, host, scope, token):
             return []
-        db.execute("""UPDATE workspace_query_deliveries SET state='unknown',outcome='delivery_unknown'
+        db.execute("""UPDATE workspace_query_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE state='sending' AND due<=? AND question_id IN
             (SELECT question_id FROM workspace_query_destinations WHERE subject=? AND host=? AND instance=?
                 AND endpoint_key=? AND token_id=?)""",
@@ -327,7 +336,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
                 db.execute("UPDATE workspace_query_deliveries SET state='revoked' WHERE delivery_id=?", (row["delivery_id"],))
                 continue
             db.execute("""UPDATE workspace_query_deliveries SET state='leased',attempt=attempt+1,issued=0,
-                card_issued=0,due=? WHERE delivery_id=?""",
+                card_issued=0,card_reason=NULL,due=? WHERE delivery_id=?""",
                 ((now+timedelta(seconds=max(5,min(300,lease)))).isoformat(),row["delivery_id"]))
             result.append({"deliveryMode":MODE,"deliveryId":row["delivery_id"],"sourceTaskId":row["task_id"],
                            "attemptCount":row["attempt"]+1,"pairingRef":row["pair_proof"]})
@@ -353,9 +362,17 @@ def settle(db, row, outcome, receipt, delay, *, table="workspace_query_deliverie
     elif delay is not None:
         return False
     if row["state"] == target_state:
+        if row["state"] == "unknown" and row["outcome"] == "sending_timeout" and outcome == "delivery_unknown":
+            db.execute(f"UPDATE {table} SET outcome=? WHERE delivery_id=?", (outcome, row["delivery_id"]))
+            return True
         return row["outcome"] == outcome and row["receipt"] == receipt
-    if not (row["state"] == "sending" or (row["state"] == "leased" and outcome in {"unavailable", "delivery_unknown"})
-            or (row["state"] == "unknown" and outcome == "sent")):
+    sending_timed_out = row["state"] == "unknown" and row["outcome"] == "sending_timeout"
+    if not (
+        row["state"] == "sending"
+        or (row["state"] == "leased" and outcome in {"unavailable", "delivery_unknown"})
+        or (row["state"] == "unknown" and outcome == "sent")
+        or (sending_timed_out and outcome in {"retry_after", "unavailable", "rejected"})
+    ):
         return False
     due = (actions._now()+timedelta(seconds=delay or 0)).isoformat()
     db.execute(f"UPDATE {table} SET state=?,due=?,receipt=?,outcome=? WHERE delivery_id=?",
@@ -419,6 +436,7 @@ def handle(service, *, subject, instance, host, endpoint_key, token_id, pairing_
             return {"allowed":True}
 
         reply = {"available":True,"leaseExpiresAt":row["due"]}
+        card_reason = "query_not_succeeded"
         if task["status"] != "succeeded" or not op or op["status"] != "succeeded":
             reply["publicText"] = {
                 "canceled": "本次 OA 待办查询已停止。",
@@ -432,18 +450,27 @@ def handle(service, *, subject, instance, host, endpoint_key, token_id, pairing_
                         and coverage.get("hasMore") in (False,None)
                         and all(isinstance(x,dict) and isinstance(x.get("affair_id"),str) and x["affair_id"].strip() for x in items)
                         and _consistent_complete_collection(result,items))
-            if complete and items:
+            if not complete:
+                card_reason = "result_incomplete"
+            elif not items:
+                card_reason = "no_pending_items"
+            else:
                 try:
                     view = ResultViewService(service).issue(subject,row["task_id"],row["endpoint_id"],
                         {"endpointId":row["endpoint_id"],"tokenId":token_id}, workspace_delivery_id=delivery_id,connection=db)
                     reply["resultView"] = view["resultView"]
-                except (actions.ActionableResultError, PermissionError):
-                    pass
+                    card_reason = "issued"
+                except actions.ActionableResultError as exc:
+                    card_reason = _CARD_ERROR_REASONS.get(exc.code, "card_issue_rejected")
+                except PermissionError:
+                    card_reason = "card_permission_denied"
             if row["source_kind"] == "command" or "resultView" not in reply:
                 if complete:
                     reply["publicText"] = f"本次 OA 查询共有 {len(items)} 项待办。" if items else "本次 OA 查询没有待办。"
                 else:
                     reply["publicText"] = "本次 OA 待办结果不完整，请在工作台查看原查询。"
-        db.execute("UPDATE workspace_query_deliveries SET issued=1,card_issued=max(card_issued,?) WHERE delivery_id=?",
-                   (int("resultView" in reply),delivery_id))
+        issued_card = int("resultView" in reply)
+        final_reason = "issued" if (row["card_issued"] or issued_card) else card_reason
+        db.execute("UPDATE workspace_query_deliveries SET issued=1,card_issued=max(card_issued,?),card_reason=? WHERE delivery_id=?",
+                   (issued_card, final_reason, delivery_id))
         return reply

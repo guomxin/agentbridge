@@ -159,15 +159,32 @@ test('receipt survives interrupted body cleanup and restart prunes without repub
   assert.equal(h.requests.length,1);assert(!h.store.entries().some(e=>e.value.kind==='timeline-body'));
 });
 
-test('publicTimelineText matches Python Unicode word boundaries without false-rejecting Chinese prose',()=>{
+test('publicTimelineText blocks Chinese-prefixed strong credentials while allowing ordinary account status prose',()=>{
   assert.equal(publicTimelineText('我的账号：状态正常'),'我的账号：状态正常');
-  assert.equal(publicTimelineText('账号：secret123'),null);
-  assert.equal(publicTimelineText('密码=synthetic'),null);
+  assert.equal(publicTimelineText('第二账号：正常'),'第二账号：正常');
+  assert.equal(publicTimelineText('abuser: nope'),'abuser: nope');
+  for (const secret of [
+    '账号：secret123',
+    '用户名：alice',
+    '密码=synthetic',
+    '我的密码：s3cr3t123',
+    '登录密码: abc12345',
+    '用户密码=xyz999',
+    '请记住密钥: sk-1234567890',
+    '管理员口令：123456',
+    '测试账密：u/p',
+    '请使用token: abc123',
+    '我的password=xyz999',
+  ]) {
+    assert.equal(publicTimelineText(secret), null, `expected secret to be rejected: ${secret}`);
+  }
 });
 
-test('permanent Central rejection quarantines the bad message and advances subsequent Telegram sync',async()=>{
+test('permanent Central rejection quarantines the bad message and returns false only for the rejected record',async()=>{
   const h=setup({send:(request,receipt)=>request.text==='bad'?{isError:true,content:[{type:'text',text:'Error executing tool agentbridge_host_timeline_append: History task belongs to another source'}]}:receipt(request)});
-  await Promise.all([h.capture('1','bad'),h.capture('2','good')]);
+  const [badResult, goodResult]=await Promise.all([h.capture('1','bad'),h.capture('2','good')]);
+  assert.equal(badResult,false);
+  assert.equal(goodResult,true);
   assert.equal(h.requests.length,2);
   assert.equal(h.publisher.journal.pending().length,0);
   assert.equal(h.store.entries().filter(e=>e.value.state==='rejected').length,1);
