@@ -194,20 +194,22 @@ class SkillStore:
 
     @contextmanager
     def _connect(self):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
         # Match store_transaction's connection ownership contract. Shared
         # transactions remain owned and committed by the caller.
-        with closing(self.connect()) as db, db:
+        with sqlite_connection(self.db_path, timeout=30) as db:
             yield db
 
     def current(self, sid, connection=None):
         if connection is None:
-            with closing(self.connect()) as db:
+            with self._connect() as db:
                 return self.current(sid, db)
         row = connection.execute("SELECT v.payload_json FROM skill_publications p JOIN skill_versions v ON v.skill_id=p.skill_id AND v.version=p.version WHERE p.skill_id=?", (sid,)).fetchone()
         return json.loads(row[0]) if row else self.registry.get(sid)
 
     def all_items(self):
-        with closing(self.connect()) as db:
+        with self._connect() as db:
             authored = {r["skill_id"]: json.loads(r["payload_json"]) for r in db.execute(
                 "SELECT p.skill_id,v.payload_json FROM skill_publications p JOIN skill_versions v ON v.skill_id=p.skill_id AND v.version=p.version")}
         return {**self.registry.items, **authored}
@@ -223,19 +225,19 @@ class SkillStore:
                    "message": (result.get("error") or {}).get("message")}
         event_id = str(uuid4())
         dedupe = result.get("binding_id") or event_id
-        with closing(self.connect()) as db, db:
+        with self._connect() as db:
             db.execute("INSERT OR IGNORE INTO skill_load_events VALUES (?,?,?,?,?)",
                        (event_id, subject, dedupe, _json(payload), datetime.now(timezone.utc).isoformat()))
 
     def load_history(self, subject, limit=50):
-        with closing(self.connect()) as db:
+        with self._connect() as db:
             return [{"event_id": row["event_id"], "created_at": row["created_at"], **json.loads(row["payload_json"])}
                     for row in db.execute("SELECT * FROM skill_load_events WHERE user_subject=? ORDER BY created_at DESC LIMIT ?",
                                           (subject, min(max(limit, 1), 100)))]
 
     def task_presentation(self, subject, task_id):
         # Historical attribution remains visible after revocation; it grants no access.
-        with closing(self.connect()) as db:
+        with self._connect() as db:
             row = db.execute("SELECT b.* FROM skill_bindings b JOIN skill_task_bindings t USING(binding_id) "
                              "WHERE t.task_id=? AND t.user_subject=? AND b.user_subject=?", (task_id, subject, subject)).fetchone()
             if not row:
@@ -248,7 +250,7 @@ class SkillStore:
 
     def config(self, owner, connection=None):
         if connection is None:
-            with closing(self.connect()) as db:
+            with self._connect() as db:
                 return self.config(owner, db)
         row = connection.execute("SELECT * FROM skill_config WHERE owner=?", (owner,)).fetchone()
         return {"value": json.loads(row["value_json"]) if row else {}, "revision": row["revision"] if row else 0}
@@ -276,7 +278,7 @@ class SkillStore:
                 if not isinstance(source, str) or (source and not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", source)) or detail not in {"brief", "standard", "detailed"}:
                     raise ValueError("invalid Skill defaults")
                 normalized[sid] = {"profiles": profiles, "source_id": source, "detail": detail}
-        with closing(self.connect()) as db, db:
+        with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if owner.startswith("user:"):
                 for sid, settings in normalized.items():
@@ -312,7 +314,7 @@ class SkillStore:
         return settings
 
     def available_item(self, subject, sid, profile):
-        with closing(self.connect()) as db:
+        with self._connect() as db:
             db.execute("BEGIN")
             # Check assignment before reading private publication metadata.
             if sid not in self.config("user:" + subject, db)["value"]:
@@ -333,7 +335,7 @@ class SkillStore:
 
     def binding(self, subject, binding_id, connection=None):
         if connection is None:
-            with closing(self.connect()) as db:
+            with self._connect() as db:
                 return self.binding(subject, binding_id, db)
         row = connection.execute("SELECT * FROM skill_bindings WHERE binding_id=? AND user_subject=?", (binding_id, subject)).fetchone()
         if row is None:
@@ -361,43 +363,65 @@ class SkillStore:
         if not task_id:
             return None
         if connection is None:
-            with closing(self.connect()) as db:
+            with self._connect() as db:
                 return self.for_task(subject, task_id, db)
         row = connection.execute("SELECT binding_id FROM skill_task_bindings WHERE task_id=? AND user_subject=?", (task_id, subject)).fetchone()
         return self.binding(subject, row[0], connection) if row else None
 
 
+class _SkillDependencies:
+    """Read current grants and database sources once per catalog evaluation."""
+
+    def __init__(self, service, subject):
+        self.service = service
+        self.subject = subject
+        self._permissions = None
+        self._sources = None
+
+    def _granted_permissions(self):
+        if self._permissions is None:
+            self._permissions = set((self.service.user_grants.get(self.subject) or {}).get("permissions", []))
+        return self._permissions
+
+    def _database_sources(self):
+        if self._sources is None:
+            from agentbridge.database.independent import IndependentDatabase
+            self._sources = IndependentDatabase(self.service.home).catalog(self.subject)["sources"]
+        return self._sources
+
+    def state(self, requirements, source_id):
+        from agentbridge.core.user_grants import PERMISSIONS
+        granted = self._granted_permissions()
+        missing = [PERMISSIONS[p]["label"] for p in requirements.get("all", []) if p not in granted]
+        alternatives = requirements.get("any", [])
+        if alternatives and not granted.intersection(alternatives):
+            missing.append("适用业务权限至少一项，例如：" + "、".join(PERMISSIONS[p]["label"] for p in alternatives[:2]))
+        if requirements.get("database"):
+            eligible = []
+            for source in self._database_sources():
+                capabilities = {c["name"] for c in source["capabilities"]}
+                required = requirements["database"]
+                if all(c in capabilities for c in required.get("all", [])) and (not required.get("any") or capabilities.intersection(required["any"])):
+                    eligible.append(source["source_id"])
+            if source_id and source_id not in eligible:
+                missing.append("所选数据源缺少查询或分析权限")
+            elif not eligible:
+                missing.append("没有具备所需能力的数据源")
+            return {"available": not missing and bool(source_id), "missing": missing,
+                    "needs_source": not missing and not source_id and bool(eligible), "sources": eligible}
+        return {"available": not missing, "missing": missing, "needs_source": False, "sources": []}
+
+
 def dependency_state(service, subject, manifest, profile, source_id=None):
     """Evaluate actual grants; a Skill manifest is not an authorization."""
-    requirements = manifest["profiles"][profile]
-    granted = set((service.user_grants.get(subject) or {}).get("permissions", []))
-    from agentbridge.core.user_grants import PERMISSIONS
-    missing = [PERMISSIONS[p]["label"] for p in requirements.get("all", []) if p not in granted]
-    alternatives = requirements.get("any", [])
-    if alternatives and not granted.intersection(alternatives):
-        missing.append("适用业务权限至少一项，例如：" + "、".join(PERMISSIONS[p]["label"] for p in alternatives[:2]))
-    if requirements.get("database"):
-        from agentbridge.database.independent import IndependentDatabase
-        catalog = IndependentDatabase(service.home).catalog(subject)
-        eligible = []
-        for source in catalog["sources"]:
-            capabilities = {c["name"] for c in source["capabilities"]}
-            required = requirements["database"]
-            if all(c in capabilities for c in required.get("all", [])) and (not required.get("any") or capabilities.intersection(required["any"])):
-                eligible.append(source["source_id"])
-        if source_id and source_id not in eligible:
-            missing.append("所选数据源缺少查询或分析权限")
-        elif not eligible:
-            missing.append("没有具备所需能力的数据源")
-        return {"available": not missing and bool(source_id), "missing": missing,
-                "needs_source": not missing and not source_id and bool(eligible), "sources": eligible}
-    return {"available": not missing, "missing": missing, "needs_source": False, "sources": []}
+    return _SkillDependencies(service, subject).state(manifest["profiles"][profile], source_id)
 
 
 def skill_catalog(service, subject, *, include_all=False):
     store = service.skills
     global_config = store.config("global")
     user = store.config("user:" + subject)
+    dependencies = _SkillDependencies(service, subject)
     items = []
     for sid, item in store.all_items().items():
         settings = user["value"].get(sid)
@@ -408,7 +432,7 @@ def skill_catalog(service, subject, *, include_all=False):
         choices = list(manifest["profiles"]) if include_all else list(visible)
         profiles = {}
         for name in visible:
-            state = dependency_state(service, subject, manifest, name, (settings or {}).get("source_id"))
+            state = dependencies.state(manifest["profiles"][name], (settings or {}).get("source_id"))
             description = manifest["profiles"][name].get("description")
             if settings and isinstance(description, str) and description.strip():
                 state["description"] = description.strip()

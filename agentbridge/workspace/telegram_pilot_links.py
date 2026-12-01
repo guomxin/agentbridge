@@ -574,8 +574,11 @@ class TelegramPilotLinks:
 
     def ensure_endpoint(self, subject, token_id, instance, bot_id, sender_id, *, protocol=None):
         bot, sender = numeric_id(bot_id), numeric_id(sender_id)
-        with self.workspace._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        key = f"telegram:{bot}:{sender}"
+        expected_route = {"channel": "telegram", "to": sender, "accountId": bot}
+        required_caps = set(NANOBOT_TELEGRAM_CAPABILITIES)
+
+        def resolve_context(db):
             if not migration.permits_caller(db, subject, instance, bot, token_id, protocol):
                 raise PermissionError("当前宿主身份不能接收独立配对。")
             if not self._verified(db, subject, instance, bot, sender):
@@ -595,21 +598,60 @@ class TelegramPilotLinks:
                 != binding["credential_ref"]
             ):
                 raise PermissionError("No authorized deployment route")
-            key = f"telegram:{bot}:{sender}"
             conversation = telegram_conversation_ref(
                 instance, subject, binding["endpoint_id"], bot, sender
             )
-            endpoint = _ensure_telegram_endpoint(db, self.service.tasks, subject, binding, bot, sender,
-                                                 token_id, refresh=True)
+            return binding, conversation
+
+        def build_response(db, binding, conversation, endpoint_id):
             proof = mirror_pair_proof(db, subject, {**binding, "bot": bot}, sender)
             if not proof:
                 raise PermissionError("未取得当前私聊配对证明。")
             return {
-                "endpointId": endpoint,
+                "endpointId": endpoint_id,
                 "endpointKey": key,
                 "conversationRef": conversation,
                 "workspaceEndpointId": binding["endpoint_id"],
                 "workspaceEndpointKey": binding["endpoint_key"],
                 "pairingRef": proof,
-                **migration.reception_boundary(db,subject,instance,bot,sender,token_id),
+                **migration.reception_boundary(db, subject, instance, bot, sender, token_id),
             }
+
+        # Read-only fast path: skip BEGIN IMMEDIATE and UPDATE when the endpoint
+        # already matches all semantic fields and was touched within 60 seconds.
+        with self.workspace._connect() as db:
+            db.execute("BEGIN")
+            binding, conversation = resolve_context(db)
+            old = db.execute(
+                "SELECT * FROM client_endpoints WHERE agent_host=? AND endpoint_key=?",
+                (binding["host_type"], key),
+            ).fetchone()
+            if old is not None:
+                if (
+                    old["state"] != "active"
+                    or old["user_subject"] != subject
+                    or old["conversation_ref"] != conversation
+                    or old["client_type"] != "telegram"
+                    or old["external_subject"] != sender
+                    or old["account_id"] != bot
+                    or json.loads(old["route_json"]) != expected_route
+                ):
+                    raise PermissionError("Telegram endpoint ownership changed")
+                if old["token_id"] == token_id and required_caps.issubset(set(json.loads(old["capabilities_json"]))):
+                    try:
+                        seen = datetime.fromisoformat(str(old["last_seen_at"]).replace("Z", "+00:00"))
+                        if seen.tzinfo is None:
+                            seen = seen.replace(tzinfo=UTC)
+                        fresh = (datetime.now(UTC) - seen).total_seconds() < 60
+                    except (TypeError, ValueError):
+                        fresh = False
+                    if fresh:
+                        return build_response(db, binding, conversation, old["endpoint_id"])
+
+        with self.workspace._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            binding, conversation = resolve_context(db)
+            endpoint = _ensure_telegram_endpoint(
+                db, self.service.tasks, subject, binding, bot, sender, token_id, refresh=True
+            )
+            return build_response(db, binding, conversation, endpoint)

@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from importlib.resources import files
 import json
 from pathlib import Path
 import sqlite3
+
+try:
+    from .sqlite_pool import (
+        is_schema_initialized as _is_schema_initialized,
+        mark_schema_initialized as _mark_schema_initialized,
+        sqlite_connection as _sqlite_connection,
+    )
+except ImportError:
+    def _is_schema_initialized(db_path: Path | str, schema_key: str) -> bool:
+        return False
+
+    def _mark_schema_initialized(db_path: Path | str, schema_key: str) -> None:
+        return None
+
+    @contextmanager
+    def _sqlite_connection(db_path: Path | str, *, timeout: float = 30.0, row_factory=None):
+        with closing(sqlite3.connect(db_path, timeout=timeout)) as db:
+            db.row_factory = row_factory
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
 
 
 _CATALOG = json.loads(files(__package__).joinpath("user_permission_catalog.json").read_text(encoding="utf-8"))
@@ -32,8 +56,10 @@ class UserGrantConflict(RuntimeError):
 class UserGrants:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
+        if _is_schema_initialized(self.path, "user_grants"):
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS user_business_grants (
                 user_subject TEXT PRIMARY KEY, permissions_json TEXT NOT NULL,
                 revision INTEGER NOT NULL, updated_at TEXT NOT NULL
@@ -43,9 +69,10 @@ class UserGrants:
                 reason TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL,
                 revision INTEGER NOT NULL, created_at TEXT NOT NULL
             )""")
+        _mark_schema_initialized(self.path, "user_grants")
 
     def get(self, subject: str) -> dict | None:
-        with closing(sqlite3.connect(self.path)) as db:
+        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
             row = db.execute(
                 "SELECT permissions_json, revision FROM user_business_grants WHERE user_subject = ?",
                 (subject,),
@@ -75,7 +102,7 @@ class UserGrants:
             raise ValueError("grant change actor is required")
         normalized = sorted(set(permissions))
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT permissions_json, revision FROM user_business_grants WHERE user_subject = ?",

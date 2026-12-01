@@ -178,6 +178,16 @@ def delivery(
     if action not in ("claim", "read", "begin", "ack"):
         raise ValueError("未知的原图投递操作。")
     params = (subject, instance, endpoint_key, pairing_ref, token_id)
+    if action == "claim":
+        with service.workspace._connect() as db:
+            db.execute("BEGIN")
+            scope = _scope(service, db, *params)
+            candidate = db.execute(
+                f"SELECT 1 FROM pi_workspace_image_deliveries WHERE {_SCOPE} AND state IN ('pending','claimed','sending') LIMIT 1",
+                scope,
+            ).fetchone()
+            if candidate is None:
+                return {"available": False}
     with service.workspace._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = None

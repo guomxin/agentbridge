@@ -1632,6 +1632,11 @@ class WorkspaceApplication:
             workers = [*self._dispatch_workers.values(), *self._preparation_workers.values()]
         for worker in workers:
             worker.join(timeout=2)
+        from agentbridge.core.sqlite_pool import close_pooled_connections
+
+        db_path = getattr(self.service, "db_path", None)
+        if db_path is not None:
+            close_pooled_connections(db_path)
 
     def _ensure_dispatch_worker(self, account_id: str) -> None:
         if (self.gateway is None and not self.host_routes) or self._dispatch_stop.is_set():

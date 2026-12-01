@@ -267,16 +267,10 @@ class HostContractStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        try:
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30) as connection:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -726,6 +720,15 @@ class HostContractStore:
                     """,
                     (user_subject, normalized["hostInstanceId"]),
                 ).fetchone()
+                changed = (
+                    existing is None
+                    or existing["token_id"] != token_id
+                    or existing["agent_host"] != implementation["name"]
+                    or existing["host_version"] != implementation["version"]
+                    or existing["declared_profile_json"] != declared_json
+                    or existing["accepted_level"] != accepted_level
+                    or existing["compatibility_status"] != status
+                )
                 registration_id = (
                     str(existing["registration_id"]) if existing else str(uuid4())
                 )

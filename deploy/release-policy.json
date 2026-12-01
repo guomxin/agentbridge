@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "1eeeb8e27ddd"
+    "7ca7cf447703"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "The central schema is unchanged. Fresh paired Telegram destinations use the reviewed host identity. Existing endpoint ownership, original delivery attempts, one-use permits and Bot receipts retain their formats. Historical unknown sends are not replayed."
+  "reason": "The central schema is unchanged. Central stores reuse bounded process-local SQLite connections with WAL synchronous=NORMAL and avoid unnecessary BEGIN IMMEDIATE write transactions on unchanged endpoint checks and idle delivery polls. All host protocols, versions, and persisted formats remain identical."
 }

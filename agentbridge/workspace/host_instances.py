@@ -82,14 +82,11 @@ class WorkspaceHostInstances:
 
     @contextmanager
     def _transaction(self):
-        db = sqlite3.connect(self.db_path, timeout=30)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                yield db
-        finally:
-            db.close()
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30) as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
 
     def save_instance(
         self,

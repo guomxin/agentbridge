@@ -61,23 +61,47 @@ def initialize(db):
 
 def activate(service, subject, host, instance, endpoint_key, token, *, pairing_protocol=None):
     """Only a currently qualified original consumer can select future v2 events."""
-    with store_transaction(service.tasks) as db:
-        scope = instance_key(host, instance)
+    scope = instance_key(host, instance)
+
+    def resolve_active(db):
         if (not registered(db, subject, host, scope, token) or
                 not permits_delivery(db, host, subject, instance, endpoint_key, token, pairing_protocol)):
-            return
+            return None
         endpoint = db.execute("SELECT * FROM client_endpoints WHERE user_subject=? AND agent_host=? AND endpoint_key=?",
                               (subject, host, endpoint_key)).fetchone()
         if not endpoint or endpoint["token_id"] != token:
-            return
+            return None
         ownership = endpoint_instances(db, subject)
         candidates = [row[0] for row in db.execute("SELECT endpoint_id FROM client_endpoints WHERE user_subject=? AND client_type IN ('web','webchat') AND state='active'", (subject,))
                       if ownership.get(row[0]) == scope]
         pairs = [(source, pair(db, subject, source, endpoint["endpoint_id"], ownership)) for source in candidates]
         pairs = [(source, identity) for source, identity in pairs if identity]
         if len(pairs) != 1:
-            return
+            return None
         source, (target, proof) = pairs[0]
+        return endpoint["endpoint_id"], source, proof, target["_binding_hash"]
+
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        resolved = resolve_active(db)
+        if resolved is None:
+            return
+        endpoint_id, source, proof, binding_hash = resolved
+        existing = db.execute(
+            """SELECT subject,host,instance,source,token_id,pair_proof,endpoint_hash,protocol
+               FROM telegram_notification_consumers WHERE endpoint_id=?""",
+            (endpoint_id,),
+        ).fetchone()
+        if existing is not None and tuple(existing) == (
+            subject, host, scope[1], source, token, proof, binding_hash, MODE
+        ):
+            return
+
+    with store_transaction(service.tasks) as db:
+        resolved = resolve_active(db)
+        if resolved is None:
+            return
+        endpoint_id, source, proof, binding_hash = resolved
         db.execute("""INSERT INTO telegram_notification_consumers VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(endpoint_id) DO UPDATE SET source=excluded.source,token_id=excluded.token_id,
             pair_proof=excluded.pair_proof,endpoint_hash=excluded.endpoint_hash,protocol=excluded.protocol,
@@ -85,7 +109,7 @@ def activate(service, subject, host, instance, endpoint_key, token, *, pairing_p
             WHERE subject=excluded.subject AND host=excluded.host AND instance=excluded.instance
               AND (source!=excluded.source OR token_id!=excluded.token_id OR pair_proof!=excluded.pair_proof
                    OR endpoint_hash!=excluded.endpoint_hash OR protocol!=excluded.protocol)""",
-            (subject,host,scope[1],endpoint["endpoint_id"],source,token,proof,target["_binding_hash"],MODE,actions._now().isoformat()))
+            (subject,host,scope[1],endpoint_id,source,token,proof,binding_hash,MODE,actions._now().isoformat()))
 
 
 def enqueue(db, *, subject, source, endpoint, event, ownership, created_at):
@@ -254,7 +278,23 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
     closures.poll(service,subject=subject,host=host,instance=instance,endpoint=endpoint,
                   token=token,pairing_protocol=pairing_protocol)
     now = actions._now()
+    now_iso = now.isoformat()
     scope = instance_key(host, instance)
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        if not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol):
+            return []
+        if not registered(db, subject, host, scope, token):
+            return []
+        if db.execute(
+            """SELECT 1 FROM telegram_notification_deliveries
+               WHERE subject=? AND host=? AND instance=?
+                 AND state IN ('pending','leased','retry_wait','sending')
+                 AND due<=? AND endpoint_key=? AND token_id=? AND protocol=?
+               LIMIT 1""",
+            (subject, host, scope[1], now_iso, endpoint, token, MODE),
+        ).fetchone() is None:
+            return []
     with store_transaction(service.tasks) as db:
         if not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol):
             return []
@@ -263,11 +303,11 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
         db.execute("""UPDATE telegram_notification_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=? AND protocol=?
               AND state='sending' AND due<=?""",
-            (subject, host, scope[1], endpoint, token, MODE, now.isoformat()))
+            (subject, host, scope[1], endpoint, token, MODE, now_iso))
         rows = db.execute("""SELECT * FROM telegram_notification_deliveries WHERE subject=? AND host=? AND instance=?
             AND endpoint_key=? AND token_id=? AND protocol=? AND state IN ('pending','leased','retry_wait')
             AND due<=? ORDER BY created_at,rowid LIMIT ?""",
-            (subject,host,scope[1],endpoint,token,MODE,now.isoformat(),max(1,min(limit,100)))).fetchall()
+            (subject,host,scope[1],endpoint,token,MODE,now_iso,max(1,min(limit,100)))).fetchall()
         result = []
         for row in rows:
             expires = actions._date(row["expires_at"])

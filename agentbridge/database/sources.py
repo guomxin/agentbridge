@@ -1,7 +1,6 @@
 """Versioned PostgreSQL sources. No business-system identity or credentials in catalogs."""
 from __future__ import annotations
 
-from contextlib import closing
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -10,6 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from agentbridge.core.data_source_secrets import DataSourceSecretStore
+from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
 
 LEGACY = 'taihua_primary'
 TAIHUA_RELATIONS = ['analysis.' + n for n in ('users', 'departments', 'projects', 'work_logs', 'work_log_comments')]
@@ -70,9 +70,14 @@ class Sources:
             self._initialize()
 
     def _initialize(self):
-        with closing(sqlite3.connect(self.path)) as c, c:
+        from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
+
+        if is_schema_initialized(self.path, "database_sources"):
+            return
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, record TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS source_audit (id TEXT PRIMARY KEY, source TEXT, actor TEXT, reason TEXT, action TEXT, at TEXT, revision INTEGER)')
+        mark_schema_initialized(self.path, "database_sources")
 
     def migrate(self):
         """Idempotent import; existing registration always wins, including disabled sources."""
@@ -90,12 +95,14 @@ class Sources:
         record={'source_id':LEGACY,'revision':1,'state':'enabled' if old.enabled and old.privileges_reviewed and old.single_instance else 'disabled',
                 'active':{**value,'credential_ref':ref},'draft':{**value,'credential_ref':ref},'draft_revision':1,
                 'preflight':{'status':'migrated','revision':1},'migration':'legacy-v1'}
-        with closing(sqlite3.connect(self.path)) as c,c:
+        from agentbridge.core.sqlite_pool import sqlite_connection
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('INSERT OR IGNORE INTO sources VALUES (?,?)',(LEGACY,json.dumps(record)))
 
     def get(self, sid, *, required=True):
+        from agentbridge.core.sqlite_pool import sqlite_connection
         source_id(sid)
-        with closing(sqlite3.connect(self.path)) as c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             row=c.execute('SELECT record FROM sources WHERE id=?',(sid,)).fetchone()
         if not row:
             if required: raise ValueError('数据源不存在')
@@ -103,8 +110,9 @@ class Sources:
         return json.loads(row[0])
 
     def list(self):
+        from agentbridge.core.sqlite_pool import sqlite_connection
         self.migrate()
-        with closing(sqlite3.connect(self.path)) as c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             return [json.loads(r[0]) for r in c.execute('SELECT record FROM sources ORDER BY id')]
 
     @staticmethod
@@ -158,7 +166,7 @@ class Sources:
             new['state']='disabled'
         else: raise ValueError('数据源操作无效')
         new['revision']=revision+1
-        with closing(sqlite3.connect(self.path)) as c,c:
+        with sqlite_connection(self.path, row_factory=None) as c:
             c.execute('BEGIN IMMEDIATE')
             row=c.execute('SELECT record FROM sources WHERE id=?',(sid,)).fetchone()
             if (json.loads(row[0]) if row else {}).get('revision',0)!=revision: raise SourceConflict('数据源已变化，请刷新后重试')

@@ -31,16 +31,20 @@ class BusinessWatchControls:
 
     @contextmanager
     def _connect(self,*,read_only=False):
-        db=(sqlite3.connect(self.db_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=30)
-            if read_only else sqlite3.connect(self.db_path,timeout=30))
-        db.row_factory=sqlite3.Row
-        try:
-            if read_only: db.execute('PRAGMA query_only=ON')
+        if read_only:
+            db=sqlite3.connect(self.db_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=30)
+            db.row_factory=sqlite3.Row
+            try:
+                db.execute('PRAGMA query_only=ON')
+                yield db
+            except Exception:
+                db.rollback();raise
+            finally: db.close()
+            return
+        from .sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30) as db:
             yield db
-            if not read_only: db.commit()
-        except Exception:
-            db.rollback();raise
-        finally: db.close()
 
     def is_paused(self,subject,*,connection=None):
         if connection is None:

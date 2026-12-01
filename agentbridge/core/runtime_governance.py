@@ -70,16 +70,10 @@ class RuntimeGovernanceStore:
 
     @contextmanager
     def _connect(self, *, timeout: float = 30) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=timeout)
-        connection.row_factory = sqlite3.Row
-        try:
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=timeout) as connection:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -663,45 +657,44 @@ class RuntimeGovernanceStore:
             _duration_ms(started_at, finished)  # Validate both wall-clock instants.
             span_id = (str(uuid5(NAMESPACE_URL, f"agentbridge:timing:{trace_id}:{dedupe_key}"))
                        if dedupe_key else str(uuid4()))
+
+            def _insert(conn: sqlite3.Connection) -> dict[str, Any] | None:
+                trace = conn.execute("SELECT * FROM runtime_traces WHERE trace_id=?", (trace_id,)).fetchone()
+                if trace is None:
+                    return None
+                attempt = 1
+                if operation_id:
+                    attempt = conn.execute(
+                        "SELECT COALESCE(MAX(attempt),0)+1 FROM runtime_spans WHERE trace_id=? AND stage=? AND operation_id=?",
+                        (trace_id, stage, operation_id),
+                    ).fetchone()[0]
+                safe_metadata = _safe_metadata(metadata)
+                safe_metadata.setdefault("clockSource", "central.wall")
+                safe_metadata.setdefault("durationClock", "central.monotonic")
+                conn.execute(
+                    """INSERT OR IGNORE INTO runtime_spans (
+                        span_id,trace_id,stage,status,user_subject,task_id,operation_id,interaction_id,
+                        system_id,capability_name,attempt,side_effect_boundary,error_code,
+                        started_at,finished_at,duration_ms,metadata_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,'B0_NO_EFFECT',?,?,?,?,?)""",
+                    (span_id, trace_id, _bounded_text(stage, 120, required=True),
+                     _bounded_text(status, 40, required=True), trace["user_subject"], trace["task_id"],
+                     _bounded_text(operation_id, 256), _bounded_text(interaction_id, 256),
+                     trace["system_id"], trace["capability_name"], attempt,
+                     _bounded_text(error_code, 120), started_at, finished, max(int(duration_ms), 0),
+                     _canonical_json(safe_metadata)),
+                )
+                row = conn.execute("SELECT * FROM runtime_spans WHERE span_id=?", (span_id,)).fetchone()
+                return _span_from_row(row)
+
             if owns_connection:
-                connection = sqlite3.connect(self.db_path, timeout=0.02)
-                connection.row_factory = sqlite3.Row
-                connection.execute("BEGIN IMMEDIATE")
-            trace = connection.execute("SELECT * FROM runtime_traces WHERE trace_id=?", (trace_id,)).fetchone()
-            if trace is None:
-                return None
-            attempt = 1
-            if operation_id:
-                attempt = connection.execute(
-                    "SELECT COALESCE(MAX(attempt),0)+1 FROM runtime_spans WHERE trace_id=? AND stage=? AND operation_id=?",
-                    (trace_id, stage, operation_id),
-                ).fetchone()[0]
-            safe_metadata = _safe_metadata(metadata)
-            safe_metadata.setdefault("clockSource", "central.wall")
-            safe_metadata.setdefault("durationClock", "central.monotonic")
-            connection.execute(
-                """INSERT OR IGNORE INTO runtime_spans (
-                    span_id,trace_id,stage,status,user_subject,task_id,operation_id,interaction_id,
-                    system_id,capability_name,attempt,side_effect_boundary,error_code,
-                    started_at,finished_at,duration_ms,metadata_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,'B0_NO_EFFECT',?,?,?,?,?)""",
-                (span_id, trace_id, _bounded_text(stage, 120, required=True),
-                 _bounded_text(status, 40, required=True), trace["user_subject"], trace["task_id"],
-                 _bounded_text(operation_id, 256), _bounded_text(interaction_id, 256),
-                 trace["system_id"], trace["capability_name"], attempt,
-                 _bounded_text(error_code, 120), started_at, finished, max(int(duration_ms), 0),
-                 _canonical_json(safe_metadata)),
-            )
-            row = connection.execute("SELECT * FROM runtime_spans WHERE span_id=?", (span_id,)).fetchone()
-            if owns_connection:
-                connection.commit()
-            return _span_from_row(row)
+                with self._connect(timeout=0.02) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return _insert(conn)
+            return _insert(connection)
         except Exception:
             # Diagnostic persistence must not change the business outcome.
             return None
-        finally:
-            if owns_connection and connection is not None:
-                connection.close()
 
     @contextmanager
     def timing_batch(self) -> Iterator[None]:
@@ -721,21 +714,15 @@ class RuntimeGovernanceStore:
             yield
         finally:
             _timing_batch.reset(token)
-            connection = None
             try:
                 if rows:
-                    connection = sqlite3.connect(self.db_path, timeout=0.02)
-                    connection.row_factory = sqlite3.Row
-                    connection.execute("BEGIN IMMEDIATE")
-                    for row in rows:
-                        self.record_timing(**row, _connection=connection)
-                    connection.commit()
+                    with self._connect(timeout=0.02) as connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        for row in rows:
+                            self.record_timing(**row, _connection=connection)
             except Exception:
                 # Diagnostic contention or corruption cannot change an outcome.
                 pass
-            finally:
-                if connection is not None:
-                    connection.close()
 
     @contextmanager
     def timing(self, *, trace_id: str | None, stage: str, **kwargs: Any) -> Iterator[None]:

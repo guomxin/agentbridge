@@ -212,6 +212,13 @@ def _block_later_parts(db, row):
 def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pairing_protocol=None):
     scope = instance_key(host, instance)
     now = actions._now()
+    with service.tasks._connect() as db:
+        candidate = db.execute(
+            "SELECT 1 FROM workspace_text_deliveries WHERE state IN ('pending','leased','retry_wait','sending') AND due<=? LIMIT 1",
+            (now.isoformat(),),
+        ).fetchone()
+    if candidate is None:
+        return []
     with store_transaction(service.tasks) as db:
         from agentbridge.workspace.telegram_pair_migration import permits_delivery
         if not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol):

@@ -44,19 +44,10 @@ class WriteAuthorizationStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        track_transaction(connection, self.db_path)
-        try:
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30, track_commits=True) as connection:
             yield connection
-            connection.commit()
-            transaction_committed(connection)
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            transaction_closed(connection)
-            connection.close()
 
     def _initialize(self) -> None:
         with self._connect() as connection:

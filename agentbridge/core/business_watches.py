@@ -223,17 +223,10 @@ class BusinessWatchStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("PRAGMA foreign_keys=ON")
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True) as connection:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def _initialize(self):
         with self._connect() as connection:

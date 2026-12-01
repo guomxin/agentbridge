@@ -83,26 +83,37 @@ class DatabaseGrantConflict(ValueError):
 
 class DatabaseGrants:
     def __init__(self, path):
+        from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
+
         self.path = Path(path)
+        if is_schema_initialized(self.path, "database_grants"):
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as c, c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('CREATE TABLE IF NOT EXISTS database_grants (subject TEXT PRIMARY KEY, capabilities TEXT NOT NULL, revision INTEGER NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS database_audit (id TEXT PRIMARY KEY, subject TEXT NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL, recorded_at TEXT NOT NULL, details TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS source_grants (subject TEXT, source TEXT, capabilities TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(subject,source))')
             c.execute("INSERT OR IGNORE INTO source_grants SELECT subject,'taihua_primary',capabilities,revision FROM database_grants")
+        mark_schema_initialized(self.path, "database_grants")
 
     def audit(self, subject, capability, status, details):
-        with closing(sqlite3.connect(self.path)) as c, c:
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('INSERT INTO database_audit VALUES (?,?,?,?,?,?)',
                       (uuid4().hex,subject,capability,status,datetime.now(timezone.utc).isoformat(),json.dumps(details)))
 
     def get(self, subject, source_id=LEGACY):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
         validate_source_id(source_id)
-        with closing(sqlite3.connect(self.path)) as c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             row = c.execute('SELECT capabilities,revision FROM source_grants WHERE subject=? AND source=?', (subject,source_id)).fetchone()
         return {'capabilities': json.loads(row[0]) if row else [], 'revision': row[1] if row else 0}
 
     def set(self, subject, capabilities, *, source_id, expected_revision=None, change_actor=None, reason=None):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
         validate_source_id(source_id)
         if not isinstance(subject, str) or not subject.strip() or len(subject) > 256:
             raise ValueError('中央账号无效')
@@ -111,7 +122,7 @@ class DatabaseGrants:
         if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
             raise ValueError('授权版本无效')
         normalized = sorted(set(capabilities))
-        with closing(sqlite3.connect(self.path)) as c, c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT capabilities,revision FROM source_grants WHERE subject=? AND source=?', (subject,source_id)).fetchone()
             before = {'capabilities': json.loads(row[0]) if row else [], 'revision': row[1] if row else 0}
