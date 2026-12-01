@@ -10,6 +10,7 @@ from pathlib import Path
 from tests.support.channel_idle import settle, close as close_channel
 import sys
 import threading
+import time
 from uuid import uuid4
 
 from agentbridge.core import actionable_results as actions
@@ -411,6 +412,20 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
     try:
         pilot = create_pilot()
         pilot.verify()
+
+        def poll_until_receipt(delivery_id, *, attempt=1, delivered=True):
+            # Settling existing futures is not proof that the next scheduled
+            # notification poll ran. Drive the original owner to its exact ACK.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                pilot.poll_once()
+                settle(pilot, reconcile=False, timeout=max(0, deadline - time.monotonic()))
+                if any(r["deliveryId"] == delivery_id and r["attempt"] == attempt
+                       and r["delivered"] is delivered for r in state["receipts"]):
+                    return
+                time.sleep(0.01)
+            raise AssertionError(f"Missing original notification receipt: {delivery_id}, attempt {attempt}")
+
         card_url = f"{HTTPS_ORIGIN}/flow/input/tok-1234567890abcdef"
         interaction = {
             "schemaVersion": "agentbridge.interaction.v1",
@@ -451,6 +466,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
         state["has_private_card"] = True
         state["card_payload"] = {
             "available": True,
+            "kind": interaction["type"],
             "url": card_url,
             "title": interaction["title"],
             "message": interaction["message"],
@@ -480,8 +496,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
                 },
             }
         ]
-        pilot.poll_once()
-        settle(pilot, reconcile=False)
+        poll_until_receipt("deliv-card-1")
 
         assert len(state["received_sources"]) == 1
         assert state["received_sources"][0]["messageId"] == 10
@@ -519,8 +534,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
             }
         ]
         pilot.next_notifications = 0
-        pilot.poll_once()
-        settle(pilot, reconcile=False)
+        poll_until_receipt("deliv-rv-1")
 
         # Delivery #2: Markdown formatted final answer (HTML); Delivery #3: Result View card (deduped across reconcile & poll).
         assert len(state["deliveries"]) == 3
@@ -549,17 +563,16 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
             }
         ]
         pilot.next_notifications = 0
-        pilot.poll_once()
-        settle(pilot, reconcile=False)
+        poll_until_receipt("deliv-card-lost", delivered=False)
         count_after_lost = len(state["deliveries"])
+        assert count_after_lost == 4  # The API accepted one send before its receipt was lost.
         assert any(r["deliveryId"] == "deliv-card-lost" and r["delivered"] is False for r in state["receipts"])
 
         # Retry with connection restored must NOT resend!
         state["lost_card_delivery"] = False
         state["notifications"][0]["attempt"] = 2
         pilot.next_notifications = 0
-        pilot.poll_once()
-        settle(pilot, reconcile=False)
+        poll_until_receipt("deliv-card-lost", attempt=2, delivered=False)
         assert len(state["deliveries"]) == count_after_lost
         close_channel(pilot)
     finally:
