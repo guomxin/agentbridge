@@ -146,7 +146,7 @@ def verified_pair(db, subject, instance, bot, sender, *, allow_new_pair):
 
 def mirror_binding(db, subject, instance, ownership):
     """Return the current deployed Bot and exact private Web binding, failing closed."""
-    binding = db.execute("""SELECT b.*, h.host_type,h.route_ref,h.all_subjects,e.token_id
+    binding = db.execute("""SELECT b.*, h.host_type,h.route_ref,h.all_subjects,h.adapter_version,e.token_id
         FROM workspace_host_bindings b JOIN workspace_host_instances h USING(instance_id)
         JOIN workspace_accounts a ON a.account_id=b.account_id JOIN client_endpoints e ON e.endpoint_id=b.endpoint_id
         WHERE a.user_subject=? AND b.instance_id=? AND h.host_type IN ('nanobot','pi') AND h.state='enabled'""",
@@ -239,6 +239,38 @@ def _ensure_telegram_endpoint(db, tasks, subject, binding, bot, sender, token_id
     return endpoint["endpoint_id"]
 
 
+def _first_mirror_token(db, subject, binding):
+    """Find the current consumer without borrowing the separate Web identity."""
+    from agentbridge.core.workspace_query_delivery import SUPPORTED_VERSIONS
+
+    host, instance, version = binding["host_type"], binding["instance_id"], binding["adapter_version"]
+    # These pre-v2 consumers used the Web binding identity for private mirrors.
+    # Preserve that protocol; an unknown/new deployment must prove registration.
+    legacy_versions = {"nanobot": {"0.2.0", "0.3.0"}, "pi": {"0.1.7"}}
+    if version in legacy_versions.get(host, ()):
+        return binding["token_id"]
+    if version not in SUPPORTED_VERSIONS.get(host, ()):
+        return None
+    rows = db.execute("""SELECT DISTINCT r.token_id FROM agent_host_registrations r
+        JOIN agent_host_compatibility c ON c.implementation_name=r.agent_host
+          AND c.implementation_version=r.host_version
+        JOIN mcp_identity_tokens t ON t.token_id=r.token_id AND t.user_subject=r.user_subject
+        WHERE r.user_subject=? AND r.agent_host=? AND r.host_instance_id=? AND r.host_version=?
+          AND r.accepted_level='L3' AND r.compatibility_status='approved'
+          AND c.accepted_level='L3' AND c.evidence_digest!=''
+          AND t.state='active' AND julianday(t.expires_at)>julianday('now')""",
+        (subject, host, instance, version)).fetchall()
+    if len(rows) != 1:
+        return None
+    token = rows[0][0]
+    # An inherited pair already proves this subject's private sender. Independent
+    # NanoBot enrollment has a stronger deployment-token requirement of its own.
+    if (host == "nanobot" and migration.independent(db, subject, instance, binding["bot"])
+            and migration.deployment_token(db, subject, instance, binding["bot"]) != token):
+        return None
+    return token
+
+
 def mirror_destinations(db, tasks, subject, binding):
     # Materialize on the first new message even when this Bot has no local model-run history.
     endpoints = []
@@ -246,8 +278,15 @@ def mirror_destinations(db, tasks, subject, binding):
         try:
             proof = mirror_pair_proof(db, subject, binding, sender)
             if proof:
+                old = db.execute("SELECT token_id FROM client_endpoints WHERE agent_host=? AND endpoint_key=?",
+                    (binding["host_type"], f"telegram:{binding['bot']}:{sender}")).fetchone()
+                # Only a new endpoint needs a consumer selected here. Existing
+                # identities remain immutable until authenticated route refresh.
+                token = old[0] if old else _first_mirror_token(db, subject, binding)
+                if not token:
+                    continue
                 endpoint_id = _ensure_telegram_endpoint(db, tasks, subject, binding, binding["bot"], sender,
-                                                        binding["token_id"], refresh=False)
+                                                        token, refresh=False)
                 endpoints.append((endpoint_id, proof))
         except PermissionError:
             continue

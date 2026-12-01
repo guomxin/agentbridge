@@ -21,6 +21,16 @@ from .private_files import private_text
 from .channel_work import ChannelDiagnostics, ChannelExecutor, started
 
 BINDING_FIELDS = ("user_subject", "endpoint_id", "endpoint_key", "session_key", "credential_ref")
+BEGIN_TIMEOUT_SECONDS = 30.0
+
+
+def _begin_before_deadline(gateway, route, payload, deadline):
+    # Compute the remaining budget on the worker, after any executor queue wait.
+    # A late response is checked again by the owner before any Bot side effect.
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        return {"allowed": False, "expired": True}
+    return gateway._request(route, payload, timeout=min(BEGIN_TIMEOUT_SECONDS, remaining))
 
 
 def pairing_ref(value):
@@ -362,7 +372,7 @@ class WorkspaceQueries:
         wake = getattr(self.pilot, "wake", None)
         self.executor = getattr(self.pilot, "control_executor", None) or ChannelExecutor(wake.set if wake is not None else None)
         self.diagnostics = getattr(self.pilot, "diagnostics", None) or ChannelDiagnostics(self.pilot.db)
-        self.pending, self.issued = {}, {}
+        self.pending, self.issued, self.binding_checks = {}, {}, {}
         with self.pilot.db:
             self.pilot.db.execute("""CREATE TABLE IF NOT EXISTS telegram_workspace_query_attempts(
                 bot INTEGER NOT NULL, chat INTEGER NOT NULL, delivery TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -380,10 +390,41 @@ class WorkspaceQueries:
         route = "telegram-workspace-media-v2" if claim.media else "telegram-workspace-result-view"
         lane = "control" if action != "issue" else (
             "light" if claim.entry or claim.notification_kind == "public_status" else "slow")
-        future = self.executor.submit(self.pilot.gateway._request, route,
-                                      {**claim.payload(), "action": action, **fields},
-                                      lane=lane, endpoint=claim.binding.get("endpoint_id"), **options)
+        payload = {**claim.payload(), "action": action, **fields}
+        if action == "begin":
+            future = self.executor.submit(_begin_before_deadline, self.pilot.gateway, route,
+                payload, self.issued[claim.delivery][1], lane=lane, endpoint=claim.binding.get("endpoint_id"))
+        else:
+            future = self.executor.submit(self.pilot.gateway._request, route, payload,
+                                          lane=lane, endpoint=claim.binding.get("endpoint_id"), **options)
         self.pending[claim.delivery] = (claim, action, future)
+
+    def _check_reservation_binding(self, claim, issued):
+        snapshot = getattr(self.pilot, "_binding_snapshot", None)
+        read = getattr(self.pilot, "_read_binding", None)
+        accept = getattr(self.pilot, "_accept_binding", None)
+        if not all(callable(hook) for hook in (snapshot, read, accept)):
+            # Other embeddings retain the original owner-only check. In the
+            # managed pilot, the network-only read always runs on the worker.
+            self._reserve_and_begin(claim, issued)
+            return
+        original = snapshot(claim.chat)
+        self.issued[claim.delivery] = issued
+        self.binding_checks[claim.delivery] = original
+        # Identity I/O has its own bounded pool on the managed pilot; two slow
+        # identity checks must not occupy both delivery permit/receipt slots.
+        executor = getattr(getattr(self.terminal, "idle", None), "executor", self.executor)
+        future = executor.submit(read, original, lane="control", endpoint=claim.binding.get("endpoint_id"))
+        self.pending[claim.delivery] = (claim, "reserve_check", future)
+
+    def _reserve_and_begin(self, claim, issued, *, verified=False):
+        if self._reserve(claim, issued, verified=verified):
+            self.issued[claim.delivery] = issued
+            self._request(claim, "begin")
+        else:
+            row = self._receipt(claim)
+            if row:
+                self._ack_known(claim, row)
 
     def _receipt(self, claim):
         return self.pilot.db.execute(
@@ -426,6 +467,7 @@ class WorkspaceQueries:
             old[2].cancel()
             self.diagnostics.record(delivery, old[0].attempt, old[1], old[2].channel_timing, "superseded")
             self.issued.pop(delivery, None)
+            self.binding_checks.pop(delivery, None)
         claim = Claim(chat, dict(binding), digest, delivery, attempt, task, pairing,
                       task if mode == "workspace_text_v2" else None, part_index, part_count,
                       event.get("sourceTaskId") if mode == "host_notification_v2" else None,
@@ -515,9 +557,12 @@ class WorkspaceQueries:
                     WHERE bot=? AND chat=? AND delivery=?""",
                     (retry_seconds, time.time() + retry_seconds, self.pilot.bot_id, claim.chat, claim.delivery))
 
-    def _reserve(self, claim, issued):
-        active, proof = self.pilot._binding(claim.chat)
-        if active != claim.binding or proof != claim.digest or time.time() >= issued[1]:
+    def _reserve(self, claim, issued, *, verified=False):
+        if not verified:
+            active, proof = self.pilot._binding(claim.chat)
+            if active != claim.binding or proof != claim.digest:
+                return False
+        if time.time() >= issued[1]:
             return False
         with self.pilot.db:
             inserted = self.pilot.db.execute("INSERT OR IGNORE INTO telegram_card_deliveries VALUES(?,?,?,?,'beginning',NULL)",
@@ -548,10 +593,15 @@ class WorkspaceQueries:
             return
         self._state(claim, "sending")
         state, receipt, delay = "delivery_unknown", None, None
+        bot_timing = None
         try:
             if claim.media:
                 from .telegram_files import document_receipt
-                result=self.pilot.api.send_document(claim.chat,**params)
+                bot_timing = started()
+                try:
+                    result=self.pilot.api.send_document(claim.chat,**params)
+                finally:
+                    bot_timing.update(finished=time.time(), finished_monotonic=time.monotonic())
                 receipt=document_receipt(result,self.pilot.bot_id,claim.chat,len(params["data"]))
                 if receipt and not self.pilot.db.execute("""SELECT 1 FROM telegram_card_deliveries
                         WHERE bot=? AND chat=? AND receipt=? AND dedupe_key!=?""",
@@ -560,7 +610,11 @@ class WorkspaceQueries:
                 else:
                     receipt=None
             else:
-                result = self.pilot.api.call("sendMessage", chat_id=claim.chat, **params)
+                bot_timing = started()
+                try:
+                    result = self.pilot.api.call("sendMessage", chat_id=claim.chat, **params)
+                finally:
+                    bot_timing.update(finished=time.time(), finished_monotonic=time.monotonic())
                 if (isinstance(result, dict) and numeric(result.get("message_id"))
                         and (result.get("from") or {}).get("id") == self.pilot.bot_id
                         and (result.get("chat") or {}).get("id") == claim.chat
@@ -575,6 +629,10 @@ class WorkspaceQueries:
             state = "retry_after" if delay is not None else "rejected"
         except TelegramUnavailable:
             pass
+        finally:
+            if bot_timing is not None:
+                self.diagnostics.record(claim.delivery, claim.attempt, "bot_send", bot_timing,
+                                        "ok" if state == "delivered" else state)
         self._state(claim, state, receipt=receipt, retry_seconds=delay)
         self.diagnostics.record(claim.delivery, claim.attempt, "send", timing,
                                 "ok" if state == "delivered" else state)
@@ -584,64 +642,93 @@ class WorkspaceQueries:
                     {"kind": "task" if claim.event_task else "result", "id": claim.event_task or claim.task})
 
     def drain(self):
-        from .telegram import TelegramUnavailable
-
         # Advance ready continuations before another ordinary poll. Bound this
         # pass so one endpoint cannot monopolize the channel owner.
         for _ in range(16):
             ready = [(key, value) for key, value in self.pending.items() if value[2].done()]
             if not ready:
                 break
-            delivery, (claim, action, future) = min(ready, key=lambda item: {"ack": 0, "begin": 1, "issue": 2}[item[1][1]])
+            delivery, (claim, action, future) = min(ready, key=lambda item:
+                {"ack": 0, "begin": 1, "reserve_check": 2, "issue": 3}[item[1][1]])
             del self.pending[delivery]
+            owner = started()
+            completed = future.channel_timing
+            if "finished" in completed and "finished_monotonic" in completed:
+                self.diagnostics.record(delivery, claim.attempt, "owner_completion", {
+                    "started": completed["finished"], "started_monotonic": completed["finished_monotonic"],
+                    "finished": owner["started"], "finished_monotonic": owner["started_monotonic"]})
             try:
-                value = future.result()
-            except GatewayRequestError as error:
-                self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
-                    "queue_full" if error.code == "CHANNEL_QUEUE_FULL" else "transport_unavailable")
-                if action == "begin":
-                    self.issued.pop(delivery, None)
-                    self._state(claim, "delivery_unknown")
-                    self._ack_known(claim, self._receipt(claim))
-                continue
-            self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
-                "ok" if isinstance(value, dict) and value.get({"ack": "recorded", "begin": "allowed", "issue": "available"}[action]) is True
-                else "unavailable" if isinstance(value, dict) else "invalid_response")
-            if action == "ack":
-                if isinstance(value, dict) and value.get("recorded") is True:
-                    with self.pilot.db:
-                        self.pilot.db.execute("""UPDATE telegram_workspace_query_attempts SET acknowledged=1
-                            WHERE bot=? AND chat=? AND delivery=? AND attempt=?""",
-                            (self.pilot.bot_id, claim.chat, delivery, claim.attempt))
-                continue
-            if action == "begin":
-                issued = self.issued.pop(delivery, None)
-                if not isinstance(value, dict) or type(value.get("allowed")) is not bool:
-                    self._state(claim, "delivery_unknown")
-                elif not value["allowed"] or issued is None:
-                    self._state(claim, "unavailable")
-                else:
-                    self._send(claim, issued)
-                self._ack_known(claim, self._receipt(claim))
-                continue
-            issued = self._message(claim, value) if isinstance(value, dict) else None
-            if issued is None:
-                self._request(claim, "ack", outcome="unavailable")
-                continue
-            try:
-                if self._reserve(claim, issued):
-                    self.issued[delivery] = issued
-                    self._request(claim, "begin")
-                else:
-                    row = self._receipt(claim)
-                    if row:
-                        self._ack_known(claim, row)
-            except TelegramUnavailable:
-                # A failed preflight has neither a reservation nor a Telegram send.
-                self.diagnostics.record(delivery, claim.attempt, "issue", started(), "binding_unavailable")
-                continue
+                self._complete(claim, action, future)
+            finally:
+                # Includes owner continuation work; a begin continuation can
+                # contain send, whose Bot-only interval is recorded separately.
+                self.diagnostics.record(delivery, claim.attempt, "owner_dispatch", owner)
         self.recover()
         self.diagnostics.flush()
+
+    def _complete(self, claim, action, future):
+        from .telegram import TelegramUnavailable
+
+        delivery = claim.delivery
+        try:
+            value = future.result()
+        except (GatewayRequestError, TelegramUnavailable) as error:
+            self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
+                "queue_full" if getattr(error, "code", None) == "CHANNEL_QUEUE_FULL" else "transport_unavailable")
+            if action in {"begin", "reserve_check"}:
+                self.issued.pop(delivery, None)
+                self.binding_checks.pop(delivery, None)
+            if action == "begin":
+                self._state(claim, "delivery_unknown")
+                self._ack_known(claim, self._receipt(claim))
+            return
+        if action == "reserve_check":
+            issued = self.issued.pop(delivery, None)
+            snapshot = self.binding_checks.pop(delivery, None)
+            if issued is None or snapshot is None:
+                self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing, "unavailable")
+                return
+            try:
+                active, proof = self.pilot._accept_binding(snapshot, value)
+            except TelegramUnavailable:
+                self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing, "binding_unavailable")
+                return
+            valid = active == claim.binding and proof == claim.digest
+            self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
+                "ok" if valid else "binding_changed")
+            if valid and issued is not None:
+                self._reserve_and_begin(claim, issued, verified=True)
+            return
+        self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
+            "lease_expired" if action == "begin" and isinstance(value, dict) and value.get("expired") is True
+            else "ok" if isinstance(value, dict) and value.get({"ack": "recorded", "begin": "allowed", "issue": "available"}[action]) is True
+            else "unavailable" if isinstance(value, dict) else "invalid_response")
+        if action == "ack":
+            if isinstance(value, dict) and value.get("recorded") is True:
+                with self.pilot.db:
+                    self.pilot.db.execute("""UPDATE telegram_workspace_query_attempts SET acknowledged=1
+                        WHERE bot=? AND chat=? AND delivery=? AND attempt=?""",
+                        (self.pilot.bot_id, claim.chat, delivery, claim.attempt))
+            return
+        if action == "begin":
+            issued = self.issued.pop(delivery, None)
+            if not isinstance(value, dict) or type(value.get("allowed")) is not bool:
+                self._state(claim, "delivery_unknown")
+            elif not value["allowed"] or issued is None:
+                self._state(claim, "unavailable")
+            else:
+                self._send(claim, issued)
+            self._ack_known(claim, self._receipt(claim))
+            return
+        issued = self._message(claim, value) if isinstance(value, dict) else None
+        if issued is None:
+            self._request(claim, "ack", outcome="unavailable")
+            return
+        try:
+            self._check_reservation_binding(claim, issued)
+        except TelegramUnavailable:
+            # A failed preflight has neither a reservation nor a Telegram send.
+            self.diagnostics.record(delivery, claim.attempt, "reserve_check", started(), "binding_unavailable")
 
     def close(self):
         self.executor.shutdown()

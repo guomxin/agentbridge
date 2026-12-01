@@ -97,7 +97,8 @@ class ChannelExecutor:
 class ChannelDiagnostics:
     """Owner-flushed bounded metadata; never bodies, destinations or card URLs."""
 
-    STAGES = {"issue", "begin", "ack", "send", "claim", "intake", "projection", "reply"}
+    STAGES = {"issue", "begin", "ack", "send", "claim", "intake", "projection", "reply",
+              "reserve_check", "owner_completion", "owner_dispatch", "bot_send"}
     REASONS = {"ok", "transport_unavailable", "queue_full", "invalid_response", "unavailable",
                "binding_unavailable", "binding_changed", "lease_expired", "retry_after", "rejected",
                "delivery_unknown", "superseded", "shutdown"}

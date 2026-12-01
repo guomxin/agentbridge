@@ -92,9 +92,14 @@ def test_getupdates_failure_has_bounded_backoff_without_suppressing_or_replaying
         with pytest.raises(TelegramUnavailable):
             reader.pending.result(timeout=2)
         channel.poll_once()
-        channel.next_notifications = 0
-        channel.poll_once()
-        settle(channel, reconcile=False)
+        # Discovery/binding now completes asynchronously. Drive two claims
+        # through their durable receipts without assuming a fixed tick count.
+        for _ in range(2):
+            if len(channel.gateway.acks) >= 2:
+                break
+            channel.next_notifications = 0
+            channel.poll_once()
+            settle(channel, reconcile=False)
         assert reader.pending is None and reader.retry_at > time.monotonic()
         assert len(bot.sent) == 1 and not channel.db.execute("SELECT 1 FROM channel_meta").fetchone()
         assert len(channel.gateway.acks) == 2

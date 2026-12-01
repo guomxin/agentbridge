@@ -17,6 +17,7 @@ import socket
 import sqlite3
 import threading
 import time
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
@@ -276,57 +277,85 @@ class TelegramPilot:
                 "This pilot requires an independent polling bot without a webhook"
             )
 
-    def _binding(self, chat):
-        if self.sender_subject is not None and self.sender_subject(chat) is None:
-            return None, None
-        static_binding = self.bindings().get(str(chat))
-        binding = static_binding
+    def _binding_snapshot(self, chat):
+        """Capture local routing inputs on the sole channel owner."""
+        subject = self.sender_subject(chat) if self.sender_subject is not None else None
+        if self.sender_subject is not None and subject is None:
+            # Preserve the private-sender gate before reading any configured
+            # identity mapping, including in an asynchronous route check.
+            return {"chat": chat, "subject": None, "permitted": False,
+                    "static": None, "cached": None, "allow_pairing": self.allow_pairing}
+        return {"chat": chat, "subject": subject,
+                "permitted": self.sender_subject is None or subject is not None,
+                "static": deepcopy(self.bindings().get(str(chat))),
+                "cached": deepcopy(self._paired_bindings.get(chat)),
+                "allow_pairing": self.allow_pairing}
+
+    def _read_binding(self, snapshot):
+        """Network-only check of one frozen route; no channel state is mutated."""
+        chat = snapshot["chat"]
+        binding, cached = deepcopy(snapshot["static"]), deepcopy(snapshot["cached"])
+        if not snapshot["permitted"]:
+            return {"binding": None, "cached": cached}
         used_cached_pair = False
         try:
-            if not binding and self.allow_pairing:
-                cached = self._paired_bindings.get(chat)
+            if not binding and snapshot["allow_pairing"]:
                 if cached is not None:
                     binding = cached
                     used_cached_pair = True
                 else:
                     binding = self.gateway.resolve_telegram_sender(self.bot_id, chat)
                     if binding:
-                        self._paired_bindings[chat] = binding
+                        cached = binding
             if not binding:
-                return None, None
+                return {"binding": None, "cached": cached}
             try:
                 verified = self.gateway.verify_telegram_binding(binding)
             except GatewayRequestError as exc:
                 if exc.code == self.host_type.upper() + "_BINDING_UNAVAILABLE" and used_cached_pair:
                     # Host process may have restarted and cleared in-memory routes; re-resolve once.
-                    self._paired_bindings.pop(chat, None)
+                    cached = None
                     binding = self.gateway.resolve_telegram_sender(self.bot_id, chat)
                     if not binding:
-                        return None, None
-                    self._paired_bindings[chat] = binding
+                        return {"binding": None, "cached": cached}
+                    cached = binding
                     verified = self.gateway.verify_telegram_binding(binding)
                 else:
                     raise
             if not verified:
-                self._paired_bindings.pop(chat, None)
+                cached = None
                 if used_cached_pair:
                     binding = self.gateway.resolve_telegram_sender(self.bot_id, chat)
                     if not binding:
-                        return None, None
+                        return {"binding": None, "cached": cached}
                     if not self.gateway.verify_telegram_binding(binding):
-                        return None, None
-                    self._paired_bindings[chat] = binding
+                        return {"binding": None, "cached": cached}
+                    cached = binding
                 else:
-                    return None, None
+                    return {"binding": None, "cached": cached}
         except GatewayRequestError as exc:
             if exc.code == self.host_type.upper() + "_BINDING_UNAVAILABLE":
-                self._paired_bindings.pop(chat, None)
-                return None, None
-            raise TelegramUnavailable(
-                "Central Telegram identity temporarily unavailable"
-            ) from None
-        if self.sender_subject is not None and binding.get("user_subject") != self.sender_subject(chat):
+                return {"binding": None, "cached": None}
+            return {"binding": None, "cached": cached, "unavailable": True}
+        if snapshot["subject"] is not None and binding.get("user_subject") != snapshot["subject"]:
+            return {"binding": None, "cached": None}
+        return {"binding": binding, "cached": cached}
+
+    def _accept_binding(self, snapshot, result):
+        """Consume this check once, rejecting changed local inputs before use."""
+        if self._binding_snapshot(snapshot["chat"]) != snapshot:
+            return None, None
+        if not snapshot["permitted"]:
+            return None, None
+        chat, cached = snapshot["chat"], result["cached"]
+        if cached is None:
             self._paired_bindings.pop(chat, None)
+        else:
+            self._paired_bindings[chat] = deepcopy(cached)
+        if result.get("unavailable"):
+            raise TelegramUnavailable("Central Telegram identity temporarily unavailable")
+        binding = result["binding"]
+        if not binding:
             return None, None
         digest = hashlib.sha256(
             json.dumps(
@@ -336,6 +365,10 @@ class TelegramPilot:
             ).encode()
         ).hexdigest()
         return binding, digest
+
+    def _binding(self, chat):
+        snapshot = self._binding_snapshot(chat)
+        return self._accept_binding(snapshot, self._read_binding(snapshot))
 
     def _key(self, chat, message):
         return f"tg:{self.bot_id}:{chat}:{message}"
@@ -408,13 +441,13 @@ class TelegramPilot:
                     self._state(chat_id,message_id,"enrollment_unknown")
                     return
                 if confirmed:
-                    self._mirror_peers_at = 0.0
+                    self._invalidate_mirror_peers()
                     self._send(chat_id,message_id,"身份已确认，请回到原工作台页面完成账号设置。")
                 else:
                     self._state(chat_id,message_id,"enrollment_denied")
             return
         if self.allow_pairing and (match:=re.fullmatch(r"/start ([A-Za-z0-9_-]{32})",msg["text"])):
-            self._mirror_peers_at = 0.0
+            self._invalidate_mirror_peers()
             self._pair(chat_id,message_id,match[1])
             return
         binding, digest = self._binding(chat_id)
@@ -760,7 +793,28 @@ class TelegramPilot:
             self.terminal.flush_deferred()
         self.timeline.advance()
 
+    def _invalidate_mirror_peers(self):
+        self._mirror_peers_at = 0.0
+        self._mirror_peers_cache = []
+        self.next_notifications = 0.0
+        if self.terminal and self.terminal.idle is not None:
+            self.terminal.idle.invalidate_discovery()
+
     def _discover_mirror_peers(self) -> list[int]:
+        if self.terminal and self.terminal.idle is not None:
+            try:
+                peers = self.terminal.idle.discover()
+            except GatewayRequestError:
+                return list(self._mirror_peers_cache)
+            if peers is None:
+                return list(self._mirror_peers_cache)
+            discovered = []
+            for sender in peers.get("senderIds", []):
+                if isinstance(sender, str) and re.fullmatch(r"[1-9][0-9]{0,15}", sender) and numeric(int(sender)):
+                    discovered.append(int(sender))
+            self._mirror_peers_cache = discovered
+            self._mirror_peers_at = time.monotonic()
+            return list(discovered)
         now = time.monotonic()
         if self._mirror_peers_at > 0.0 and (now - self._mirror_peers_at) < self._mirror_peers_interval:
             return list(self._mirror_peers_cache)
@@ -776,12 +830,70 @@ class TelegramPilot:
             pass
         return list(self._mirror_peers_cache)
 
-    def poll_once(self):
-        # A completed permit/receipt must not wait behind another long poll.
+    def _drain_deliveries(self):
         self.legacy_steps.drain()
         if self.terminal:
             self.terminal.flush_deferred()
             self.terminal.drain_polls()
+
+    def _poll_notifications(self):
+        due = time.monotonic() >= self.next_notifications
+        if self.terminal and (due
+                              or self.terminal.idle is not None and self.terminal.idle.ready()):
+            active_now = bool(self.db.execute(
+                "SELECT 1 FROM messages WHERE bot=? AND state IN ('accepting','working') LIMIT 1",
+                (self.bot_id,)).fetchone())
+            if due:
+                self.next_notifications = time.monotonic() + (0.4 if active_now else 0.5)
+            rows = self.db.execute("SELECT DISTINCT chat FROM messages WHERE bot=? AND run_id IS NOT NULL", (self.bot_id,))
+            recipients = {row["chat"] for row in rows.fetchall()}
+            previous_peers = set(self._mirror_peers_cache)
+            peers = self._discover_mirror_peers()
+            new_peers = set(peers) - previous_peers
+            recipients.update(peers)
+            sorted_recipients = sorted(recipients)
+            use_long_poll = (not active_now and len(sorted_recipients) == 1
+                             and isinstance(self.gateway, NanoBotGatewayClient))
+            for chat in sorted_recipients:
+                if chat in self.terminal.pending_polls:
+                    continue
+                # A completion wakeup advances its existing check; it must not
+                # start another ordinary poll for every already-known peer.
+                if (self.terminal.idle is not None and not due and chat not in new_peers
+                        and ("poll", chat) not in self.terminal.idle.checks):
+                    continue
+                try:
+                    checked = (self.terminal.idle.binding(("poll", chat), chat)
+                               if self.terminal.idle is not None else self._binding(chat))
+                    if checked is None:
+                        continue
+                    route, digest = checked
+                except (TelegramUnavailable, GatewayRequestError):
+                    continue
+                if not route:
+                    continue
+                try:
+                    self.terminal.schedule_poll(chat, route, digest, wait_seconds=1 if use_long_poll else 0)
+                except (TelegramUnavailable, GatewayRequestError):
+                    pass
+                if self.host_type == "pi" and time.monotonic() >= self.next_workspace_images:
+                    from .pi_workspace_images import poll_steps
+                    self.next_workspace_images = time.monotonic() + 2
+                    try:
+                        self.legacy_steps.submit(("images", chat), poll_steps(self, chat, dict(route), digest))
+                    except (TelegramUnavailable, GatewayRequestError):
+                        pass
+
+    def _channel_turn(self):
+        # Each bounded incoming update gives completed work and idle discovery a
+        # turn. Network wakeups cannot interrupt a synchronous ingest, but a
+        # full getUpdates page cannot postpone them until all 100 updates finish.
+        self._drain_deliveries()
+        self._poll_notifications()
+        self._drain_deliveries()
+
+    def poll_once(self):
+        self._channel_turn()
         if self.host_type == "pi":
             from .pi_workspace_images import recovery_steps
             self.legacy_steps.submit(("image-receipts", self.bot_id), recovery_steps(self))
@@ -825,6 +937,8 @@ class TelegramPilot:
                 # batch may still finish; durable message keys handle their replay.
                 can_advance = False
                 continue
+            finally:
+                self._channel_turn()
             if not can_advance:
                 continue
             offset = number + 1
@@ -835,47 +949,7 @@ class TelegramPilot:
                 )
         self.reconcile()
         self.media_projection.drain()
-        if self.terminal and time.monotonic() >= self.next_notifications:
-            active_now = bool(
-                self.db.execute(
-                    "SELECT 1 FROM messages WHERE bot=? AND state IN ('accepting','working') LIMIT 1",
-                    (self.bot_id,),
-                ).fetchone()
-            )
-            self.next_notifications = time.monotonic() + (0.4 if active_now else 0.5)
-            rows = self.db.execute("SELECT DISTINCT chat FROM messages WHERE bot=? AND run_id IS NOT NULL", (self.bot_id,))
-            recipients = {row["chat"] for row in rows.fetchall()}
-            recipients.update(self._discover_mirror_peers())
-            sorted_recipients = sorted(recipients)
-            use_long_poll = (
-                not active_now
-                and len(sorted_recipients) == 1
-                and isinstance(self.gateway, NanoBotGatewayClient)
-            )
-            for chat in sorted_recipients:
-                if chat in self.terminal.pending_polls:
-                    continue
-                try:
-                    route, digest = self._binding(chat)
-                except (TelegramUnavailable, GatewayRequestError):
-                    continue
-                if not route:
-                    continue
-                try:
-                    self.terminal.schedule_poll(chat, route, digest, wait_seconds=1 if use_long_poll else 0)
-                except (TelegramUnavailable, GatewayRequestError):
-                    pass
-                if self.host_type == "pi" and time.monotonic() >= self.next_workspace_images:
-                    from .pi_workspace_images import poll_steps
-                    self.next_workspace_images = time.monotonic() + 2
-                    try:
-                        self.legacy_steps.submit(("images", chat), poll_steps(self, chat, dict(route), digest))
-                    except (TelegramUnavailable, GatewayRequestError):
-                        pass
-        if self.terminal:
-            self.terminal.drain_polls()
-            self.terminal.flush_deferred()
-        self.legacy_steps.drain()
+        self._channel_turn()
         self.diagnostics.flush()
 
 

@@ -80,9 +80,10 @@ def test_failure_attempt_is_retained_after_later_success_without_body_or_destina
     terminal.workspace_queries.claim(501, binding, "digest", gateway.event)
     drain(terminal)
     rows = pilot.db.execute("SELECT * FROM telegram_delivery_stages ORDER BY sequence").fetchall()
-    assert [(r["attempt"], r["stage"], r["reason"]) for r in rows][:2] == [
+    delivery_rows = [r for r in rows if r["stage"] in {"issue", "begin", "send", "ack"}]
+    assert [(r["attempt"], r["stage"], r["reason"]) for r in delivery_rows][:2] == [
         (1, "issue", "transport_unavailable"), (2, "issue", "ok")]
-    assert rows[-1]["stage"] == "ack" and len(pilot.sent) == 1
+    assert delivery_rows[-1]["stage"] == "ack" and len(pilot.sent) == 1
     content = json.dumps([dict(r) for r in rows])
     assert not any(value in content for value in ("sensitive", "Bearer", "https:", "first", PAIR))
     assert not {"chat", "bot", "binding", "text", "url"}.intersection(rows[0].keys())

@@ -3,16 +3,18 @@
 import sqlite3
 
 from tests.test_workspace_skill_trial import PROPOSAL
+from tests.support.nanobot_probe_release import adapter_version
 
 
 def seed(fixture):
     service = fixture.service
     a = fixture.subjects["a"]
+    version = adapter_version()
     with sqlite3.connect(service.db_path) as db:
         db.execute("""INSERT OR IGNORE INTO agent_host_compatibility VALUES
-            ('nanobot','0.3.4','L3','isolated-candidate-conformance','isolated-fixture',CURRENT_TIMESTAMP)""")
+            ('nanobot',?,'L3','isolated-candidate-conformance','isolated-fixture',CURRENT_TIMESTAMP)""", (version,))
         level = db.execute("""SELECT accepted_level FROM agent_host_compatibility
-            WHERE implementation_name='nanobot' AND implementation_version='0.3.4'""").fetchone()
+            WHERE implementation_name='nanobot' AND implementation_version=?""", (version,)).fetchone()
         assert level and level[0] == "L3"
     service.tasks.ensure_endpoint(
         user_subject=a,

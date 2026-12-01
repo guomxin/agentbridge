@@ -528,6 +528,8 @@ class TerminalMessages:
         wake = getattr(pilot, "wake", None)
         self.claim_executor = ChannelExecutor(wake.set if wake is not None else None)
         self.pending_polls = {}
+        from .channel_idle import ChannelIdle
+        self.idle = ChannelIdle(pilot) if hasattr(pilot, "_binding_snapshot") else None
         from .channel_steps import ChannelSteps
         self.steps = getattr(pilot, "legacy_steps", None) or ChannelSteps(pilot)
         self.async_io = hasattr(pilot, "control_executor")
@@ -759,22 +761,29 @@ class TerminalMessages:
         # The network worker owns no SQLite connection and no sending API.
         ready = [(chat, item) for chat, item in self.pending_polls.items() if item[2].done()][:8]
         for chat, (original, digest, future) in ready:
-            del self.pending_polls[chat]
             key = diagnostics.message_key(self.pilot.bot_id, chat, 0)
             try:
                 reply = future.result()
-                current, proof = self.pilot._binding(chat)
+                checked = (self.idle.binding(("claimed", chat), chat) if self.idle is not None
+                           else self.pilot._binding(chat))
+                if checked is None:
+                    continue
+                del self.pending_polls[chat]
+                current, proof = checked
                 if current != original or proof != digest:
                     diagnostics.record(key, 0, "claim", future.channel_timing, "binding_changed")
                     continue
                 self._consume(chat, original, digest, reply)
             except (GatewayRequestError, TelegramUnavailable):
+                self.pending_polls.pop(chat, None)
                 diagnostics.record(key, 0, "claim", future.channel_timing, "transport_unavailable")
             else:
                 diagnostics.record(key, 0, "claim", future.channel_timing)
         diagnostics.flush()
 
     def close(self):
+        if self.idle is not None:
+            self.idle.close()
         self.claim_executor.shutdown()
         self.steps.close()
         self.workspace_queries.close()

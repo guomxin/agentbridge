@@ -7,6 +7,7 @@ from time import monotonic
 def settle(channel, *, reconcile=True, timeout=5):
     deadline = monotonic() + timeout
     for _ in range(30):
+        channel._channel_turn()
         if reconcile:
             channel.reconcile()
         else:
@@ -29,6 +30,11 @@ def settle(channel, *, reconcile=True, timeout=5):
             pending.extend(item[2] for item in channel.terminal.workspace_queries.pending.values())
             if channel.terminal.workspace_results:
                 pending.extend(item[2] for item in channel.terminal.workspace_results.pending.values())
+            idle = channel.terminal.idle
+            if idle is not None:
+                pending.extend(item[1] for item in idle.checks.values())
+                if idle.peers is not None:
+                    pending.append(idle.peers)
         if not pending:
             return
         assert not wait(pending, timeout=max(0, deadline - monotonic())).not_done, "Synthetic channel did not finish its network requests"

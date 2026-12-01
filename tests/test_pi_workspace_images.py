@@ -225,6 +225,8 @@ def test_pi_polls_text_before_images_and_an_unavailable_text_queue_does_not_star
     monkeypatch.setattr(pi_workspace_images, "poll_steps", poll_images)
     try:
         pilot.poll_once()
+        from tests.support.channel_idle import settle
+        settle(pilot, reconcile=False)
         text, images = observed
         assert (text[0], images[0]) == ("text", "images")
         assert text[1:] == images[1:]

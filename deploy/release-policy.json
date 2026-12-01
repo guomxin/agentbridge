@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "6cb3b3caa71b"
+    "1eeeb8e27ddd"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "The central database schema is unchanged. Existing runs, interaction decisions, leases and delivery receipts retain their formats. NanoBot and Pi add optional host-local delivery timing records. The predecessor ignores the additional local table and continues from the same deduplication keys and receipts."
+  "reason": "The central schema is unchanged. Fresh paired Telegram destinations use the reviewed host identity. Existing endpoint ownership, original delivery attempts, one-use permits and Bot receipts retain their formats. Historical unknown sends are not replayed."
 }

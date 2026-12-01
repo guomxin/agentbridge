@@ -22,6 +22,7 @@ from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
 from agentbridge.workspace.server import create_workspace_http_server, validate_workspace_server_config
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_mcp_fixture import NanoBotMcpFixture, private_file
+from tests.support.nanobot_probe_release import adapter_version
 from tests.test_workspace import FakeGateway, PASSWORD, _create_account
 
 
@@ -118,7 +119,7 @@ def main():
         private_file(route_file, json.dumps({"routes":{alias:{
             "url":f"http://127.0.0.1:{host_port}", "instanceId":alias, "tokenFile":str(root/"service.token"),
             **({"telegram":{"botId":"8001","username":"fixture_bot"}} if args.b4 else {}),
-            "adapterVersion":"0.3.0" if args.b4 else "0.2.0" if credential_fixture else "0.1.0", "subjects":{subject: "cred-"+label for label,subject in mcp.subjects.items()}
+            "adapterVersion":adapter_version() if args.b4 else "0.2.0" if credential_fixture else "0.1.0", "subjects":{subject: "cred-"+label for label,subject in mcp.subjects.items()}
         }}}).encode())
     os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"] = str(route_file)
     gateway = FakeGateway()

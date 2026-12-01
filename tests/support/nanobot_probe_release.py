@@ -8,9 +8,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV = "AGENTBRIDGE_NANOBOT_PROBE_RELEASE"
+
+
+def adapter_version():
+    """Use the same candidate project version as the fixed adapter artifact."""
+    project = ROOT / "integrations/nanobot-agentbridge/pyproject.toml"
+    return tomllib.loads(project.read_text())["project"]["version"]
 
 
 def digest(path):
