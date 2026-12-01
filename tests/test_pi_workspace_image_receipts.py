@@ -47,10 +47,18 @@ def receipt_host(pi, paired, tmp_path, monkeypatch):
 
     @asynccontextmanager
     async def checkout(original, *, lane):
-        assert original is record and lane == 'workspace-media'
+        assert original is record
+
+        async def call_in_lane(name, args, **kwargs):
+            assert lane == {
+                'claim': 'delivery-issue-card',
+                'read': 'delivery-issue-card',
+                'begin': 'delivery-permit',
+            }[args['action']]
+            return await call_tool(name, args, **kwargs)
 
         async def check_identity():
-            return SimpleNamespace(level=host.level, meta={}, session=SimpleNamespace(call_tool=call_tool))
+            return SimpleNamespace(level=host.level, meta={}, session=SimpleNamespace(call_tool=call_in_lane))
 
         yield check_identity
 

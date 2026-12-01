@@ -156,10 +156,16 @@ def test_tg_claim_rechecks_after_wait_on_same_transport(commands, channel_grant,
     asyncio.run(check())
 
 
-@pytest.mark.parametrize(("host_name", "mode", "directory_calls"), [
-    ("pi", "prepare_command", 0), ("pi", "durable_plan", 1), ("pi", "ordinary", 1), ("nanobot", "prepare_command", 1),
+@pytest.mark.parametrize("host_name", ["pi", "nanobot"])
+@pytest.mark.parametrize(("mode", "directory_calls", "has_contract", "listed"), [
+    ("prepare_command", 0, True, True),
+    ("durable_plan", 1, True, True),
+    ("ordinary", 1, True, True),
+    ("durable_plan", 1, False, True),
+    ("ordinary", 1, True, False),
 ])
-def test_only_fixed_pi_sidecar_omits_explicit_model_catalog(tmp_path, monkeypatch, host_name, mode, directory_calls):
+def test_only_fixed_sidecar_omits_explicit_model_catalog(tmp_path, monkeypatch, host_name, mode,
+                                                       directory_calls, has_contract, listed):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/reference-host"))
     from reference_host import bound_coordinator as sidecar
     from reference_host.task_driver import ReferenceTaskDriver
@@ -168,13 +174,19 @@ def test_only_fixed_pi_sidecar_omits_explicit_model_catalog(tmp_path, monkeypatc
     current = {"identity": {"userSubject": "first"}, "host": {"acceptedLevel": "L3"},
                "controlledPrepares": {"synthetic_prepare": {"prepareCapability": "demo.prepare", "commitCapability": "demo.commit"}},
                "agentToolAccess": {"allowedToolNames": ["synthetic_prepare"]}}
+    if not has_contract:
+        current["controlledPrepares"] = {}
     mcp = SimpleNamespace(call_tool=AsyncMock(side_effect=[result({"negotiation": {"acceptedLevel": "L3"}}), result(current)]),
-                          list_tools=AsyncMock(return_value=[{"name": "synthetic_prepare"}]))
+                          list_tools=AsyncMock(return_value=[{"name": "synthetic_prepare"}] if listed else []))
     monkeypatch.setattr(ReferenceTaskDriver, "client", lambda *_: mcp)
     class CheckedProfile(Exception):
         pass
     def stop_at_pin(journal, req, capability):
         assert capability == (None if mode == "prepare_command" else "demo.prepare")
+        if mode == "prepare_command":
+            # The opaque command resolves its capability centrally. Its original
+            # identity profile is still loaded; no model tool is delegated here.
+            assert req["tool"] == "agentbridge_host_task_prepare" and req["expectedCommit"] == ""
         raise CheckedProfile
     monkeypatch.setattr(sidecar, "pin_run", stop_at_pin)
     request = {"mode": mode, "tool": "synthetic_prepare", "endpointKey": "workspace:pi-test:first", "endpoint": "ep",
@@ -182,7 +194,7 @@ def test_only_fixed_pi_sidecar_omits_explicit_model_catalog(tmp_path, monkeypatc
                "task": {"conversationRef": "conv", "endpointId": "ep", "hostRunId": "run"},
                "tokenFile": str(tmp_path / "test-token"), "mcpUrl": "http://127.0.0.1/mcp"}
     implementation = sidecar.PI_IMPLEMENTATION if host_name == "pi" else sidecar.IMPLEMENTATION
-    with pytest.raises(CheckedProfile):
+    with pytest.raises(CheckedProfile if has_contract and listed else PermissionError):
         asyncio.run(sidecar.run_locked(request, implementation))
     assert [call.args[0] for call in mcp.call_tool.await_args_list] == ["agentbridge_server_profile", "agentbridge_host_identity_profile"]
     assert mcp.list_tools.await_count == directory_calls

@@ -16,6 +16,7 @@ from uuid import uuid4
 import pytest
 
 from tests.support.nanobot_image_probe import sample_png
+from tests.support.channel_idle import close, settle
 from tests.support.nanobot_telegram_loopback import fixture, update
 from tests.test_nanobot_telegram_media import incoming
 from nanobot_agentbridge.media import MAX_FILE
@@ -49,7 +50,16 @@ def test_caption_file_and_answer_have_independent_original_receipts(tmp_path, mi
         state["updates"] = [incoming(1, caption="仅分析原件😀", document={"file_id":"original", "mime_type":mime, "file_name":name})]
         pilot.poll_once()
         drain_media(pilot)
+        # Media completion does not drive the independent history continuation.
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["仅分析原件😀", "合成结果 alpha"]
+        assert pilot._record(501, 1)["state"] == "delivered"
+        assert [tuple(row) for row in pilot.db.execute(
+            "SELECT role,status FROM telegram_projection_outcomes ORDER BY role"
+        )] == [("assistant", "acknowledged"), ("user", "acknowledged")]
+        assert [tuple(row) for row in pilot.db.execute(
+            "SELECT part,receipt FROM telegram_reply_parts"
+        )] == [(0, 701)]
         receipt, = state["media_receipts"].values()
         assert receipt["sha256"] == hashlib.sha256(data).hexdigest() and receipt["fileName"] == name
         assert receipt["receivedAt"] == datetime.fromtimestamp(state["updates"][0]["message"]["date"], timezone.utc).isoformat()
@@ -57,7 +67,7 @@ def test_caption_file_and_answer_have_independent_original_receipts(tmp_path, mi
         assert row["state"] == "acknowledged" and row["content"] is None
         pilot.ingest(state["updates"][0])
         assert len(state["downloads"]) == len(state["admissions"]) == len(state["media_receipts"]) == 1
-        pilot.db.close()
+        close(pilot)
 
 
 @pytest.mark.parametrize("kind", ["unsupported", "too_large", "unreadable", "expired"])
