@@ -6,6 +6,8 @@ import json
 import re
 import time
 
+from .channel_steps import Request, run_sync
+
 
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 BINDING_FIELDS = {'user_subject', 'endpoint_id', 'endpoint_key', 'session_key', 'credential_ref'}
@@ -23,7 +25,7 @@ def initialize(db):
                 db.execute(f'ALTER TABLE pi_workspace_image_receipts ADD COLUMN {name} {definition}')
 
 
-def _acknowledge(pilot, row):
+def _acknowledge_steps(pilot, row):
     binding = json.loads(row['binding_json'])
     digest = hashlib.sha256(json.dumps([pilot.instance,pilot.bot_id,row['chat'],binding],
         sort_keys=True,ensure_ascii=False).encode()).hexdigest()
@@ -34,15 +36,19 @@ def _acknowledge(pilot, row):
     with pilot.db:
         pilot.db.execute('UPDATE pi_workspace_image_receipts SET next_ack=? WHERE delivery=?',
                          (time.time()+5,row['delivery']))
-    reply = pilot.gateway._request('telegram-workspace-media', {'binding':binding, 'action':'ack',
+    reply = yield Request('telegram-workspace-media', {'binding':binding, 'action':'ack',
         'delivery_id':row['delivery'], 'attempt':row['attempt'], 'pairingRef':row['pairing_ref'],
-        **({'receipt':row['receipt']} if row['receipt'] is not None else {})}, timeout=8)
+        **({'receipt':row['receipt']} if row['receipt'] is not None else {})}, timeout=8, stage='ack')
     if reply.get('recorded') is True:
         with pilot.db:
             pilot.db.execute('UPDATE pi_workspace_image_receipts SET acknowledged=1 WHERE delivery=?', (row['delivery'],))
 
 
 def recover_receipts(pilot):
+    return run_sync(pilot, recovery_steps(pilot))
+
+
+def recovery_steps(pilot):
     """Flush frozen receipts before current pairing lookup; never call the Bot API."""
     if not pilot.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pi_workspace_image_receipts'").fetchone():
         return
@@ -51,28 +57,34 @@ def recover_receipts(pilot):
             WHERE bot=? AND acknowledged=0 AND binding_json IS NOT NULL AND next_ack<=? ORDER BY rowid LIMIT 4''',
             (pilot.bot_id,time.time())).fetchall():
         try:
-            _acknowledge(pilot,row)
+            yield from _acknowledge_steps(pilot,row)
         except (RuntimeError, ValueError):
             continue
 
 
 def poll(pilot, chat, binding, digest):
+    return run_sync(pilot, poll_steps(pilot, chat, binding, digest))
+
+
+def poll_steps(pilot, chat, binding, digest):
     from .telegram import TelegramUnavailable
     from .telegram_files import document_receipt
 
     initialize(pilot.db)
-    recover_receipts(pilot)
+    yield from recovery_steps(pilot)
 
     def request(action, **fields):
-        return pilot.gateway._request(
-            "telegram-workspace-media", {"binding": binding, "action": action, **fields}, timeout=45
-        )
+        return (yield Request(
+            "telegram-workspace-media", {"binding": binding, "action": action, **fields}, timeout=45,
+            lane="slow" if action in {"claim", "read"} else "control",
+            stage={"claim": "claim", "read": "issue", "begin": "begin", "ack": "ack"}[action]
+        ))
 
     def acknowledge(delivery, attempt, receipt):
         row = pilot.db.execute('SELECT * FROM pi_workspace_image_receipts WHERE delivery=?', (delivery,)).fetchone()
         if row['binding_json'] is not None:
-            return _acknowledge(pilot,row)
-        reply = request(
+            return (yield from _acknowledge_steps(pilot,row))
+        reply = yield from request(
             "ack",
             delivery_id=delivery,
             attempt=attempt,
@@ -89,9 +101,9 @@ def poll(pilot, chat, binding, digest):
         WHERE bot=? AND chat=? AND binding=? AND acknowledged=0 AND binding_json IS NULL ORDER BY rowid LIMIT 4""",
         (pilot.bot_id, chat, digest),
     ).fetchall():
-        acknowledge(saved["delivery"], saved["attempt"], saved["receipt"])
+        yield from acknowledge(saved["delivery"], saved["attempt"], saved["receipt"])
     for _ in range(4):
-        claim = request("claim")
+        claim = yield from request("claim")
         if claim.get("available") is not True:
             return
         delivery, attempt, ordinal = (claim.get(k) for k in ("deliveryId", "attempt", "ordinal"))
@@ -104,7 +116,7 @@ def poll(pilot, chat, binding, digest):
         ):
             return
         target = dict(delivery_id=delivery, attempt=attempt)
-        image = request("read", **target)
+        image = yield from request("read", **target)
         mime, size = image.get("contentType"), image.get("byteSize")
         if (
             image.get("available") is not True
@@ -121,7 +133,8 @@ def poll(pilot, chat, binding, digest):
             return
         if (
             pilot._binding(chat) != (binding, digest)
-            or request("begin", **target).get("available") is not True
+            or (yield from request("begin", **target)).get("available") is not True
+            or pilot._binding(chat) != (binding, digest)
         ):
             return
         with pilot.db:
@@ -153,4 +166,4 @@ def poll(pilot, chat, binding, digest):
             pilot.db.execute(
                 "UPDATE pi_workspace_image_receipts SET receipt=? WHERE delivery=?", (receipt, delivery)
             )
-        acknowledge(delivery, attempt, receipt)
+        yield from acknowledge(delivery, attempt, receipt)

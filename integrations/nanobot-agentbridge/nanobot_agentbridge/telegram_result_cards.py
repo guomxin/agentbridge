@@ -4,6 +4,7 @@ from datetime import datetime
 import time
 
 from agentbridge.workspace.gateway import GatewayRequestError
+from .channel_work import ChannelExecutor
 
 
 class PiResultCards:
@@ -15,6 +16,9 @@ class PiResultCards:
     def __init__(self, pilot):
         self.pilot = pilot
         self.db = pilot.db
+        wake = getattr(pilot, "wake", None)
+        self.executor = getattr(pilot, "control_executor", None) or ChannelExecutor(wake.set if wake is not None else None)
+        self.pending = None
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS pi_result_card_requests(
                 bot INTEGER NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
@@ -34,7 +38,7 @@ class PiResultCards:
                 (self.pilot.bot_id, chat, message, run_id, digest, now, now + self.WINDOW),
             )
 
-    def flush_one(self):
+    def _take(self):
         now = time.time()
         # A crash after claiming the last attempt also consumes that attempt.
         with self.db:
@@ -62,31 +66,82 @@ class PiResultCards:
                 WHERE bot=? AND chat=? AND message=?""",
                 (now + delay, *key),
             )
-        from .telegram import TelegramUnavailable
+        return row, key, delay
 
-        last_error = None
-        try:
-            state = self._deliver(row, key)
-        except GatewayRequestError as error:
-            if error.code in {
-                "GATEWAY_CONNECTION_FAILED",
-                "GATEWAY_CONNECTION_CLOSED",
-                "GATEWAY_RESPONSE_INVALID",
-            }:
-                state, last_error = "pending", error.code
-            else:
-                state, last_error = "unavailable", "HOST_REJECTED"
-        except TelegramUnavailable:
-            # Binding verification failed before entering the Bot send boundary.
-            state, last_error = "pending", "BINDING_CHECK_UNAVAILABLE"
+    def _finish(self, key, delay, state, error=None):
         with self.db:
             self.db.execute(
                 """UPDATE pi_result_card_requests SET state=?,last_error=?,next_attempt=?
                 WHERE bot=? AND chat=? AND message=?""",
-                (state, last_error, time.time() + delay, *key),
+                (state, error, time.time() + delay, *key),
             )
 
-    def _deliver(self, row, key):
+    @staticmethod
+    def _failure(error):
+        if isinstance(error, GatewayRequestError):
+            if error.code in {"GATEWAY_CONNECTION_FAILED", "GATEWAY_CONNECTION_CLOSED",
+                              "GATEWAY_RESPONSE_INVALID", "CHANNEL_QUEUE_FULL"}:
+                return "pending", error.code
+            return "unavailable", "HOST_REJECTED"
+        return "pending", "BINDING_CHECK_UNAVAILABLE"
+
+    def flush_one(self):
+        """Synchronous single-item entry retained for isolated contract probes."""
+        selected = self._take()
+        if not selected:
+            return
+        row, key, delay = selected
+        from .telegram import TelegramUnavailable
+        try:
+            state = self._deliver(row, key)
+        except (GatewayRequestError, TelegramUnavailable) as error:
+            self._finish(key, delay, *self._failure(error))
+        else:
+            self._finish(key, delay, state)
+
+    def advance(self):
+        """Only result-view HTTP waits leave the sole sender thread."""
+        from .telegram import TelegramUnavailable
+        if self.pending is not None:
+            row, key, delay, binding, digest, future = self.pending
+            if not future.done():
+                return
+            self.pending = None
+            try:
+                result = future.result()
+                current = self._context(row, key)
+                state = current if isinstance(current, str) else (
+                    self._issued(row, key, binding, digest, result) if current == (binding, digest) else "binding_changed")
+            except (GatewayRequestError, TelegramUnavailable) as error:
+                self._finish(key, delay, *self._failure(error))
+                reason = "transport_unavailable"
+            else:
+                self._finish(key, delay, state)
+                reason = "ok" if state == "handled" else "unavailable"
+            self.pilot.diagnostics.record(row["run_id"], row["attempts"] + 1, "issue", future.channel_timing, reason)
+            return
+        selected = self._take()
+        if not selected:
+            return
+        row, key, delay = selected
+        try:
+            context = self._context(row, key)
+        except (GatewayRequestError, TelegramUnavailable) as error:
+            self._finish(key, delay, *self._failure(error))
+            return
+        if isinstance(context, str):
+            self._finish(key, delay, context)
+            return
+        binding, digest = context
+        request = {"idempotency_key": self.pilot._key(key[1], key[2])}
+        future = self.executor.submit(self.pilot.gateway.result_view, request, dict(binding), row["run_id"],
+                                      lane="slow", endpoint=binding.get("endpoint_id"))
+        self.pending = row, key, delay, dict(binding), digest, future
+
+    def close(self):
+        self.executor.shutdown()
+
+    def _context(self, row, key):
         bot, chat, message = key
         original = self.pilot._record(chat, message)
         if (
@@ -107,8 +162,20 @@ class PiResultCards:
         binding, digest = self.pilot._binding(chat)
         if not binding or digest != row["binding_hash"]:
             return "binding_changed"
+        return binding, digest
+
+    def _deliver(self, row, key):
+        context = self._context(row, key)
+        if isinstance(context, str):
+            return context
+        binding, digest = context
+        _, chat, message = key
         request = {"idempotency_key": self.pilot._key(chat, message)}
         result = self.pilot.gateway.result_view(request, binding, row["run_id"])
+        return self._issued(row, key, binding, digest, result)
+
+    def _issued(self, row, key, binding, digest, result):
+        _, chat, message = key
         view = result.get("resultView") if result.get("available") else None
         if (
             not isinstance(view, dict)

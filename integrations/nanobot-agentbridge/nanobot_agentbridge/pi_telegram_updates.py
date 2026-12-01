@@ -4,12 +4,13 @@ import time
 
 
 class PiUpdateReader:
-    def __init__(self, fetch, *, interrupt=None):
+    def __init__(self, fetch, *, interrupt=None, wake=None):
         self.fetch = fetch
         self.interrupt = interrupt
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pi-get-updates")
         self.pending = None
         self.retry_at = 0.0
+        self.wake = wake
 
     def poll(self, **query):
         from .telegram import TelegramUnavailable
@@ -17,6 +18,8 @@ class PiUpdateReader:
         if self.pending is None:
             if time.monotonic() >= self.retry_at:
                 self.pending = self.executor.submit(self.fetch, **query)
+                if self.wake:
+                    self.pending.add_done_callback(lambda _: self.wake())
             return []
         if not self.pending.done():
             return []

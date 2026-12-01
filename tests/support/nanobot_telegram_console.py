@@ -8,6 +8,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from tests.support.channel_idle import close
 
 from aiohttp import web
 
@@ -268,7 +269,7 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
                         results["check"] = await dispatch(recheck, uid)
                     elif command == "restart":
                         nonlocal pilot
-                        await dispatch(pilot.db.close)
+                        await dispatch(close, pilot)
                         pilot = await dispatch(create)
                         await dispatch(pilot.verify)
                     else:
@@ -298,4 +299,4 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
             polling.cancel()
             for runner in runners:
                 await runner.cleanup()
-            await dispatch(pilot.db.close)
+            await dispatch(close, pilot)

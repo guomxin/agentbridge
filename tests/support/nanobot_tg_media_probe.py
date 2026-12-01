@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from tests.support.channel_idle import close
 
 from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
 from tests.support.card_material_acceptance import text_pdf
@@ -132,7 +133,7 @@ def run(python):
                 assert len(state["downloads"]) == 5
                 assert not list((home / "b4host/state").rglob("image-run-*"))
             finally:
-                pilot.db.close()
+                close(pilot)
         return {
             "telegramDownloads": 5,
             "sdkImageDigests": 3,

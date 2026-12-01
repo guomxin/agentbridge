@@ -5,6 +5,7 @@ import pytest
 from agentbridge.core.chat_mirror import public_mirror_text
 from tests.support.nanobot_telegram_loopback import fixture as transport, update
 from tests.support.nanobot_telegram_setup import INSTANCE
+from tests.support.channel_idle import settle, close
 from tests.test_nanobot_telegram_pairing import pair_fixture
 
 
@@ -13,20 +14,22 @@ def test_confirmed_turn_retries_only_its_history_after_restart(tmp_path):
         pilot = create()
         state.update(updates=[update(10, text="首轮合成问答")], lost_timeline=True, lost_accept=True)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["首轮合成问答"]
         assert len(state["admissions"]) == len(state["deliveries"]) == 1
-        pilot.db.close()
+        close(pilot)
 
         pilot = create()
         state.update(updates=[update(11, text="首轮合成问答")], lost_timeline=False)
         with pilot.db:
             pilot.db.execute("UPDATE telegram_chat_projection SET next_attempt=0")
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["首轮合成问答", "合成结果 alpha"]
         assert list(key[-1] for key in state["timeline"]) == ["user", "assistant"]
         assert not pilot.db.execute("SELECT 1 FROM telegram_chat_projection").fetchone()
         assert len(state["admissions"]) == len(state["deliveries"]) == 1
-        pilot.db.close()
+        close(pilot)
 
 
 def test_unknown_send_keeps_host_answer_but_commands_are_not_chat_answers(tmp_path):
@@ -34,24 +37,29 @@ def test_unknown_send_keeps_host_answer_but_commands_are_not_chat_answers(tmp_pa
         pilot = create()
         state.update(lost_delivery=True, updates=[update(1), update(2, 502, text="/start")])
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["查询我的待办", "合成结果 alpha"]
         state.update(lost_delivery=False, updates=[update(3), update(4, 502, text="/start")])
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(state["deliveries"]) == 2 and len(state["admissions"]) == 1
         assert len(state["timeline"]) == 2
-        pilot.db.close()
+        close(pilot)
 
 
-def test_revocation_before_projection_discards_original_pending_copy(tmp_path):
+def test_revocation_before_projection_discards_original_pending_copy(tmp_path, monkeypatch):
     with transport(tmp_path) as (state, _, create):
         pilot = create()
         state.update(pending=True, updates=[update(1)])
-        pilot.ingest(state["updates"][0])
+        # Hold the newly eager publication before its network boundary.
+        with monkeypatch.context() as delay:
+            delay.setattr(pilot.timeline, "advance", lambda: None)
+            pilot.ingest(state["updates"][0])
         state.update(verified=set(), pending=False)
-        pilot.reconcile()
+        settle(pilot)
         assert not state["timeline"] and not state["deliveries"]
         assert not pilot.db.execute("SELECT 1 FROM telegram_chat_projection").fetchone()
-        pilot.db.close()
+        close(pilot)
 
 
 @pytest.mark.parametrize("text", [
@@ -69,10 +77,11 @@ def test_pasted_private_link_never_enters_the_model_or_projection(tmp_path):
         pilot = create()
         state.update(updates=[update(1, text=private)])
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert not state["admissions"] and not state["timeline"]
         assert [row["text"] for row in state["deliveries"]] == ["请在本人工作台的可信界面填写受保护的信息。"]
         assert not pilot.db.execute("SELECT 1 FROM telegram_chat_projection").fetchone()
-        pilot.db.close()
+        close(pilot)
 
 
 def test_length_limit_counts_utf16_and_does_not_forward_private_or_malformed_answers():
@@ -94,11 +103,13 @@ def test_long_original_reply_publishes_independently_of_platform_receipts(tmp_pa
                      lost_delivery_filter=lambda body: lose_second and len(state["deliveries"]) == 2)
         pilot = create()
         pilot.poll_once()
-        pilot.db.close()
+        settle(pilot, reconcile=False)
+        close(pilot)
 
         pilot = create()
         state.update(updates=[update(2)], lost_delivery_filter=lambda _: False)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         texts = [item["text"] for item in state["deliveries"]]
         assert all(len(text.encode("utf-16-le")) <= 8192 for text in texts)
         assert len(state["admissions"]) == 1
@@ -112,7 +123,7 @@ def test_long_original_reply_publishes_independently_of_platform_receipts(tmp_pa
             published = [body for path, body in state["calls"] if path == "/v1/telegram-timeline" and body["role"] == "assistant"]
             assert len(published) == 1 and published[0]["deliveredMessageIds"] == [701, 702, 703, 704]
             assert published[0]["projectionMode"] == "host_result_v2"
-        pilot.db.close()
+        close(pilot)
 
 
 def test_resume_only_unsent_segments_after_identity_service_returns(tmp_path, monkeypatch):
@@ -128,17 +139,19 @@ def test_resume_only_unsent_segments_after_identity_service_returns(tmp_path, mo
             return live_binding(chat)
         monkeypatch.setattr(pilot, "_binding", temporarily_offline)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert pilot._record(501, 9)["state"] == "working"
         assert [d["text"] for d in state["deliveries"]] == ["首" * 2700]
-        pilot.db.close()
+        close(pilot)
         pilot = create()
         with pilot.db:
             pilot.db.execute("UPDATE telegram_chat_projection SET next_attempt=0")
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert [d["text"] for d in state["deliveries"]] == ["首" * 2700, "首" * 1396 + "次段已核对"]
         assert list(state["timeline"].values()) == ["查询我的待办", answer]
         assert len(state["admissions"]) == 1
-        pilot.db.close()
+        close(pilot)
 
 
 def test_central_paired_source_preserves_metadata_and_never_echoes(pair_fixture, tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentbridge.workspace.gateway import GatewayRequestError
+from tests.support.channel_idle import settle, close
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integrations/nanobot-agentbridge"))
 from nanobot_agentbridge import telegram_result_cards
@@ -93,7 +94,7 @@ def setup(tmp_path, monkeypatch):
 
     def start():
         if opened:
-            opened[-1].db.close()
+            close(opened[-1])
         channel = TelegramPilot(
             tmp_path / "bot.sqlite",
             api=bot,
@@ -113,7 +114,7 @@ def setup(tmp_path, monkeypatch):
             "INSERT INTO messages VALUES(8801,501,33,'first',?,'working','original-run',NULL)", (digest,)
         )
     yield channel, start, gateway, bot, bindings, clock
-    opened[-1].db.close()
+    close(opened[-1])
 
 
 def state(channel):
@@ -123,7 +124,7 @@ def state(channel):
 def test_timeout_recovers_after_restart_without_replaying_ordinary_reply(setup):
     channel, start, gateway, bot, _, clock = setup
     gateway.timeout = True
-    channel.reconcile()
+    settle(channel)
     assert (bot.replies, bot.cards, gateway.result_calls, state(channel)) == (1, 0, 1, "pending")
     assert (
         channel.db.execute("SELECT last_error FROM pi_result_card_requests").fetchone()[0]
@@ -131,13 +132,13 @@ def test_timeout_recovers_after_restart_without_replaying_ordinary_reply(setup):
     )
     channel = start()
     gateway.timeout = False
-    channel.reconcile()
+    settle(channel)
     assert gateway.result_calls == 1
     clock.now += 5
-    channel.reconcile()
+    settle(channel)
     assert (bot.replies, bot.cards, gateway.result_calls, state(channel)) == (1, 1, 2, "handled")
     channel = start()
-    channel.reconcile()
+    settle(channel)
     assert gateway.result_calls == 2 and bot.cards == 1
     assert "private-fixture" not in "\n".join(channel.db.iterdump())
 
@@ -154,7 +155,7 @@ def test_intent_survives_power_cut_at_each_boundary(setup, monkeypatch, stop):
     if stop == "before_reply":
         monkeypatch.setattr(channel, "deliver", lose_power)
     if stop == "before_issue":
-        monkeypatch.setattr(channel.result_cards, "flush_one", lose_power)
+        monkeypatch.setattr(channel.result_cards, "advance", lose_power)
     if stop == "after_issue":
         monkeypatch.setattr(channel, "_send_result_view", lose_power)
     if stop == "while_sending":
@@ -168,13 +169,13 @@ def test_intent_survives_power_cut_at_each_boundary(setup, monkeypatch, stop):
 
         monkeypatch.setattr(channel, "_send_result_view", sent_then_lost)
     with pytest.raises(PowerLoss):
-        channel.reconcile()
+        settle(channel)
     assert bot.replies == (0 if stop == "before_reply" else 1)
     channel = start()
     bot.crash = False
     clock.now += 10
-    channel.reconcile()
-    channel.reconcile()
+    settle(channel)
+    settle(channel)
     status = channel.db.execute("SELECT state FROM telegram_card_deliveries").fetchone()[0]
     assert status == ("delivery_unknown" if stop == "while_sending" else "delivered")
     assert (state(channel), bot.cards, bot.replies) == ("handled", 1, 1)
@@ -185,7 +186,7 @@ def test_intent_survives_power_cut_at_each_boundary(setup, monkeypatch, stop):
 def test_closed_requests_never_send_or_repeat_business(setup, cause):
     channel, start, gateway, bot, bindings, clock = setup
     gateway.timeout = True
-    channel.reconcile()
+    settle(channel)
     channel = start()
     gateway.timeout = False
     if cause == "permission":
@@ -200,7 +201,7 @@ def test_closed_requests_never_send_or_repeat_business(setup, cause):
         gateway.timeout = True
     for seconds in (5, 20, 60, 60):
         clock.now += seconds
-        channel.reconcile()
+        settle(channel)
     expected = {
         "permission": "unavailable",
         "binding": "binding_changed",
@@ -226,7 +227,7 @@ def test_binding_revoked_while_original_result_is_being_issued(setup, monkeypatc
         return result
 
     monkeypatch.setattr(gateway, "result_view", revoked_while_issuing)
-    channel.reconcile()
+    settle(channel)
     assert state(channel) == "binding_changed"
     assert channel.db.execute("SELECT COUNT(*) FROM telegram_card_deliveries").fetchone()[0] == 0
     assert bot.cards == 0 and bot.replies == 1

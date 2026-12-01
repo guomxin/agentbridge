@@ -10,6 +10,7 @@ from typing import Callable
 from agentbridge.adapters.base import AdapterBusinessRuleRejected
 from agentbridge.adapters.seeyon_pending_submission import PendingSubmissionTracker
 from agentbridge.adapters.seeyon_pending_verification import VERIFICATION_METHOD, verify_pending_action
+from agentbridge.adapters.timing import stage, timed
 from agentbridge.adapters.seeyon_submit_phases import pump_browser_events
 from agentbridge.browser.read_budget import (
     ReadBudgetExceeded, read_deadline_scope, check_read_deadline, remaining_ms,
@@ -73,6 +74,7 @@ def _readiness(page, target: dict, contract_error: type[Exception]) -> dict:
     return observation
 
 
+@timed("oa.action_readiness")
 def wait_pending_action_ready(page, target: dict, *, contract_error: type[Exception]) -> dict:
     """Wait for OA's business-body callback, not only DOM/material readiness."""
     started = time.monotonic()
@@ -129,8 +131,9 @@ def execute_pending_action(
     # Provision the reader before consuming authorization or dispatching submission.
     with ExitStack() as stack:
         try:
-            reader_context = fork_page()
-            reader = reader_context.__enter__()
+            with stage("oa.verification_reader_start"):
+                reader_context = fork_page()
+                reader = reader_context.__enter__()
             stack.callback(_cleanup, reader_context.__exit__, None, None, None)
             if (reader is worker or getattr(reader, "page", None) is None
                     or reader.page is worker.page):
@@ -149,7 +152,8 @@ def execute_pending_action(
         # Reader provisioning may take time. Re-read the original source and
         # current materials afterwards, immediately before consumption. Never
         # navigate the action page and restart its business-body loader here.
-        revalidate_target()
+        with stage("oa.final_revalidation"):
+            revalidate_target()
         check_read_deadline()
         if _readiness(worker.page, target, contract_error).get("ready") is not True:
             raise PendingActionNotReady("OA 正文在最终核对期间重新加载，尚未提交，授权未消耗。")
@@ -165,16 +169,17 @@ def execute_pending_action(
                 stack.enter_context(scope(reader))
             deadline = time.monotonic() + max(timeout_seconds, 5)
             with read_deadline_scope(deadline, inherit=False):
-                scheduled = worker.page.evaluate(
-                    PENDING_ACTION_SCRIPT,
-                    {
-                        "affair_id": target["affair_id"],
-                        "opinion": opinion,
-                        "attitude_code": attitude_code,
-                        "action_kind": action_kind,
-                        "identity": target,
-                    },
-                )
+                with stage("oa.submit_schedule"):
+                    scheduled = worker.page.evaluate(
+                        PENDING_ACTION_SCRIPT,
+                        {
+                            "affair_id": target["affair_id"],
+                            "opinion": opinion,
+                            "attitude_code": attitude_code,
+                            "action_kind": action_kind,
+                            "identity": target,
+                        },
+                    )
                 if not isinstance(scheduled, dict) or scheduled.get("scheduled") is not True:
                     raise RuntimeError("OA did not acknowledge scheduling the submission")
                 entry = scheduled.get("submit_entry")

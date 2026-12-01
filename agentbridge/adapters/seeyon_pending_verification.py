@@ -9,6 +9,7 @@ The caller owns the independent readback worker and polling/retry policy.
 from __future__ import annotations
 
 from agentbridge.browser.read_budget import read_deadline_scope, check_read_deadline
+from agentbridge.adapters.timing import timed
 
 
 VERIFICATION_METHOD = "complete_pending_absence_and_done_identity"
@@ -36,6 +37,7 @@ def read_pending_done(adapter, readback_worker, target: dict, *, deadline: float
         return result
 
 
+@timed("oa.authoritative_readback")
 def verify_pending_action(
     adapter, readback_worker, target: dict, *, pending_snapshot=None,
     done_snapshot=None, deadline: float | None = None,

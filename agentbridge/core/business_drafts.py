@@ -20,6 +20,7 @@ from time import perf_counter
 from agentbridge.adapters.base import AdapterBusinessRuleRejected, AdapterLoginRequired
 from agentbridge.adapters.taihua import TaihuaDuplicateWorkLog
 from agentbridge.core import business_draft_confirmation
+from agentbridge.adapters.timing import timing_scope as adapter_timing_scope
 from agentbridge.core.business_draft_profiles import BY_PREPARE, BATCH_PREPARES, profile_for_source, meeting_times, review_payload, room_choice
 from agentbridge.core import business_content_drafts
 from agentbridge.core.capability_runtime import CapabilityContext
@@ -805,9 +806,14 @@ class BusinessDraftService:
             state = self.service.session_states.load(source["session_id"])
             if state is None:
                 raise BusinessDraftError("DRAFT_SESSION_REQUIRED", "请先恢复原任务的登录。", status=409)
-            with self.service.runtime_governance.timing(**timing_context, stage="draft.worker_lifecycle"), ExitStack() as worker_stack:
-                worker = worker_stack.enter_context(worker_factory(session, adapter))
-                worker.restore_session_state(state)
+            with self.service.runtime_governance.timing_batch(), self.service.runtime_governance.timing(
+                    **timing_context, stage="draft.worker_lifecycle"), ExitStack() as worker_stack:
+                worker_stack.enter_context(adapter_timing_scope(lambda stage: self.service.runtime_governance.timing(
+                    **timing_context, stage=stage)))
+                worker = worker_stack.enter_context(self.service._observed_worker(
+                    worker_factory, session, adapter, trace_id, source["create_operation_id"]))
+                with self.service.runtime_governance.timing(**timing_context, stage="worker.restore_session"):
+                    worker.restore_session_state(state)
                 scope = getattr(adapter, "capability_scope", None)
                 if callable(scope):
                     worker_stack.enter_context(scope(worker))
@@ -819,7 +825,8 @@ class BusinessDraftService:
                     raise BusinessDraftError("DRAFT_SESSION_CHANGED", "实际登录账号与原任务不一致，请重新登录并预检。", status=409)
                 with self.service.runtime_governance.timing(**timing_context, stage="draft.downstream"):
                     result = read(adapter, worker, session)
-                self.service.session_states.save(source["session_id"], worker.capture_session_state())
+                with self.service.runtime_governance.timing(**timing_context, stage="worker.save_session"):
+                    self.service.session_states.save(source["session_id"], worker.capture_session_state())
                 return result
 
     @contextmanager

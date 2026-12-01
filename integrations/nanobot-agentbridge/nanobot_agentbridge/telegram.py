@@ -192,9 +192,8 @@ class TelegramPilot:
         self.host_type = getattr(gateway, "host_type", "nanobot")
         if self.host_type not in {"nanobot", "pi"} or (self.host_type == "pi" and not callable(sender_subject)):
             raise ValueError("Pi Telegram requires a reviewed private sender")
-        if update_reader is not None and self.host_type != "pi":
-            raise ValueError("Independent update reads require the Pi channel")
         self.update_reader = update_reader
+        self.wake = threading.Event()
         self.sender_subject = sender_subject
         self.bot_username = bot_username
         self.allow_pairing = allow_pairing
@@ -223,12 +222,18 @@ class TelegramPilot:
             UPDATE telegram_card_deliveries SET state='delivery_unknown' WHERE state='sending';
         """)
 
+        from .channel_work import ChannelDiagnostics, ChannelExecutor
+        self.diagnostics = ChannelDiagnostics(self.db)
+        self.control_executor = ChannelExecutor(self.wake.set)
+        from .channel_steps import ChannelSteps
+        self.legacy_steps = ChannelSteps(self)
+
         from .native_card_closures import NativeCardClosures
         self.native_card_closures = NativeCardClosures(self)
-        self.result_cards = None
-        if self.host_type == "pi":
-            from .telegram_result_cards import PiResultCards
-            self.result_cards = PiResultCards(self)
+        from .native_cards import NativeCards
+        self.native_cards = NativeCards(self)
+        from .telegram_result_cards import PiResultCards
+        self.result_cards = PiResultCards(self)
 
         self.navigation = TelegramNavigation(self)
         self.timeline = TelegramTimeline(self)
@@ -355,6 +360,8 @@ class TelegramPilot:
         ).fetchone()
 
     def ingest(self, update):
+        from .channel_work import started
+        intake_timing = started()
         msg = update.get("message")
         if not isinstance(msg, dict):
             return
@@ -430,6 +437,11 @@ class TelegramPilot:
                 self.timeline.queue(chat_id, message_id, "user", text, projection_mode="telegram_received_v2")
         if not inserted:
             return
+        self.diagnostics.record(self.diagnostics.message_key(self.bot_id, chat_id, message_id),
+            1, "intake", intake_timing)
+        if ordinary:
+            # Publish the durable intake independently of model admission.
+            self.timeline.advance()
         if not ordinary:
             # Buttons, replies and slash commands never authorize or resume a business task.
             if navigation:
@@ -597,6 +609,19 @@ class TelegramPilot:
         return "handled"
 
     def _send_public_reply(self, chat, message, answer, binding_digest):
+        from .channel_work import started
+        timing = started()
+        try:
+            self._send_public_reply_parts(chat, message, answer, binding_digest)
+        finally:
+            row = self._record(chat, message)
+            state = row["state"] if row else "unavailable"
+            reason = {"delivered": "ok", "binding_changed": "binding_changed",
+                      "delivery_unknown": "delivery_unknown", "rejected": "rejected"}.get(state, "unavailable")
+            self.diagnostics.record(self.diagnostics.message_key(self.bot_id, chat, message),
+                1, "reply", timing, reason)
+
+    def _send_public_reply_parts(self, chat, message, answer, binding_digest):
         if self.direct_replies.send(chat, message, answer, binding_digest):
             return
         key = (self.bot_id, chat, message)
@@ -631,20 +656,8 @@ class TelegramPilot:
             self._state(chat, message, "delivered" if final else "working", receipt=receipt if final else None,
                         confirmed_part=(index, content_digest, receipt), public_answer=answer if final else None)
 
-    def _deliver_active_card(self, chat, message, binding, digest, key, run_id):
-        try:
-            card_resp = self.gateway.private_card({"idempotency_key": key}, binding, run_id)
-        except (RuntimeError, GatewayRequestError):
-            return
-        card = card_resp.get("interaction") if card_resp.get("available") else None
-        if not isinstance(card, dict) or not card.get("interactionId"):
-            return
-        parsed = urlsplit(str((card.get("presentation") or {}).get("url") or ""))
-        origins = frozenset({f"https://{parsed.netloc}"}) if parsed.scheme == "https" and parsed.netloc else frozenset()
-        rendered = render_interaction_message(card, origins)
-        if rendered:
-            self._deliver_card_once(chat, message, binding, digest, f"interaction:{card['interactionId']}", rendered,
-                                    native_source=card_resp.get("nativeCardSource"))
+    def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
+        self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)
 
     def _deliver_result_view(self, chat, message, binding, digest, key, run_id):
         try:
@@ -673,6 +686,7 @@ class TelegramPilot:
 
     def reconcile(self):
         self.native_card_closures.poll()
+        self.native_cards.drain()
         # Only the single owning consumer calls this. A surviving sending row
         # is from a prior process and may already have reached Telegram.
         with self.db:
@@ -714,7 +728,8 @@ class TelegramPilot:
             if evidence["state"] == "accepted":
                 self._typing(chat)
                 if evidence.get("has_private_card"):
-                    self._deliver_active_card(chat, message, binding, digest, key, run_id)
+                    self._deliver_active_card(chat, message, binding, digest, key, run_id,
+                                              revision=evidence.get("card_revision", 0))
                 if has_view and not self.result_cards:
                     self._deliver_result_view(chat, message, binding, digest, key, run_id)
             elif evidence["state"] == "completed":
@@ -739,10 +754,11 @@ class TelegramPilot:
                 else:
                     self.deliver(chat, message, "原请求已停止或结果待核对。")
         if self.result_cards:
-            self.result_cards.flush_one()
+            self.result_cards.advance()
+        self.native_cards.drain()
         if self.terminal:
             self.terminal.flush_deferred()
-        self.timeline.flush()
+        self.timeline.advance()
 
     def _discover_mirror_peers(self) -> list[int]:
         now = time.monotonic()
@@ -761,9 +777,14 @@ class TelegramPilot:
         return list(self._mirror_peers_cache)
 
     def poll_once(self):
+        # A completed permit/receipt must not wait behind another long poll.
+        self.legacy_steps.drain()
+        if self.terminal:
+            self.terminal.flush_deferred()
+            self.terminal.drain_polls()
         if self.host_type == "pi":
-            from .pi_workspace_images import recover_receipts
-            recover_receipts(self)
+            from .pi_workspace_images import recovery_steps
+            self.legacy_steps.submit(("image-receipts", self.bot_id), recovery_steps(self))
         self.media_projection.drain()
         state = self.db.execute(
             "SELECT * FROM channel_meta WHERE bot=?", (self.bot_id,)
@@ -832,6 +853,8 @@ class TelegramPilot:
                 and isinstance(self.gateway, NanoBotGatewayClient)
             )
             for chat in sorted_recipients:
+                if chat in self.terminal.pending_polls:
+                    continue
                 try:
                     route, digest = self._binding(chat)
                 except (TelegramUnavailable, GatewayRequestError):
@@ -839,16 +862,21 @@ class TelegramPilot:
                 if not route:
                     continue
                 try:
-                    self.terminal.poll(chat, route, digest, wait_seconds=1 if use_long_poll else 0)
+                    self.terminal.schedule_poll(chat, route, digest, wait_seconds=1 if use_long_poll else 0)
                 except (TelegramUnavailable, GatewayRequestError):
                     pass
                 if self.host_type == "pi" and time.monotonic() >= self.next_workspace_images:
-                    from .pi_workspace_images import poll as poll_workspace_images
+                    from .pi_workspace_images import poll_steps
                     self.next_workspace_images = time.monotonic() + 2
                     try:
-                        poll_workspace_images(self, chat, route, digest)
+                        self.legacy_steps.submit(("images", chat), poll_steps(self, chat, dict(route), digest))
                     except (TelegramUnavailable, GatewayRequestError):
                         pass
+        if self.terminal:
+            self.terminal.drain_polls()
+            self.terminal.flush_deferred()
+        self.legacy_steps.drain()
+        self.diagnostics.flush()
 
 
 def main():
@@ -941,28 +969,35 @@ def main():
         )
         try:
             consumer.verify()
-            if host_type == "pi":
-                from .pi_telegram_updates import PiUpdateReader
-                # getUpdates holds a TLS connection for the whole poll. Keep all
-                # sends on the original checked connection and ledger-owning thread.
-                inbound_api = TelegramAPI(token, private_sender=lambda _: False)
-                consumer.update_reader = PiUpdateReader(partial(inbound_api.call, "getUpdates"),
-                                                        interrupt=inbound_api.interrupt_updates)
+            from .pi_telegram_updates import PiUpdateReader
+            # Both hosts keep getUpdates on a dedicated read-only connection.
+            # Offsets, intake and all sends remain on this sole owner thread.
+            inbound_api = TelegramAPI(token, private_sender=lambda _: False)
+            consumer.update_reader = PiUpdateReader(partial(inbound_api.call, "getUpdates"),
+                                                    interrupt=inbound_api.interrupt_updates,
+                                                    wake=consumer.wake.set)
             while True:
+                consumer.wake.clear()
                 started = time.monotonic()
                 try:
                     consumer.poll_once()
                 except TelegramUnavailable:
-                    time.sleep(2)
+                    consumer.wake.wait(2)
                     continue
                 elapsed = time.monotonic() - started
                 if elapsed < 0.25:
-                    time.sleep(0.25 - elapsed)
+                    consumer.wake.wait(0.25 - elapsed)
         finally:
             if consumer.update_reader is not None:
                 consumer.update_reader.close()
                 inbound_api.close()
+            if consumer.terminal:
+                consumer.terminal.close()
+            consumer.result_cards.close()
+            consumer.timeline.close()
+            consumer.legacy_steps.close()
             consumer.media_projection.close()
+            consumer.diagnostics.flush()
             consumer.api.close()
             consumer.db.close()
 

@@ -88,6 +88,15 @@ async def notifications(host, record, action, body, *, paired_session=None):
     req = host.worker_payload(record, None)
     origins = frozenset(getattr(host, "card_origins", None) or req.get("trustedCardOrigins") or ())
     lane = "notifications" if action == "telegram-notifications" else "control"
+    if action == "telegram-artifact-file":
+        lane = "delivery-issue-card" if body.get("withBody") is True else "delivery-permit"
+    elif action in {"telegram-chat-validate", "telegram-watch-validate"}:
+        lane = "delivery-permit"
+    elif action in {"telegram-chat-receipt", "telegram-notification-receipt"}:
+        lane = "delivery-receipt"
+    if action in {"telegram-workspace-result-view", "telegram-workspace-media-v2"} and "pairingRef" in body and body.get("action") != "ack":
+        from .workspace_query_delivery import delivery_lane
+        lane = delivery_lane(req, Path(req["userDir"]) / "coordinated-runs.sqlite3", body)
     context = paired_session(req) if paired_session is not None else open_host_session(host, req, lane=lane)
     async with context as (session, meta, level):
         if level != "L3" or (paired_session is None and not await verify_telegram_binding(
@@ -515,6 +524,13 @@ class TerminalMessages:
         self.chat = ChatMirrors(pilot)
         from .workspace_query_delivery import WorkspaceQueries
         self.workspace_queries = WorkspaceQueries(self)
+        from .channel_work import ChannelExecutor
+        wake = getattr(pilot, "wake", None)
+        self.claim_executor = ChannelExecutor(wake.set if wake is not None else None)
+        self.pending_polls = {}
+        from .channel_steps import ChannelSteps
+        self.steps = getattr(pilot, "legacy_steps", None) or ChannelSteps(pilot)
+        self.async_io = hasattr(pilot, "control_executor")
         self.workspace_results = None
         if getattr(pilot, "host_type", "nanobot") == "pi":
             from .pi_workspace_result_cards import WorkspaceResultCards
@@ -605,6 +621,12 @@ class TerminalMessages:
         return bool(row and row[0] == "delivered")
 
     def _ack_receipt(self, binding, delivery, run_id, attempt, delivered):
+        if self.async_io:
+            from .channel_steps import Request, one
+            request = Request("telegram-notification-receipt", {"binding": dict(binding),
+                "deliveryId": delivery, "runId": run_id, "attempt": attempt, "delivered": bool(delivered)})
+            self.steps.submit(("notification-receipt", delivery, attempt), one(request))
+            return
         self.pilot.gateway._request(
             "telegram-notification-receipt",
             {
@@ -674,6 +696,7 @@ class TerminalMessages:
 
     def flush_deferred(self, *, chat=None, run_id=None):
         self.workspace_queries.drain()
+        self.steps.drain()
         if self.workspace_results:
             self.workspace_results.drain()
         from agentbridge.workspace.gateway import GatewayRequestError
@@ -705,6 +728,9 @@ class TerminalMessages:
                 pass
 
     def poll(self, chat, binding, digest, *, wait_seconds=0):
+        self._consume(chat, binding, digest, self._poll_request(binding, wait_seconds))
+
+    def _poll_request(self, binding, wait_seconds):
         pilot = self.pilot
         payload = {"binding": binding}
         if isinstance(wait_seconds, (int, float)) and not isinstance(wait_seconds, bool) and wait_seconds > 0:
@@ -716,6 +742,47 @@ class TerminalMessages:
             )
         else:
             reply = pilot.gateway._request("telegram-notifications", payload)
+        return reply
+
+    def schedule_poll(self, chat, binding, digest, *, wait_seconds=0):
+        if chat in self.pending_polls or len(self.pending_polls) >= 64:
+            return
+        original = dict(binding)
+        future = self.claim_executor.submit(self._poll_request, original, wait_seconds,
+            lane="light", endpoint=original.get("endpoint_id"))
+        self.pending_polls[chat] = (original, digest, future)
+
+    def drain_polls(self):
+        from agentbridge.workspace.gateway import GatewayRequestError
+        from .telegram import TelegramUnavailable
+        diagnostics = self.workspace_queries.diagnostics
+        # The network worker owns no SQLite connection and no sending API.
+        ready = [(chat, item) for chat, item in self.pending_polls.items() if item[2].done()][:8]
+        for chat, (original, digest, future) in ready:
+            del self.pending_polls[chat]
+            key = diagnostics.message_key(self.pilot.bot_id, chat, 0)
+            try:
+                reply = future.result()
+                current, proof = self.pilot._binding(chat)
+                if current != original or proof != digest:
+                    diagnostics.record(key, 0, "claim", future.channel_timing, "binding_changed")
+                    continue
+                self._consume(chat, original, digest, reply)
+            except (GatewayRequestError, TelegramUnavailable):
+                diagnostics.record(key, 0, "claim", future.channel_timing, "transport_unavailable")
+            else:
+                diagnostics.record(key, 0, "claim", future.channel_timing)
+        diagnostics.flush()
+
+    def close(self):
+        self.claim_executor.shutdown()
+        self.steps.close()
+        self.workspace_queries.close()
+        if self.workspace_results:
+            self.workspace_results.executor.shutdown()
+
+    def _consume(self, chat, binding, digest, reply):
+        pilot = self.pilot
         for event in reply.get("deliveries", []):
             kind = event.get("kind")
             if kind in {"workspace_query_v2", "workspace_text_v2", "host_notification_v2", "workspace_media_v2"}:
@@ -726,21 +793,33 @@ class TerminalMessages:
                     self.workspace_results.claim(chat, binding, digest, event)
                 continue
             if kind == "artifact":
-                from .telegram_files import deliver_file
+                from .telegram_files import deliver_file, file_steps
                 from .telegram import TelegramUnavailable
                 from agentbridge.workspace.gateway import GatewayRequestError
                 try:
-                    deliver_file(pilot, chat, binding, digest, event)
+                    if self.async_io:
+                        self.steps.submit((kind, event.get("deliveryId"), event.get("attempt")),
+                            file_steps(pilot, chat, dict(binding), digest, dict(event)))
+                    else:
+                        deliver_file(pilot, chat, binding, digest, event)
                 except (GatewayRequestError, TelegramUnavailable):
                     # Other files keep their own leases while this claim awaits reconciliation.
                     pass
                 continue
             if kind == "business_watch":
-                from .watch_delivery import deliver_watch
-                deliver_watch(self, chat, binding, digest, event)
+                from .watch_delivery import deliver_watch, watch_steps
+                if self.async_io:
+                    self.steps.submit((kind, event.get("deliveryId"), event.get("attempt")),
+                        watch_steps(self, chat, dict(binding), digest, dict(event)))
+                else:
+                    deliver_watch(self, chat, binding, digest, event)
                 continue
             if kind == "workspace_chat":
-                self.chat.poll(chat, binding, digest, event)
+                if self.async_io:
+                    self.steps.submit((kind, event.get("deliveryId"), event.get("attempt")),
+                        self.chat.steps(chat, dict(binding), digest, dict(event)))
+                else:
+                    self.chat.poll(chat, binding, digest, event)
                 continue
             if kind == "trusted_interaction":
                 card = event.get("interaction")

@@ -235,10 +235,20 @@ def test_restart_recovers_lost_ack_without_another_central_claim(setup):
 
 def test_crash_after_begin_reservation_recovers_unknown_without_claim_or_send(setup):
     pilot, terminal, gateway, binding = setup
+    request = gateway._request
+    beginning, proceed = Event(), Event()
+    def hold_begin(route, body, **options):
+        if body.get("action") == "begin":
+            beginning.set()
+            assert proceed.wait(3)
+        return request(route, body, **options)
+    gateway._request = hold_begin
     terminal.poll(501, binding, "digest")
     queries = terminal.workspace_queries
     assert not wait([entry[2] for entry in queries.pending.values()], timeout=3).not_done
     queries.drain()  # Reserves durably, starts begin, but never consumes its response.
+    assert beginning.wait(1)
+    proceed.set()
     assert not wait([entry[2] for entry in queries.pending.values()], timeout=3).not_done
     assert not pilot.sent
     restarted = TerminalMessages(pilot)

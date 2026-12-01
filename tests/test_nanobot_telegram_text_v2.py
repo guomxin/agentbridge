@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.nanobot_telegram_loopback import fixture as transport, update
+from tests.support.channel_idle import settle, close
 from nanobot_agentbridge.telegram import TelegramRejected, TelegramUnavailable
 from nanobot_agentbridge.telegram_timeline import publish_timeline, telegram_answer, terminal_answer
 
@@ -24,23 +25,26 @@ def test_explicit_429_resumes_only_frozen_unsent_part_after_restart(tmp_path, mo
             return call(method, **params)
         monkeypatch.setattr(pilot.api, "call", limited)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(state["deliveries"]) == 1
         assert list(state["timeline"].values())[-1] == state["final_answer"]
         pending = pilot.db.execute("SELECT * FROM telegram_direct_reply_attempts WHERE part=1").fetchone()
         assert pending["state"] == "retry_wait" and pending["attempt"] == 1
-        pilot.db.close()
+        close(pilot)
         pilot = create()
         monkeypatch.setattr(pilot.api, "call", call)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(state["deliveries"]) == 1  # Durable retry_after survives restart.
         with pilot.db:
             pilot.db.execute("UPDATE telegram_direct_reply_attempts SET not_before=0")
         import nanobot_agentbridge.telegram_direct_replies as replies
         monkeypatch.setattr(replies, "format_ordinary_telegram_message", lambda _: pytest.fail("Frozen parts must not be reformatted"))
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert [item["text"] for item in state["deliveries"]] == ["首" * 2700, "尾😀"]
         assert len(state["admissions"]) == 1 and pilot._record(501, 9)["state"] == "delivered"
-        pilot.db.close()
+        close(pilot)
 
 
 @pytest.mark.parametrize("failure, expected", [(TelegramRejected(400), "rejected"), (TelegramUnavailable(), "delivery_unknown")])
@@ -57,13 +61,15 @@ def test_rejected_and_unknown_are_distinct_and_neither_replays(tmp_path, monkeyp
             return original(method, **params)
         monkeypatch.setattr(pilot.api, "call", fail)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert pilot._record(501, 9)["state"] == expected
         assert list(state["timeline"].values()) == ["查询我的待办", "合成结果 alpha"]
-        pilot.db.close()
+        close(pilot)
         pilot = create()
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(calls) == 1 and not state["deliveries"]
-        pilot.db.close()
+        close(pilot)
 
 
 def test_crash_after_begin_without_receipt_is_unknown_after_restart(tmp_path, monkeypatch):
@@ -79,13 +85,15 @@ def test_crash_after_begin_without_receipt_is_unknown_after_restart(tmp_path, mo
         monkeypatch.setattr(pilot.api, "call", crash)
         with pytest.raises(SystemExit):
             pilot.poll_once()
-        pilot.db.close()
+            settle(pilot, reconcile=False)
+        close(pilot)
         pilot = create()
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(state["deliveries"]) == 1
         assert pilot._record(501, 9)["state"] == "delivery_unknown"
         assert list(state["timeline"].values())[-1] == "合成结果 alpha"
-        pilot.db.close()
+        close(pilot)
 
 
 def test_received_prompt_survives_unknown_model_admission_without_redispatch(tmp_path, monkeypatch):
@@ -99,13 +107,15 @@ def test_received_prompt_survives_unknown_model_admission_without_redispatch(tmp
         monkeypatch.setattr(pilot.gateway, "send_dispatch", fail)
         monkeypatch.setattr(pilot.gateway, "dispatch_evidence", lambda *_: {"prompt_observed": False})
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["查询我的待办"]
         assert len(calls) == 1 and not state["admissions"] and not state["deliveries"]
         assert pilot._record(501, 9)["state"] == "admission_unknown"
         body = next(body for path, body in state["calls"] if path == "/v1/telegram-timeline")
         assert body["projectionMode"] == "telegram_received_v2" and body["runId"] is None
-        pilot.db.close()
+        close(pilot)
 
 
 @pytest.mark.parametrize("status", ["stopped", "unknown"])
@@ -117,11 +127,13 @@ def test_terminal_state_projects_safe_explanation_once(tmp_path, monkeypatch, st
             "prompt_observed": True, "observed_run_id": "run-1", "state": status,
             "final_text": "Bearer synthetic-secret-never-display"})
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["查询我的待办", terminal_answer(status)]
         assert [item["text"] for item in state["deliveries"]] == [terminal_answer(status)]
         assert len(state["admissions"]) == 1
-        pilot.db.close()
+        close(pilot)
 
 
 def test_long_answer_uses_shared_unicode_limit_and_retains_full_projection(tmp_path):
@@ -130,10 +142,11 @@ def test_long_answer_uses_shared_unicode_limit_and_retains_full_projection(tmp_p
         pilot = create()
         state.update(updates=[update(1)], final_answer=answer)
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert "".join(item["text"] for item in state["deliveries"]) == answer
         assert all(len(item["text"].encode("utf-16-le")) <= 5400 for item in state["deliveries"])
         assert list(state["timeline"].values())[-1] == answer
-        pilot.db.close()
+        close(pilot)
 
 
 def test_legacy_working_and_sending_messages_do_not_acquire_new_protocol(tmp_path):
@@ -144,14 +157,15 @@ def test_legacy_working_and_sending_messages_do_not_acquire_new_protocol(tmp_pat
         with pilot.db:
             pilot.db.execute("DELETE FROM telegram_direct_replies")
             pilot.db.execute("UPDATE messages SET state='sending'")
-        pilot.db.close()
+        close(pilot)
         pilot = create()
         state["pending"] = False
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert pilot._record(501, 9)["state"] == "delivery_unknown"
         assert not pilot.db.execute("SELECT 1 FROM telegram_direct_replies").fetchone()
         assert not state["deliveries"]
-        pilot.db.close()
+        close(pilot)
 
 
 def test_binding_outage_before_send_never_reserves_card(tmp_path, monkeypatch):
@@ -164,7 +178,7 @@ def test_binding_outage_before_send_never_reserves_card(tmp_path, monkeypatch):
         with pytest.raises(TelegramUnavailable):
             pilot._deliver_card_once(501, 9, binding, digest, "interaction:test", {"text": "合成提示"})
         assert not pilot.db.execute("SELECT 1 FROM telegram_card_deliveries").fetchone()
-        pilot.db.close()
+        close(pilot)
 
 
 def test_binding_outage_before_terminal_notification_never_reserves_send(tmp_path, monkeypatch):
@@ -179,7 +193,7 @@ def test_binding_outage_before_terminal_notification_never_reserves_send(tmp_pat
             pilot.terminal._deliver_terminal_event(501,binding,digest,event,9)
         assert not pilot.db.execute("SELECT 1 FROM notification_receipts").fetchone()
         assert not state["deliveries"]
-        pilot.db.close()
+        close(pilot)
 
 
 @pytest.fixture

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from agentbridge.core import pi_resume_observation
+from agentbridge.core import pi_resume_observation, resume_observation
 from agentbridge.workspace.telegram_pair_migration import PROTOCOL_META
 from agentbridge.core.endpoint_instances import PRIVATE_BOT_HOSTS
 from agentbridge.core.skill_contracts import SkillAuthoringData
@@ -565,12 +565,18 @@ async def _require_registered_host_call(
 
 
 async def _pi_resume_receipt(ctx, service, identity_store, subject, task_id, interaction_id, response):
-    nonce = _request_meta(ctx).get(pi_resume_observation.META_KEY)
+    return await _fixed_resume_receipt(ctx, service, identity_store, subject, task_id, interaction_id,
+                                       response, agent_host="pi", proof=pi_resume_observation)
+
+
+async def _fixed_resume_receipt(ctx, service, identity_store, subject, task_id, interaction_id, response,
+                                *, agent_host, proof):
+    nonce = _request_meta(ctx).get(proof.META_KEY)
     if (not isinstance(nonce, str) or len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
             or _request_task_id(ctx) != task_id or response.get("taskId") != task_id
             or response.get("resumedFromInteractionId") != interaction_id):
         return None
-    references = pi_resume_observation.fixed_references(response)
+    references = proof.fixed_references(response)
     if not references:
         return None
 
@@ -579,18 +585,18 @@ async def _pi_resume_receipt(ctx, service, identity_store, subject, task_id, int
     identity = _request_identity(identity_store)
     if identity["user_subject"] != subject:
         return None
-    await _require_registered_host_call(ctx, service=service, identity=identity, agent_host="pi",
+    await _require_registered_host_call(ctx, service=service, identity=identity, agent_host=agent_host,
                                         task_id=task_id, require_coordinator_lease=True)
     task = await asyncio.to_thread(service.tasks.get_task, task_id, user_subject=subject)
     command = (task.get("summary") or {}).get("command") or {}
     runtime = normalize_host_call_context(_request_meta(ctx).get(TASK_CONTEXT_META_KEY))
-    if (command.get("kind") != "oa_pending_prepare" or task["agent_host"] != "pi"
+    if (command.get("kind") != "oa_pending_prepare" or task["agent_host"] != agent_host
             or task["origin_endpoint_id"] != runtime.get("endpointId")
             or task["active_conversation_ref"] != runtime.get("conversationRef")):
         return None
     observed = await asyncio.to_thread(service.observe_host_task, user_subject=subject, task_id=task_id,
                                        operation_ids=references[0], interaction_ids=references[1])
-    return pi_resume_observation.receipt_for(observed, nonce, interaction_id)
+    return proof.receipt_for(observed, nonce, interaction_id)
 
 
 @dataclass(frozen=True)
@@ -5711,10 +5717,12 @@ def create_central_mcp_server(
             idempotency_key=idempotency_key,
         )
         packaged = package_interaction_result(response)
-        if task_id and registration.get("agentHost") == "pi" and pi_resume_observation.META_KEY in _request_meta(ctx):
+        receipt_host = registration.get("agentHost") if task_id else None
+        proof = pi_resume_observation if receipt_host == "pi" else resume_observation
+        if task_id and receipt_host in {"pi", "nanobot", "openclaw"} and proof.META_KEY in _request_meta(ctx):
             try:
-                receipt = await _pi_resume_receipt(ctx, service, identity_store, identity["user_subject"],
-                                                   task_id, interaction_id, response)
+                receipt = await _fixed_resume_receipt(ctx, service, identity_store, identity["user_subject"],
+                    task_id, interaction_id, response, agent_host=receipt_host, proof=proof)
             except Exception:
                 # The consumer falls back to the original authenticated observation.
                 receipt = None
@@ -5722,7 +5730,7 @@ def create_central_mcp_server(
                 if not isinstance(packaged, CallToolResult):
                     packaged = CallToolResult(content=[TextContent(type="text", text=json.dumps(response, ensure_ascii=False))],
                                               structuredContent=response)
-                packaged.meta = {**(packaged.meta or {}), pi_resume_observation.META_KEY: receipt}
+                packaged.meta = {**(packaged.meta or {}), proof.META_KEY: receipt}
         return packaged
 
     @mcp.tool(

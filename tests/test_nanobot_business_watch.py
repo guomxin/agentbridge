@@ -11,6 +11,7 @@ from tests.test_nanobot_telegram_pairing import pair_fixture  # noqa: F401
 from tests.test_nanobot_workspace_chat_mirror import mirror  # noqa: F401
 from tests.support.nanobot_telegram_setup import INSTANCE
 from tests.support.nanobot_telegram_loopback import fixture as channel_fixture
+from tests.support.channel_idle import settle, close
 from nanobot_agentbridge.watch_delivery import deliver_watch
 
 
@@ -66,6 +67,7 @@ def test_native_watch_send_fresh_payload_only_no_unknown_replay(tmp_path, monkey
         deliver_watch(pilot.terminal,501,binding,digest,notice)
         state["lost_delivery"] = False
         deliver_watch(pilot.terminal,501,binding,digest,{**notice,"attempt":2})
+        settle(pilot, reconcile=False)
         if permission in {"allowed","lost"}:
             assert [row["text"] for row in state["deliveries"]] == ["新核验的变化"]
             assert requests == ["telegram-watch-validate", permission=="allowed", permission=="allowed"]
@@ -73,4 +75,4 @@ def test_native_watch_send_fresh_payload_only_no_unknown_replay(tmp_path, monkey
             assert not state["deliveries"]
             if permission == "stale":
                 assert requests == ["telegram-watch-validate"] * 2
-        pilot.db.close()
+        close(pilot)

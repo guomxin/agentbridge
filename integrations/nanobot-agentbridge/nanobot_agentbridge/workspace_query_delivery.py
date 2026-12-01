@@ -1,6 +1,5 @@
 """One authorized Telegram delivery for a Workspace query's public result and card."""
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -19,6 +18,7 @@ from .telegram_identity import identifier
 from .telegram_presentation import (normalize_result_view, render_result_view_message, normalize_interaction,
                                     interaction_can_open, render_interaction_message)
 from .private_files import private_text
+from .channel_work import ChannelDiagnostics, ChannelExecutor, started
 
 BINDING_FIELDS = ("user_subject", "endpoint_id", "endpoint_key", "session_key", "credential_ref")
 
@@ -186,7 +186,8 @@ async def acknowledge_receipt(host, body, *, host_type):
         return await handle_request(session, meta, req, path, body, origins)
 
 
-async def handle_request(session, meta, req, path, body, origins):
+def validated_claim(req, path, body):
+    """Resolve the original authenticated claim before selecting a control lane."""
     from aiohttp import web
 
     delivery, attempt = body.get("deliveryId"), body.get("attempt")
@@ -216,6 +217,26 @@ async def handle_request(session, meta, req, path, body, origins):
                                   (delivery,)).fetchone() if exists else None
         if original != (body.get("sourceTaskId"),body.get("notificationKind")):
             raise web.HTTPForbidden()
+    return delivery, attempt, task, mode, pairing, host
+
+
+def delivery_lane(req, path, body):
+    _, _, _, mode, _, _ = validated_claim(req, path, body)
+    action = body.get("action")
+    if action == "begin":
+        return "delivery-permit"
+    if action == "issue":
+        light = mode == "workspace_text_v2" or (
+            mode == "host_notification_v2" and body.get("notificationKind") == "public_status")
+        return "delivery-issue-text" if light else "delivery-issue-card"
+    from aiohttp import web
+    raise web.HTTPBadRequest()
+
+
+async def handle_request(session, meta, req, path, body, origins):
+    from aiohttp import web
+
+    delivery, attempt, task, mode, pairing, host = validated_claim(req, path, body)
     action = body.get("action")
     args = {"agent_host": host, "action": action, "endpoint_key": req["endpointKey"],
             "pairing_ref": pairing, "delivery_id": delivery, "attempt_count": attempt}
@@ -253,6 +274,7 @@ async def handle_request(session, meta, req, path, body, origins):
             raise web.HTTPBadGateway()
         return {**result,"resource":item}
     if mode == "host_notification_v2":
+        original = (body["sourceTaskId"], body["notificationKind"])
         if (value.get("sourceEventId"),value.get("sourceTaskId"),value.get("notificationKind")) != (task,*original):
             raise web.HTTPBadGateway()
         result.update(sourceEventId=task, sourceTaskId=original[0], notificationKind=original[1])
@@ -337,7 +359,9 @@ class WorkspaceQueries:
 
     def __init__(self, terminal):
         self.terminal, self.pilot = terminal, terminal.pilot
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-query")
+        wake = getattr(self.pilot, "wake", None)
+        self.executor = getattr(self.pilot, "control_executor", None) or ChannelExecutor(wake.set if wake is not None else None)
+        self.diagnostics = getattr(self.pilot, "diagnostics", None) or ChannelDiagnostics(self.pilot.db)
         self.pending, self.issued = {}, {}
         with self.pilot.db:
             self.pilot.db.execute("""CREATE TABLE IF NOT EXISTS telegram_workspace_query_attempts(
@@ -354,8 +378,11 @@ class WorkspaceQueries:
                     (time.time() + 5, self.pilot.bot_id, claim.chat, claim.delivery, claim.attempt))
         options = {"timeout": PiGatewayClient.result_view_timeout} if action == "issue" else {}
         route = "telegram-workspace-media-v2" if claim.media else "telegram-workspace-result-view"
+        lane = "control" if action != "issue" else (
+            "light" if claim.entry or claim.notification_kind == "public_status" else "slow")
         future = self.executor.submit(self.pilot.gateway._request, route,
-                                      {**claim.payload(), "action": action, **fields}, **options)
+                                      {**claim.payload(), "action": action, **fields},
+                                      lane=lane, endpoint=claim.binding.get("endpoint_id"), **options)
         self.pending[claim.delivery] = (claim, action, future)
 
     def _receipt(self, claim):
@@ -397,6 +424,7 @@ class WorkspaceQueries:
                 return
             del self.pending[delivery]
             old[2].cancel()
+            self.diagnostics.record(delivery, old[0].attempt, old[1], old[2].channel_timing, "superseded")
             self.issued.pop(delivery, None)
         claim = Claim(chat, dict(binding), digest, delivery, attempt, task, pairing,
                       task if mode == "workspace_text_v2" else None, part_index, part_count,
@@ -505,14 +533,18 @@ class WorkspaceQueries:
         from .telegram import TelegramRejected, TelegramUnavailable, numeric
 
         params, deadline = issued
+        timing = started()
         # A binding outage before calling Telegram is a definite non-send.
         try:
             active, proof = self.pilot._binding(claim.chat)
         except TelegramUnavailable:
             self._state(claim, "retry_after", retry_seconds=5)
+            self.diagnostics.record(claim.delivery, claim.attempt, "send", timing, "binding_unavailable")
             return
         if active != claim.binding or proof != claim.digest or time.time() >= deadline:
             self._state(claim, "unavailable")
+            self.diagnostics.record(claim.delivery, claim.attempt, "send", timing,
+                "lease_expired" if time.time() >= deadline else "binding_changed")
             return
         self._state(claim, "sending")
         state, receipt, delay = "delivery_unknown", None, None
@@ -544,6 +576,8 @@ class WorkspaceQueries:
         except TelegramUnavailable:
             pass
         self._state(claim, state, receipt=receipt, retry_seconds=delay)
+        self.diagnostics.record(claim.delivery, claim.attempt, "send", timing,
+                                "ok" if state == "delivered" else state)
         if receipt and not claim.entry and not claim.media:
             with self.pilot.db:
                 self.pilot.navigation.remember(claim.chat, receipt, claim.digest,
@@ -552,18 +586,27 @@ class WorkspaceQueries:
     def drain(self):
         from .telegram import TelegramUnavailable
 
-        for delivery, (claim, action, future) in list(self.pending.items()):
-            if not future.done():
-                continue
+        # Advance ready continuations before another ordinary poll. Bound this
+        # pass so one endpoint cannot monopolize the channel owner.
+        for _ in range(16):
+            ready = [(key, value) for key, value in self.pending.items() if value[2].done()]
+            if not ready:
+                break
+            delivery, (claim, action, future) = min(ready, key=lambda item: {"ack": 0, "begin": 1, "issue": 2}[item[1][1]])
             del self.pending[delivery]
             try:
                 value = future.result()
-            except GatewayRequestError:
+            except GatewayRequestError as error:
+                self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
+                    "queue_full" if error.code == "CHANNEL_QUEUE_FULL" else "transport_unavailable")
                 if action == "begin":
                     self.issued.pop(delivery, None)
                     self._state(claim, "delivery_unknown")
                     self._ack_known(claim, self._receipt(claim))
                 continue
+            self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing,
+                "ok" if isinstance(value, dict) and value.get({"ack": "recorded", "begin": "allowed", "issue": "available"}[action]) is True
+                else "unavailable" if isinstance(value, dict) else "invalid_response")
             if action == "ack":
                 if isinstance(value, dict) and value.get("recorded") is True:
                     with self.pilot.db:
@@ -595,8 +638,18 @@ class WorkspaceQueries:
                         self._ack_known(claim, row)
             except TelegramUnavailable:
                 # A failed preflight has neither a reservation nor a Telegram send.
+                self.diagnostics.record(delivery, claim.attempt, "issue", started(), "binding_unavailable")
                 continue
         self.recover()
+        self.diagnostics.flush()
+
+    def close(self):
+        self.executor.shutdown()
+        # Joining never advances a pending begin/send. The durable ledger is
+        # reconciled by the next sole owner; unknown permits stay unknown.
+        for delivery, (claim, action, future) in self.pending.items():
+            self.diagnostics.record(delivery, claim.attempt, action, future.channel_timing, "shutdown")
+        self.diagnostics.flush()
 
     def recover(self):
         """Reconcile durable receipts without asking central for another send claim."""

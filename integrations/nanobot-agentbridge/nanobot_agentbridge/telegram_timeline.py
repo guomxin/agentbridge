@@ -103,7 +103,7 @@ async def publish_timeline(host, record, body):
     source = await validate(host, record, key)
     payload = host.worker_payload(record, None)
     host_type = payload.get("hostType", "nanobot")
-    async with open_host_session(host, payload, lane="control") as (session, meta, level):
+    async with open_host_session(host, payload, lane="telegram-history") as (session, meta, level):
         if level != "L3" or not await verify_telegram_binding(
                 session, host.instance, record["user_subject"], meta, record["endpoint_key"], host_type=host_type):
             raise web.HTTPForbidden()
@@ -153,6 +153,11 @@ async def _central_publish(session, meta, instance, record, body, host_type, *, 
 class TelegramTimeline:
     def __init__(self, pilot):
         self.pilot = pilot
+        from .channel_work import ChannelExecutor
+        wake = getattr(pilot, "wake", None)
+        self.executor = getattr(pilot, "control_executor", None) or ChannelExecutor(wake.set if wake is not None else None)
+        self.pending = {}
+        self.fresh = set()
         pilot.db.execute("PRAGMA secure_delete=ON")
         pilot.db.execute("""CREATE TABLE IF NOT EXISTS telegram_chat_projection (
             bot INTEGER NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL, role TEXT NOT NULL,
@@ -178,15 +183,108 @@ class TelegramTimeline:
             key = (self.pilot.bot_id, chat, message, role)
             if self.pilot.db.execute("SELECT 1 FROM telegram_projection_outcomes WHERE bot=? AND chat=? AND message=? AND role=?", key).fetchone():
                 return
-            self.pilot.db.execute("""INSERT OR IGNORE INTO telegram_chat_projection
+            inserted = self.pilot.db.execute("""INSERT OR IGNORE INTO telegram_chat_projection
                 (bot,chat,message,role,text,projection_mode,source_state,created_at) VALUES (?,?,?,?,?,?,?,?)""",
-                (*key, text, projection_mode, source_state, time.time()))
+                (*key, text, projection_mode, source_state, time.time())).rowcount
+            if inserted:
+                self.fresh.add(key)
 
     def _finish(self, row, status, reason=None):
+        self.fresh.discard((row["bot"], row["chat"], row["message"], row["role"]))
         with self.pilot.db:
             self.pilot.db.execute("INSERT OR REPLACE INTO telegram_projection_outcomes VALUES(?,?,?,?,?,?)",
                 (row["bot"],row["chat"],row["message"],row["role"],status,reason))
-            self.pilot.db.execute("DELETE FROM telegram_chat_projection WHERE rowid=?", (row["id"],))
+            self.pilot.db.execute("DELETE FROM telegram_chat_projection WHERE rowid=? AND bot=? AND chat=? AND message=? AND role=?",
+                (row["id"], row["bot"], row["chat"], row["message"], row["role"]))
+
+    def _retry(self, row, error, *, recovering=False):
+        if not recovering and isinstance(error, GatewayRequestError) and error.code in {
+                self.pilot.host_type.upper() + "_BINDING_UNAVAILABLE", self.pilot.host_type.upper() + "_INVALID_REQUEST"}:
+            self._finish(row, "rejected", "source_or_binding_rejected")
+            return
+        with self.pilot.db:
+            self.pilot.db.execute("""UPDATE telegram_chat_projection SET next_attempt=?,attempt_count=attempt_count+1
+                WHERE rowid=? AND bot=? AND chat=? AND message=? AND role=?""",
+                (time.time() + min(300, 5 * (2 ** min(row["attempt_count"], 6))), row["id"],
+                 row["bot"], row["chat"], row["message"], row["role"]))
+
+    def _submit(self, row, binding, *, recover=False):
+        receipts = []
+        if row["role"] == "assistant" and not recover:
+            receipts = [item[0] for item in self.pilot.db.execute("""SELECT receipt FROM telegram_reply_parts
+                WHERE bot=? AND chat=? AND message=? ORDER BY part""", (row["bot"], row["chat"], row["message"]))]
+        options = {"projection_mode": row["projection_mode"], "source_state": row["source_state"]} if row["projection_mode"] else {}
+        if recover:
+            options["receipt_only"] = True
+        run = None if row["projection_mode"] == "telegram_received_v2" else row["run_id"]
+        future = self.executor.submit(self.pilot.gateway.publish_telegram_timeline, dict(binding), row["message"],
+            row["role"], row["text"], run, receipts, lane="control", endpoint=binding.get("endpoint_id"), **options)
+        self.pending[row["id"]] = row, recover, future
+        self.fresh.discard((row["bot"], row["chat"], row["message"], row["role"]))
+
+    def _publish(self, row):
+        if row.get("message_state") == "binding_changed":
+            self._finish(row, "revoked", "binding_changed")
+            return
+        if row.get("message_state") == "admission_unknown" and row["projection_mode"] is None:
+            self._finish(row, "source_unavailable", "admission_unknown")
+            return
+        binding, digest = self.pilot._binding(row["chat"])
+        if not binding or digest != row["binding_hash"]:
+            self._finish(row, "revoked", "binding_changed")
+            return
+        self._submit(row, binding)
+
+    def advance(self):
+        """Observe frozen receipts first after restart; all DB mutations stay here."""
+        pilot, db = self.pilot, self.pilot.db
+        ready = [(key, item) for key, item in self.pending.items() if item[2].done()][:8]
+        for key, (row, recovering, future) in ready:
+            del self.pending[key]
+            try:
+                result = future.result()
+                if recovering and result is False:
+                    self._publish(row)
+                else:
+                    self._finish(row, "acknowledged")
+            except (RuntimeError, OSError) as error:
+                self._retry(row, error, recovering=recovering)
+                reason = "transport_unavailable"
+            else:
+                reason = "ok"
+            pilot.diagnostics.record(pilot.diagnostics.message_key(row["bot"], row["chat"], row["message"]),
+                row["attempt_count"] + 1, "projection", future.channel_timing, reason)
+        rows = db.execute("""SELECT q.rowid AS id,q.*,m.binding_hash,m.run_id,m.state AS message_state,s.binding_json
+            FROM telegram_chat_projection q JOIN messages m USING(bot,chat,message)
+            LEFT JOIN telegram_inbound_sources s USING(bot,chat,message)
+            WHERE q.bot=? AND q.next_attempt<=?
+            AND (m.run_id IS NOT NULL OR q.projection_mode='telegram_received_v2'
+                 OR m.state IN ('binding_changed','admission_unknown'))
+            AND NOT EXISTS(SELECT 1 FROM telegram_chat_projection earlier WHERE earlier.bot=q.bot
+                AND earlier.chat=q.chat AND earlier.rowid<q.rowid
+                AND (q.projection_mode IS NULL OR earlier.message=q.message))
+            ORDER BY q.rowid LIMIT 32""", (pilot.bot_id, time.time())).fetchall()
+        for value in rows:
+            if len(self.pending) >= 8:
+                break
+            row = dict(value)
+            if row["id"] in self.pending:
+                continue
+            if row["projection_mode"] and (row["attempt_count"] >= 24 or time.time() - row["created_at"] >= 86400):
+                self._finish(row, "expired", "projection_retry_budget")
+                continue
+            try:
+                key = (row["bot"], row["chat"], row["message"], row["role"])
+                if row["projection_mode"] and row["binding_json"] and key not in self.fresh:
+                    self._submit(row, json.loads(row["binding_json"]), recover=True)
+                else:
+                    self._publish(row)
+            except (RuntimeError, OSError) as error:
+                self._retry(row, error)
+        pilot.diagnostics.flush()
+
+    def close(self):
+        self.executor.shutdown()
 
     def _recover(self):
         """Original frozen credentials can query only a previously committed receipt."""

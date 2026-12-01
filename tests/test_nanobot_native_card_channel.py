@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 
 from agentbridge.core.telegram_interaction_closures import text
 from tests.support.workspace_query_acceptance import Fixture, INSTANCES
+from tests.support.channel_idle import settle, close as close_channel
 from tests.support.workspace_query_channel_probe import Channel
 from tests.test_telegram_interaction_closures import login
 from nanobot_agentbridge.native_card_state import remember
@@ -99,7 +100,13 @@ def test_native_actual_private_mcp_and_bot_close_are_distinct_from_companion(tmp
             pilot = TelegramPilot(tmp_path/"native.db",api=api,bot_id=bot,instance=INSTANCES[host_type],gateway=gateway,
                 bindings=lambda:{str(sender):channel.binding},sender_subject=lambda n:fixture.owner if n==sender else None)
             binding,digest = pilot._binding(sender)
+            with pilot.db:
+                pilot.db.execute("INSERT INTO messages VALUES(?,?,?,?,?,'working','native-run',NULL)",
+                    (bot,sender,9,fixture.owner,digest))
             pilot._deliver_active_card(sender,9,binding,digest,f"tg:{bot}:{sender}:9","native-run")
+            settle(pilot, reconcile=False)
+            with pilot.db:
+                pilot.db.execute("UPDATE messages SET state='delivered'")
             assert len(wire)==1 and len(wire[0]["reply_markup"]["inline_keyboard"][0])==2
             challenge = svc._credential_challenge_id(credential)
             csrf = svc.challenges.issue_csrf(challenge)
@@ -107,19 +114,19 @@ def test_native_actual_private_mcp_and_bot_close_are_distinct_from_companion(tmp
             svc.challenges.complete(challenge,result={"principal":fixture.owner})
             svc.sessions.activate(credential["session_id"],observed_principal_ref=fixture.owner)
             before = svc.tasks.get_task(task["task_id"],user_subject=fixture.owner) if task else None
-            pilot.reconcile()
+            settle(pilot)
             assert [v["text"] for v in wire[1:]] == [text("credential","completed")]
             assert wire[1]["reply_parameters"]["message_id"]==101
             if task: assert svc.tasks.get_task(task["task_id"],user_subject=fixture.owner)==before
             assert pilot.db.execute("SELECT closed_state,state,receipt FROM telegram_native_card_closures").fetchone()[:]==("completed","delivered",102)
             with svc.tasks._connect() as db:
                 assert not db.execute("SELECT 1 FROM telegram_interaction_closures").fetchone()
-            pilot.native_card_closures.next_poll=0;pilot.reconcile()
+            pilot.native_card_closures.next_poll=0;settle(pilot)
             assert len(wire)==2
             assert any(name=="agentbridge_host_interaction_present" and args.get("state_only") for name,args in calls)
             assert not any(name in {"agentbridge_interaction_get","agentbridge_interaction_resume","agentbridge_host_task_snapshot"} for name,_ in calls)
     finally:
-        if pilot: pilot.db.close()
+        if pilot: close_channel(pilot)
         if channel: channel.close()
         if server: server.shutdown();server.server_close()
         fixture.close()

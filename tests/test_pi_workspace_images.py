@@ -219,9 +219,10 @@ def test_pi_polls_text_before_images_and_an_unavailable_text_queue_does_not_star
 
     def poll_images(pilot, chat, binding, digest):
         observed.append(("images", chat, binding, digest))
+        yield from ()
 
-    monkeypatch.setattr(pilot.terminal, "poll", poll_text)
-    monkeypatch.setattr(pi_workspace_images, "poll", poll_images)
+    monkeypatch.setattr(pilot.terminal, "schedule_poll", poll_text)
+    monkeypatch.setattr(pi_workspace_images, "poll_steps", poll_images)
     try:
         pilot.poll_once()
         text, images = observed
@@ -229,5 +230,5 @@ def test_pi_polls_text_before_images_and_an_unavailable_text_queue_does_not_star
         assert text[1:] == images[1:]
         assert text[1:3] == (501, gateway.binding) and text[3]
     finally:
-        pilot.terminal.workspace_results.executor.shutdown()
-        pilot.db.close()
+        from tests.support.channel_idle import close
+        close(pilot)

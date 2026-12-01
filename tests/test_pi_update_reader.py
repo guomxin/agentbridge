@@ -8,6 +8,7 @@ from functools import partial
 import pytest
 
 from tests.test_nanobot_telegram_chat_mirror import Api, BOT, Gateway, event
+from tests.support.channel_idle import settle, close
 from nanobot_agentbridge.pi_telegram_updates import PiUpdateReader
 from nanobot_agentbridge.telegram import TelegramAPI, TelegramPilot, TelegramUnavailable
 
@@ -16,8 +17,9 @@ class PiGateway(Gateway):
     host_type = "pi"
 
 
-def pilot(tmp_path, read, send):
+def pilot(tmp_path, read, send, host_type="pi"):
     gw = PiGateway()
+    gw.host_type = host_type
     gw.binding.update(endpoint_id="test-ep", session_key="test-session", credential_ref="tg-" + "a" * 64)
     gw.events.append(event(kind="workspace_chat", role="assistant"))
     channel = TelegramPilot(tmp_path / "messages.db", api=send, bot_id=BOT, instance="test", gateway=gw,
@@ -27,7 +29,8 @@ def pilot(tmp_path, read, send):
     return channel
 
 
-def test_single_inflight_receive_does_not_block_visible_send_and_preserves_failed_offset(tmp_path):
+@pytest.mark.parametrize("host_type", ["nanobot", "pi"])
+def test_single_inflight_receive_does_not_block_visible_send_and_preserves_failed_offset(tmp_path, host_type):
     replies, started, release = [], threading.Event(), threading.Event()
     owner = threading.get_ident()
 
@@ -45,7 +48,7 @@ def test_single_inflight_receive_does_not_block_visible_send_and_preserves_faile
 
     reader = PiUpdateReader(fetch)
     bot = OwnerApi()
-    channel = pilot(tmp_path, reader, bot)
+    channel = pilot(tmp_path, reader, bot, host_type)
     with channel.db:
         channel.db.execute("INSERT INTO channel_meta VALUES(?,?,?)", (BOT, 40, time.time()))
     ingested = []
@@ -57,7 +60,9 @@ def test_single_inflight_receive_does_not_block_visible_send_and_preserves_faile
     channel.ingest = ingest
     try:
         channel.poll_once()
-        assert started.wait(2) and len(bot.sent) == 1 and len(channel.gateway.acks) == 1
+        assert started.wait(2)
+        settle(channel, reconcile=False)
+        assert len(bot.sent) == 1 and len(channel.gateway.acks) == 1
         for _ in range(3):
             channel.poll_once()
         assert replies == [40] and not ingested
@@ -72,7 +77,7 @@ def test_single_inflight_receive_does_not_block_visible_send_and_preserves_faile
     finally:
         release.set()
         reader.close()
-        channel.db.close()
+        close(channel)
 
 
 def test_getupdates_failure_has_bounded_backoff_without_suppressing_or_replaying_sends(tmp_path):
@@ -89,12 +94,13 @@ def test_getupdates_failure_has_bounded_backoff_without_suppressing_or_replaying
         channel.poll_once()
         channel.next_notifications = 0
         channel.poll_once()
+        settle(channel, reconcile=False)
         assert reader.pending is None and reader.retry_at > time.monotonic()
         assert len(bot.sent) == 1 and not channel.db.execute("SELECT 1 FROM channel_meta").fetchone()
         assert len(channel.gateway.acks) == 2
     finally:
         reader.close()
-        channel.db.close()
+        close(channel)
 
 
 def test_shutdown_interrupts_blocked_loopback_read_before_releasing_owner():

@@ -151,10 +151,12 @@ def test_lost_query_resume_reconciles_by_read_only_snapshot(bound, monkeypatch):
     ("pi", QUERY, False, False, False),
     ("pi", PREPARE, True, False, False),
     ("pi", PREPARE, False, True, False),
-    ("nanobot", PREPARE, False, False, False),
+    ("nanobot", PREPARE, False, False, True),
+    ("nanobot", PREPARE, True, False, False),
+    ("nanobot", PREPARE, False, True, False),
     ("nanobot", None, False, False, False),
 ])
-def test_only_fixed_single_pi_resume_opts_into_observation(bound, monkeypatch, host, command, plan, batch, optimized):
+def test_only_fixed_single_command_resume_opts_into_observation(bound, monkeypatch, host, command, plan, batch, optimized):
     from reference_host import bound_coordinator
     from reference_host.task_driver import ReferenceTaskDriver
 

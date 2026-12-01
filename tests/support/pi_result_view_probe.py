@@ -22,6 +22,7 @@ from tests.support.pi_governed_probe import ORIGIN, exercise
 from tests.support.pi_notification_failure import pair_before_run
 from tests.support.pi_sdk_probe import ROOT, host_fixture, private
 from tests.support.pi_workspace_images_probe import Bot
+from tests.support.channel_idle import settle, close
 
 
 class ReadModel:
@@ -151,7 +152,12 @@ class ResultViews:
                 # Deliberately wait for completion before the first consumer poll.
                 channel.reconcile()
                 channel.ingest(update)
-                channel.reconcile()
+                settle(channel, timeout=45)
+                request_state = channel.db.execute("SELECT state FROM pi_result_card_requests WHERE bot=? AND chat=? AND message=?",
+                    (8801, 501, message_id)).fetchone()
+                expected_state = ("unavailable" if partial else "handled") if expected else None
+                assert (request_state[0] if request_state else None) == expected_state
+                assert channel.result_cards.pending is None
                 deliveries = bot.messages[before:]
                 assert sum(item["text"] == "已读取本人的待办。" for item in deliveries) == 1
                 assert channel._record(501, message_id)["state"] == "delivered"
@@ -190,10 +196,12 @@ class ResultViews:
             _, digest = channel._binding(501)
             while monotonic() < deadline:
                 channel.terminal.poll(501, tg, digest)
+                channel.terminal.flush_deferred()
                 if any(item.get("reply_markup") for item in bot.messages[before:]):
                     break
                 sleep(.1)
             channel.terminal.poll(501, tg, digest)
+            settle(channel, timeout=45)
             fresh = [item for item in bot.messages[before:] if item.get("reply_markup")]
             assert len(fresh) == 1 and model.calls == 2
             assert views.query_status(ticket, queued["taskId"])["state"] == "succeeded"
@@ -209,7 +217,7 @@ class ResultViews:
                     "partialActionCards":partial, "permissionLossRejected":True,
                     "sameRunReconciled":True, "otherEndpointsRejected":True, "modelCalls":model.calls, "writes":0}
         finally:
-            channel.db.close()
+            close(channel)
 
 
 if __name__ == "__main__":

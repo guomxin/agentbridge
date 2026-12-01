@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tests.support.channel_idle import close
 
 from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
 
@@ -281,7 +282,7 @@ def exercise_real_host(home, gateway, authorized_bindings, question):
             ]
             pilot.poll_once()
         finally:
-            pilot.db.close()
+            close(pilot)
         # Same two messages under fresh update envelopes after a consumer restart.
         pilot = create()
         try:
@@ -318,4 +319,4 @@ def exercise_real_host(home, gateway, authorized_bindings, question):
                 "answers": answers,
             }
         finally:
-            pilot.db.close()
+            close(pilot)

@@ -18,7 +18,7 @@ from .host_profile import (
     task_call_meta,
 )
 from .identity import IdentityConfig, IdentityRegistry
-from .interaction_driver import InteractionDriver, TERMINAL_INTERACTION_STATES
+from .interaction_driver import InteractionDriver, InteractionWaitUnsupported, TERMINAL_INTERACTION_STATES
 from .mcp_client import (
     AgentBridgeMcpClient,
     McpCallResult,
@@ -377,8 +377,9 @@ class ReferenceTaskDriver:
             conversation_ref=task["conversation_ref"], instance_id=self.instance_id,
         )
         if resume_nonce:
-            from .pi_resume_observation import META_KEY
-            meta[META_KEY] = resume_nonce
+            from . import pi_resume_observation, resume_observation
+            proof = pi_resume_observation if self.implementation.name == "pi" else resume_observation
+            meta[proof.META_KEY] = resume_nonce
         return await self.client(task["identity_label"]).call_tool(
             tool_name, dict(arguments), meta=meta, recovery_class=recovery_class,
         )
@@ -432,16 +433,18 @@ class ReferenceTaskDriver:
         if not isinstance(interaction, Mapping) and interaction_ids:
             interaction = {"interactionId": interaction_ids[-1]}
         observed = False
-        if resume_nonce and resumed_from and self.implementation.name == "pi" and not result.is_error:
-            from .pi_resume_observation import META_KEY, matches
-            observed = matches(result.private_meta.get(META_KEY), result.structured, nonce=resume_nonce,
+        if resume_nonce and resumed_from and self.implementation.name in {"pi", "nanobot"} and not result.is_error:
+            from . import pi_resume_observation, resume_observation
+            proof = pi_resume_observation if self.implementation.name == "pi" else resume_observation
+            observed = proof.matches(result.private_meta.get(proof.META_KEY), result.structured, nonce=resume_nonce,
                                private_interaction=result.private_meta.get(PRIVATE_INTERACTION_META_KEY),
                                resumed_from=resumed_from, task_id=task["task_id"],
                                subject=self.identities.get(task["identity_label"]).expected_subject,
                                endpoint=task["endpoint_id"], conversation=task["conversation_ref"],
-                               minimum_version=self._pi_task_versions.get(local_task_id, 0))
+                               minimum_version=self._pi_task_versions.get(local_task_id, 0),
+                               **({"agent_host": self.implementation.name} if proof is resume_observation else {}))
             if observed:
-                self._pi_task_versions[local_task_id] = result.private_meta[META_KEY]["taskVersion"]
+                self._pi_task_versions[local_task_id] = result.private_meta[proof.META_KEY]["taskVersion"]
         if (operation_ids or interaction_ids) and not observed:
             await self.call_for_task(
                 local_task_id,
@@ -455,6 +458,10 @@ class ReferenceTaskDriver:
                 recovery_class="unsafe",
             )
         if isinstance(interaction, Mapping) and interaction.get("interactionId"):
+            if (observed and interaction.get("type") == "execution_authorization"
+                    and interaction.get("state") == "completed"
+                    and await self.resume_completed_successor(local_task_id, interaction, resumed_from)):
+                return
             presented = await self.present_interaction(
                 local_task_id,
                 str(interaction["interactionId"]),
@@ -536,6 +543,10 @@ class ReferenceTaskDriver:
                 error=error if isinstance(error, Mapping) else None,
             )
 
+    async def resume_completed_successor(self, local_task_id, interaction, resumed_from):
+        """Only a bound coordinator with a durable source claim may opt in."""
+        return False
+
     async def present_interaction(
         self,
         local_task_id: str,
@@ -596,12 +607,16 @@ class ReferenceTaskDriver:
             meta=self.host_context(),
             recovery_class="read",
         )
+        if wait_seconds and result.is_error:
+            error = str(result.payload().get("error") or result.content)[:4096].lower()
+            if "wait_seconds" in error and any(word in error for word in ("unexpected", "unsupported", "extra_forbidden", "extra inputs")):
+                raise InteractionWaitUnsupported("Server does not support interaction waiting")
         interaction = result.private_meta.get(PRIVATE_INTERACTION_META_KEY)
         if not isinstance(interaction, Mapping):
             interaction = result.payload().get("interaction")
         if not isinstance(interaction, Mapping):
             raise RuntimeError("AgentBridge returned no interaction state")
-        return dict(interaction)
+        return {**interaction, **({"_wait_supported": result.payload().get("waitSupported") is True} if wait_seconds else {})}
 
     async def note_interaction_state(
         self,
@@ -750,11 +765,12 @@ class ReferenceTaskDriver:
             recovery_class="read",
         )
         snapshot = result.payload()
-        if self.implementation.name == "pi" and not result.is_error:
+        if self.implementation.name in {"pi", "nanobot"} and not result.is_error:
             current = snapshot.get("task") or {}
             version = current.get("version")
             if (type(version) is int and current.get("taskId") == task["task_id"]
                     and current.get("userSubject") == identity.expected_subject
+                    and current.get("agentHost") == self.implementation.name
                     and current.get("originEndpointId") == task["endpoint_id"]
                     and current.get("activeConversationRef") == task["conversation_ref"]):
                 self._pi_task_versions[local_task_id] = max(version, self._pi_task_versions.get(local_task_id, 0))

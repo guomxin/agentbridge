@@ -50,8 +50,8 @@ def fixed_references(payload):
 
 
 def matches(receipt, payload, *, private_interaction, nonce, resumed_from, task_id, subject,
-            endpoint, conversation, minimum_version):
-    if (not isinstance(payload, dict) or not isinstance(receipt, dict) or not nonce or receipt.get("schema") != SCHEMA
+            endpoint, conversation, minimum_version, agent_host="pi", schema=SCHEMA):
+    if (not isinstance(payload, dict) or not isinstance(receipt, dict) or not nonce or receipt.get("schema") != schema
             or receipt.get("nonce") != nonce or receipt.get("resumedFrom") != resumed_from
             or payload.get("resumedFromInteractionId") != resumed_from or payload.get("taskId") != task_id):
         return False
@@ -71,7 +71,7 @@ def matches(receipt, payload, *, private_interaction, nonce, resumed_from, task_
         return False
     identities = (task.get("agentHost"), task.get("userSubject"), task.get("taskId"),
                   task.get("originEndpointId"), task.get("activeConversationRef"))
-    if identities != ("pi", subject, task_id, endpoint, conversation) or task.get("currentOperationId") != refs[0][0]:
+    if identities != (agent_host, subject, task_id, endpoint, conversation) or task.get("currentOperationId") != refs[0][0]:
         return False
     if refs[1]:
         return task.get("status") == "waiting_user" and task.get("currentInteractionId") == refs[1][0]

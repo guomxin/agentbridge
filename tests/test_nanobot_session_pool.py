@@ -448,7 +448,8 @@ def test_deferred_terminal_flushes_on_reconcile_without_burning_attempts_and_ear
             )
 
         # 1. While run is accepted/working, reconcile delivers Result View EARLY (before LLM reply completes).
-        pilot.reconcile()
+        from tests.support.channel_idle import settle
+        settle(pilot)
         assert gw.result_view_calls == 1
         assert len(api.sent) == 1
         assert "2 项 OA 待办" in api.sent[0]["text"]
@@ -469,7 +470,8 @@ def test_deferred_terminal_flushes_on_reconcile_without_burning_attempts_and_ear
         # 3. Run completes: reconcile sends final reply, skips duplicate Result View,
         #    and IMMEDIATELY flushes the deferred terminal event with attempt=1!
         gw.run_state = "completed"
-        pilot.reconcile()
+        from tests.support.channel_idle import settle
+        settle(pilot)
         assert len(api.sent) == 3  # [result_view, assistant_reply, terminal_succeeded]
         assert "已查询 2 项 OA 待办" in api.sent[1]["text"]
         assert api.sent[2]["text"] == TerminalMessages.TEXT["succeeded"]
@@ -482,7 +484,8 @@ def test_deferred_terminal_flushes_on_reconcile_without_burning_attempts_and_ear
         }]
         assert pilot.terminal._deferred_terminal == {}
     finally:
-        pilot.db.close()
+        from tests.support.channel_idle import close
+        close(pilot)
 
 
 def test_notifications_passes_clamped_wait_seconds_only_when_positive(tmp_path, monkeypatch):

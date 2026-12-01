@@ -79,7 +79,7 @@ async def read(host, record, body):
         raise web.HTTPForbidden()
     if row["task"] is None and row["kind"] != "credential":
         raise web.HTTPForbidden()
-    async with open_host_session(host, request, lane="control") as (session, meta, level):
+    async with open_host_session(host, request, lane="native-card-state") as (session, meta, level):
         if (level not in {"L2", "L3"} or (level == "L2" and (row["kind"] != "credential" or row["task"]))
                 or not await verify_telegram_binding(session, request["instance"], request["subject"], meta,
                     request["endpointKey"], host_type=request.get("hostType", "nanobot"))):

@@ -1,6 +1,7 @@
 """Use the common delivery protocol with one exact Pi identity, endpoint and pairing generation."""
 from contextlib import asynccontextmanager
 import json
+from pathlib import Path
 
 from starlette.exceptions import HTTPException
 
@@ -18,6 +19,12 @@ class Delivery:
             "telegram-workspace-media-v2": "workspace-media-v2",
             "telegram-media-source": "telegram-media",
             "telegram-media-append": "telegram-media",
+            "telegram-timeline": "telegram-history",
+            "telegram-received-source": "telegram-reception",
+            "telegram-chat-validate": "delivery-permit",
+            "telegram-watch-validate": "delivery-permit",
+            "telegram-chat-receipt": "delivery-receipt",
+            "telegram-notification-receipt": "delivery-receipt",
         }.get(action, "control")
         self.instance = host.instance
         self.coordinator = host.coordinator
@@ -85,7 +92,18 @@ async def dispatch(host, record, action, body):
     from nanobot_agentbridge import artifacts, notifications, telegram_tasks, telegram_timeline
 
     delivery = Delivery(host, record, action)
+    if action == "telegram-task" and body.get("operation") == "card_state":
+        delivery.lane = "native-card-state"
+    if action == "telegram-artifact-file":
+        delivery.lane = "delivery-issue-card" if body.get("withBody") is True else "delivery-permit"
+    elif action == "telegram-workspace-media":
+        delivery.lane = ("delivery-issue-card" if body.get("action") in {"claim", "read"}
+                         else "delivery-receipt" if body.get("action") == "ack" else "delivery-permit")
     try:
+        if action in {"telegram-workspace-result-view", "telegram-workspace-media-v2"} and "pairingRef" in body and body.get("action") != "ack":
+            from nanobot_agentbridge.workspace_query_delivery import delivery_lane
+            req = delivery.worker_payload(record, None)
+            delivery.lane = delivery_lane(req, Path(req["userDir"]) / "coordinated-runs.sqlite3", body)
         if action == "artifact-reissue":
             key, run = body.get("requestKey"), body.get("runId")
             entry = host.ledger.lookup(delivery.binding, key) if isinstance(key, str) else None

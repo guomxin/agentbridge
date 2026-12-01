@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 from time import perf_counter
 from typing import (
@@ -45,6 +46,7 @@ from agentbridge.adapters.base import (
     AdapterLoginRequired,
     AdapterSessionCheckUnavailable,
 )
+from agentbridge.adapters.timing import timing_scope as adapter_timing_scope
 from agentbridge.adapters.taihua import (
     TAIHUA_ADAPTER_ID,
     TAIHUA_SYSTEM_ID,
@@ -4587,6 +4589,24 @@ class CentralCapabilityService:
             ) as worker:
                 yield worker
 
+    @contextmanager
+    def _observed_worker(self, worker_factory, session, adapter, trace_id, operation_id):
+        """Measure actual worker acquisition/cleanup separately from its use."""
+        timing = {"trace_id": trace_id, "operation_id": operation_id}
+        manager = worker_factory(session, adapter)
+        with self.runtime_governance.timing(**timing, stage="worker.start"):
+            worker = manager.__enter__()
+        try:
+            yield worker
+        except BaseException:
+            with self.runtime_governance.timing(**timing, stage="worker.close"):
+                suppressed = manager.__exit__(*sys.exc_info())
+            if not suppressed:
+                raise
+        else:
+            with self.runtime_governance.timing(**timing, stage="worker.close"):
+                manager.__exit__(None, None, None)
+
     def _invoke_adapter(
         self,
         *args,
@@ -4616,7 +4636,9 @@ class CentralCapabilityService:
             side_effect_boundary=boundary,
         )
         try:
-            result = self._invoke_adapter_unobserved(*args, **kwargs)
+            with self.runtime_governance.timing_batch(), adapter_timing_scope(lambda stage: self.runtime_governance.timing(
+                    trace_id=trace_id, operation_id=context.operation_id, stage=stage)):
+                result = self._invoke_adapter_unobserved(*args, **kwargs)
         except Exception as exc:
             failure = classify_runtime_error(exc)
             self.runtime_governance.finish_span(
@@ -4701,8 +4723,11 @@ class CentralCapabilityService:
                     def acquire_worker():
                         nonlocal worker
                         if worker is None:
-                            worker = worker_stack.enter_context(worker_factory(session, adapter))
-                            worker.restore_session_state(state)
+                            worker = worker_stack.enter_context(self._observed_worker(
+                                worker_factory, session, adapter, context.trace_id, context.operation_id))
+                            with self.runtime_governance.timing(trace_id=context.trace_id,
+                                    operation_id=context.operation_id, stage="worker.restore_session"):
+                                worker.restore_session_state(state)
                             scope = getattr(adapter, "capability_scope", None)
                             if callable(scope):
                                 worker_stack.enter_context(scope(worker))
@@ -4919,10 +4944,9 @@ class CentralCapabilityService:
                                 report=result,
                                 task_id=task_id,
                             )
-                    self.session_states.save(
-                        session["session_id"],
-                        worker.capture_session_state(),
-                    )
+                    with self.runtime_governance.timing(trace_id=context.trace_id,
+                            operation_id=context.operation_id, stage="worker.save_session"):
+                        self.session_states.save(session["session_id"], worker.capture_session_state())
                     if document_search:
                         self.sessions.touch_activity(session["session_id"])
                     return result

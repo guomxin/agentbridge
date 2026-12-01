@@ -9,6 +9,7 @@ import pytest
 from aiohttp import web
 
 from tests.support.nanobot_telegram_loopback import fixture
+from tests.support.channel_idle import settle, close as close_channel
 from tests.test_nanobot_telegram_presentation import _interaction
 from nanobot_agentbridge.native_card_state import remember, read
 from nanobot_agentbridge.telegram import TelegramRejected
@@ -38,7 +39,7 @@ def close(pilot, monkeypatch, original, state="completed"):
         return {"source": original, "state": state}
     monkeypatch.setattr(pilot.gateway, "_request", request)
     pilot.native_card_closures.next_poll = 0
-    pilot.reconcile()
+    settle(pilot)
     return seen
 
 
@@ -55,11 +56,11 @@ def test_native_positive_original_receipt_closes_once_and_restarts(tmp_path, mon
         assert wire["deliveries"][1]["reply_parameters"]["message_id"] == 701
         assert "reply_markup" not in wire["deliveries"][1]
         assert not wire["admissions"]
-        pilot.db.close()
+        close_channel(pilot)
         pilot = create()
         assert not close(pilot, monkeypatch, original, terminal)
         assert len(wire["deliveries"]) == 2
-        pilot.db.close()
+        close_channel(pilot)
 
 
 @pytest.mark.parametrize("reason", ["legacy", "unknown", "changed", "revoked", "boolean"])
@@ -83,11 +84,11 @@ def test_native_without_original_proof_or_binding_cannot_close(tmp_path, monkeyp
         wire["lost_delivery"] = False
         assert not close(pilot, monkeypatch, original)
         assert len(wire["deliveries"]) == 1
-        pilot.db.close()
+        close_channel(pilot)
         pilot = create()
         assert not close(pilot, monkeypatch, original)
         assert len(wire["deliveries"]) == 1
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_native_unknown_close_never_replays_even_after_restart(tmp_path, monkeypatch):
@@ -98,12 +99,12 @@ def test_native_unknown_close_never_replays_even_after_restart(tmp_path, monkeyp
         wire["lost_delivery"] = True
         close(pilot, monkeypatch, original)
         assert pilot.db.execute("SELECT state FROM telegram_native_card_closures").fetchone()[0] == "delivery_unknown"
-        pilot.db.close()
+        close_channel(pilot)
         wire["lost_delivery"] = False
         pilot = create()
         assert not close(pilot, monkeypatch, original)
         assert len(wire["deliveries"]) == 2
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_native_crash_crossing_send_preserves_unknown(tmp_path, monkeypatch):
@@ -117,12 +118,12 @@ def test_native_crash_crossing_send_preserves_unknown(tmp_path, monkeypatch):
             raise SystemExit("after physical send")
         monkeypatch.setattr(pilot.api, "call", crash)
         with pytest.raises(SystemExit): close(pilot, monkeypatch, original)
-        pilot.db.close()
+        close_channel(pilot)
         pilot = create()
         assert not close(pilot, monkeypatch, original)
         assert len(wire["deliveries"]) == 2
         assert pilot.db.execute("SELECT state FROM telegram_native_card_closures").fetchone()[0] == "delivery_unknown"
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_explicit_429_only_retries_after_due_with_original_pair(tmp_path, monkeypatch):
@@ -136,14 +137,14 @@ def test_explicit_429_only_retries_after_due_with_original_pair(tmp_path, monkey
         close(pilot, monkeypatch, original)
         assert pilot.db.execute("SELECT state,attempt FROM telegram_native_card_closures").fetchone()[:] == ("retry_wait",1)
         monkeypatch.setattr(pilot.api, "call", physical)
-        pilot.db.close()
+        close_channel(pilot)
         pilot = create()
         assert not close(pilot, monkeypatch, original)
         with pilot.db: pilot.db.execute("UPDATE telegram_native_card_closures SET not_before=0")
         close(pilot, monkeypatch, original)
         assert len(wire["deliveries"]) == 2
         assert pilot.db.execute("SELECT state,attempt FROM telegram_native_card_closures").fetchone()[:] == ("delivered",2)
-        pilot.db.close()
+        close_channel(pilot)
 
 
 @pytest.mark.parametrize("host_type,level,task", [("nanobot","L2",False),("pi","L2",False),
@@ -206,12 +207,12 @@ def test_same_task_two_interactions_and_other_subject_have_separate_originals(tm
             if route != "telegram-task": return original(route,body,**kw)
             return {"source":body["source"],"state":"completed"}
         monkeypatch.setattr(pilot.gateway,"_request",request)
-        pilot.reconcile()
+        settle(pilot)
         assert len(wire["deliveries"]) == 6
         assert [(row["chat_id"],row["reply_parameters"]["message_id"]) for row in wire["deliveries"][3:]] == [(501,701),(501,702),(502,703)]
-        pilot.native_card_closures.next_poll=0;pilot.reconcile()
+        pilot.native_card_closures.next_poll=0;settle(pilot)
         assert len(wire["deliveries"]) == 6
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_existing_mirror_or_historical_card_never_becomes_native_watch(tmp_path):
@@ -224,7 +225,7 @@ def test_existing_mirror_or_historical_card_never_becomes_native_watch(tmp_path)
         arm(pilot,original)
         assert not wire["deliveries"]
         assert not pilot.db.execute("SELECT 1 FROM telegram_native_card_watches").fetchone()
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_native_closed_watch_does_not_starve_more_than_eight_new_cards(tmp_path,monkeypatch):
@@ -237,14 +238,14 @@ def test_native_closed_watch_does_not_starve_more_than_eight_new_cards(tmp_path,
             if route!='telegram-task': return gateway(route,body,**kw)
             return {'source':body['source'],'state':'expired'}
         monkeypatch.setattr(pilot.gateway,'_request',request)
-        pilot.reconcile()
+        settle(pilot)
         assert len(wire['deliveries'])==18
-        pilot.native_card_closures.next_poll=0;pilot.reconcile()
+        pilot.native_card_closures.next_poll=0;settle(pilot)
         assert len(wire['deliveries'])==20
         checked=[row[0] for row in pilot.db.execute('SELECT checked_at FROM telegram_native_card_watches')]
-        pilot.native_card_closures.next_poll=0;pilot.reconcile()
+        pilot.native_card_closures.next_poll=0;settle(pilot)
         assert checked==[row[0] for row in pilot.db.execute('SELECT checked_at FROM telegram_native_card_watches')]
-        pilot.db.close()
+        close_channel(pilot)
 
 
 @pytest.mark.parametrize('level',['L2','L3'])
@@ -311,15 +312,15 @@ def test_positive_original_offline_longer_than_a_day_still_closes_once(tmp_path,
     import time
     original=source()
     with fixture(tmp_path) as (wire,_,create):
-        pilot=create();arm(pilot,original);pilot.db.close()
+        pilot=create();arm(pilot,original);close_channel(pilot)
         future=time.time()+25*3600
         monkeypatch.setattr('nanobot_agentbridge.native_card_closures.time.time',lambda:future)
         pilot=create()
         close(pilot,monkeypatch,original,'expired')
         assert len(wire['deliveries'])==2 and wire['deliveries'][1]['text']==text('credential','expired')
-        pilot.native_card_closures.next_poll=0;pilot.reconcile()
+        pilot.native_card_closures.next_poll=0;settle(pilot)
         assert len(wire['deliveries'])==2
-        pilot.db.close()
+        close_channel(pilot)
 
 
 def test_close_cannot_reuse_original_platform_receipt(tmp_path,monkeypatch):
@@ -334,6 +335,6 @@ def test_close_cannot_reuse_original_platform_receipt(tmp_path,monkeypatch):
         monkeypatch.setattr(pilot.api,'call',reused)
         close(pilot,monkeypatch,original)
         assert pilot.db.execute('SELECT state,receipt FROM telegram_native_card_closures').fetchone()[:]==('delivery_unknown',None)
-        pilot.native_card_closures.next_poll=0;pilot.reconcile()
+        pilot.native_card_closures.next_poll=0;settle(pilot)
         assert len(wire['deliveries'])==2
-        pilot.db.close()
+        close_channel(pilot)

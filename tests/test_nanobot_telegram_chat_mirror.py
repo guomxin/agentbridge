@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from tests.support.nanobot_telegram_loopback import BOT
+from tests.support.channel_idle import settle, close
 from nanobot_agentbridge.chat_mirror import projected_chat, telegram_parts
 from nanobot_agentbridge.notifications import notifications
 from nanobot_agentbridge.telegram import TelegramPilot, TelegramUnavailable
@@ -74,16 +75,18 @@ def test_first_chat_after_pairing_works_without_local_inbound_or_task(tmp_path):
     gateway.discovery.extend(["502", "untrusted"])
     p = pilot(tmp_path, api, gateway)
     p.poll_once()
+    settle(p, reconcile=False)
     assert p.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
     assert len(api.sent) == len(gateway.validations) == len(gateway.acks) == 1
     assert api.sent[0]["chat_id"] == 501 and api.sent[0]["text"] == "【网页端 · 智能体】\n网页消息"
     assert gateway.acks[0]["delivered"] is True
-    p.db.close()
+    close(p)
     p = pilot(tmp_path, api, gateway)
     p.poll_once()
+    settle(p, reconcile=False)
     assert len(api.sent) == len(gateway.validations) == 1
     assert len(gateway.acks) == 2
-    p.db.close()
+    close(p)
 
 
 def test_long_unicode_resumes_only_unsent_parts_after_new_lease(tmp_path):
@@ -95,15 +98,15 @@ def test_long_unicode_resumes_only_unsent_parts_after_new_lease(tmp_path):
     assert len(parts) == 3 and "".join(parts).removeprefix("【网页端 · 你】\n") == text
     assert all(len(part.encode("utf-16-le")) <= 8192 for part in parts)
     gateway.allowed = [True, False]
-    p.terminal.chat.poll(501, gateway.binding, "pinned", message)
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], message)
     assert [entry["text"] for entry in api.sent] == parts[:1] and not gateway.acks
-    p.db.close()
+    close(p)
     p = pilot(tmp_path, api, gateway)
-    p.terminal.chat.poll(501, gateway.binding, "pinned", {**message, "attempt": 2})
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], {**message, "attempt": 2})
     assert [entry["text"] for entry in api.sent] == parts and gateway.acks[-1]["delivered"]
     assert len(gateway.validations) == 4
     assert p.db.execute("SELECT COUNT(DISTINCT receipt) FROM chat_mirror_parts WHERE state='delivered'").fetchone()[0] == 3
-    p.db.close()
+    close(p)
 
 
 def test_ambiguous_part_stops_later_parts_and_restart_never_resends(tmp_path):
@@ -111,16 +114,16 @@ def test_ambiguous_part_stops_later_parts_and_restart_never_resends(tmp_path):
     p = pilot(tmp_path, api, gateway)
     message = event("汉😀" * 5000)
     api.failure_at = 2
-    p.terminal.chat.poll(501, gateway.binding, "pinned", message)
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], message)
     assert len(api.sent) == 2 and not gateway.acks[-1]["delivered"]
     assert [r[0] for r in p.db.execute("SELECT state FROM chat_mirror_parts ORDER BY part")] == ["delivered", "delivery_unknown"]
-    p.db.close()
+    close(p)
     p = pilot(tmp_path, api, gateway)
-    p.terminal.chat.poll(501, gateway.binding, "pinned", {**message, "attempt": 2})
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], {**message, "attempt": 2})
     p.terminal.chat.poll(501, gateway.binding, "changed", {**message, "attempt": 3})
-    p.terminal.chat.poll(501, gateway.binding, "pinned", {**message, "deliveryId": str(uuid4())})
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], {**message, "deliveryId": str(uuid4())})
     assert len(api.sent) == len(gateway.acks) == 2 and not gateway.acks[-1]["delivered"]
-    p.db.close()
+    close(p)
 
 
 def test_wrong_receipt_and_crash_after_send_boundary_never_repeat(tmp_path):
@@ -128,14 +131,14 @@ def test_wrong_receipt_and_crash_after_send_boundary_never_repeat(tmp_path):
     api.wrong_chat = True
     p = pilot(tmp_path, api, gateway)
     message = event()
-    p.terminal.chat.poll(501, gateway.binding, "scope", message)
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], message)
     assert not gateway.acks[-1]["delivered"] and len(api.sent) == 1
-    p.db.execute("UPDATE chat_mirror_parts SET state='sending'"); p.db.commit(); p.db.close()
+    p.db.execute("UPDATE chat_mirror_parts SET state='sending'"); p.db.commit(); close(p)
     p = pilot(tmp_path, api, gateway)
-    p.terminal.chat.poll(501, gateway.binding, "scope", {**message, "attempt": 2})
+    p.terminal.chat.poll(501, gateway.binding, p._binding(501)[1], {**message, "attempt": 2})
     assert not gateway.acks[-1]["delivered"] and len(api.sent) == 1
     assert p.db.execute("SELECT state FROM chat_mirror_parts").fetchone()[0] == "delivery_unknown"
-    p.db.close()
+    close(p)
 
 
 def claim_item(line, workspace="web-first"):

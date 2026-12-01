@@ -95,6 +95,32 @@ def pi_telegram_sender(spec: dict, subject: str, bot=None) -> str | None:
         return None
 
 
+def _coalesced_host_events(events, *, first_text):
+    """Keep the first text immediate and fold only consecutive text in one page.
+
+    The emitted sequence is the last original event consumed, not a new index.
+    Control events and page boundaries flush the pending text; nothing remains
+    buffered across a host request, disconnect or process restart.
+    """
+    fragments = []
+    sequence = None
+    for event in events:
+        if event["kind"] == "delta":
+            fragments.append(event["text"])
+            sequence = event["sequence"]
+            if first_text and event["text"]:
+                yield {"sequence": sequence, "kind": "delta", "text": "".join(fragments)}
+                fragments.clear()
+                first_text = False
+            continue
+        if fragments:
+            yield {"sequence": sequence, "kind": "delta", "text": "".join(fragments)}
+            fragments.clear()
+        yield event
+    if fragments:
+        yield {"sequence": sequence, "kind": "delta", "text": "".join(fragments)}
+
+
 class NanoBotGatewayClient:
     host_type = "nanobot"
 
@@ -344,7 +370,11 @@ class NanoBotGatewayClient:
                 yield {"type":"progress","kind":"private_interaction","runId":run_id,
                        "status":"closed","cardRevision":last_card_revision}
             last_card_revision = revision
-            for event in page["events"]:
+            # The consumer commits each visible snapshot before requesting the
+            # next one. Replaying hundreds of tiny deltas individually therefore
+            # delays an already completed answer behind hundreds of transactions.
+            # Keep the raw page length below for pagination/backoff decisions.
+            for event in _coalesced_host_events(page["events"], first_text=not text):
                 cursor = event["sequence"]
                 if self.host_type == "pi" and event["kind"] in {"tool_started", "tool_finished"}:
                     # Raw tool arguments and provider diagnostics never enter public progress events.

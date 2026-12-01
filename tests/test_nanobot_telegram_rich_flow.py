@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+from tests.support.channel_idle import settle, close as close_channel
 import sys
 import threading
 from uuid import uuid4
@@ -480,6 +481,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
             }
         ]
         pilot.poll_once()
+        settle(pilot, reconcile=False)
 
         assert len(state["received_sources"]) == 1
         assert state["received_sources"][0]["messageId"] == 10
@@ -518,6 +520,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
         ]
         pilot.next_notifications = 0
         pilot.poll_once()
+        settle(pilot, reconcile=False)
 
         # Delivery #2: Markdown formatted final answer (HTML); Delivery #3: Result View card (deduped across reconcile & poll).
         assert len(state["deliveries"]) == 3
@@ -547,6 +550,7 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
         ]
         pilot.next_notifications = 0
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         count_after_lost = len(state["deliveries"])
         assert any(r["deliveryId"] == "deliv-card-lost" and r["delivered"] is False for r in state["receipts"])
 
@@ -555,8 +559,9 @@ def test_telegram_pilot_rich_card_dedupe_result_view_markdown_typing_and_lost_re
         state["notifications"][0]["attempt"] = 2
         pilot.next_notifications = 0
         pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(state["deliveries"]) == count_after_lost
-        pilot.db.close()
+        close_channel(pilot)
     finally:
         server.shutdown()
 

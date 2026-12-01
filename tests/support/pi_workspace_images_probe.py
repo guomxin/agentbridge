@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from tests.support.channel_idle import close
 import secrets
 import signal
 import sqlite3
@@ -191,7 +192,7 @@ def fixture(directory, node, sdk, engine, *, notification_settings=False):
                 seed(SimpleNamespace(service=central.service), subject=subject, number=number)
         with sqlite3.connect(central.service.db_path) as db:
             db.execute(
-                "INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi','0.1.10','L3','isolated-web-image-test','isolated-fixture',CURRENT_TIMESTAMP)"
+                "INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi','0.1.11','L3','isolated-web-image-test','isolated-fixture',CURRENT_TIMESTAMP)"
             )
 
     token = private(directory / "route.token", secrets.token_urlsafe(40))
@@ -273,7 +274,7 @@ def fixture(directory, node, sdk, engine, *, notification_settings=False):
                 except Exception as exc:
                     failed.append(type(exc).__name__ + ": " + str(exc)[:80])
                 finally:
-                    pilot.db.close()
+                    close(pilot)
 
             thread = threading.Thread(target=consume, daemon=True)
             thread.start()

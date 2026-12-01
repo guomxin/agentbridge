@@ -289,7 +289,7 @@ class Host:
             from .workspace_query_delivery import acknowledge_receipt
             return await acknowledge_receipt(self, body, host_type="nanobot")
         if action == "ready":
-            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":"0.3.3" if self.coordinator else "0.2.0",
+            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":"0.3.4" if self.coordinator else "0.2.0",
                     "capabilities":["chat", "attachments", *(["credential_card"] if self.card_origins else []), *(["skill_trial"] if self.skill_trials else []), *(["skills","skill_model"] if self.skills else [])]}
         if action == "telegram-enroll":
             return {"confirmed":await self.enrollment.confirm(body["botId"],body["senderId"],body["code"])}
@@ -434,7 +434,7 @@ class Host:
             if not waiting and not task_card:
                 return {"available":False}
             try:
-                async with open_host_session(self, work, lane="control") as (session, meta, level):
+                async with open_host_session(self, work, lane="native-card-issue") as (session, meta, level):
                     if channel_for(record["endpoint_key"]) == "telegram":
                         from .telegram_identity import verify_telegram_binding
                         if not await verify_telegram_binding(session, self.instance, key[0], meta, record["endpoint_key"]):
@@ -466,7 +466,7 @@ class Host:
             try:
                 from .telegram_identity import verify_telegram_binding
                 from .telegram_presentation import normalize_result_view
-                async with open_host_session(self, work, lane="control") as (session, meta, level):
+                async with open_host_session(self, work, lane="delivery-issue-card") as (session, meta, level):
                     if level != "L3" or not await verify_telegram_binding(session, self.instance, key[0], meta, record["endpoint_key"]):
                         self.telegram_routes.known.pop(key, None)
                         return {"available": False}

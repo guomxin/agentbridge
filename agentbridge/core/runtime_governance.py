@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -8,6 +9,9 @@ import sqlite3
 from time import perf_counter
 from typing import Any, Iterator, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
+
+
+_timing_batch = ContextVar("agentbridge_diagnostic_timing_batch", default=None)
 
 
 SIDE_EFFECT_BOUNDARIES = (
@@ -634,6 +638,7 @@ class RuntimeGovernanceStore:
         status: str = "succeeded",
         error_code: str | None = None,
         dedupe_key: str | None = None,
+        _connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
         """Record completed diagnostic time without changing execution state.
 
@@ -642,15 +647,26 @@ class RuntimeGovernanceStore:
         This deliberately does not advance a side-effect boundary or reopen a
         terminal trace, unlike execution spans.
         """
-        connection = None
+        buffered = _timing_batch.get()
+        if _connection is None and buffered is not None and buffered[0] is self:
+            # Bound diagnostic memory even when a downstream retry loop is noisy.
+            if len(buffered[1]) < 2048:
+                buffered[1].append(dict(trace_id=trace_id, stage=stage, started_at=started_at,
+                    duration_ms=duration_ms, finished_at=finished_at or self._now(),
+                    operation_id=operation_id, interaction_id=interaction_id, metadata=metadata,
+                    status=status, error_code=error_code, dedupe_key=dedupe_key))
+            return None
+        connection = _connection
+        owns_connection = connection is None
         try:
             finished = finished_at or self._now()
             _duration_ms(started_at, finished)  # Validate both wall-clock instants.
             span_id = (str(uuid5(NAMESPACE_URL, f"agentbridge:timing:{trace_id}:{dedupe_key}"))
                        if dedupe_key else str(uuid4()))
-            connection = sqlite3.connect(self.db_path, timeout=0.02)
-            connection.row_factory = sqlite3.Row
-            connection.execute("BEGIN IMMEDIATE")
+            if owns_connection:
+                connection = sqlite3.connect(self.db_path, timeout=0.02)
+                connection.row_factory = sqlite3.Row
+                connection.execute("BEGIN IMMEDIATE")
             trace = connection.execute("SELECT * FROM runtime_traces WHERE trace_id=?", (trace_id,)).fetchone()
             if trace is None:
                 return None
@@ -677,14 +693,49 @@ class RuntimeGovernanceStore:
                  _canonical_json(safe_metadata)),
             )
             row = connection.execute("SELECT * FROM runtime_spans WHERE span_id=?", (span_id,)).fetchone()
-            connection.commit()
+            if owns_connection:
+                connection.commit()
             return _span_from_row(row)
         except Exception:
             # Diagnostic persistence must not change the business outcome.
             return None
         finally:
-            if connection is not None:
+            if owns_connection and connection is not None:
                 connection.close()
+
+    @contextmanager
+    def timing_batch(self) -> Iterator[None]:
+        """Persist one invocation's diagnostic timings in one short-budget transaction.
+
+        Only completed diagnostic spans are buffered. Execution state, write
+        authorization and authoritative results keep their original transactions.
+        A crash can lose these optional timings; it cannot lose a business receipt.
+        """
+        current = _timing_batch.get()
+        if current is not None and current[0] is self:
+            yield
+            return
+        rows = []
+        token = _timing_batch.set((self, rows))
+        try:
+            yield
+        finally:
+            _timing_batch.reset(token)
+            connection = None
+            try:
+                if rows:
+                    connection = sqlite3.connect(self.db_path, timeout=0.02)
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN IMMEDIATE")
+                    for row in rows:
+                        self.record_timing(**row, _connection=connection)
+                    connection.commit()
+            except Exception:
+                # Diagnostic contention or corruption cannot change an outcome.
+                pass
+            finally:
+                if connection is not None:
+                    connection.close()
 
     @contextmanager
     def timing(self, *, trace_id: str | None, stage: str, **kwargs: Any) -> Iterator[None]:

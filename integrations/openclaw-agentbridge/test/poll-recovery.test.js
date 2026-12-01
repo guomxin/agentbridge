@@ -125,3 +125,90 @@ test("an aborted long poll never dispatches a late completed response", async ()
   } } }, controller.signal);
   assert.equal(resumed, false);
 });
+
+test("completed surface waits for its authoritative resumable successor", async () => {
+  let calls = 0;
+  const notices = [];
+  const sleeps = [];
+  const coordinator = new InteractionCoordinator({ api: { logger: { info() {}, warn() {} } },
+    config: { pollIntervalSeconds: 2, maxPollSeconds: 300, allowedCardOrigins: [CARD_ORIGIN] },
+    sleep: async ms => sleeps.push(ms) });
+  coordinator.resume = async () => notices.push("resumed");
+  coordinator.notify = async (_record, state) => notices.push(state);
+  await coordinator.poll({ interaction: interaction(), mcpClient: { async callTool(name) {
+    assert.equal(name, "agentbridge_interaction_get");
+    calls += 1;
+    return { ...toolResult(interaction({ state: "completed", resume: { ready: calls === 2, completed: false } })),
+      waitSupported: true, waitedMs: 20 };
+  } } }, new AbortController().signal);
+  assert.equal(calls, 2);
+  assert.deepEqual(notices, ["resumed"]);
+  assert.deepEqual(sleeps, [2000]);
+});
+
+test("a completed resume receipt closes without waiting or another dispatch", async () => {
+  const notices = [];
+  const coordinator = new InteractionCoordinator({ api: { logger: { info() {}, warn() {} } },
+    config: { pollIntervalSeconds: 2, maxPollSeconds: 300, allowedCardOrigins: [CARD_ORIGIN] } });
+  coordinator.resume = async () => { throw new Error("must not replay completed resume"); };
+  coordinator.notify = async (_record, state) => notices.push(state);
+  await coordinator.poll({ interaction: interaction(), mcpClient: { async callTool() {
+    return { ...toolResult(interaction({ state: "completed", resume: { ready: false, completed: true } })),
+      waitSupported: true, waitedMs: 20 };
+  } } }, new AbortController().signal);
+  assert.deepEqual(notices, ["completed"]);
+});
+
+for (const ready of [true, false]) {
+  test(`already completed successor enters the normal status/lease/claim path (ready=${ready})`, async () => {
+    let calls = 0;
+    let resumes = 0;
+    const coordinator = new InteractionCoordinator({ api: { logger: { info() {}, warn() {} } },
+      config: { autoPoll: true, pollIntervalSeconds: 2, maxPollSeconds: 300, allowedCardOrigins: [CARD_ORIGIN] },
+      sleep: async () => {} });
+    coordinator.resume = async () => { resumes += 1; };
+    const record = { interaction: interaction({ state: "completed", resume: { ready, completed: false } }),
+      mcpClient: { async callTool(name) {
+        assert.equal(name, "agentbridge_interaction_get");
+        calls += 1;
+        return { ...toolResult(interaction({ state: "completed", resume: { ready: ready || calls > 1, completed: false } })),
+          waitSupported: true, waitedMs: 20 };
+      } } };
+    coordinator.startPolling(record);
+    coordinator.startPolling(record);
+    await Promise.all([...coordinator.polls.values()]);
+    assert.equal(calls, ready ? 1 : 2);
+    assert.equal(resumes, 1);
+  });
+}
+
+test("startPolling ignores a successor whose resume is already consumed", async () => {
+  const coordinator = new InteractionCoordinator({ api: { logger: { info() {}, warn() {} } },
+    config: { autoPoll: true, allowedCardOrigins: [CARD_ORIGIN] } });
+  coordinator.startPolling({ interaction: interaction({ state: "completed", resume: { ready: false, completed: true } }),
+    mcpClient: { async callTool() { assert.fail("consumed successor must not be polled"); } } });
+  assert.equal(coordinator.polls.size, 0);
+});
+
+test("completed successor with a lost dispatch reply remains claimed across late arrivals", async () => {
+  let commits = 0;
+  const coordinator = new InteractionCoordinator({ api: { logger: { info() {}, warn() {} } },
+    config: { autoPoll: true, pollIntervalSeconds: 2, maxPollSeconds: 300, allowedCardOrigins: [CARD_ORIGIN] } });
+  coordinator.notify = async () => {};
+  const card = interaction({ state: "completed", resume: { ready: true, completed: false } });
+  const record = { interaction: card, resumeStarted: false, taskId: "original-task", mcpClient: { async callTool(name) {
+    if (name === "agentbridge_interaction_get") return { ...toolResult(card), waitSupported: true, waitedMs: 20 };
+    if (name === "agentbridge_host_coordinator_lease_acquire") return { coordinatorLease: { hostInstanceId: "openclaw-gateway", version: 1 } };
+    assert.equal(name, "agentbridge_interaction_resume");
+    commits += 1;
+    throw Object.assign(new Error("synthetic reply loss"), { code: "MCP_UNREACHABLE", retryable: true });
+  } } };
+  coordinator.startPolling(record);
+  coordinator.startPolling(record);
+  await Promise.all([...coordinator.polls.values()]);
+  // A late snapshot can restore a fresh record, but the original claim survives.
+  coordinator.startPolling({ ...record, resumeStarted: false });
+  await Promise.all([...coordinator.polls.values()]);
+  assert.equal(commits, 1);
+  assert.equal(coordinator.resumeClaims.has(card.interactionId), true);
+});

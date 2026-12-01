@@ -3,6 +3,8 @@
 import base64
 from pathlib import PurePosixPath
 
+from .channel_steps import Request, run_sync
+
 
 def document_receipt(result, bot, chat, size):
     from .telegram import numeric
@@ -27,6 +29,10 @@ def document_receipt(result, bot, chat, size):
 
 
 def deliver_file(pilot, chat, binding, digest, event):
+    return run_sync(pilot, file_steps(pilot, chat, binding, digest, event))
+
+
+def file_steps(pilot, chat, binding, digest, event):
     from .telegram import TelegramUnavailable
 
     artifact = event["artifactId"]
@@ -39,7 +45,7 @@ def deliver_file(pilot, chat, binding, digest, event):
     }
 
     def acknowledge(delivered, outcome=None):
-        pilot.gateway._request(
+        yield Request(
             "telegram-notification-receipt",
             {
                 **request,
@@ -53,10 +59,10 @@ def deliver_file(pilot, chat, binding, digest, event):
     ).fetchone()
     if row is None:
         # All network calls before the durable send boundary are idempotent reads.
-        response = pilot.gateway._request("telegram-artifact-file", {**request, "withBody": True}, timeout=45)
+        response = yield Request("telegram-artifact-file", {**request, "withBody": True}, timeout=45, lane="slow", stage="issue")
         file = response.get("file") or {}
         if response.get("allowed") is not True or response.get("artifactId") != artifact:
-            acknowledge(False)
+            yield from acknowledge(False)
             return
         name, mime, size = file.get("filename"), file.get("contentType"), file.get("size")
         if (
@@ -70,22 +76,23 @@ def deliver_file(pilot, chat, binding, digest, event):
             or type(size) is not int
             or not 0 < size <= 32 * 1024 * 1024
         ):
-            acknowledge(False)
+            yield from acknowledge(False)
             return
         try:
             data = base64.b64decode(file["contentBase64"], validate=True)
         except (KeyError, TypeError, ValueError):
-            acknowledge(False)
+            yield from acknowledge(False)
             return
         if len(data) != size:
-            acknowledge(False)
+            yield from acknowledge(False)
             return
         active, current_digest = pilot._binding(chat)
         if active != binding or current_digest != digest:
             return
-        permitted = pilot.gateway._request("telegram-artifact-file", {**request, "withBody": False})
-        if permitted.get("allowed") is not True or permitted.get("artifactId") != artifact:
-            acknowledge(False)
+        permitted = yield Request("telegram-artifact-file", {**request, "withBody": False}, stage="begin")
+        if (permitted.get("allowed") is not True or permitted.get("artifactId") != artifact
+                or pilot._binding(chat) != (binding, digest)):
+            yield from acknowledge(False)
             return
         with pilot.db:
             reserved = pilot.db.execute(
@@ -116,4 +123,4 @@ def deliver_file(pilot, chat, binding, digest, event):
     else:
         state = row["state"]
     if state != "sending":
-        acknowledge(state == "attachment_sent", state)
+        yield from acknowledge(state == "attachment_sent", state)

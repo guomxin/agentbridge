@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Mapping, TYPE_CHECKING
 from .recovery_policy import interaction_resume_allowed, resume_claim_allowed
+from .mcp_client import is_transient_transport_error
 
 if TYPE_CHECKING:
     from .task_driver import ReferenceTaskDriver
@@ -11,6 +12,10 @@ if TYPE_CHECKING:
 TERMINAL_INTERACTION_STATES = frozenset(
     {"declined", "expired", "failed", "superseded"}
 )
+
+
+class InteractionWaitUnsupported(RuntimeError):
+    """The server explicitly rejected the optional read-only wait argument."""
 
 
 class InteractionDriver:
@@ -52,22 +57,34 @@ class InteractionDriver:
     async def _monitor(self, local_task_id: str, interaction_id: str) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.maximum_wait_seconds
+        long_poll_seconds = self.long_poll_seconds
+        failures = 0
         try:
             while loop.time() < deadline:
                 started = loop.time()
-                if self.long_poll_seconds > 0:
-                    remaining = max(0.0, deadline - started)
-                    wait_seconds = min(self.long_poll_seconds, remaining)
-                    current = await self.task_driver.get_interaction(
-                        local_task_id,
-                        interaction_id,
-                        wait_seconds=wait_seconds if wait_seconds >= 0.25 else None,
-                    )
-                else:
-                    current = await self.task_driver.get_interaction(
-                        local_task_id,
-                        interaction_id,
-                    )
+                try:
+                    if long_poll_seconds > 0:
+                        remaining = max(0.0, deadline - started)
+                        wait_seconds = min(long_poll_seconds, remaining)
+                        current = await self.task_driver.get_interaction(
+                            local_task_id, interaction_id,
+                            wait_seconds=wait_seconds if wait_seconds >= 0.25 else None)
+                    else:
+                        current = await self.task_driver.get_interaction(local_task_id, interaction_id)
+                    failures = 0
+                except InteractionWaitUnsupported:
+                    long_poll_seconds = 0
+                    await asyncio.sleep(min(self.poll_interval_seconds, max(0, deadline - loop.time())))
+                    continue
+                except Exception as exc:
+                    if not is_transient_transport_error(exc):
+                        raise
+                    failures += 1
+                    delay = min(30.0, self.poll_interval_seconds * 2 ** min(failures, 6))
+                    await asyncio.sleep(min(delay, max(0, deadline - loop.time())))
+                    continue
+                if current.pop("_wait_supported", True) is not True:
+                    long_poll_seconds = 0
                 state = str(current.get("state") or "").lower()
                 resume = current.get("resume")
                 resume = resume if isinstance(resume, Mapping) else {}
@@ -101,7 +118,7 @@ class InteractionDriver:
                         current,
                     )
                     return
-                if self.long_poll_seconds <= 0 or (loop.time() - started) < 0.5:
+                if long_poll_seconds <= 0 or (loop.time() - started) < 0.5:
                     await asyncio.sleep(self.poll_interval_seconds)
             await self.task_driver.mark_poll_deadline(
                 local_task_id,

@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "e896bfee0517"
+    "6cb3b3caa71b"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "Address all six findings from the 2026-11-29 sync hardening review: split strong Chinese/ASCII secret label boundaries from ordinary Chinese account descriptions in both Central redaction and OpenClaw 0.4.137, forward pairingRef through NanoBot 0.3.3 run_governed to Reference-Host, support verified server-side ResultViewService refresh/remaining_query renewal under independent-paired NanoBot without requiring external host protocol metadata, record additive nullable card_reason on workspace_query_deliveries and surface card_issuance diagnostics, return per-record receipt status from OpenClaw DurableTimelineProjection.capture (plus null-normalize optional fields before hashing), distinguish central sending_timeout from host-confirmed delivery_unknown so late explicit retry_after receipts can settle without ever replaying unknown platform outcomes, and harden workspace_query_acceptance waiting. All existing e896bfee0517 rows and named-column queries remain rollback-compatible with no data migration or historical replay."
+  "reason": "The central database schema is unchanged. Existing runs, interaction decisions, leases and delivery receipts retain their formats. NanoBot and Pi add optional host-local delivery timing records. The predecessor ignores the additional local table and continues from the same deduplication keys and receipts."
 }

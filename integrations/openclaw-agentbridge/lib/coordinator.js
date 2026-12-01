@@ -1991,10 +1991,13 @@ export class InteractionCoordinator {
   }
 
   startPolling(record) {
+    // Draft approval can create an already-completed authorization successor.
+    // Its completion still needs the normal status read, lease and resume claim.
     if (
       !this.config.autoPoll ||
       !record.mcpClient ||
-      !["pending", "processing"].includes(record.interaction.state) ||
+      !(["pending", "processing"].includes(record.interaction.state) ||
+        (record.interaction.state === "completed" && record.interaction.resume?.completed !== true)) ||
       this.polls.has(record.interaction.interactionId)
     ) {
       return;
@@ -2092,8 +2095,14 @@ export class InteractionCoordinator {
         continue;
       }
       if (!interactionResumeAllowed(current)) {
-        await this.notify(record, "completed", null);
-        return;
+        if (current.resume?.completed === true) {
+          await this.notify(record, "completed", null);
+          return;
+        }
+        // A completed surface and its resumable successor can commit separately.
+        // Re-read the same interaction; never turn this gap into another write.
+        delayBeforeNext = true;
+        continue;
       }
       await this.resume(record, signal);
       return;

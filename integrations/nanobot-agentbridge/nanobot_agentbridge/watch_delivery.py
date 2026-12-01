@@ -2,9 +2,14 @@
 
 from .chat_mirror import identifier
 from .telegram_timeline import telegram_text_fits
+from .channel_steps import Request, run_sync
 
 
 def deliver_watch(terminal, chat, binding, digest, event):
+    return run_sync(terminal.pilot, watch_steps(terminal, chat, binding, digest, event))
+
+
+def watch_steps(terminal, chat, binding, digest, event):
     from .telegram import TelegramUnavailable, numeric
 
     pilot = terminal.pilot
@@ -21,14 +26,15 @@ def deliver_watch(terminal, chat, binding, digest, event):
     active, current_digest = pilot._binding(chat)
     if active != binding or current_digest != digest:
         return
-    response = pilot.gateway._request("telegram-watch-validate", {"binding": binding, "deliveryId": delivery,
-                                                                 "attempt": attempt, "runId": run})
+    response = yield Request("telegram-watch-validate", {"binding": binding, "deliveryId": delivery,
+                                                                 "attempt": attempt, "runId": run}, stage="begin")
     if response.get("stale") is True:
         return
     if response.get("allowed") is False:
         terminal._ack_receipt(binding, delivery, run, attempt, True)
         return
-    if response.get("allowed") is not True or not telegram_text_fits(response.get("message")):
+    if (response.get("allowed") is not True or not telegram_text_fits(response.get("message"))
+            or pilot._binding(chat) != (binding, digest)):
         return
     # Validation failures above consume no attempt to send. Once the Bot API
     # is invoked its receipt may be unknown, so that delivery must never replay.

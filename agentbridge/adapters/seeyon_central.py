@@ -14,6 +14,7 @@ from copy import deepcopy
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from agentbridge.adapters.seeyon_history_query import read_filtered_history
+from agentbridge.adapters.timing import stage, timed
 from agentbridge.browser.read_budget import (
     ReadBudgetExceeded, check_read_deadline, remaining_seconds, remaining_ms,
 )
@@ -848,7 +849,8 @@ class SeeyonCentralAdapter:
         if scope is not None and "templates" in scope:
             return deepcopy(scope["templates"])
         try:
-            response = worker.request("GET", self.template_center_url, timeout_seconds=remaining_seconds(30))
+            with stage("oa.session_probe_http"):
+                response = worker.request("GET", self.template_center_url, timeout_seconds=remaining_seconds(30))
             check_read_deadline()
         except ReadBudgetExceeded:
             raise
@@ -936,6 +938,7 @@ class SeeyonCentralAdapter:
             f"home HTTP {home_status}: inconclusive)."
         )
 
+    @timed("oa.identity_probe")
     def probe_business_draft_session(self, worker) -> dict:
         """Observe the account on the authenticated home page before draft reads."""
         worker.goto(self.base_url, timeout_seconds=remaining_seconds(30))
@@ -1244,6 +1247,7 @@ class SeeyonCentralAdapter:
             affair_id=_validated_identifier(affair_id, "affair_id"),
         )
 
+    @timed("oa.materials_revalidation")
     def revalidate_workflow_detail(self, worker, *, collection: str, affair_id: str) -> tuple[dict, dict]:
         """Re-read an authoritative source and current materials without navigating."""
         collection = _validated_internal_collection(collection)
@@ -1323,6 +1327,7 @@ class SeeyonCentralAdapter:
         }))
         return source, self._render_workflow_source_detail(worker, source)
 
+    @timed("oa.workflow_collection")
     def _fetch_workflow_collection(
         self, worker, collection: str, *, start_date: date | None = None, end_date: date | None = None
     ) -> dict:
@@ -1749,6 +1754,7 @@ class SeeyonCentralAdapter:
             "The OA home page did not expose the pending section contract in time."
         )
 
+    @timed("oa.workflow_detail")
     def _render_workflow_detail(self, worker, *, collection: str, affair_id: str) -> tuple[dict, dict]:
         parsed = self._fetch_workflow_collection(worker, collection)
         source_item = next(
@@ -1765,6 +1771,7 @@ class SeeyonCentralAdapter:
             )
         return source_item, self._render_workflow_source_detail(worker, source_item)
 
+    @timed("oa.detail_page")
     def _render_workflow_source_detail(self, worker, source_item: dict) -> dict:
         if source_item.get("category") == "会议":
             from agentbridge.adapters.seeyon_meeting_reply import meeting_target, _view, _snapshot, meeting_review

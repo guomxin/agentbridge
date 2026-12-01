@@ -9,6 +9,7 @@ from agentbridge.core.chat_mirror import private_bot_chat_kind, private_bot_dige
 
 from .telegram_identity import identifier
 from .telegram_text import split_telegram_text
+from .channel_steps import Request, run_sync
 
 
 def projected_chat(item, workspace_endpoint, *, host_type="nanobot"):
@@ -67,6 +68,9 @@ class ChatMirrors:
             """)
 
     def poll(self, chat, binding, binding_digest, event):
+        return run_sync(self.pilot, self.steps(chat, binding, binding_digest, event))
+
+    def steps(self, chat, binding, binding_digest, event):
         from .telegram import TelegramUnavailable, numeric
 
         pilot = self.pilot
@@ -93,8 +97,8 @@ class ChatMirrors:
                     continue
                 delivered = False
                 break
-            permission = pilot.gateway._request("telegram-chat-validate", params)
-            if permission.get("allowed") is not True:
+            permission = yield Request("telegram-chat-validate", params, stage="begin")
+            if permission.get("allowed") is not True or pilot._binding(chat) != (binding, binding_digest):
                 return
             with pilot.db:
                 inserted = pilot.db.execute("INSERT OR IGNORE INTO chat_mirror_parts VALUES(?,?,?,?,'sending',NULL)", segment).rowcount
@@ -124,4 +128,4 @@ class ChatMirrors:
                     ("delivered" if delivered else "delivery_unknown", receipt if delivered else None, *segment))
             if not delivered:
                 break
-        pilot.gateway._request("telegram-chat-receipt", {**params, "delivered": bool(delivered)})
+        yield Request("telegram-chat-receipt", {**params, "delivered": bool(delivered)})

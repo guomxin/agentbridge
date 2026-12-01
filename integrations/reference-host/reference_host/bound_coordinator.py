@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -19,15 +20,16 @@ from .bound_commands import PREPARE, QUERY, command_snapshot, finish_query, quer
 from .host_profile import CoordinatorImplementation
 from .identity import IdentityConfig, IdentityRegistry
 from .runtime_collector import ReferenceHostRuntimeCollector
+from .recovery_policy import interaction_resume_allowed
 from .state import ReferenceHostState
 from .task_driver import ReferenceTaskDriver
 
 IMPLEMENTATION = CoordinatorImplementation(
-    "nanobot", "0.3.3", ("web_private", "telegram_private")
+    "nanobot", "0.3.4", ("web_private", "telegram_private")
 )
 
 
-PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.10", ("web_private", "telegram_private"))
+PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.11", ("web_private", "telegram_private"))
 
 
 class PersonalIdentity(IdentityConfig):
@@ -211,10 +213,10 @@ class BoundDriver(ReferenceTaskDriver):
                 return
             self.journal.execute("UPDATE coordinated SET phase='resuming' WHERE run=?", (self.req["runId"],))
         try:
-            fixed_pi = (self.implementation.name == "pi" and self.req.get("commandKind") == PREPARE
+            fixed_command = (self.implementation.name in {"pi", "nanobot"} and self.req.get("commandKind") == PREPARE
                         and not self.req.get("boundPlanId") and not self.journal.execute(
                             "SELECT 1 FROM batch_scope WHERE run=?", (self.req["runId"],)).fetchone())
-            if fixed_pi:
+            if fixed_command:
                 await super().resume_interaction(local_task_id, interaction_id, with_observation=True)
             else:
                 await super().resume_interaction(local_task_id, interaction_id)
@@ -227,6 +229,44 @@ class BoundDriver(ReferenceTaskDriver):
                 if await finish_query(self, local_task_id, task, command):
                     return
             raise
+
+    async def resume_completed_successor(self, local_task_id, interaction, resumed_from):
+        """Skip presentation only for the authenticated successor of our claimed draft.
+
+        The caller already checked a nonce-bound central observation. This method
+        adds the durable original interaction and command scope; the normal resume
+        still checks pairing/skill/lease and claims the successor before dispatch.
+        """
+        if (self.req.get("commandKind") != PREPARE or self.req.get("boundPlanId")
+                or interaction.get("type") != "execution_authorization"
+                or not interaction_resume_allowed(interaction)
+                or self.state.get_task(local_task_id).get("task_id") != self.req["task"]["taskId"]
+                or interaction.get("taskId", self.req["task"]["taskId"]) != self.req["task"]["taskId"]
+                or self.journal.execute("SELECT 1 FROM batch_scope WHERE run=?", (self.req["runId"],)).fetchone()):
+            return False
+        successor = interaction.get("interactionId")
+        if not isinstance(successor, str) or not successor or successor == resumed_from:
+            return False
+        try:
+            expires = datetime.fromisoformat(interaction["expiresAt"])
+            if expires <= datetime.now(timezone.utc):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+        with self.journal:
+            source = self.journal.execute("SELECT interaction,kind,phase FROM coordinated WHERE run=?",
+                                          (self.req["runId"],)).fetchone()
+            if (source != (resumed_from, "business_input", "resuming")
+                    or not self.journal.execute("SELECT 1 FROM resumes WHERE interaction=?", (resumed_from,)).fetchone()):
+                return False
+            self.journal.execute("UPDATE coordinated SET interaction=?,kind='execution_authorization',phase='waiting' WHERE run=?",
+                                 (successor, self.req["runId"]))
+        self.state.update_task(local_task_id, status="waiting_user", active_interaction_id=successor)
+        self.state.append_event(local_task_id=local_task_id, event_key=f"successor-ready:{successor}",
+            kind="interaction.successor_ready", summary="原确认已入账，继续同一授权后继",
+            payload={"interactionId": successor, "resumedFromInteractionId": resumed_from})
+        await self.resume_interaction(local_task_id, successor)
+        return True
 
     async def close_interaction(self, local_task_id, interaction):
         if self.req.get("commandKind") != QUERY:
@@ -425,7 +465,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
         implementation=implementation,
         instance_id=req["instance"],
         private_transport=True,
-        load_tool_catalog=not (implementation.name == "pi" and command),
+        load_tool_catalog=not command,
         poll_interval_seconds=0.35,
         maximum_interaction_wait_seconds=238,
     )
@@ -522,7 +562,6 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     "UPDATE coordinated SET local_task=? WHERE run=?",
                     (local_id, run_id),
                 )
-            collector.start()
             if command:
                 central_task, original = await command_snapshot(driver, local_id)
                 if original.get("state") != "pending":
@@ -561,11 +600,14 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     req["expectedCommit"] = contract["commitCapability"]
                     with journal:
                         journal.execute("UPDATE write_scope SET expected_commit=? WHERE run=?", (req["expectedCommit"], run_id))
+                collector.start()
                 await driver.process_tool_result(local_id, result)
             elif req.get("mode") == "durable_plan":
+                collector.start()
                 from .bound_plans import begin_write_plan
                 await begin_write_plan(driver, local_id, arguments, governed)
             else:
+                collector.start()
                 await driver.begin_governed(local_id, req["tool"], arguments, governed)
         else:
             row = journal.execute(
