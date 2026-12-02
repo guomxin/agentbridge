@@ -91,7 +91,7 @@ class PiResultCards:
         if not selected:
             return
         row, key, delay = selected
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
         try:
             state = self._deliver(row, key)
         except (GatewayRequestError, TelegramUnavailable) as error:
@@ -101,7 +101,7 @@ class PiResultCards:
 
     def advance(self):
         """Only result-view HTTP waits leave the sole sender thread."""
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
         if self.pending is not None:
             row, key, delay, binding, digest, future = self.pending
             if not future.done():

@@ -154,7 +154,7 @@ class WorkspaceResultCards:
                          timestamp(view.get("expiresAt"))]
             if None in deadlines or time.time() >= min(deadlines) or view.get("selectionAvailable") is not True:
                 continue
-            from .telegram import TelegramUnavailable
+            from .telegram_errors import TelegramUnavailable
             try:
                 self.terminal.send_once(claim.chat, claim.binding, claim.digest, "result_view:" + claim.task,
                                         render_result_view_message(view), delivery=delivery,

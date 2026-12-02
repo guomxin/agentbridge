@@ -567,7 +567,7 @@ class TerminalMessages:
         return row["message"] if row else None
 
     def send_once(self, chat, binding, digest, dedupe_key, params, *, delivery=None, reply_to=None, task_id=None, send_before=None, native_source=None):
-        from .telegram import TelegramUnavailable, numeric
+        from .telegram_errors import TelegramUnavailable, numeric
 
         pilot = self.pilot
         active, proof = pilot._binding(chat)
@@ -641,7 +641,7 @@ class TerminalMessages:
         )
 
     def _deliver_terminal_event(self, chat, binding, digest, event, original_message):
-        from .telegram import TelegramUnavailable, numeric
+        from .telegram_errors import TelegramUnavailable, numeric
 
         pilot = self.pilot
         delivery = event["deliveryId"]
@@ -756,7 +756,7 @@ class TerminalMessages:
 
     def drain_polls(self):
         from agentbridge.workspace.gateway import GatewayRequestError
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
         diagnostics = self.workspace_queries.diagnostics
         # The network worker owns no SQLite connection and no sending API.
         ready = [(chat, item) for chat, item in self.pending_polls.items() if item[2].done()][:8]
@@ -803,7 +803,7 @@ class TerminalMessages:
                 continue
             if kind == "artifact":
                 from .telegram_files import deliver_file, file_steps
-                from .telegram import TelegramUnavailable
+                from .telegram_errors import TelegramUnavailable
                 from agentbridge.workspace.gateway import GatewayRequestError
                 try:
                     if self.async_io:

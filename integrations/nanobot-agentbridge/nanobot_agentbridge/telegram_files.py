@@ -7,7 +7,7 @@ from .channel_steps import Request, run_sync
 
 
 def document_receipt(result, bot, chat, size):
-    from .telegram import numeric
+    from .telegram_errors import numeric
 
     document = result.get("document") if isinstance(result, dict) else None
     sender = result.get("from") if isinstance(result, dict) else None
@@ -33,7 +33,7 @@ def deliver_file(pilot, chat, binding, digest, event):
 
 
 def file_steps(pilot, chat, binding, digest, event):
-    from .telegram import TelegramUnavailable
+    from .telegram_errors import TelegramUnavailable
 
     artifact = event["artifactId"]
     key = (pilot.bot_id, chat, artifact)

@@ -50,7 +50,7 @@ def test_ensure_host_task_enforces_migrated_pairing_protocol(mirror, pair_fixtur
         title="迁移后任务",
         account_id="8001",
         host_instance_id=INSTANCE,
-        host_version="0.3.5",
+        host_version="0.3.6",
     )
     with pytest.raises(PermissionError):
         service.ensure_host_task(**common)
@@ -113,7 +113,7 @@ def test_bound_driver_sends_nanobot_protocol_v2_and_checks_pairing_generation():
     driver._clients["owner"] = FakeClient()
 
     assert driver.host_context()["io.agentbridge/telegram-pairing-version"] == 2
-    assert IMPLEMENTATION.version == "0.3.5"
+    assert IMPLEMENTATION.version == "0.3.6"
     asyncio.run(driver.check_telegram())
     assert [name for name, _, _ in calls] == [
         "agentbridge_host_identity_profile",

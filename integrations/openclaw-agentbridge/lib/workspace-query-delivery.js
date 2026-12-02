@@ -206,6 +206,8 @@ export class WorkspaceQueryDelivery {
     if (active.has(key)) return;
     active.add(key);
     let mediaPayload;
+    const startedAt = this.now();
+    let issueMs = null, adapterMs = null, beginMs = null, sendMs = null, ackMs = null;
     try {
       const previous = this.store.read(record);
       if (previous) {
@@ -218,13 +220,17 @@ export class WorkspaceQueryDelivery {
       // failed. Only an acknowledged, explicit rate-limit refusal permits it.
       if (this.store.prior(record).some(prior => prior.attemptCount >= record.attemptCount ||
           prior.outcome !== "retry_after" || !prior.settled || prior.pairingRef !== record.pairingRef)) return;
+      const issueStarted = this.now();
       const issued = await client.callTool(deliveryTool(record), { ...controlArgs(record), action: "issue" }, { signal, meta: hostContextMeta() });
+      issueMs = Math.max(0, this.now() - issueStarted);
       if (!issued?.available || signal.aborted) return;
       // Central freezes each text part and releases the next part only after
       // the previous native receipt. Never add a card, trim, split or rebuild
       // this text: a changed payload must not reuse its original delivery ID.
       if (textOnly && issued.resultView) return;
+      const adapterStarted = this.now();
       const adapter = await this.api.runtime.channel.outbound.loadAdapter("telegram");
+      adapterMs = Math.max(0, this.now() - adapterStarted);
       if (typeof adapter?.sendPayload !== "function") return;
       let payload;
       if (media) {
@@ -282,8 +288,10 @@ export class WorkspaceQueryDelivery {
       record.state = "begin_requested";
       this.store.save(record);
       let began;
+      const beginStarted = this.now();
       try { began = await client.callTool(deliveryTool(record), { ...controlArgs(record), action: "begin" }, { signal, meta: hostContextMeta() }); }
       catch { return; }
+      beginMs = Math.max(0, this.now() - beginStarted);
       if (began?.allowed !== true || signal.aborted || !isCurrent()) {
         record.outcome = began?.allowed === false ? "unavailable" : "delivery_unknown";
       } else {
@@ -295,6 +303,7 @@ export class WorkspaceQueryDelivery {
           record.outcome = "sent";
           this.store.save(record);
         };
+        const sendStarted = this.now();
         try {
           const result = await withDirectDelivery(() => adapter.sendPayload({
             cfg: singleAttemptConfig(this.api.config), to: route.to, accountId: route.accountId,
@@ -306,12 +315,22 @@ export class WorkspaceQueryDelivery {
         } catch (error) {
           // A callback receipt outranks a subsequent SDK bookkeeping failure.
           if (!record.receipt) Object.assign(record, sendFailure(error));
+        } finally {
+          sendMs = Math.max(0, this.now() - sendStarted);
         }
       }
       record.state = "completed";
       this.store.save(record);
+      const ackStarted = this.now();
       await this.ack(record, client, signal);
+      ackMs = Math.max(0, this.now() - ackStarted);
     } finally {
+      const totalMs = Math.max(0, this.now() - startedAt);
+      if (totalMs >= 2500) {
+        this.api.logger?.warn?.(
+          `AgentBridge Workspace delivery slow (mode=${record.deliveryMode}, outcome=${record.outcome || "none"}, totalMs=${totalMs}, issueMs=${issueMs}, adapterMs=${adapterMs}, beginMs=${beginMs}, sendMs=${sendMs}, ackMs=${ackMs})`,
+        );
+      }
       if (mediaPayload?.localPath) await unlink(mediaPayload.localPath).catch(() => {});
       active.delete(key);
     }

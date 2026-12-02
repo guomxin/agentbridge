@@ -13,7 +13,7 @@ class PiUpdateReader:
         self.wake = wake
 
     def poll(self, **query):
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
 
         if self.pending is None:
             if time.monotonic() >= self.retry_at:

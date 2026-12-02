@@ -34,7 +34,7 @@ class NativeCards:
         self.pending[slot] = (run, dict(binding), digest, future)
 
     def drain(self):
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
         ready = [(slot, item) for slot, item in self.pending.items() if item[-1].done()][:8]
         for (chat, message), (run, binding, digest, future) in ready:
             del self.pending[chat, message]

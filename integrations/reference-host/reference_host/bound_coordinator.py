@@ -25,11 +25,11 @@ from .state import ReferenceHostState
 from .task_driver import ReferenceTaskDriver
 
 IMPLEMENTATION = CoordinatorImplementation(
-    "nanobot", "0.3.5", ("web_private", "telegram_private")
+    "nanobot", "0.3.6", ("web_private", "telegram_private")
 )
 
 
-PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.12", ("web_private", "telegram_private"))
+PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.13", ("web_private", "telegram_private"))
 
 
 class PersonalIdentity(IdentityConfig):

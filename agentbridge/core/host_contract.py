@@ -361,6 +361,7 @@ class HostContractStore:
             ("pi", "0.1.10", "L3", "sha256:8c1e3c5fc00eb5a60414733380ed51c4df29d519087dae3f11c923d598364019"),
             ("pi", "0.1.11", "L3", "sha256:bdd1592847a4d8c7bf404b269433ea647a7479141f0de1cb9278eed009499112"),
             ("pi", "0.1.12", "L3", "sha256:3c1372d573da378f7617a83f9138943827b3ee52e427ab50918553129dd68ea4"),
+            ("pi", "0.1.13", "L3", "sha256:84e4d15b033f7563dfbf4e8cc963a98af9a42ec9a7783ee7b5dd95531b68928a"),
             ("nanobot", "0.2.0", "L2", "nanobot-private-credential-poll-resume-v1"),
             ("nanobot", "0.3.0", "L3", "sha256:9046f611fd05c7a8ebafb4a3af979c77cdf12019d1309ca2be0c0e6b6d8beb34"),
             ("nanobot", "0.3.1", "L3", "sha256:561700f14fccd1b8e8d13f61919a83bf8094ef91a3a2592f4b760d99678c20aa"),
@@ -368,6 +369,7 @@ class HostContractStore:
             ("nanobot", "0.3.3", "L3", "sha256:be12c960b039dfbc0fa98cc414b98a2962b415827b993cf03ab8563571c06a20"),
             ("nanobot", "0.3.4", "L3", "sha256:d42993e153b1d85fe89711f9f4a7e380f2b868a7267f428032581237f5811b3d"),
             ("nanobot", "0.3.5", "L3", "sha256:660005673630c82d9a3adcb82b4432b7b847508c5bec2957c5e5b7dfa153dc27"),
+            ("nanobot", "0.3.6", "L3", "sha256:832ff7a11aea436d87519b3a7189a6303acce9195136a383bf18c0ac100731b5"),
             ("openclaw", "0.4.71", "L3", "shared-contract-h01-h29-task-plan-v1"),
             (
                 "openclaw",
@@ -623,6 +625,7 @@ class HostContractStore:
             ("openclaw", "0.4.136", "L3", "sha256:721ae22f6acc4f04c3574571b732ce210bc628969c004306011b0b368fcda753"),
             ("openclaw", "0.4.137", "L3", "sha256:43dc970f0234b2c31a2363d2b2f8ca97956592669061d0e25218c4c23cc17d70"),
             ("openclaw", "0.4.138", "L3", "sha256:13edd08b7ba17e02d443c06177d4f5c9f81faf2b5eca857d28cd34e03b88495a"),
+            ("openclaw", "0.4.139", "L3", "sha256:6fa94dda91eca0c9586db1c5cc0a542aa5802fc029f6ffbebd208e243e31b3e2"),
         )
         for name, version, level, evidence in builtins:
             connection.execute(

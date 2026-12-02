@@ -82,7 +82,7 @@ def _select(msg):
 
 
 def _download_once(api, identifier, size, limit):
-    from .telegram import TelegramUnavailable
+    from .telegram_errors import TelegramUnavailable
 
     ref = api.call("getFile", file_id=identifier)
     path = ref.get("file_path") if isinstance(ref, dict) else None
@@ -140,7 +140,7 @@ def _download_once(api, identifier, size, limit):
 
 def download(api, media):
     """Both Bot API operations use a fixed origin. Never follow redirects or echo credentials."""
-    from .telegram import TelegramRejected
+    from .telegram_errors import TelegramRejected
 
     identifier = media.get("file_id")
     if not isinstance(identifier, str) or not FILE_ID.fullmatch(identifier):

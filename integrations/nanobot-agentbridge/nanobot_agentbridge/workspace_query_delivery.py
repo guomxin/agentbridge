@@ -575,7 +575,7 @@ class WorkspaceQueries:
         return bool(inserted)
 
     def _send(self, claim, issued):
-        from .telegram import TelegramRejected, TelegramUnavailable, numeric
+        from .telegram_errors import TelegramRejected, TelegramUnavailable, numeric
 
         params, deadline = issued
         timing = started()
@@ -633,9 +633,9 @@ class WorkspaceQueries:
             if bot_timing is not None:
                 self.diagnostics.record(claim.delivery, claim.attempt, "bot_send", bot_timing,
                                         "ok" if state == "delivered" else state)
-        self._state(claim, state, receipt=receipt, retry_seconds=delay)
-        self.diagnostics.record(claim.delivery, claim.attempt, "send", timing,
-                                "ok" if state == "delivered" else state)
+            self._state(claim, state, receipt=receipt, retry_seconds=delay)
+            self.diagnostics.record(claim.delivery, claim.attempt, "send", timing,
+                                    "ok" if state == "delivered" else state)
         if receipt and not claim.entry and not claim.media:
             with self.pilot.db:
                 self.pilot.navigation.remember(claim.chat, receipt, claim.digest,
@@ -667,7 +667,7 @@ class WorkspaceQueries:
         self.diagnostics.flush()
 
     def _complete(self, claim, action, future):
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
 
         delivery = claim.delivery
         try:

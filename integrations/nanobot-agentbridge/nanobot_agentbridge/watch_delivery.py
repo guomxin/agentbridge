@@ -10,7 +10,7 @@ def deliver_watch(terminal, chat, binding, digest, event):
 
 
 def watch_steps(terminal, chat, binding, digest, event):
-    from .telegram import TelegramUnavailable, numeric
+    from .telegram_errors import TelegramUnavailable, numeric
 
     pilot = terminal.pilot
     delivery, attempt, run = event.get("deliveryId"), event.get("attempt"), event.get("runId")

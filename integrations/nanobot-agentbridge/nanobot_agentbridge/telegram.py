@@ -41,25 +41,14 @@ from .telegram_timeline import TelegramTimeline, telegram_answer, telegram_text_
 from .telegram_direct_replies import DirectReplies
 
 
-def numeric(value):
-    return type(value) is int and 0 < value < 2**53
-
-
-class TelegramUnavailable(RuntimeError):
-    """The request or its acknowledgement failed. Never report the Bot API URL."""
-
-
-class TelegramRejected(TelegramUnavailable):
-    """An authenticated Bot API response explicitly refused this request."""
-
-    def __init__(self, error_code, retry_after=None):
-        super().__init__("Telegram rejected the request")
-        self.error_code = error_code
-        self.retry_after = retry_after
+from .telegram_errors import TelegramRejected, TelegramUnavailable, numeric
 
 
 class TelegramAPI:
     _SAFE_RECONNECT_METHODS = frozenset({"getMe", "getWebhookInfo", "getUpdates", "getFile", "sendChatAction"})
+    _DEFAULT_TIMEOUT = 8
+    _SEND_TIMEOUT = 15
+    _SEND_KEEPALIVE_MAX_IDLE_SECONDS = 25.0
 
     def __init__(self, token, connection_factory=None, *, private_sender=None):
         if (
@@ -70,13 +59,19 @@ class TelegramAPI:
             raise ValueError("Invalid Telegram credential")
         self._token = token
         self._private_sender = private_sender
+        self._custom_factory = connection_factory
         self._connect = connection_factory or (
-            lambda: http.client.HTTPSConnection("api.telegram.org", timeout=8)
+            lambda: http.client.HTTPSConnection("api.telegram.org", timeout=self._DEFAULT_TIMEOUT)
         )
         self._lock = threading.Lock()
         self._conn = None
         self._last_used = 0.0
         self._updates_stopped = False
+
+    def _open_connection(self, *, timeout: int):
+        if self._custom_factory is not None:
+            return self._custom_factory()
+        return http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
 
     def interrupt_updates(self):
         # Only the dedicated getUpdates transport calls this. Its reader holds
@@ -116,6 +111,9 @@ class TelegramAPI:
 
     def _post(self, method, payload, headers, *, chat=None):
         path = f"/bot{self._token}/{method}"
+        target_timeout = (
+            self._DEFAULT_TIMEOUT if method in self._SAFE_RECONNECT_METHODS else self._SEND_TIMEOUT
+        )
         with self._lock:
             for attempt in range(2):
                 if method == "getUpdates" and self._updates_stopped:
@@ -123,15 +121,23 @@ class TelegramAPI:
                 if (self._private_sender is not None and method not in {"getMe", "getWebhookInfo", "getUpdates", "getFile"}
                         and not self._private_sender(chat)):
                     raise TelegramUnavailable("Private channel destination is no longer authorized")
-                # Avoid writing a non-idempotent sendMessage onto a socket nearing server idle close.
+                # Avoid writing a non-idempotent sendMessage onto a socket nearing proxy/server idle close.
                 if (
                     self._conn is not None
                     and method not in self._SAFE_RECONNECT_METHODS
-                    and (time.monotonic() - self._last_used) >= 40.0
+                    and (time.monotonic() - self._last_used) >= self._SEND_KEEPALIVE_MAX_IDLE_SECONDS
                 ):
                     self._close_conn()
                 reused = self._conn is not None
-                connection = self._conn if reused else self._connect()
+                connection = self._conn if reused else self._open_connection(timeout=target_timeout)
+                if reused and self._custom_factory is None:
+                    connection.timeout = target_timeout
+                    sock = getattr(connection, "sock", None)
+                    if sock is not None:
+                        try:
+                            sock.settimeout(target_timeout)
+                        except OSError:
+                            pass
                 self._conn = connection
                 try:
                     connection.request("POST", path, payload, headers)

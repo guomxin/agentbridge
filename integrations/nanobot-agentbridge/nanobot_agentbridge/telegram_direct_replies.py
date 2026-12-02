@@ -47,7 +47,7 @@ class DirectReplies:
 
     def send(self, chat, message, answer, binding_hash):
         from agentbridge.core.chat_mirror import PUBLIC_TEXT_MAX_CHARACTERS, public_mirror_text, split_public_text
-        from .telegram import TelegramRejected, TelegramUnavailable
+        from .telegram_errors import TelegramRejected, TelegramUnavailable
 
         row = self._row(chat, message)
         if not row:

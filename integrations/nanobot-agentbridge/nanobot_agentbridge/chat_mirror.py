@@ -71,7 +71,7 @@ class ChatMirrors:
         return run_sync(self.pilot, self.steps(chat, binding, binding_digest, event))
 
     def steps(self, chat, binding, binding_digest, event):
-        from .telegram import TelegramUnavailable, numeric
+        from .telegram_errors import TelegramUnavailable, numeric
 
         pilot = self.pilot
         entry, delivery, attempt = event.get("entryId"), event.get("deliveryId"), event.get("attempt")

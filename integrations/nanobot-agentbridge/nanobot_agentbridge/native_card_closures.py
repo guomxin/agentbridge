@@ -34,7 +34,7 @@ class NativeCardClosures:
             (self.pilot.bot_id,chat,key,digest,json.dumps(source, sort_keys=True),now))
 
     def poll(self):
-        from .telegram import TelegramUnavailable, numeric
+        from .telegram_errors import TelegramUnavailable, numeric
         self.drain()
         pilot = self.pilot
         now = time.time()
@@ -76,7 +76,7 @@ class NativeCardClosures:
                 continue
 
     def drain(self):
-        from .telegram import TelegramUnavailable
+        from .telegram_errors import TelegramUnavailable
         pilot = self.pilot
         ready = [(key, item) for key, item in self.pending.items() if item[-1].done()][:8]
         for key, (row, binding, digest, source, future) in ready:
@@ -108,7 +108,7 @@ class NativeCardClosures:
                 pilot.diagnostics.record(source["sourceRef"], 0, "claim", future.channel_timing, reason)
 
     def _send(self, row, key, source, state):
-        from .telegram import TelegramRejected
+        from .telegram_errors import TelegramRejected
         pilot = self.pilot
         now = time.time()
         with pilot.db:

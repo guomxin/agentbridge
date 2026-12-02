@@ -459,3 +459,31 @@ test('native references require original Bot route and credential custody in the
   delete record.botRouteRef;writeFileSync(h.store.file(record,true),JSON.stringify(record));
   assert.equal(consumer.provesReceipt(h.context.binding,123,h.context.identityRouter),false);
 });
+
+test("slow delivery logs stage timings without exposing text, card URLs, or credentials", async t => {
+  const warns = [];
+  let clock = Date.now();
+  const h = harness(t, { text: true, issued: { publicText: "SECRET_BODY_SHOULD_NOT_LOG" } });
+  h.api.logger = { warn: msg => warns.push(String(msg)) };
+  const origSend = h.api.runtime.channel.outbound.loadAdapter;
+  h.api.runtime.channel.outbound.loadAdapter = async (...args) => {
+    const adapter = await origSend(...args);
+    const baseSend = adapter.sendPayload;
+    return {
+      ...adapter,
+      sendPayload: async opts => {
+        clock += 3100;
+        return baseSend(opts);
+      },
+    };
+  };
+  const consumer = h.consumer();
+  consumer.now = () => clock;
+  await consumer.deliver(h.context);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /totalMs=3100/);
+  assert.match(warns[0], /sendMs=3100/);
+  assert.match(warns[0], /issueMs=0/);
+  assert.equal(warns[0].includes("SECRET_BODY_SHOULD_NOT_LOG"), false);
+});
+

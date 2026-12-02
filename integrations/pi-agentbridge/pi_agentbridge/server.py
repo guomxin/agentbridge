@@ -145,8 +145,12 @@ class Host:
         key = binding_key(web)
         async with AsyncExitStack() as stack:
             try:
-                central = await stack.enter_async_context(connect(
-                    self.spec, record, bearer(record["tokenFile"]), catalog=catalog))
+                if catalog:
+                    central = await stack.enter_async_context(connect(
+                        self.spec, record, bearer(record["tokenFile"]), catalog=True))
+                else:
+                    central = await stack.enter_async_context(
+                        self.control_sessions.borrow(record, lane="bound"))
                 if central.level != self.level:
                     raise PermissionError("Central has not approved the required Pi level")
             except Exception:

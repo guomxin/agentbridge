@@ -105,7 +105,7 @@ async def validate(host,record,key):
 
 def preflight(pilot,msg,chat,message,binding,digest):
     from agentbridge.workspace.gateway import GatewayRequestError
-    from .telegram import TelegramUnavailable
+    from .telegram_errors import TelegramUnavailable
     date=msg.get('date')
     stamp=None
     if type(date) is int and date>0:

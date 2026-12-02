@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "7ca7cf447703"
+    "636900222bd2"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "The central schema is unchanged. Central stores reuse bounded process-local SQLite connections with WAL synchronous=NORMAL and avoid unnecessary BEGIN IMMEDIATE write transactions on unchanged endpoint checks and idle delivery polls. All host protocols, versions, and persisted formats remain identical."
+  "reason": "The central schema is unchanged. NanoBot 0.3.6 and Pi 0.1.13 unify TelegramUnavailable/TelegramRejected across runpy __main__ launches, guarantee local state settlement and immediate unknown-delivery ACK, harden Telegram send timeouts/keep-alive reuse, and pool Pi catalog=False MCP checkouts; OpenClaw 0.4.139 adds non-sensitive slow-delivery stage timing diagnostics."
 }

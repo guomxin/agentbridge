@@ -67,7 +67,7 @@ def poll(pilot, chat, binding, digest):
 
 
 def poll_steps(pilot, chat, binding, digest):
-    from .telegram import TelegramUnavailable
+    from .telegram_errors import TelegramUnavailable
     from .telegram_files import document_receipt
 
     initialize(pilot.db)
