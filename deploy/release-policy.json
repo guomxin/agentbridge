@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "0fbc85093393"
+    "93ff1a995bee"
   ],
-  "dataCompatibility": "no-migration",
-  "reason": "This release updates the Workspace and admin console frontend assets and their UI tests. It requires no database migration and preserves the server APIs and host adapter contracts."
+  "dataCompatibility": "reviewed-forward-only",
+  "reason": "The four database schemas stay unchanged. The prior skill worker only understands Pi private-chat evaluation origins and cannot resume a queued OpenClaw or NanoBot evaluation with its original binding. Editing a conversation-derived draft with the prior authoring service also drops its selected-turn provenance. Preserve queued jobs, their bindings and draft revisions when recovering."
 }
