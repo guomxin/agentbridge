@@ -167,6 +167,7 @@ def run_nano(args):
 
 def run_openclaw(args):
     from tests.support.skill_host_acceptance import ALICE, SkillHostAcceptance
+    from tests.support.skill_three_host_openclaw import clean_finished_fixture
     home = Path(tempfile.mkdtemp(prefix='skill-conversation-openclaw-')).resolve()
     fixture = SkillHostAcceptance(home)
     try:
@@ -180,6 +181,7 @@ def run_openclaw(args):
         return exercise(args, fixture.service, fixture.app, fixture.accounts[ALICE], LEGACY_INSTANCE_ID)
     finally:
         fixture.close()
+        clean_finished_fixture(home)
 
 
 def main():

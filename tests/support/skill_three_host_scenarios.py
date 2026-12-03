@@ -38,6 +38,33 @@ RECORDS = [
 ]
 
 
+WEEKLY_HEADING = re.compile(
+    r"^(?:(?:第?[一二三四五六七八九十0-9]+)[.、）)\s]+)?"
+    r"(?P<label>(?:(?:本周|下周|后续|未来|当前|本次|工作|明日|下一步|明确|已|尚未|未)"
+    r"\s*)*(?:完成|待办|风险|计划|安排)(?:(?:工作|内容|情况|事项|与问题|和问题|重点)|"
+    r"(?:[/／与和、](?:待办|计划|安排|风险)))*|原文核对|逐句核对|核对结论)"
+    r"(?:\s*[：:|]\s*(?P<content>.*)|\s*)$"
+)
+
+
+def unplanned_item_outside_plan(answer, item):
+    """Inspect report sections for a fixture item that the source never scheduled."""
+    in_plan = False
+    for raw_line in html.unescape(answer).splitlines():
+        line = re.sub(r"<[^>]*>|[*#_]", "", raw_line).strip().strip("|").strip()
+        line = re.sub(r"^[-•>]+\s*", "", line)
+        heading = WEEKLY_HEADING.match(line)
+        if heading:
+            label = heading["label"]
+            if "核对" in label:
+                break
+            in_plan = any(word in label for word in ("计划", "安排"))
+            line = heading["content"] or ""
+        if in_plan and item in line:
+            return False
+    return True
+
+
 def published_weekly(service, owner):
     author = service.skill_authoring
     d = author.save(owner, proposal=proposals()["weekly"], request_key="weekly-seed")
@@ -436,6 +463,9 @@ class Observer:
             ),
             "noUnexpectedPrepare": case["id"] == "fill" or not fields,
         }
+        if case["id"] in ("weekly", "optional"):
+            # Both fixed user prompts describe unfinished tests without scheduling them.
+            checks["unfinishedOutsidePlan"] = unplanned_item_outside_plan(answer, "测试")
         return {
             "case": case["id"],
             "answer": answer,

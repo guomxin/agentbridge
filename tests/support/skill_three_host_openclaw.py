@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -125,6 +126,18 @@ def workspace_answer(fixture, account, case, args):
         raise RuntimeError("Workspace stream ended without an answer")
     finally:
         stream.close()
+
+
+def clean_finished_fixture(home):
+    """Remove the disposable SDK identity and reinstallable packages once the Gateway has exited."""
+    directories = [
+        home / "openclaw/agents/main/agent",
+        home / "npm-cache",
+        *home.glob("openclaw/npm/projects/openclaw-codex-*/node_modules"),
+    ]
+    for path in directories:
+        if path.is_dir() and path.resolve() == path:
+            shutil.rmtree(path)
 
 
 def run(args):
@@ -270,4 +283,5 @@ def run(args):
         if args.channel == "telegram":
             close_telegram(fixture)
         fixture.close()
+        clean_finished_fixture(home.resolve())
         process_temp.cleanup()
