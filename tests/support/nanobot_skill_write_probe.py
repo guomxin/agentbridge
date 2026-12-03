@@ -143,7 +143,7 @@ def preview_plan(*, fixture, binding, instance, gateway, model):
                 {
                     "skill_id": "oa-work-log",
                     "profile": "preview",
-                    "expected_version": "1.1.2",
+                    "expected_version": fixture.service.skills.current("oa-work-log")["manifest"]["version"],
                 },
             )
         elif len(tools) <= 2:

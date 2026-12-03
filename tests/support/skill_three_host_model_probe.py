@@ -1,0 +1,411 @@
+"""Run the shared skill questions against independently configured real host models and loopback business services."""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+
+from tests.support.skill_three_host_scenarios import CASES, scenario
+from tests.test_action_matrix_acceptance import effects
+
+PROBE_ERRORS = (
+    AssertionError,
+    KeyError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    sqlite3.Error,
+    subprocess.SubprocessError,
+    httpx.HTTPError,
+)
+
+
+def store(args, case, result):
+    path = args.output / f"{args.host}-{args.channel}-{case['id']}.json"
+    result.update(
+        host=args.host,
+        channel=args.channel,
+        observed=datetime.now(UTC).isoformat(),
+        modelSource="configured host SDK; synthetic business data, loopback private endpoint",
+        prompt=case["prompt"],
+        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    )
+    result["answer"] = re.sub(r"https?://\S+", "[链接已脱敏]", result.get("answer", ""))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    tmp.replace(path)
+    print(
+        json.dumps(
+            {
+                "host": args.host,
+                "channel": args.channel,
+                "case": case["id"],
+                "checks": result.get("checks"),
+                "error": result.get("errorType"),
+                "effects": result.get("syntheticEffects"),
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+
+
+def cases_for(args):
+    return [
+        case
+        for case in CASES
+        if case["id"] in args.cases
+        and not (args.output / f"{args.host}-{args.channel}-{case['id']}.json").exists()
+    ]
+
+
+def trusted_card(url, allowed):
+    parsed = urlsplit(url or "")
+    expected = urlsplit(allowed or "")
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc == expected.netloc
+        and parsed.username is None
+        and parsed.password is None
+        and bool(parsed.path.strip("/"))
+    )
+
+
+def workspace_turn(fixture, app, case, instance):
+    account = fixture.service.workspace.get_account(fixture.account["account_id"])
+    selected = app.hosts.choices(account["account_id"])
+    if selected["default_instance_id"] != instance:
+        selected = app.hosts.set_default(
+            account["account_id"], instance, expected_revision=selected["revision"]
+        )
+    stream = app.send_chat_stream(
+        account,
+        message=case["prompt"],
+        idempotency_key="skills-" + uuid4().hex,
+        instance_id=instance,
+        expected_revision=selected["revision"],
+    )
+    try:
+        for event in stream:
+            meta = {
+                "transport": "workspace-application-stream",
+                "run": event.get("runId"),
+                "dispatch": event.get("dispatchId"),
+            }
+            if (
+                event.get("kind") == "private_interaction"
+                and event.get("status") == "waiting_private"
+            ):
+                url = app.private_card_url(
+                    account,
+                    event["dispatchId"],
+                    expected_revision=event["cardRevision"],
+                )
+                return (
+                    "",
+                    trusted_card(url, fixture.service.trusted_card_base_url),
+                    meta,
+                )
+            if event.get("type") == "chat" and event.get("state") in (
+                "final",
+                "error",
+                "aborted",
+            ):
+                return (
+                    event.get("text", ""),
+                    False,
+                    {**meta, "terminalState": event["state"]},
+                )
+        raise RuntimeError("Workspace stream closed without a final answer or card")
+    finally:
+        stream.close()
+
+
+def telegram_client_turn(fixture, gateway, binding, case, timeout):
+    from tests.support import nanobot_telegram_loopback as bot
+    from tests.support.channel_idle import close
+
+    bot_id = int(binding["endpoint_key"].split(":")[1])
+    sender_id = 501
+    recipient = lambda sender: binding["user_subject"] if sender == sender_id else None
+    creator = partial(bot.TelegramPilot, sender_subject=recipient)
+    with (
+        TemporaryDirectory(prefix="skill-telegram-") as tmp,
+        patch.object(bot, "BOT", bot_id),
+        patch.object(bot, "TelegramPilot", creator),
+        bot.fixture(
+            Path(tmp), actual_gateway=gateway, actual_bindings={str(sender_id): binding}
+        ) as (state, _, create),
+    ):
+        pilot = create()
+        try:
+            pilot.verify()
+            message_id = 9
+            state["updates"] = [
+                bot.update(1, sender_id, message_id, text=case["prompt"])
+            ]
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                pilot.poll_once()
+                message = pilot.db.execute(
+                    "SELECT run_id, state, receipt FROM messages WHERE chat=? AND message=?",
+                    (sender_id, message_id),
+                ).fetchone()
+                sent = [
+                    item
+                    for item in state["deliveries"]
+                    if item.get("chat_id") == sender_id
+                    and (item.get("reply_parameters") or {}).get("message_id")
+                    == message_id
+                ]
+                cards = [
+                    item
+                    for item in sent
+                    if any(
+                        trusted_card(
+                            button.get("url")
+                            or (button.get("web_app") or {}).get("url"),
+                            fixture.service.trusted_card_base_url,
+                        )
+                        for row in (item.get("reply_markup") or {}).get(
+                            "inline_keyboard", []
+                        )
+                        for button in row
+                    )
+                ]
+                if message and (
+                    cards
+                    or message["state"] == "delivered"
+                    and message["receipt"]
+                    and sent
+                ):
+                    meta = {
+                        "transport": "telegram-pilot-loopback",
+                        "realTelegram": False,
+                        "outboundReceipts": len(cards) if cards else 1,
+                        "terminalState": message["state"],
+                        "run": message["run_id"],
+                    }
+                    return (
+                        "\n".join(m.get("text", "") for m in (cards or sent)),
+                        bool(cards),
+                        meta,
+                    )
+                time.sleep(0.2)
+            raise TimeoutError(
+                "Telegram client received no final message or trusted card"
+            )
+        finally:
+            close(pilot)
+
+
+def private_cases(args, case, fixture, app, gateway, bind):
+    start = time.monotonic()
+    model = json.loads(
+        (args.pi_profile if args.host == "pi" else args.nano_profile).read_text()
+    )
+    configured = (
+        model["provider"] + "/" + model["id"]
+        if args.host == "pi"
+        else model["agents"]["defaults"]["model"]
+    )
+    with scenario(fixture.service, fixture.account["user_subject"]) as observer:
+        observer.start(case)
+        try:
+            if args.channel == "telegram":
+                answer, card, meta = telegram_client_turn(
+                    fixture, gateway, bind(), case, args.timeout
+                )
+            else:
+                answer, card, meta = workspace_turn(
+                    fixture, app, case, gateway.instance_id
+                )
+        except PROBE_ERRORS as exc:
+            result = observer.finish(case, "")
+            result["errorType"] = type(exc).__name__
+            import traceback
+
+            traceback.print_exc()
+        else:
+            result = observer.finish(case, answer, card)
+            result.update(meta)
+        result.update(
+            elapsedSeconds=round(time.monotonic() - start, 2),
+            configuredModel=configured,
+        )
+        result["syntheticEffects"] = effects(fixture)
+        result["checks"]["noEffects"] = result["syntheticEffects"] == 0
+        store(args, case, result)
+    return {"observed": True}
+
+
+def run_pi(args, case):
+    from agentbridge.workspace.nanobot_gateway import PiGatewayClient
+    from tests.support import pi_governed_probe as pilot
+    from tests.support import pi_workspace_acceptance
+    from tests.support.pi_notification_failure import pair_before_run
+    from tests.support.pi_sdk_probe import Model, host_fixture
+
+    app_factory = pi_workspace_acceptance.WorkspaceApplication
+    clients = {}
+
+    def workspace(*args, **kwargs):
+        clients["app"] = app_factory(*args, **kwargs)
+        return clients["app"]
+
+    profile = json.loads(args.pi_profile.read_text())
+    pins = json.loads(args.pi_pins.read_text())
+
+    # Pass only the supported model configuration. The runtime exclusively owns authorization.
+    @contextmanager
+    def actual(*a, options, **kw):
+        clients["gateway"] = PiGatewayClient(
+            url="http://127.0.0.1:" + str(kw["port"]),
+            token_file=Path(kw["token_file"]),
+            instance_id="pi-office",
+            adapter_version="0.1.14",
+        )
+        with host_fixture(*a, options={**options, "model": profile}, **kw) as running:
+            yield running
+
+    class Scenario:
+        def model(self, central):
+            return Model()
+
+        def check(self, central, post, unused, accounts):
+            web = accounts["a"]
+
+            def pair():
+                pair_before_run(central, post, web)
+                return post("telegram-route", botId="8801", senderId="501").json()[
+                    "binding"
+                ]
+
+            result = private_cases(
+                args, case, central.matrix, clients["app"], clients["gateway"], pair
+            )
+            assert unused.model_inputs == 0
+            return result
+
+    with (
+        patch.object(pilot, "host_fixture", actual),
+        patch.object(pi_workspace_acceptance, "WorkspaceApplication", workspace),
+    ):
+        pilot.exercise(
+            Path(pins["nodePath"]),
+            Path(pins["sdkDir"]),
+            args.pi_python,
+            "skills",
+            scenario=Scenario(),
+        )
+
+
+def run_nano(args, case):
+    from tests.support import nanobot_controlled_write_probe as pilot
+    from tests.support import nanobot_write_workspace as web
+    from tests.support.nanobot_release_entrypoint import worker_argv
+
+    original = web.configure_workspace
+    clients = {}
+
+    def workspace(*args):
+        bindings, clients["app"] = original(*args)
+        return bindings, clients["app"]
+
+    def start(root, python, instance, port, config):
+        spec = json.loads(config.read_text())
+        spec["modelOAuthTokenFile"] = str(args.nano_oauth.resolve())
+        for b in spec["bindings"]:
+            b["modelConfigFile"] = str(args.nano_profile.resolve())
+        config.write_text(json.dumps(spec))
+        return worker_argv(root, python, instance, port, config)
+
+    def check(*, fixture, binding, instance, gateway, model):
+        def pair():
+            return gateway.resolve_telegram_sender(8001, 501)
+
+        result = private_cases(args, case, fixture, clients["app"], gateway, pair)
+        assert not model.results
+        return result
+
+    with (
+        patch.object(pilot, "worker_argv", start),
+        patch.object(web, "configure_workspace", workspace),
+    ):
+        pilot.run(
+            args.nano_python, False, browser=True, exercise=check, skill_scope=True
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", choices=["pi", "nanobot", "openclaw"], required=True)
+    parser.add_argument("--channel", choices=["workspace", "telegram"], required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--cases",
+        nargs="+",
+        choices=[c["id"] for c in CASES],
+        default=[c["id"] for c in CASES],
+    )
+    parser.add_argument("--timeout", type=int, default=150)
+    for flag in [
+        "pi-profile",
+        "pi-pins",
+        "pi-python",
+        "nano-python",
+        "nano-profile",
+        "nano-oauth",
+        "openclaw",
+        "node",
+        "provider-plugin",
+        "source-config",
+        "source-agent-dir",
+    ]:
+        parser.add_argument("--" + flag, type=Path)
+    parser.add_argument("--model", default="openai/gpt-5.6-sol")
+    args = parser.parse_args()
+    os.umask(0o077)
+    args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.host == "openclaw":
+        from tests.support.skill_three_host_openclaw import run
+
+        run(args)
+        return
+    for case in cases_for(args):
+        try:
+            (run_pi if args.host == "pi" else run_nano)(args, case)
+        except PROBE_ERRORS as exc:
+            if not (
+                args.output / f"{args.host}-{args.channel}-{case['id']}.json"
+            ).exists():
+                store(
+                    args,
+                    case,
+                    {
+                        "case": case["id"],
+                        "errorType": type(exc).__name__,
+                        "checks": {"finished": False},
+                    },
+                )
+            import traceback
+
+            traceback.print_exc()
+    return
+
+
+if __name__ == "__main__":
+    main()

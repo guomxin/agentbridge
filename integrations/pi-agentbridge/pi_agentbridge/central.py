@@ -100,7 +100,9 @@ class CentralTools:
             if control:
                 return control
         if name in self.private_tools:
-            if name == "agentbridge_skill_authoring":
+            if (name == "agentbridge_skill_authoring" and arguments.get("action") != "resource"
+                    and getattr(self.private_tools[name], "allow_drafts", True)
+                    and self.skill and not self.skill.selection and not self.skill.pending):
                 self.authoring = True
             return await self.private_tools[name].execute(**arguments)
         if name == "agentbridge_server_profile":
@@ -311,7 +313,7 @@ async def connect(spec, record, token, *, catalog=True):
             governed = {k: v for k, v in contracts.items() if k in allowed and isinstance(v, dict)
                         and v.get("prepareCapability") and v.get("commitCapability")}
             candidates = candidates.union(BUSINESS_READS, governed, {PLAN, PLAN_CATALOG, "agentbridge_skill_catalog", "agentbridge_skill_get"})
-            private_names = set(WATCH_MUTATIONS)
+            private_names = set(WATCH_MUTATIONS) | {"agentbridge_skill_authoring"}
             if record["endpoint_key"].startswith("telegram:"):
                 from nanobot_agentbridge.file_generation import FILE_TOOLS, SEARCH
                 private_names.add("agentbridge_skill_authoring")

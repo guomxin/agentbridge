@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .plan_admission import admission_rejection
+
 PROTECTED_ARGUMENTS = frozenset({"idempotency_key", "authorization_id", "input_submission_id", "approved", "decision"})
 
 PLAN = "agentbridge_task_plan_prepare"
@@ -107,8 +109,17 @@ class PlanSubmission:
             ).fetchone()
         if prior[:2] != (task, digest):
             return "原任务已登记其他计划。"
+        if new and selected and self.scope.work_log_profile:
+            # A previous definite rejection says nothing about this corrected
+            # admission if its reply is subsequently lost.
+            self.scope.work_log_receipt = None
         if new and sink_tool:
-            return await self.govern(req, self.context, sink_tool, proposal, skill_pin, plan=True)
+            outcome = await self.govern(req, self.context, sink_tool, proposal, skill_pin, plan=True)
+            if isinstance(outcome, dict):
+                return self.release_rejected(outcome, ledger, task, digest, selected)
+            if selected and self.scope.work_log_profile == "fill":
+                self.scope.work_log_receipt = outcome
+            return outcome
         receipt = None
         if new:
             raw = await self.context.session.call_tool(
@@ -117,6 +128,9 @@ class PlanSubmission:
                 meta=meta,
             )
             data = raw.structuredContent or {}
+            if not raw.isError and not getattr(raw, "meta", None) and admission_rejection(
+                    data, task_id=task, idempotency_key=self.host_type + ":" + req["runId"]):
+                return self.release_rejected(data, ledger, task, digest, selected)
             plan = data.get("plan") or {}
             ref = plan.get("planId")
             if raw.isError or not ref or plan.get("taskId") != task:
@@ -143,7 +157,36 @@ class PlanSubmission:
                 plan.get("resultProjection") or {}).get("resultHash")
             self.observe(receipt if receipt and initial.get("state") == plan["state"] and same_projection
                          else status.structuredContent)
-        return json.dumps(
-            {"计划状态": plan["state"], "步骤数": len(plan.get("steps", []))},
-            ensure_ascii=False,
-        )
+        public = {"计划状态": plan["state"], "步骤数": len(plan.get("steps", []))}
+        projection = plan.get("resultProjection") or {}
+        result = projection.get("result") or {}
+        # This is the authenticated original task's user-private result projection,
+        # not a trusted input/authorization envelope. Return only the declared draft
+        # fields; never copy a complete plan, arbitrary result or private metadata.
+        if (not getattr(status, "meta", None) and plan["state"] == "succeeded"
+                and projection.get("schemaVersion") == "agentbridge.plan-result-projection.v1"
+                and projection.get("visibility") == "user_private" and projection.get("kind") == "private_draft"
+                and isinstance(result, dict) and isinstance(result.get("draft"), str)):
+            public["result"] = {"kind": "private_draft", "draft": result["draft"]}
+            if selected and self.scope.work_log_profile == "preview":
+                self.scope.work_log_receipt = result["draft"]
+            for key in ("empty", "source_incomplete"):
+                if type(result.get(key)) is bool:
+                    public["result"][key] = result[key]
+            for key in ("source_count", "included_count", "excluded_count", "excluded_automatic_count", "excluded_duplicate_count"):
+                if type(result.get(key)) is int and result[key] >= 0:
+                    public["result"][key] = result[key]
+        return json.dumps(public, ensure_ascii=False)
+
+    def release_rejected(self, data, ledger, task, digest, selected):
+        rejected = admission_rejection(data, task_id=task,
+            idempotency_key=self.host_type + ":" + self.request["runId"])
+        if rejected:
+            with sqlite3.connect(ledger) as db:
+                removed = db.execute("DELETE FROM plans WHERE run=? AND task=? AND digest=? AND plan IS NULL",
+                    (self.request["runId"], task, digest)).rowcount
+            if removed == 1:
+                if selected and self.scope.work_log_profile:
+                    self.scope.work_log_receipt = "中央尚未受理原计划，请按校验提示修正后再提交。"
+                return json.dumps(rejected, ensure_ascii=False)
+        return "原计划的受理结果待核对。"

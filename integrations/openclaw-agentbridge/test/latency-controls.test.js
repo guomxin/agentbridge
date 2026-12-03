@@ -159,8 +159,24 @@ test('a missing first-load transport receipt reports an unknown outcome without 
   const result=await request;
   assert.equal(skillError(result),'SKILL_LOAD_UNCONFIRMED');
   assert.equal(result.details.structuredContent.status,'unconfirmed');
-  assert.match(result.details.structuredContent.error.message,/无法确认中心是否已加载/);
+  assert.match(result.details.structuredContent.error.message,/结果尚未核对/);
   assert.deepEqual(skillBindingMeta(f.router,context,f.identity),{});assert.equal(f.calls.length,1);
+  for (const params of [weekly, plan, {...weekly, source_id:'changed'}]) {
+    assert.equal(skillError(await f.invoke(context,'agentbridge_skill_get',params)),'SKILL_LOAD_UNCONFIRMED');
+  }
+  assert.equal(skillError(await f.invoke(context,'database_execute',{capability:'database.logs.query'})),'SKILL_LOAD_UNCONFIRMED');
+  assert.equal(f.calls.length,1,'the original run cannot silently restart an unknown first load');
+});
+
+for (const payload of [{status:'succeeded',skill_id:'wrong',profile:'use',binding_id:'unverified'}, {status:'unknown'}, {}])
+test('an incomplete receipt retains the unknown first-load restriction: '+JSON.stringify(payload),async()=>{
+  const f=delayedSkillProxy();
+  const request=f.invoke(context,'agentbridge_skill_get',weekly);await nextDispatch();
+  f.calls[0].reply.resolve({structuredContent:payload});
+  assert.equal(skillError(await request),'SKILL_LOAD_UNCONFIRMED');
+  assert.equal(skillError(await f.invoke(context,'agentbridge_skill_get',weekly)),'SKILL_LOAD_UNCONFIRMED');
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(skillBindingMeta(f.router,context,f.identity),{});
 });
 
 for (const [toolName,reused,shouldFinish] of [

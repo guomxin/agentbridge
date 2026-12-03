@@ -1,7 +1,7 @@
 import { resolvePluginConfig } from "./config.js";
 import { CrossEndpointReference } from "./cross-endpoint-reference.js";
 import { TelegramReferenceReply } from "./telegram-reference-reply.js";
-import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard } from "./business-skills.js";
+import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft } from "./business-skills.js";
 import { registerSkillCompletion } from "./skill-completion.js";
 import {
   createInteractionSharedState,
@@ -30,7 +30,7 @@ import { createHostPerformance, observeHostSync } from "./performance.js";
 import { createTaskCommandRunner } from "./task-commands.js";
 import { canonicalTelegramAccount, sameTelegramAccount } from "./telegram-identity.js";
 
-export const PLUGIN_VERSION = "0.4.139";
+export const PLUGIN_VERSION = "0.4.140";
 
 // Only fixed host guidance enters system context. Catalogs, trial material and
 // task history keep their existing data context and do not gain authority.
@@ -477,6 +477,17 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       coordinator.deliveryChannelForSession(sessionKey) ||
       routeChannel ||
       channelFromPrivateSessionKey(sessionKey);
+    let draft = null;
+    if (identityRouter.enabled && routeChannel === "telegram" && event.sessionKey && (!context.sessionKey || context.sessionKey === event.sessionKey)
+        && isPrivateSessionKey(sessionKey)) {
+      const identity = identityRouter.resolveToolContext({ sessionKey });
+      const target = String(context.conversationId ?? "").replace(/^telegram:/, "");
+      if (identity?.bound && target === String(identity.binding.senderId) && sameTelegramAccount(context.accountId, identity.binding.accountId)) {
+        draft = originalWorkLogDraft(identityRouter, sessionKey, event.runId);
+        if (draft && event.kind === "block") return { cancel: true };
+        if (draft) event = { ...event, payload: { ...event.payload, text: draft } };
+      }
+    }
     if (!["telegram", "openclaw-weixin"].includes(channel)) {
       void timelinePublisher?.capture({
         sessionKey,
@@ -516,7 +527,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       ? mergePresentations(resultPresentation, interactionPresentation)
       : interactionPresentation || resultPresentation;
     if (!presentation) {
-      return undefined;
+      return draft ? { payload: event.payload } : undefined;
     }
     const mergedPresentation = mergePresentations(
       event.payload.presentation,

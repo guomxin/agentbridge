@@ -3,8 +3,9 @@ import {
   AGENTBRIDGE_USER_TURN_SOURCE_TOOLS,
 } from "./tool-catalog.js";
 import { extractToolPayload } from "./mcp-client.js";
-import { skillBindingMeta, reserveSkillLoad, draftSampleGuard, workspaceSkillTrialGuard, boundSkillToolGuard } from "./business-skills.js";
+import { skillBindingMeta, reserveSkillLoad, draftSampleGuard, workspaceSkillTrialGuard, boundSkillToolGuard, captureWorkLogDraft } from "./business-skills.js";
 import { staticToolScope } from "./tool-scopes.js";
+import { skillEvaluationOriginMeta } from "./skill-evaluation-origin.js";
 import {
   HOST_CONTEXT_META_KEY,
   TASK_CONTEXT_META_KEY,
@@ -461,6 +462,7 @@ function createProxyTool({
             signal,
             meta: {
               ...hostContextMeta(),
+              ...skillEvaluationOriginMeta(identityRouter, skillContext, identity, descriptor.name, callParams),
               ...skillBindingMeta(identityRouter, skillContext, identity),
               ...(trial ? { "agentbridge/skill-trial": { dispatchId: trial.dispatch_id } } : {}),
               ...(taskId
@@ -489,8 +491,7 @@ function createProxyTool({
           if (stale) return jsonToolResult(stale);
           if (skillLoad.createsBinding && (error?.retryable ||
               ["MCP_TIMEOUT", "MCP_EMPTY_RESPONSE", "MCP_INVALID_RESPONSE"].includes(error?.code))) {
-            return jsonToolResult({status:"unconfirmed", error:{code:"SKILL_LOAD_UNCONFIRMED",
-              message:"未收到完整加载回执，无法确认中心是否已加载助手。请停止本次处理，先核对助手使用记录。"}});
+            return jsonToolResult(skillLoad.unconfirmed());
           }
         }
         if (taskId) {
@@ -511,6 +512,9 @@ function createProxyTool({
       if (skillLoad) {
         const rejected = skillLoad.finish(extractToolPayload(result));
         if (rejected) return jsonToolResult(rejected);
+      }
+      if (descriptor.name === "agentbridge_task_plan_prepare" || descriptor.name === "agentbridge_task_plan_get") {
+        captureWorkLogDraft(identityRouter, skillContext, identity, taskId, result);
       }
       if (trial) skillTrialResultHandler?.(context.sessionKey, trial, normalizedParams, extractToolPayload(result));
       if (["agentbridge_task_cancel", "agentbridge_task_plan_cancel"].includes(descriptor.name)) {

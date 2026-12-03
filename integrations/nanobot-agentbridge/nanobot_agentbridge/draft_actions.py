@@ -36,7 +36,7 @@ class DraftActions:
     name = "mcp_ab_" + AUTHORING
     description = DESCRIPTION
 
-    def __init__(self, request, context, skill_run, *, registry=None, complete, error, host_type):
+    def __init__(self, request, context, skill_run, *, registry=None, complete, error, host_type, allow_drafts=True):
         self.complete = complete
         self.error = error
         self.host_type = host_type
@@ -44,10 +44,12 @@ class DraftActions:
         self.context = context
         self.skill_run = skill_run
         self.registry = registry
+        self.allow_drafts = allow_drafts
 
     @property
     def parameters(self):
         data = {
+            "binding_id": {"type": "string"}, "path": {"type": "string"},
             "draft_id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 1},
             "proposal": {"type": "object"}, "profile": {"type": "string"}, "prompt": {"type": "string"},
             "cases": {"type": "array", "items": {"type": "object"}}, "repeats": {"type": "integer"},
@@ -55,7 +57,7 @@ class DraftActions:
             "expected_report_job_id": {"type": ["string", "null"]},
             "profiles": {"type": "array", "items": {"type": "string"}},
         }
-        return {"type": "object", "properties": {"action": {"type": "string", "enum": list(ACTIONS)},
+        return {"type": "object", "properties": {"action": {"type": "string", "enum": ["resource", *(ACTIONS if self.allow_drafts else ())]},
                 "data": {"type": "object", "properties": data, "additionalProperties": False}},
                 "required": ["action", "data"], "additionalProperties": False}
 
@@ -66,7 +68,7 @@ class DraftActions:
 
     async def call(self, action, data):
         meta = self.context.host_meta
-        if self.host_type == "pi" and action == "evaluate":
+        if action == "evaluate":
             meta = {**meta, "io.agentbridge/skill-telegram-origin": {
                 "endpointId": self.request["endpoint"], "endpointKey": self.request["endpointKey"],
                 "conversationRef": self.request["conversation"], "pairingRef": self.request["pairingRef"]}}
@@ -107,8 +109,18 @@ class DraftActions:
         return {**saved, "output": output}
 
     async def execute(self, action=None, data=None, **extra):
+        if action == "resource":
+            if extra or not self.skill_run or not self.skill_run.binding or self.skill_run.pending:
+                return self.error("请先成功加载本轮助手，再读取其可选资料。")
+            try:
+                result = await self.skill_run.call(AUTHORING, {"action": action, "data": data})
+                if result.isError:
+                    return self.error("资料不属于本轮助手的固定版本或读取未确认。")
+                return json.dumps(result.structuredContent, ensure_ascii=False)
+            except Exception:
+                return self.error("本轮助手资料读取未确认，请核对原任务。")
         if (extra or not isinstance(action, str) or action not in ACTIONS or not isinstance(data, dict)
-                or self.skill_run is None or self.skill_run.pending or self.skill_run.selection):
+                or not self.allow_drafts or self.skill_run is None or self.skill_run.pending or self.skill_run.selection):
             return self.error("当前模式未开放此私有草稿操作。")
         required, optional = ACTIONS[action]
         if (not set(required) <= data.keys() <= set(required + optional)

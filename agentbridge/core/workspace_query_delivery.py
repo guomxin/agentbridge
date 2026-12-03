@@ -10,9 +10,9 @@ from .store_transactions import store_transaction
 
 MODE = "workspace_query_v2"
 SUPPORTED_VERSIONS = {
-    "openclaw": ("0.4.134", "0.4.135", "0.4.136", "0.4.137", "0.4.138", "0.4.139"),
-    "nanobot": ("0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6"),
-    "pi": ("0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13"),
+    "openclaw": ("0.4.134", "0.4.135", "0.4.136", "0.4.137", "0.4.138", "0.4.139", "0.4.140"),
+    "nanobot": ("0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6", "0.3.7"),
+    "pi": ("0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14"),
 }
 VERSIONS = {host: versions[-1] for host, versions in SUPPORTED_VERSIONS.items()}
 CAPABILITY = "oa.workflow.pending.list"

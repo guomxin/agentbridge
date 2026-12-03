@@ -195,6 +195,6 @@ def test_version_patch_accepts_verified_archive_after_first_native_rollback(tmp_
     local.check_predecessor(pub,spec,None,last)
     with pytest.raises(ValueError,match="reviewed predecessor"):
         local.check_predecessor(pub,spec,None,{**last,"previousScopePresent":True})
-    monkeypatch.setattr(local,"run",lambda cmd: '[project]\nversion="0.1.13"')
+    monkeypatch.setattr(local,"run",lambda cmd: '[project]\nversion="0.1.14"')
     with pytest.raises(ValueError,match="adapter version"):
         local.check_predecessor(pub,spec,None,last)

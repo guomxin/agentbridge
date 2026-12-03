@@ -57,6 +57,10 @@ function unresolvedRestriction(router, context, identity, entries, pendingOnly =
   });
 }
 export function skillRunKey(context, identity, router = null) {
+  if (router && closedRun(router, context)) return null;
+  return originalRunKey(context, identity, router);
+}
+function originalRunKey(context, identity, router) {
   if (!context.runId || !context.sessionKey || !identity.binding?.key) return null;
   let namespace = identity.binding.key;
   if (router?.catalogCacheKeyForBinding) {
@@ -65,8 +69,40 @@ export function skillRunKey(context, identity, router = null) {
     if (!credential || !endpoint) return null;
     namespace = JSON.stringify([credential, endpoint]);
   }
-  if (router && runState(router).ended.has(JSON.stringify([context.sessionKey, context.runId]))) return null;
   return JSON.stringify([namespace, context.sessionKey, context.runId]);
+}
+
+// Native delivery can follow agent_end. Keep only the exact original recipient's
+// completed private projection until dispatch, bounded independently of ongoing tools.
+function draftReceipts(router) {
+  const state = runState(router);
+  const receipts = state.workLogDrafts ??= new Map();
+  const now = router.skillRunNow?.() ?? Date.now();
+  for (const [key, row] of receipts) if (row.at + RUN_STATE_TTL_MS < now) receipts.delete(key);
+  return receipts;
+}
+export function captureWorkLogDraft(router, context, identity, taskId, result) {
+  if (!taskId || result?.isError || result?._meta || result?.meta || identity.binding?.channel !== "telegram") return;
+  const key = skillRunKey(context, identity, router);
+  const binding = key && runState(router).bindings.get(key);
+  if (binding?.skillId !== "oa-work-log" || binding.profile !== "preview") return;
+  const plan = result.structuredContent?.plan;
+  const projection = plan?.resultProjection;
+  if (plan?.taskId !== taskId || plan.state !== "succeeded" || !plan.planId ||
+      projection?.schemaVersion !== "agentbridge.plan-result-projection.v1" || projection.visibility !== "user_private" ||
+      projection.kind !== "private_draft") return;
+  const text = projection.result?.draft;
+  if (typeof text !== "string" || !text.trim() || text.length > 64_000) return;
+  const receipts = draftReceipts(router);
+  if (receipts.size >= 128 && !receipts.has(key)) receipts.delete(receipts.keys().next().value);
+  receipts.set(key, { text, at: router.skillRunNow?.() ?? Date.now() });
+}
+export function originalWorkLogDraft(router, sessionKey, runId) {
+  if (!runId || !sessionKey || !router.enabled) return null;
+  const identity = router.resolveToolContext({ sessionKey });
+  if (!identity?.bound || identity.binding.channel !== "telegram") return null;
+  const key = originalRunKey({ sessionKey, runId }, identity, router);
+  return key ? draftReceipts(router).get(key)?.text ?? null : null;
 }
 export function skillBindingMeta(router, context, identity) {
   const key = skillRunKey(context, identity, router);
@@ -78,6 +114,10 @@ function pendingLoadRejection() {
   return { status: "rejected", error: { code: "SKILL_LOAD_IN_PROGRESS",
     message: "本回合的助手正在加载。请等待加载结果，再使用该助手的方法或工具。" } };
 }
+function unknownLoadRejection() {
+  return { status: "unconfirmed", error: { code: "SKILL_LOAD_UNCONFIRMED",
+    message: "首次加载结果尚未核对。本回合不能再次加载或调用依赖助手的业务工具；请先核对原任务和助手使用记录。" } };
+}
 
 // Reserve only when the proxy actually executes. A pre-call hook can still be
 // vetoed by the host and never reach the proxy.
@@ -87,6 +127,7 @@ export function reserveSkillLoad(router, context, identity, params, signal) {
     message: "当前宿主缺少独立回合上下文，无法安全加载业务助手。" } } };
   const entries = runState(router).bindings;
   let entry = entries.get(key);
+  if (entry?.unknown) return { rejection: unknownLoadRejection() };
   if (entry?.pending) return { rejection: pendingLoadRejection() };
   if (!entry) {
     if (entries.size >= MAX_RUN_STATES) return { rejection: { status: "rejected", error: {
@@ -95,7 +136,7 @@ export function reserveSkillLoad(router, context, identity, params, signal) {
     entries.set(key, entry);
   }
   const release = () => {
-    if (entry.pending && entries.get(key) === entry) entries.delete(key);
+    if (entry.pending && !entry.unknown && entries.get(key) === entry) entries.delete(key);
     signal?.removeEventListener("abort", release);
   };
   signal?.addEventListener("abort", release, {once:true});
@@ -108,14 +149,25 @@ export function reserveSkillLoad(router, context, identity, params, signal) {
   return {
     createsBinding: Boolean(entry.pending),
     check,
+    unconfirmed() {
+      const stale = check();
+      if (stale) return stale;
+      if (entry.pending) entry.unknown = true;
+      return unknownLoadRejection();
+    },
     finish(payload) {
       const stale = check();
       if (stale) return stale;
-      if (payload?.status !== "succeeded") return null;
+      if (payload?.status !== "succeeded") {
+        if (payload?.status === "rejected" && typeof payload.error?.code === "string" && payload.error.code.startsWith("SKILL_")) return null;
+        if (entry.pending) { entry.unknown = true; return unknownLoadRejection(); }
+        return null;
+      }
       if (typeof payload.binding_id !== "string" || !payload.binding_id ||
           (payload.skill_id !== undefined && payload.skill_id !== params?.skill_id) ||
           (payload.profile !== undefined && payload.profile !== params?.profile) ||
           (!entry.pending && payload.binding_id !== (entry.bindingId || entry))) {
+        if (entry.pending) { entry.unknown = true; return unknownLoadRejection(); }
         return {status:"rejected",error:{code:"SKILL_BINDING_INVALID",message:"加载响应与本次助手绑定不一致，请重新核对。"}};
       }
       if (entry.pending) rememberSkillBinding(router, context, identity, {
@@ -150,7 +202,7 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
     // Independent discovery does not use the selected binding.
     if (["agentbridge_skill_catalog", "agentbridge_identity_status"].includes(toolName) ||
         (toolName === "agentbridge_skill_authoring" && ["discover", "composition"].includes(params?.action))) return null;
-    return pendingLoadRejection();
+    return binding.unknown ? unknownLoadRejection() : pendingLoadRejection();
   }
   if (!enforceScope) return null;
   const scope = boundToolScope(binding);
@@ -189,7 +241,8 @@ export async function businessSkillContext(identity, prompt = "", options = {}) 
     "2. 用户未指定助手时，按所需交付结果对照目录 selection 的 use_when、not_for、output：符合助手目标且不在排除范围，必须先加载；仅要原始记录、详情或计数且不要求业务归纳判断时直接查询。工具能返回数据不等于能替代助手的方法；不得因请求简短、只读、可一次查询或历史答案已有类似总结而跳过适用助手。不能按关键词机械匹配。\n" +
     "3. 多个候选按任务目标选择，只有歧义影响结果时才询问。每个独立任务使用一个主要助手；多步骤需求先用 composition 预检输入输出和依赖，再沿现有持久计划拆为独立任务，不能在已绑定任务中替换助手；数据库助手从当前用户获准且满足依赖的数据源中选择 source_id：只有一个适用来源时自动选择；多个来源按用户请求选择，无法确定再询问。\n" +
     "4. 加载成功会一次返回主说明及该模式必读资料，必读约束不得省略。optional_resources 列出的可选资料需要时用 authoring resource(binding_id,path) 按固定版本读取。加载助手与业务执行路径相互独立：仍按能力要求走原子工具或持久计划；允许直接调用工具不表示可以跳过适用助手。已选助手加载失败必须说明，不得静默退回直接工具完成同一业务方法。\n" +
-    "5. 本轮独立任务不能用历史对话中的加载记录代替当前加载和绑定；已有任务续办沿用其绑定与状态。未分配、停用或缺依赖不得冒充已执行助手；不绕过失败的来源或写入约束。";
+    "5. 本轮独立任务不能用历史对话中的加载记录代替当前加载和绑定；已有任务续办沿用其绑定与状态。未分配、停用或缺依赖不得冒充已执行助手；不绕过失败的来源或写入约束。\n" +
+    "6. 执行和答复均以用户给定日期、人员、来源为范围。整理文字时保留原文状态：未完成列待办，只有明确的后续安排才列计划。交付前按本轮加载的说明核对各栏目，缺少信息时写未提供。";
 }
 
 const catalogFlights = new WeakMap();
@@ -250,6 +303,9 @@ export function releaseSkillRun(router, context) {
 }
 export function releaseSkillSession(router, sessionKey) {
   const state = runState(router);
+  for (const key of state.workLogDrafts?.keys() ?? []) {
+    if (JSON.parse(key)[1] === sessionKey) state.workLogDrafts.delete(key);
+  }
   for (const entries of [state.bindings, state.samples]) {
     for (const key of entries.keys()) {
       const [, session, runId] = JSON.parse(key);

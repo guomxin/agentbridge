@@ -116,7 +116,9 @@ def run(home):
     assert (
         fields["status"] == "succeeded"
         and fields["loaded_resources"] == ["SKILL.md"]
-        and fields["version"] == "1.1.2"
+        and fields["version"] == json.loads(
+            (Path(__file__).resolve().parents[2] / "agentbridge/business_skills/oa-work-log/manifest.json").read_text()
+        )["version"]
     ), fields
     status, _, _ = _request(
         a.port,

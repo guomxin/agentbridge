@@ -1,0 +1,221 @@
+"""Actual OpenClaw Telegram channel with a private loopback-only Bot API.
+
+Only Telegram transport is synthetic. The host, AgentBridge plugin, central
+service and configured model run normally; no production Bot token is imported.
+"""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs
+
+from tests.support.skill_host_acceptance import run_isolated_process
+
+BOT = 8807
+TOKEN = '8807:synthetic-skill-transport-only'
+PEER = 501
+SESSION = 'agent:main:telegram:direct:501'
+
+
+class LoopbackTelegram:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.updates = []
+        self.messages = {}
+        self.calls = []
+        self.sequence = 1000
+        self.stopped = False
+        self.received = set()
+        transport = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.dispatch({k: v[-1] for k, v in parse_qs(self.path.partition('?')[2]).items()})
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                try:
+                    body = json.loads(raw) if 'json' in self.headers.get('Content-Type', '') else {
+                        k: v[-1] for k, v in parse_qs(raw.decode()).items()}
+                except (ValueError, UnicodeError):
+                    self.send_error(400)
+                    return
+                self.dispatch(body)
+
+            def dispatch(self, body):
+                route = self.path.partition('?')[0]
+                if not route.startswith('/bot' + TOKEN + '/'):
+                    self.send_error(403)
+                    return
+                try:
+                    result = transport.call(route.rsplit('/', 1)[-1], body)
+                except (ValueError, KeyError, TypeError):
+                    payload = {'ok': False, 'error_code': 400, 'description': 'Unsupported synthetic Bot API request'}
+                else:
+                    payload = {'ok': True, 'result': result}
+                data = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = 'http://127.0.0.1:' + str(self.server.server_port)
+
+    def call(self, method, body):
+        with self.condition:
+            self.calls.append(method)
+            if method == 'getMe':
+                return {'id': BOT, 'is_bot': True, 'first_name': 'Isolated Skill', 'username': 'isolated_skill_fixture_bot'}
+            if method == 'getWebhookInfo':
+                return {'url': '', 'pending_update_count': 0}
+            if method == 'getUpdates':
+                offset = int(body.get('offset') or 0)
+                self.condition.wait_for(lambda: self.stopped or any(u['update_id'] >= offset for u in self.updates), timeout=1)
+                updates = [u for u in self.updates if u['update_id'] >= offset]
+                self.received.update(u['update_id'] for u in updates)
+                return updates
+            if method in {'deleteWebhook', 'setMyCommands', 'deleteMyCommands', 'sendChatAction', 'setMessageReaction', 'answerCallbackQuery'}:
+                return True
+            if method in {'sendMessage', 'editMessageText', 'editMessageReplyMarkup', 'deleteMessage'}:
+                if str(body.get('chat_id')) not in {'501', '502'}:
+                    raise ValueError('Only synthetic private recipients are allowed')
+                if method == 'sendMessage':
+                    self.sequence += 1
+                    mid = self.sequence
+                else:
+                    mid = int(body['message_id'])
+                    if mid not in self.messages:
+                        raise ValueError('Unknown synthetic message')
+                if method == 'deleteMessage':
+                    self.messages.pop(mid)
+                    return True
+                message = {**self.messages.get(mid, {}), 'message_id': mid, 'date': int(time.time()),
+                           'chat': {'id': int(body['chat_id']), 'type': 'private'},
+                           'from': {'id': BOT, 'is_bot': True, 'first_name': 'Isolated Skill'}}
+                message.update({k: body[k] for k in ('text', 'reply_markup', 'reply_parameters') if k in body})
+                if isinstance(message.get('reply_markup'), str):
+                    message['reply_markup'] = json.loads(message['reply_markup'])
+                self.messages[mid] = message
+                self.condition.notify_all()
+                return message
+            raise ValueError('Unexpected Bot API method')
+
+    def receive(self, text):
+        with self.condition:
+            number = len(self.updates) + 1
+            self.updates.append({'update_id': number, 'message': {
+                'message_id': number, 'date': int(time.time()),
+                'chat': {'id': PEER, 'type': 'private', 'first_name': 'Synthetic Alice'},
+                'from': {'id': PEER, 'is_bot': False, 'first_name': 'Synthetic Alice'}, 'text': text}})
+            self.condition.notify_all()
+            return number, self.sequence
+
+    def visible(self, after):
+        with self.condition:
+            return [dict(m) for mid, m in sorted(self.messages.items()) if mid > after and m['chat']['id'] == PEER]
+
+    def close(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def configure_telegram(fixture, config: dict) -> None:
+    if getattr(fixture, '_skill_telegram', None) is not None:
+        raise ValueError('Telegram transport is already configured')
+    transport = LoopbackTelegram()
+    fixture._skill_telegram = transport
+    # Codex derives its native-hook relay ID from agent + session, while its
+    # registry lives under os.tmpdir(), outside OPENCLAW_STATE_DIR. Parallel
+    # synthetic private peers therefore need a process-local temp namespace.
+    # Gateway, provider and native hook children inherit this same directory.
+    fixture._skill_telegram_tmp = tempfile.mkdtemp(prefix='ab-skill-tg-', dir='/tmp')
+    fixture.env['TMPDIR'] = fixture._skill_telegram_tmp
+    config.setdefault('channels', {})['telegram'] = {
+        'enabled': True, 'botToken': TOKEN, 'apiRoot': transport.url,
+        'dmPolicy': 'allowlist', 'allowFrom': ['501', '502'], 'groupPolicy': 'disabled',
+        'commands': {'native': False, 'nativeSkills': False},
+        'streaming': {'mode': 'off'}, 'replyToMode': 'all',
+    }
+    config.setdefault('session', {})['dmScope'] = 'per-channel-peer'
+    plugins = config['plugins']
+    if 'telegram' not in plugins['allow']:
+        plugins['allow'].append('telegram')
+    plugins.setdefault('entries', {})['telegram'] = {'enabled': True}
+    plugin = plugins['entries']['agentbridge-interactions']['config']
+    plugin['identityBindings'] = [
+        {'channel': 'telegram', 'senderId': str(peer), 'tokenEnv': 'SKILL_HOST_' + label + '_TOKEN'}
+        for peer, label in ((501, 'ALICE'), (502, 'BOB'))]
+    fixture._skill_telegram_card_origins = tuple(plugin.get('allowedCardOrigins', []))
+
+
+def _plain(message):
+    content = message.get('content', '')
+    if isinstance(content, str):
+        return content
+    return '\n'.join(p.get('text', '') for p in content if p.get('type') == 'text')
+
+
+def telegram_turn(fixture, case, *, node, openclaw, timeout):
+    transport = fixture._skill_telegram
+    code, stdout, _ = run_isolated_process([str(node), str(openclaw), 'gateway', 'call', 'sessions.reset',
+        '--params', json.dumps({'key': SESSION, 'reason': 'new'}), '--json', '--timeout', '30000'],
+        env=fixture.env, cwd=fixture.home / 'workspace', timeout=40)
+    if code != 0 or json.loads(stdout).get('ok') is not True:
+        raise RuntimeError('Isolated Telegram session reset failed')
+    update, marker = transport.receive(case['prompt'])
+    deadline = time.monotonic() + timeout
+    last = None
+    stable = 0
+    history = {}
+    while time.monotonic() < deadline:
+        visible = transport.visible(marker)
+        card = any(str(button.get('url', '')).startswith(origin.rstrip('/') + '/')
+                   for m in visible for row in (m.get('reply_markup') or {}).get('inline_keyboard', [])
+                   for button in row for origin in fixture._skill_telegram_card_origins)
+        if visible:
+            history = fixture.gateway_client.call('chat.history', {'sessionKey': SESSION, 'limit': 100, 'maxChars': 200000})
+        messages = history.get('messages', [])
+        actual = next((m for m in reversed(messages) if m.get('role') == 'assistant'
+                       and m.get('model') and m['model'] != 'delivery-mirror'), {})
+        if card and case['id'] == 'fill':
+            return '\n'.join(m.get('text', '') for m in visible), True, {
+                'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
+                'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,
+                'model': actual.get('model'), 'provider': actual.get('provider')}
+        if visible:
+            final = messages[-1] if messages else {}
+            has_final = final.get('role') == 'assistant' and final.get('stopReason') not in {'toolUse', 'tool_use'} and _plain(final).strip()
+            state = tuple((m['message_id'], m.get('text', '')) for m in visible)
+            stable = stable + 1 if state == last else 0
+            last = state
+            if has_final and stable >= 2:
+                return '\n'.join(m.get('text', '') for m in visible), card, {
+                    'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
+                    'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,
+                    'model': actual.get('model'), 'provider': actual.get('provider')}
+        time.sleep(.5)
+    raise TimeoutError('Actual Telegram channel did not deliver a final response within the observation interval')
+
+
+def close_telegram(fixture):
+    transport = getattr(fixture, '_skill_telegram', None)
+    if transport is not None:
+        transport.close()
+        fixture._skill_telegram = None

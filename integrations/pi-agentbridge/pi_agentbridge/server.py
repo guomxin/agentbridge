@@ -248,7 +248,11 @@ class Host:
                     from nanobot_agentbridge.draft_actions import AUTHORING, DraftActions
                     async def sample(system, prompt):
                         return await self.invoke_model("completion", subject=record["user_subject"], system=system, message=prompt)
-                    action = DraftActions(request, central.task_context, central.skill, complete=sample, error=str, host_type="pi")
+                    allow_drafts = record["endpoint_key"].startswith("telegram:")
+                    action = DraftActions(request, central.task_context, central.skill, complete=sample, error=str,
+                                          host_type="pi", allow_drafts=allow_drafts)
+                    action.description = (action.description + " 加载助手后仅可用 resource(binding_id,path) 读取本轮固定版本可选资料。"
+                                          if allow_drafts else "用 resource(binding_id,path) 读取已加载助手返回的固定版本可选资料。")
                     central.private_tools[AUTHORING] = action
                     central.definitions[AUTHORING].update(parameters=action.parameters, description=action.description)
                 if central.file_tools:
@@ -264,13 +268,20 @@ class Host:
                     from .planning import PlanningRepair
                     async def govern(_request, _context, tool, arguments, pin, *, plan):
                         outcome = await self.coordinator.dispatch(central, record, run, tool, arguments, plan=plan, skill_pin=pin)
+                        if isinstance(outcome, dict):
+                            return outcome
                         return {"verified": "中央已核验原计划的办理结果。", "waiting": "原计划等待可信卡确认。", "closed": "原计划可信卡已关闭。"}.get(outcome, "原计划办理结果待核对。")
                     central.plan = PlanSubmission(self.worker_payload(record, run), central.task_context,
                         SimpleNamespace(inputSchema=central.definitions[PLAN]["parameters"]), central.skill,
                         central.contextual_reads.intersection(central.definitions), central.governed, host_type="pi", govern=govern)
                     central.repair = PlanningRepair(central)
+            skill_instructions = None
+            if central.skill and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= central.definitions.keys():
+                from nanobot_agentbridge.skill_context import skill_context
+                skill_instructions = await skill_context(central.session, central.meta)
             event = await self.invoke_model("chat", run=run, subject=record["user_subject"], history=history,
-                                            emit=emit, central=central, message=model_message, images=images)
+                                            emit=emit, central=central, system=skill_instructions,
+                                            message=model_message, images=images)
             if central.task_context:
                 await central.task_context.finish_confirmed_read()
             self.ledger.record_usage(run, event.get("usage"))
@@ -284,6 +295,10 @@ class Host:
                     answer = "原任务正在等待你的可信卡确认。"
                 else:
                     raise UnconfirmedOperation()
+                emit("delta", answer)
+                return answer
+            if central.skill and central.skill.work_log_profile:
+                answer = central.skill.work_log_answer()
                 emit("delta", answer)
                 return answer
             if central.repair and central.repair.source:

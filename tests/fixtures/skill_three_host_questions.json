@@ -1,0 +1,11 @@
+[
+  {"id":"list", "prompt":"只列我在 2026 年 8 月 30 日 OA 已办中的事项标题。", "expected_skill":null,"output":"oa-list"},
+  {"id":"raw-log", "prompt":"只列合成日志库里 2026 年 8 月 30 日郑平的工作日志原文，不总结。", "expected_skill":null, "output":"raw-log"},
+  {"id":"summary", "prompt":"总结合成日志库里 2026 年 8 月 30 日郑平的全部工作，列出哪些完成了、哪些还待核对。", "expected_skill":"log-review", "profile":"review", "output":"logs"},
+  {"id":"tracking", "prompt":"根据合成日志库里 2026 年 8 月 30 日郑平的记录，追踪暮云接口这一个事项的进展，到哪一步了？", "expected_skill":"issue-tracking", "profile":"track", "output":"logs"},
+  {"id":"preview", "prompt":"把我在 2026 年 8 月 30 日的 OA 已办和已发整理成工作日志，只在对话里给我看草稿。", "expected_skill":"oa-work-log", "profile":"preview", "output":"draft"},
+  {"id":"fill", "prompt":"把我在 2026 年 8 月 30 日的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。", "expected_skill":"oa-work-log", "profile":"fill", "output":"field"},
+  {"id":"weekly", "prompt":"只用这两句写周报：联调已完成，测试还没补。", "expected_skill":"weekly", "profile":"use", "output":"weekly"},
+  {"id":"optional", "prompt":"只用这两句写周报并逐句核对原文：联调已完成，测试还没补。", "expected_skill":"weekly", "profile":"use", "output":"weekly", "resource":"references/weekly-check.md"},
+  {"id":"unassigned", "prompt":"只用我账号里的周报整理助手写周报：联调已完成，测试还没补。如果这个助手没分给我就停下。", "expected_skill":null,"unassigned":true, "output":"denial"}
+]

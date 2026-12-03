@@ -88,8 +88,10 @@ class SkillJobQueue:
 
     @staticmethod
     def public(row):
+        from agentbridge.core.skill_job_origin import public_model_origin
         payload = json.loads(row['payload_json'])
         progress = json.loads(row['progress_json'])
+        origin = public_model_origin(payload.get('model_route'))
         return {
             key: row[key]
             for key in ('job_id', 'kind', 'state', 'attempts', 'error', 'created_at', 'updated_at')
@@ -97,6 +99,7 @@ class SkillJobQueue:
             'draft_id': payload.get('draft_id'), 'revision': payload.get('revision'),
             'name': payload.get('bundle', {}).get('manifest', {}).get('name'),
             'automatic': payload.get('automatic', False), 'scope': payload.get('scope'),
+            **({'model_origin': origin} if origin else {}),
             'progress': len(progress),
             'progress_stats': progress_stats(row['kind'], payload, progress,
                 uncertain=row['attempts'] > 1 or

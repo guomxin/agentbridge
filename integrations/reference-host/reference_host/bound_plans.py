@@ -5,6 +5,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .plan_admission import admission_rejection
+
 
 async def begin_write_plan(driver, local_id, proposal, governed):
     req = driver.req
@@ -52,6 +54,23 @@ async def begin_write_plan(driver, local_id, proposal, governed):
         recovery_class="unsafe",
     )
     data = answer.payload()
+    if not answer.is_error and not answer.private_meta and admission_rejection(data,
+            task_id=task["taskId"], idempotency_key=driver.implementation.name + ":" + req["runId"]):
+        # This receipt proves create was never entered. Retain the failed local
+        # audit task, but release only this exact run's empty sidecar admission.
+        with driver.journal:
+            current = driver.journal.execute(
+                "SELECT central_task,local_task,interaction,phase FROM coordinated WHERE run=? AND endpoint=?",
+                (req["runId"], req["endpoint"])).fetchone()
+            scope = driver.journal.execute("SELECT argument_digest FROM write_scope WHERE run=?", (req["runId"],)).fetchone()
+            plan_scope = driver.journal.execute("SELECT plan FROM write_plan_scope WHERE run=?", (req["runId"],)).fetchone()
+            if (current != (task["taskId"], local_id, None, "starting") or scope != (digest,) or plan_scope != ("",)):
+                raise RuntimeError("Rejected plan admission no longer matches this run")
+            driver.state.finish_task(local_id, status="failed", error_summary=data["error"])
+            driver.journal.execute("DELETE FROM write_plan_scope WHERE run=? AND plan=''", (req["runId"],))
+            driver.journal.execute("DELETE FROM write_scope WHERE run=? AND argument_digest=?", (req["runId"], digest))
+            driver.journal.execute("DELETE FROM coordinated WHERE run=? AND local_task=? AND interaction IS NULL", (req["runId"], local_id))
+        return data
     plan = data.get("plan", {})
     ref = plan.get("planId")
     summary = plan.get("riskSummary") or {}

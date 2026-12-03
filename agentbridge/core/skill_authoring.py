@@ -215,8 +215,12 @@ class SkillAuthoring:
         with closing(self.store.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             if _job is not None:
-                active = db.execute("SELECT 1 FROM skill_jobs WHERE job_id=? AND owner_subject=? AND claim_token=? AND state='running'", (_job['job_id'], owner, _job['claim_token'])).fetchone()
+                active = db.execute("""SELECT json_extract(payload_json, '$.conversation') FROM skill_jobs
+                    WHERE job_id=? AND owner_subject=? AND claim_token=? AND state='running'""",
+                    (_job['job_id'], owner, _job['claim_token'])).fetchone()
                 if not active: raise UserGrantConflict('后台任务已取消或已被接续')
+                if active[0]:
+                    provenance['conversation'] = json.loads(active[0])
                 if automatic and not self.workbench._auto_allowed(db, owner, _job['scope']):
                     raise PermissionError('自动沉淀范围已关闭')
             if automatic:
@@ -238,6 +242,12 @@ class SkillAuthoring:
                     raise ValueError("更新草稿需要当前修订号且不能已归档")
                 if draft['revision'] >= 500: raise ValueError('单个草稿最多500个修订')
                 sid, rev = draft['skill_id'], draft['revision'] + 1
+                if 'conversation' not in provenance:
+                    previous_source = db.execute("""SELECT json_extract(provenance_json, '$.conversation')
+                        FROM skill_draft_revisions WHERE draft_id=? AND revision=?""",
+                        (draft_id, draft['revision'])).fetchone()
+                    if previous_source and previous_source[0]:
+                        provenance['conversation'] = json.loads(previous_source[0])
             else:
                 if db.execute("SELECT count(*) FROM skill_drafts WHERE owner_subject=? AND state!='archived'", (owner,)).fetchone()[0] >= 100:
                     raise ValueError("最多保留100份活动草稿，请先归档不再使用的草稿")

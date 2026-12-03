@@ -282,6 +282,7 @@ class CentralTools(ToolRegistry):
             super().register(tool)
         elif isinstance(tool, CentralReadTool) and (
             tool.definition.name in READ_TOOLS | SESSION_LOGINS | {"agentbridge_skill_get"}
+            or (self.skill_run is not None and tool.definition.name == "agentbridge_task_plan_catalog")
             or (self.business_context and (tool.definition.name in BUSINESS_READS or self.task_files and tool.definition.name in FILE_TOOLS)
                 and tool.definition.annotations and tool.definition.annotations.readOnlyHint is True)
         ):
@@ -324,7 +325,7 @@ async def run_readonly(
             raise ValueError("Central MCP did not confirm this user's tool access")
     candidates = READ_TOOLS | SESSION_LOGINS if credential_login and deliver_private else READ_TOOLS
     if skill_run is not None:
-        candidates=candidates | {"agentbridge_skill_get"}
+        candidates=candidates | {"agentbridge_skill_get", "agentbridge_task_plan_catalog"}
     if business_context is not None:
         candidates = candidates | BUSINESS_READS
     task_files = TaskFiles() if channel == "telegram" and coordinator_tool and business_context else None
@@ -346,9 +347,10 @@ async def run_readonly(
     while True:
         page = await session.list_tools(cursor=cursor)
         for definition in page.tools:
-            if (coordinator_tool and skill_run is not None and channel == "telegram"
+            if (coordinator_tool and skill_run is not None
                     and definition.name == AUTHORING and AUTHORING in allowed):
-                tools.register(DraftTool(config, host_request, task_context, skill_run, registry=tools))
+                tools.register(DraftTool(config, host_request, task_context, skill_run, registry=tools,
+                                         allow_drafts=channel == "telegram"))
             if coordinator_tool and definition.name in WATCH_MUTATIONS and definition.name in allowed:
                 tools.register(WatchTool(definition, host_request, task_context, skill_run))
             if coordinator_tool and definition.name==PLAN and PLAN in allowed:
@@ -368,6 +370,9 @@ async def run_readonly(
             raise ValueError("Invalid central tool catalog cursor")
         seen.add(cursor)
     provider = CheckedProvider(config)
+    if skill_run is not None and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= projected:
+        from .skill_context import skill_context
+        provider.skill_context = await skill_context(session, getattr(read_task, "host_meta", None))
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(
@@ -382,9 +387,13 @@ async def run_readonly(
             async for event in run.stream_events():
                 if observe is not None:
                     await observe(event.type)
-                if event.type == "text.delta" and event.delta and not provider.failed:
+                if (event.type == "text.delta" and event.delta and not provider.failed
+                        and not (skill_run and skill_run.work_log_profile)):
                     await emit(event.delta)
             answer = provider.result(await run.wait())
+            if skill_run and skill_run.work_log_profile:
+                answer = skill_run.work_log_answer()
+                await emit(answer)
             if read_task is not None and (skill_run is None or not skill_run.selection
                                           or (not skill_run.pending and skill_run.effects == {"read"})):
                 await read_task.finish_confirmed_read()

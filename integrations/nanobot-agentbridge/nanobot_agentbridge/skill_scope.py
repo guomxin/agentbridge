@@ -107,6 +107,24 @@ class SkillRun:
         self.effects = set()
         self.allow_batch = False
         self.source = None
+        self.optional_resources = set()
+        self.load_unknown = False
+        self.work_log_receipt = None
+
+    @property
+    def work_log_profile(self):
+        if self.binding and self.selection[0] == "oa-work-log" and self.selection[1] in {"preview", "fill"}:
+            return self.selection[1]
+        return None
+
+    def work_log_answer(self):
+        if self.work_log_receipt:
+            return self.work_log_receipt
+        if self.work_log_profile == "preview":
+            return "尚未取得原任务的工作日志草稿。请核对日期、OA 来源和原任务进度。"
+        if self.work_log_profile == "fill":
+            return "尚未确认原任务已生成填写卡。请在原任务中核对办理进度。"
+        return None
 
     def private_prepare_scope(self, capability):
         if (
@@ -142,8 +160,11 @@ class SkillRun:
                 "agentbridge_server_profile",
                 "agentbridge_skill_catalog",
                 "agentbridge_skill_get",
+                "agentbridge_task_plan_catalog",
             }:
                 return True
+            if name == "agentbridge_skill_authoring":
+                return bool(self.binding and not self.pending)
             return (
                 not self.pending and self.allowed is not None and name in self.allowed
             )
@@ -158,14 +179,28 @@ class SkillRun:
                 content=[TextContent(type="text", text="此次技能模式未开放该调用。")],
             )
 
+        def load_error(code, message, *, unknown=False):
+            value = {"status": "unconfirmed" if unknown else "rejected",
+                     "error": {"code": code, "message": message}}
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
+                                  structuredContent=value)
+
         async with self.lock:
             if not self.permits(name):
                 return reject()
-            if name in {"agentbridge_skill_catalog", "agentbridge_server_profile"}:
+            if name in {"agentbridge_skill_catalog", "agentbridge_server_profile", "agentbridge_task_plan_catalog"}:
+                # Provisioned Workspace identities require their original registered
+                # host context even for read-only catalogs after skill binding.
+                if self.selection or name == "agentbridge_task_plan_catalog":
+                    return await self.session.call_tool(name, arguments, meta=await self.task())
                 return await self.session.call_tool(name, arguments)
+            if name == "agentbridge_skill_authoring" and not self.binding:
+                return reject()
             if name != "agentbridge_skill_get" and not self.selection:
                 return await self.session.call_tool(name, arguments)
             if name == "agentbridge_skill_get":
+                if self.load_unknown:
+                    return load_error("SKILL_LOAD_UNCONFIRMED", "首次加载结果尚未核对。本轮停止加载与业务调用，请先核对原任务和助手使用记录。", unknown=True)
                 requested = tuple(
                     arguments.get(field)
                     for field in (
@@ -183,11 +218,37 @@ class SkillRun:
                     return reject()
                 self.selection = requested
                 self.pending = True
-            meta = await self.task()
+            try:
+                meta = await self.task()
+            except Exception:
+                if name == "agentbridge_skill_get":
+                    if not self.binding:
+                        self.selection = None
+                    self.pending = False
+                raise
             if not meta.get("io.agentbridge/task", {}).get("coordinatorLeaseVersion"):
+                if name == "agentbridge_skill_get":
+                    if not self.binding:
+                        self.selection = None
+                    self.pending = False
                 return reject()
             if self.binding:
                 meta = {**meta, "agentbridge/skill": {"bindingId": self.binding}}
+            if name == "agentbridge_skill_authoring":
+                data = arguments.get("data")
+                if (set(arguments) != {"action", "data"} or arguments.get("action") != "resource"
+                        or not isinstance(data, dict) or set(data) != {"binding_id", "path"}
+                        or data.get("binding_id") != self.binding or data.get("path") not in self.optional_resources):
+                    return reject()
+                result = await self.session.call_tool(name, arguments, meta=meta)
+                fields = result.structuredContent or {}
+                if (result.isError or fields.get("binding_id") != self.binding
+                        or fields.get("version") != self.selection[2] or fields.get("path") != data["path"]
+                        or not isinstance(fields.get("content"), str) or result.meta):
+                    return reject()
+                public = {key: fields[key] for key in ("binding_id", "version", "path", "content")}
+                return CallToolResult(content=[TextContent(type="text", text=json.dumps(public, ensure_ascii=False))],
+                                      structuredContent=public)
             if name in {"database_execute", "database_capabilities"}:
                 capability = arguments.get("capability")
                 if (
@@ -237,10 +298,34 @@ class SkillRun:
                         structuredContent=public,
                     )
                 return result
-            result = await self.session.call_tool(name, arguments, meta=meta)
+            try:
+                result = await self.session.call_tool(name, arguments, meta=meta)
+            except BaseException as exc:
+                if name == "agentbridge_skill_get" and not self.binding:
+                    self.load_unknown = True
+                    if isinstance(exc, Exception):
+                        return load_error("SKILL_LOAD_UNCONFIRMED", "首次加载未收到完整回执。本轮停止处理，请先核对原任务和助手使用记录。", unknown=True)
+                elif name == "agentbridge_skill_get":
+                    self.pending = False
+                raise
             if name != "agentbridge_skill_get":
                 return result
             fields = result.structuredContent or {}
+            error = fields.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not result.isError and fields.get("status") == "rejected" and isinstance(code, str) and code.startswith("SKILL_"):
+                if not self.binding:
+                    self.selection = None
+                self.pending = False
+                messages = {
+                    "SKILL_VERSION_CHANGED": "助手版本已变化，请刷新目录；已有绑定须沿用原版本。",
+                    "SKILL_DEPENDENCY_UNAVAILABLE": "请从当前目录选择获准的数据源，并核对该模式所需权限。",
+                    "SKILL_TASK_CONFLICT": "原任务已有助手绑定，请核对原任务，不要更换技能或范围。",
+                }
+                return load_error(code, messages.get(code, "中央已明确拒绝此次加载，请刷新本人目录并核对助手及模式。"))
+            execution = fields.get("execution")
+            capabilities = execution.get("capabilities") if isinstance(execution, dict) else None
+            effects = execution.get("effects") if isinstance(execution, dict) else None
             if (
                 result.isError
                 or fields.get("status") != "succeeded"
@@ -250,18 +335,31 @@ class SkillRun:
                     fields.get("version"),
                 )
                 != self.selection[:3]
-                or not isinstance(fields.get("binding_id"), str)
+                or not isinstance(fields.get("binding_id"), str) or not fields.get("binding_id")
                 or self.binding
                 and fields["binding_id"] != self.binding
+                or not isinstance(execution, dict)
+                or not isinstance(effects, list) or any(not isinstance(effect, str) for effect in effects)
+                or capabilities is not None and (not isinstance(capabilities, list) or any(not isinstance(capability, str) for capability in capabilities))
+                or not isinstance(fields.get("settings") or {}, dict)
+                or not isinstance(fields.get("content"), str)
+                or not isinstance(fields.get("loaded_resources"), list)
+                or any(not isinstance(path, str) for path in fields.get("loaded_resources", []))
+                or not isinstance(fields.get("optional_resources", []), list)
+                or any(not isinstance(path, str) for path in fields.get("optional_resources", []))
+                or result.meta
             ):
-                return reject()
+                if not self.binding:
+                    self.load_unknown = True
+                else:
+                    self.pending = False
+                return load_error("SKILL_LOAD_UNCONFIRMED", "未收到与原请求一致的完整加载回执，请先核对原任务和助手使用记录。", unknown=True)
             self.binding = fields["binding_id"]
-            execution = fields["execution"]
-            capabilities = execution.get("capabilities")
             self.allowed = set()
             self.source = (fields.get("settings") or {}).get("source_id") or None
-            self.effects = set(execution.get("effects", []))
+            self.effects = set(effects)
             self.allow_batch = execution.get("allow_batch") is True
+            self.optional_resources = set(fields.get("optional_resources") or [])
             if isinstance(capabilities, list):
                 self.capabilities = {c for c in capabilities if isinstance(c, str)}
                 if "database.report.export" in self.capabilities:
@@ -291,6 +389,7 @@ class SkillRun:
                     "status",
                 )
             }
+            public.update(binding_id=self.binding, optional_resources=sorted(self.optional_resources))
             return CallToolResult(
                 content=[
                     TextContent(

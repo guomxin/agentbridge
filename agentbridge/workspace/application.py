@@ -138,19 +138,20 @@ class WorkspaceApplication:
 
     def _bound_skill_completion(self, owner, recorded, system, prompt):
         from agentbridge.workspace.skill_model_route import checked_binding
+        from agentbridge.core.skill_job_origin import public_model_origin
         binding = checked_binding(self.store, owner, recorded)
-        if binding is None or binding["instance_id"] == LEGACY_INSTANCE_ID:
-            return self._skill_completion(system, prompt)
         telegram_origin = recorded.get("telegram_origin") if recorded else None
         if telegram_origin:
+            host = telegram_origin.get("host", "pi")
             self.service.require_host_registration(
-                user_subject=owner, agent_host="pi", host_instance_id=binding["instance_id"],
-                host_version=telegram_origin["version"], minimum_level="L3",
+                user_subject=owner, agent_host=host, host_instance_id=telegram_origin["instance"],
+                host_version=telegram_origin["version"], minimum_level="L3" if host in {"nanobot", "pi"} else "L1",
             )
-        result = self._bound_client(binding).skill_completion(binding, system, prompt)
+        result = (self._skill_completion(system, prompt) if binding is None or binding["instance_id"] == LEGACY_INSTANCE_ID
+                  else self._bound_client(binding).skill_completion(binding, system, prompt))
         if telegram_origin:
             checked_binding(self.store, owner, recorded)
-        return result
+        return {**result, "model_origin": public_model_origin(recorded)} if recorded else result
 
     def skill_authoring_catalog(self):
         from agentbridge.core.skill_catalog import authoring_catalog
@@ -1470,6 +1471,8 @@ class WorkspaceApplication:
             },
             timeout_seconds=20,
         )
+        from agentbridge.workspace.skill_delivery import delivered_preview_history
+        result = delivered_preview_history(self.service, binding, result, account_id=account['account_id'])
         return {
             "messages": _visible_messages(result),
             "sessionId": (
@@ -2150,6 +2153,8 @@ class WorkspaceApplication:
         account: dict,
         item: dict,
     ) -> None:
+        # Only the central verifier below may issue a durable preview receipt.
+        item = {key: value for key, value in item.items() if key != 'agentbridgeWorkLogPreview'}
         item = self._verified_trial_event(dispatch, item)
         trial_payload = {'skillTrial': item['skillTrial']} if item.get('skillTrial') else {}
         state = item.get("state")
@@ -2158,7 +2163,11 @@ class WorkspaceApplication:
         if dispatch["accepted_run_id"] and supplied_run and supplied_run != run_id:
             raise GatewayRequestError("GATEWAY_RESPONSE_INVALID", "宿主终态不属于原运行。")
         if state == "final":
-            text = _safe_text(item.get("text"), WORKSPACE_RESPONSE_MAX_CHARACTERS)
+            from agentbridge.workspace.skill_delivery import DELIVERY_MARKER, work_log_preview
+            original_draft = work_log_preview(self.service, dispatch)
+            text = original_draft if original_draft is not None else _safe_text(item.get("text"), WORKSPACE_RESPONSE_MAX_CHARACTERS)
+            if original_draft is not None:
+                item['agentbridgeWorkLogPreview'] = DELIVERY_MARKER
             if text:
                 self._append_workspace_message(
                     account,
@@ -2272,7 +2281,7 @@ class WorkspaceApplication:
         dispatch = self.store.get_host_dispatch(dispatch_id, user_subject=user_subject)
 
         def public_event(event):
-            payload = {key: value for key, value in event['payload'].items() if key != 'skillTrial'}
+            payload = {key: value for key, value in event['payload'].items() if key not in {'skillTrial', 'agentbridgeWorkLogPreview'}}
             if payload.get('type') == 'accepted' and dispatch["agent_host"] == "pi":
                 payload['canStopGeneration'] = True
             if payload.get('type') == 'chat' and payload.get('state') in {'final', 'error', 'aborted'}:

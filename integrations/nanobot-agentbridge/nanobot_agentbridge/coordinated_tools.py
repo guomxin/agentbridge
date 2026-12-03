@@ -48,7 +48,10 @@ class CoordinatorTool(Tool):
 
         if not set(kwargs)<=set(self.schema["properties"]):
             return "业务参数不属于此受控工具。"
-        return await run_governed(self.request, self.context, self.definition.name, kwargs, skill_pin)
+        outcome = await run_governed(self.request, self.context, self.definition.name, kwargs, skill_pin)
+        if skill_pin and self.skill_scope.work_log_profile == "fill":
+            self.skill_scope.work_log_receipt = outcome
+        return outcome
 
 
 async def run_governed(request, context, tool_name, arguments, skill_pin, *, plan=False):
@@ -97,9 +100,11 @@ async def run_governed(request, context, tool_name, arguments, skill_pin, *, pla
             await proc.wait()
         outcome = (
             json.loads(data).get("outcome")
-            if proc.returncode == 0 and len(data) < 200
+            if proc.returncode == 0 and len(data) <= 4096
             else "unknown"
         )
+        if isinstance(outcome, dict):
+            return outcome if plan else "本次业务结果有待核对，请在原任务中查看。"
         if plan and outcome in {"expired", "canceled", "failed"}:
             return {"expired": "原计划的可信卡已过期。", "canceled": "原计划已取消。", "failed": "原计划未能完成。"}[outcome]
         return {

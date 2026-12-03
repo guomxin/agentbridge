@@ -143,7 +143,7 @@ const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending,
 });
 const { loadSkillDrafts, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
-  document, state, $, api, switchView, startTrial, clearTrial: clearComposerTrial, getScope: () => viewScope,
+  document, state, $, api, startTrial, getScope: () => viewScope,
 });
 const projectionOrder = createProjectionOrder({ onOverflow: () => scheduleChatRefresh(100, 1) });
 const projectionQueue = createProjectionQueue({

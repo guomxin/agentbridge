@@ -5,7 +5,7 @@ description: 将 OA 已办和已发事项按来源合并、转换为工作日志
 
 # OA 事项生成工作日志
 
-1. 确认日期、来源集合、工时、项目和预览/填单意图；不猜测工时和项目。preview 只生成草稿文字，不添加写入终点；fill 准备填写卡供核对，仍需独立授权才能提交。“先核对”或“暂不提交”不排除填单。若选错模式，应核对目录后加载符合用户意图且可用的模式，不把自己选错模式导致的限制说成用户没有权限。
+1. 从本轮请求确认日期、OA 来源和交付方式。用户只要文字时选 preview，有日期和来源即可生成。用户要求填单或核对填写卡时选 fill，使用用户明示的工时和项目，允许在填写卡内补全的字段留给本人填写。不要猜测或反复询问已给出的信息。
 
 2. 先调用 agentbridge_task_plan_catalog，再用当前目录支持的参数与转换提交一个持久计划。fill 将填写准备作为计划终点；从已完成的预览转填单时也使用带来源合同的计划，不从聊天中复制草稿绕过来源绑定。活动计划则沿原任务续办。
 
@@ -16,3 +16,16 @@ description: 将 OA 已办和已发事项按来源合并、转换为工作日志
 5. 填写业务信息、独立授权、内部提交及权威回读由中央处理。Skill 不调用 commit/resume。
 
 6. 登录后沿原任务续办；有活动计划时读取状态，不重复来源或写入。结果未知不重发。
+
+### 已办和已发的计划写法
+
+使用本轮计划目录核实以下能力、转换、输入和输出。提交工具使用 `schema_version: "agentbridge.task-plan.proposal.v2"`。单日日期写入顶层 `constraints.temporal`，使用 `{"kind":"absolute_range","start":"实际日期","end":"实际日期"}`。顶层 `goal` 描述本次用户目标。按用户选定的来源排列 `steps`，每步提供 `stepKey` 和 `kind`。
+
+| stepKey | kind 及名称字段 | 依赖与绑定 |
+| --- | --- | --- |
+| done、sent | capability 的 `capabilityName` 分别为 `oa.workflow.done.list`、`oa.workflow.sent.list` | 查询条件只使用各自目录支持的参数。 |
+| merge | transform 的 `transformName` 为 `merge_work_items.v1` | `dependsOn: ["done","sent"]`，`bindings.sources: {"mode":"many","items":[{"step":"done","pointer":""},{"step":"sent","pointer":""}]}`。 |
+| draft | transform 的 `transformName` 为 `work_items_to_log_draft.v2` | `dependsOn: ["merge"]`，`bindings.bundle: {"mode":"single","step":"merge","pointer":""}`。preview 到此结束并原样交付返回的草稿正文。 |
+| write（仅 fill） | capability 的 `capabilityName` 为 `taihua.work_log.create.prepare` | `dependsOn: ["draft"]`，`bindings.content: {"mode":"single","step":"draft","pointer":"/draft"}`，`arguments` 使用本轮实际的 `log_date` 及已给出的 `hours` 等字段。 |
+
+只有中央实际返回本人填写卡回执后，才向用户说明卡已生成。未收到卡时如实报告原任务状态。

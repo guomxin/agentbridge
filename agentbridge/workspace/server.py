@@ -293,6 +293,11 @@ def create_workspace_http_server(
                         raise ValueError("工作台宿主标识无效。")
                     account = {**account, "_workspace_view_instance": values[0]}
                 original_match = re.fullmatch(r'/api/database/logs/([a-z][a-z0-9_-]{0,63})/([0-9]{1,19})', route.path)
+                if route.path == "/api/skill-conversation":
+                    from agentbridge.workspace.skill_conversation import list_turns
+                    before = _query_int(query, "before", 0)
+                    self._json(200, list_turns(application.store, account, before or None))
+                    return
                 if route.path == "/api/skill-drafts":
                     authoring = application.service.skill_authoring
                     draft_id = query.get("id", [None])[0]
@@ -624,6 +629,10 @@ def create_workspace_http_server(
                     )
                 )
                 telegram_link = re.fullmatch(r"/api/hosts/telegram/(begin|migrate|confirm|revoke)", route.path)
+                if route.path == "/api/skill-conversation":
+                    from agentbridge.workspace.skill_conversation import generate
+                    self._json(200, generate(application.service.skill_authoring, account, body))
+                    return
                 if telegram_link:
                     self._json(200, application.telegram_link_action(account, telegram_link.group(1), body))
                     return

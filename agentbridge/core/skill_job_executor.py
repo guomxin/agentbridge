@@ -77,11 +77,11 @@ class SkillJobExecutor:
             self._dependencies.active(job)
             payload = json.loads(job['payload_json'])
             route = payload.get('model_route') or {}
-            if (job['kind'] == 'evaluation' and re.fullmatch(r'pi:draft:[a-f0-9]{64}', job.get('request_key', ''))
+            if (job['kind'] == 'evaluation' and re.fullmatch(r'(?:pi|nanobot):draft:[a-f0-9]{64}', job.get('request_key', ''))
                     and 'telegram_origin' not in route):
-                raise PermissionError('旧 Pi 私聊评测缺少原配对，请重新发起评测。')
+                raise PermissionError('旧私聊评测缺少原配对，请重新发起评测。')
             if 'telegram_origin' in route and bound_completion is None:
-                raise PermissionError('当前无法核验原 Pi 私聊的模型绑定。')
+                raise PermissionError('当前无法核验原会话的模型绑定。')
             if bound_completion is not None:
                 complete = partial(bound_completion, job['owner_subject'], payload.get('model_route'))
             result = self._dependencies.generation(job, payload, complete) if job['kind'] == 'generation' else self._dependencies.evaluation(job, payload, complete)
@@ -216,11 +216,15 @@ class SkillJobExecutor:
                     slice_calls += 1
                     rows.append({'key': key, 'variant': variant, 'case': index, 'repeat': repeat,
                                  'prompt': case['prompt'], 'output': result['text'], 'model': result.get('model'),
+                                 **({'model_origin': result['model_origin']} if result.get('model_origin') else {}),
                                  'usage': result.get('usage'), 'elapsed_ms': round((time.monotonic()-started)*1000),
                                  **grade_output(case, result['text'])})
                     self._dependencies.active(job, rows)
         scores = {name: variant_score([row for row in rows if row['variant'] == name]) for name in variants}
+        from agentbridge.core.skill_job_origin import public_model_origin
+        origin = public_model_origin(payload.get('model_route'))
         report = {'schema': EVALUATION_SCHEMA, 'evaluation_protocol': protocol, 'repeats': payload['repeats'],
+                **({'model_origin': origin} if origin else {}),
                 'job_id': job['job_id'], 'draft_id': payload['draft_id'], 'revision': payload['revision'],
                 'content_hash': payload['bundle']['content_hash'], 'cases': payload['cases'], 'rows': rows,
                 'name': payload['bundle']['manifest']['name'],

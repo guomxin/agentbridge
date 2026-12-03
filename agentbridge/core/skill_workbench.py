@@ -106,7 +106,7 @@ class SkillWorkbench:
                 route = snapshot(self.authoring.service.workspace, db, owner, source_dispatch=source_dispatch,
                                  telegram_origin=telegram_origin)
             elif route and 'telegram_origin' in route:
-                raise PermissionError('此请求属于原 Pi 私聊评测。')
+                raise PermissionError('此请求属于原会话评测。')
             return {**value, 'model_route': route} if route else value
 
         return self._job_queue().enqueue(owner, kind, prepare, request_key)
@@ -210,8 +210,12 @@ class SkillWorkbench:
         return self._generate(owner, material=material, request_key='workspace:' + dispatch_id,
                               scope='workspace:' + account_id, automatic=True, source_dispatch=dispatch_id)
 
+    def generate_conversation(self, owner, *, material, request_key, conversation):
+        return self._generate(owner, material=material, request_key=request_key, conversation=conversation,
+                              source_dispatch=conversation['turns'][0]['dispatch_id'])
+
     def _generate(self, owner, *, material, request_key, draft_id=None, expected_revision=None,
-                  scope='manual', automatic=False, task_ids=None, source_dispatch=None):
+                  scope='manual', automatic=False, task_ids=None, source_dispatch=None, conversation=None):
         from agentbridge.core.skill_authoring import text
         text(material, '提炼材料', 16000)
         text(scope, '会话范围', 256)
@@ -231,7 +235,8 @@ class SkillWorkbench:
                 if list(dict.fromkeys(task_ids)) != [t['task_id'] for t in source['tasks']]:
                     raise UserGrantConflict('请求标识已用于其他后台任务')
             return {**target, 'material': material, 'prior': prior, 'scope': scope,
-                    'automatic': automatic, 'provenance': source}
+                    'automatic': automatic, 'provenance': source,
+                    **({'conversation': conversation} if conversation else {})}
         return self._enqueue(owner, 'generation', prepare, request_key, source_dispatch=source_dispatch)
 
     def evaluate(self, owner, *, draft_id, expected_revision, cases, request_key, repeats=1):

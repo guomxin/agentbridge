@@ -18,6 +18,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "integrations/nanobot-agentbridge")]
 
 from tests.support.nanobot_sdk_probe import MODEL, QUESTION, Scenario, model_server
 
+WORK_LOG_VERSION = json.loads((ROOT / "agentbridge/business_skills/oa-work-log/manifest.json").read_text())["version"]
 
 class Model(Scenario):
     def reply(self, body):
@@ -99,7 +100,7 @@ class Model(Scenario):
                     {
                         "skill_id": "oa-work-log",
                         "profile": "preview",
-                        "expected_version": "1.1.2",
+                        "expected_version": WORK_LOG_VERSION,
                     },
                 )
             if len(tools) == 2:
@@ -110,7 +111,7 @@ class Model(Scenario):
                     {
                         "skill_id": "oa-work-log",
                         "profile": "fill",
-                        "expected_version": "1.1.2",
+                        "expected_version": WORK_LOG_VERSION,
                     },
                 )
             if len(tools) == 3:

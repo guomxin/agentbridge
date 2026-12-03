@@ -1,7 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {skillReportHtml,skillProgressHtml,comparisonText} from '../agentbridge/workspace/static/workspace_skill_report.mjs';
+import {skillReportHtml,skillProgressHtml,skillOriginHtml,comparisonText} from '../agentbridge/workspace/static/workspace_skill_report.mjs';
 const report=()=>({job_id:'job',revision:3,name:'周报',passed:true,scores:{candidate:{passed:2,total:2}},cases:[{prompt:'完成联调',profile:'use'},{prompt:'明天排查',profile:'use'}],rows:[{case:0,repeat:0,key:'0:0:candidate',variant:'candidate',output:'完成联调',passed:true},{case:1,repeat:0,key:'0:1:candidate',variant:'candidate',output:'明天排查',passed:true},{case:1,repeat:0,key:'0:1:published',variant:'published',output:'旧回答',passed:true}]});
+test('shows safe entry provenance separately from each actual host and model',()=>{
+ const r=report();r.model_origin={channel:'telegram',host:'nanobot',instance:'office',token_id:'must-not-render'};
+ r.rows[0].model_origin={channel:'telegram',host:'nanobot',instance:'office',endpoint_key:'private-source'};
+ r.rows[0].model='fixture/model';
+ const html=skillReportHtml(r);
+ assert.match(html,/评测入口：Telegram 私聊 · NanoBot（office）/);
+ assert.match(html,/实际宿主：Telegram 私聊 · NanoBot（office）/);
+ assert.match(html,/fixture\/model/);assert.match(html,/实际宿主未记录/);
+ assert.doesNotMatch(html,/must-not-render|private-source/);
+ assert.match(skillOriginHtml(r.model_origin,{job:true}),/发起入口/);
+ assert.doesNotMatch(skillOriginHtml(r.model_origin,{job:true}),/评测入口/);
+});
 test('groups matching outputs by case, prioritizes regression without changing automatic score',()=>{
  const r=report();r.reviews={'0:0:candidate':{status:'problem',note:'<script>bad</script>',version:1}};
  const html=skillReportHtml(r,{source_revision:2,inputs_equal:true,models:'known_same',regressed_cases:[1]},true);

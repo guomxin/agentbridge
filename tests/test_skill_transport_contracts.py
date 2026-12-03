@@ -42,6 +42,7 @@ def mcp_authoring():
     with mcp_support.CentralMcpFixture() as (host, store, token, client):
         service = CentralCapabilityService(home=Path(store.db_path).parent, base_url='http://oa.test')
         host.skill_authoring = service.skill_authoring
+        host.workspace = service.workspace
         yield service, token, client
 
 

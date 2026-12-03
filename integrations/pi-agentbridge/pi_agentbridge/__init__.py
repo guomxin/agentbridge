@@ -1,4 +1,4 @@
 """AgentBridge adapter for the independently installed Pi SDK."""
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 SDK_VERSION = "1.6.0"

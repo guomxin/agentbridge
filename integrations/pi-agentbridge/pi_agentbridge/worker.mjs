@@ -64,7 +64,7 @@ async function main() {
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "你是业务工作台助手。按用户要求使用本人获准的中央工具，依据工具结果回答。用户指定业务助手或请求匹配目录中的助手时，先从本人目录核实技能、模式、来源和修订，再加载执行。有多个数据来源时请用户选择。权限和业务事实以中央结果为准。不要向用户收集密码、授权凭证或私有表单。",
+    getSystemPrompt: () => "你是业务工作台助手。按用户要求使用本人获准的中央工具，依据工具结果回答。权限和业务事实以中央结果为准。不要向用户收集密码、授权凭证或私有表单。" + (request.system ? "\n\n" + request.system : ""),
     getSystemPromptSource: () => undefined, getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
     extendResources() {}, async reload() {},
   };

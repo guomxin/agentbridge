@@ -25,11 +25,11 @@ from .state import ReferenceHostState
 from .task_driver import ReferenceTaskDriver
 
 IMPLEMENTATION = CoordinatorImplementation(
-    "nanobot", "0.3.6", ("web_private", "telegram_private")
+    "nanobot", "0.3.7", ("web_private", "telegram_private")
 )
 
 
-PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.13", ("web_private", "telegram_private"))
+PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.14", ("web_private", "telegram_private"))
 
 
 class PersonalIdentity(IdentityConfig):
@@ -605,7 +605,9 @@ async def run_locked(req, implementation=IMPLEMENTATION):
             elif req.get("mode") == "durable_plan":
                 collector.start()
                 from .bound_plans import begin_write_plan
-                await begin_write_plan(driver, local_id, arguments, governed)
+                rejection = await begin_write_plan(driver, local_id, arguments, governed)
+                if rejection is not None:
+                    return rejection
             else:
                 collector.start()
                 await driver.begin_governed(local_id, req["tool"], arguments, governed)

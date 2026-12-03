@@ -1,0 +1,490 @@
+{
+  "schemaVersion": "agentbridge.plan-admission-test-vectors.v1",
+  "cases": [
+    {
+      "name": "exact_preacceptance",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": true
+    },
+    {
+      "name": "without_step_key",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": true
+    },
+    {
+      "name": "bounded_error",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+          "stepKey": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": true
+    },
+    {
+      "name": "foreign_task",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "another-task",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "foreign_key",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "another-key"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "empty_task",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "empty_key",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": ""
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "",
+      "expected": false
+    },
+    {
+      "name": "schema_unknown",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v2",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "status_unknown",
+      "payload": {
+        "status": "unknown",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "admission_unknown",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "unknown",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "extra_admission_field",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run",
+          "extra": true
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "plan_already_present",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        },
+        "plan": {
+          "planId": "plan-original"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "private_payload_field",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        },
+        "_meta": {
+          "private": true
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "missing_admission",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "admission_is_array",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": []
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "error_is_text",
+      "payload": {
+        "status": "rejected",
+        "error": "not accepted",
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "unknown_error_code",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "UNKNOWN",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "numeric_error_code",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": 42,
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "missing_error_message",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "error_message_too_long",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "numeric_error_message",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": 42,
+          "stepKey": "draft"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "error_step_too_long",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "numeric_error_step",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": 42
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "extra_error_field",
+      "payload": {
+        "status": "rejected",
+        "error": {
+          "code": "PLAN_ARGUMENT_SCHEMA_INVALID",
+          "message": "步骤参数不属于目录合同。",
+          "stepKey": "draft",
+          "retryAllowed": true
+        },
+        "admission": {
+          "schemaVersion": "agentbridge.plan-admission.v1",
+          "status": "not_accepted",
+          "taskId": "task-original",
+          "idempotencyKey": "host:run"
+        }
+      },
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "empty_payload",
+      "payload": {},
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    },
+    {
+      "name": "non_object_payload",
+      "payload": "not accepted",
+      "task_id": "task-original",
+      "idempotency_key": "host:run",
+      "expected": false
+    }
+  ]
+}

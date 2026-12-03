@@ -1191,12 +1191,11 @@ def create_central_mcp_server(
                                         host_type=host_context["agentHost"])
             await asyncio.to_thread(service.skill_authoring.guard_workspace_trial,
                                     identity['user_subject'], trial['dispatchId'], action, arguments)
-        if action == "evaluate" and host_context["agentHost"] == "pi":
-            if _registration["acceptedLevel"] != "L3":
-                raise PermissionError("Pi 私聊评测需要当前实例的 L3 验收。")
-            origin = {"instance": host_context["hostInstanceId"], "version": host_context["hostVersion"],
-                      "token_id": identity["token_id"],
-                      "source": _request_meta(ctx).get("io.agentbridge/skill-telegram-origin")}
+        if action == "evaluate" and host_context["agentHost"] in {"openclaw", "nanobot", "pi"}:
+            if host_context["agentHost"] in PRIVATE_BOT_HOSTS and _registration["acceptedLevel"] != "L3":
+                raise PermissionError("私聊评测需要当前实例的 L3 验收。")
+            from agentbridge.workspace.skill_model_route import request_evaluation_origin
+            origin = await asyncio.to_thread(request_evaluation_origin, service, identity, host_context, _request_meta(ctx))
             return await asyncio.to_thread(service.skill_authoring.dispatch, identity["user_subject"], action,
                                            arguments, telegram_origin=origin)
         return await asyncio.to_thread(service.skill_authoring.dispatch, identity["user_subject"], action, arguments)
@@ -1848,14 +1847,7 @@ def create_central_mcp_server(
         }
         if constraints is not None:
             proposal["constraints"] = constraints.model_dump(exclude_none=True)
-        required_scopes = await asyncio.to_thread(
-            service.task_plan_required_scopes,
-            proposal,
-        )
-        identity = _request_identity(
-            identity_store,
-            required_scopes=set(required_scopes),
-        )
+        identity = _request_identity(identity_store)
         task_id = _request_task_id(ctx)
         if not task_id:
             raise PermissionError(
@@ -1872,6 +1864,20 @@ def create_central_mcp_server(
         runtime_context = _request_runtime_context(ctx)
         lease_value = runtime_context.get("coordinatorLeaseVersion")
         await require_skill_context(ctx, identity)
+        from agentbridge.core.plan_admission import rejected_admission
+        from agentbridge.core.task_plan_validation import PlanValidationError
+        try:
+            # Pure validation, before prepare_task_plan can persist or execute.
+            required_scopes = await asyncio.to_thread(service.task_plan_required_scopes, proposal)
+        except PlanValidationError as exc:
+            # Never classify a later request as unaccepted if this original task
+            # already holds any plan, including a completed plan with the same key.
+            existing = await asyncio.to_thread(service.task_plans.get_for_task,
+                parent_task_id=task_id, user_subject=identity["user_subject"])
+            if not idempotency_key or existing is not None:
+                raise
+            return rejected_admission(task_id, idempotency_key, exc.to_dict())
+        identity = _request_identity(identity_store, required_scopes=set(required_scopes))
         for step in proposal["steps"]:
             if step.get("capabilityName"):
                 service.validate_skill_task(identity["user_subject"], task_id, capability=step["capabilityName"])

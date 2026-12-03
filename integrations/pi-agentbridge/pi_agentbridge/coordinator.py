@@ -8,6 +8,8 @@ from pathlib import Path
 import sqlite3
 import stat
 
+from .plan_admission import admission_rejection
+
 PROTECTED = {"idempotency_key", "authorization_id", "input_submission_id", "approved", "decision"}
 
 
@@ -98,6 +100,11 @@ class Coordinator:
         if skill_pin:
             request["skillPin"] = skill_pin
         outcome = await self.invoke(request)
+        if plan and admission_rejection(outcome, task_id=meta["io.agentbridge/task"]["taskId"], idempotency_key="pi:" + run):
+            central.governed_result = None
+            central.governed_fingerprint = None
+            self.governed_runs.discard(run)
+            return outcome
         central.governed_result = (outcome, tool)
         return outcome
 
@@ -108,7 +115,7 @@ class Coordinator:
         try:
             async with asyncio.timeout(245):
                 data, _ = await process.communicate(json.dumps(payload).encode())
-                if process.returncode or len(data) > 256:
+                if process.returncode or len(data) > 4096:
                     return "unknown"
                 return json.loads(data).get("outcome", "unknown")
         finally:
