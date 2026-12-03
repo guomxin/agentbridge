@@ -195,13 +195,13 @@ export function createSkillForms({ document, state, $, api: request, switchView,
     root.innerHTML = '<p role="status">正在加载草稿。</p>';
     try {
       const data=await api("/api/skill-drafts?state=active");scope.assertCurrent();
-      root.innerHTML=`<h3>我的草稿</h3><p>从需求或当前对话提炼方法，先试用，再提交管理控制台审批。草稿仅自己可见。</p>
-        <div class="draft-actions"><button id="draft-generate" class="secondary">描述需求生成</button><button id="draft-extract" class="secondary">总结当前对话</button><button id="draft-import" class="secondary">导入草稿</button></div>
+      root.innerHTML=`<section class="draft-library"><header class="draft-library-heading"><div><h3>我的草稿</h3><p>从需求或当前对话提炼方法，先试用，再提交管理控制台审批。草稿仅自己可见。</p></div>
+        <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">总结当前对话</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
         <label class="draft-auto"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
         <div id="skill-workbench-home"></div><p id="draft-error" role="status"></p><div id="skill-candidate-preview"></div>
-        <div class="draft-actions"><button id="draft-active" type="button" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
+        <div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
         <div id="draft-list"></div><button id="draft-more" class="secondary" type="button" hidden>加载更多草稿</button><p id="draft-page-status" role="status"></p>
-        <div id="draft-detail"></div><h3>可用助手</h3>`;
+        </section><div id="draft-detail"></div><h3>可用助手</h3>`;
       $("#draft-generate").onclick=()=>{$("#skill-generate-form").hidden=false;$("#skill-generate-material").focus();};
       renderSkillWorkbenchHome(data);
       $("#draft-extract").onclick=()=>draftChat("把刚才的过程做成助手草稿");

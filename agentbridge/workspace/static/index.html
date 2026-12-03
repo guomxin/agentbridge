@@ -14,82 +14,94 @@
   <body>
     <div id="auth-view" class="auth-shell" hidden>
       <main class="auth-panel" aria-labelledby="auth-title">
-        <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span>AGENTBRIDGE</span>
-        </div>
-        <h1 id="auth-title">Agent Workspace</h1>
-        <div class="segmented" role="tablist" aria-label="登录方式">
-          <button id="login-tab" class="segment active" type="button" role="tab" aria-selected="true">登录</button>
-          <button id="enroll-tab" class="segment" type="button" role="tab" aria-selected="false">首次绑定</button>
-        </div>
-
-        <form id="login-form" class="auth-form">
-          <label>
-            <span>用户名</span>
-            <input name="username" autocomplete="username" required>
-          </label>
-          <label>
-            <span>密码</span>
-            <input name="password" type="password" autocomplete="current-password" required>
-          </label>
-          <button class="primary full" type="submit">进入工作台</button>
-        </form>
-
-        <section id="enroll-flow" class="enroll-flow" hidden>
-          <div id="enroll-start">
-            <p class="muted">使用已绑定的 Telegram 或微信身份确认本次网页端关联。</p>
-            <button id="start-link" class="primary full" type="button">生成配对码</button>
+        <div class="auth-identity">
+          <div class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <strong>AgentBridge</strong>
           </div>
-          <div id="enroll-pending" hidden>
-            <p class="field-label">配对码</p>
-            <div class="link-code" id="link-code" aria-live="polite">--------</div>
-            <p class="command-line">在可信聊天中发送 <code id="link-command">/agentbridge link --------</code></p>
-            <div class="status-line">
-              <span class="status-dot waiting"></span>
-              <span id="link-status">等待可信端确认</span>
-            </div>
+          <div class="bridge-diagram" aria-hidden="true"><i></i><i></i><i></i></div>
+          <h1 id="auth-title">Agent Workspace</h1>
+        </div>
+        <div class="auth-controls">
+          <div class="segmented" role="tablist" aria-label="登录方式">
+            <button id="login-tab" class="segment active" type="button" role="tab" aria-selected="true">登录</button>
+            <button id="enroll-tab" class="segment" type="button" role="tab" aria-selected="false">首次绑定</button>
           </div>
-          <form id="enroll-complete" class="auth-form" hidden>
-            <p class="success-line">身份已确认，请设置网页端登录信息。</p>
+
+          <form id="login-form" class="auth-form">
             <label>
               <span>用户名</span>
-              <input name="username" autocomplete="username" pattern="[A-Za-z][A-Za-z0-9_.-]{2,63}" required>
+              <input name="username" autocomplete="username" required>
             </label>
             <label>
               <span>密码</span>
-              <input name="password" type="password" autocomplete="new-password" minlength="12" required>
+              <input name="password" type="password" autocomplete="current-password" required>
             </label>
-            <label>
-              <span>再次输入密码</span>
-              <input name="passwordConfirm" type="password" autocomplete="new-password" minlength="12" required>
-            </label>
-            <button class="primary full" type="submit">创建并进入工作台</button>
+            <button class="primary full" type="submit">进入工作台</button>
           </form>
-        </section>
-        <p id="auth-error" class="form-error" role="alert"></p>
+
+          <section id="enroll-flow" class="enroll-flow" hidden>
+            <div id="enroll-start">
+              <p class="muted">使用已绑定的 Telegram 或微信身份确认本次网页端关联。</p>
+              <button id="start-link" class="primary full" type="button">生成配对码</button>
+            </div>
+            <div id="enroll-pending" hidden>
+              <p class="field-label">配对码</p>
+              <div class="link-code" id="link-code" aria-live="polite">--------</div>
+              <p class="command-line">在可信聊天中发送 <code id="link-command">/agentbridge link --------</code></p>
+              <div class="status-line">
+                <span class="status-dot waiting"></span>
+                <span id="link-status">等待可信端确认</span>
+              </div>
+            </div>
+            <form id="enroll-complete" class="auth-form" hidden>
+              <p class="success-line">身份已确认，请设置网页端登录信息。</p>
+              <label>
+                <span>用户名</span>
+                <input name="username" autocomplete="username" pattern="[A-Za-z][A-Za-z0-9_.-]{2,63}" required>
+              </label>
+              <label>
+                <span>密码</span>
+                <input name="password" type="password" autocomplete="new-password" minlength="12" required>
+              </label>
+              <label>
+                <span>再次输入密码</span>
+                <input name="passwordConfirm" type="password" autocomplete="new-password" minlength="12" required>
+              </label>
+              <button class="primary full" type="submit">创建并进入工作台</button>
+            </form>
+          </section>
+          <p id="auth-error" class="form-error" role="alert"></p>
+        </div>
       </main>
     </div>
 
     <div id="app-view" class="app-shell" hidden>
+      <aside class="workspace-rail">
+        <div class="brand-lockup sidebar-brand"><span class="brand-mark" aria-hidden="true"></span><strong>AgentBridge</strong></div>
+        <nav class="sidebar" aria-label="工作台导航">
+          <button class="nav-item active" type="button" data-view="chat" aria-current="page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H9l-5 3v-6.3a7.5 7.5 0 0 1 6.5-11.2h2a7.5 7.5 0 0 1 7.5 7Z"/><path d="M8.5 10h7m-7 4h4"/></svg><span>对话</span>
+          </button>
+          <button class="nav-item" type="button" data-view="tasks">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M9 5V3h6v2M8 11l1 1 2-2m2 1h3m-8 5h8"/></svg><span>任务</span><span id="active-task-count" class="count-badge">0</span>
+          </button>
+          <button class="nav-item" type="button" data-view="endpoints">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M12 17v4m-4 0h8"/></svg><span>端点</span>
+          </button>
+          <button class="nav-item" type="button" data-view="skills">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg><span>业务助手</span>
+          </button>
+        </nav>
+      </aside>
       <header class="topbar">
-        <div class="brand-lockup compact">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <strong>Agent Workspace</strong>
-        </div>
+        <div class="brand-lockup compact"><span class="brand-mark" aria-hidden="true"></span><strong>Agent Workspace</strong></div>
         <div class="topbar-actions">
           <span id="gateway-state" class="gateway-state"><span class="status-dot"></span><span id="host-name">智能体</span></span>
           <span id="account-name" class="account-name"></span>
           <button id="logout-button" class="icon-command" type="button" title="退出登录" aria-label="退出登录">退出</button>
         </div>
       </header>
-
-      <nav class="sidebar" aria-label="工作台导航">
-        <button class="nav-item active" type="button" data-view="chat"><span aria-hidden="true">⌁</span><span>对话</span></button>
-        <button class="nav-item" type="button" data-view="tasks"><span aria-hidden="true">☷</span><span>任务</span><span id="active-task-count" class="count-badge">0</span></button>
-        <button class="nav-item" type="button" data-view="endpoints"><span aria-hidden="true">◎</span><span>端点</span></button>
-        <button class="nav-item" type="button" data-view="skills"><span aria-hidden="true">◇</span><span>业务助手</span></button>
-      </nav>
 
       <main class="workspace-main">
         <aside id="credential-notice" role="status" hidden></aside>
@@ -116,7 +128,7 @@
                 <textarea name="message" rows="2" maxlength="20000" placeholder="输入你的任务或问题" required></textarea>
               </div>
             </div>
-            <button class="primary send-button" type="submit">发送</button>
+            <button class="primary send-button" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 18-8-6 18-3.5-7.5L3 11Zm8.5 2.5L21 3"/></svg>发送</button>
           </form>
         </section>
 
@@ -242,7 +254,11 @@
             </table>
           </div>
         </section>
-      <section id="view-skills" class="workspace-view" hidden><header class="view-header"><div><h2>我的业务助手</h2><p>选择助手后描述需求，业务操作仍按你的权限执行。</p></div><button id="refresh-skills" type="button" class="secondary">刷新</button></header><div id="skill-authoring"></div><div id="skill-list"></div></section>
+        <section id="view-skills" class="workspace-view" hidden>
+          <header class="view-header"><div><h2>我的业务助手</h2><p>选择助手后描述需求，业务操作仍按你的权限执行。</p></div><button id="refresh-skills" type="button" class="secondary">刷新</button></header>
+          <div id="skill-authoring"></div>
+          <div id="skill-list"></div>
+        </section>
       </main>
       <div id="toast-region" class="toast-region" aria-live="polite"></div>
     </div>

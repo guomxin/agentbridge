@@ -595,7 +595,10 @@ async function switchView(view, permit) {
   }
   state.activeView = view;
   $$(".nav-item").forEach((item) => {
-    item.classList.toggle("active", item.dataset.view === view);
+    const selected = item.dataset.view === view;
+    item.classList.toggle("active", selected);
+    if (selected) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
   });
   $$(".workspace-view").forEach((item) => {
     item.hidden = item.id !== `view-${view}`;
@@ -661,7 +664,7 @@ async function loadSkills() {
   try {
     const result = await api("/api/skills");
     scope.assertCurrent();
-    if (!result.items.length) container.textContent = "尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。";
+    if (!result.items.length) container.append(emptyState("尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"));
     for (const item of result.items) {
       const card = document.createElement("article");
       card.className = "skill-card";
@@ -967,7 +970,13 @@ function renderChatTimeline() {
   const controls = olderChatControl();
   if (stable.length === 0 && live.length === 0) {
     resetHistoryGroups();
-    reconcileChildren(container, [controls, messageElement({ role: "system", text: "开始一个新的工作会话" })]);
+    const welcome = messageElement({ role: "system", text: "开始一个新的工作会话" });
+    welcome.classList.add("chat-welcome");
+    const mark = document.createElement("span");
+    mark.className = "brand-mark";
+    mark.setAttribute("aria-hidden", "true");
+    welcome.prepend(mark);
+    reconcileChildren(container, [controls, welcome]);
     return;
   }
   reconcileChildren(container, [controls, ...groupQueryCards(stable), ...live]);

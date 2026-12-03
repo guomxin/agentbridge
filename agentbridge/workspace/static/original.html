@@ -7,11 +7,17 @@
   <script src="/assets/original.js?v=__WORKSPACE_ASSET_VERSION__" defer></script>
 </head>
 <body>
-  <header class="topbar"><a href="/" class="brand">AgentBridge <span>工作台</span></a><span class="badge">日志原文</span></header>
+  <header class="topbar">
+    <span class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>Agent Workspace
+    </span>
+    <a class="back-link" href="/"><span aria-hidden="true">←</span> 返回工作台</a>
+  </header>
   <main>
-    <div class="eyebrow">SOURCE · 来源核查</div>
-    <h1 id="title">查看日志原文</h1>
-    <p class="intro">回到原始记录，核对工作进展。</p>
+    <header class="reading-heading">
+      <div class="eyebrow">来源核查</div>
+      <h1 id="title">查看日志原文</h1>
+    </header>
     <section id="status" class="notice" role="status">正在读取日志……</section>
     <section id="auth" hidden class="panel">
       <h2>登录工作台</h2><p>使用你的工作台账号，按当前数据库授权查看原文。</p>

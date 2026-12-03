@@ -1,9 +1,16 @@
-import {escapeHtml, fmtTime, table} from './admin_presentation.mjs';
+import {empty, escapeHtml, fmtTime, table} from './admin_presentation.mjs';
 
 export async function renderSkillReviewList({content, api, openReview, onError}) {
   const labels={submitted:'待审批',published:'已发布',changes_requested:'需修改',rejected:'已拒绝',withdrawn:'已撤回'};
+  const tones={submitted:'info',published:'ok',changes_requested:'warn',rejected:'bad',withdrawn:'neutral'};
   let state='pending', cursor=null, items=[], loading=false;
-  content.innerHTML='<p>个人发布与共享发布均须审批。请核对固定修订、使用范围及评测依据。</p><div class="actions"><button id="review-pending">待审批</button><button id="review-history" class="button secondary">历史申请</button></div><div id="review-rows"></div><button id="review-more" class="button secondary" hidden>加载更多申请</button><p id="review-list-status" role="status"></p><div id="review-metrics"></div>';
+  content.innerHTML=`<div class="view-head"><p>个人发布与共享发布均须审批。请核对固定修订、使用范围及评测依据。</p></div>
+    <div class="segmented" role="group" aria-label="发布申请范围">
+      <button id="review-pending" type="button">待审批</button><button id="review-history" type="button">历史申请</button>
+    </div>
+    <div id="review-rows"></div>
+    <div class="review-footer"><p id="review-list-status" role="status"></p><button id="review-more" type="button" class="button secondary small" hidden>加载更多申请</button></div>
+    <div id="review-metrics"></div>`;
   // A canceled read can finish after navigation replaced content. Keep this
   // list's nodes so cleanup cannot touch a new view or mask AbortError.
   const nodes=new Map(['pending','history','more','rows','list-status','metrics']
@@ -25,7 +32,7 @@ export async function renderSkillReviewList({content, api, openReview, onError})
       const result=await api('/api/skill-reviews?'+query);
       state=nextState;cursor=result.next_cursor;
       items=[...new Map([...(append?items:[]),...result.items].map(r=>[r.request_id,r])).values()];
-      $('#review-rows').innerHTML=items.length?table(['申请人','助手与修订','范围','状态','提交时间','操作'],items.map(r=>`<tr><td>${escapeHtml(r.owner_subject)}</td><td>${escapeHtml(r.name||'历史助手')} / ${r.draft_revision}</td><td>${escapeHtml(r.audience.join('、'))}</td><td>${escapeHtml(labels[r.state]||r.state)}</td><td>${fmtTime(r.created_at)}</td><td><button class="button secondary" data-skill-review="${escapeHtml(r.request_id)}">查看申请</button></td></tr>`)):'<p>暂无申请。</p>';
+      $('#review-rows').innerHTML=items.length?table(['申请人','助手与修订','范围','状态','提交时间','操作'],items.map(r=>`<tr><td>${escapeHtml(r.owner_subject)}</td><td>${escapeHtml(r.name||'历史助手')} / ${r.draft_revision}</td><td>${escapeHtml(r.audience.join('、'))}</td><td><span class="status ${tones[r.state]||'neutral'}">${escapeHtml(labels[r.state]||r.state)}</span></td><td>${fmtTime(r.created_at)}</td><td><button class="button secondary small" data-skill-review="${escapeHtml(r.request_id)}">查看申请</button></td></tr>`)):empty('暂无申请。');
       $('#review-rows').querySelectorAll('[data-skill-review]').forEach(b=>b.onclick=()=>openReview(b.dataset.skillReview).catch(onError));
       $('#review-list-status').textContent=`已显示 ${items.length} 项申请。`;
       if(result.metrics) {

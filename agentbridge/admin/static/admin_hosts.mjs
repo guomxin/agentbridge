@@ -1,6 +1,7 @@
 import { escapeHtml, fmtTime, table } from "./admin_presentation.mjs";
 
 const states = {enabled:"接单中", draining:"停止接单", revoked:"已撤权"};
+const stateTones = {enabled:"ok", draining:"warn", revoked:"bad"};
 const capabilities = {chat:"对话", attachments:"图片附件", credential_card:"凭据卡", skill_trial:"技能试用",
   skills:"技能", skill_model:"技能模型"};
 const modelStatus = {unverified:"尚无模型调用回执", last_succeeded:"最近模型调用成功", last_unconfirmed:"最近模型调用未确认"};
@@ -34,7 +35,7 @@ export function createHostDirectoryView({api, content, openModal, closeModal, to
       }
       return `<tr><td><strong>${html(i.display_name)}</strong><br><small>${html(i.instance_id)}</small></td>
         <td>${html(i.host_type)} · ${html(i.adapter_version)}</td><td>${html(i.route_ref)}</td>
-        <td>${html(states[i.state])}</td><td>${i.subjects === null ? "所有工作台账号" : html(i.subjects.join("、") || "未开放")}</td>
+        <td><span class="status ${stateTones[i.state] || "neutral"}">${html(states[i.state] || i.state)}</span></td><td>${i.subjects === null ? "所有工作台账号" : html(i.subjects.join("、") || "未开放")}</td>
         <td>${html(status)}${details}</td><td><div class="actions">${buttons.join("")}</div></td></tr>`;
     });
     const bindings = catalog.bindings.map(b => {

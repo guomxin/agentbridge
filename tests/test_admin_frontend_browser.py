@@ -292,6 +292,18 @@ def test_console_views_interactions_and_layout(console):
         page.locator('[data-governance-tab="events"]').press("ArrowRight")
         expect(page.locator('[data-governance-tab="observations"]')).to_be_focused()
 
+        # An empty incident feed must not prevent the other governance panels from rendering.
+        page.route("**/api/incidents?*", lambda route: route.fulfill(json={"items": []}))
+        navigate("incidents")
+        expect(page.locator('[data-governance-panel="observations"]')).to_be_visible()
+        for tab, label in (("slo", "24 小时 SLO"), ("signals", "最近信号"), ("recoveries", "受控恢复账本"),
+                           ("events", "暂无记录")):
+            page.locator(f'[data-governance-tab="{tab}"]').click()
+            panel = page.locator(f'[data-governance-panel="{tab}"]')
+            expect(panel).to_be_visible()
+            expect(panel).to_contain_text(label)
+        page.unroute("**/api/incidents?*")
+
         navigate("databases")
         page.get_by_role("button", name="taihua_primary taihua_primary数据源操作").click()
         expect(page.locator("#row-action-menu .row-menu-item")).to_have_count(4)
@@ -355,6 +367,18 @@ def test_console_views_interactions_and_layout(console):
 
         for width in (390, 768, 1280):
             page.set_viewport_size({"width": width, "height": 900})
+            if width == 390:
+                toggle = page.locator("#navigation-toggle")
+                first_view = page.locator('#nav [data-view="overview"]')
+                for close_key in ("Escape", "Enter"):
+                    toggle.press("Enter")
+                    expect(toggle).to_have_attribute("aria-expanded", "true")
+                    toggle.press("Tab")
+                    expect(first_view).to_be_focused()
+                    first_view.press(close_key)
+                    expect(toggle).to_have_attribute("aria-expanded", "false")
+                    expect(toggle).to_be_focused()
+                    expect(first_view).not_to_be_visible()
             for view in ("overview", "incidents", "users", "sessions", "coordination", "runtime"):
                 navigate(view)
                 layout()

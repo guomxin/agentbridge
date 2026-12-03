@@ -65,7 +65,7 @@ export function sessionStateBadge(session) {
 export function empty(message) { return `<div class="empty">${escapeHtml(message)}</div>`; }
 export function table(headers, rows, filterable = false) {
   if (!rows.length) return empty("暂无记录");
-  return `<div class="table-shell"><table${filterable ? " data-filter-table" : ""}><thead><tr>${headers.map(item => `<th>${escapeHtml(item)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  return `<div class="table-shell" tabindex="0" role="region" aria-label="${escapeHtml(headers.find(Boolean) || '记录')}数据表格"><table${filterable ? " data-filter-table" : ""}><thead><tr>${headers.map(item => `<th scope="col">${escapeHtml(item)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
 }
 export function filterRow(searchText, status, cells) {
   return `<tr data-filter-text="${escapeHtml(String(searchText).toLowerCase())}" data-filter-status="${escapeHtml(status || "")}">${cells}</tr>`;

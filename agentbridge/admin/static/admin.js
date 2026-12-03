@@ -180,7 +180,6 @@ async function loadView(view) {
     };
     await renderers[view]();
     if (!viewTicket.current()) return;
-    content.querySelectorAll(".table-shell").forEach(table => { table.tabIndex = 0; table.setAttribute("aria-label", "数据表格"); });
     $("#freshness").textContent = `刷新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   } catch (error) {
     if (!viewTicket.current() || error.name === "AbortError") return;
@@ -196,7 +195,10 @@ async function loadView(view) {
   }
 }
 
-function metric(label, value, hint, extra = "", iconName = "") { return `<div class="metric ${extra}">${iconName ? icon(iconName, "metric-icon") : ""}<span class="label">${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><span class="hint">${escapeHtml(hint)}</span></div>`; }
+function metric(label, value, hint, extra = "", iconName = "") {
+  const valueClass = String(value ?? "").length > 10 ? ' class="metric-text"' : "";
+  return `<div class="metric ${extra}">${iconName ? icon(iconName, "metric-icon") : ""}<span class="label">${escapeHtml(label)}</span><strong${valueClass}>${escapeHtml(value)}</strong><span class="hint">${escapeHtml(hint)}</span></div>`;
+}
 function icon(name, extra = "") {
   return `<img class="ui-icon ${extra}" src="/assets/icon-${name}.svg" width="20" height="20" alt="">`;
 }
@@ -449,6 +451,7 @@ async function renderIncidents(evaluate = false) {
     <section id="governance-panel-recoveries" data-governance-panel="recoveries" role="tabpanel" aria-labelledby="governance-tab-recoveries"><div class="view-head"><div><h2>受控恢复账本</h2><p>动作记录包含操作者与结果，失败不会静默重复。</p></div></div>${table(["时间", "动作", "对象", "对象 ID", "操作者", "状态", "错误"], recoveryRows)}</section>`;
   selectGovernanceTab(state.governanceTab);
   const scope = content.querySelector(".incident-layout [data-filter-scope]");
+  if (!scope) return;
   const counts = incidents.items.reduce((result, item) => { result[incidentCategory(item)]++; return result; }, { current: 0, historical: 0, closed: 0 });
   scope.querySelector(".filters").insertAdjacentHTML("afterbegin", `<label class="filter-field"><span>分类</span><select data-incident-category><option value="current">当前异常 (${counts.current})</option><option value="historical">历史待核对 (${counts.historical})</option><option value="closed">已结案 (${counts.closed})</option><option value="">全部 (${incidents.items.length})</option></select></label><p class="incident-scope-note muted">当前列表最多 500 条；历史待核对指超过 24 小时的未结案结果未知事项。后台检测不代表新业务发生。</p>`);
   applyFilter(scope.querySelector("[data-incident-category]"));
@@ -826,10 +829,14 @@ content.addEventListener("click", async event => {
 });
 modal.addEventListener("click", event => { if (event.target.matches("[data-copy-secret]")) navigator.clipboard.writeText($("#issued-secret").textContent).then(() => toast("密钥已复制"), () => toast("复制失败，请手动选择", true)); });
 function setNavigation(open) {
+  const toggle = $("#navigation-toggle");
+  if (!open && toggle.getAttribute("aria-expanded") === "true" && $("#nav").contains(document.activeElement)) {
+    toggle.focus();
+  }
   $("#app").classList.toggle("navigation-open", open);
-  $("#navigation-toggle").setAttribute("aria-expanded", String(open));
-  $("#navigation-toggle").setAttribute("aria-label", open ? "收起导航" : "展开导航");
-  $("#navigation-toggle").title = open ? "收起导航" : "展开导航";
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", open ? "收起导航" : "展开导航");
+  toggle.title = open ? "收起导航" : "展开导航";
 }
 $("#navigation-toggle").addEventListener("click", () => setNavigation(!$("#app").classList.contains("navigation-open")));
 document.addEventListener("click", event => {
@@ -869,6 +876,6 @@ async function openSkillReview(id) {
     <details open><summary>方法与依赖</summary><pre class="skill-review-text">${escapeHtml(JSON.stringify(m.profiles,null,2))}\n${escapeHtml(r.bundle.resources["SKILL.md"])}</pre></details>
     ${Object.entries(r.bundle.resources).filter(([k])=>k!=="SKILL.md").map(([k,v])=>`<details><summary>${escapeHtml(k)}</summary><pre class="skill-review-text">${escapeHtml(v)}</pre></details>`).join("")}
     <h3>样例结果（模型生成，待人工复核）</h3>${r.tests.map(t=>`<details open><summary>${escapeHtml(t.profile)} · ${escapeHtml(t.prompt)}</summary><pre class="skill-review-text">${escapeHtml(t.output)}</pre></details>`).join("")}
-    ${canReview?`<label>决定<select name="decision"><option value="changes_requested">退回修改</option><option value="approve">通过并发布</option><option value="rejected">拒绝</option></select></label><label><input type="checkbox" name="reviewed_tests">我已检查方法、依赖、脱敏、发布范围和全部样例结果</label>${reasonField("审批意见")}`:`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
+    ${canReview?`<label>决定<select name="decision"><option value="changes_requested">退回修改</option><option value="approve">通过并发布</option><option value="rejected">拒绝</option></select></label><label class="check"><input type="checkbox" name="reviewed_tests">我已检查方法、依赖、脱敏、发布范围和全部样例结果</label>${reasonField("审批意见")}`:`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
     action:async f=>{if(canReview)await api("/api/skill-reviews",{method:"POST",body:JSON.stringify(skillReviewDecision(f,id,r.quality?.candidate_problems || []))});closeModal();await loadView("skillReviews");}});
 }

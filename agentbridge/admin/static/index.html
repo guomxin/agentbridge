@@ -11,9 +11,9 @@
 <body>
   <main id="login-view" class="login-shell">
     <section class="login-brand" aria-label="AgentBridge">
-      <div class="brand-mark" aria-hidden="true"><img src="/assets/icon-network.svg" alt="" width="48" height="48"></div>
-      <p class="brand-kicker">AgentBridge</p>
+      <div class="login-lockup"><div class="brand-mark" aria-hidden="true"></div><p class="brand-kicker">AgentBridge</p></div>
       <h1>管理控制台</h1>
+      <div class="login-planes" aria-hidden="true"><span></span><span></span><span></span></div>
       <dl class="brand-meta">
         <div><dt>部署</dt><dd>内网中心</dd></div>
         <div><dt>连接</dt><dd>HTTPS</dd></div>
@@ -38,8 +38,9 @@
   <div id="app" class="app-shell hidden">
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-brand">
-        <div class="brand-mark small" aria-hidden="true"><img src="/assets/icon-network.svg" alt="" width="32" height="32"></div>
+        <div class="brand-mark" aria-hidden="true"></div>
         <div><strong>AgentBridge</strong><span>管理控制台</span></div>
+        <button id="navigation-toggle" class="icon-button navigation-toggle" type="button" title="展开导航" aria-label="展开导航" aria-controls="nav" aria-expanded="false"><img class="ui-icon" src="/assets/icon-menu.svg" width="20" height="20" alt=""></button>
       </div>
       <nav id="nav" class="nav" aria-label="主导航">
         <p class="nav-group">运行观察</p>
@@ -67,7 +68,6 @@
 
     <main class="workspace">
       <header class="topbar">
-        <button id="navigation-toggle" class="icon-button navigation-toggle" type="button" title="展开导航" aria-label="展开导航" aria-controls="nav" aria-expanded="false"><img class="ui-icon" src="/assets/icon-menu.svg" width="20" height="20" alt=""></button>
         <div class="view-heading">
           <p id="view-kicker" class="eyebrow">CONTROL PLANE</p>
           <h1 id="view-title">运行总览</h1>
