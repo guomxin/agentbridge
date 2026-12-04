@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "93ff1a995bee"
+    "cccad842d0f0"
   ],
   "dataCompatibility": "reviewed-forward-only",
-  "reason": "The four database schemas stay unchanged. The prior skill worker only understands Pi private-chat evaluation origins and cannot resume a queued OpenClaw or NanoBot evaluation with its original binding. Editing a conversation-derived draft with the prior authoring service also drops its selected-turn provenance. Preserve queued jobs, their bindings and draft revisions when recovering."
+  "reason": "The four database schemas stay unchanged. NanoBot and Pi now persist a verified no_effect phase for an original work-log plan whose write step was skipped. The previous coordinator does not recognize this terminal phase on recovery and can mark it unknown. Preserve the original plan and its verified outcome when recovering."
 }
