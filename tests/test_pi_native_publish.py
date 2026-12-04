@@ -386,7 +386,7 @@ def test_predeployment_cache_retests_a_matching_contract_without_archive_evidenc
     assert pi.archive_probe_matches(pi.read(cache))
 
 
-@pytest.mark.parametrize(("old_version", "new_version"), [("0.1.0", "0.1.1"), ("0.1.1", "0.1.2"), ("0.1.2", "0.1.3"), ("0.1.3", "0.1.4"), ("0.1.4", "0.1.5"), ("0.1.5", "0.1.6"), ("0.1.6", "0.1.7"), ("0.1.7", "0.1.8"), ("0.1.8", "0.1.9"), ("0.1.9", "0.1.10"), ("0.1.10", "0.1.11"), ("0.1.11", "0.1.12"), ("0.1.12", "0.1.13"), ("0.1.13", pi.ADAPTER)])
+@pytest.mark.parametrize(("old_version", "new_version"), [("0.1.0", "0.1.1"), ("0.1.1", "0.1.2"), ("0.1.2", "0.1.3"), ("0.1.3", "0.1.4"), ("0.1.4", "0.1.5"), ("0.1.5", "0.1.6"), ("0.1.6", "0.1.7"), ("0.1.7", "0.1.8"), ("0.1.8", "0.1.9"), ("0.1.9", "0.1.10"), ("0.1.10", "0.1.11"), ("0.1.11", "0.1.12"), ("0.1.12", "0.1.13"), ("0.1.13", "0.1.14"), ("0.1.14", pi.ADAPTER)])
 @pytest.mark.parametrize("first_closed", [False, True])
 def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path, monkeypatch, first_closed, old_version, new_version):
     import hashlib
