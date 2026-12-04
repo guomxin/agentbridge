@@ -46,7 +46,7 @@ def exercise(args, service, app, account, instance):
     if instance == LEGACY_INSTANCE_ID:
         alternate = 'unused-nano'
         app.hosts.save_instance(alternate, host_type='nanobot', display_name='Unselected synthetic host',
-            route_ref=alternate, adapter_version='0.3.7', state='enabled', subjects=[owner],
+            route_ref=alternate, adapter_version='0.3.8', state='enabled', subjects=[owner],
             expected_revision=0, actor='fixture', reason='detect accidental default routing')
         endpoint, _ = service.tasks.ensure_endpoint(user_subject=owner, agent_host='nanobot', account_id=aid,
             token_id='synthetic-unused', client_type='web', external_subject=aid,

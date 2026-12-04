@@ -421,7 +421,7 @@ def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path
             root.setattr(os,"geteuid",lambda:0)
             return invoke("stage",serviceSecret="fixture-service")
 
-    skipped_version = {"0.1.0": "0.1.2", "0.1.1": "0.1.3", "0.1.2": "0.1.4", "0.1.3": "0.1.5", "0.1.4": "0.1.6", "0.1.5": "0.1.7", "0.1.6": "0.1.8", "0.1.7": "0.1.9", "0.1.8": "0.1.10", "0.1.9": "0.1.11", "0.1.10": "0.1.12", "0.1.11": "0.1.13", "0.1.12": "0.1.14"}.get(old_version)
+    skipped_version = {"0.1.0": "0.1.2", "0.1.1": "0.1.3", "0.1.2": "0.1.4", "0.1.3": "0.1.5", "0.1.4": "0.1.6", "0.1.5": "0.1.7", "0.1.6": "0.1.8", "0.1.7": "0.1.9", "0.1.8": "0.1.10", "0.1.9": "0.1.11", "0.1.10": "0.1.12", "0.1.11": "0.1.13", "0.1.12": "0.1.14", "0.1.13": "0.1.15"}.get(old_version)
     if skipped_version:
         skipped = {**current, "adapterVersion": skipped_version, "routeTransition": transition}
         with pytest.raises(ValueError, match="reviewed versions"):

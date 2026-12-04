@@ -232,7 +232,7 @@ def isolated_central(directory, host, version):
 def openclaw(args):
     with tempfile.TemporaryDirectory(prefix="bound-plan-openclaw-") as tmp:
         directory = Path(tmp)
-        with isolated_central(directory, "openclaw", "0.4.140") as (central, token_file, _):
+        with isolated_central(directory, "openclaw", "0.4.141") as (central, token_file, _):
             evidence = Evidence(central)
             with evidence.setup():
                 spec = {"endpoint": central.meta["endpoint"], "tokenFile": token_file, "trustedOrigin": ORIGIN,
@@ -249,7 +249,7 @@ def nanobot(args):
     from tests.support.nanobot_sdk_probe import model_server
     with tempfile.TemporaryDirectory(prefix="bound-plan-nanobot-") as tmp:
         directory = Path(tmp)
-        with isolated_central(directory, "nanobot", "0.3.7") as (central, token_file, issued):
+        with isolated_central(directory, "nanobot", "0.3.8") as (central, token_file, issued):
             evidence = Evidence(central)
             with evidence.setup():
                 instance = "nanobot-plan-fixture"

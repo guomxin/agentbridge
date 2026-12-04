@@ -289,7 +289,7 @@ class Host:
             from .workspace_query_delivery import acknowledge_receipt
             return await acknowledge_receipt(self, body, host_type="nanobot")
         if action == "ready":
-            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":"0.3.7" if self.coordinator else "0.2.0",
+            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":"0.3.8" if self.coordinator else "0.2.0",
                     "capabilities":["chat", "attachments", *(["credential_card"] if self.card_origins else []), *(["skill_trial"] if self.skill_trials else []), *(["skills","skill_model"] if self.skills else [])]}
         if action == "telegram-enroll":
             return {"confirmed":await self.enrollment.confirm(body["botId"],body["senderId"],body["code"])}
