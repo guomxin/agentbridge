@@ -3,5 +3,6 @@
   "compatibleFrom": [
     "92a45f9d8e51"
   ],
-  "dataCompatibility": "no-migration"
+  "dataCompatibility": "reviewed-forward-only",
+  "reason": "The four database schemas and local receipt format stay unchanged. OpenClaw now records a directly delivered exclusive-skill stop against the original Telegram inbound message. The previous adapter can read the receipt for projection but its exclusive-skill path does not consult that receipt on replay. Preserve the confirmed or uncertain delivery and its original endpoint when recovering."
 }
