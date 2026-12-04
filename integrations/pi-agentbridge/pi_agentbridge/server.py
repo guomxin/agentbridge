@@ -268,7 +268,7 @@ class Host:
                     from .planning import PlanningRepair
                     async def govern(_request, _context, tool, arguments, pin, *, plan):
                         outcome = await self.coordinator.dispatch(central, record, run, tool, arguments, plan=plan, skill_pin=pin)
-                        if isinstance(outcome, dict):
+                        if isinstance(outcome, dict) or outcome == "no_effect":
                             return outcome
                         return {"verified": "中央已核验原计划的办理结果。", "waiting": "原计划等待可信卡确认。", "closed": "原计划可信卡已关闭。"}.get(outcome, "原计划办理结果待核对。")
                     central.plan = PlanSubmission(self.worker_payload(record, run), central.task_context,
@@ -289,6 +289,8 @@ class Host:
                 outcome, tool = central.governed_result
                 if outcome == "verified":
                     answer = "中央已核验请假草稿保存成功，流程尚未提交。" if tool == "oa_leave_prepare" else "中央已核验原任务的业务操作成功。"
+                elif outcome == "no_effect":
+                    answer = central.skill.work_log_answer() if central.skill and central.skill.work_log_profile == "fill" else "没有可填的工作日志事项，未生成填写卡。"
                 elif outcome in {"closed", "expired", "canceled", "failed"}:
                     answer = "原任务的可信办理已结束，未核验成功写入。"
                 elif outcome == "waiting":

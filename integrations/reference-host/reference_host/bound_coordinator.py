@@ -649,7 +649,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     return "unknown"
                 req["expectedCommit"] = scope[1]
             elif row[1] != "waiting":
-                return row[1] if row[1] == "verified" else "unknown"
+                return row[1] if row[1] in {"verified", "no_effect"} else "unknown"
             else:
                 snapshot = await driver.refresh_task_snapshot(local_id)
                 central_task = snapshot.get("task") or {}
@@ -682,7 +682,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                 row = journal.execute(
                     "SELECT phase FROM coordinated WHERE run=?", (run_id,)
                 ).fetchone()
-                if row and row[0] in {"verified", "failed", "canceled", "expired"}:
+                if row and row[0] in {"verified", "no_effect", "failed", "canceled", "expired"}:
                     return row[0]
                 if row and row[0] == "query_observe":
                     return "unknown"
@@ -709,7 +709,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                 if req.get("commandKind") == QUERY:
                     journal.execute("UPDATE coordinated SET phase='query_observe' WHERE run=? AND phase='resuming'", (run_id,))
                 journal.execute(
-                    "UPDATE coordinated SET phase='unknown' WHERE run=? AND phase NOT IN ('waiting','verified','closed','failed','canceled','expired','query_observe')",
+                    "UPDATE coordinated SET phase='unknown' WHERE run=? AND phase NOT IN ('waiting','verified','no_effect','closed','failed','canceled','expired','query_observe')",
                     (run_id,),
                 )
         journal.close()

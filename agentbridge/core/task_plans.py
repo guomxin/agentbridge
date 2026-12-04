@@ -277,10 +277,12 @@ class TaskPlanStore:
             row = self._select_plan(connection, plan_id)
         return self._snapshot(connection=None, plan_row=row), False
 
-    def get(self, plan_id: str, *, user_subject: str) -> dict[str, Any]:
-        with self._connect() as connection:
-            row = self._select_owned_plan(connection, plan_id, user_subject)
-            return self._snapshot(connection, row)
+    def get(self, plan_id: str, *, user_subject: str, connection=None) -> dict[str, Any]:
+        if connection is None:
+            with self._connect() as connection:
+                return self.get(plan_id, user_subject=user_subject, connection=connection)
+        row = self._select_owned_plan(connection, plan_id, user_subject)
+        return self._snapshot(connection, row)
 
     def get_for_task(
         self,
@@ -885,7 +887,11 @@ class TaskPlanStore:
 
 
 def task_plan_response(plan: dict[str, Any]) -> dict[str, Any]:
+    from .work_log_outcome import empty_work_log_outcome
+
+    empty = empty_work_log_outcome(plan)
     return {
+        **({"emptyWorkLog": empty} if empty else {}),
         "schemaVersion": "agentbridge.task-plan.v2",
         "proposalSchemaVersion": plan.get("schema_version")
         or "agentbridge.task-plan.proposal.v1",

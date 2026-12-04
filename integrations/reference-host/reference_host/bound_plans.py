@@ -132,6 +132,20 @@ async def current_plan_result(driver, local_id, result):
             )
         return None
     steps = plan.get("steps") or []
+    empty = plan.get("emptyWorkLog")
+    if (not observed.private_meta and plan.get("state") == "succeeded"
+            and plan.get("effectOutcome") == "no_effect" and plan.get("terminalReason") == "no_eligible_source_items"
+            and isinstance(empty, dict) and empty.get("profile") == "fill" and steps
+            and isinstance(empty.get("message"), str) and 0 < len(empty["message"]) <= 300
+            and req["expectedPrepare"] == steps[-1].get("capabilityName") == "taihua.work_log.create.prepare"
+            and steps[-1].get("state") == "skipped" and not steps[-1].get("operationId") and not steps[-1].get("interactionId")):
+        with driver.journal:
+            matched = driver.journal.execute("UPDATE coordinated SET phase='no_effect' WHERE run=? AND local_task=? AND central_task=?",
+                                            (req["runId"], local_id, req["task"]["taskId"])).rowcount
+            if matched != 1:
+                raise RuntimeError("Missing original coordinator receipt")
+        driver.state.finish_task(local_id, status="succeeded", result_summary={"effectOutcome": "no_effect"})
+        return None
     if plan.get("state") == "waiting_user":
         card = (
             result.private_meta.get("io.agentbridge/interaction")

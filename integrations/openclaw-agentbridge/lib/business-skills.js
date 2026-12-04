@@ -85,13 +85,19 @@ export function captureWorkLogDraft(router, context, identity, taskId, result) {
   if (!taskId || result?.isError || result?._meta || result?.meta || identity.binding?.channel !== "telegram") return;
   const key = skillRunKey(context, identity, router);
   const binding = key && runState(router).bindings.get(key);
-  if (binding?.skillId !== "oa-work-log" || binding.profile !== "preview") return;
+  if (binding?.skillId !== "oa-work-log" || !["preview", "fill"].includes(binding.profile)) return;
   const plan = result.structuredContent?.plan;
   const projection = plan?.resultProjection;
-  if (plan?.taskId !== taskId || plan.state !== "succeeded" || !plan.planId ||
-      projection?.schemaVersion !== "agentbridge.plan-result-projection.v1" || projection.visibility !== "user_private" ||
-      projection.kind !== "private_draft") return;
-  const text = projection.result?.draft;
+  if (plan?.taskId !== taskId || plan.state !== "succeeded" || !plan.planId) return;
+  let text;
+  if (plan.effectOutcome === "no_effect" && plan.terminalReason === "no_eligible_source_items" &&
+      plan.emptyWorkLog?.profile === binding.profile && typeof plan.emptyWorkLog.message === "string" &&
+      plan.emptyWorkLog.message.length <= 300) {
+    text = plan.emptyWorkLog.message;
+  } else if (binding.profile === "preview" && projection?.schemaVersion === "agentbridge.plan-result-projection.v1" &&
+      projection.visibility === "user_private" && projection.kind === "private_draft") {
+    text = projection.result?.draft;
+  }
   if (typeof text !== "string" || !text.trim() || text.length > 64_000) return;
   const receipts = draftReceipts(router);
   if (receipts.size >= 128 && !receipts.has(key)) receipts.delete(receipts.keys().next().value);

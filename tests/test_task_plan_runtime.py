@@ -159,6 +159,7 @@ class FakePlanService:
         self.source_requires_login = False
         self.source_calls = 0
         self.source_coverage_status = "complete"
+        self.source_items = [{"affair_id": "1", "title": "流程一", "date": "2026-08-30", "category": "审批"}]
         self.authority_valid = True
 
     def validate_task_plan_authority(self, _plan):
@@ -197,16 +198,7 @@ class FakePlanService:
                     next_action={"interaction": self.interaction},
                 )
             else:
-                result = {
-                    "items": [
-                        {
-                            "affair_id": "1",
-                            "title": "流程一",
-                            "date": "2026-08-30",
-                            "category": "审批",
-                        }
-                    ]
-                }
+                result = {"items": self.source_items}
                 if capability_name.startswith("oa.workflow."):
                     collection = "done" if ".done." in capability_name else "sent"
                     result = {
@@ -222,8 +214,8 @@ class FakePlanService:
                                 "start": "2026-08-30",
                                 "end": "2026-08-30",
                             },
-                            "scannedCount": 1,
-                            "matchedCount": 1,
+                            "scannedCount": len(self.source_items),
+                            "matchedCount": len(self.source_items),
                             "hasMore": self.source_coverage_status != "complete",
                             "completionReason": "test",
                             "observedAt": "2026-08-31T09:00:00+08:00",
@@ -535,6 +527,25 @@ class TaskPlanRuntimeTests(unittest.TestCase):
             ),
             1,
         )
+
+    def test_v2_empty_sources_skip_the_draft_and_write_without_a_card(self):
+        self.service.source_items = []
+        plan = self.create_v2_plan(include_sink=True)
+        response = self.runtime.start(plan["plan_id"], user_subject="user-1")
+        self.assertEqual(response["plan"]["emptyWorkLog"]["profile"], "fill")
+        self.assertIn("未生成填写卡", response["plan"]["emptyWorkLog"]["message"])
+        self.assertEqual(response["plan"]["resultProjection"]["kind"], "source_summary")
+        self.assertEqual([step["state"] for step in response["plan"]["steps"]][-2:], ["skipped", "skipped"])
+        self.assertNotIn("interaction", response)
+
+    def test_v2_all_automatic_source_records_explain_checked_empty_preview(self):
+        self.service.source_items[0]["title"] = "系统通知"
+        plan = self.create_v2_plan(include_sink=False)
+        response = self.runtime.start(plan["plan_id"], user_subject="user-1")
+        self.assertEqual(response["plan"]["emptyWorkLog"]["profile"], "preview")
+        self.assertIn("已排除 2 条自动记录", response["plan"]["emptyWorkLog"]["message"])
+        self.assertEqual(response["nextAction"]["source"], "plan.emptyWorkLog.message")
+        self.assertEqual(response["plan"]["resultProjection"]["result"]["draft"], "")
 
     def test_v2_incomplete_source_stops_before_draft_or_write(self):
         self.service.source_coverage_status = "partial"

@@ -12,6 +12,23 @@ PROTECTED_ARGUMENTS = frozenset({"idempotency_key", "authorization_id", "input_s
 PLAN = "agentbridge_task_plan_prepare"
 
 
+def empty_work_log_message(plan, *, task_id, plan_id, profile):
+    """Read the canonical central receipt for this exact original task and mode."""
+    receipt = plan.get("emptyWorkLog")
+    if (not task_id or not plan_id or (plan.get("taskId"), plan.get("planId")) != (task_id, plan_id)
+            or plan.get("state") != "succeeded" or plan.get("effectOutcome") != "no_effect"
+            or plan.get("terminalReason") != "no_eligible_source_items" or not isinstance(receipt, dict)
+            or receipt.get("profile") != profile or not isinstance(receipt.get("message"), str)
+            or not receipt["message"].strip() or len(receipt["message"]) > 300):
+        return None
+    if profile == "fill":
+        steps = plan.get("steps") or []
+        if (not steps or steps[-1].get("capabilityName") != "taihua.work_log.create.prepare"
+                or steps[-1].get("state") != "skipped" or steps[-1].get("operationId") or steps[-1].get("interactionId")):
+            return None
+    return receipt["message"]
+
+
 class PlanSubmission:
     _plugin_discoverable = False
 
@@ -117,11 +134,19 @@ class PlanSubmission:
             outcome = await self.govern(req, self.context, sink_tool, proposal, skill_pin, plan=True)
             if isinstance(outcome, dict):
                 return self.release_rejected(outcome, ledger, task, digest, selected)
-            if selected and self.scope.work_log_profile == "fill":
-                self.scope.work_log_receipt = outcome
-            return outcome
+            if outcome != "no_effect":
+                if selected and self.scope.work_log_profile == "fill":
+                    self.scope.work_log_receipt = outcome
+                return outcome
+            # The sidecar recorded the original plan. Fetch its checked explanation
+            # using that reference, without issuing a second write-plan proposal.
+            with sqlite3.connect(ledger) as db:
+                prior = db.execute("SELECT task,digest,plan FROM plans WHERE run=? AND task=? AND digest=?",
+                                   (req["runId"], task, digest)).fetchone()
+            if not prior:
+                return "原计划状态待核对。"
         receipt = None
-        if new:
+        if new and not sink_tool:
             raw = await self.context.session.call_tool(
                 PLAN,
                 {**proposal, "idempotency_key": self.host_type + ":" + req["runId"]},
@@ -158,6 +183,13 @@ class PlanSubmission:
             self.observe(receipt if receipt and initial.get("state") == plan["state"] and same_projection
                          else status.structuredContent)
         public = {"计划状态": plan["state"], "步骤数": len(plan.get("steps", []))}
+        profile = "fill" if sink_tool else "preview"
+        message = empty_work_log_message(plan, task_id=task, plan_id=ref, profile=profile)
+        if message and not getattr(status, "meta", None):
+            if selected and self.scope.work_log_profile == profile:
+                self.scope.work_log_receipt = message
+            public["说明"] = message
+            return json.dumps(public, ensure_ascii=False)
         projection = plan.get("resultProjection") or {}
         result = projection.get("result") or {}
         # This is the authenticated original task's user-private result projection,

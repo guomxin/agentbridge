@@ -7,10 +7,16 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .plan_submission import empty_work_log_message
 from .session_pool import open_host_session
 
 
-def verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id):
+def verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id, empty_plan=None, expected_plan_id=None):
+    if empty_plan is not None:
+        message = empty_work_log_message(empty_plan, task_id=task_id, plan_id=expected_plan_id, profile="fill")
+        if expected_capability != "taihua.work_log.create.prepare" or not message:
+            raise ValueError("Missing checked empty result from the original work-log plan")
+        return message
     if batch_snapshot is not None:
         task=batch_snapshot.get("task") or {}
         proof=batch_snapshot.get("batchVerification") or {}
@@ -154,6 +160,14 @@ async def reconcile(host, record, run, task, phase):
                 result = await session.call_tool("agentbridge_task_plan_get", {"plan_id":plan_binding[0]}, meta=meta)
                 plan = (result.structuredContent or {}).get("plan") or {}
                 if result.isError or (plan.get("planId"), plan.get("taskId")) != (plan_binding[0], task):
+                    return
+                if (not getattr(result, "meta", None) and contract.get("prepareCapability") == "taihua.work_log.create.prepare"
+                        and empty_work_log_message(plan, task_id=task, plan_id=plan_binding[0], profile="fill")):
+                    host.runs.reconcile_verified(run, **bound, task_id=task, empty_plan=plan,
+                        expected_plan_id=plan_binding[0], expected_capability=contract["prepareCapability"])
+                    with sqlite3.connect(private_db) as db:
+                        db.execute("UPDATE coordinated SET phase='no_effect' WHERE run=? AND endpoint=? AND central_task=?",
+                                   (run, record["endpoint_id"], task))
                     return
                 steps = plan.get("steps") or []
                 if (plan.get("state") == "succeeded" and steps and steps[-1].get("state") == "succeeded"

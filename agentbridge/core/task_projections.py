@@ -361,7 +361,7 @@ def plan_result_response(plan: dict[str, Any]) -> dict[str, Any]:
     if status == "succeeded" and plan.get("result_projection"):
         response["nextAction"] = {
             "type": "report_plan_result",
-            "source": "plan.resultProjection.result",
+            "source": "plan.emptyWorkLog.message" if response["plan"].get("emptyWorkLog") else "plan.resultProjection.result",
             "doNotQueryOperations": True,
         }
         projection = plan["result_projection"]

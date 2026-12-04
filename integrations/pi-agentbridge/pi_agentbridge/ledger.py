@@ -63,10 +63,11 @@ class Ledger:
         return row
 
     def reconcile_verified(self, run, *, subject, endpoint, conversation, task_id, operation=None, expected_capability="",
-                           batch_snapshot=None, expected_batch_id=None):
+                           batch_snapshot=None, expected_batch_id=None, empty_plan=None, expected_plan_id=None):
         from nanobot_agentbridge.recovery import verified_answer
         row = self.snapshot(run, subject=subject, endpoint=endpoint, conversation=conversation)
-        answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id)
+        answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id,
+                                 empty_plan=empty_plan, expected_plan_id=expected_plan_id)
         with self.db:
             changed = self.db.execute("UPDATE runs SET state='completed',answer=? WHERE id=? AND binding=? AND state='unknown'",
                                       (answer, run, row["binding"]))

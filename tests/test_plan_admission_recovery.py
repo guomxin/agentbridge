@@ -159,3 +159,106 @@ def test_sidecar_releases_only_matching_empty_admission(tmp_path, kind):
             with sqlite3.connect(tmp_path / "plans.sqlite3") as db:
                 assert db.execute("SELECT plan FROM plans WHERE run='run'").fetchone() == (None,)
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+@pytest.mark.parametrize("profile", ["preview", "fill"])
+def test_original_empty_plan_returns_one_checked_answer_without_replaying(tmp_path, host, profile):
+    async def check():
+        from unittest.mock import AsyncMock
+        prepare = "taihua.work_log.create.prepare"
+        name = "taihua_work_log_create_prepare"
+        contract = {name: {"prepareCapability": prepare}}
+        steps = [{"kind": "transform"}]
+        if profile == "fill":
+            steps.append({"kind": "capability", "capabilityName": prepare})
+        receipt = {"profile": profile, "message": "可写入工作日志的事项为 0 条。" + ("未生成填写卡。" if profile == "fill" else "本次草稿为空。")}
+        plan = {"taskId": "task", "planId": "plan", "state": "succeeded", "terminalReason": "no_eligible_source_items",
+                "effectOutcome": "no_effect", "steps": [{**s, "state": "skipped"} for s in steps], "emptyWorkLog": receipt}
+        calls = []
+
+        async def call(tool, args, **kw):
+            calls.append(tool)
+            return response({"plan": plan})
+
+        async def govern(*args, **kw):
+            # The real sidecar stores the plan ID before observing its terminal status.
+            with sqlite3.connect(tmp_path / "plans.sqlite3") as db:
+                db.execute("UPDATE plans SET plan='plan' WHERE run='run' AND task='task'")
+            return "no_effect"
+
+        context = SimpleNamespace(session=SimpleNamespace(call_tool=call), get=AsyncMock(return_value={"io.agentbridge/task":{"taskId":"task"}}))
+        scope = SimpleNamespace(selection=("oa-work-log", profile, "version", None), binding="original", capabilities={prepare},
+            permits=lambda _: True, private_prepare_scope=lambda _: {"binding_id": "original"}, work_log_profile=profile, work_log_receipt=None)
+        governed = AsyncMock(side_effect=govern)
+        submit = PlanSubmission({"runId":"run","userDir":str(tmp_path)}, context, SimpleNamespace(inputSchema={"properties":{"steps":{}}}),
+            scope, set(), contract, host_type=host, govern=governed)
+        for _ in range(2):
+            answer = json.loads(await submit.execute(steps=steps))
+            assert answer["说明"] == scope.work_log_receipt == receipt["message"]
+        assert calls.count("agentbridge_task_plan_get") == 2
+        assert calls.count("agentbridge_task_plan_prepare") == int(profile == "preview")
+        assert governed.await_count == int(profile == "fill")
+    asyncio.run(check())
+
+
+def test_skipped_original_write_finishes_sidecar_without_a_card(tmp_path):
+    from unittest.mock import AsyncMock
+    from reference_host.bound_plans import current_plan_result
+    prepare = "taihua.work_log.create.prepare"
+    plan = {"taskId":"task","planId":"plan","state":"succeeded","effectOutcome":"no_effect","terminalReason":"no_eligible_source_items",
+            "steps":[{"capabilityName":prepare,"state":"skipped"}], "emptyWorkLog":{"profile":"fill","message":"未生成填写卡。"}}
+    observed = SimpleNamespace(is_error=False, private_meta={}, payload=lambda: {"plan":plan})
+    call = AsyncMock(return_value=observed)
+    with sqlite3.connect(tmp_path / "journal") as db:
+        db.executescript("CREATE TABLE coordinated(run TEXT, local_task TEXT, central_task TEXT, phase TEXT);"
+                         "INSERT INTO coordinated VALUES('run','local','task','starting')")
+        driver = SimpleNamespace(req={"runId":"run","task":{"taskId":"task"},"boundPlanId":"plan","expectedPrepare":prepare},
+            client=lambda _:SimpleNamespace(call_tool=call), host_context=lambda:{}, journal=db, state=Mock())
+        for invalid in [{"operationId":"other"}, {"interactionId":"other"}]:
+            plan["steps"][-1].update(invalid)
+            with pytest.raises(RuntimeError):
+                asyncio.run(current_plan_result(driver, "local", observed))
+            plan["steps"][-1].pop(next(iter(invalid)))
+        asyncio.run(current_plan_result(driver, "local", observed))
+        driver.state.finish_task.assert_called_once_with("local", status="succeeded", result_summary={"effectOutcome":"no_effect"})
+        assert db.execute("SELECT phase FROM coordinated").fetchone()[0] == "no_effect"
+        assert all(args.args[0] == "agentbridge_task_plan_get" for args in call.await_args_list)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_reconcile_unknown_fill_reads_only_its_original_plan(tmp_path, valid, monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from nanobot_agentbridge import recovery
+
+    contract = {"prepareCapability":"taihua.work_log.create.prepare", "commitCapability":"taihua.work_log.create"}
+    req = {"userDir":str(tmp_path), "controlledPrepares":{"work_log":contract}}
+    record = {"user_subject":"owner","endpoint_id":"endpoint","session_key":"session"}
+    with sqlite3.connect(tmp_path / "coordinated-private.sqlite3") as db:
+        db.executescript("CREATE TABLE coordinated(run, central_task, endpoint, phase);"
+                         "INSERT INTO coordinated VALUES('run','task','endpoint','unknown');"
+                         "CREATE TABLE write_plan_scope(run,plan); INSERT INTO write_plan_scope VALUES('run','plan');"
+                         "CREATE TABLE write_scope(run,prepare,expected_commit);"
+                         "INSERT INTO write_scope VALUES('run','work_log','taihua.work_log.create')")
+    plan = {"taskId":"task","planId":"plan","state":"succeeded","terminalReason":"no_eligible_source_items",
+            "effectOutcome":"no_effect","emptyWorkLog":{"profile":"fill","message":"未生成填写卡。"},
+            "steps":[{"state":"skipped" if valid else "outcome_unknown","capabilityName":contract["prepareCapability"]}]}
+    call = AsyncMock(return_value=response({"plan":plan}))
+
+    @asynccontextmanager
+    async def session(*args, **kwargs):
+        yield SimpleNamespace(call_tool=call), {}, "L3"
+
+    monkeypatch.setattr(recovery, "open_host_session", session)
+    host = SimpleNamespace(worker_payload=lambda *_:req, runs=Mock())
+    host.runs.snapshot.return_value = {"state":"unknown"}
+    asyncio.run(recovery.reconcile(host, record, "run", "task", "unknown"))
+    call.assert_awaited_once_with("agentbridge_task_plan_get", {"plan_id":"plan"}, meta={})
+    assert host.runs.reconcile_verified.called == valid
+    if valid:
+        args = host.runs.reconcile_verified.call_args.kwargs
+        assert recovery.verified_answer(args["subject"], args["endpoint"], args["task_id"], None,
+            args["expected_capability"], None, None, empty_plan=args["empty_plan"], expected_plan_id=args["expected_plan_id"]) == "未生成填写卡。"
+    with sqlite3.connect(tmp_path / "coordinated-private.sqlite3") as db:
+        assert db.execute("SELECT phase FROM coordinated").fetchone()[0] == ("no_effect" if valid else "unknown")

@@ -130,11 +130,13 @@ class RunCoordinator:
 
     def reconcile_verified(self, run_id: str, *, subject: str, endpoint: str, conversation: str,
                            task_id: str, operation: dict | None=None, expected_capability: str="oa.leave.save_draft",
-                           batch_snapshot: dict | None=None, expected_batch_id: str | None=None) -> dict:
+                           batch_snapshot: dict | None=None, expected_batch_id: str | None=None,
+                           empty_plan: dict | None=None, expected_plan_id: str | None=None) -> dict:
         binding = dict(subject=subject, endpoint=endpoint, conversation=conversation)
         original = self.snapshot(run_id, **binding)
         from .recovery import verified_answer
-        answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id)
+        answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id,
+                                 empty_plan=empty_plan, expected_plan_id=expected_plan_id)
         if original["state"] == "unknown":
             with self._db:
                 updated = self._db.execute("""UPDATE runs SET state='completed',answer=? WHERE run_id=? AND

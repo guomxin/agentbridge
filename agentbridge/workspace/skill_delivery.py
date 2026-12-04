@@ -1,8 +1,8 @@
 """Deliver a completed preview from the exact trusted Workspace run's plan."""
-import json
 
 from agentbridge.core.business_skills import SkillRejected
 from agentbridge.core.tasks import WORKSPACE_RESPONSE_MAX_CHARACTERS
+from agentbridge.core.work_log_outcome import empty_work_log_outcome
 
 UNCONFIRMED_PREVIEW = "尚未取得原任务的工作日志草稿，请在原任务中核对计划状态。"
 DELIVERY_MARKER = {"schemaVersion": "agentbridge.workspace-work-log-preview.v1"}
@@ -27,28 +27,33 @@ def work_log_preview(service, dispatch):
                 AND d.accepted_run_id=? AND d.claim_token=?""",
             (dispatch["dispatch_id"], dispatch["user_subject"], dispatch["account_id"],
              dispatch["accepted_run_id"], dispatch["claim_token"])).fetchall()
-        if not tasks or not any((task['skill_id'], task['profile']) == ('oa-work-log', 'preview') for task in tasks):
+        if not any(task['skill_id'] == 'oa-work-log' and task['profile'] in {'preview', 'fill'} for task in tasks):
             return None
         if len(tasks) != 1:
-            return UNCONFIRMED_PREVIEW
+            return UNCONFIRMED_PREVIEW if any(task["profile"] == "preview" for task in tasks) else None
         task_id, owner = tasks[0]["task_id"], dispatch["user_subject"]
         try:
             binding = service.skills.for_task(owner, task_id, db)
         except SkillRejected:
-            return UNCONFIRMED_PREVIEW
-        if not binding or (binding["skill_id"], binding["profile"]) != ("oa-work-log", "preview"):
+            return UNCONFIRMED_PREVIEW if tasks[0]["profile"] == "preview" else None
+        if not binding or binding["skill_id"] != "oa-work-log" or binding["profile"] not in {"preview", "fill"}:
             return None
-        plans = db.execute("SELECT * FROM task_plans WHERE parent_task_id=? AND user_subject=?",
+        plans = db.execute("SELECT plan_id,state FROM task_plans WHERE parent_task_id=? AND user_subject=?",
                            (task_id, owner)).fetchall()
         # Multiple revisions are not evidence that the newest one is this reply.
         if len(plans) != 1 or plans[0]["state"] != "succeeded":
-            return UNCONFIRMED_PREVIEW
-        plan = plans[0]
-        projection = json.loads(plan["result_projection_json"] or "null")
+            return UNCONFIRMED_PREVIEW if binding["profile"] == "preview" else None
+        plan = service.task_plans.get(plans[0]["plan_id"], user_subject=owner, connection=db)
+        empty = empty_work_log_outcome(plan)
+        if empty and empty["profile"] == binding["profile"]:
+            return empty["message"]
+        if binding["profile"] == "fill":
+            return None
+        projection = plan["result_projection"]
         if not isinstance(projection, dict) or (projection.get("schemaVersion"), projection.get("kind"),
                 projection.get("visibility")) != ("agentbridge.plan-result-projection.v1", "private_draft", "user_private"):
             return UNCONFIRMED_PREVIEW
-        steps = db.execute("SELECT * FROM task_plan_steps WHERE plan_id=? ORDER BY ordinal", (plan["plan_id"],)).fetchall()
+        steps = plan["steps"]
         projected = [step for step in steps if step["step_key"] == projection.get("stepKey")]
         if (len(projected) != 1 or projected[0] != steps[-1]
                 or any(step["effect"] != "read" or step["state"] != "succeeded" for step in steps)):

@@ -105,6 +105,8 @@ async def run_governed(request, context, tool_name, arguments, skill_pin, *, pla
         )
         if isinstance(outcome, dict):
             return outcome if plan else "本次业务结果有待核对，请在原任务中查看。"
+        if plan and outcome == "no_effect":
+            return "no_effect"
         if plan and outcome in {"expired", "canceled", "failed"}:
             return {"expired": "原计划的可信卡已过期。", "canceled": "原计划已取消。", "failed": "原计划未能完成。"}[outcome]
         return {
