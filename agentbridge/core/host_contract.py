@@ -632,6 +632,7 @@ class HostContractStore:
             ("openclaw", "0.4.139", "L3", "sha256:6fa94dda91eca0c9586db1c5cc0a542aa5802fc029f6ffbebd208e243e31b3e2"),
             ("openclaw", "0.4.140", "L3", "sha256:ab2397e4c51cc11a94f4838137b8976ae1c1dfe81c82ea3ecbeaa2ae7cb9b20e"),
             ("openclaw", "0.4.141", "L3", "sha256:62aee2d792770000fe0fcde78a9902ccf531aed7140d2dbbf882bc5492800b78"),
+            ("openclaw", "0.4.142", "L3", "sha256:68b414807c14169f5041f4580225c7826899f18f5091a026486f661731955125"),
         )
         for name, version, level, evidence in builtins:
             connection.execute(
