@@ -1,7 +1,7 @@
 import { resolvePluginConfig } from "./config.js";
 import { CrossEndpointReference } from "./cross-endpoint-reference.js";
 import { TelegramReferenceReply } from "./telegram-reference-reply.js";
-import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft } from "./business-skills.js";
+import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft, selectionRequest, exactCatalog } from "./business-skills.js";
 import { registerSkillCompletion } from "./skill-completion.js";
 import {
   createInteractionSharedState,
@@ -332,8 +332,15 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
 
   api.on("reply_dispatch", (event, context) => identityRouter.enabled
     ? telegramReferenceReply.dispatch(event, context) : undefined);
-  api.on("before_agent_reply", (event, context) => identityRouter.enabled
-    ? telegramReferenceReply.fallback(event, context) : undefined);
+  api.on("before_agent_reply", (event, context) => {
+    if (!identityRouter.enabled) return undefined;
+    const reference = telegramReferenceReply.fallback(event, context);
+    if (reference) return reference;
+    const request = selectionRequest(currentUserPrompt(event.cleanedBody, context.sessionKey, coordinator));
+    if (!request || context.trigger !== "user" || !isPrivateSessionKey(context.sessionKey)
+        || coordinator.skillTrialForSession(context.sessionKey)) return undefined;
+    return exclusiveReplyBeforeModel(identityRouter, context, request);
+  });
 
   api.on("before_prompt_build", async (event, context) => {
     if (!identityRouter.enabled) {
@@ -745,12 +752,7 @@ async function taskContinuityPromptContext({
   if (skillTrial) return { prependContext: workspaceSkillTrialContext(skillTrial) };
   // The host may pass quoted history together with the current request. Only
   // the separately captured inbound text can select a task in that envelope.
-  if (typeof prompt === "string" && prompt.startsWith("OpenClaw assembled context for this turn:")) {
-    const inbound = coordinator.currentUserMessageForSession(sessionKey);
-    prompt = inbound && prompt.trimEnd().endsWith(`\n\nCurrent user request:\n${inbound}`)
-      ? inbound
-      : "";
-  }
+  prompt = currentUserPrompt(prompt, sessionKey, coordinator);
   const reference = await crossEndpointReference?.prompt(prompt,context);
   if (reference) return reference;
   const contexts = [];
@@ -800,6 +802,29 @@ async function taskContinuityPromptContext({
     : undefined;
 }
 
+function currentUserPrompt(prompt, sessionKey, coordinator) {
+  if (typeof prompt !== "string" || !prompt.startsWith("OpenClaw assembled context for this turn:")) return prompt;
+  const inbound = coordinator.currentUserMessageForSession(sessionKey);
+  return inbound && prompt.trimEnd().endsWith("\n\nCurrent user request:\n" + inbound) ? inbound : "";
+}
+
+async function exclusiveReplyBeforeModel(router, context, request) {
+  const { sessionKey } = context;
+  let identity = router.resolveToolContext({ sessionKey });
+  if (!identity?.bound && isWorkspaceSessionKey(sessionKey)) identity = await router.resolveWorkspaceSession(sessionKey);
+  if (!identity?.bound) return undefined;
+  if (channelFromPrivateSessionKey(sessionKey) === "telegram"
+      && String(context.senderId ?? "").replace(/^telegram:/, "") !== String(identity.binding.senderId)) return undefined;
+  const original = router.catalogCacheKeyForBinding?.(identity.binding);
+  const { stop } = await exactCatalog(identity, request);
+  const current = router.resolveToolContext({ sessionKey });
+  if (!current?.bound || current.binding.key !== identity.binding.key
+      || router.catalogCacheKeyForBinding?.(current.binding) !== original) {
+    return { handled: true, reply: { text: "账号绑定已变化，已停止使用指定助手。" } };
+  }
+  return stop ? { handled: true, reply: { text: stop } } : undefined;
+}
+
 async function composedTaskPlanningContext({ context, identityRouter, prompt }) {
   const sessionKey = safeText(context.sessionKey, 1_024);
   if (!isPrivateSessionKey(sessionKey)) {
@@ -825,7 +850,7 @@ async function composedTaskPlanningContext({ context, identityRouter, prompt }) 
   const policy = planning?.modelContext || "";
   if (planning?.skillProtocol !== "agentbridge.skills.v1") return policy || null;
   try {
-    return [policy, await businessSkillContext(identity, prompt, { router: identityRouter,
+    return [policy, await businessSkillContext(identity, prompt, { router: identityRouter, context,
       enabled: identityRouter.config?.skillCatalogCache !== false })].filter(Boolean).join("\n\n") || null;
   } catch {
     return [policy, "当前业务助手目录暂不可用，不使用旧缓存新开 Skill 任务。普通原子工具仍按原权限使用；不可绕过来源派生写入约束。"].filter(Boolean).join("\n\n");

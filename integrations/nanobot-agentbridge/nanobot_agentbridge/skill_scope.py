@@ -110,6 +110,9 @@ class SkillRun:
         self.optional_resources = set()
         self.load_unknown = False
         self.work_log_receipt = None
+        self.exclusive_id = None
+        self.exclusive_version = None
+        self.exclusive_stop = None
 
     @property
     def work_log_profile(self):
@@ -148,6 +151,10 @@ class SkillRun:
         }
 
     def permits(self, name):
+        if self.exclusive_stop:
+            return False
+        if self.exclusive_id and not self.binding and name not in {"agentbridge_skill_catalog", "agentbridge_skill_get"}:
+            return False
         if self.pending or self.selection is not None:
             if name == "agentbridge_task_plan_prepare":
                 return bool(
@@ -211,7 +218,8 @@ class SkillRun:
                     )
                 )
                 if (
-                    not all(isinstance(v, str) and v for v in requested[:3])
+                    (self.exclusive_id is not None and (requested[0], requested[2]) != (self.exclusive_id, self.exclusive_version))
+                    or not all(isinstance(v, str) and v for v in requested[:3])
                     or self.selection
                     and self.selection != requested
                 ):

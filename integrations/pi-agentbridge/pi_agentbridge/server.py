@@ -275,16 +275,26 @@ class Host:
                         SimpleNamespace(inputSchema=central.definitions[PLAN]["parameters"]), central.skill,
                         central.contextual_reads.intersection(central.definitions), central.governed, host_type="pi", govern=govern)
                     central.repair = PlanningRepair(central)
+            from nanobot_agentbridge.skill_context import selection_request, skill_context, UNCONFIRMED
+            requested = selection_request(message)
             skill_instructions = None
             if central.skill and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= central.definitions.keys():
-                from nanobot_agentbridge.skill_context import skill_context
-                skill_instructions = await skill_context(central.session, central.meta)
+                skill_instructions = await skill_context(central.session, central.meta, request=requested, skill_run=central.skill)
+                if central.skill.exclusive_stop:
+                    emit("delta", central.skill.exclusive_stop)
+                    return central.skill.exclusive_stop
+            elif requested:
+                emit("delta", UNCONFIRMED)
+                return UNCONFIRMED
             event = await self.invoke_model("chat", run=run, subject=record["user_subject"], history=history,
                                             emit=emit, central=central, system=skill_instructions,
                                             message=model_message, images=images)
             if central.task_context:
                 await central.task_context.finish_confirmed_read()
             self.ledger.record_usage(run, event.get("usage"))
+            if central.skill and central.skill.exclusive_id and not central.skill.binding:
+                emit("delta", UNCONFIRMED)
+                return UNCONFIRMED
             if central.governed_result:
                 outcome, tool = central.governed_result
                 if outcome == "verified":
@@ -307,6 +317,8 @@ class Host:
                 answer = central.repair.final_answer(event["text"])
                 emit("delta", answer)
                 return answer
+            if central.skill and central.skill.exclusive_id:
+                emit("delta", event["text"])
             return event["text"]
 
     async def invoke_model(self, *args, **kwargs):

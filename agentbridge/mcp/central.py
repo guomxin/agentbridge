@@ -1160,10 +1160,13 @@ def create_central_mcp_server(
     @mcp.tool(name="agentbridge_skill_catalog", title="业务助手目录",
         description="列出当前用户获分配的业务 Skill、任务目标、版本、可用功能和依赖，供选择适用助手。目录不包含完整执行规则。",
         annotations=read_annotations, structured_output=True)
-    async def agentbridge_skill_catalog() -> dict[str, Any]:
+    async def agentbridge_skill_catalog(selection_request: Annotated[str, Field(max_length=20000)] | None = None) -> dict[str, Any]:
         from agentbridge.core.business_skills import skill_catalog
         identity = _request_identity(identity_store)
         result = await asyncio.to_thread(skill_catalog, service, identity["user_subject"])
+        if selection_request:
+            from agentbridge.core.skill_selection import exclusive_selection
+            result["exclusive_selection"] = exclusive_selection(selection_request, result)
         result.update(await asyncio.to_thread(service.skill_catalog_stamps, identity["user_subject"], catalog=result))
         result["authoring"] = await asyncio.to_thread(service.skill_authoring.preferences, identity["user_subject"])
         return result

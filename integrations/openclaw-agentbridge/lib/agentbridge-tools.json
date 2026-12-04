@@ -10,7 +10,21 @@
       },
       "description": "列出当前用户获分配的业务 Skill、任务目标、版本、可用功能和依赖，供选择适用助手。目录不包含完整执行规则。",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "selection_request": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection Request"
+          }
+        },
         "title": "agentbridge_skill_catalogArguments",
         "type": "object"
       },

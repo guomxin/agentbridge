@@ -205,7 +205,11 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout):
             state = tuple((m['message_id'], m.get('text', '')) for m in visible)
             stable = stable + 1 if state == last else 0
             last = state
-            if has_final and stable >= 2:
+            # The pre-model denial hook returns directly to the authenticated
+            # channel. It never creates an assistant model transcript.
+            central_stop = case.get('unassigned') and not actual and update in transport.received and any(
+                '未分配' in m.get('text', '') and '停止' in m['text'] for m in visible)
+            if (has_final or central_stop) and stable >= 2:
                 return '\n'.join(m.get('text', '') for m in visible), card, {
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,

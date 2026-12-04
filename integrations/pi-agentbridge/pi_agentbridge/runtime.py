@@ -88,7 +88,7 @@ class PiRuntime:
                         if total > 200_000:
                             raise RuntimeError("Pi output limit reached")
                         if (not central or not central.governed_result and not (central.repair and central.repair.source)
-                                and not (central.skill and central.skill.work_log_profile)):
+                                and not (central.skill and (central.skill.work_log_profile or central.skill.exclusive_id))):
                             emit("delta", event["text"])
                     elif kind == "tool" and mode == "chat" and central:
                         call_id, name = event["callId"], event["name"]

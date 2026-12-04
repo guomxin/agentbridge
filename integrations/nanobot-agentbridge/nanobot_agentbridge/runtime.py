@@ -306,6 +306,7 @@ async def run_readonly(
     business_context=None,
     observe: Callable[[str], Awaitable[None]] | None = None,
     allowed_tools: list[str] | None = None,
+    user_request: str | None = None,
 ) -> str:
     """The worker owns both its NanoBot state directory and the user's MCP session."""
     session_key = binding.session_key
@@ -369,10 +370,20 @@ async def run_readonly(
         if cursor in seen:
             raise ValueError("Invalid central tool catalog cursor")
         seen.add(cursor)
+    from .skill_context import selection_request, skill_context, UNCONFIRMED
+    requested = selection_request(question if user_request is None else user_request)
+    can_select = skill_run is not None and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= projected
+    if requested and not can_select:
+        await emit(UNCONFIRMED)
+        return UNCONFIRMED
+    instructions = ""
+    if can_select:
+        instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested, skill_run=skill_run)
+        if skill_run.exclusive_stop:
+            await emit(skill_run.exclusive_stop)
+            return skill_run.exclusive_stop
     provider = CheckedProvider(config)
-    if skill_run is not None and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= projected:
-        from .skill_context import skill_context
-        provider.skill_context = await skill_context(session, getattr(read_task, "host_meta", None))
+    provider.skill_context = instructions
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(
@@ -388,9 +399,14 @@ async def run_readonly(
                 if observe is not None:
                     await observe(event.type)
                 if (event.type == "text.delta" and event.delta and not provider.failed
-                        and not (skill_run and skill_run.work_log_profile)):
+                        and not (skill_run and (skill_run.work_log_profile or skill_run.exclusive_id))):
                     await emit(event.delta)
             answer = provider.result(await run.wait())
+            if skill_run and skill_run.exclusive_id and not skill_run.binding:
+                await emit(UNCONFIRMED)
+                return UNCONFIRMED
+            if skill_run and skill_run.exclusive_id and not skill_run.work_log_profile:
+                await emit(answer)
             if skill_run and skill_run.work_log_profile:
                 answer = skill_run.work_log_answer()
                 await emit(answer)

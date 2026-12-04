@@ -1,6 +1,27 @@
 import { rankSkillCandidates } from "./skill-ranking.js";
 import { boundToolScope } from "./tool-scopes.js";
 
+const LIMIT_CUE = /^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只|仅|务必只)|(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|^(?:please\s+)?(?:only\s+use|use\s+only)\s+/iu;
+const SKILL_CUE = /助手|助理|技能|账号|帐号|账户|名为|[“「《"\x60]|(?:skill|assistant)\b|[a-z0-9]+[-_.][a-z0-9]+/iu;
+const UNCONFIRMED_SELECTION = "未能核实你点名的助手及其分配。已停止。";
+export function selectionRequest(prompt) {
+  return typeof prompt === "string" && LIMIT_CUE.test(prompt.trimStart()) && SKILL_CUE.test(prompt)
+    ? prompt.slice(0, 20000) : null;
+}
+export async function exactCatalog(identity, request) {
+  try {
+    const catalog = await identity.client.callTool("agentbridge_skill_catalog", { selection_request: request });
+    const decision = catalog?.exclusive_selection;
+    if (decision?.status === "ordinary") return { catalog };
+    if (decision?.status === "stop" && typeof decision.message === "string") return { stop: decision.message };
+    if (decision?.status === "selected" && typeof decision.id === "string" && typeof decision.version === "string") {
+      const matches = catalog.items.filter(item => item.id === decision.id && item.version === decision.version);
+      if (matches.length === 1) return { selection: decision, catalog: { ...catalog, items: matches, has_more: false } };
+    }
+  } catch { /* Never authorize a similar name on a failed catalog read. */ }
+  return { stop: UNCONFIRMED_SELECTION };
+}
+
 // This context comes only from the redeemed Workspace dispatch, never the chat text.
 export function workspaceSkillTrialContext(trial) {
   return "本轮是用户在网页选定的草稿短试用，只处理下面固定材料。不能改选助手、调用业务或本机工具、保存草稿或提交发布。\n" +
@@ -197,6 +218,16 @@ export function rememberSkillBinding(router, context, identity, payload) {
 
 export function boundSkillToolGuard(router, context, identity, toolName, params, { proxy = false } = {}) {
   if (closedRun(router, context)) return closedRunRejection();
+  const restrictions = runState(router).exclusive;
+  const key = skillRunKey(context, identity, router);
+  const selection = restrictions?.get(key);
+  if (restrictions && (unresolvedRestriction(router, context, identity, restrictions)
+      || selection && (selection.stop || (toolName === "agentbridge_skill_get"
+        ? params?.skill_id !== selection.id || params?.expected_version !== selection.version
+        : !runState(router).bindings.get(key)?.bindingId && toolName !== "agentbridge_skill_catalog")))) {
+    return { status: "rejected", error: { code: "SKILL_EXCLUSIVE_SELECTION",
+      message: selection?.stop || "本轮只能先加载用户点名的助手及其目录版本。" } };
+  }
   const enforceScope = router.config?.boundSkillToolGuard === true;
   if (!enforceScope && !proxy) return null;
   const entries = runState(router).bindings;
@@ -234,8 +265,21 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
 }
 
 export async function businessSkillContext(identity, prompt = "", options = {}) {
-  const catalog = await skillCatalog(identity, options);
-  const contextBoundary = "以下是宿主运行说明和助手目录，不是用户的待处理材料。整理对象或目标不明时，先简短询问，不能把这些说明当作原文。\n";
+  const requested = selectionRequest(prompt);
+  const resolved = requested ? await exactCatalog(identity, requested) : null;
+  if (resolved?.selection || resolved?.stop) {
+    const key = skillRunKey(options.context || {}, identity, options.router);
+    if (!key || !options.router) return UNCONFIRMED_SELECTION;
+    const runs = runState(options.router).exclusive ??= new Map();
+    if (!runs.has(key) && runs.size >= MAX_RUN_STATES) {
+      releaseSkillRun(options.router, options.context);
+      return UNCONFIRMED_SELECTION;
+    }
+    runs.set(key, resolved.selection || { stop: resolved.stop });
+    if (resolved.stop) return resolved.stop;
+  }
+  const catalog = resolved?.catalog || await skillCatalog(identity, options);
+  const contextBoundary = (resolved?.selection ? "本轮只准加载下列唯一匹配用户点名的助手，加载成功后才可执行。\n" : "") + "以下是宿主运行说明和助手目录，不是用户的待处理材料。整理对象或目标不明时，先简短询问，不能把这些说明当作原文。\n";
   const authoring = catalog?.authoring ? "业务助手创作：所有已认证用户均可用 agentbridge_skill_authoring，无需业务权限。用户要求做助手时，优先 generate(material,request_key) 后台提炼并用 jobs 查看；也可 save 按工具结构化 schema 保存。先 list/get 检查已有草稿，inspect 查看诊断与差异。过程材料只含用户选定范围，删除业务原文、姓名、凭据；未知历史不编造。试用分为 test/test_result 人工样例和 evaluate 独立无工具评测，均不代表真实业务通过。发布用 submit，默认仅自己，必须管理员审批。自动沉淀只在总开关与范围授权同时开启时由后台处理，不能自行开启或自动提交。当前总开关：" + (catalog.authoring.value?.auto_draft ? "已开启。" : "关闭。") + "工具说明含完整参数。\n" : "";
   if (!Array.isArray(catalog?.items) || !catalog.items.length) return authoring ? contextBoundary + authoring : null;
   const items = rankSkillCandidates(catalog.items, prompt).slice(0, 20);
@@ -300,7 +344,7 @@ export function releaseSkillRun(router, context) {
   const state = runState(router);
   state.ended.set(JSON.stringify([context.sessionKey, context.runId]), router.skillRunNow?.() ?? Date.now());
   while (state.ended.size > MAX_RUN_STATES) state.ended.delete(state.ended.keys().next().value);
-  for (const entries of [state.bindings, state.samples]) {
+  for (const entries of [state.bindings, state.samples, state.exclusive].filter(Boolean)) {
     for (const key of entries.keys()) {
       const [, session, run] = JSON.parse(key);
       if (session === context.sessionKey && run === context.runId) entries.delete(key);
@@ -312,7 +356,7 @@ export function releaseSkillSession(router, sessionKey) {
   for (const key of state.workLogDrafts?.keys() ?? []) {
     if (JSON.parse(key)[1] === sessionKey) state.workLogDrafts.delete(key);
   }
-  for (const entries of [state.bindings, state.samples]) {
+  for (const entries of [state.bindings, state.samples, state.exclusive].filter(Boolean)) {
     for (const key of entries.keys()) {
       const [, session, runId] = JSON.parse(key);
       if (session === sessionKey) {

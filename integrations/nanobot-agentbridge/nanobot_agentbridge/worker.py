@@ -169,7 +169,7 @@ async def run(request: dict) -> None:
                 # Parser errors can contain filenames or document bytes.
                 print(json.dumps({"kind": "final", "text": "无法读取附件正文，请发送含文字的 PDF、UTF-8 文本或清晰截图。"}, ensure_ascii=False), flush=True)
                 return
-        answer = await run_readonly(config,session,binding,message,emit,
+        answer = await run_readonly(config,session,binding,message,emit,user_request=request["message"],
                     channel=channel,media=media,credential_login=can_present,coordinator_tool=coordinator_tool,deliver_private=deliver if can_present else None,
                     trusted_origins=frozenset(request.get("trustedCardOrigins",[])),allowed_tools=request.get("allowedToolNames"),**skill_args)
     print(json.dumps({"kind":"final","text":answer},ensure_ascii=False),flush=True)
