@@ -189,3 +189,21 @@ test('permanent Central rejection of reference-reply projection does not mark pr
   assert.equal(projStore.entries().filter(e => e.value?.state === 'sent').length, 1);
 });
 
+
+test('an exact match and an ordinary material constraint return to the host without a native stop or a reference lock', async t => {
+  const h = fixture(t);
+  const item = { id: 'synthetic-skill', version: '1.0' };
+  const request = '只用我账号里的河岸整理助手写总结。';
+  h.extraTool = async (name, args) => {
+    assert.equal(name, 'agentbridge_skill_catalog');
+    assert.equal(args.selection_request, request);
+    return { items: [item], exclusive_selection: { status: 'selected', ...item } };
+  };
+  h.receive('43', request);
+  assert.equal(await h.ask(request), undefined);
+  const material = '只用这两句写周报。';
+  h.receive('44', material);
+  assert.equal(await h.ask(material), undefined);
+  assert.equal(h.referenceStore.entries().length, 0);
+  assert.equal(h.sends.length, 0);
+});

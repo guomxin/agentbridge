@@ -3,6 +3,7 @@ import { compactCompletedEntries, openProjectionLocalStore } from './timeline-st
 import { checkedReceipt, sendFailure, singleAttemptConfig } from './workspace-query-delivery.js';
 import { canonicalTelegramAccount, sameTelegramAccount, telegramBotRouteRef } from './telegram-identity.js';
 import { hostContextMeta, HOST_CONTEXT_META_KEY } from './host-contract.js';
+import { exactCatalog, selectionRequest } from './business-skills.js';
 import { publicTimelineText } from './timeline-projection.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -12,7 +13,7 @@ const handled = Object.freeze({ handled: true, reason: 'agentbridge.read-only-re
 
 // A model message(send) call is not a reply capability: it may carry an arbitrary
 // target and body. This public reply_dispatch handler owns only a received
-// private Telegram message and sends the checked public summary itself. The SDK
+// private Telegram message and sends its checked public summary or skill denial. The SDK
 // gets no reply payload, so its normal dispatcher cannot send it a second time.
 export class TelegramReferenceReply {
   constructor({ api, router, coordinator, reference, sharedState, store, loadSessionSdk, now = Date.now }) {
@@ -41,10 +42,11 @@ export class TelegramReferenceReply {
     const sessionKey = event.sessionKey || context.sessionKey;
     const sourceKey = this.sourceKey(sessionKey, event.messageId);
     this.sources.delete(sourceKey);
-    const selection = this.reference.select(event.content ?? event.text, { sessionKey });
-    if (!selection) return;
-    const scope = this.scope(sessionKey), sourceId = event.messageId, turn = this.reference.turn(sessionKey);
     const text = event.content ?? event.text;
+    const selection = this.reference.select(text, { sessionKey });
+    const exclusive = !selection && Boolean(selectionRequest(text));
+    if (!selection && !exclusive) return;
+    const scope = this.scope(sessionKey), sourceId = event.messageId, turn = this.reference.turn(sessionKey);
     if (!scope || !turn || !positive(sourceId) || typeof text !== 'string' || !text.isWellFormed() ||
         context.channelId !== 'telegram' || peer(event.senderId) !== scope.route.to || peer(event.from) !== scope.route.to ||
         peer(context.conversationId) !== scope.route.to || !sameTelegramAccount(context.accountId, scope.route.accountId) ||
@@ -56,7 +58,7 @@ export class TelegramReferenceReply {
         [event.threadId, context.threadId, event.metadata?.threadId].some(value => value != null && value !== '') ||
         event.isGroup === true || context.isGroup === true || event.metadata?.isGroup === true ||
         context.messageId != null && String(context.messageId) !== String(sourceId)) return;
-    this.sources.set(sourceKey, { ...scope, sourceId: String(sourceId), turn, selection: structuredClone(selection),
+    this.sources.set(sourceKey, { ...scope, sourceId: String(sourceId), turn, selection: structuredClone(selection), ...(exclusive ? { exclusive: true } : {}),
       sourceTextSha256: hash(text.trim()) });
     // Only volatile received-event snapshots, never persisted sends, are bounded.
     if (this.sources.size > 500) this.sources.delete(this.sources.keys().next().value);
@@ -99,8 +101,8 @@ export class TelegramReferenceReply {
     const source = this.sources.get(this.sourceKey(sessionKey, sourceId));
     const referenceContext = { sessionKey, runId: event.runId, referenceTurn: source?.turn };
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') || typeof text !== 'string' ||
-        !(source?.selection || this.reference.select(text, referenceContext))) return undefined;
-    this.reference.lock(referenceContext);
+        !(source?.exclusive || source?.selection || this.reference.select(text, referenceContext))) return undefined;
+    if (!source?.exclusive) this.reference.lock(referenceContext);
     // message_tool_only suppresses automatic replies, not this authenticated
     // original-session transport. Parent-owned/background sessions stay barred.
     if (!event.isTailDispatch && event.sendPolicy === 'allow' &&
@@ -111,10 +113,11 @@ export class TelegramReferenceReply {
         [input.MessageThreadId, event.originatingThreadId].every(value => value == null || value === '') &&
         (!event.shouldRouteToOriginating || event.originatingChannel === 'telegram' &&
           peer(event.originatingTo) === source?.route.to && sameTelegramAccount(event.originatingAccountId, source?.route.accountId))) {
-      await this.reply({ cleanedBody: text }, { ...referenceContext, sourceId: String(sourceId), signal: context.abortSignal,
+      const result = await this.reply({ cleanedBody: text }, { ...referenceContext, sourceId: String(sourceId), signal: context.abortSignal,
         trigger: 'user', channel: input.OriginatingChannel ?? input.Surface ?? input.Provider,
         messageProvider: input.Provider, chatId: peer(input.ChatId ?? input.To), channelId: peer(input.OriginatingTo ?? input.To),
         senderId: input.SenderId, channelContext: input.ChannelContext });
+      if (!result) return undefined;
     }
     let confirmed = false;
     try {
@@ -122,7 +125,8 @@ export class TelegramReferenceReply {
       confirmed = Boolean(record?.state === 'sent' && positive(record.receipt) && this.current(record) &&
         record.sourceTextSha256 === hash(text.trim()));
     } catch {} // A failed receipt read cannot invent a delivered final reply.
-    context.recordProcessed?.('completed', { reason: confirmed ? 'agentbridge_reference_sent' : 'agentbridge_reference_unconfirmed' });
+    const replyKind = source?.exclusive ? 'agentbridge_skill_stop' : 'agentbridge_reference';
+    context.recordProcessed?.('completed', { reason: replyKind + (confirmed ? '_sent' : '_unconfirmed') });
     context.markIdle?.('message_completed');
     return { handled: true, queuedFinal: confirmed, counts: { tool: 0, block: 0, final: confirmed ? 1 : 0 } };
   }
@@ -131,9 +135,9 @@ export class TelegramReferenceReply {
     const sessionKey = context.sessionKey, text = event.cleanedBody;
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') ||
         typeof text !== 'string') return undefined;
-    this.reference.lock(context);
+    const source = this.sources.get(this.sourceKey(sessionKey, context.sourceId));
+    if (!source?.exclusive) this.reference.lock(context);
     try {
-      const source = this.sources.get(this.sourceKey(sessionKey, context.sourceId));
       if (!this.store || !this.validTurn(source, context, text)) return handled;
       const sdk = await this.loadSessionSdk();
       const storePath = sdk.resolveStorePath(this.api.config.session?.store, { agentId: sessionKey.split(':')[1] });
@@ -145,10 +149,21 @@ export class TelegramReferenceReply {
         if (original.sourceTextSha256 === source.sourceTextSha256 && this.current(original)) await this.project(key, original);
         return handled; // sent, uncertain, refused, or interrupted: never replay.
       }
-      const resolved = await this.reference.resolve(text, context, { selection: source.selection,
-        isCurrent: () => this.validTurn(source, context, text) });
-      if (!resolved || !this.validTurn(source, context, text)) return handled;
-      const replyText = publicTimelineText(resolved.message);
+      let message;
+      if (source.exclusive) {
+        const result = await exactCatalog(this.reference.identity(sessionKey), selectionRequest(text));
+        if (!this.validTurn(source, context, text)) return handled;
+        // An available named skill and an ordinary material constraint use the
+        // normal agent. Only the central stop belongs to this native reply.
+        if (!result.stop) return undefined;
+        message = result.stop;
+      } else {
+        const resolved = await this.reference.resolve(text, context, { selection: source.selection,
+          isCurrent: () => this.validTurn(source, context, text) });
+        if (!resolved || !this.validTurn(source, context, text)) return handled;
+        message = resolved.message;
+      }
+      const replyText = publicTimelineText(message);
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
       if (!replyText || !adapter?.sendPayload || !this.validTurn(source, context, text) || !this.canSend(sdk, context)) return handled;
       // Fixed public text is bounded by referenceMessage (at most 8 short
@@ -157,7 +172,7 @@ export class TelegramReferenceReply {
       const wireText = replyText.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
       if (wireText.length > 3500) return handled;
       const { selection, ...sourceReceipt } = source;
-      const record = { ...sourceReceipt, kind: 'telegram-reference-reply-v1', state: 'sending',
+      const record = { ...sourceReceipt, kind: source.exclusive ? 'telegram-skill-stop-v1' : 'telegram-reference-reply-v1', state: 'sending',
         createdAt: this.now(), text: replyText, textSha256: hash(replyText) };
       if (!this.store.registerIfAbsent(key, record)) return handled;
       const capture = async result => {
@@ -173,7 +188,8 @@ export class TelegramReferenceReply {
       };
       try {
         const result = await this.coordinator.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
-          cfg: singleAttemptConfig(this.api.config), ...source.route, text: wireText, payload: { text: wireText },
+          cfg: singleAttemptConfig(this.api.config), ...source.route,
+          ...(source.exclusive ? { replyToId: source.sourceId } : {}), text: wireText, payload: { text: wireText },
           formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
         }));
         if (this.store.lookup(key).state !== 'sent') await capture(result);

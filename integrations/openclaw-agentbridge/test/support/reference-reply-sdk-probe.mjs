@@ -17,6 +17,8 @@ const home = mkdtempSync(path.join(os.tmpdir(), 'oc-reference-sdk-'));
 process.env.OPENCLAW_STATE_DIR = path.join(home, 'sdk-state');
 process.env.OPENCLAW_CONFIG_PATH = path.join(home, 'isolated-config.json');
 const load = name => import(pathToFileURL(path.join(sdkDir, 'dist/plugin-sdk', name + '.js')).href);
+const namedRequest = '只用我账号里的河岸整理助手写总结，如果没有这个助手就停下。';
+const centralStop = '当前账号未分配你点名的助手。已按要求停止。';
 const wire = [], projectionCalls = [], hookContexts = [], centralRows = new Map();
 let mode = 'ok', projectionAckLost = false, unexpectedNetwork = 0, modelHooks = 0, normalDispatch = 0, ordinaryControl = 0, h, resetHooks;
 const server = http.createServer(async (request, response) => {
@@ -53,6 +55,9 @@ try {
     const projectionStore = new TimelineLocalStore(path.join(home, 'projection')); h.stores.push(projectionStore);
     h.router.configuredIdentities = () => [{ binding: h.binding, client: h.client }];
     h.extraTool = async (name, args) => {
+      if (name === 'agentbridge_skill_catalog' && args.selection_request === namedRequest) {
+        return { items: [], exclusive_selection: { status: 'stop', message: centralStop } };
+      }
       if (name === 'agentbridge_host_cross_endpoint_context') return summary;
       if (name === 'agentbridge_host_timeline_append') {
         projectionCalls.push(args);
@@ -121,13 +126,25 @@ try {
   await dispatch(23, '普通同端消息', { replyOptions: { suppressTyping: true, sourceReplyDeliveryMode: 'automatic' } });
   assert.equal(ordinaryControl, 1); assert.equal(normalDispatch, 1); assert.equal(wire.length, 9);
   assert.equal(wire.at(-1).text, '普通同端答复');
+  const referenceRows = centralRows.size;
+  await dispatch(32, namedRequest);
+  const sent = wire.at(-1);
+  assert.equal(sent.text, centralStop);
+  assert.equal(sent.reply_parameters?.message_id ?? sent.reply_to_message_id, 32);
+  assert.equal(wire.length, 10); assert.equal(normalDispatch, 1); assert.equal(modelHooks, 0);
+  const receipt = h.referenceStore.entries().find(row => row.value.sourceId === '32')?.value;
+  assert.equal(receipt?.kind, 'telegram-skill-stop-v1');
+  assert.equal(receipt?.state, 'sent'); assert.equal(receipt?.projected, true);
+  assert.equal(receipt?.receipt, 810); assert.equal(centralRows.size, referenceRows + 1);
+  resetInboundDedupe(); h.restart(); install(); await dispatch(32, namedRequest);
+  assert.equal(wire.length, 10); assert.equal(centralRows.size, referenceRows + 1);
   await sdk.patchSessionEntry({ sessionKey: h.sessionKey, storePath: cfg.session.store, readConsistency: 'latest',
     update: () => ({ sendPolicy: 'deny' }) });
-  await dispatch(24); assert.equal(wire.length, 9); assert.equal(centralRows.size, 6);
+  await dispatch(24); await dispatch(33, namedRequest); assert.equal(wire.length, 10); assert.equal(centralRows.size, referenceRows + 1);
   assert.equal(unexpectedNetwork, 0); assert.equal(modelHooks, 0);
   console.log(JSON.stringify({ passed: true, sdkVersion: JSON.parse(readFileSync(path.join(sdkDir, 'package.json'))).version,
     proof: 'official-dispatcher-hooks-session-read-and-outbound-loopback', referencePositiveReceipts: 6, unknownHttpAttempts: 1,
     rateLimitHttpAttempts: 1, restartResends: 0, referenceNormalDispatcherSends: 0, modelEntries: modelHooks,
-    centralProjectionReceipts: centralRows.size, projectionAckLossRecovered: true, concurrentDuplicateSends: 0, concurrentDistinctSources: 2,
+    centralProjectionReceipts: referenceRows, skillStopReceipts: 1, skillStopOriginalReplyId: 32, projectionAckLossRecovered: true, concurrentDuplicateSends: 0, concurrentDistinctSources: 2,
     ordinaryControlReplies: normalDispatch, deniedSdkSessionSends: 0, businessToolCalls: 0, realTelegram: false, polling: false }));
 } finally { resetHooks?.(); h?.close(); await new Promise(resolve => server.close(resolve)); rmSync(home, { recursive: true, force: true }); }

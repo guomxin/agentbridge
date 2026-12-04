@@ -105,7 +105,7 @@ class LoopbackTelegram:
                 message = {**self.messages.get(mid, {}), 'message_id': mid, 'date': int(time.time()),
                            'chat': {'id': int(body['chat_id']), 'type': 'private'},
                            'from': {'id': BOT, 'is_bot': True, 'first_name': 'Isolated Skill'}}
-                message.update({k: body[k] for k in ('text', 'reply_markup', 'reply_parameters') if k in body})
+                message.update({k: body[k] for k in ('text', 'reply_markup', 'reply_parameters', 'reply_to_message_id') if k in body})
                 if isinstance(message.get('reply_markup'), str):
                     message['reply_markup'] = json.loads(message['reply_markup'])
                 self.messages[mid] = message
@@ -207,12 +207,15 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout):
             last = state
             # The pre-model denial hook returns directly to the authenticated
             # channel. It never creates an assistant model transcript.
-            central_stop = case.get('unassigned') and not actual and update in transport.received and any(
-                '未分配' in m.get('text', '') and '停止' in m['text'] for m in visible)
-            if (has_final or central_stop) and stable >= 2:
+            central_stop = (case.get('unassigned') and not actual and update in transport.received
+                            and len(visible) == 1 and visible[0].get('text') == '当前账号未分配你点名的助手。已按要求停止。'
+                            and str((visible[0].get('reply_parameters') or {}).get('message_id')
+                                    or visible[0].get('reply_to_message_id')) == str(update))
+            if (central_stop if case.get('unassigned') else has_final) and stable >= 2:
                 return '\n'.join(m.get('text', '') for m in visible), card, {
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,
+                    **({'originalReplyConfirmed': True, 'stoppedBeforeModel': True} if central_stop else {}),
                     'model': actual.get('model'), 'provider': actual.get('provider')}
         time.sleep(.5)
     raise TimeoutError('Actual Telegram channel did not deliver a final response within the observation interval')
