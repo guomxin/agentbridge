@@ -232,7 +232,7 @@ def isolated_central(directory, host, version):
 def openclaw(args):
     with tempfile.TemporaryDirectory(prefix="bound-plan-openclaw-") as tmp:
         directory = Path(tmp)
-        with isolated_central(directory, "openclaw", "0.4.141") as (central, token_file, _):
+        with isolated_central(directory, "openclaw", "0.4.142") as (central, token_file, _):
             evidence = Evidence(central)
             with evidence.setup():
                 spec = {"endpoint": central.meta["endpoint"], "tokenFile": token_file, "trustedOrigin": ORIGIN,

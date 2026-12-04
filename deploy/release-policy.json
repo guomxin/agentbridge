@@ -1,8 +1,7 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "cccad842d0f0"
+    "92a45f9d8e51"
   ],
-  "dataCompatibility": "reviewed-forward-only",
-  "reason": "The four database schemas stay unchanged. NanoBot and Pi now persist a verified no_effect phase for an original work-log plan whose write step was skipped. The previous coordinator does not recognize this terminal phase on recovery and can mark it unknown. Preserve the original plan and its verified outcome when recovering."
+  "dataCompatibility": "no-migration"
 }
