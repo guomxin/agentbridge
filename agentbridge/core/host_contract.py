@@ -363,7 +363,7 @@ class HostContractStore:
             ("pi", "0.1.12", "L3", "sha256:3c1372d573da378f7617a83f9138943827b3ee52e427ab50918553129dd68ea4"),
             ("pi", "0.1.13", "L3", "sha256:84e4d15b033f7563dfbf4e8cc963a98af9a42ec9a7783ee7b5dd95531b68928a"),
             ("pi", "0.1.14", "L3", "sha256:ca2e0bfa3a52cb37586595ac60cbe1937203e72c488efbf94cf35578da95a862"),
-            ("pi", "0.1.15", "L3", "sha256:4f1d9d5aaf718cae83bd2c0fe3916b13269d96e39be66b0edd6cb7664986076b"),
+            ("pi", "0.1.15", "L3", "sha256:0c1444a3f6619ce39871b5339f00da5673cef323c153217b45221d5e29fcb77a"),
             ("nanobot", "0.2.0", "L2", "nanobot-private-credential-poll-resume-v1"),
             ("nanobot", "0.3.0", "L3", "sha256:9046f611fd05c7a8ebafb4a3af979c77cdf12019d1309ca2be0c0e6b6d8beb34"),
             ("nanobot", "0.3.1", "L3", "sha256:561700f14fccd1b8e8d13f61919a83bf8094ef91a3a2592f4b760d99678c20aa"),
@@ -373,7 +373,7 @@ class HostContractStore:
             ("nanobot", "0.3.5", "L3", "sha256:660005673630c82d9a3adcb82b4432b7b847508c5bec2957c5e5b7dfa153dc27"),
             ("nanobot", "0.3.6", "L3", "sha256:832ff7a11aea436d87519b3a7189a6303acce9195136a383bf18c0ac100731b5"),
             ("nanobot", "0.3.7", "L3", "sha256:f9e29ff541ec0f0d61dd3e84ddb53daac2ad25c856c72602e77b6cc873388ce9"),
-            ("nanobot", "0.3.8", "L3", "sha256:1186e70d116477f274b4e7e825dbbbbc846a529aad64ae582f9069e385cfe3fb"),
+            ("nanobot", "0.3.8", "L3", "sha256:4250dc6f8bef5ede6189e56785306d7acf933ac396024737c60e53de2d70f021"),
             ("openclaw", "0.4.71", "L3", "shared-contract-h01-h29-task-plan-v1"),
             (
                 "openclaw",
@@ -631,7 +631,7 @@ class HostContractStore:
             ("openclaw", "0.4.138", "L3", "sha256:13edd08b7ba17e02d443c06177d4f5c9f81faf2b5eca857d28cd34e03b88495a"),
             ("openclaw", "0.4.139", "L3", "sha256:6fa94dda91eca0c9586db1c5cc0a542aa5802fc029f6ffbebd208e243e31b3e2"),
             ("openclaw", "0.4.140", "L3", "sha256:ab2397e4c51cc11a94f4838137b8976ae1c1dfe81c82ea3ecbeaa2ae7cb9b20e"),
-            ("openclaw", "0.4.141", "L3", "sha256:6e16fed2e49e4c6d9c6a8956285ec9faf4f2948bba7ba8132af0cc4f3a0da258"),
+            ("openclaw", "0.4.141", "L3", "sha256:62aee2d792770000fe0fcde78a9902ccf531aed7140d2dbbf882bc5492800b78"),
         )
         for name, version, level, evidence in builtins:
             connection.execute(
