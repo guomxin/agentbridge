@@ -72,6 +72,9 @@ async def exercise_python_host(monkeypatch):
     blocked = SkillRun(session, AsyncMock())
     req = selection_request(QUESTION)
     assert not selection_request("只用这两句写周报：联调已完成，测试还没补。")
+    assert not selection_request("只回复收到本轮公开文字：PI-a1b2c3d4")
+    assert not selection_request("只列出材料中的助手名")
+    assert selection_request("仅允许使用周报整理助手")
     assert await skill_context(session, {"endpoint": "A"}, request=req, skill_run=blocked) == ""
     assert blocked.exclusive_stop and not blocked.permits("agentbridge_skill_get")
     items.append(EXACT)

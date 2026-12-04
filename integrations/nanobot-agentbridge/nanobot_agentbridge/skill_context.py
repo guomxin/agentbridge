@@ -18,7 +18,7 @@ SELECTION = (
 # Central owns name parsing and assignment checks. This only avoids sending ordinary
 # materials to a catalog lookup. Both host families recognize the same request prefixes.
 LIMIT_CUE = re.compile(
-    r"^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只|仅|务必只)|"
+    r"^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只(?:能|准|允许)?|仅(?:限|能|允许)?|务必只)(?:使用|调用|选用|启用|用)|"
     r"(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|"
     r"^(?:please\s+)?(?:only\s+use|use\s+only)\s+", re.I)
 SKILL_CUE = re.compile(r"助手|助理|技能|账号|帐号|账户|名为|[“「《\x22\x60]|(?:skill|assistant)\b|[a-z0-9]+[-_.][a-z0-9]+", re.I)

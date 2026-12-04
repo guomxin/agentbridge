@@ -1,7 +1,7 @@
 import { rankSkillCandidates } from "./skill-ranking.js";
 import { boundToolScope } from "./tool-scopes.js";
 
-const LIMIT_CUE = /^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只|仅|务必只)|(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|^(?:please\s+)?(?:only\s+use|use\s+only)\s+/iu;
+const LIMIT_CUE = /^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只(?:能|准|允许)?|仅(?:限|能|允许)?|务必只)(?:使用|调用|选用|启用|用)|(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|^(?:please\s+)?(?:only\s+use|use\s+only)\s+/iu;
 const SKILL_CUE = /助手|助理|技能|账号|帐号|账户|名为|[“「《"\x60]|(?:skill|assistant)\b|[a-z0-9]+[-_.][a-z0-9]+/iu;
 const UNCONFIRMED_SELECTION = "未能核实你点名的助手及其分配。已停止。";
 export function selectionRequest(prompt) {

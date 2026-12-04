@@ -10,6 +10,9 @@ const context = { sessionKey: "agent:main:telegram:direct:1001", runId: "run-A" 
 test("a model-free stop is returned only for the original named selection", async () => {
   assert.equal(selectionRequest(request), request);
   assert.equal(selectionRequest("只用这两句写周报：联调已完成，测试还没补。"), null);
+  assert.equal(selectionRequest("只回复收到本轮公开文字：PI-a1b2c3d4"), null);
+  assert.equal(selectionRequest("只列出材料中的助手名"), null);
+  assert.ok(selectionRequest("仅允许使用周报整理助手"));
   const identity = { ...account, client: { callTool: async (name, args) => {
     assert.equal(name, "agentbridge_skill_catalog");
     assert.deepEqual(args, { selection_request: request });
