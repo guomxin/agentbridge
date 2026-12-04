@@ -65,16 +65,18 @@ def unplanned_item_outside_plan(answer, item):
     return True
 
 
-def published_weekly(service, owner):
+def published_weekly(service, owner, *, name="周报整理助手"):
     author = service.skill_authoring
-    d = author.save(owner, proposal=proposals()["weekly"], request_key="weekly-seed")
+    proposal = {**proposals()["weekly"], "name": name}
+    seed = hashlib.sha256(name.encode()).hexdigest()[:16]
+    d = author.save(owner, proposal=proposal, request_key=f"weekly-{seed}")
     t = author.test_start(
         owner,
         draft_id=d["draft_id"],
         expected_revision=1,
         profile="use",
         prompt="合成种子",
-        request_key="sample-seed",
+        request_key=f"sample-{seed}",
     )
     author.test_result(owner, test_id=t["test_id"], output="合成种子")
     review = author.submit(
@@ -82,7 +84,7 @@ def published_weekly(service, owner):
         draft_id=d["draft_id"],
         expected_revision=1,
         reason="隔离自然语言比较",
-        request_key="submit-seed",
+        request_key=f"submit-{seed}",
     )
     author.decide(
         actor={"role": "admin", "username": "fixture"},
@@ -98,6 +100,7 @@ def published_weekly(service, owner):
 @contextmanager
 def scenario(service, owner, *, weekly=None):
     weekly = weekly or published_weekly(service, owner)
+    other_weekly = published_weekly(service, owner, name="纯文本周报整理助手")
     configured_source(service.home, SOURCE)
     IndependentDatabase(service.home).grants.set(
         owner, ["database.directory", "database.logs.query"], source_id=SOURCE
@@ -119,6 +122,8 @@ def scenario(service, owner, *, weekly=None):
             for k, v in assigned.items()
             if k != weekly or not case.get("unassigned")
         }
+        if case.get("unassigned"):
+            wanted[other_weekly] = {"profiles": ["use"]}
         revision = service.skills.config("user:" + owner)["revision"]
         service.skills.save(
             "user:" + owner,
