@@ -1178,6 +1178,17 @@ def create_central_mcp_server(
         identity = _request_identity(identity_store)
         host_context,_registration = await _require_registered_host_call(ctx, service=service, identity=identity, minimum_level="L1")
         arguments = data.model_dump(exclude_unset=True, exclude_none=True)
+        if action == "resource":
+            from agentbridge.core.business_skills import META_KEY, SkillRejected
+            binding_id = arguments.get("binding_id")
+            meta = _request_meta(ctx)
+            if META_KEY in meta and meta[META_KEY] != {"bindingId": binding_id}:
+                raise SkillRejected("SKILL_TASK_CONFLICT", "参考资料与当前业务助手绑定不一致")
+            task_id = _request_task_id(ctx)
+            if task_id:
+                pinned = await asyncio.to_thread(service.skills.for_task, identity["user_subject"], task_id)
+                if pinned and pinned["binding_id"] != binding_id:
+                    raise SkillRejected("SKILL_TASK_CONFLICT", "参考资料与原任务业务助手绑定不一致")
         # Preserve explicit null only when it is an action precondition or command.
         if action == "set_regression" and "job_id" in data.model_fields_set:
             arguments["job_id"] = data.job_id

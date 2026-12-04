@@ -638,6 +638,7 @@ class SkillWorkbench:
         validate_binding(self.authoring.service, owner, binding)
         resources = binding['snapshot']['resources']
         if path not in resources: raise KeyError('参考资料不存在')
+        self.store.record_optional_resource_read(binding, path)
         return {'path': path, 'content': resources[path], 'version': binding['version'], 'binding_id': binding_id}
 
     def discover(self, owner, query='', limit=12):

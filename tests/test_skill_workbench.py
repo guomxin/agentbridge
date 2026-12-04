@@ -630,6 +630,71 @@ class SkillWorkbenchTests(unittest.TestCase):
         self.assertEqual(self.w.metrics('alice')['feedback'][0]['count'],1)
         with self.assertRaises(SkillRejected): self.w.composition('bob',steps=[{'skill_id':d['skill_id'],'profile':'use','input':'文字','output':'周报'}])
 
+    def _publish_resource_fixture(self):
+        proposal = {**self.p, 'references': {'references/base.md': '必读内容', 'references/a.md': '第一份资料',
+                                            'references/b.md': '第二份资料'},
+                    'required_resources': {'use': ['references/base.md']}}
+        self.d = self.a.save('alice', proposal=proposal, request_key='resource-fixture')
+        self._publish_sample(1)
+        return proposal
+
+    def _load_resource_fixture(self):
+        from agentbridge.core.business_skills import skill_bundle
+        store = self.s.skills
+        binding_id = store.bind('alice', self.d['skill_id'], 'use')
+        binding = store.binding('alice', binding_id)
+        store.record_load('alice', binding['skill_id'], 'use', 'SKILL.md',
+                          {'status': 'succeeded', 'version': binding['version'], 'binding_id': binding_id,
+                           **skill_bundle(binding)})
+        return binding_id, store.load_history('alice')[0]
+
+    def test_optional_reads_update_only_the_original_load_across_repeats_and_publications(self):
+        proposal = self._publish_resource_fixture()
+        original, event = self._load_resource_fixture()
+        _, peer_event = self._load_resource_fixture()
+        changed = {**proposal, 'references': {**proposal['references'], 'references/a.md': '新版本资料'}}
+        self.a.save('alice', draft_id=self.d['draft_id'], expected_revision=1, proposal=changed, request_key='next')
+        self._publish_sample(2)
+        _, newer_event = self._load_resource_fixture()
+
+        self.assertEqual(event['loaded_resources'], ['SKILL.md', 'references/base.md'])
+        for path in event['loaded_resources']:
+            self.a.dispatch('alice', 'resource', {'binding_id': original, 'path': path})
+        self.assertEqual(self.s.skills.load_history('alice'), [newer_event, peer_event, event])
+
+        def read(path):
+            return self.a.dispatch('alice', 'resource', {'binding_id': original, 'path': path})
+
+        paths = ['references/a.md', 'references/b.md'] * 4
+        with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            results = list(pool.map(read, paths))
+        for path, result in zip(paths, results):
+            self.assertEqual(result, {'path': path, 'binding_id': original, 'version': '1.0.0',
+                                      'content': proposal['references'][path]})
+        actual_newer, actual_peer, actual_event = self.s.skills.load_history('alice')
+        self.assertEqual((actual_newer, actual_peer), (newer_event, peer_event))
+        self.assertCountEqual(actual_event.pop('optional_resources_read'), set(paths))
+        self.assertEqual(actual_event, event)
+
+    def test_rejected_optional_reads_and_bindings_without_load_records_leave_history_intact(self):
+        from agentbridge.core.business_skills import SkillRejected
+        self._publish_resource_fixture()
+        original, event = self._load_resource_fixture()
+        path = 'references/a.md'
+        for owner, binding_id, name, error in [('bob', original, path, SkillRejected),
+                                              ('alice', 'missing-binding', path, SkillRejected),
+                                              ('alice', original, 'references/missing.md', KeyError)]:
+            with self.subTest(owner=owner, binding_id=binding_id, name=name), self.assertRaises(error):
+                self.a.dispatch(owner, 'resource', {'binding_id': binding_id, 'path': name})
+        legacy = self.s.skills.bind('alice', self.d['skill_id'], 'use')
+        self.assertEqual(self.w.resource('alice', binding_id=legacy, path=path)['binding_id'], legacy)
+        self.s.skills.save('user:alice', {}, expected_revision=self.s.skills.config('user:alice')['revision'],
+                           actor='admin', reason='撤销测试')
+        with self.assertRaises(SkillRejected):
+            self.w.resource('alice', binding_id=original, path=path)
+        self.assertEqual(self.s.skills.load_history('alice'), [event])
+        self.assertEqual(self.s.skills.load_history('bob'), [])
+
     def test_manual_review_requires_explicit_validation_description(self):
         t=self.a.test_start('alice',draft_id=self.d['draft_id'],expected_revision=1,profile='use',prompt='试一下',request_key='s')
         self.a.test_result('alice',test_id=t['test_id'],output='计划修复')

@@ -30,13 +30,17 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _required_resource_names(binding):
+    manifest = binding["snapshot"]["manifest"]
+    # Historical v1 snapshots predate the declaration; their references were mandatory.
+    required = manifest.get("required_resources", {}).get(binding["profile"], manifest.get("resources", []))
+    return [manifest["entrypoint"], *required]
+
+
 def skill_bundle(binding):
     """Load the pinned entrypoint and profile requirements, never a caller path."""
     snapshot = binding["snapshot"]
-    manifest = snapshot["manifest"]
-    # Historical v1 snapshots predate the declaration; their references were mandatory.
-    required = manifest.get("required_resources", {}).get(binding["profile"], manifest.get("resources", []))
-    names = [manifest["entrypoint"], *required]
+    names = _required_resource_names(binding)
     if any(name not in snapshot["resources"] for name in names):
         raise SkillRejected("SKILL_VERSION_UNAVAILABLE", "业务助手必读资料不完整，请联系管理员")
     return {"loaded_resources": names, "optional_resources": [n for n in snapshot['resources'] if n not in names],
@@ -228,6 +232,26 @@ class SkillStore:
         with self._connect() as db:
             db.execute("INSERT OR IGNORE INTO skill_load_events VALUES (?,?,?,?,?)",
                        (event_id, subject, dedupe, _json(payload), datetime.now(timezone.utc).isoformat()))
+
+    def record_optional_resource_read(self, binding, path):
+        if path in _required_resource_names(binding):
+            return
+        # An atomic append preserves concurrent reads without creating a second load event.
+        with self._connect() as db:
+            db.execute("""UPDATE skill_load_events
+                SET payload_json = json_set(payload_json, '$.optional_resources_read', json_insert(
+                    COALESCE(json_extract(payload_json, '$.optional_resources_read'), '[]'), '$[#]', :path))
+                WHERE user_subject = :user_subject AND dedupe_key = :binding_id
+                    AND json_extract(payload_json, '$.status') = 'succeeded'
+                    AND json_extract(payload_json, '$.skill_id') = :skill_id
+                    AND json_extract(payload_json, '$.profile') = :profile
+                    AND json_extract(payload_json, '$.version') = :version
+                    AND NOT EXISTS (SELECT 1 FROM json_each(payload_json, '$.optional_resources_read')
+                                    WHERE value = :path)""", {
+                    "user_subject": binding["user_subject"], "binding_id": binding["binding_id"],
+                    "skill_id": binding["skill_id"], "profile": binding["profile"],
+                    "version": binding["version"], "path": path,
+                })
 
     def load_history(self, subject, limit=50):
         with self._connect() as db:

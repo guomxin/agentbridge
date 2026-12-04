@@ -293,6 +293,16 @@ class BusinessSkillsTests(unittest.TestCase):
                     self.assertEqual(execute.call_count, 2)
                     task_id = 'skill-source-task-0001'
                     self.store.attach('alice', task_id, loaded['binding_id'])
+                    history = self.store.load_history('alice')
+                    resource = {'action': 'resource', 'data': {'binding_id': binding, 'path': 'SKILL.md'}}
+                    for context in ({'binding': loaded['binding_id']}, {'binding': binding, 'task_id': task_id}):
+                        with self.subTest(resource_context=context):
+                            conflict = call('agentbridge_skill_authoring', resource, **context)
+                            self.assertTrue(conflict.get('isError'), conflict)
+                            self.assertIn('绑定不一致', str(conflict))
+                    matched = call('agentbridge_skill_authoring', resource, binding=binding)
+                    self.assertEqual(matched['structuredContent']['binding_id'], binding)
+                    self.assertEqual(self.store.load_history('alice'), history)
                     denied_source = call('database_execute', {'capability':'database.directory',
                         'arguments':{'entity':'users'}, 'source_id':'b'}, task_id=task_id)
                     self.assertTrue(denied_source.get('isError'), denied_source)
