@@ -199,15 +199,23 @@ class BusinessDraftWarningChainTests(unittest.TestCase):
 
     def test_concurrent_resumes_of_approved_warning_write_once(self):
         warning = self.warning()
-        self.approve_warning(warning)
+        authorization_id = self.approve_warning(warning)
+
         def commit(_adapter, _worker, plan, *, enter_commit_boundary):
             enter_commit_boundary()
             self.writes.append(plan)
             return {"workflow_submitted": True}
+
         with patch("agentbridge.core.write_catalog.submit_leave_request", side_effect=commit), ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: self.resume(warning["interaction"]["interactionId"]), range(2)))
-        self.assertTrue(all(result["status"] in {"succeeded", "already_resumed"} for result in results), results)
-        operations = [result.get("operation") if result["status"] == "already_resumed" else result for result in results]
-        self.assertTrue(all(operation["status"] == "succeeded" for operation in operations), operations)
-        self.assertEqual(len({operation["operationId"] for operation in operations}), 1)
+
+        authorization = self.service.write_authorizations.get(authorization_id)
+        self.assertEqual(authorization["state"], "consumed")
+        operation_id = authorization["commit_operation_id"]
+        for result in results:
+            operation = result["operation"] if result["status"] == "already_resumed" else result
+            self.assertEqual(operation["operationId"], operation_id)
+            self.assertIn(operation["status"], {"running", "succeeded"})
+
+        self.assertEqual(self.service.operations.get(operation_id)["status"], "succeeded")
         self.assertEqual(len(self.writes), 1)
