@@ -31,8 +31,7 @@ def record_pending_phase(tasks, *, context, authorization, phase, reason=None):
     if phase not in PENDING_PHASES or not context.task_id or not context.spec.name.startswith("oa."):
         return
     try:
-        with tasks._connect() as connection:
-            connection.execute("PRAGMA busy_timeout=20")
+        with tasks._connect(timeout=0.02) as connection:
             connection.execute("BEGIN IMMEDIATE")
             task = connection.execute("SELECT task_id,status FROM agent_tasks WHERE task_id=? AND user_subject=?",
                 (context.task_id, context.user_subject)).fetchone()

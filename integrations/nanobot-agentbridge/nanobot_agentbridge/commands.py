@@ -9,8 +9,32 @@ import time
 from uuid import UUID
 
 from aiohttp import web
+from agentbridge.core.prepare_diagnostics import is_prepare_error_code
 
 from .session_pool import open_host_session
+
+
+class UnknownCommand(Exception):
+    def __init__(self, stage, code):
+        super().__init__(code)
+        self.stage = stage
+        self.code = code
+
+
+def coordinator_failure(reply, default_stage):
+    # The subprocess pipe is private, but arbitrary stdout must never enter the ledger.
+    stage = reply.get("stage")
+    if stage not in ("prepare", "binding", "recovery", "coordinator"):
+        stage = default_stage
+    code = reply.get("errorCode")
+    if not isinstance(code, str) or not (is_prepare_error_code(code) or code in {
+        "MCP_TOOL_ERROR", "MCP_TRANSPORT_ERROR",
+        "RECEIPT_MISMATCH", "TERMINAL_RECEIPT_MISMATCH", "COMMAND_NOT_PENDING", "CAPABILITY_NOT_GOVERNED",
+        "SCOPE_MISMATCH", "COMMAND_NOT_FOUND", "COMMAND_NOT_WAITING", "INTERACTION_MISMATCH",
+        "BINDING_REJECTED", "COORDINATOR_ERROR", "TIMEOUT",
+    }):
+        code = "COORDINATOR_UNKNOWN"
+    return UnknownCommand(stage, code)
 
 
 class CommandQueue:
@@ -22,6 +46,9 @@ class CommandQueue:
         with sqlite3.connect(self.path) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS commands (command TEXT PRIMARY KEY, subject TEXT NOT NULL,
                 endpoint TEXT NOT NULL, session TEXT NOT NULL, task TEXT NOT NULL, phase TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS command_errors (
+                command TEXT PRIMARY KEY, stage TEXT NOT NULL, code TEXT NOT NULL,
+                recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
 
     async def accept(self, record, body, *, verified_session=None):
         task, command = body["taskId"], body["commandKey"]
@@ -154,6 +181,7 @@ class CommandQueue:
 
     async def execute(self, request):
         command = request["commandKey"]
+        diagnostic = None
         try:
             with sqlite3.connect(self.path) as db:
                 db.execute(
@@ -166,9 +194,19 @@ class CommandQueue:
                 # A live command may keep watching its own recorded card until central expires it.
                 # The sidecar refuses recovery without a waiting journal row and never repeats prepare.
                 request = {**request, "recoveryOnly": True}
+        except UnknownCommand as exc:
+            diagnostic = (exc.stage, exc.code)
+        except TimeoutError:
+            diagnostic = ("coordinator", "TIMEOUT")
+        except OSError:
+            diagnostic = ("coordinator", "COORDINATOR_IO_ERROR")
         except Exception:
-            phase = "unknown"
+            diagnostic = ("coordinator", "COORDINATOR_ERROR")
         with sqlite3.connect(self.path) as db:
+            if diagnostic is not None:
+                phase = "unknown"
+                db.execute("INSERT OR IGNORE INTO command_errors(command,stage,code) VALUES(?,?,?)",
+                           (command, *diagnostic))
             db.execute(
                 "UPDATE commands SET phase=? WHERE command=?",
                 (phase, command),
@@ -187,9 +225,23 @@ class CommandQueue:
             if proc.returncode is None:
                 proc.kill()
             await proc.wait()
-        outcome = json.loads(result).get("outcome") if proc.returncode == 0 else None
-        return {"verified": "done", "prepared": "done", "closed": "done", "waiting": "waiting",
-                "failed": "failed", "canceled": "canceled", "expired": "expired"}.get(outcome, "unknown")
+        stage = "recovery" if request.get("recoveryOnly") else "coordinator"
+        if proc.returncode != 0:
+            raise UnknownCommand(stage, "COORDINATOR_EXIT")
+        try:
+            reply = json.loads(result)
+        except ValueError:
+            raise UnknownCommand(stage, "INVALID_COORDINATOR_REPLY") from None
+        if not isinstance(reply, dict) or not isinstance(reply.get("outcome"), str):
+            raise UnknownCommand(stage, "INVALID_COORDINATOR_REPLY")
+        outcome = reply["outcome"]
+        if outcome == "busy":
+            raise UnknownCommand(stage, "COORDINATOR_BUSY")
+        phase = {"verified": "done", "prepared": "done", "closed": "done", "waiting": "waiting",
+                 "failed": "failed", "canceled": "canceled", "expired": "expired"}.get(outcome)
+        if phase is None:
+            raise coordinator_failure(reply, stage)
+        return phase
 
     async def close(self):
         for job in self.jobs.values():

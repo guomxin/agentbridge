@@ -13,12 +13,14 @@ import re
 import sqlite3
 import stat
 import sys
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from .bound_skill import check_skill, pin_run
 from .bound_commands import PREPARE, QUERY, command_snapshot, finish_query, query_result
 from .host_profile import CoordinatorImplementation
 from .identity import IdentityConfig, IdentityRegistry
+from .mcp_client import is_transient_transport_error
 from .runtime_collector import ReferenceHostRuntimeCollector
 from .recovery_policy import interaction_resume_allowed
 from .state import ReferenceHostState
@@ -30,6 +32,20 @@ IMPLEMENTATION = CoordinatorImplementation(
 
 
 PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.15", ("web_private", "telegram_private"))
+
+
+class UnknownCommand(NamedTuple):
+    stage: str
+    code: str
+
+
+def prepare_error_code(result):
+    code = result.private_meta.get("io.agentbridge/prepare-error-code")
+    # This private field comes from the authenticated Central tool. The host also
+    # checks its installed catalog before persistence; error text is never used.
+    if isinstance(code, str) and re.fullmatch(r"(?:SQLITE|ACTION|BATCH|CENTRAL|PREPARE)_[A-Z0-9_]{1,64}", code):
+        return code
+    return "MCP_TOOL_ERROR"
 
 
 class PersonalIdentity(IdentityConfig):
@@ -526,7 +542,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                 )
                 or (not req.get("recoveryOnly") and scope[2] != digest)
             ):
-                return "unknown"
+                return UnknownCommand("binding", "SCOPE_MISMATCH")
         with journal:
             if (
                 req.get("recoveryOnly")
@@ -535,7 +551,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     (run_id, req["endpoint"], task["taskId"]),
                 ).fetchone()
             ):
-                return "unknown"
+                return UnknownCommand("recovery", "COMMAND_NOT_FOUND")
             started = journal.execute(
                 "INSERT OR IGNORE INTO coordinated(run,endpoint,central_task,phase) VALUES(?,?,?,'starting')",
                 (run_id, req["endpoint"], task["taskId"]),
@@ -567,7 +583,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                 if original.get("state") != "pending":
                     if req["commandKind"] == QUERY and await finish_query(driver, local_id, central_task, original):
                         return "verified" if central_task["status"] == "succeeded" else central_task["status"]
-                    return "unknown"
+                    return UnknownCommand("prepare", "COMMAND_NOT_PENDING")
                 lease = await driver.renew_coordinator_lease(local_id)
                 result = await driver.call_for_task(
                     local_id,
@@ -582,21 +598,23 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     recovery_class="unsafe",
                 )
                 data = result.structured
-                if not result.is_error and data.get("status") in {"failed", "canceled", "expired"}:
+                if result.is_error:
+                    return UnknownCommand("prepare", prepare_error_code(result))
+                if data.get("status") in {"failed", "canceled", "expired"}:
                     terminal, original = await command_snapshot(driver, local_id)
                     if terminal.get("status") in {"failed", "canceled", "expired"}:
                         state.finish_task(local_id, status="canceled" if terminal["status"] == "expired" else terminal["status"])
                         with journal:
                             journal.execute("UPDATE coordinated SET phase=? WHERE run=?", (terminal["status"], run_id))
                         return terminal["status"]
-                    return "unknown"
-                if (result.is_error or data.get("commandKind") != req["commandKind"]
+                    return UnknownCommand("prepare", "TERMINAL_RECEIPT_MISMATCH")
+                if (data.get("commandKind") != req["commandKind"]
                         or data.get("capability") != req["commandCapability"]):
-                    return "unknown"
+                    return UnknownCommand("prepare", "RECEIPT_MISMATCH")
                 if req["commandKind"] == PREPARE:
                     contract = next((d for d in governed.values() if d["prepareCapability"] == req["commandCapability"]), None)
                     if not contract:
-                        return "unknown"
+                        return UnknownCommand("prepare", "CAPABILITY_NOT_GOVERNED")
                     req["expectedCommit"] = contract["commitCapability"]
                     with journal:
                         journal.execute("UPDATE write_scope SET expected_commit=? WHERE run=?", (req["expectedCommit"], run_id))
@@ -617,14 +635,14 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                 (run_id, req["endpoint"], task["taskId"]),
             ).fetchone()
             if not row or not row[0]:
-                return "unknown"
+                return UnknownCommand("recovery", "COMMAND_NOT_FOUND")
             local_id = row[0]
             if command:
                 central_task, original = await command_snapshot(driver, local_id)
                 if req["commandKind"] == QUERY and await finish_query(driver, local_id, central_task, original):
                     return "verified" if central_task["status"] == "succeeded" else central_task["status"]
                 if row[1] != "waiting":
-                    return "unknown"
+                    return UnknownCommand("recovery", "COMMAND_NOT_WAITING")
                 local_interaction = state.get_task(local_id).get("active_interaction_id")
                 central_interaction = central_task.get("currentInteractionId")
                 if central_interaction != local_interaction:
@@ -634,19 +652,19 @@ async def run_locked(req, implementation=IMPLEMENTATION):
                     if not local_interaction or journal.execute(
                         "SELECT 1 FROM resumes WHERE interaction=?", (local_interaction,)
                     ).fetchone():
-                        return "unknown"
+                        return UnknownCommand("recovery", "INTERACTION_MISMATCH")
                     local_card = await driver.get_interaction(local_id, local_interaction)
                     if (
                         local_card.get("type") != "business_input"
                         or local_card.get("taskId") != task["taskId"]
                         or (local_card.get("resume") or {}).get("allowed") is not True
                     ):
-                        return "unknown"
+                        return UnknownCommand("recovery", "INTERACTION_MISMATCH")
                 if req["commandKind"] == PREPARE and not any(
                     d["prepareCapability"] == req["commandCapability"] and d["commitCapability"] == scope[1]
                     for d in governed.values()
                 ):
-                    return "unknown"
+                    return UnknownCommand("recovery", "CAPABILITY_NOT_GOVERNED")
                 req["expectedCommit"] = scope[1]
             elif row[1] != "waiting":
                 return row[1] if row[1] in {"verified", "no_effect"} else "unknown"
@@ -698,7 +716,7 @@ async def run_locked(req, implementation=IMPLEMENTATION):
         row = journal.execute("SELECT phase FROM coordinated WHERE run=?", (run_id,)).fetchone()
         if owns_run and row and row[0] == "waiting":
             return "waiting"
-        return "unknown"
+        return UnknownCommand("coordinator", "TIMEOUT")
     finally:
         if owns_run:
             await collector.wait_initial(timeout=2.0)
@@ -740,9 +758,18 @@ def main():
         if len(data) > 65536:
             raise ValueError
         outcome = asyncio.run(run(json.loads(data), implementation))
-    except Exception:
-        outcome = "unknown"
-    print(json.dumps({"outcome": outcome}), flush=True)
+    except Exception as exc:
+        if is_transient_transport_error(exc):
+            code = "MCP_TRANSPORT_ERROR"
+        elif isinstance(exc, PermissionError):
+            code = "BINDING_REJECTED"
+        else:
+            code = "COORDINATOR_ERROR"
+        outcome = UnknownCommand("coordinator", code)
+    response = {"outcome": outcome}
+    if isinstance(outcome, UnknownCommand):
+        response = {"outcome": "unknown", "stage": outcome.stage, "errorCode": outcome.code}
+    print(json.dumps(response), flush=True)
 
 
 if __name__ == "__main__":

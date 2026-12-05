@@ -1,5 +1,7 @@
 """Use the trusted command receipt, its original endpoint and authoritative read operation."""
 import asyncio
+import io
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -226,6 +228,59 @@ def test_each_new_observer_watches_existing_card_without_replaying_fixed_command
     assert q.observe.await_args_list[1].args[0]["recoveryOnly"] is True
     with sqlite3.connect(q.path) as db:
         assert db.execute("SELECT phase FROM commands").fetchone()[0]=="done"
+
+
+def test_pipe_preserves_plan_rejection_and_only_encodes_private_unknown(monkeypatch, capsys):
+    from reference_host import bound_coordinator as sidecar
+    admission = {"code": "PLAN_REQUIRED", "outcome": "rejected"}
+    monkeypatch.setattr(sys, "argv", ["coordinator"])
+    monkeypatch.setattr(sidecar.os, "umask", lambda _: None)
+    for result, expected in ((admission, {"outcome": admission}),
+                             (sidecar.UnknownCommand("prepare", "SQLITE_BUSY"),
+                              {"outcome": "unknown", "stage": "prepare", "errorCode": "SQLITE_BUSY"})):
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"{}")))
+        monkeypatch.setattr(sidecar, "run", AsyncMock(return_value=result))
+        sidecar.main()
+        assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_original_unknown_diagnostic_survives_reopen_and_recovery(queue_type, tmp_path, monkeypatch):
+    from reference_host.bound_coordinator import prepare_error_code
+    host = SimpleNamespace(state=tmp_path, coordinator="test-sidecar", worker_environment=lambda _: {})
+    with sqlite3.connect(tmp_path / "prepare-commands.sqlite3") as db:
+        db.execute("CREATE TABLE commands(command TEXT PRIMARY KEY,subject,endpoint,session,task,phase)")
+        db.execute("INSERT INTO commands VALUES('cmd','person','ep','web','task','queued')")
+    q = queue_type(host)
+    private = "sensitive-test-value"
+    good = reply({}, error=True)
+    good.private_meta["io.agentbridge/prepare-error-code"] = "SQLITE_BUSY"
+    assert prepare_error_code(good) == "SQLITE_BUSY"
+    good.private_meta["io.agentbridge/prepare-error-code"] = private
+    assert prepare_error_code(good) == "MCP_TOOL_ERROR"
+    proc = SimpleNamespace(returncode=0, wait=AsyncMock(), communicate=AsyncMock())
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    work = {"commandKey": "cmd", "userDir": str(tmp_path)}
+    for stage, code, recovery in (("prepare", "SQLITE_BUSY", False), (private, private, True)):
+        proc.communicate.return_value = (json.dumps({"outcome": "unknown", "stage": stage, "errorCode": code,
+                                                     "message": private}).encode(), b"")
+        asyncio.run(q.execute({**work, "recoveryOnly": recovery}))
+        with sqlite3.connect(q.path) as db:
+            saved = db.execute("SELECT phase,stage,code,recorded_at FROM commands JOIN command_errors USING(command)").fetchone()
+            assert saved[:3] == ("unknown", "prepare", "SQLITE_BUSY") and saved[3].endswith("Z")
+            assert private not in str(list(db.iterdump()))
+        q = queue_type(host)
+    with sqlite3.connect(q.path) as db:
+        db.execute("INSERT INTO commands VALUES('another','person','ep','web','task2','queued')")
+    proc.communicate.return_value = (json.dumps({"outcome": "unknown", "stage": private, "message": private,
+                                                 "errorCode": "ACTION_UNRECOGNIZED_SYNTHETIC_VALUE"}).encode(), b"")
+    asyncio.run(q.execute({**work, "commandKey": "another", "recoveryOnly": True}))
+    with sqlite3.connect(q.path) as db:
+        assert db.execute("SELECT stage,code FROM command_errors WHERE command='another'").fetchone() == (
+            "recovery", "COORDINATOR_UNKNOWN")
+        dump = str(list(db.iterdump()))
+        assert private not in dump and "ACTION_UNRECOGNIZED_SYNTHETIC_VALUE" not in dump
+    assert launch.await_count == 3
 
 
 def test_restart_discovers_only_previously_authenticated_query_card(tmp_path, queue_type):

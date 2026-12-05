@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from agentbridge.core import pi_resume_observation, resume_observation
+from agentbridge.core.prepare_diagnostics import PREPARE_ERROR_META, prepare_exception_code
 from agentbridge.workspace.telegram_pair_migration import PROTOCOL_META
 from agentbridge.core.endpoint_instances import PRIVATE_BOT_HOSTS
 from agentbridge.core.skill_contracts import SkillAuthoringData
@@ -6212,12 +6213,20 @@ def create_central_mcp_server(
         version = runtime_context.get("coordinatorLeaseVersion")
         if _request_task_id(ctx) != task_id or version is None or not str(version).isdigit() or int(version) < 1:
             raise HostContractError("prepare command requires the exact task and coordinator lease version")
-        _host_context, registration = await _require_registered_host_call(ctx, service=service, identity=identity,
-            task_id=task_id, require_coordinator_lease=True)
-        response = await asyncio.to_thread(service.prepare_host_task, user_subject=identity["user_subject"],
-            task_id=task_id, command_key=command_key, session_key=session_key, endpoint_key=endpoint_key,
-            registration=registration, runtime_context=runtime_context)
-        return package_interaction_result(response)
+        try:
+            _host_context, registration = await _require_registered_host_call(ctx, service=service, identity=identity,
+                task_id=task_id, require_coordinator_lease=True)
+            response = await asyncio.to_thread(service.prepare_host_task, user_subject=identity["user_subject"],
+                task_id=task_id, command_key=command_key, session_key=session_key, endpoint_key=endpoint_key,
+                registration=registration, runtime_context=runtime_context)
+            return package_interaction_result(response)
+        except Exception as exc:
+            code = prepare_exception_code(exc)
+            # This tool accepts caller strings. Log only canonical task IDs and catalogued codes.
+            diagnostic_task = task_id if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", task_id) else "-"
+            _LOGGER.warning("Host task prepare failed task=%s code=%s", diagnostic_task, code)
+            return CallToolResult(isError=True, content=[TextContent(type="text", text="Host task prepare failed")],
+                                  structuredContent={}, _meta={PREPARE_ERROR_META: code})
 
     @mcp.tool(
         name="agentbridge_host_timeline_append",

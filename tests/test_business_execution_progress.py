@@ -44,6 +44,27 @@ def test_real_progress_is_owned_bounded_content_free_and_never_consumes_a_decisi
     assert pending_progress(fixture.service.tasks, user_subject="someone-else", task_id=case["task_id"]) is None
 
 
+def test_progress_lock_timeout_is_scoped_to_its_pooled_checkout(fixture, monkeypatch):
+    monkeypatch.setenv("AGENTBRIDGE_SQLITE_POOL", "1")
+    _, authorization, _, context = running(fixture)
+    tasks = fixture.service.tasks
+    append_event = tasks._append_event
+    observed = []
+
+    def observe_timeout(connection, **event):
+        observed.append((connection, connection.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return append_event(connection, **event)
+
+    with patch.object(tasks, "_append_event", side_effect=observe_timeout):
+        record_pending_phase(tasks, context=context, authorization=authorization, phase="verifying_result")
+
+    [(progress_connection, progress_timeout)] = observed
+    assert progress_timeout == 20
+    with fixture.service.runtime_governance._connect() as reused_connection:
+        assert reused_connection is progress_connection
+        assert reused_connection.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
+
+
 def test_progress_uses_actual_running_operation_and_terminal_result_wins_even_before_host_link(fixture):
     case, authorization, operation, context = running(fixture)
     for phase in ["waiting_business_page", "final_revalidation", "submission_scheduled", "verifying_result", "request_observed", "verification_completed"]:

@@ -105,6 +105,31 @@ class HostPrepareControlTests(unittest.TestCase):
 
 
 class HostPrepareMcpTests(unittest.TestCase):
+    def test_prepare_error_code_survives_mcp_without_exception_text(self):
+        from agentbridge.core.actionable_results import ActionableResultError
+        from tests.test_central_mcp import CentralMcpFixture, CentralMcpTests
+        task = "ee4aa144-7b03-4610-ac34-a106d41f12c3"
+        private = "synthetic-private-value"
+        locked = sqlite3.OperationalError(private)
+        locked.sqlite_errorname, locked.sqlite_errorcode = "SQLITE_BUSY_SNAPSHOT", sqlite3.SQLITE_BUSY_SNAPSHOT
+        with CentralMcpFixture() as (service, _store, token, client):
+            for exc, code in ((locked, "SQLITE_BUSY_SNAPSHOT"),
+                              (ActionableResultError("ACTION_IDENTITY_CHANGED", private), "ACTION_IDENTITY_CHANGED"),
+                              (RuntimeError(private), "CENTRAL_PREPARE_ERROR")):
+                service.prepare_host_task.side_effect = exc
+                with self.assertLogs("uvicorn.error", "WARNING") as captured:
+                    response = CentralMcpTests._request(client, "tools/call", request_id=7011, token=token,
+                        params={"name": "agentbridge_host_task_prepare", "arguments": {"task_id": task,
+                            "command_key": "command-one", "session_key": "workspace-session", "endpoint_key": "workspace:account-one"},
+                            "_meta": {"io.agentbridge/host-context": {"version": "1", "agentHost": "openclaw",
+                                "hostInstanceId": "openclaw-gateway", "hostVersion": "0.4.65"},
+                                "io.agentbridge/task": {"taskId": task, "coordinatorLeaseVersion": "1"}}})
+                result = response.json()["result"]
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["_meta"]["io.agentbridge/prepare-error-code"], code)
+                self.assertIn(f"task={task} code={code}", str(captured.output))
+                self.assertNotIn(private, str(captured.output) + response.text)
+
     def test_private_prepare_requires_matching_task_and_fenced_lease_metadata(self):
         from tests.test_central_mcp import CentralMcpFixture, CentralMcpTests
         with CentralMcpFixture() as (service, _store, token, client):
