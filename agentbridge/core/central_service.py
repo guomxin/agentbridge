@@ -1700,12 +1700,15 @@ class CentralCapabilityService:
         record: dict,
         interaction: dict,
     ) -> None:
-        trace = self.runtime_governance.trace_for_task(
+        governance = getattr(self, "runtime_governance", None)
+        if governance is None:
+            return
+        trace = governance.trace_for_task(
             task_id,
             user_subject=user_subject,
         )
         if trace is not None:
-            self.runtime_governance.observe_interaction(
+            governance.observe_interaction(
                 trace_id=trace["trace_id"],
                 interaction_id=str(interaction["interactionId"]),
                 interaction_type=str(interaction.get("type") or "unknown"),
@@ -1739,7 +1742,8 @@ class CentralCapabilityService:
                 "failed",
                 "superseded",
             }:
-                self._observe_task_interaction_trace(
+                CentralCapabilityService._observe_task_interaction_trace(
+                    self,
                     task_id=task_id,
                     user_subject=user_subject,
                     record=record,
@@ -3152,7 +3156,8 @@ class CentralCapabilityService:
                 interaction=interaction,
             )
             linked_interactions.append(interaction_id)
-            self._observe_task_interaction_trace(
+            CentralCapabilityService._observe_task_interaction_trace(
+                self,
                 task_id=task_id,
                 user_subject=user_subject,
                 record=record,
@@ -3292,7 +3297,8 @@ class CentralCapabilityService:
                             interaction_record=record,
                             interaction=interaction,
                         )
-                        self._observe_task_interaction_trace(
+                        CentralCapabilityService._observe_task_interaction_trace(
+                            self,
                             task_id=task_id,
                             user_subject=user_subject,
                             record=record,
