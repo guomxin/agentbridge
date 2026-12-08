@@ -1871,6 +1871,66 @@ class CentralCapabilityServiceTests(unittest.TestCase):
             self.assertEqual(response["error"]["code"], "INTERACTION_FAILED")
             self.assertEqual(response["nextAction"]["type"], "start_again")
 
+    def test_get_interaction_closes_linked_task_trace_on_terminal_failure(self):
+        with TemporaryDirectory() as tmp:
+            service = self._service(tmp, FakeWorker())
+            endpoint, _ = service.tasks.ensure_endpoint(
+                user_subject="user-a",
+                agent_host="openclaw",
+                token_id="fixture-token",
+                client_type="web",
+                external_subject="ext-a",
+                endpoint_key="workspace:ext-a",
+                conversation_ref="conv-a",
+            )
+            task, _ = service.tasks.ensure_task(
+                user_subject="user-a",
+                agent_host="openclaw",
+                host_task_key="host-task-oa-login-fail",
+                origin_endpoint_id=endpoint["endpoint_id"],
+                active_conversation_ref="conv-a",
+                title="查询 OA 待办",
+            )
+            trace, _ = service.runtime_governance.ensure_trace(
+                user_subject="user-a",
+                task_id=task["task_id"],
+                host_type="openclaw",
+                request_kind="interaction",
+                system_id="oa",
+            )
+            started = service.start_login(
+                user_subject="user-a",
+                expected_principal_ref="Alice",
+                card_base_url="http://127.0.0.1:8780",
+                task_id=task["task_id"],
+            )
+            interaction_id = started["interaction"]["interactionId"]
+            service.runtime_governance.observe_interaction(
+                trace_id=trace["trace_id"],
+                interaction_id=interaction_id,
+                interaction_type="credential",
+                state="pending",
+                system_id="oa",
+            )
+            challenge_id = started["challenge"]["challengeId"]
+            csrf = service.challenges.issue_csrf(challenge_id)
+            service.challenges.claim(challenge_id, csrf_token=csrf, csrf_cookie=csrf)
+            service.challenges.fail(
+                challenge_id,
+                code="AUTHENTICATION_REJECTED",
+                message="OA rejected the login.",
+            )
+
+            observed = service.get_interaction(
+                user_subject="user-a",
+                interaction_id=interaction_id,
+            )
+
+            self.assertEqual(observed["interaction"]["state"], "failed")
+            closed_trace = service.runtime_governance.get_trace(trace["trace_id"])
+            self.assertEqual(closed_trace["status"], "failed")
+            self.assertIsNotNone(closed_trace["finished_at"])
+
     def test_start_login_creates_card_only_after_live_probe_reports_expired(self):
         with TemporaryDirectory() as tmp:
             worker = FakeWorker()

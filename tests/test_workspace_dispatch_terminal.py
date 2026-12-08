@@ -199,3 +199,15 @@ def test_binding_loss_during_observation_preserves_unknown_business_outcome(work
     assert app.store.get_host_dispatch(dispatch["dispatch_id"])["state"] == "result_unknown"
     event = app.store.list_host_dispatch_events(dispatch["dispatch_id"])[-1]["payload"]
     assert event["text"] == TEXT["result_unknown"] and event["safeToRetry"] is False
+    trace = app.service.runtime_governance.trace_for_request(
+        f"workspace:{dispatch['idempotency_key']}",
+        user_subject=account["user_subject"],
+    )
+    assert trace is not None
+    assert trace["status"] == "unknown"
+    assert trace["finished_at"] is not None
+    detail = app.service.runtime_governance.trace_detail(trace["trace_id"])
+    assert any(
+        span["stage"] == "workspace.host.terminal" and span["status"] == "unknown"
+        for span in detail["spans"]
+    )

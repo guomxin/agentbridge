@@ -236,6 +236,11 @@ _UNSUPPORTED_AUTH_SELECTORS = (
     'input[placeholder*="验证码"]',
 )
 
+_LOGIN_ERROR_SELECTORS = (
+    '#login_error',
+    '#phone_error',
+)
+
 _WORKFLOW_LIST_CAPABILITIES = {
     "oa.workflow.pending.list": "pending",
     "oa.workflow.sent.list": "sent",
@@ -819,30 +824,73 @@ class SeeyonCentralAdapter:
             )
         username_locator.fill(username)
         password_locator.fill(password)
-        submit_locator = _find_visible([login_frame], _SUBMIT_SELECTORS)
-        if submit_locator is not None:
-            submit_locator.click()
-        else:
-            password_locator.press("Enter")
+
+        dialogs: list[str] = []
+
+        def _on_dialog(dialog) -> None:
+            try:
+                dialogs.append(str(getattr(dialog, "message", "") or "").strip()[:200])
+            finally:
+                dismiss = getattr(dialog, "dismiss", None)
+                if callable(dismiss):
+                    try:
+                        dismiss()
+                    except Exception:
+                        pass
+
+        attach_dialog = getattr(page, "on", None)
+        detach_dialog = getattr(page, "remove_listener", None)
+        if callable(attach_dialog):
+            attach_dialog("dialog", _on_dialog)
 
         deadline = time.monotonic() + max(timeout_seconds, 1)
-        while time.monotonic() < deadline:
-            try:
-                templates = self.list_templates(worker)
-            except (SeeyonLoginRequired, SeeyonSessionCheckUnavailable):
+        try:
+            submit_locator = _find_visible([login_frame], _SUBMIT_SELECTORS)
+            if submit_locator is not None:
+                submit_locator.click()
+            else:
+                password_locator.press("Enter")
+
+            while time.monotonic() < deadline:
+                try:
+                    templates = self.list_templates(worker)
+                except SeeyonLoginRequired:
+                    frames = list(getattr(page, "frames", []) or [page])
+                    if _has_visible_any(frames, _UNSUPPORTED_AUTH_SELECTORS):
+                        raise SeeyonUnsupportedAuthMethod(
+                            "The OA login page requires a verification challenge not supported by this card."
+                        )
+                    if dialogs or _visible_login_error_text(frames):
+                        raise SeeyonAuthenticationRejected(
+                            "The OA login was rejected by the downstream login page."
+                        )
+                    time.sleep(0.25)
+                    continue
+                except SeeyonSessionCheckUnavailable:
+                    frames = list(getattr(page, "frames", []) or [page])
+                    if _has_visible_any(frames, _UNSUPPORTED_AUTH_SELECTORS):
+                        raise SeeyonUnsupportedAuthMethod(
+                            "The OA login page requires a verification challenge not supported by this card."
+                        )
+                    time.sleep(0.25)
+                    continue
+                observed_principal = _principal_from_title(worker.page_title)
+                if observed_principal:
+                    return {
+                        "templates": templates,
+                        "observed_principal_ref": observed_principal,
+                        "page_url": worker.page_url,
+                    }
                 time.sleep(0.25)
-                continue
-            observed_principal = _principal_from_title(worker.page_title)
-            if observed_principal:
-                return {
-                    "templates": templates,
-                    "observed_principal_ref": observed_principal,
-                    "page_url": worker.page_url,
-                }
-            time.sleep(0.25)
-        raise SeeyonAuthenticationRejected(
-            "The OA login was not accepted before the authentication challenge expired."
-        )
+            raise SeeyonAuthenticationRejected(
+                "The OA login was not accepted before the authentication challenge expired."
+            )
+        finally:
+            if callable(detach_dialog):
+                try:
+                    detach_dialog("dialog", _on_dialog)
+                except Exception:
+                    pass
 
     def list_templates(self, worker) -> dict:
         scope = self._scope_for(worker)
@@ -2017,6 +2065,28 @@ def _looks_like_login_html(value: str) -> bool:
     return detector.has_username and detector.has_password
 
 
+_META_REFRESH_URL_PATTERN = re.compile(
+    r"(?:^|;)\s*url\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s;]+))",
+    re.IGNORECASE,
+)
+
+
+def _resolve_same_origin_url(base_url: str, target: str, origin: str) -> str | None:
+    if not target or "\\" in target or any(ord(char) < 32 for char in target):
+        return None
+    parsed = urlparse(target)
+    if (parsed.scheme or target.startswith("//")) and not parsed.netloc:
+        return None
+    resolved = urljoin(base_url, target)
+    resolved_parsed = urlparse(resolved)
+    if (
+        resolved_parsed.username is not None
+        or f"{resolved_parsed.scheme}://{resolved_parsed.netloc.lower()}" != origin
+    ):
+        return None
+    return resolved
+
+
 def _confirmed_home_login(response: dict, origin: str, status: int) -> str | None:
     try:
         response_url = str(response.get("url") or "")
@@ -2024,13 +2094,10 @@ def _confirmed_home_login(response: dict, origin: str, status: int) -> str | Non
         if page.username is not None or f"{page.scheme}://{page.netloc.lower()}" != origin:
             return None
         if status in _REDIRECT_STATUSES:
-            location = str(response.get("location") or "")
-            if not location or "\\" in location or any(ord(char) < 32 for char in location):
-                return None
-            redirect = urlparse(location)
-            if (redirect.scheme or location.startswith("//")) and not redirect.netloc:
-                return None
-            if _is_oa_login_endpoint(urljoin(response_url, location), origin):
+            resolved = _resolve_same_origin_url(
+                response_url, str(response.get("location") or ""), origin
+            )
+            if resolved and _is_oa_login_endpoint(resolved, origin):
                 return "oa_login_redirect"
         media_type = str(response.get("content_type") or "").split(";", 1)[0].strip().lower()
         if 200 <= status < 300 and media_type == "text/html":
@@ -2040,6 +2107,8 @@ def _confirmed_home_login(response: dict, origin: str, status: int) -> str | Non
                 detector.feed(body[:262_144].decode("utf-8", errors="replace"))
                 if detector.found:
                     return "oa_login_form"
+                if detector.meta_refresh_found:
+                    return "oa_login_meta_refresh"
     except (AssertionError, ValueError):
         # A malformed Location or HTML is not evidence of expiry.
         return None
@@ -2050,14 +2119,22 @@ def _is_oa_login_endpoint(url: str, origin: str) -> bool:
     target = urlparse(url)
     if target.username is not None or f"{target.scheme}://{target.netloc.lower()}" != origin:
         return False
-    methods = parse_qs(target.query, keep_blank_values=True).get("method", [])
+    query = parse_qs(target.query, keep_blank_values=True)
+    methods = query.get("method", [])
     if target.path == "/seeyon/login.do":
         return methods in ([], ["login"])
-    return target.path == "/seeyon/main.do" and methods == ["login"]
+    if target.path == "/seeyon/index.jsp":
+        return True
+    if target.path == "/seeyon/main.do":
+        if methods in (["login"], ["index"]):
+            return True
+        if methods == ["main"] and query.get("loginPortal", []) == ["1"]:
+            return True
+    return False
 
 
 class _OALoginFormDetector(HTMLParser):
-    """Require the OA login fields in the same form, rather than generic inputs."""
+    """Require the OA login fields in the same form or an OA login meta refresh."""
 
     def __init__(self, page_url: str, origin: str) -> None:
         super().__init__()
@@ -2066,12 +2143,17 @@ class _OALoginFormDetector(HTMLParser):
         self._form: tuple[bool, bool] | None = None
         self._inert_tags = 0
         self._found_form = False
+        self._found_meta_refresh = False
         self._in_title = False
         self._title: list[str] = []
 
     @property
     def found(self) -> bool:
         return self._found_form and not _principal_from_title("".join(self._title)[:512])
+
+    @property
+    def meta_refresh_found(self) -> bool:
+        return self._found_meta_refresh and not _principal_from_title("".join(self._title)[:512])
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"template", "noscript"}:
@@ -2081,6 +2163,18 @@ class _OALoginFormDetector(HTMLParser):
         values = dict(attrs)
         if tag == "title":
             self._in_title = True
+        elif tag == "meta":
+            if "hidden" in values or "inert" in values:
+                return
+            http_equiv = str(values.get("http-equiv") or "").strip().lower()
+            if http_equiv == "refresh":
+                content = str(values.get("content") or "")
+                match = _META_REFRESH_URL_PATTERN.search(content)
+                if match is not None:
+                    target = next((group for group in match.groups() if group is not None), "").strip()
+                    resolved = _resolve_same_origin_url(self._page_url, target, self._origin)
+                    if resolved and _is_oa_login_endpoint(resolved, self._origin):
+                        self._found_meta_refresh = True
         elif tag == "form":
             self._form = None
             if "hidden" in values or "inert" in values:
@@ -2187,3 +2281,40 @@ def _find_login_form(frames: list):
 
 def _has_visible(frame, selectors: tuple[str, ...]) -> bool:
     return _find_visible([frame], selectors) is not None
+
+
+def _has_visible_any(frames: list, selectors: tuple[str, ...]) -> bool:
+    for frame in frames:
+        try:
+            if _has_visible(frame, selectors):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _visible_login_error_text(frames: list) -> str | None:
+    for frame in frames:
+        for selector in _LOGIN_ERROR_SELECTORS:
+            try:
+                locator = frame.locator(selector)
+                count = locator.count()
+            except Exception:
+                continue
+            for index in range(count):
+                try:
+                    candidate = locator.nth(index)
+                    if not candidate.is_visible():
+                        continue
+                    if callable(getattr(candidate, "inner_text", None)):
+                        text = candidate.inner_text()
+                    elif callable(getattr(candidate, "text_content", None)):
+                        text = candidate.text_content()
+                    else:
+                        text = ""
+                    cleaned = str(text or "").strip()
+                    if cleaned:
+                        return cleaned[:200]
+                except Exception:
+                    continue
+    return None

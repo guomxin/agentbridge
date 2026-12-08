@@ -4,8 +4,12 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from agentbridge.adapters.seeyon_central import (
+    SeeyonAuthenticationRejected,
     SeeyonCentralAdapter,
+    SeeyonLoginRequired,
     SeeyonReadContractMismatch,
+    SeeyonSessionCheckUnavailable,
+    SeeyonUnsupportedAuthMethod,
     build_central_capability_registry,
 )
 
@@ -789,6 +793,273 @@ def _projection(affair_id, title, *, pending=False):
         "Name": "section",
         "Data": {"dataCount": 1, "pageNo": 1, "rows": [{"cells": cells}]},
     }
+
+
+class _FakeLocator:
+    def __init__(self, items=None):
+        self._items = list(items or [])
+
+    def count(self):
+        return len(self._items)
+
+    def nth(self, index):
+        return self._items[index]
+
+
+class _FakeElement:
+    def __init__(self, *, visible=True, text="", value=None):
+        self._visible = visible
+        self._text = text
+        self.filled = None
+        self.clicked = False
+        self.pressed = None
+
+    def is_visible(self):
+        return self._visible
+
+    def inner_text(self):
+        return self._text
+
+    def text_content(self):
+        return self._text
+
+    def fill(self, value):
+        self.filled = value
+
+    def click(self):
+        self.clicked = True
+
+    def press(self, key):
+        self.pressed = key
+
+
+class _FakeLoginFrame:
+    def __init__(self, elements):
+        self._elements = elements
+
+    def locator(self, selector):
+        return _FakeLocator(self._elements.get(selector, []))
+
+
+class _FakeDialog:
+    def __init__(self, message):
+        self.message = message
+        self.dismissed = False
+
+    def dismiss(self):
+        self.dismissed = True
+
+
+class _FakeAuthPage:
+    def __init__(self, frames, *, on_submit_action=None):
+        self.frames = frames
+        self._listeners = {}
+        self._on_submit_action = on_submit_action
+
+    def on(self, event, callback):
+        self._listeners.setdefault(event, []).append(callback)
+
+    def remove_listener(self, event, callback):
+        listeners = self._listeners.get(event, [])
+        if callback in listeners:
+            listeners.remove(callback)
+
+    def emit_dialog(self, message):
+        dialog = _FakeDialog(message)
+        for callback in list(self._listeners.get("dialog", [])):
+            callback(dialog)
+        return dialog
+
+
+class _FakeAuthWorker:
+    def __init__(self, *, home_responses=None, template_responses=None, page=None):
+        self._home_responses = list(home_responses or [])
+        self._template_responses = list(template_responses or [])
+        self.page = page
+        self.page_title = "致远OA"
+        self.page_url = BASE_URL
+        self.cleared = False
+
+    def clear_session_state(self):
+        self.cleared = True
+
+    def goto(self, url, timeout_seconds=30):
+        self.page_url = url
+
+    def request(self, method, url, timeout_seconds=30):
+        if self._template_responses:
+            next_item = self._template_responses.pop(0)
+            if isinstance(next_item, Exception):
+                raise next_item
+            return next_item
+        return {"status": 401, "url": url, "text": ""}
+
+    def request_bytes(self, method, url, timeout_seconds=5):
+        if self._home_responses:
+            return self._home_responses.pop(0)
+        return {"status": 200, "url": url, "content_type": "text/html", "body": b""}
+
+
+class SeeyonKeepaliveAndAuthenticateTests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = SeeyonCentralAdapter(base_url=BASE_URL)
+
+    def test_keepalive_confirms_login_on_oa_meta_refresh(self):
+        for target in (
+            "/seeyon/main.do?method=index",
+            "/seeyon/main.do?method=main&loginPortal=1&portalId=-7779029842361826066",
+            "/seeyon/index.jsp",
+        ):
+            with self.subTest(target=target):
+                html = (
+                    f'<!DOCTYPE html><html><head>'
+                    f'<meta http-equiv="Refresh" content="0;url={target}">'
+                    f'</head></html>'
+                ).encode("utf-8")
+                worker = _FakeAuthWorker(
+                    template_responses=[{"status": 401, "url": self.adapter.template_center_url, "text": ""}],
+                    home_responses=[{
+                        "status": 200,
+                        "url": BASE_URL,
+                        "content_type": "text/html;charset=UTF-8",
+                        "body": html,
+                    }],
+                )
+                with self.assertRaises(SeeyonLoginRequired) as ctx:
+                    self.adapter.keepalive_session(worker)
+                self.assertIn("oa_login_meta_refresh", str(ctx.exception))
+
+    def test_keepalive_rejects_untrusted_or_inconclusive_meta_refresh(self):
+        cases = [
+            b'<meta http-equiv="Refresh" content="0;url=http://evil.example/seeyon/main.do?method=index">',
+            b'<meta http-equiv="Refresh" content="0;url=\\\\evil\\seeyon\\index.jsp">',
+            b'<meta http-equiv="Refresh" content="0;url=/seeyon/other.do?method=index">',
+            b'<noscript><meta http-equiv="Refresh" content="0;url=/seeyon/main.do?method=index"></noscript>',
+            b'<title>OA, Alice, \xe6\x82\xa8\xe5\xa5\xbd</title><meta http-equiv="Refresh" content="0;url=/seeyon/main.do?method=index">',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                worker = _FakeAuthWorker(
+                    template_responses=[{"status": 401, "url": self.adapter.template_center_url, "text": ""}],
+                    home_responses=[{
+                        "status": 200,
+                        "url": BASE_URL,
+                        "content_type": "text/html;charset=UTF-8",
+                        "body": body,
+                    }],
+                )
+                with self.assertRaises(SeeyonSessionCheckUnavailable) as ctx:
+                    self.adapter.keepalive_session(worker)
+                self.assertIn("inconclusive", str(ctx.exception))
+
+    def test_authenticate_fast_fails_on_visible_login_error(self):
+        error_el = _FakeElement(visible=True, text="用户名或密码错误（内部敏感提示）")
+        frame = _FakeLoginFrame({
+            "#login_username": [_FakeElement()],
+            "#login_password1": [_FakeElement()],
+            "#login_button": [_FakeElement()],
+            "#login_error": [error_el],
+        })
+        page = _FakeAuthPage([frame])
+        worker = _FakeAuthWorker(page=page)
+        import time as _time
+        started = _time.monotonic()
+        with patch.object(self.adapter, "open_login"):
+            with self.assertRaises(SeeyonAuthenticationRejected) as ctx:
+                self.adapter.authenticate(
+                    worker,
+                    {"username": "alice", "password": "wrong"},
+                    timeout_seconds=15,
+                )
+        elapsed = _time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+        self.assertNotIn("内部敏感提示", str(ctx.exception))
+
+    def test_authenticate_fast_fails_and_dismisses_alert_dialog(self):
+        submit_btn = _FakeElement()
+        frame = _FakeLoginFrame({
+            "#login_username": [_FakeElement()],
+            "#login_password1": [_FakeElement()],
+            "#login_button": [submit_btn],
+        })
+        page = _FakeAuthPage([frame])
+        orig_click = submit_btn.click
+        dialogs = []
+
+        def click_and_alert():
+            orig_click()
+            dialogs.append(page.emit_dialog("登录失败"))
+
+        submit_btn.click = click_and_alert
+        worker = _FakeAuthWorker(page=page)
+        import time as _time
+        started = _time.monotonic()
+        with patch.object(self.adapter, "open_login"):
+            with self.assertRaises(SeeyonAuthenticationRejected) as ctx:
+                self.adapter.authenticate(
+                    worker,
+                    {"username": "alice", "password": "wrong"},
+                    timeout_seconds=15,
+                )
+        self.assertLess(_time.monotonic() - started, 2.0)
+        self.assertEqual(len(dialogs), 1)
+        self.assertTrue(dialogs[0].dismissed)
+        self.assertNotIn("登录失败", str(ctx.exception))
+        self.assertEqual(page._listeners.get("dialog", []), [])
+
+    def test_authenticate_fast_fails_on_post_submit_captcha(self):
+        captcha_el = _FakeElement(visible=False)
+        submit_btn = _FakeElement()
+        frame = _FakeLoginFrame({
+            "#login_username": [_FakeElement()],
+            "#login_password1": [_FakeElement()],
+            "#login_button": [submit_btn],
+            'input[id*="verifyCode" i]': [captcha_el],
+        })
+        page = _FakeAuthPage([frame])
+        orig_click = submit_btn.click
+
+        def show_captcha():
+            orig_click()
+            captcha_el._visible = True
+
+        submit_btn.click = show_captcha
+        worker = _FakeAuthWorker(page=page)
+        import time as _time
+        started = _time.monotonic()
+        with patch.object(self.adapter, "open_login"):
+            with self.assertRaises(SeeyonUnsupportedAuthMethod):
+                self.adapter.authenticate(
+                    worker,
+                    {"username": "alice", "password": "secret"},
+                    timeout_seconds=15,
+                )
+        self.assertLess(_time.monotonic() - started, 2.0)
+
+    def test_authenticate_ignores_hidden_error_and_transient_unavailable_before_success(self):
+        hidden_error = _FakeElement(visible=False, text="stale")
+        frame = _FakeLoginFrame({
+            "#login_username": [_FakeElement()],
+            "#login_password1": [_FakeElement()],
+            "#login_button": [_FakeElement()],
+            "#login_error": [hidden_error],
+        })
+        page = _FakeAuthPage([frame])
+        worker = _FakeAuthWorker(
+            page=page,
+            template_responses=[
+                {"status": 503, "url": self.adapter.template_center_url, "text": ""},
+                {"status": 200, "url": self.adapter.template_center_url, "json": {"data": []}},
+            ],
+        )
+        worker.page_title = "协同办公, Alice, 您好"
+        with patch.object(self.adapter, "open_login"):
+            result = self.adapter.authenticate(
+                worker,
+                {"username": "alice", "password": "correct"},
+                timeout_seconds=15,
+            )
+        self.assertEqual(result["observed_principal_ref"], "Alice")
 
 
 if __name__ == "__main__":

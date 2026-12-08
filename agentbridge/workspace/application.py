@@ -2123,6 +2123,7 @@ class WorkspaceApplication:
                 ),
             },
         )
+        self.performance.record(dispatch, "workspace.host.terminal", status="unknown", terminal=True)
 
     def _verified_trial_event(self, dispatch: dict, item: dict) -> dict:
         # Even a host-supplied status object must never become a saved receipt.

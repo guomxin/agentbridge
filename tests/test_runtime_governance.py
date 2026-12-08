@@ -506,6 +506,66 @@ class RuntimeGovernanceStoreTests(unittest.TestCase):
                 ).fetchone()[0]
             self.assertEqual(count, 1)
 
+    def test_observe_interaction_closes_waiting_trace_only_on_terminal_failures(self) -> None:
+        cases = [
+            ("declined", "cancelled", True),
+            ("expired", "failed", True),
+            ("failed", "failed", True),
+            ("superseded", "waiting", False),
+            ("completed", "waiting", False),
+        ]
+        for interaction_state, expected_trace_status, should_finish in cases:
+            with self.subTest(interaction_state=interaction_state), TemporaryDirectory() as tmp:
+                store = RuntimeGovernanceStore(Path(tmp) / "agentbridge.db")
+                trace, _ = store.ensure_trace(
+                    user_subject="user-a",
+                    task_id=f"task-{interaction_state}",
+                    host_type="openclaw",
+                    request_kind="interaction",
+                    system_id="oa",
+                )
+                store.observe_interaction(
+                    trace_id=trace["trace_id"],
+                    interaction_id=f"int-{interaction_state}",
+                    interaction_type="credential",
+                    state="pending",
+                    system_id="oa",
+                )
+                store.observe_interaction(
+                    trace_id=trace["trace_id"],
+                    interaction_id=f"int-{interaction_state}",
+                    interaction_type="credential",
+                    state=interaction_state,
+                    system_id="oa",
+                )
+                updated = store.get_trace(trace["trace_id"])
+                self.assertEqual(updated["status"], expected_trace_status)
+                if should_finish:
+                    self.assertIsNotNone(updated["finished_at"])
+                else:
+                    self.assertIsNone(updated["finished_at"])
+
+        with TemporaryDirectory() as tmp:
+            store = RuntimeGovernanceStore(Path(tmp) / "agentbridge.db")
+            trace, _ = store.ensure_trace(
+                user_subject="user-a",
+                task_id="task-already-succeeded",
+                host_type="openclaw",
+                request_kind="interaction",
+                system_id="oa",
+            )
+            store.update_trace(trace["trace_id"], status="succeeded", finished=True)
+            store.observe_interaction(
+                trace_id=trace["trace_id"],
+                interaction_id="int-late-fail",
+                interaction_type="credential",
+                state="failed",
+                system_id="oa",
+            )
+            preserved = store.get_trace(trace["trace_id"])
+            self.assertEqual(preserved["status"], "succeeded")
+            self.assertIsNotNone(preserved["finished_at"])
+
 
 class RuntimeFailureClassificationTests(unittest.TestCase):
     def test_failure_classification_preserves_result_unknown_boundary(self) -> None:

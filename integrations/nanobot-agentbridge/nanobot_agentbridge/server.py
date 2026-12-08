@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import time
 from urllib.parse import urlsplit
 from .skill_scope import valid_trial
 
@@ -196,6 +197,7 @@ class Host:
                                               request_key=request_key, media=media)
 
     async def _execute_worker(self, record, run_id, message, emit, *, trial, request_key, media) -> str:
+        queued_at = time.monotonic()
         payload = self.worker_payload(record,run_id)
         payload.update(message=message,trial=trial,requestKey=request_key,media=media)
         subject = record["user_subject"]
@@ -207,6 +209,8 @@ class Host:
         wheel = release_library(release)
         env = self.worker_environment(directory)
         async with self.subject_locks[subject]:
+            waited = max(0.0, time.monotonic() - queued_at)
+            payload["runBudgetSeconds"] = max(0.0, 300.0 - waited)
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",

@@ -6,8 +6,34 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from .runtime import PRIVATE_INTERACTION, _valid_card
+
+RUN_BUDGET_SECONDS = 300.0
+CREDENTIAL_WAIT_CAP_SECONDS = 210.0
+CREDENTIAL_POST_WAIT_RESERVE_SECONDS = 60.0
+MIN_CREDENTIAL_WAIT_SECONDS = 10.0
+
+
+def credential_wait_budget(
+    *,
+    run_started: float | None = None,
+    now: float | None = None,
+    run_budget: float = RUN_BUDGET_SECONDS,
+    reserve: float = CREDENTIAL_POST_WAIT_RESERVE_SECONDS,
+    max_wait: float = CREDENTIAL_WAIT_CAP_SECONDS,
+    min_wait: float = MIN_CREDENTIAL_WAIT_SECONDS,
+) -> float:
+    """Compute bounded wait seconds for a credential card without starving post-login work."""
+    elapsed = 0.0
+    if run_started is not None:
+        current = time.monotonic() if now is None else now
+        elapsed = max(0.0, current - run_started)
+    remaining = float(run_budget) - elapsed - float(reserve)
+    if remaining < float(min_wait):
+        return 0.0
+    return min(float(max_wait), remaining)
 
 
 class CredentialCards:
@@ -96,10 +122,20 @@ async def present_credential(
 
 
 async def wait_for_credential(
-    session, request: dict, context: dict, interaction: dict
+    session,
+    request: dict,
+    context: dict,
+    interaction: dict,
+    *,
+    timeout_seconds: float | None = None,
 ) -> str:
     if interaction["type"] != "credential":
         return "unavailable"
+    wait_seconds = (
+        CREDENTIAL_WAIT_CAP_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    )
+    if wait_seconds <= 0:
+        return "timed_out"
     ident = interaction["interactionId"]
     task_id = (context.get("io.agentbridge/task") or {}).get("taskId")
     if not await present_credential(session, request, context, ident, task_id=task_id):
@@ -107,8 +143,9 @@ async def wait_for_credential(
     journal = CredentialCards(Path(request["userDir"]))
     run_id = request["runId"]
     journal.remember(run_id, request["endpoint"], ident, task_id)
+    ready_to_resume = False
     try:
-        async with asyncio.timeout(235):
+        async with asyncio.timeout(wait_seconds):
             while True:
                 result = await session.call_tool(
                     "agentbridge_interaction_get",
@@ -137,25 +174,35 @@ async def wait_for_credential(
                     # Consume the local right to call resume before the MCP round trip.
                     if not journal.transition(run_id, "waiting", "resuming"):
                         return "unknown"
-                    resumed = await session.call_tool(
-                        "agentbridge_interaction_resume",
-                        {
-                            "interaction_id": ident,
-                            "idempotency_key": f"nanobot:{run_id}:{ident}",
-                        },
-                        meta={**context, "io.agentbridge/session-ready-only": True},
-                    )
-                    payload = resumed.structuredContent or {}
-                    outcome = (
-                        "completed"
-                        if not resumed.isError and payload.get("status") == "succeeded"
-                        else "unknown"
-                    )
-                    journal.transition(run_id, "resuming", outcome)
-                    return outcome
+                    ready_to_resume = True
+                    break
                 await asyncio.sleep(0.2)
+    except TimeoutError:
+        return "timed_out"
     finally:
         journal.transition(run_id, "waiting", "closed")
+
+    if ready_to_resume:
+        outcome = "unknown"
+        try:
+            resumed = await session.call_tool(
+                "agentbridge_interaction_resume",
+                {
+                    "interaction_id": ident,
+                    "idempotency_key": f"nanobot:{run_id}:{ident}",
+                },
+                meta={**context, "io.agentbridge/session-ready-only": True},
+            )
+            payload = resumed.structuredContent or {}
+            outcome = (
+                "completed"
+                if not resumed.isError and payload.get("status") == "succeeded"
+                else "unknown"
+            )
+            return outcome
+        finally:
+            journal.transition(run_id, "resuming", outcome)
+    return "unknown"
 
 
 def coordinated_waiting(directory: Path, run_id: str, endpoint: str) -> dict | None:

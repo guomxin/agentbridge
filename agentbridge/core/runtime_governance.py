@@ -940,6 +940,15 @@ class RuntimeGovernanceStore:
                 side_effect_boundary=boundary,
                 finished=False,
             )
+        elif state in {"declined", "expired", "failed"}:
+            trace = self.get_trace(trace_id)
+            if trace["status"] in {"active", "waiting"}:
+                self.update_trace(
+                    trace_id,
+                    status="cancelled" if state == "declined" else "failed",
+                    side_effect_boundary=boundary,
+                    finished=True,
+                )
         return span
 
     def record_signal(

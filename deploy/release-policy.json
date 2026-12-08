@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "04203e7c321c"
+    "e9790c91550a"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "The four central database schemas are identical to 04203e7c321c. The NanoBot command queue adds an optional command_errors table alongside the existing commands table. The previous host can read its commands with that table present. No existing command, authorization or approval needs replay."
+  "reason": "The four central database schemas are identical to e9790c91550a. This release fixes OA keepalive meta-refresh login detection, post-submit login rejection fast-fail, runtime trace terminal closure, and NanoBot credential wait timeout decoupling with L3 OA task_meta binding. No schema migration or replay is required."
 }

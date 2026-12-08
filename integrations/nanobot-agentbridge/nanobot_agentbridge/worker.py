@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import ssl
 import sys
+import time
 
 import httpx
 from mcp import ClientSession
@@ -16,7 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from nanobot.config.loader import set_config_path
 from nanobot.config.schema import Config
 
-from nanobot_agentbridge.cards import wait_for_credential
+from nanobot_agentbridge.cards import RUN_BUDGET_SECONDS, credential_wait_budget, wait_for_credential
 from nanobot_agentbridge.private_files import private_text
 from nanobot_agentbridge.runtime import Conversation, run_readonly
 
@@ -94,6 +95,13 @@ _ORIGINAL_AUTHENTICATED_SESSION = authenticated_session
 
 
 async def run(request: dict) -> None:
+    run_started = time.monotonic()
+    raw_budget = request.get("runBudgetSeconds")
+    run_budget = (
+        max(0.0, float(raw_budget))
+        if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool)
+        else RUN_BUDGET_SECONDS
+    )
     source = json.loads(private_text(Path(request["modelConfigFile"])))
     directory = Path(request["userDir"])
     config_path = directory/"config.json"
@@ -119,7 +127,8 @@ async def run(request: dict) -> None:
         async def deliver(target, card, *, task_meta=None):
             if target!=binding:
                 raise PermissionError("Card binding unavailable")
-            return await wait_for_credential(session,request,task_meta or meta,card)
+            wait_seconds = credential_wait_budget(run_started=run_started, run_budget=run_budget)
+            return await wait_for_credential(session,request,task_meta or meta,card,timeout_seconds=wait_seconds)
         can_present = level in {"L2","L3"} and channel in {"workspace","telegram"}
         from . import cross_endpoint_reference
         selection = cross_endpoint_reference.parse(request["message"], channel)

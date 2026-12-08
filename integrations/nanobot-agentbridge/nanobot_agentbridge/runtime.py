@@ -114,6 +114,8 @@ async def project_result(
             return "凭证卡已由中央核验并续办。"
         if outcome == "closed":
             return ToolResult.error("凭证卡已关闭或过期。")
+        if outcome == "timed_out":
+            return ToolResult.error("凭证卡等待超时已关闭，本次未执行业务操作，请重新发起请求。")
         if outcome is not None:
             return ToolResult.error("可信交互结果有待核对。请在原任务中查看。")
         # Neither textual fallbacks nor structured fields from a private delivery
@@ -188,10 +190,10 @@ class CentralReadTool(Tool):
         if system in self.registry.attempted_logins:
             return ToolResult.error("此次登录已请求，请查看原任务中的凭证卡。")
         self.registry.attempted_logins.add(system)
-        # The original L2 OA route uses a standalone credential. L3 business reads
-        # pin the login prerequisite to their existing task and coordinator lease.
+        # L2 routes without a task context use a standalone credential. L3 business reads
+        # (including OA) pin the login prerequisite to their task and coordinator lease.
         task_meta = None
-        if system != "oa" and self.registry.business_context is not None:
+        if self.registry.business_context is not None:
             task_meta = await self.registry.business_context()
         options = {"meta": {**task_meta, "io.agentbridge/continue-after-login": True}} if task_meta else {}
         login = await self.session.call_tool(login_name, {}, **options)

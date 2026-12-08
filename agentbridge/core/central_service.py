@@ -1692,6 +1692,27 @@ class CentralCapabilityService:
             ],
         }
 
+    def _observe_task_interaction_trace(
+        self,
+        *,
+        task_id: str,
+        user_subject: str,
+        record: dict,
+        interaction: dict,
+    ) -> None:
+        trace = self.runtime_governance.trace_for_task(
+            task_id,
+            user_subject=user_subject,
+        )
+        if trace is not None:
+            self.runtime_governance.observe_interaction(
+                trace_id=trace["trace_id"],
+                interaction_id=str(interaction["interactionId"]),
+                interaction_type=str(interaction.get("type") or "unknown"),
+                state=str(interaction.get("state") or "pending"),
+                system_id=record.get("system_id"),
+            )
+
     def get_interaction(self, *, user_subject: str, interaction_id: str) -> dict:
         record, _resource, interaction = self._load_interaction(
             user_subject=user_subject,
@@ -1711,6 +1732,19 @@ class CentralCapabilityService:
                 interaction_record=record,
                 interaction=interaction,
             )
+            if interaction["state"] in {
+                "completed",
+                "declined",
+                "expired",
+                "failed",
+                "superseded",
+            }:
+                self._observe_task_interaction_trace(
+                    task_id=task_id,
+                    user_subject=user_subject,
+                    record=record,
+                    interaction=interaction,
+                )
             if interaction["state"] in {
                 "declined",
                 "expired",
@@ -3118,18 +3152,12 @@ class CentralCapabilityService:
                 interaction=interaction,
             )
             linked_interactions.append(interaction_id)
-            trace = self.runtime_governance.trace_for_task(
-                task_id,
+            self._observe_task_interaction_trace(
+                task_id=task_id,
                 user_subject=user_subject,
+                record=record,
+                interaction=interaction,
             )
-            if trace is not None:
-                self.runtime_governance.observe_interaction(
-                    trace_id=trace["trace_id"],
-                    interaction_id=interaction_id,
-                    interaction_type=str(interaction.get("type") or "unknown"),
-                    state=str(interaction.get("state") or "pending"),
-                    system_id=record.get("system_id"),
-                )
         return {
             "protocolVersion": "0.1",
             "status": "succeeded",
@@ -3262,6 +3290,12 @@ class CentralCapabilityService:
                             task_id=task_id,
                             user_subject=user_subject,
                             interaction_record=record,
+                            interaction=interaction,
+                        )
+                        self._observe_task_interaction_trace(
+                            task_id=task_id,
+                            user_subject=user_subject,
+                            record=record,
                             interaction=interaction,
                         )
                     continue
