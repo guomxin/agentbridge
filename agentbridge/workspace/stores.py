@@ -1439,7 +1439,7 @@ class WorkspaceStore:
             ).fetchall()
         return [_host_dispatch_event_from_row(row) for row in rows]
 
-    def recover_host_dispatches(self) -> list[str]:
+    def recover_host_dispatches(self) -> list[tuple[str, str]]:
         now = _format_time(self._now())
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1484,13 +1484,14 @@ class WorkspaceStore:
                     },
                     created_at=now,
                 )
-        return sorted({str(row["account_id"]) for row in stale})
+        return sorted({(row["account_id"], row["instance_id"]) for row in stale})
 
     def claim_next_host_dispatch(
         self,
         *,
         account_id: str,
         claim_owner: str,
+        instance_id: str | None = None,
         lease_seconds: int = 360,
     ) -> dict | None:
         now_value = self._now()
@@ -1498,19 +1499,21 @@ class WorkspaceStore:
         expires = _format_time(
             now_value + timedelta(seconds=max(int(lease_seconds), 30))
         )
+        scope = " AND instance_id = ?" if instance_id is not None else ""
+        parameters = (account_id, instance_id) if instance_id is not None else (account_id,)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                """
+                f"""
                 SELECT * FROM agent_host_dispatches
-                WHERE account_id = ? AND state IN (
+                WHERE account_id = ?{scope} AND state IN (
                     'queued', 'waiting_host', 'dispatching',
                     'reconciling_acceptance', 'accepted'
                 )
-                ORDER BY created_at
+                ORDER BY created_at, rowid
                 LIMIT 1
                 """,
-                (account_id,),
+                parameters,
             ).fetchone()
             if row is None:
                 return None
@@ -2008,18 +2011,18 @@ class WorkspaceStore:
             ).fetchone()
         return _host_dispatch_from_row(updated)
 
-    def host_dispatch_work_pending(self, account_id: str) -> bool:
+    def host_dispatch_work_pending(self, account_id: str, instance_id: str) -> bool:
         with self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM agent_host_dispatches
-                WHERE account_id = ? AND state IN (
+                WHERE account_id = ? AND instance_id = ? AND state IN (
                     'queued', 'waiting_host', 'dispatching',
                     'reconciling_acceptance', 'accepted'
                 )
                 LIMIT 1
                 """,
-                (account_id,),
+                (account_id, instance_id),
             ).fetchone()
         return row is not None
 
@@ -2114,7 +2117,7 @@ class WorkspaceStore:
             ),
         )
         from agentbridge.workspace.workspace_dispatch_terminal import record
-        event = record(connection, row, state, event, now)
+        event = record(connection, row, state, event, now, error_code=error_code)
         self._append_host_dispatch_event(
             connection,
             dispatch_id=row["dispatch_id"],

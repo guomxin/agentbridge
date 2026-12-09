@@ -234,6 +234,7 @@ class Host:
                 from nanobot_agentbridge.skill_scope import SkillRun
                 central.task_context = TaskContext(central.session, self.worker_payload(record, run), central.meta,
                     host_type="pi", verify_telegram=partial(verify_telegram_binding, host_type="pi"))
+                central.workspace_oa = channel == "workspace"
                 central.skill = SkillRun(central.session, central.task_context.get)
                 central.handle_prepare = lambda tool, args, pin: self.coordinator.dispatch(central, record, run, tool, args, skill_pin=pin)
                 request = self.worker_payload(record, run)

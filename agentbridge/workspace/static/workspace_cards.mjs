@@ -3,7 +3,7 @@ import { completedInteractionPresentation, taskCardStatusForInteraction,
   taskPlanFailurePresentation, interactionLabel, interactionActionLabel,
   escapeClass, formatTime, statusLabel, eventLabel, taskInteractions,
   actionableTaskInteractions, batchItemStatusLabel, interactionStateLabel, trustedInteractionUrl,
-  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaRecoveryPresentation, executionWaitMessage } from "./workspace_results.mjs";
+  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaLoginPresentation, oaRecoveryPresentation, executionWaitMessage } from "./workspace_results.mjs";
 
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming } from "./workspace_performance.mjs";
@@ -13,7 +13,7 @@ import {createBatchRemaining} from './workspace_batch_remaining.mjs';
 import { createOaHistoryResults, oaHistoryPresentation } from './workspace_oa_history.mjs';
 
 export function createTaskCards({ document, state = {}, $, renderChatTimeline, scrollChat, setTimelineNode, loadTaskDetail, switchView, continueTask, emptyState, appendArtifactList, renderTaskPlan,
-  submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery, queryRemaining, probeRecovery, prepareRecovery, loadHistoryPage, onWatch, openPreparation, viewState, getScope, makeFeedbackRequestKey = () => crypto.randomUUID() }) {
+  restartOaLogin, submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery, queryRemaining, probeRecovery, prepareRecovery, loadHistoryPage, onWatch, openPreparation, viewState, getScope, makeFeedbackRequestKey = () => crypto.randomUUID() }) {
   const views = new WeakMap();
   const detailViews = new WeakMap();
   const taskListRows = new Map();
@@ -226,6 +226,31 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     view.root.hidden = !nodes.length;
   }
 
+  function loginRetryButton() {
+    const button = element("button", "primary");
+    button.type = "button";
+    text(button, "重新登录 OA");
+    button.hidden = true;
+    button.addEventListener("click", async () => {
+      const instance = button.dataset.loginInstance;
+      if (!instance || button.disabled) return;
+      button.disabled = true;
+      try { await restartOaLogin(instance); } finally { button.disabled = false; }
+    });
+    return button;
+  }
+
+  function renderOaLogin(view, result, description) {
+    const login = oaLoginPresentation(result);
+    const instance = login && result.expiredOaLoginInstance;
+    view.retryLogin.hidden = !instance || !restartOaLogin;
+    view.retryLogin.dataset.loginInstance = instance || "";
+    if (!login) return;
+    text(view.title, login.title);
+    text(view.status, login.label);
+    text(description, login.message);
+  }
+
   function createBusinessView(card, taskId) {
     const header = element("div", "application-card-header");
     const heading = element("div");
@@ -256,10 +281,11 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       if (await switchView("tasks") === false) return;
       loadTaskDetail(taskId);
     });
-    actions.append(progress);
+    const retryLogin = loginRetryButton();
+    actions.append(retryLogin, progress);
     card.append(header, description, wait, facts.root, active.root, batch.root,
       history.root, executionHistory.root, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback.root, actions);
-    return { title, status, description, wait, facts, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, progress };
+    return { title, status, description, wait, facts, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, progress, retryLogin };
   }
 
   function renderBatch(view, batch) {
@@ -320,7 +346,8 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
         "请填写并核对本次事项，在可信页面一次确认提交；提交后将核对业务结果。" :
         interaction.message || "请在可信页面完成当前操作。");
       const url = trustedInteractionUrl(interaction.presentation?.url);
-      row.action.hidden = !url || interaction.interactionId === primaryInteractionId;
+      row.action.hidden = !url || interaction.interactionId === primaryInteractionId ||
+        (interaction.type === "credential" && interaction.display?.systemId === "oa" && interaction.state !== "pending");
       if (url) row.action.href = url;
       else row.action.removeAttribute("href");
       text(row.action, interactionActionLabel(interaction.type, interaction.display));
@@ -493,6 +520,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     if (historyQuery) {
       text(view.title, historyQuery.title); text(view.status, historyQuery.label); text(view.description, historyQuery.message);
     }
+    renderOaLogin(view, result, view.description);
     const current = active[0] || result.interaction;
     updateFacts(view.facts, [["宿主", task.host_name], ["系统", current?.display?.systemName], ["影响", current?.display?.effect],
       ["办理阶段", recovered?.label || execution?.phase], ["最近核验", recovered?.observedAt ? formatTime(recovered.observedAt) : execution?.observedAt ? formatTime(execution.observedAt) : null],
@@ -569,6 +597,8 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       const title = element("h2");
       copy.append(status, title);
       const actions = element("div", "detail-heading-actions");
+      const retryLogin = loginRetryButton();
+      actions.append(retryLogin);
       const resume = element("button", "primary");
       resume.type = "button";
       text(resume, "查看进度");
@@ -634,7 +664,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       const feedback = createFeedbackView(task.task_id);
       const timeline = {root:element("div", "timeline"), rows:new Map()};
       detail.append(heading, facts.root, outcomeNotice, wait, plan, active.root, batch.root, history.root, executionHistory.root, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback.root, timeline.root);
-      view = {taskId:task.task_id, heading, title, status, resume, resumeLink, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
+      view = {taskId:task.task_id, heading, title, status, retryLogin, resume, resumeLink, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
       detailViews.set(detail, view);
       detail.dataset.taskId = task.task_id;
     }
@@ -671,6 +701,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       text(view.title, historyQuery.title); text(view.status, historyQuery.label); text(view.outcomeNotice, historyQuery.message);
       view.queryAction.hidden = true;
     }
+    renderOaLogin(view, result, view.outcomeNotice);
     updateFacts(view.facts, [["来源", task.host_name || task.agent_host], ["创建时间", formatTime(task.created_at)],
       ["更新时间", formatTime(task.updated_at)], ["业务助手", result.skill
         ? `${result.skill.name} · ${skillProfileLabel(result.skill.profile)} · ${result.skill.version}${result.skill.revoked ? "（已撤销）" : ""}` : "未关联 Skill"],

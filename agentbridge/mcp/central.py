@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from agentbridge.core import pi_resume_observation, resume_observation
+from agentbridge.core import pi_resume_observation, resume_observation, workspace_oa_login
 from agentbridge.core.prepare_diagnostics import PREPARE_ERROR_META, prepare_exception_code
 from agentbridge.workspace.telegram_pair_migration import PROTOCOL_META
 from agentbridge.core.endpoint_instances import PRIVATE_BOT_HOSTS
@@ -14,6 +14,7 @@ import inspect
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import ipaddress
+import hashlib
 import json
 import logging
 import re
@@ -1297,7 +1298,7 @@ def create_central_mcp_server(
                 minimum_level="L3" if task_id else "L1",
             )
             expected_version = runtime_context.get("coordinatorLeaseVersion")
-            await asyncio.to_thread(
+            bound = await asyncio.to_thread(
                 service.validate_host_call_context,
                 user_subject=identity["user_subject"],
                 registration=registration,
@@ -1308,6 +1309,11 @@ def create_central_mcp_server(
                 ),
                 require_coordinator_lease=bool(task_id),
             )
+            if capability_name == workspace_oa_login.PENDING and request_meta.get(workspace_oa_login.META) is True:
+                saved = await asyncio.to_thread(workspace_oa_login.saved_read, service, bound["task"],
+                                                identity, runtime_context, arguments)
+                if saved is not None:
+                    return saved
         if task_id:
             await asyncio.to_thread(
                 service.observe_host_task,
@@ -1380,6 +1386,11 @@ def create_central_mcp_server(
                     else []
                 ),
             )
+        if (capability_name == workspace_oa_login.PENDING and request_meta.get(workspace_oa_login.META) is True
+                and response.get("status") == "requires_user_action"
+                and (response.get("error") or {}).get("code") == "LOGIN_REQUIRED"):
+            return await asyncio.to_thread(workspace_oa_login.start, service, identity, task_id, runtime_context,
+                                           auth_card_base_url, operation_id=response["operationId"])
         trace_id = response.get("runtimeTraceId")
         if trace_id:
             service.runtime_governance.record_stage_once(
@@ -2162,6 +2173,13 @@ def create_central_mcp_server(
         arguments = {"limit": limit}
         if keyword:
             arguments["keyword"] = keyword
+        if _request_meta(ctx).get(workspace_oa_login.META) is True:
+            task_id = _request_task_id(ctx)
+            if not task_id:
+                raise HostContractError("Workspace OA read requires its original task")
+            if idempotency_key is None:
+                digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
+                idempotency_key = f"workspace-pending:{task_id}:{digest}"
         return await invoke(ctx, "oa.workflow.pending.list", arguments, idempotency_key)
 
     @mcp.tool(
@@ -5625,6 +5643,9 @@ def create_central_mcp_server(
             identity_store,
             required_scopes={"oa:read"},
         )
+        if _request_meta(ctx).get(workspace_oa_login.META) is True:
+            return await asyncio.to_thread(workspace_oa_login.start, service, identity, _request_task_id(ctx),
+                                           _request_runtime_context(ctx), auth_card_base_url, challenge_ttl_seconds)
         response = await asyncio.to_thread(
             service.start_login,
             user_subject=identity["user_subject"],
@@ -7344,6 +7365,10 @@ def serve_central_mcp(
     from agentbridge.core.oa_digest_worker import OADigestWorker
     business_watches = BusinessWatchWorker(service)
     daily_digests = OADigestWorker(service.oa_digest_settings) if workspace_server is not None else None
+    login_stop = threading.Event()
+    login_worker = threading.Thread(target=workspace_oa_login.observe_until_stopped,
+        args=(service, identity_store, login_stop), name="workspace-oa-login", daemon=True)
+    login_worker.start()
     auth_thread.start()
     if admin_thread is not None:
         admin_thread.start()
@@ -7376,6 +7401,8 @@ def serve_central_mcp(
             timeout_keep_alive=5,
         )
     finally:
+        login_stop.set()
+        login_worker.join(timeout=10)
         if daily_digests is not None:
             daily_digests.stop()
         business_watches.stop()

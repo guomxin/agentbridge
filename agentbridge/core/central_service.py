@@ -1302,6 +1302,7 @@ class CentralCapabilityService:
         system_id: str = "oa",
         task_id: str | None = None,
         continue_after_login: bool = False,
+        workspace_login: dict | None = None,
     ) -> dict:
         if task_id:
             self.tasks.get_task(task_id, user_subject=user_subject)
@@ -1346,6 +1347,7 @@ class CentralCapabilityService:
             ttl_seconds=ttl_seconds,
             task_id=task_id,
             continue_after_login=continue_after_login,
+            workspace_login=workspace_login,
         )
 
     def _reuse_active_session(
@@ -1608,6 +1610,7 @@ class CentralCapabilityService:
         ttl_seconds: int,
         task_id: str | None = None,
         continue_after_login: bool = False,
+        workspace_login: dict | None = None,
     ) -> dict:
         adapter = self.adapter_for_system(session["system_id"])
         contract = adapter.authentication_contract()
@@ -1629,7 +1632,9 @@ class CentralCapabilityService:
                 else "legacy_form_login"
             ),
         )
-        interaction = self._credential_interaction(challenge, task_id=task_id,continue_after_login=continue_after_login)
+        interaction = self._credential_interaction(
+            challenge, task_id=task_id, continue_after_login=continue_after_login, workspace_login=workspace_login,
+        )
         return {
             "protocolVersion": "0.1",
             "status": "requires_user_action",
@@ -4225,6 +4230,12 @@ class CentralCapabilityService:
                         "resumedFromInteractionId": interaction_id,
                         "taskId": bound_plan["parent_task_id"],
                     }
+            if resume_spec.get("workspaceLogin"):
+                # The Workspace observer owns the saved read. A second caller only sees its task status.
+                task_id = resume_spec["taskId"]
+                task = self.tasks.get_task(task_id, user_subject=user_subject)
+                return {"protocolVersion": "0.1", "status": "succeeded", "taskId": task_id,
+                        "taskStatus": task["status"], "result": {"session": self._session_response(session)}}
             continued = (
                 self._resume_login_read(user_subject=user_subject, record=record)
                 if plan_binding is None else None
@@ -4404,33 +4415,39 @@ class CentralCapabilityService:
         # new writers, so the next release has a compatible rollback target.
         return record["resume_spec"].get("challengeId") or record["resource_id"]
 
-    def _credential_interaction(self, challenge: dict, *, task_id: str | None = None,continue_after_login: bool=False) -> dict:
-        record = self.interactions.register(
-            interaction_type="credential",
-            user_subject=challenge["user_subject"],
-            system_id=challenge["system_id"],
-            session_id=challenge["session_id"],
-            operation_id=None,
-            resource_id=(f"{challenge['challenge_id']}:{task_id}" if task_id else challenge["challenge_id"]),
-            title=f"登录{challenge['system_name']}",
-            message="请在 AgentBridge 安全页面完成登录，凭据不会经过智能体。",
-            display={
-                "systemName": challenge["system_name"],
-                "expectedPrincipalRef": challenge.get("expected_principal_ref"),
-            },
-            resume_spec={
-                "kind": "session_ready",
-                "systemId": challenge["system_id"],
-                **({"continueAfterLogin":True} if task_id and continue_after_login else {}),
-                **({"challengeId": challenge["challenge_id"], "taskId": task_id} if task_id else {}),
-            },
-            created_at=challenge["created_at"],
-            expires_at=challenge["expires_at"],
-        )
-        interaction = build_interaction_envelope(record, challenge)
-        if task_id:
-            self.tasks.link_interaction(task_id=task_id, user_subject=challenge["user_subject"],
-                                        interaction_record=record, interaction=interaction)
+    def _credential_interaction(
+        self, challenge: dict, *, task_id: str | None = None, continue_after_login: bool = False,
+        workspace_login: dict | None = None,
+    ) -> dict:
+        with store_transaction(self.interactions) as connection:
+            record = self.interactions.register(
+                interaction_type="credential",
+                user_subject=challenge["user_subject"],
+                system_id=challenge["system_id"],
+                session_id=challenge["session_id"],
+                operation_id=None,
+                resource_id=(f"{challenge['challenge_id']}:{task_id}" if task_id else challenge["challenge_id"]),
+                title=f"登录{challenge['system_name']}",
+                message="请在 AgentBridge 安全页面完成登录，凭据不会经过智能体。",
+                display={
+                    "systemName": challenge["system_name"],
+                    "expectedPrincipalRef": challenge.get("expected_principal_ref"),
+                },
+                resume_spec={
+                    "kind": "session_ready",
+                    "systemId": challenge["system_id"],
+                    **({"workspaceLogin": workspace_login} if task_id and workspace_login else {}),
+                    **({"continueAfterLogin":True} if task_id and continue_after_login else {}),
+                    **({"challengeId": challenge["challenge_id"], "taskId": task_id} if task_id else {}),
+                },
+                created_at=challenge["created_at"],
+                expires_at=challenge["expires_at"],
+                connection=connection,
+            )
+            interaction = build_interaction_envelope(record, challenge)
+            if task_id:
+                self.tasks.link_interaction(task_id=task_id, user_subject=challenge["user_subject"],
+                                            interaction_record=record, interaction=interaction, connection=connection)
         return interaction
 
     def _guard_pending_preparation(self, *, context, session, arguments, definition, adapter=None, worker=None, acquire_worker=None):

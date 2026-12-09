@@ -42,7 +42,10 @@ def _trial_metadata(db, dispatch, question, snapshot):
             "status": "reported" if sample and sample["status"] == "reported" and sample["output"] else "not_reported"}
 
 
-def record(db, dispatch, state, event, now):
+QUEUE_TIMEOUT_TEXT = "排队等待超时，请求尚未发送给所选宿主，可以重新发起。"
+
+
+def record(db, dispatch, state, event, now, *, error_code=None):
     if state not in TEXT:
         return event
     if not db.in_transaction:
@@ -52,6 +55,8 @@ def record(db, dispatch, state, event, now):
               "state": "aborted" if state in {"stopped", "canceled"} else "error",
               "text": TEXT[state], "safeToRetry": state in {"failed_before_accept", "expired", "canceled"},
               "hadToolActivity": bool(dispatch["had_tool_activity"] or event.get("hadToolActivity") is True)}
+    if state == "expired" and error_code == "HOST_QUEUE_TIMEOUT":
+        public["text"] = QUEUE_TIMEOUT_TEXT
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_timeline'").fetchone():
         return public
     question = db.execute("""SELECT * FROM user_timeline WHERE user_subject=? AND source_endpoint_id=?

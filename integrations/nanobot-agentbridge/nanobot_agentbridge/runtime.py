@@ -217,6 +217,13 @@ class CentralReadTool(Tool):
             skill = self.registry.skill_run
             name = self.definition.name
             system = name.partition("_")[0]
+            workspace_login = (self.registry.workspace_oa and name in {"oa_session_login", "oa_workflow_pending_list"}
+                               and not (skill and skill.selection))
+            if workspace_login:
+                receipt, message = await tracker.call_workspace_oa(name, kwargs)
+                if message:
+                    return message
+                return await project_result(receipt, self.binding, None, self.trusted_origins)
             needs_session = name == "oa_workflow_pending_list" or (
                 system in SESSION_SYSTEMS - {"oa"} and name in (BUSINESS_READS - CONTEXT_FREE_READS) | FILE_TOOLS
             )
@@ -267,6 +274,7 @@ class CentralTools(ToolRegistry):
     def __init__(self, skill_run=None, business_context=None, read_task=None, task_files=None):
         super().__init__()
         self.skill_run=skill_run
+        self.workspace_oa = False
         self.checked_sessions = set()
         self.attempted_logins = set()
         self.business_context = business_context
@@ -337,6 +345,7 @@ async def run_readonly(
     projected = candidates.intersection(allowed) | {"agentbridge_server_profile"}
     read_task = coordinator_tool[1] if coordinator_tool else None
     tools = CentralTools(skill_run, business_context, read_task, task_files)
+    tools.workspace_oa = bool(channel == "workspace" and read_task and credential_login and deliver_private)
     governed = {}
     if coordinator_tool is not None:
         host_request, task_context = coordinator_tool

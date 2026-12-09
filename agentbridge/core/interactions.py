@@ -281,6 +281,8 @@ def build_interaction_envelope(record: dict, resource: dict) -> dict:
     display.pop("businessView", None)
     display.pop("actionView", None)
     display.pop("batch", None)
+    if interaction_type == "credential":
+        display["systemId"] = record["system_id"]
     from agentbridge.core.write_catalog import _TRUSTED_WRITE_DEFINITIONS
     capability = resource.get("capability_name")
     definition = _TRUSTED_WRITE_DEFINITIONS.get(capability)

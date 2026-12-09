@@ -119,6 +119,15 @@ const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, resetTas
   loadTaskDetail, switchView, continueTask, emptyState, appendArtifactList, renderTaskPlan,
   submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery: queryOaPending, probeRecovery:probeOaPendingRecovery,
   prepareRecovery:prepareOaPendingRecovery, getScope:() => sessionScope,
+  restartOaLogin:async instance => {
+    const scope = sessionScope;
+    if (await switchView("chat") === false || !scope.current()) return;
+    if (state.hostChoices?.default_instance_id !== instance) {
+      toast("请先切换到这张登录卡所属的宿主。", true);
+      return;
+    }
+    await executeChatMessage("登录 OA");
+  },
   openPreparation:(taskId,options) => preparationHandoff.start(taskId,options), viewState,
   queryRemaining:queryOaBatchRemaining,
   onWatch:target => openBusinessWatch(target),

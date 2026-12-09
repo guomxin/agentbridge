@@ -1670,7 +1670,7 @@ class WorkspaceApplicationTests(unittest.TestCase):
             gateway = FakeGateway()
             second = WorkspaceApplication(service=service, gateway=gateway)
             cleanup.callback(second.close)
-            scheduled.assert_called_once_with(account["account_id"])
+            scheduled.assert_called_once_with(account["account_id"], waiting["instance_id"])
             resumed = service.workspace.claim_next_host_dispatch(
                 account_id=account["account_id"],
                 claim_owner=second._dispatch_instance_id,

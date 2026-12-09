@@ -225,6 +225,23 @@ export function taskPrimaryAction(result) {
   return {kind:"progress", label:pending.length > 1 ? "查看当前操作" : "查看进度"};
 }
 
+export function oaLoginPresentation(result) {
+  if (result.plan || result.batch) return null;
+  const task = result.task;
+  const login = taskInteractions(result).find(item => item.interactionId === task?.current_interaction_id
+    && item.type === "credential" && item.display?.systemId === "oa");
+  if (!login) return null;
+  if (login.state === "pending" && task.status === "waiting_user")
+    return {title:"OA 登录", label:"等待你操作", message:"请打开登录页，完成本人 OA 账号的验证。"};
+  if (login.state === "processing" && task.status === "waiting_user")
+    return {title:"OA 登录", label:"正在验证", message:"正在核对 OA 登录结果。"};
+  if (login.state === "expired" && task.status === "expired")
+    return {title:"OA 登录", label:"登录卡已过期", message:"可以重新发起 OA 登录。"};
+  if (login.state === "completed" && task.status === "succeeded" && !task.current_operation_id)
+    return {title:"OA 登录", label:"登录已完成", message:"本人 OA 账号已通过验证。"};
+  return null;
+}
+
 export function taskResultTitle(result) {
   return result?.businessTitle || result?.task?.title || "业务办理";
 }
@@ -411,6 +428,7 @@ export function interactionLabel(type) {
 }
 
 export function interactionActionLabel(type, display) {
+  if (type === "credential" && display?.systemId === "oa") return "打开 OA 登录页";
   if (type === "business_input") {
     const view = display?.businessView;
     const labels = {

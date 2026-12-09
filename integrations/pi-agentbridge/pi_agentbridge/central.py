@@ -38,7 +38,7 @@ def is_private(value):
 
 
 class CentralTools:
-    def __init__(self, session, meta, definitions, level, subject, governed=None, contextual_reads=()):
+    def __init__(self, session, meta, definitions, level, subject, governed=None, contextual_reads=frozenset()):
         self.session = session
         self.meta = meta
         self.definitions = definitions
@@ -59,6 +59,7 @@ class CentralTools:
         self.governed_fingerprint = None
         self.task_context = None
         self.contextual_reads = contextual_reads
+        self.workspace_oa = False
         self.attempted_logins = set()
         self.checked_sessions = set()
         self.binding_check = None
@@ -121,7 +122,9 @@ class CentralTools:
                     "waiting": "请在原任务中打开可信办理卡。"}.get(outcome, "本次办理结果有待核对，请在原任务中查看。")
         if name == PLAN:
             return await self.plan.execute(**arguments) if self.plan else "当前任务未开放中央计划。"
-        if name in LOGINS:
+        workspace_login = (self.workspace_oa and name in {"oa_session_login", "oa_workflow_pending_list"}
+                           and not (self.skill and self.skill.selection))
+        if name in LOGINS and not workspace_login:
             if arguments or not self.handle_card:
                 return PRIVATE_STATUS
             state = await self._login(name)
@@ -129,7 +132,7 @@ class CentralTools:
         system = name.split("_", 1)[0]
         login = system + "_session_login"
         if (name in L2_BUSINESS_READS or name in self.contextual_reads | self.file_tools and system in SYSTEMS - {"oa"}) and (
-                self.handle_card and login in self.definitions and system not in self.checked_sessions and not (self.skill and self.skill.selection)):
+                not workspace_login and self.handle_card and login in self.definitions and system not in self.checked_sessions and not (self.skill and self.skill.selection)):
             # Check the prerequisite before the business read so a successful login
             # performs the original exact query once. Indeterminate checks never prompt for credentials.
             response = await self.session.call_tool(system + "_session_status", {}, meta=self.meta)
@@ -149,11 +152,16 @@ class CentralTools:
             self.task_context.observe_read(name, result)
             return json.dumps(public, ensure_ascii=False)
         meta = self.meta
-        if name in self.contextual_reads:
+        if name in self.contextual_reads and not workspace_login:
             if not self.task_context:
                 return "本次查询缺少原任务身份。"
             meta = await self.task_context.get()
-        if self.skill and (self.skill.selection or name == "agentbridge_skill_get"):
+        if workspace_login:
+            result, message = await self.task_context.call_workspace_oa(name, arguments)
+            if message:
+                return message
+            meta = self.task_context.meta
+        elif self.skill and (self.skill.selection or name == "agentbridge_skill_get"):
             result = await self.skill.call(name, arguments)
         else:
             result = await self.session.call_tool(name, arguments, meta=meta)

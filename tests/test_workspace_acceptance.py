@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from agentbridge.core.timeline_attachments import TimelineAttachmentIntegrityError
 from agentbridge.workspace.application import WorkspaceApplication
+from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.test_workspace import FakeGateway, _create_account, _service
 
@@ -91,12 +92,12 @@ class WorkspaceAcceptanceTests(unittest.TestCase):
 
     def test_worker_wakes_only_after_message_media_outbox_and_dispatch_commit(self):
         expected = dict.fromkeys(self.counts(), 1)
-        self.wake.side_effect = lambda _account_id: self.assertEqual(self.counts(), expected)
+        self.wake.side_effect = lambda _account_id, _instance_id: self.assertEqual(self.counts(), expected)
 
         self.send(images=[_image()])
 
         self.assertEqual(self.counts(), expected)
-        self.wake.assert_called_once_with(self.account["account_id"])
+        self.wake.assert_called_once_with(self.account["account_id"], LEGACY_INSTANCE_ID)
         self.assertEqual(self.gateway.calls, [])
 
     def test_each_acceptance_boundary_rolls_back_all_rows_and_new_files(self):

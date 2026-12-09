@@ -148,3 +148,57 @@ def test_readiness_accepts_a_workspace_with_only_an_independent_host(workspace):
             server.shutdown()
             worker.join()
             app.close()
+
+
+def test_workers_accept_another_host_while_first_host_waits_and_preserve_fifo(workspace):
+    from threading import Event
+    app, account = workspace
+    account_id = account["account_id"]
+    first, release, other, second = (Event() for _ in range(4))
+    calls = []
+
+    def process(dispatch):
+        key = dispatch["idempotency_key"]
+        calls.append(key)
+        if key == "waiting-login":
+            first.set()
+            release.wait(5)
+        app.store.finish_host_dispatch(dispatch["dispatch_id"], claim_token=dispatch["claim_token"],
+                                       state="completed", event={"type":"chat", "state":"final"})
+        if key == "other-host":
+            other.set()
+        if key == "same-host":
+            second.set()
+
+    def queue(key, instance):
+        app.send_chat_stream(account, message=key, idempotency_key=key, instance_id=instance)
+        WorkspaceApplication._ensure_dispatch_worker(app, account_id, instance)
+
+    with patch.object(app, "_process_host_dispatch", side_effect=process):
+        app.hosts.set_default(account_id, "office", expected_revision=1)
+        try:
+            queue("waiting-login", "office")
+            assert first.wait(3)
+            queue("same-host", "office")
+            app.hosts.set_default(account_id, LEGACY_INSTANCE_ID, expected_revision=2)
+            queue("other-host", LEGACY_INSTANCE_ID)
+            assert other.wait(3) and not second.is_set()
+        finally:
+            release.set()
+        assert second.wait(3)
+    assert calls == ["waiting-login", "other-host", "same-host"]
+
+
+def test_never_attempted_expiry_is_a_queue_timeout_in_event_and_history(workspace):
+    from datetime import datetime, timedelta, timezone
+    from agentbridge.workspace.workspace_dispatch_terminal import QUEUE_TIMEOUT_TEXT
+    app, account = workspace
+    app.send_chat_stream(account, message="排队测试", idempotency_key="queued-only")
+    app.store.clock = lambda: datetime.now(timezone.utc) + timedelta(minutes=5)
+    dispatch = app.store.claim_next_host_dispatch(account_id=account["account_id"], instance_id=LEGACY_INSTANCE_ID,
+                                                  claim_owner="queue-test")
+    app._process_host_dispatch(dispatch)
+    final = app.store.get_host_dispatch(dispatch["dispatch_id"])
+    assert final["last_error_code"] == "HOST_QUEUE_TIMEOUT" and final["attempt_count"] == 0
+    assert app.store.list_host_dispatch_events(dispatch["dispatch_id"])[-1]["payload"]["text"] == QUEUE_TIMEOUT_TEXT
+    assert any(entry["text"] == QUEUE_TIMEOUT_TEXT for entry in app.list_timeline(account, entry_type="chat_message"))

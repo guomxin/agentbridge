@@ -115,14 +115,14 @@ class WorkspaceApplication:
         self._dispatch_instance_id = f"workspace-{uuid4()}"
         self._dispatch_stop = threading.Event()
         self._dispatch_workers_lock = threading.Lock()
-        self._dispatch_workers: dict[str, threading.Thread] = {}
+        self._dispatch_workers: dict[tuple[str, str], threading.Thread] = {}
         self._preparation_workers: dict[str, threading.Thread] = {}
         self._preparation_queue: dict[str, tuple[dict, dict]] = {}
         self._readiness_lock = threading.Lock()
         self._readiness_cache: tuple[float, dict] | None = None
         if gateway is not None or self.host_routes:
-            for account_id in self.store.recover_host_dispatches():
-                self._ensure_dispatch_worker(account_id)
+            for account_id, instance_id in self.store.recover_host_dispatches():
+                self._ensure_dispatch_worker(account_id, instance_id)
 
     @property
     def hosts(self):
@@ -445,6 +445,7 @@ class WorkspaceApplication:
                 # interaction lookup. Only the exact owned link may be shown.
                 pass
         interactions = []
+        login_instance = None
         for linked in linked_interactions:
             try:
                 response = self.service.get_interaction(
@@ -462,6 +463,10 @@ class WorkspaceApplication:
                         continuous_flow=True,
                     )
                     interaction = response["interaction"]
+                elif interaction["type"] == "credential" and interaction["display"].get("systemId") == "oa":
+                    interaction = {**interaction, "presentation": {}}
+                    if interaction["state"] == "expired" and linked["interaction_id"] == current_id:
+                        login_instance = self.store.task_host(account, task_id)["instance_id"]
                 interactions.append(
                     {
                         **interaction,
@@ -471,6 +476,14 @@ class WorkspaceApplication:
                 )
             except (KeyError, PermissionError, RuntimeError):
                 continue
+        if task["status"] in {"active", "running", "waiting_user"} and any(
+                card["interactionId"] == current_id and card["type"] == "credential"
+                and card["state"] not in {"pending", "processing"} for card in interactions):
+            # Project the terminal credential observation made by this request.
+            observed_task = self.service.tasks.get_task(task_id, user_subject=account["user_subject"])
+            if (observed_task["current_interaction_id"] == current_id
+                    and observed_task["current_operation_id"] == task["current_operation_id"]):
+                task = observed_task
         interaction = next(
             (
                 item
@@ -500,6 +513,7 @@ class WorkspaceApplication:
         grouping = history_grouping(self.service, account["user_subject"], task, history_query, plan=plan, batch=batch)
         return {
             "task": self._public_tasks(account, [task])[0],
+            **({"expiredOaLoginInstance": login_instance} if login_instance and task["status"] == "expired" else {}),
             "oaHistoryQuery": history_query,
             **({"oaHistoryGrouping": grouping} if grouping is not None else {}),
             "actionableResults": self.actionable_results(account, task_id),
@@ -1534,7 +1548,7 @@ class WorkspaceApplication:
             validate_skill_trial=lambda db, trial: self.service.skill_authoring.validate_workspace_trial(
                 db, account['user_subject'], trial),
         )
-        self._ensure_dispatch_worker(account["account_id"])
+        self._ensure_dispatch_worker(account["account_id"], dispatch["instance_id"])
         return self._stream_host_dispatch(
             user_subject=account["user_subject"],
             dispatch_id=dispatch["dispatch_id"],
@@ -1641,33 +1655,38 @@ class WorkspaceApplication:
         if db_path is not None:
             close_pooled_connections(db_path)
 
-    def _ensure_dispatch_worker(self, account_id: str) -> None:
+    def _ensure_dispatch_worker(self, account_id: str, instance_id: str) -> None:
         if (self.gateway is None and not self.host_routes) or self._dispatch_stop.is_set():
             return
+        key = (account_id, instance_id)
         with self._dispatch_workers_lock:
-            existing = self._dispatch_workers.get(account_id)
+            existing = self._dispatch_workers.get(key)
             if existing is not None and existing.is_alive():
                 return
             worker = threading.Thread(
                 target=self._dispatch_worker,
-                args=(account_id,),
-                name=f"workspace-dispatch-{account_id[:8]}",
+                args=key,
+                name=f"workspace-dispatch-{account_id[:8]}-{instance_id}",
                 daemon=True,
             )
-            self._dispatch_workers[account_id] = worker
+            self._dispatch_workers[key] = worker
             worker.start()
 
-    def _dispatch_worker(self, account_id: str) -> None:
+    def _dispatch_worker(self, account_id: str, instance_id: str) -> None:
+        key = (account_id, instance_id)
         current = threading.current_thread()
         try:
             while not self._dispatch_stop.is_set():
                 dispatch = self.store.claim_next_host_dispatch(
                     account_id=account_id,
                     claim_owner=self._dispatch_instance_id,
+                    instance_id=instance_id,
                 )
                 if dispatch is None:
-                    if not self.store.host_dispatch_work_pending(account_id):
-                        return
+                    with self._dispatch_workers_lock:
+                        if not self.store.host_dispatch_work_pending(account_id, instance_id):
+                            self._dispatch_workers.pop(key, None)
+                            return
                     self._dispatch_stop.wait(0.2)
                     continue
                 try:
@@ -1682,8 +1701,8 @@ class WorkspaceApplication:
                     self._finish_dispatch_internal_error(dispatch, exc)
         finally:
             with self._dispatch_workers_lock:
-                if self._dispatch_workers.get(account_id) is current:
-                    self._dispatch_workers.pop(account_id, None)
+                if self._dispatch_workers.get(key) is current:
+                    self._dispatch_workers.pop(key, None)
 
     def _dispatch_account(self, dispatch: dict) -> dict:
         account = self.store.get_account(dispatch["account_id"])
@@ -2221,12 +2240,14 @@ class WorkspaceApplication:
         dispatch: dict,
         account: dict,
     ) -> None:
-        text = "连接暂未恢复，本次请求未进入业务系统，请稍后重试。"
+        queued_only = not dispatch["attempt_count"] and not dispatch["retry_count"] and not dispatch["last_error_code"]
+        from agentbridge.workspace.workspace_dispatch_terminal import QUEUE_TIMEOUT_TEXT, TEXT
+        text = QUEUE_TIMEOUT_TEXT if queued_only else TEXT["expired"]
         self.store.finish_host_dispatch(
             dispatch["dispatch_id"],
             claim_token=dispatch["claim_token"],
             state="expired",
-            error_code="HOST_ACCEPT_TIMEOUT",
+            error_code="HOST_QUEUE_TIMEOUT" if queued_only else "HOST_ACCEPT_TIMEOUT",
             event={
                 "type": "chat",
                 "runId": dispatch["idempotency_key"],

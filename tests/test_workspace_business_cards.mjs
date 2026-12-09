@@ -632,3 +632,27 @@ test('load feedback stays on the original use record and restores the saved rece
   const legacy = f.renderSkillCard({...event,event_id:'legacy',feedback:{available:false,receipt:null}});
   assert.equal(feedbackNodes(legacy).panel.hidden,true);
 });
+
+test("OA login cards keep one usable login action in chat and detail, and retire it on expiry", () => {
+  const f = fixture({restartOaLogin:async () => {}});
+  const login = {...interaction("oa-login", "credential"), display:{systemId:"oa"}};
+  const pending = result(1, "waiting_user", [login]);
+  pending.task.current_interaction_id = login.interactionId;
+  f.upsertTaskCard(pending);
+  f.renderTaskDetail(pending);
+  const card = f.state.taskCards.get("task:summary");
+  for (const view of [card, f.detail]) {
+    assert.match(view.textContent, /等待你操作/);
+    assert.equal(links(view).filter(link => link.textContent === "打开 OA 登录页").length, 1);
+  }
+  const expired = result(2, "expired", [{...login, state:"expired", presentation:{}}]);
+  expired.task.current_interaction_id = login.interactionId;
+  expired.expiredOaLoginInstance = "test-instance";
+  f.upsertTaskCard(expired);
+  f.renderTaskDetail(expired);
+  for (const view of [card, f.detail]) {
+    assert.match(view.textContent, /登录卡已过期/);
+    assert.equal(links(view).filter(link => link.textContent === "打开 OA 登录页").length, 0);
+    assert.equal(descendants(view).filter(node => node.tag === "button" && !node.hidden && node.textContent === "重新登录 OA").length, 1);
+  }
+});

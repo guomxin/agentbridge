@@ -20,6 +20,7 @@ class TaskContext:
         self.meta = None
         self.read_outcome = None
         self.delegated = False
+        self.waiting_oa_login = False
         self.db = Path(request["userDir"]) / "coordinated-runs.sqlite3"
         with sqlite3.connect(self.db) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
@@ -124,6 +125,24 @@ class TaskContext:
             },
         }
         return self.meta
+
+    async def call_workspace_oa(self, name, arguments):
+        """The Workspace task card owns the wait, including after this model turn exits."""
+        waiting = "请在原任务的 OA 登录卡完成登录。"
+        if self.waiting_oa_login:
+            return None, waiting
+        meta = await self.get()
+        result = await self.session.call_tool(name, arguments=arguments,
+            meta={**meta, "io.agentbridge/workspace-oa-login": True})
+        data = result.structuredContent or {}
+        if not result.isError and data.get("taskId") == meta["io.agentbridge/task"]["taskId"]:
+            if data.get("status") == "requires_user_action" and data.get("workspaceLogin") == "waiting":
+                self.waiting_oa_login = True
+                return result, ("请在原任务的 OA 登录卡完成登录，随后会继续查询待办。"
+                                if name == "oa_workflow_pending_list" else waiting)
+            if name == "oa_session_login" and data.get("workspaceLogin") == "active" and data.get("status") == "succeeded":
+                return result, "本人 OA 账号已通过验证。"
+        return result, None
 
     def observe_read(self, tool, result):
         """Only explicit central read receipts can close an otherwise unowned run."""
