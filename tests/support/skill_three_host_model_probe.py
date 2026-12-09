@@ -276,7 +276,7 @@ def run_pi(args, case):
             url="http://127.0.0.1:" + str(kw["port"]),
             token_file=Path(kw["token_file"]),
             instance_id="pi-office",
-            adapter_version="0.1.15",
+            adapter_version="0.1.16",
         )
         with host_fixture(*a, options={**options, "model": profile}, **kw) as running:
             yield running

@@ -249,7 +249,7 @@ def nanobot(args):
     from tests.support.nanobot_sdk_probe import model_server
     with tempfile.TemporaryDirectory(prefix="bound-plan-nanobot-") as tmp:
         directory = Path(tmp)
-        with isolated_central(directory, "nanobot", "0.3.8") as (central, token_file, issued):
+        with isolated_central(directory, "nanobot", "0.3.9") as (central, token_file, issued):
             evidence = Evidence(central)
             with evidence.setup():
                 instance = "nanobot-plan-fixture"

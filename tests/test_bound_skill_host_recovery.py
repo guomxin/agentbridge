@@ -60,7 +60,7 @@ class Session:
 
 
 async def task():
-    return {"io.agentbridge/host-context": {"version": "1", "agentHost": "pi", "hostInstanceId": "pi-test", "hostVersion": "0.1.15"},
+    return {"io.agentbridge/host-context": {"version": "1", "agentHost": "pi", "hostInstanceId": "pi-test", "hostVersion": "0.1.16"},
             "io.agentbridge/task": {"taskId": "original-task", "coordinatorLeaseVersion": "1"}}
 
 

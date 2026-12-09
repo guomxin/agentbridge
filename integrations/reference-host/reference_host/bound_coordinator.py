@@ -27,11 +27,11 @@ from .state import ReferenceHostState
 from .task_driver import ReferenceTaskDriver
 
 IMPLEMENTATION = CoordinatorImplementation(
-    "nanobot", "0.3.8", ("web_private", "telegram_private")
+    "nanobot", "0.3.9", ("web_private", "telegram_private")
 )
 
 
-PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.15", ("web_private", "telegram_private"))
+PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.16", ("web_private", "telegram_private"))
 
 
 class UnknownCommand(NamedTuple):
