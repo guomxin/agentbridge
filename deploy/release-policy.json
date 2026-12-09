@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "e9790c91550a"
+    "2ec9cec9f8b1"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "The four central database schemas are identical to e9790c91550a. This release fixes OA keepalive meta-refresh login detection, post-submit login rejection fast-fail, runtime trace terminal closure, and NanoBot credential wait timeout decoupling with L3 OA task_meta binding. No schema migration or replay is required."
+  "reason": "Workspace OA login records the original host and read in existing task and interaction records. Dispatch remains bound to the existing account and instance columns. This release introduces no database schema changes relative to 2ec9cec9f8b1."
 }
