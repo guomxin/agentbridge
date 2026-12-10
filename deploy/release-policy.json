@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "2ec9cec9f8b1"
+    "bdff281a048b"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "Workspace OA login records the original host and read in existing task and interaction records. Dispatch remains bound to the existing account and instance columns. This release introduces no database schema changes relative to 2ec9cec9f8b1."
+  "reason": "This release changes development validation, release preparation and qualification checks. The application and database schema are unchanged from bdff281a048b."
 }
