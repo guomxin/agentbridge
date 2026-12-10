@@ -239,7 +239,7 @@ def test_publish_starts_only_after_central_and_keeps_warmup_acceptance(maintenan
     publisher.units = {'unit': b'x'}
     publisher.nanobot = publisher.pi = None
     steps = []
-    monkeypatch.setattr(publisher, 'plan', lambda: {'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'})
+    monkeypatch.setattr(publisher, 'plan', lambda: {'currentRelease': 'b' * 12, 'mcpAppRequired': False, 'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'})
     monkeypatch.setattr(lifecycle, 'settings', lambda _: m.host)
     monkeypatch.setattr(publish, 'environment', lambda *_: publisher.units)
     monkeypatch.setattr(publish, 'git', lambda *_: CANDIDATE)

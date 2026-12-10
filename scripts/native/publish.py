@@ -14,6 +14,7 @@ from common import ROOT, external, private_file, read, run, save, sha, timestamp
 from validation import test_run
 import nanobot_release
 import pi_release
+from pi_same_release import ORIGINS
 
 PI_QUALIFICATION_BLOCKER = 'Pi runtime or candidate qualification is not approved'
 
@@ -73,6 +74,15 @@ def candidate_artifact(*, require_receipt, mcp_app=False):
     return result['artifact'], result['validation']
 
 
+def mcp_app_changed(current, candidate):
+    if not current:
+        return None
+    try:
+        return bool(git('diff', '--name-only', current, candidate, '--', 'integrations/mcp-app'))
+    except RuntimeError:
+        return True  # An unavailable comparison cannot narrow the release plan.
+
+
 class Publisher:
     def __init__(self, args):
         self.args = args
@@ -100,12 +110,10 @@ class Publisher:
     def ssh(self, command, *, input=None, timeout=900):
         return run(['ssh', *self.ssh_options, '-T', self.target, command], input=input, timeout=timeout)
 
-    def plan(self, *, offline=False, defer_pi_qualification=False):
+    def plan(self, *, offline=False, preparing=False):
         branch = git('rev-parse', '--abbrev-ref', 'HEAD')
-        remote = git('remote', 'get-url', '--push', 'origin')
-        # Fixed repository allowlist, HTTPS clone and SSH release are both supported.
-        if remote not in ('https://github.com/guomxin/agentbridge.git', 'git@github.com:guomxin/agentbridge.git',
-                          'https://github.com/guomxin/cli-helper.git', 'git@github.com:guomxin/cli-helper.git'):
+        remote = git('remote', 'get-url', '--push', '--all', 'origin')
+        if remote not in ORIGINS or git('remote', 'get-url', '--all', 'origin') not in ORIGINS:
             raise ValueError('Release remote mismatch')
         try:
             main = git('rev-parse', 'refs/heads/main')
@@ -114,11 +122,20 @@ class Publisher:
         clean = not git('status', '--porcelain', '--untracked-files=normal')
         branch_ok = branch == 'main' or (branch == 'HEAD' and main == self.commit)
         current = None if offline else self.ssh("sed -n 's/^AGENTBRIDGE_RELEASE_ID=//p' " + shlex.quote(self.args.remote_root + '/config/release.env'))
-        preflight = 'not_checked_offline' if offline else compatibility(current, self.release, self.policy, self.args.resume)
+        preflight = 'not_checked_offline'
+        policy_blockers = []
+        if not offline:
+            try:
+                preflight = compatibility(current, self.release, self.policy, self.args.resume)
+            except ValueError as exc:
+                if not preparing or not re.fullmatch(r'[0-9a-f]{12}', current):
+                    raise
+                preflight = 'blocked'
+                policy_blockers.append(str(exc))
         pilot = getattr(self, 'nanobot', None)
         pilot_plan = nanobot_release.observability(self, pilot, offline=offline) if pilot else None
         pi = getattr(self, 'pi', None)
-        pi_plan = pi_release.observability(self, pi, offline=offline, defer_qualification=defer_pi_qualification) if pi else None
+        pi_plan = pi_release.observability(self, pi, offline=offline, defer_qualification=preparing) if pi else None
         reverting = getattr(self.args, 'rollback_nanobot', False) or getattr(self.args, 'rollback_pi', False)
         versions = {}
         for name, spec in (('nanobot', pilot), ('pi', pi)):
@@ -134,11 +151,12 @@ class Publisher:
                 'trackedFilesClean': clean, 'releaseBranchAllowed': branch_ok, 'hostVersions': versions,
                 'releasePreflight': preflight, 'currentRelease': current,
                 'unitHashes': {n: sha(v) for n, v in self.units.items()},
+                'mcpAppRequired': mcp_app_changed(current, self.commit),
                 'resumeCompletion': self.args.resume, 'productionActions': False,
                 'validation': 'reuse_receipt' if self.args.reuse_validation or self.args.resume else 'reuse_if_valid_else_full',
                 'requiredAcceptance': ['governance', 'TLS/readiness', 'release-smoke', 'backup',
                     'gateway-runtime', 'conditional-restart', 'pending-warmup', 'identity-isolation'],
-                'blockers': ([] if branch_ok else ['candidate must be integrated into main']) +
+                'blockers': policy_blockers + ([] if branch_ok else ['candidate must be integrated into main']) +
                             ([] if clean else ['prepare the release in a clean checkout']) +
                             [name + ' candidate and reviewed adapter versions differ' for name, v in versions.items()
                              if v['candidate'] != v['reviewed']] +
@@ -159,7 +177,7 @@ class Publisher:
         import lifecycle
         from acceptance import identity_sessions
 
-        plan = self.plan(defer_pi_qualification=True)
+        plan = self.plan(preparing=True)
         # Final Pi observations depend on the wheel produced here.
         blocking = [item for item in plan['blockers'] if item != PI_QUALIFICATION_BLOCKER]
         if blocking:
@@ -169,10 +187,9 @@ class Publisher:
         if labels and not self.args.host_profile:
             raise ValueError('Identity preflight requires the reviewed host profile')
         host = lifecycle.settings(self.args.host_profile) if labels else None
-        mcp_app = bool(git('diff', '--name-only', plan['currentRelease'], self.commit, '--', 'integrations/mcp-app'))
         with ThreadPoolExecutor(max_workers=1) as pool:
             sessions = pool.submit(identity_sessions, host, labels) if labels else None
-            artifact, mode = candidate_artifact(require_receipt=self.args.reuse_validation, mcp_app=mcp_app)
+            artifact, mode = candidate_artifact(require_receipt=self.args.reuse_validation, mcp_app=plan['mcpAppRequired'])
             if sessions:
                 sessions.result()
         if git('rev-parse', 'HEAD') != self.commit or git('status', '--porcelain', '--untracked-files=all'):
@@ -191,7 +208,7 @@ class Publisher:
                 plan['blockers'].append(PI_QUALIFICATION_BLOCKER)
         return {**plan, 'status': 'blocked' if plan['blockers'] else 'prepared', 'validation': mode,
                 'artifact': artifact, 'checkout': str(ROOT), 'python': sys.executable,
-                'identitySessionsChecked': len(labels), 'mcpAppRequired': mcp_app}
+                'identitySessionsChecked': len(labels)}
 
     def gateway_maintenance(self, *, offline=False):
         path = getattr(self.args, 'gateway_maintenance_receipt', None)
@@ -287,10 +304,13 @@ class Publisher:
         maintenance = self.gateway_maintenance()
         if self.args.identity_label and not self.args.resume:
             identity_sessions(host, self.args.identity_label)
-        artifact, validation_mode = candidate_artifact(require_receipt=self.args.reuse_validation or self.args.resume)
+        artifact, validation_mode = candidate_artifact(require_receipt=self.args.reuse_validation or self.args.resume,
+                                                      mcp_app=plan['mcpAppRequired'])
         test_run([sys.executable, '-m', 'unittest', 'tests.test_runtime_governance', 'tests.test_runtime_backup'])
         # Recheck before the first remote mutation, after potentially long validation.
-        if git('rev-parse', 'HEAD') != self.commit or self.plan()['blockers']:
+        checked_plan = self.plan()
+        if (git('rev-parse', 'HEAD') != self.commit or checked_plan['blockers']
+                or checked_plan['currentRelease'] != plan['currentRelease']):
             raise ValueError('Candidate changed during validation')
         if environment(self.args.profile, self.args.host, self.args.remote_root) != self.units:
             raise ValueError('Environment changed during validation')
@@ -359,7 +379,7 @@ class Publisher:
         run(['git', 'push', '--porcelain', 'origin', 'HEAD:refs/heads/main'], env=git_env)
         if run(['git', 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'], env=git_env).split()[0] != self.commit:
             raise ValueError('GitHub verification mismatch')
-        if pi and not self.args.resume:
+        if pi:
             from pi_qualification_inputs import record_baseline
             try:
                 result['piPilot']['qualificationBaseline'] = record_baseline(self, pi, host, artifact)

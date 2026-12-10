@@ -223,6 +223,31 @@ def test_offline_plan_never_connects_and_reports_branch_blocker():
     assert result['blockers']
 
 
+def test_prepare_reports_live_predecessor_and_package_mismatch_before_build(monkeypatch):
+    p = object.__new__(publish.Publisher)
+    p.args = argparse.Namespace(resume=False, reuse_validation=False, remote_root='/fixture')
+    p.commit, p.release, p.units = 'a' * 40, 'a' * 12, {}
+    p.policy = {}
+    p.pi, p.nanobot = None, {'adapterVersion': '0.3.8'}
+    monkeypatch.setattr(p, 'ssh', lambda *_: 'b' * 12)
+    def git(*args):
+        if args[0] == 'remote':
+            return 'https://github.com/guomxin/agentbridge.git'
+        if args[0] == 'show':
+            return '[project]\nversion = "0.3.9"'
+        if args[0] == 'rev-parse':
+            return 'main' if '--abbrev-ref' in args else p.commit
+        return ''
+    monkeypatch.setattr(publish, 'git', git)
+    monkeypatch.setattr(publish.nanobot_release, 'observability',
+                        lambda *_args, **_kwargs: {'compatibility': {'approved': True}})
+    monkeypatch.setattr(publish, 'candidate_artifact', lambda **_: pytest.fail('built a blocked candidate'))
+    result = p.prepare()
+    assert result['status'] == 'blocked' and result['currentRelease'] == 'b' * 12
+    assert result['hostVersions']['nanobot'] == {'candidate': '0.3.9', 'reviewed': '0.3.8'}
+    assert len(result['blockers']) == 2
+
+
 def test_resume_uses_saved_transaction_without_upload():
     publisher = object.__new__(publish.Publisher)
     publisher.args = argparse.Namespace(resume=True, remote_root='/home/test/agentbridge')
@@ -241,7 +266,7 @@ def test_prepare_collects_one_artifact_with_readonly_preflight_and_reports_quali
                                 reuse_validation=False)
     p.commit, p.pi = 'a' * 40, {'instanceId': 'fixture'}
     monkeypatch.setattr(p, 'plan', lambda **_: {'blockers': [publish.PI_QUALIFICATION_BLOCKER],
-        'piPilot': {'compatibility': {'approved': False}}, 'currentRelease': 'b' * 12, 'productionActions': False})
+        'piPilot': {'compatibility': {'approved': False}}, 'currentRelease': 'b' * 12, 'mcpAppRequired': True, 'productionActions': False})
     monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
     checked = []
     monkeypatch.setattr(acceptance, 'identity_sessions', lambda host, labels: checked.extend(labels))
@@ -264,7 +289,7 @@ def test_failed_identity_preflight_precedes_artifact_or_deployment(monkeypatch):
     p = object.__new__(publish.Publisher)
     p.args = argparse.Namespace(offline=False, resume=False, host_profile='reviewed', authorization='reviewed',
                                 identity_label=['first', 'second'], expect_endpoint=['a=b'])
-    monkeypatch.setattr(p, 'plan', lambda: {'blockers': [], 'remoteUrl': 'https://example.invalid'})
+    monkeypatch.setattr(p, 'plan', lambda: {'currentRelease': 'b' * 12, 'mcpAppRequired': False, 'blockers': [], 'remoteUrl': 'https://example.invalid'})
     monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
     monkeypatch.setattr(lifecycle, 'authorize', lambda *_: None)
     monkeypatch.setattr(lifecycle, 'fingerprint', lambda *_: {})
@@ -304,7 +329,7 @@ def test_failed_deployment_cannot_push(host):
         profile='private', host='example.invalid', remote_root='/home/test')
     publisher.commit = 'a' * 40
     publisher.units = {'unit': b'x'}
-    plan = {'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'}
+    plan = {'currentRelease': 'b' * 12, 'mcpAppRequired': False, 'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'}
     with mock.patch.object(publisher, 'plan', return_value=plan), \
          mock.patch.object(lifecycle, 'settings', return_value=host), \
          mock.patch.object(lifecycle, 'authorize'), \
@@ -447,7 +472,7 @@ def test_host_changes_during_validation_refuse_before_deploy(host):
         profile='private', host='example.invalid', remote_root='/home/test')
     publisher.commit = 'a' * 40
     publisher.units = {'unit': b'x'}
-    with mock.patch.object(publisher, 'plan', return_value={'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'}), \
+    with mock.patch.object(publisher, 'plan', return_value={'currentRelease': 'b' * 12, 'mcpAppRequired': False, 'blockers': [], 'remoteUrl': 'https://github.com/guomxin/agentbridge.git'}), \
          mock.patch.object(lifecycle, 'settings', return_value=host), \
          mock.patch.object(lifecycle, 'authorize'), \
          mock.patch.object(lifecycle, 'fingerprint', side_effect=['before', 'changed']), \

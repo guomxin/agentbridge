@@ -17,6 +17,10 @@ NATIVE_TESTS = {
     'scripts/native/acceptance.py': ('tests/test_native_maintenance.py',),
     'scripts/native/publish.py': ('tests/test_native_maintenance.py', 'tests/test_native_gateway_maintenance.py',
                                   'tests/test_pi_native_publish.py'),
+    'scripts/native/pi_qualification_inputs.py': ('tests/test_pi_native_publish.py',),
+    'scripts/native/pi_release.py': ('tests/test_pi_native_publish.py', 'tests/test_pi_same_release.py'),
+    'scripts/native/pi_local.py': ('tests/test_pi_native_local.py',),
+    'scripts/native/nanobot_release.py': ('tests/test_nanobot_native_publish.py',),
 }
 
 

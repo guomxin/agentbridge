@@ -42,17 +42,25 @@ def record_baseline(pub, spec, mac, artifact):
     from pi_release import pinned
 
     receipt = pinned(spec['contractReceipt'])
-    if receipt['commit'] != pub.commit:
-        return 'previous_qualification'
+    if getattr(pub.args, 'resume', False) and receipt['commit'] == pub.commit:
+        return 'original_publication_required'
     with pilot_lock(spec):
         active = active_release(spec)
         archived = private_file(active / 'agentbridge.whl')
-        if (active.name != pub.release or receipt['wheelSha256'] != artifact['sha256']
-                or sha(archived.read_bytes()) != artifact['sha256']):
+        if active.name != pub.release or sha(archived.read_bytes()) != artifact['sha256']:
             raise ValueError('Active Pi archive differs from the qualified release')
         verify_active_configuration(spec, mac, Path(spec['runtimeDir']), active)
         directory = owned_directory(Path(spec['runtimeDir']) / 'qualifications')
-        entry = {'commit': pub.commit, 'wheelSha256': artifact['sha256'], 'inputs': inputs_digest(pub, spec, mac)}
+        origin = receipt['commit']
+        inputs = inputs_digest(pub, spec, mac)
+        qualified = {'commit': origin, 'qualificationCommit': origin, 'wheelSha256': receipt['wheelSha256'],
+                     'inputs': inputs}
+        if origin == pub.commit:
+            if artifact['sha256'] != receipt['wheelSha256']:
+                raise ValueError('Qualified Pi wheel differs from deployment')
+        elif read(private_file(directory / (origin + '-deployment.json'))) != qualified:
+            raise ValueError('Original Pi qualification inputs changed during deployment')
+        entry = {**qualified, 'commit': pub.commit, 'wheelSha256': artifact['sha256']}
         path = directory / (pub.commit + '-deployment.json')
         if path.exists():
             if read(private_file(path)) != entry:
@@ -88,7 +96,8 @@ def verify_equivalent(pub, spec, receipt, artifact):
     root = Path(spec['runtimeDir'])
     baseline = read(private_file(root / 'qualifications' / (original + '-deployment.json')))
     mac = lifecycle.settings(pub.args.host_profile)
-    if baseline != {'commit': original, 'wheelSha256': receipt['wheelSha256'], 'inputs': inputs_digest(pub, spec, mac)}:
+    if baseline != {'commit': original, 'qualificationCommit': original, 'wheelSha256': receipt['wheelSha256'],
+                    'inputs': inputs_digest(pub, spec, mac)}:
         raise ValueError('Pi deployment inputs have changed since qualification')
     active = active_release(spec)
     active_commit = git(ROOT, 'rev-parse', '--verify', active.name + '^{commit}').decode().strip()
@@ -96,6 +105,14 @@ def verify_equivalent(pub, spec, receipt, artifact):
         raise ValueError('Active Pi release identifier does not resolve to its commit')
     compatible_source(ROOT, original, active_commit)
     git(ROOT, 'merge-base', '--is-ancestor', active_commit, pub.commit)
+    # A confirmed switch can still be awaiting its final push. Resume rechecks
+    # that same candidate/installed wheel and the original client evidence.
+    completing_current = getattr(pub.args, 'resume', False) and active_commit == pub.commit
+    if active_commit != original and not completing_current:
+        confirmed = read(private_file(root / 'qualifications' / (active_commit + '-deployment.json')))
+        if confirmed != {**baseline, 'commit': active_commit,
+                         'wheelSha256': sha(private_file(active / 'agentbridge.whl').read_bytes())}:
+            raise ValueError('Active Pi publication lacks the same qualification baseline')
     verify_active_configuration(spec, mac, root, active)
     origin = root / 'releases' / original[:12] / 'agentbridge.whl'
     if origin.resolve() != origin or sha(private_file(origin).read_bytes()) != receipt['wheelSha256']:

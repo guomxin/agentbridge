@@ -275,6 +275,22 @@ def test_equivalent_qualification_requires_confirmed_deployment_identical_inputs
     changed = wheel(root / 'changed.whl', 'changed', 2025)
     with pytest.raises(ValueError,match='wheel contents'):
         reuse.verify_equivalent(pub,spec,receipt,changed)
+    # The next deployment can chain only through a confirmed publication with
+    # the same historical qualification and the actual installed artifact.
+    next_dir = root / 'releases' / candidate[:12]
+    next_dir.mkdir(mode=0o700)
+    next_artifact = wheel(next_dir / 'agentbridge.whl', 'same', 2025)
+    pi_local.configure(spec, mac, root, next_dir, records)
+    (root / 'current').unlink()
+    (root / 'current').symlink_to(next_dir)
+    private(root / 'native-release.json', json.dumps({'stage':'confirmed','candidate':next_dir.name}))
+    with pytest.raises(ValueError, match='Private file missing'):
+        reuse.verify_equivalent(pub,spec,receipt,next_artifact)
+    pub.args.resume = True
+    reuse.verify_equivalent(pub,spec,receipt,next_artifact)
+    assert reuse.record_baseline(pub,spec,mac,next_artifact) == 'recorded'
+    pub.args.resume = False
+    reuse.verify_equivalent(pub,spec,receipt,next_artifact)
     (repo / 'shared.py').write_text('changed')
     pub.commit = commit('shared runtime')
     with pytest.raises(ValueError,match='shared inputs changed'):
@@ -372,7 +388,7 @@ def test_publisher_refuses_before_staging_either_host_if_pi_conformance_changes(
     publisher.args = SimpleNamespace(offline=False,resume=False,reuse_validation=True,identity_label=[],expect_endpoint=[],
                                     host_profile="fixture",authorization="fixture",profile="fixture",host="fixture",remote_root="fixture")
     mac = {"runtimeDir":str(tmp_path),"profileSha256":"original"}
-    monkeypatch.setattr(publisher,"plan",lambda:{"blockers":[],"remoteUrl":"https://test.invalid/repo"})
+    monkeypatch.setattr(publisher,"plan",lambda:{"currentRelease":"b"*12,"mcpAppRequired":False,"blockers":[],"remoteUrl":"https://test.invalid/repo"})
     monkeypatch.setattr(lifecycle,"settings",lambda _:mac)
     monkeypatch.setattr(lifecycle,"authorize",lambda *_:None)
     monkeypatch.setattr(lifecycle,"fingerprint",lambda _:{"host":"verified"})
