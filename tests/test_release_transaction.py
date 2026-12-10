@@ -24,12 +24,15 @@ class FixtureRelease(release.Release):
     fail_backup = False
     change_schema = False
     fail_after_confirmation = False
+    fail_backup_timer = False
 
     def run(self, *args, capture=False, timeout=180):
         args = tuple(str(a) for a in args)
         self.commands.append(args)
         if self.fail_install and "install" in args:
             raise RuntimeError("injected install failure")
+        if self.fail_backup_timer and args[:3] == ("systemctl", "enable", "--now"):
+            raise RuntimeError("injected backup timer failure")
         if self.fail_after_confirmation and args[:3] == ("systemctl", "start", "agentbridge-backup.service"):
             raise RuntimeError("injected ancillary backup failure")
         if "ActiveState" in args:
@@ -254,23 +257,114 @@ class ReleaseTransactionTests(unittest.TestCase):
         self.assertEqual(s.commands, [("chown", "root:agentbridge", str(s.directory)), ("ready", False)])
 
     def test_ancillary_failure_does_not_rollback_confirmed_release(self):
+        # no-migration skips redundant synchronous post-release backup, and a timer failure
+        # after confirmation never rolls back the confirmed service.
         s = self.subject
-        s.fail_after_confirmation = True
-        with self.assertRaisesRegex(RuntimeError, "ancillary"):
+        s.fail_backup_timer = True
+        with self.assertRaisesRegex(RuntimeError, "backup timer failure"):
             s.execute()
         self.assertEqual(s.state["status"], "confirmed")
         self.assertEqual(s.active_release(), "new")
         self.assertNotIn(("ready", True), s.commands)
         receipt = json.loads((s.directory / "deployment.json").read_text())
-        self.assertEqual(receipt["completion"]["post_release_backup"]["status"], "failed")
+        self.assertEqual(receipt["completion"]["backup_timer"]["status"], "failed")
+        self.assertEqual(receipt["completion"]["post_release_backup"]["status"], "skipped")
         recovered = FixtureRelease(s.config, unit_root=s.unit_root)
         recovered.state = receipt
         recovered.commands = []
         recovered.complete()
-        self.assertEqual(recovered.commands, [("systemctl", "start", "agentbridge-backup.service")])
+        self.assertEqual(recovered.commands, [("systemctl", "enable", "--now", "agentbridge-backup.timer")])
         recovered.commands.clear()
         recovered.complete()
         self.assertEqual(recovered.commands, [])
+
+        # reviewed-forward-only still runs and resumes synchronous post-release backup.
+        fwd_config = dict(
+            s.config,
+            releaseId="fwd",
+            policy={"compatibleFrom": ["new"], "dataCompatibility": "reviewed-forward-only", "reason": "Forward semantic change"},
+        )
+        fwd = FixtureRelease(fwd_config, unit_root=s.unit_root)
+        fwd.commands = []
+        fwd.fail_after_confirmation = True
+        with self.assertRaisesRegex(RuntimeError, "ancillary"):
+            fwd.execute()
+        self.assertEqual(fwd.state["status"], "confirmed")
+        fwd_receipt = json.loads((fwd.directory / "deployment.json").read_text())
+        self.assertEqual(fwd_receipt["completion"]["post_release_backup"]["status"], "failed")
+        fwd_recovered = FixtureRelease(fwd_config, unit_root=s.unit_root)
+        fwd_recovered.state = fwd_receipt
+        fwd_recovered.commands = []
+        fwd_recovered.complete()
+        self.assertEqual(fwd_recovered.commands, [("systemctl", "start", "agentbridge-backup.service")])
+        fwd_recovered.commands.clear()
+        fwd_recovered.complete()
+        self.assertEqual(fwd_recovered.commands, [])
+
+    def test_prepare_scopes_compileall_and_uses_wheelhouse_cache(self):
+        s = self.subject
+        s.execute()
+        compile_cmds = [c for c in s.commands if "compileall" in c]
+        self.assertEqual(len(compile_cmds), 1)
+        self.assertEqual(compile_cmds[0][-1], str(s.directory / "venv/lib/site-packages/agentbridge"))
+        install_cmds = [c for c in s.commands if "install" in c]
+        self.assertEqual(len(install_cmds), 1)
+        self.assertIn("--cache-dir", install_cmds[0])
+
+        # With a local wheelhouse, offline --no-index is tried first and falls back to online --cache-dir on CalledProcessError.
+        wheelhouse = s.root / "wheelhouse"
+        wheelhouse.mkdir()
+        (wheelhouse / "dep-1.0.0-py3-none-any.whl").write_bytes(b"dep")
+        cfg = dict(s.config, releaseId="wh", policy={"compatibleFrom": ["new"], "dataCompatibility": "no-migration"})
+        wh = FixtureRelease(cfg, unit_root=s.unit_root)
+        wh.commands = []
+        base_run = wh.run
+
+        def fallback_run(*args, **kwargs):
+            str_args = tuple(str(a) for a in args)
+            if "install" in str_args and "--no-index" in str_args:
+                wh.commands.append(str_args)
+                raise subprocess.CalledProcessError(1, str_args)
+            return base_run(*args, **kwargs)
+
+        with patch.object(wh, "run", side_effect=fallback_run):
+            wh.prepare()
+        wh_installs = [c for c in wh.commands if "install" in c]
+        self.assertEqual(len(wh_installs), 2)
+        self.assertIn("--no-index", wh_installs[0])
+        self.assertIn("--find-links", wh_installs[0])
+        self.assertIn("--cache-dir", wh_installs[1])
+        self.assertIn("--find-links", wh_installs[1])
+
+    def test_prune_old_releases_keeps_protected_and_recent_only(self):
+        s = self.subject
+        s.execute()
+        releases = s.root / "releases"
+        # Populate 7 older confirmed, 4 failed, 1 manual_recovery_required, 1 switching, and root/venv.
+        (s.root / "venv").mkdir()
+        (s.root / "venv/marker").write_text("keep")
+        for idx in range(7):
+            d = releases / f"conf{idx:02d}"
+            d.mkdir()
+            r = d / "deployment.json"
+            r.write_text(json.dumps({"status": "confirmed"}))
+            os.utime(r, (1000 + idx, 1000 + idx))
+        for idx in range(4):
+            d = releases / f"fail{idx:02d}"
+            d.mkdir()
+            r = d / "deployment.json"
+            r.write_text(json.dumps({"status": "rolled_back" if idx % 2 else "preparation_failed"}))
+            os.utime(r, (2000 + idx, 2000 + idx))
+        for special, status in (("manual01", "manual_recovery_required"), ("inflight01", "switching")):
+            d = releases / special
+            d.mkdir()
+            (d / "deployment.json").write_text(json.dumps({"status": status}))
+
+        s.prune_old_releases(keep_confirmed=5, keep_failed=2)
+        remaining = {p.name for p in releases.iterdir()}
+        self.assertTrue({"new", "manual01", "inflight01", "conf02", "conf03", "conf04", "conf05", "conf06", "fail02", "fail03"} <= remaining)
+        self.assertFalse(remaining & {"conf00", "conf01", "fail00", "fail01"})
+        self.assertTrue((s.root / "venv/marker").is_file())
 
     def test_completion_rejects_unconfirmed_or_different_current_release(self):
         s = self.subject

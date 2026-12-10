@@ -345,7 +345,6 @@ def test_publisher_dispatch_keeps_gateway_maintenance_and_normal_resume_separate
     monkeypatch.setattr(pi_qualification_inputs, 'record_baseline', lambda *_: 'verified')
     monkeypatch.setattr(publish, 'git', lambda *_: pub.commit)
     monkeypatch.setattr(publish, 'run', command)
-    monkeypatch.setattr(publish, 'test_run', lambda *_: None)
     monkeypatch.setattr(publish, 'candidate_artifact', lambda **_: (f.artifact, 'reused'))
     monkeypatch.setattr(publish, 'environment', lambda *_: pub.units)
     pub.args.gateway_maintenance_receipt = 'reviewed' if maintenance else None
@@ -401,3 +400,20 @@ def test_first_host_installation_requires_an_unambiguous_empty_predecessor(fixtu
                 progress.begin(f.pub, 'pi', f.pub.pi, f.host)
         else:
             assert progress.begin(f.pub, 'pi', f.pub.pi, f.host) is False
+
+
+def test_begin_caches_observation_for_admission_without_second_observe(fixture, monkeypatch):
+    f = fixture
+    observe_calls = []
+
+    def counting_remote(pub, spec, action, **kw):
+        if action == 'observe':
+            observe_calls.append(spec['instanceId'])
+        return f.observed.copy()
+
+    monkeypatch.setattr(pi_release, 'remote', counting_remote)
+    with nanobot_release.pilot_lock(f.pub.pi):
+        assert progress.begin(f.pub, 'pi', f.pub.pi, f.host) is False
+    assert observe_calls == ['pi']
+    cached = f.pub._last_host_observe.pop(('pi', f.pub.release))
+    assert cached == f.observed

@@ -106,6 +106,47 @@ def test_forward_only_preflight_requires_explicit_review_reason():
     assert publish.compatibility('a'*12, 'b'*12, policy) == 'compatible'
 
 
+def test_ancestor_policy_compatibility_and_deploy_resolution(tmp_path, monkeypatch):
+    policy = {'schemaVersion': 'agentbridge.release-policy.v1', 'compatibleFrom': 'ancestor', 'dataCompatibility': 'no-migration', 'reason': 'ok'}
+    with pytest.raises(ValueError, match='verified Git ancestor'):
+        publish.check_policy('a' * 12, policy, ancestor_verified=False)
+    publish.check_policy('a' * 12, policy, ancestor_verified=True)
+    for mode in ('reviewed-forward-only', 'reviewed-schema-transition'):
+        with pytest.raises(ValueError, match='exact predecessor'):
+            publish.check_policy('a' * 12, {**policy, 'dataCompatibility': mode}, ancestor_verified=True)
+    with mock.patch.object(publish, 'verify_git_ancestor', return_value='a' * 40) as verify:
+        assert publish.compatibility('a' * 12, 'b' * 12, policy) == 'compatible'
+        verify.assert_called_once_with('a' * 12, 'HEAD')
+
+    wheel = tmp_path / 'pkg.whl'
+    wheel.write_bytes(b'wheel')
+    manifest = tmp_path / 'artifact.json'
+    manifest.write_text('{}')
+    receipt = tmp_path / 'validation.json'
+    receipt.write_text('{}')
+    pub = object.__new__(publish.Publisher)
+    pub.args = argparse.Namespace(resume=False, remote_root='/home/test/agentbridge', host='example.invalid')
+    pub.commit, pub.release = 'b' * 40, 'b' * 12
+    pub.policy = policy
+    pub.units = {}
+    pub.ssh_options = []
+    pub.target = 'root@example.invalid'
+    pub._verified_predecessor = 'a' * 12
+    monkeypatch.setattr(publish, 'verify_git_ancestor', lambda live, cand: 'a' * 40)
+    monkeypatch.setattr(publish, 'run', lambda *a, **kw: None)
+    captured = {}
+    def fake_ssh(_script, *, input=None, timeout=1800):
+        captured['input'] = input
+    monkeypatch.setattr(pub, 'ssh', fake_ssh)
+    pub.deploy({'wheel': str(wheel), 'manifest': str(manifest), 'receiptPath': str(receipt),
+                'receiptSha256': common.sha(receipt.read_bytes()), 'sha256': common.sha(wheel.read_bytes())})
+    import base64, re as _re
+    m = _re.search(r"printf '%s' '?([^'\s]+)'? \| base64 --decode > \"\$tmp/config\.json\"", captured['input'])
+    tx = json.loads(base64.b64decode(m.group(1)))
+    assert tx['policy']['compatibleFrom'] == ['a' * 12]
+    assert tx['policy']['resolvedFrom'] == 'ancestor'
+
+
 def test_unit_hash_and_external_path_gate(private):
     unit = private('unit', 'approved bytes')
     units = {name: {'path': str(unit), 'sha256': common.sha(unit.read_bytes())}
@@ -338,7 +379,6 @@ def test_failed_deployment_cannot_push(host):
          mock.patch.object(publish, 'environment', return_value=publisher.units), \
          mock.patch.object(publish, 'git', return_value=publisher.commit), \
          mock.patch.object(publish, 'candidate_artifact', return_value=({}, 'reused')), \
-         mock.patch.object(publish, 'test_run'), \
          mock.patch.object(publish, 'run', return_value='{}') as execute, \
          mock.patch.object(publisher, 'deploy', side_effect=RuntimeError('injected failure')):
         with pytest.raises(RuntimeError, match='injected failure'):
@@ -480,7 +520,6 @@ def test_host_changes_during_validation_refuse_before_deploy(host):
          mock.patch.object(publish, 'environment', return_value=publisher.units), \
          mock.patch.object(publish, 'git', return_value=publisher.commit), \
          mock.patch.object(publish, 'candidate_artifact', return_value=({}, 'reused')), \
-         mock.patch.object(publish, 'test_run'), \
          mock.patch.object(publish, 'run', return_value='{}'), \
          mock.patch.object(publisher, 'deploy') as deploy:
         with pytest.raises(ValueError, match='changed during validation'):
@@ -501,3 +540,66 @@ def test_apply_returns_outstanding_evidence_before_any_mutation(monkeypatch):
     monkeypatch.setattr(pub, 'prepare', lambda existing: pending if existing is plan else pytest.fail('changed plan'))
     monkeypatch.setattr(pub, 'deploy', lambda *_: pytest.fail('deployed without qualification'))
     assert pub.execute() == pending
+
+
+def test_reused_validation_skips_second_plan_and_checks_artifact_before_push(tmp_path, host, monkeypatch):
+    receipt = tmp_path / 'validation.json'
+    wheel = tmp_path / 'pkg.whl'
+    receipt.write_text('{"status":"succeeded"}')
+    wheel.write_bytes(b'wheel-bytes')
+    artifact = {
+        'receiptPath': str(receipt),
+        'receiptSha256': common.sha(receipt.read_bytes()),
+        'wheel': str(wheel),
+        'sha256': common.sha(wheel.read_bytes()),
+    }
+    publisher = object.__new__(publish.Publisher)
+    publisher.args = argparse.Namespace(
+        offline=False, reuse_validation=True, resume=False,
+        host_profile='private', authorization='private', identity_label=[], expect_endpoint=[],
+        profile=str(tmp_path / 'env.json'), host='example.invalid', remote_root='/home/test',
+        github_identity=None, github_known_hosts=None,
+    )
+    Path(publisher.args.profile).write_text('{"schema":"agentbridge.environment.v1"}')
+    publisher._profile_sha = common.sha(Path(publisher.args.profile).read_bytes())
+    publisher.commit, publisher.release = 'a' * 40, 'a' * 12
+    publisher.units = {'unit': b'x'}
+    plan_calls = []
+
+    def fake_plan():
+        plan_calls.append(1)
+        return {'currentRelease': 'b' * 12, 'mcpAppRequired': False, 'blockers': [],
+                'remoteUrl': 'https://github.com/guomxin/agentbridge.git'}
+
+    monkeypatch.setattr(publisher, 'plan', fake_plan)
+    monkeypatch.setattr(lifecycle, 'settings', lambda _: host)
+    monkeypatch.setattr(lifecycle, 'authorize', lambda *_: None)
+    monkeypatch.setattr(lifecycle, 'fingerprint', lambda _: 'same')
+    monkeypatch.setattr(lifecycle, 'observe', lambda _: None)
+    monkeypatch.setattr(lifecycle, 'decision', lambda *_: {'required': False})
+    monkeypatch.setattr(acceptance, 'warmup', lambda *_: None)
+    monkeypatch.setattr(acceptance, 'acceptance', lambda *_: {'status': 'succeeded'})
+    monkeypatch.setattr(publish, 'environment', lambda *_: pytest.fail('unexpected profile re-read'))
+    monkeypatch.setattr(publish, 'git', lambda *_: publisher.commit)
+    monkeypatch.setattr(publish, 'candidate_artifact', lambda **_: (artifact, 'reused'))
+    monkeypatch.setattr(publisher, 'deploy', lambda *_: None)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        if 'ls-remote' in argv:
+            return publisher.commit
+        return ''
+
+    monkeypatch.setattr(publish, 'run', fake_run)
+    result = publisher.execute()
+    assert result['pushed'] is True
+    assert len(plan_calls) == 1
+    assert not any('agentbridge_artifact.py' in str(a) for cmd in calls for a in cmd)
+
+    # Tampered wheel before push must fail closed without invoking git push.
+    calls.clear()
+    wheel.write_bytes(b'tampered')
+    with pytest.raises(ValueError, match='wheel changed'):
+        publisher.execute()
+    assert not any('push' in cmd for cmd in calls)

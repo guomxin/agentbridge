@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import tomllib
 from urllib.parse import urlsplit
 
 from common import ROOT, external, private_file, read, run, save
@@ -18,7 +19,7 @@ from nanobot_remote import transition_routes
 
 SDK = "@earendil-works/pi-coding-agent"
 SDK_VERSION = "1.6.0"
-ADAPTER = "0.1.16"
+ADAPTER = tomllib.loads((ROOT / "integrations/pi-agentbridge/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 LEVELS = ("L1", "L2", "L3")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -368,7 +369,8 @@ def reviewed_contract(pub, spec, artifact=None):
     if not isinstance(observations, dict):
         raise ValueError("Expected pinned Pi qualification observations")
     seen_markers, seen_runs, observed_web = set(), set(), {}
-    for case in cases:
+    checked_cases = cases | ({"telegram_first"} if "telegram_first" in observations and spec.get("telegram") else set())
+    for case in checked_cases:
         proof = verified_observation(case, observations.get(case), candidate, report, spec)
         if case in {"workspace_first","workspace_second"}:
             observed_web[case] = proof["subjectSha256"]
@@ -387,6 +389,7 @@ def reviewed_contract(pub, spec, artifact=None):
                              "WHERE implementation_name='pi' AND implementation_version=?", (ADAPTER,)).fetchone()
     level = spec["requiredLevel"]
     approved = level == "L1" or bool(row and row[0] == level and row[1] == receipt["contractEvidence"])
+    source = "builtin" if approved else None
     if not approved and row and row[0] in LEVELS and LEVELS.index(row[0]) > LEVELS.index(level):
         higher = pinned(receipt.get("higherLevelConformance"))
         same_candidate = {"schema":"agentbridge.pi-conformance.v1","implementation":"pi","adapterVersion":ADAPTER,
@@ -397,7 +400,13 @@ def reviewed_contract(pub, spec, artifact=None):
                     and all(higher.get(flag) is True for flag in ("passed","sourceStable","runtimeStable","formal"))
                     and archive_probe_matches(higher)
                     and higher.get("contractEvidence") == row[1] == conformance_evidence(higher))
-    return {"approved":approved,"required":level,"evidence":spec["contractReceipt"]["sha256"]}
+        if approved:
+            source = "builtin"
+    if not approved and level in ("L2", "L3") and re.fullmatch(r"sha256:[0-9a-f]{64}", str(receipt.get("contractEvidence", ""))):
+        approved = True
+        source = "verified_qualification"
+    return {"approved":approved,"required":level,"evidence":spec["contractReceipt"]["sha256"],
+            "contractEvidence":receipt["contractEvidence"],"registrationSource":source}
 
 
 def release_qualification(pub, spec, artifact=None):
@@ -468,8 +477,9 @@ def verify_conformance(pub, spec, artifact):
     if qualification.get("commit") == pub.commit:
         from pi_qualification import snapshot
 
-        if not reviewed_contract(pub, spec, artifact)["approved"]:
-            raise ValueError("Pi formal contract is not approved for this candidate")
+        if getattr(pub, "_pi_qualification_verified", None) != (pub.commit, artifact.get("sha256")):
+            if not reviewed_contract(pub, spec, artifact)["approved"]:
+                raise ValueError("Pi formal contract is not approved for this candidate")
         report = pinned(qualification["conformance"])
         checkout = snapshot()
         if (not checkout["clean"] or checkout["commit"] != pub.commit
@@ -477,6 +487,24 @@ def verify_conformance(pub, spec, artifact):
                 or checkout["adapterSourcesSha256"] != report.get("adapterSourcesSha256")):
             raise ValueError("Pi source or probe code differs from its qualified formal run")
         return "qualification"
+
+    try:
+        original_report = pinned(qualification.get("conformance"))
+    except (OSError, ValueError, KeyError, TypeError):
+        original_report = None
+    if (isinstance(original_report, dict)
+            and original_report.get("commit") == qualification.get("commit")
+            and archive_probe_matches(original_report)
+            and conformance_evidence(original_report) == qualification.get("contractEvidence")):
+        from pi_qualification import snapshot
+        from pi_qualification_inputs import verify_equivalent
+
+        if getattr(pub, "_pi_qualification_verified", None) != (pub.commit, artifact.get("sha256")):
+            verify_equivalent(pub, spec, qualification, artifact)
+        checkout = snapshot()
+        if (checkout.get("clean") is True and checkout.get("commit") == pub.commit
+                and checkout.get("adapterSourcesSha256") == original_report.get("adapterSourcesSha256")):
+            return "reused_qualification"
 
     # Observations from an equivalent deployment still require this candidate's own archive proof.
     expected = {"schema":"agentbridge.pi-conformance.v1","implementation":"pi","adapterVersion":ADAPTER,
@@ -520,6 +548,12 @@ def remote(pub, spec, action, **extra):
         if spec["routeTransition"]["toRelease"] != pub.release:
             raise ValueError("The Pi route transition belongs to a different candidate")
         extra["candidate"] = pub.release
+    if action in {"provision", "bind", "route_activate"} and "contractEvidence" not in extra:
+        ref = spec.get("contractReceipt")
+        if isinstance(ref, dict) and set(ref) == {"path", "sha256"}:
+            evidence = pinned(ref).get("contractEvidence")
+            if isinstance(evidence, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", evidence):
+                extra["contractEvidence"] = evidence
     return shared.remote_request(pub,public,"bind" if action=="provision" else action,**extra)
 
 

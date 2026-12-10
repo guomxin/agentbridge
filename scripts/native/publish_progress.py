@@ -83,7 +83,7 @@ def staged_routes(pub, name, spec, central):
     return checksums
 
 
-def preimage(pub, name, spec, mac, *, central):
+def _preimage_with_observation(pub, name, spec, mac, *, central):
     import pi_local
     import pi_release
 
@@ -135,12 +135,18 @@ def preimage(pub, name, spec, mac, *, central):
         'credentials': [file_hash(p) if os.path.lexists(p) else None for p in credentials],
         'jobs': {label: [path.exists(), loaded] for label, (path, _, loaded) in jobs.items()},
     }
-    return {
+    info = {
         'stable': stable,
         'originalCandidate': last.get('candidate'),
         'originalTransaction': digest(last),
         'digest': digest(snapshot),
     }
+    return info, observation
+
+
+def preimage(pub, name, spec, mac, *, central):
+    info, _ = _preimage_with_observation(pub, name, spec, mac, central=central)
+    return info
 
 
 def prepare(pub, mac, fingerprint, artifact, current, hosts):
@@ -255,11 +261,15 @@ def begin(pub, name, spec, mac):
     expected = plan['hosts'][name]
     if pub.args.resume and not expected['stable']:
         raise ValueError('Uncertain original host predecessor; inspect the original transaction')
-    if preimage(pub, name, spec, mac, central=pub.release) != expected:
+    current_preimage, observation = _preimage_with_observation(pub, name, spec, mac, central=pub.release)
+    if current_preimage != expected:
         raise ValueError('Original host predecessor, bindings or staged route changed')
     if pub.args.resume:
         nanobot_release.verify_bot(spec)
     persist(path, {'plan': signature, 'stage': 'started'})
+    if not hasattr(pub, '_last_host_observe') or pub._last_host_observe is None:
+        pub._last_host_observe = {}
+    pub._last_host_observe[(name, pub.release)] = observation
     return False
 
 

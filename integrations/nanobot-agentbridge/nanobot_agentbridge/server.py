@@ -18,6 +18,7 @@ from .skill_scope import valid_trial
 import httpx
 from aiohttp import web
 
+from . import COORDINATOR_VERSION, VERSION
 from .private_files import private_directory, private_file, private_text
 from .cards import CredentialCards, coordinated_waiting, present_coordinated, present_credential
 from .media import clear_stale_images, staged_attachments, validate_attachments
@@ -293,7 +294,7 @@ class Host:
             from .workspace_query_delivery import acknowledge_receipt
             return await acknowledge_receipt(self, body, host_type="nanobot")
         if action == "ready":
-            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":"0.3.9" if self.coordinator else "0.2.0",
+            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":COORDINATOR_VERSION if self.coordinator else VERSION,
                     "capabilities":["chat", "attachments", *(["credential_card"] if self.card_origins else []), *(["skill_trial"] if self.skill_trials else []), *(["skills","skill_model"] if self.skills else [])]}
         if action == "telegram-enroll":
             return {"confirmed":await self.enrollment.confirm(body["botId"],body["senderId"],body["code"])}

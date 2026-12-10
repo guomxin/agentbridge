@@ -24,6 +24,7 @@ from agentbridge.mcp.resource_budget import BoundedMcpProtocol, bounded_mcp_app
 from agentbridge.workspace.gateway import GatewayRequestError
 from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
 from tests.support.action_matrix_acceptance import ActionMatrixAcceptanceFixture
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
 from tests.support.business_draft_acceptance import OWNER
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_mcp_fixture import private_file
@@ -146,11 +147,12 @@ def run(python, lost, browser=False, restart=False, twice=False,plan=False,*,exe
         # A candidate-only compatibility entry in this throw-away database permits exercising the gate.
         with sqlite3.connect(fixture.service.db_path) as db:
             db.execute(
-                "INSERT OR IGNORE INTO agent_host_compatibility VALUES('nanobot','0.3.9','L3','isolated-candidate-conformance','isolated-fixture',CURRENT_TIMESTAMP)"
+                "INSERT OR IGNORE INTO agent_host_compatibility VALUES('nanobot',?,'L3','isolated-candidate-conformance','isolated-fixture',CURRENT_TIMESTAMP)",
+                (NANOBOT_ADAPTER_VERSION,),
             )
             assert db.execute(
                 "SELECT accepted_level FROM agent_host_compatibility WHERE implementation_name=? AND implementation_version=?",
-                ("nanobot","0.3.9"),
+                ("nanobot", NANOBOT_ADAPTER_VERSION),
             ).fetchone()==("L3",)
         cfg = validate_central_mcp_server_config(
             host="127.0.0.1",

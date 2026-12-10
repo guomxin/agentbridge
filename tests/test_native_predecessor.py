@@ -118,3 +118,25 @@ def test_invalid_online_identity_and_incompatible_modes_do_not_pass(draft):
     for action in ('--offline', '--resume', '--rollback-pi'):
         result = check(head[:12], action)
         assert result['status'] == 'failed' and '--check-predecessor' in result['reason']
+
+
+def test_ancestor_policy_accepts_live_ancestors_only_for_no_migration(draft):
+    head, path, policy, git, check = draft
+    policy['compatibleFrom'] = 'ancestor'
+    path.write_text(json.dumps(policy))
+    assert check(head[:12])['status'] == 'predecessor_checked'
+    git('commit', '--allow-empty', '-m', 'advance')
+    assert check(head[:12])['status'] == 'predecessor_checked'
+    git('switch', '-c', 'other', head)
+    git('commit', '--allow-empty', '-m', 'diverged')
+    other = git('rev-parse', 'HEAD')
+    git('switch', 'development')
+    for bad_live in ('f' * 12, other[:12]):
+        blocked = check(bad_live)
+        assert blocked['status'] == 'blocked'
+        assert len(blocked['blockers']) == 1 and 'local Git history' in blocked['blockers'][0]
+    for mode, extra in (('reviewed-forward-only', {}),
+                        ('reviewed-schema-transition', {'schemaTransitions': {'agentbridge.db': {'beforeSha256': '0' * 64, 'afterSha256': '1' * 64}}})):
+        path.write_text(json.dumps({**policy, 'dataCompatibility': mode, **extra}))
+        rejected = check(head[:12])
+        assert rejected['status'] == 'blocked' and 'deploy/release-policy.json' in rejected['blockers'][0]

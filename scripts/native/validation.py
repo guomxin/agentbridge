@@ -26,6 +26,10 @@ NATIVE_TESTS = {
     'scripts/native/pi_release.py': ('tests/test_pi_native_publish.py', 'tests/test_pi_same_release.py'),
     'scripts/native/pi_local.py': ('tests/test_pi_native_local.py',),
     'scripts/native/nanobot_release.py': ('tests/test_nanobot_native_publish.py',),
+    'scripts/native/nanobot_remote.py': ('tests/test_nanobot_native_publish.py', 'tests/test_pi_native_publish.py'),
+    'scripts/agentbridge_release.py': ('tests/test_release_transaction.py',),
+    'scripts/agentbridge_artifact.py': ('tests/test_release_artifact.py',),
+    'scripts/validation_plan.py': ('tests/test_validation_plan.py', 'tests/test_ci_validation.py'),
 }
 
 

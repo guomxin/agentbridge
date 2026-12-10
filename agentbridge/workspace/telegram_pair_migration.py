@@ -4,7 +4,7 @@ from datetime import datetime
 import math
 import json
 
-from agentbridge.core.workspace_query_delivery import SUPPORTED_VERSIONS, registered
+from agentbridge.core.workspace_query_delivery import is_supported_v2_version, registered
 
 
 PROTOCOL_META = "io.agentbridge/telegram-pairing-version"
@@ -38,8 +38,7 @@ def deployment_token(db, subject, instance, bot):
         AND h.state='enabled' AND h.all_subjects=0 AND e.user_subject=a.user_subject AND e.state='active'
         AND EXISTS(SELECT 1 FROM workspace_host_visibility v WHERE v.instance_id=h.instance_id AND v.user_subject=a.user_subject)""",
         (subject, instance)).fetchone()
-    supported = SUPPORTED_VERSIONS["nanobot"]
-    if not row or row["adapter_version"] not in supported:
+    if not row or not is_supported_v2_version("nanobot", row["adapter_version"]):
         return None
     try:
         spec = route_specs_for("nanobot").get(row["route_ref"]) or {}
@@ -50,12 +49,14 @@ def deployment_token(db, subject, instance, bot):
         return None
     if not registered(db, subject, "nanobot", ("nanobot", instance), None):
         return None
-    candidates = db.execute("""SELECT DISTINCT r.token_id, t.label FROM agent_host_registrations r
+    rows = db.execute("""SELECT DISTINCT r.token_id, t.label, r.host_version FROM agent_host_registrations r
+        JOIN agent_host_compatibility c ON c.implementation_name=r.agent_host
+          AND c.implementation_version=r.host_version AND c.accepted_level='L3' AND c.evidence_digest!=''
         JOIN mcp_identity_tokens t ON t.token_id=r.token_id AND t.user_subject=r.user_subject
         WHERE r.user_subject=? AND r.agent_host='nanobot' AND r.host_instance_id=?
-        AND r.host_version IN (SELECT value FROM json_each(?))
         AND r.accepted_level='L3' AND r.compatibility_status='approved' AND t.state='active'
-        AND julianday(t.expires_at)>julianday('now')""", (subject, instance, json.dumps(supported))).fetchall()
+        AND julianday(t.expires_at)>julianday('now')""", (subject, instance)).fetchall()
+    candidates = [(r[0], r[1]) for r in rows if is_supported_v2_version("nanobot", r[2])]
     if len(candidates) != 1:
         return None
     token, label = candidates[0][0], candidates[0][1]

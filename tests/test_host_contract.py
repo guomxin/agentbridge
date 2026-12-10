@@ -364,6 +364,51 @@ class HostContractStoreTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(dict(remaining), {"user-a": 1, "user-b": 1})
 
+    def test_single_source_adapter_versions_stay_aligned(self) -> None:
+        import sys
+        import tomllib
+        from agentbridge.core.workspace_query_delivery import VERSIONS, is_supported_v2_version
+
+        sys.path.insert(0, str(ROOT / "integrations/nanobot-agentbridge"))
+        sys.path.insert(0, str(ROOT / "integrations/pi-agentbridge"))
+        sys.path.insert(0, str(ROOT / "integrations/reference-host"))
+        sys.path.insert(0, str(ROOT / "scripts/native"))
+        import nanobot_agentbridge
+        import pi_agentbridge
+        import pi_release
+        from reference_host.bound_coordinator import IMPLEMENTATION, PI_IMPLEMENTATION
+
+        nano_ver = tomllib.loads((ROOT / "integrations/nanobot-agentbridge/pyproject.toml").read_text())["project"]["version"]
+        pi_ver = tomllib.loads((ROOT / "integrations/pi-agentbridge/pyproject.toml").read_text())["project"]["version"]
+        self.assertEqual(nanobot_agentbridge.COORDINATOR_VERSION, nano_ver)
+        self.assertEqual(IMPLEMENTATION.version, nano_ver)
+        self.assertEqual(VERSIONS["nanobot"], nano_ver)
+        self.assertEqual(pi_agentbridge.VERSION, pi_ver)
+        self.assertEqual(PI_IMPLEMENTATION.version, pi_ver)
+        self.assertEqual(pi_release.ADAPTER, pi_ver)
+        self.assertEqual(VERSIONS["pi"], pi_ver)
+        self.assertTrue(is_supported_v2_version("pi", "0.1.99"))
+        self.assertFalse(is_supported_v2_version("pi", "0.1.7"))
+
+    def test_approve_compatibility_enables_new_version_without_affecting_unknown_versions(self) -> None:
+        self.store.approve_compatibility(
+            implementation_name="reference-host",
+            implementation_version="0.1.99",
+            accepted_level="L3",
+            evidence_digest="sha256:" + "a" * 64,
+        )
+        profile = deepcopy(self.profile)
+        profile["implementation"]["version"] = "0.1.99"
+        result = self.store.negotiate(user_subject="user-a", token_id="token-a", profile=profile)
+        self.assertEqual("L3", result["acceptedLevel"])
+        self.assertEqual("approved", result["compatibilityStatus"])
+
+        unknown = deepcopy(self.profile)
+        unknown["implementation"]["version"] = "0.1.98"
+        downgraded = self.store.negotiate(user_subject="user-a", token_id="token-a", profile=unknown)
+        self.assertEqual("L1", downgraded["acceptedLevel"])
+        self.assertEqual("unrecognized", downgraded["compatibilityStatus"])
+
 
 if __name__ == "__main__":
     unittest.main()

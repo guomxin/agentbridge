@@ -185,18 +185,19 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
     checkout = {key: report[key] for key in ("clean", "commit", "sourceSha256", "adapterSourcesSha256")}
     monkeypatch.setattr(qualify,"snapshot",lambda:checkout)
     output = tmp_path/"assembled.json"
-    assert qualify.assemble(spec,report_ref["path"],[],output)["missing"] == ["real_model","telegram_first","workspace_first","workspace_second"]
+    assert qualify.assemble(spec,report_ref["path"],[],output)["missing"] == ["real_model","workspace_first","workspace_second"]
     assert not output.exists()
-    inputs = [tmp_path/v for v in ("real_model","telegram_first","workspace_first","workspace_second")]
+    inputs = [tmp_path/v for v in ("real_model","workspace_first","workspace_second")]
     wrong = pin("wrong-client",{**json.loads((tmp_path/"workspace_first").read_text()),
                                 "subjectSha256":hashlib.sha256(b"two").hexdigest()})
     with pytest.raises(ValueError,match="wrong reviewed account"):
-        qualify.assemble(spec,report_ref["path"],[*inputs[:2],wrong["path"],inputs[-1]],output)
+        qualify.assemble(spec,report_ref["path"],[inputs[0],wrong["path"],inputs[2]],output)
     web_only = {key:value for key,value in spec.items() if key != "telegram"}
     with pytest.raises(ValueError,match="cover both"):
-        qualify.assemble(web_only,report_ref["path"],[inputs[0],wrong["path"],inputs[-1]],output)
+        qualify.assemble(web_only,report_ref["path"],[inputs[0],wrong["path"],inputs[2]],output)
     result = qualify.assemble(spec,report_ref["path"],inputs,output)
     assert result["complete"]
+    assert "telegram_first" not in json.loads(output.read_text())["observations"]
     qualified = {**spec, "contractReceipt": result["contractReceipt"]}
     assert pi.reviewed_contract(pub, qualified, artifact)["approved"]
     assert pi.verify_conformance(pub, qualified, artifact) == "qualification"
@@ -207,6 +208,9 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
     with pytest.raises(ValueError, match="different central wheel"):
         pi.verify_conformance(pub, qualified, {"sha256": "f"*64})
     assert qualify.assemble(spec,report_ref["path"],list(reversed(inputs)),output) == result
+    with_tg = qualify.assemble(spec, report_ref["path"], [*inputs, tmp_path / "telegram_first"], tmp_path / "assembled-with-tg.json")
+    assert with_tg["complete"] and "telegram_first" in with_tg["cases"]
+    assert pi.reviewed_contract(pub, {**spec, "contractReceipt": with_tg["contractReceipt"]}, artifact)["approved"]
     import pi_qualification_inputs
     verified = []
     monkeypatch.setattr(pi_qualification_inputs, "verify_equivalent", lambda *args: verified.append(args))
@@ -216,7 +220,7 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
     assert len(verified) == 1 and equivalent["approved"] and equivalent["reusedQualification"]
     assert equivalent["qualificationCommit"] == pub.commit
     next_action, = pi.qualification_next_steps(next_pub, qualified, {"sha256":"9"*64})
-    assert next_action["requiredInputs"] == ["conformance", "real_model", "telegram_first", "workspace_first", "workspace_second"]
+    assert next_action["requiredInputs"] == ["conformance", "real_model", "workspace_first", "workspace_second"]
     assert pi.qualification_next_steps(pub, qualified, artifact, review={"approved":False}) == [
         {"component":"pi","action":"review_contract_registration","level":"L1"}]
     # The ordinary exact-candidate verifier (including the restore path) still rejects this receipt.
@@ -312,6 +316,38 @@ def test_equivalent_qualification_requires_confirmed_deployment_identical_inputs
     assert reuse.record_baseline(pub,spec,mac,next_artifact) == 'recorded'
     pub.args.resume = False
     reuse.verify_equivalent(pub,spec,receipt,next_artifact)
+    # Admin static UI, MCP App, CI, native scripts, and non-Pi tests are reusable;
+    # wheel member comparison ignores agentbridge/admin/static/ and its RECORD lines.
+    for rel, text in (
+        ('agentbridge/admin/static/admin.css', 'body { color: #111; }'),
+        ('integrations/mcp-app/src/app.ts', 'export const v = 1;'),
+        ('.github/workflows/validate.yml', 'name: ci'),
+        ('scripts/native/publish.py', '# comment'),
+        ('tests/test_admin_modules.mjs', 'test("ok", () => {});'),
+    ):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    pub.commit = commit('non-pi changes')
+    with zipfile.ZipFile(root / 'admin-ui.whl', 'w') as bundle:
+        for name, content in [
+            ('agentbridge/core.py', 'same'),
+            ('agentbridge/admin/static/admin.css', 'body { color: #111; }'),
+            ('agentbridge.dist-info/RECORD', 'record\nagentbridge/admin/static/admin.css,sha256=y,22\n'),
+        ]:
+            bundle.writestr(zipfile.ZipInfo(name, (2025, 1, 1, 0, 0, 0)), content)
+    (root / 'admin-ui.whl').chmod(0o600)
+    admin_artifact = {'wheel': str(root / 'admin-ui.whl'), 'sha256': pi.file_digest(root / 'admin-ui.whl')}
+    reuse.verify_equivalent(pub, spec, receipt, admin_artifact)
+    # Pi-bundled packages and shared Python files must still reject qualification reuse.
+    for blocked in ('integrations/nanobot-agentbridge/nanobot_agentbridge/server.py', 'agentbridge/core.py', 'shared.py'):
+        target = repo / blocked
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('changed')
+        pub.commit = commit('blocked ' + blocked)
+        with pytest.raises(ValueError, match='shared inputs changed'):
+            reuse.verify_equivalent(pub, spec, receipt, admin_artifact)
+        git('reset', '--hard', 'HEAD~1')
     (repo / 'shared.py').write_text('changed')
     pub.commit = commit('shared runtime')
     with pytest.raises(ValueError,match='shared inputs changed'):
@@ -416,7 +452,6 @@ def test_publisher_refuses_before_staging_either_host_if_pi_conformance_changes(
     monkeypatch.setattr(publish,"candidate_artifact",lambda **_:({"sha256":"b"*64},"reused"))
     monkeypatch.setattr(publish,"environment",lambda *_:publisher.units)
     monkeypatch.setattr(publish,"git",lambda *_:publisher.commit)
-    monkeypatch.setattr(publish,"test_run",lambda *_:None)
     monkeypatch.setattr(pi,"profile_for",lambda _:publisher.pi)
     monkeypatch.setattr(pi,"release_qualification",lambda *_:{"approved":True})
     def fail(*args):
@@ -511,7 +546,61 @@ def test_cross_candidate_cache_retests_a_matching_contract_without_archive_evide
     assert pi.archive_probe_matches(pi.read(cache))
 
 
-@pytest.mark.parametrize(("old_version", "new_version"), [("0.1.0", "0.1.1"), ("0.1.1", "0.1.2"), ("0.1.2", "0.1.3"), ("0.1.3", "0.1.4"), ("0.1.4", "0.1.5"), ("0.1.5", "0.1.6"), ("0.1.6", "0.1.7"), ("0.1.7", "0.1.8"), ("0.1.8", "0.1.9"), ("0.1.9", "0.1.10"), ("0.1.10", "0.1.11"), ("0.1.11", "0.1.12"), ("0.1.12", "0.1.13"), ("0.1.13", "0.1.14"), ("0.1.14", "0.1.15"), ("0.1.15", pi.ADAPTER)])
+def test_cross_candidate_reuse_skips_conformance_when_archive_probe_matches(tmp_path, monkeypatch):
+    import pi_qualification as qualify
+    import pi_qualification_inputs as reuse
+
+    origin_commit, candidate_commit = "f" * 40, "a" * 40
+    wheel = "b" * 64
+    report = {
+        "schema": "agentbridge.pi-conformance.v1",
+        "implementation": "pi",
+        "adapterVersion": pi.ADAPTER,
+        "sdkVersion": pi.SDK_VERSION,
+        "level": "L1",
+        "formal": True,
+        "passed": True,
+        "sourceStable": True,
+        "runtimeStable": True,
+        "commit": origin_commit,
+        "wheelSha256": wheel,
+        "engine": {"test": "engine"},
+        "nodeSha256": "1" * 64,
+        "sdkTreeSha256": "2" * 64,
+        "sdkLockSha256": "3" * 64,
+        "adapterSourcesSha256": "4" * 64,
+        "cases": [],
+        "probes": [],
+    }
+    report["contractEvidence"] = pi.conformance_evidence(report)
+    report["archiveProbe"] = pi.expected_archive_probe(report)
+    original = tmp_path / "original.json"
+    qualification = tmp_path / "qualified.json"
+    pi.save(original, report)
+    pi.save(
+        qualification,
+        {
+            "commit": origin_commit,
+            "contractEvidence": report["contractEvidence"],
+            "conformance": {"path": str(original), "sha256": pi.file_digest(original)},
+        },
+    )
+    spec = {
+        "runtimeDir": str(tmp_path),
+        "requiredLevel": "L1",
+        "enginePython": "/fixture/engine",
+        "contractReceipt": {"path": str(qualification), "sha256": pi.file_digest(qualification)},
+        "nodePath": "/fixture/node",
+        "sdkDir": "/fixture/sdk",
+        **{k: report[k] for k in ("nodeSha256", "sdkTreeSha256", "sdkLockSha256")},
+    }
+    monkeypatch.setattr(qualify, "snapshot", lambda: {"clean": True, "commit": candidate_commit, "adapterSourcesSha256": "4" * 64})
+    monkeypatch.setattr(reuse, "verify_equivalent", lambda *args: None)
+    monkeypatch.setattr(pi, "run", lambda *args, **kwargs: pytest.fail("unexpected conformance re-run"))
+    assert pi.verify_conformance(SimpleNamespace(commit=candidate_commit), spec, {"sha256": wheel}) == "reused_qualification"
+
+
+@pytest.mark.parametrize(("old_version", "new_version"), [("0.1.0", "0.1.1"), ("0.1.15", pi.ADAPTER)])
 @pytest.mark.parametrize("first_closed", [False, True])
 def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path, monkeypatch, first_closed, old_version, new_version):
     import hashlib
@@ -546,7 +635,7 @@ def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path
             root.setattr(os,"geteuid",lambda:0)
             return invoke("stage",serviceSecret="fixture-service")
 
-    skipped_version = {"0.1.0": "0.1.2", "0.1.1": "0.1.3", "0.1.2": "0.1.4", "0.1.3": "0.1.5", "0.1.4": "0.1.6", "0.1.5": "0.1.7", "0.1.6": "0.1.8", "0.1.7": "0.1.9", "0.1.8": "0.1.10", "0.1.9": "0.1.11", "0.1.10": "0.1.12", "0.1.11": "0.1.13", "0.1.12": "0.1.14", "0.1.13": "0.1.15", "0.1.14": "0.1.16"}.get(old_version)
+    skipped_version = "0.1.2" if old_version == "0.1.0" else f"0.1.{int(pi.ADAPTER.split('.')[-1]) + 1}"
     if skipped_version:
         skipped = {**current, "adapterVersion": skipped_version, "routeTransition": transition}
         with pytest.raises(ValueError, match="reviewed versions"):
@@ -602,3 +691,42 @@ def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path
     with pytest.raises(ValueError, match="revision"):
         invoke("route_activate")
     assert manifest.read_bytes()==original
+
+
+def test_semver_patch_steps_optional_route_hashes_and_dynamic_contract_evidence(tmp_path, monkeypatch):
+    pi_spec = {"hostType": "pi"}
+    nano_spec = {"hostType": "nanobot"}
+    assert central.is_allowed_patch_step(pi_spec, "0.1.16", "0.1.17")
+    assert central.is_allowed_patch_step(nano_spec, "0.3.9", "0.3.10")
+    for bad_old, bad_new in (("0.1.15", "0.1.17"), ("0.1.2", "0.1.1"), ("0.1.16", "0.2.0"), ("0.2.0", "0.2.1")):
+        assert not central.is_allowed_patch_step(pi_spec, bad_old, bad_new)
+
+    _, args, ws, _, _, _ = synthetic_admission(tmp_path, monkeypatch)
+    monkeypatch.delenv("AGENTBRIDGE_PI_ROUTES_FILE", raising=False)
+    base_spec = {**args["spec"], "hostType": "pi", "instanceId": "pi-dyn", "routeRef": "pi-dyn",
+                 "adapterVersion": "0.1.98", "requiredLevel": "L3", "subjects": {"alice": "pi-a", "bob": "pi-b"}}
+    base_spec.pop("telegram", None)
+    cfg = tmp_path / "config" / "pi-pi-dyn"
+    cfg.mkdir(mode=0o700)
+    manifest = private(cfg / "routes.json", central.route_document(cfg, base_spec).decode())
+    private(cfg / "service.token", "fixture-secret")
+    evidence = "sha256:" + "d" * 64
+    central.execute({**args, "spec": base_spec, "action": "bind", "contractEvidence": evidence})
+    with ws._connect() as db:
+        row = db.execute(
+            "SELECT accepted_level, evidence_digest, approved_by FROM agent_host_compatibility "
+            "WHERE implementation_name='pi' AND implementation_version='0.1.98'"
+        ).fetchone()
+    assert tuple(row) == ("L3", evidence, "native-publish")
+
+    # Omitting beforeSha256/afterSha256 derives canonical hashes; partial hashes fail closed.
+    revision = next(x for x in ws.hosts.admin_list() if x["instance_id"] == "pi-dyn")["revision"]
+    next_spec = {**base_spec, "adapterVersion": "0.1.99", "routeTransition": {
+        "fromRelease": "1" * 12, "toRelease": "2" * 12, "fromLevel": "L3", "fromTelegram": None,
+        "fromAdapterVersion": "0.1.98", "fromRevision": revision,
+    }}
+    before_bytes, after_bytes = central.transition_routes(cfg, next_spec, "2" * 12)
+    assert before_bytes != after_bytes
+    partial_spec = {**next_spec, "routeTransition": {**next_spec["routeTransition"], "beforeSha256": "0" * 64}}
+    with pytest.raises(ValueError, match="hashes"):
+        central.transition_routes(cfg, partial_spec, "2" * 12)

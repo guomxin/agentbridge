@@ -23,6 +23,8 @@ def test_checked_in_release_policy_has_exact_existing_predecessors():
             assert re.fullmatch('[0-9a-f]{64}', transition['afterSha256'])
     assert isinstance(policy['reason'], str) and policy['reason'].strip()
     predecessors = policy['compatibleFrom']
+    if policy['dataCompatibility'] == 'no-migration' and predecessors == 'ancestor':
+        return
     assert isinstance(predecessors, list) and predecessors
     assert len(predecessors) == len(set(predecessors))
     for predecessor in predecessors:

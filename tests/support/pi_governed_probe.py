@@ -20,6 +20,7 @@ from agentbridge.core.task_plans import task_plan_response
 from agentbridge.mcp.central import create_central_mcp_server, validate_central_mcp_server_config
 from agentbridge.mcp.resource_budget import bounded_mcp_app
 from tests.support.action_matrix_acceptance import ActionMatrixAcceptanceFixture
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.business_draft_acceptance import OWNER
 from tests.support.interaction_acceptance import free_port
 from tests.support.pi_sdk_probe import ROOT, host_fixture, private
@@ -168,7 +169,7 @@ def exercise(node, sdk, engine, case, *, serve=False, scenario=None, desktop=Non
             assert central.service.home == directory / "central"
             with sqlite3.connect(central.service.db_path) as db:
                 db.execute("""INSERT OR REPLACE INTO agent_host_compatibility VALUES
-                    ('pi','0.1.16','L3','isolated-pi-proof','isolated-fixture',CURRENT_TIMESTAMP)""")
+                    ('pi',?,'L3','isolated-pi-proof','isolated-fixture',CURRENT_TIMESTAMP)""", (PI_ADAPTER_VERSION,))
             if serve or scenario:
                 settings = central.service.skills.config("user:" + OWNER)
                 central.service.skills.save("user:" + OWNER, {"oa-work-log":{"profiles":["preview"]}},
@@ -303,9 +304,9 @@ def exercise(node, sdk, engine, case, *, serve=False, scenario=None, desktop=Non
                             JOIN agent_host_runtime_snapshots s ON json_extract(r.value_json,'$.snapshotId')=s.snapshot_id
                             WHERE r.signal_type='host.runtime.snapshot' AND r.source='agent_host_contract'
                             AND r.user_subject=? AND r.host_type='pi' AND s.user_subject=r.user_subject
-                            AND s.host_type='pi' AND s.host_instance_id='pi-office' AND s.host_version='0.1.16'""", (OWNER,)).fetchall()
+                            AND s.host_type='pi' AND s.host_instance_id='pi-office' AND s.host_version=?""", (OWNER, PI_ADAPTER_VERSION)).fetchall()
                     assert evidence and all((json.loads(value)["hostInstanceId"], json.loads(value)["hostVersion"]) ==
-                                            ("pi-office","0.1.16") for value, _ in evidence)
+                                            ("pi-office", PI_ADAPTER_VERSION) for value, _ in evidence)
                     proof.update(automaticSnapshotSignals=len(evidence))
                     from tests.support.pi_notification_failure import check_failed_delivery
                     proof.update(check_failed_delivery(central, accounts["a"]))

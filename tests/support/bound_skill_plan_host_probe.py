@@ -246,10 +246,11 @@ def openclaw(args):
 
 
 def nanobot(args):
-    from tests.support.nanobot_sdk_probe import model_server
+    from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
+from tests.support.nanobot_sdk_probe import model_server
     with tempfile.TemporaryDirectory(prefix="bound-plan-nanobot-") as tmp:
         directory = Path(tmp)
-        with isolated_central(directory, "nanobot", "0.3.9") as (central, token_file, issued):
+        with isolated_central(directory, "nanobot", NANOBOT_ADAPTER_VERSION) as (central, token_file, issued):
             evidence = Evidence(central)
             with evidence.setup():
                 instance = "nanobot-plan-fixture"

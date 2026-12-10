@@ -67,7 +67,9 @@ def claim(service, subject, host, instance, token, endpoint):
 
 
 @pytest.mark.parametrize(("version", "supported"), [
-    ("0.4.134", True), ("0.4.135", True), ("0.4.136", True), ("0.4.137", True), ("0.4.133", False), ("0.4.138", True), ("0.4.139", True), ("0.4.140", True), ("0.4.141", True), ("0.4.142", True), ("0.4.143", False),
+    ("0.4.133", False), ("0.4.134", True), ("0.4.135", True), ("0.4.136", True), ("0.4.137", True),
+    ("0.4.138", True), ("0.4.139", True), ("0.4.140", True), ("0.4.141", True), ("0.4.142", True),
+    ("0.4.143", True), ("0.4.143-beta", False),
 ])
 def test_openclaw_query_protocol_requires_exact_supported_version(openclaw, version, supported):
     fixture, token, _ = openclaw
@@ -75,6 +77,21 @@ def test_openclaw_query_protocol_requires_exact_supported_version(openclaw, vers
     register(fixture.service, OWNER, "openclaw", instance, token, version)
     with fixture.service.tasks._connect() as db:
         assert queries.registered(db, OWNER, "openclaw", instance_key("openclaw", instance), token) is supported
+
+
+def test_openclaw_query_protocol_rejects_unapproved_or_unverified_future_version(openclaw):
+    fixture, token, _ = openclaw
+    instance = "openclaw-gateway"
+    register(fixture.service, OWNER, "openclaw", instance, token, "0.4.143")
+    with fixture.service.tasks._connect() as db:
+        db.execute(
+            "UPDATE agent_host_compatibility SET evidence_digest='' WHERE implementation_name='openclaw' AND implementation_version='0.4.143'"
+        )
+        assert queries.registered(db, OWNER, "openclaw", instance_key("openclaw", instance), token) is False
+        db.execute(
+            "DELETE FROM agent_host_compatibility WHERE implementation_name='openclaw' AND implementation_version='0.4.143'"
+        )
+        assert queries.registered(db, OWNER, "openclaw", instance_key("openclaw", instance), token) is False
 
 
 @pytest.mark.parametrize('button', [False, True])

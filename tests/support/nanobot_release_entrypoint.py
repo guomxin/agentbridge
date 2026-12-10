@@ -10,6 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/native"))
 from nanobot_release import jobs
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
 
 
 def worker_argv(root, python, instance, port, config):
@@ -28,7 +29,7 @@ def worker_argv(root, python, instance, port, config):
 
 def exercise(*, gateway, instance, **_):
     ready = gateway.readiness()
-    assert ready["available"] and ready["adapterVersion"] == "0.3.9"
+    assert ready["available"] and ready["adapterVersion"] == NANOBOT_ADAPTER_VERSION
     connection = HTTPConnection("127.0.0.1", gateway.port, timeout=3)
     try:
         connection.request("POST", "/v1/ready", body=json.dumps({"instance": instance}),

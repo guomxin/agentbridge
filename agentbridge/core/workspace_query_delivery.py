@@ -1,18 +1,40 @@
 """Project new Workspace queries onto the Telegram destination pinned at admission."""
 from datetime import timedelta
 import json
+import re
 from uuid import uuid4
 
 from agentbridge.adapters.seeyon_pending_verification import _consistent_complete_collection
 from . import actionable_results as actions
 from .endpoint_instances import endpoint_instances, instance_key
+from .host_contract import BUILTIN_HOST_COMPATIBILITY
 from .store_transactions import store_transaction
 
 MODE = "workspace_query_v2"
+MIN_V2_VERSION = {
+    "openclaw": (0, 4, 134),
+    "nanobot": (0, 3, 1),
+    "pi": (0, 1, 8),
+}
+
+
+def is_supported_v2_version(host: str, version: str) -> bool:
+    minimum = MIN_V2_VERSION.get(host)
+    if minimum is None or not isinstance(version, str):
+        return False
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    if not match:
+        return False
+    return tuple(int(part) for part in match.groups()) >= minimum
+
+
 SUPPORTED_VERSIONS = {
-    "openclaw": ("0.4.134", "0.4.135", "0.4.136", "0.4.137", "0.4.138", "0.4.139", "0.4.140", "0.4.141", "0.4.142"),
-    "nanobot": ("0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6", "0.3.7", "0.3.8", "0.3.9"),
-    "pi": ("0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14", "0.1.15", "0.1.16"),
+    host: tuple(
+        version
+        for name, version, level, digest in BUILTIN_HOST_COMPATIBILITY
+        if name == host and level == "L3" and digest and is_supported_v2_version(host, version)
+    )
+    for host in MIN_V2_VERSION
 }
 VERSIONS = {host: versions[-1] for host, versions in SUPPORTED_VERSIONS.items()}
 CAPABILITY = "oa.workflow.pending.list"
@@ -45,19 +67,18 @@ def initialize(db):
 
 
 def registered(db, subject, host, scope, token):
-    if host not in VERSIONS:
+    if host not in MIN_V2_VERSION:
         return False
     exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_host_registrations'").fetchone()
     if not exists:
         return False
-    rows = db.execute("""SELECT r.host_instance_id FROM agent_host_registrations r
+    rows = db.execute("""SELECT r.host_instance_id, r.host_version FROM agent_host_registrations r
         JOIN agent_host_compatibility c ON c.implementation_name=r.agent_host
           AND c.implementation_version=r.host_version AND c.accepted_level='L3' AND c.evidence_digest!=''
         WHERE r.user_subject=? AND r.agent_host=? AND (? IS NULL OR r.token_id=?)
-          AND r.host_version IN (SELECT value FROM json_each(?))
           AND r.accepted_level='L3' AND r.compatibility_status='approved'""",
-        (subject, host, token, token, json.dumps(SUPPORTED_VERSIONS[host])))
-    return any(instance_key(host, row[0]) == scope for row in rows)
+        (subject, host, token, token))
+    return any(is_supported_v2_version(host, row[1]) and instance_key(host, row[0]) == scope for row in rows)
 
 
 def pair(db, subject, source, endpoint, ownership):

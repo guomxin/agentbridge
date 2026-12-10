@@ -25,6 +25,7 @@ from agentbridge.mcp.resource_budget import BoundedMcpProtocol
 from agentbridge.workspace.application import WorkspaceApplication
 from agentbridge.workspace.nanobot_gateway import PiGatewayClient
 from agentbridge.workspace.server import create_workspace_http_server, validate_workspace_server_config
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_mcp_fixture import NanoBotMcpFixture, private_file
 from tests.support.workspace_host_acceptance import add_fixture_signin
@@ -48,7 +49,7 @@ def central_fixture(directory, *, host_url, token_file, central_options=None, co
         alias = "pi-office"
         refs = {subject: f"pi-credential-{label}" for label, subject in central.subjects.items()}
         bot, username, first_sender = desk_bot or ("8801", "fixture_pi_bot", "501")
-        route = {"url": host_url, "instanceId": alias, "adapterVersion": "0.1.16", "tokenFile": str(token_file),
+        route = {"url": host_url, "instanceId": alias, "adapterVersion": PI_ADAPTER_VERSION, "tokenFile": str(token_file),
                  "subjects": refs, "telegram": {"botId": str(bot), "username": username,
                                                "allowedSenders": {central.subjects["a"]: first_sender}}}
         route["requiredLevel"] = maximum_level

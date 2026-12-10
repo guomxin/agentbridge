@@ -16,6 +16,7 @@ from agentbridge.workspace.server import (
     validate_workspace_server_config,
     create_workspace_http_server,
 )
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
 from tests.support.business_draft_acceptance import OWNER
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_mcp_fixture import private_file
@@ -35,7 +36,7 @@ def configure_workspace(root, fixture, instance, host_port, token_map):
                     instance: {
                         "url": f"http://127.0.0.1:{host_port}",
                         "instanceId": instance,
-                        "adapterVersion": "0.3.9",
+                        "adapterVersion": NANOBOT_ADAPTER_VERSION,
                         "telegram":{"botId":"8001","username":"fixture_bot"},
                         "tokenFile": str(root / "service.token"),
                         "subjects": {

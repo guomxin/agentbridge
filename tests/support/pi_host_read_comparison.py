@@ -15,6 +15,7 @@ import tomllib
 
 from agentbridge.workspace.gateway import OpenClawGatewayClient
 from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient, PiGatewayClient
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_sdk_probe import MODEL, QUESTION, model_server
 from tests.support.pi_sdk_probe import host_fixture, private
@@ -424,7 +425,7 @@ def comparison(args):
         pi = PiGatewayClient(
             url=f"http://127.0.0.1:{port}",
             instance_id="pi-office",
-            adapter_version="0.1.16",
+            adapter_version=PI_ADAPTER_VERSION,
             token_file=Path(token),
         )
         probes = {

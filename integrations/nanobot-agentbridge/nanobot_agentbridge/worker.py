@@ -17,12 +17,10 @@ from mcp.client.streamable_http import streamable_http_client
 from nanobot.config.loader import set_config_path
 from nanobot.config.schema import Config
 
+from nanobot_agentbridge import COORDINATOR_VERSION, VERSION
 from nanobot_agentbridge.cards import RUN_BUDGET_SECONDS, credential_wait_budget, wait_for_credential
 from nanobot_agentbridge.private_files import private_text
 from nanobot_agentbridge.runtime import Conversation, run_readonly
-
-
-VERSION = "0.2.0"
 
 
 def channel_for(endpoint_key: str) -> str:
@@ -32,7 +30,7 @@ def channel_for(endpoint_key: str) -> str:
 async def verify_subject(session, request) -> tuple[dict,str]:
     instance = request["instance"]
     coordinator = bool(request.get("coordinatorProgram"))
-    context = {"version":"1","agentHost":"nanobot","hostInstanceId":instance,"hostVersion":"0.3.9" if coordinator else VERSION}
+    context = {"version":"1","agentHost":"nanobot","hostInstanceId":instance,"hostVersion":COORDINATOR_VERSION if coordinator else VERSION}
     names = ("mcpApps","privateResultMeta","interactionPollResume","taskTimeline","proactiveDelivery","artifactDelivery",
              "restartRecovery","coordinatorLease","batchTaskTimeline","runtimeSignals","boundedTransportRecovery")
     capabilities = dict.fromkeys(names,False)

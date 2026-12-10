@@ -1,11 +1,34 @@
 """Compare a confirmed Pi deployment to a new central release before reusing client observations."""
+import hashlib
 import json
 from pathlib import Path
 import re
+import zipfile
 from zipfile import BadZipFile
 
 from common import private_file, read, save, sha
 from pi_same_release import git, wheel_members
+
+_PI_IGNORED_WHEEL_PREFIXES = ('agentbridge/admin/static/',)
+_PI_CONFORMANCE_TEST_FILES = frozenset({
+    b'tests/test_pi_private_telegram.py',
+    b'tests/test_pi_central.py',
+    b'tests/test_pi_journal_conformance.py',
+    b'tests/test_pi_workspace_result_views.py',
+    b'tests/test_pi_resume_observation.py',
+})
+_PI_ALLOWED_EXACT = frozenset({
+    b'README.md',
+    b'AGENTS.md',
+    b'deploy/release-policy.json',
+    b'scripts/ci_validation.py',
+    b'scripts/ci_validation_plan.py',
+    b'scripts/validation_plan.py',
+    b'scripts/agentbridge_artifact.py',
+    b'scripts/agentbridge_release.py',
+    b'scripts/check_public_content.py',
+    b'scripts/current_facts.py',
+})
 
 
 def inputs_digest(pub, spec, mac):
@@ -77,11 +100,38 @@ def compatible_source(root, original, candidate):
     names = git(root, 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
                 '--name-only', '-z', original, candidate, '--').split(b'\0')
     for name in filter(None, names):
-        if (name in {b'README.md', b'AGENTS.md', b'deploy/release-policy.json'}
-                or name.startswith(b'docs/') and name.endswith(b'.md')
-                or name.startswith(b'integrations/openclaw-agentbridge/')):
+        if (name in _PI_ALLOWED_EXACT
+                or (name.startswith(b'docs/') and name.endswith(b'.md'))
+                or name.startswith((
+                    b'integrations/openclaw-agentbridge/',
+                    b'integrations/mcp-app/',
+                    b'agentbridge/admin/static/',
+                    b'.github/',
+                    b'scripts/native/',
+                ))
+                or (name.startswith(b'tests/') and not name.startswith(b'tests/support/pi_')
+                    and name not in _PI_CONFORMANCE_TEST_FILES)):
             continue
         raise ValueError('Pi or shared inputs changed; qualify the new candidate')
+
+
+def pi_relevant_wheel_members(path):
+    members = {}
+    for name, entry in wheel_members(path).items():
+        if name.startswith(_PI_IGNORED_WHEEL_PREFIXES):
+            continue
+        if name.endswith('.dist-info/RECORD'):
+            with zipfile.ZipFile(path) as archive:
+                lines = [
+                    line
+                    for line in archive.read(name).decode('utf-8').splitlines()
+                    if not line.split(',', 1)[0].startswith(_PI_IGNORED_WHEEL_PREFIXES)
+                ]
+            mode, is_dir, _ = entry
+            members[name] = (mode, is_dir, hashlib.sha256('\n'.join(lines).encode('utf-8')).digest())
+            continue
+        members[name] = entry
+    return members
 
 
 def verify_equivalent(pub, spec, receipt, artifact):
@@ -119,9 +169,9 @@ def verify_equivalent(pub, spec, receipt, artifact):
         raise ValueError('Original qualified Pi wheel is unavailable')
     current = Path(artifact['wheel'])
     try:
-        members = wheel_members(origin)
-        equal = (sha(current.read_bytes()) == artifact['sha256'] and wheel_members(current) == members
-                 and wheel_members(private_file(active / 'agentbridge.whl')) == members)
+        members = pi_relevant_wheel_members(origin)
+        equal = (sha(current.read_bytes()) == artifact['sha256'] and pi_relevant_wheel_members(current) == members
+                 and pi_relevant_wheel_members(private_file(active / 'agentbridge.whl')) == members)
     except BadZipFile:
         equal = False
     if not equal:

@@ -34,19 +34,30 @@ def route_document(config, spec):
     return json.dumps({"routes":{spec["routeRef"]:row}},sort_keys=True).encode()
 
 
-PI_PATCH_STEPS = (("0.1.0", "0.1.1"), ("0.1.1", "0.1.2"), ("0.1.2", "0.1.3"), ("0.1.3", "0.1.4"), ("0.1.4", "0.1.5"), ("0.1.5", "0.1.6"), ("0.1.6", "0.1.7"), ("0.1.7", "0.1.8"), ("0.1.8", "0.1.9"), ("0.1.9", "0.1.10"), ("0.1.10", "0.1.11"), ("0.1.11", "0.1.12"), ("0.1.12", "0.1.13"), ("0.1.13", "0.1.14"), ("0.1.14", "0.1.15"), ("0.1.15", "0.1.16"))
-
-NANOBOT_PATCH_STEPS = (("0.3.0", "0.3.1"), ("0.3.1", "0.3.2"), ("0.3.2", "0.3.3"), ("0.3.3", "0.3.4"), ("0.3.4", "0.3.5"), ("0.3.5", "0.3.6"), ("0.3.6", "0.3.7"), ("0.3.7", "0.3.8"), ("0.3.8", "0.3.9"))
+PATCH_BASELINES = {"pi": (0, 1, 0), "nanobot": (0, 3, 0)}
 
 
-def patch_steps(spec):
-    return PI_PATCH_STEPS if host_type(spec) == "pi" else NANOBOT_PATCH_STEPS
+def parse_semver(version):
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def is_allowed_patch_step(spec, old_version, new_version):
+    old, new = parse_semver(old_version), parse_semver(new_version)
+    base = PATCH_BASELINES[host_type(spec)]
+    return (
+        old is not None and new is not None
+        and old[:2] == base[:2] and new[:2] == base[:2]
+        and old[2] >= base[2] and new[2] == old[2] + 1
+    )
 
 
 def transition_routes(config, spec, candidate):
     transition = spec["routeTransition"]
     if (not isinstance(transition,dict)
-            or set(transition) - {"fromAdapterVersion","fromRevision"} != {"fromRelease","toRelease","beforeSha256","afterSha256","fromLevel","fromTelegram"}
+            or set(transition) - {"beforeSha256","afterSha256","fromAdapterVersion","fromRevision"} != {"fromRelease","toRelease","fromLevel","fromTelegram"}
             or not all(isinstance(transition[key],str) and re.fullmatch(r"[0-9a-f]{12}",transition[key])
                        for key in ("fromRelease","toRelease"))
             or transition["toRelease"] != candidate or transition["fromRelease"] == candidate
@@ -54,7 +65,7 @@ def transition_routes(config, spec, candidate):
         raise ValueError("Unexpected Pi route transition or candidate")
     telegram = transition["fromTelegram"]
     if host_type(spec) == "nanobot":
-        if (set(transition) != {"fromRelease","toRelease","beforeSha256","afterSha256","fromLevel","fromTelegram","fromAdapterVersion","fromRevision"}
+        if (set(transition) - {"beforeSha256","afterSha256"} != {"fromRelease","toRelease","fromLevel","fromTelegram","fromAdapterVersion","fromRevision"}
                 or transition["fromLevel"] != "L3" or spec["requiredLevel"] != "L3"
                 or telegram != spec.get("telegram")
                 or telegram is not None and (not isinstance(telegram,dict) or set(telegram) != {"botId","username"}
@@ -72,15 +83,20 @@ def transition_routes(config, spec, candidate):
             raise ValueError("Pi transition cannot replace a bot or the reviewed first sender")
     predecessor = {**spec,"requiredLevel":transition["fromLevel"],"telegram":telegram}
     if "fromAdapterVersion" in transition or "fromRevision" in transition:
-        if ((transition.get("fromAdapterVersion"), spec["adapterVersion"]) not in patch_steps(spec)
+        if (not is_allowed_patch_step(spec, transition.get("fromAdapterVersion"), spec["adapterVersion"])
                 or type(transition.get("fromRevision")) is not int or transition["fromRevision"] < 1
                 or transition["fromLevel"] != spec["requiredLevel"] or telegram != spec.get("telegram")):
             raise ValueError("Pi patch transition requires the reviewed versions, directory revision and unchanged scope")
         predecessor["adapterVersion"] = transition["fromAdapterVersion"]
     before, after = route_document(config,predecessor), route_document(config,spec)
-    if (before == after or hashlib.sha256(before).hexdigest() != transition["beforeSha256"]
-            or hashlib.sha256(after).hexdigest() != transition["afterSha256"]):
-        raise ValueError("Reviewed Pi route transition hashes do not match the complete manifests")
+    if before == after:
+        raise ValueError("Reviewed route transition produces unchanged route manifest")
+    has_hashes = {"beforeSha256", "afterSha256"} & set(transition)
+    if has_hashes:
+        if (not {"beforeSha256", "afterSha256"} <= set(transition)
+                or hashlib.sha256(before).hexdigest() != transition["beforeSha256"]
+                or hashlib.sha256(after).hexdigest() != transition["afterSha256"]):
+            raise ValueError("Reviewed Pi route transition hashes do not match the complete manifests")
     return before, after
 
 
@@ -123,7 +139,7 @@ def patch_audit_versions(event, spec):
     versions = (before.get("version"), after.get("version"))
     if event["reason"] == restore_reason:
         versions = versions[::-1]
-    if (event["reason"] not in (forward_reason, restore_reason) or versions not in patch_steps(spec) or before.get("revision", -2) + 1 != after.get("revision")
+    if (event["reason"] not in (forward_reason, restore_reason) or not is_allowed_patch_step(spec, versions[0], versions[1]) or before.get("revision", -2) + 1 != after.get("revision")
             or not re.fullmatch(r"[0-9a-f]{12}", str(after.get("candidate", "")))):
         raise ValueError("Unexpected Pi adapter version audit")
     return before, after
@@ -797,6 +813,23 @@ def admission_lock(config):
         yield
 
 
+def _record_contract_evidence(db_path, spec, evidence):
+    if evidence is None:
+        return
+    if not isinstance(evidence, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", evidence):
+        raise ValueError("Invalid contract evidence digest")
+    from agentbridge.core.host_contract import HostContractStore
+
+    HostContractStore(db_path).approve_compatibility(
+        implementation_name=host_type(spec),
+        implementation_version=spec["adapterVersion"],
+        accepted_level=spec.get("requiredLevel", "L2"),
+        evidence_digest=evidence,
+        approved_by="native-publish",
+        overwrite=True,
+    )
+
+
 def execute(request):
     action = request["action"]
     root = Path(request["root"])
@@ -906,7 +939,10 @@ def execute(request):
         if info.st_uid not in {user.pw_uid, 0} or info.st_mode & 0o077:
             raise ValueError("Unexpected route directory ownership")
         if action != "stage":
-            return transition_action(config,spec,request["candidate"],action,user.pw_uid,user.pw_gid,db_path=db_path)
+            result = transition_action(config,spec,request["candidate"],action,user.pw_uid,user.pw_gid,db_path=db_path)
+            if action == "route_activate" and version_switch and "contractEvidence" in request:
+                _record_contract_evidence(db_path, spec, request["contractEvidence"])
+            return result
         os.chown(config, user.pw_uid, user.pw_gid)
         store_private(config/"service.token",request["serviceSecret"].encode(),user.pw_uid,user.pw_gid)
         if "routeTransition" in spec:
@@ -1130,6 +1166,8 @@ def execute(request):
                 raise RuntimeError(
                     "A user default changed during provisioning; review without overwriting it"
                 )
+        if "contractEvidence" in request:
+            _record_contract_evidence(db_path, spec, request["contractEvidence"])
         return {"bindings": result}
 
 

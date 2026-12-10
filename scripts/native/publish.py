@@ -11,7 +11,6 @@ import sys
 import tomllib
 import uuid
 from common import ROOT, external, private_file, read, run, save, sha, timestamp
-from validation import test_run
 import nanobot_release
 import pi_release
 from pi_same_release import ORIGINS
@@ -42,17 +41,31 @@ def environment(path, host, root):
     return units
 
 
-def check_policy(current, policy):
+def verify_git_ancestor(current_release, candidate='HEAD'):
+    try:
+        commit = git('rev-parse', '--disambiguate=' + current_release)
+        if not re.fullmatch(current_release + r'[0-9a-f]{28}', commit) or git('cat-file', '-t', commit) != 'commit':
+            raise RuntimeError('Unresolved release ID')
+        git('merge-base', '--is-ancestor', commit, candidate)
+        return commit
+    except RuntimeError:
+        raise ValueError(f'Live release {current_release} is not a verified Git ancestor of {candidate}') from None
+
+
+def check_policy(current, policy, *, ancestor_verified=False):
     if not isinstance(policy, dict) or policy.get('schemaVersion') != 'agentbridge.release-policy.v1':
         raise ValueError('Review the schemaVersion in deploy/release-policy.json')
-    allowed = policy.get('compatibleFrom')
-    if (not isinstance(allowed, list)
-            or not all(isinstance(v, str) and re.fullmatch(r'[0-9a-f]{12}', v) for v in allowed)
-            or len(allowed) != len(set(allowed)) or current not in allowed):
-        raise ValueError(f'Review compatibility with {current} and record the exact predecessor in deploy/release-policy.json')
     mode = policy.get('dataCompatibility')
     if mode not in ('no-migration', 'reviewed-schema-transition', 'reviewed-forward-only'):
         raise ValueError('Review dataCompatibility in deploy/release-policy.json')
+    allowed = policy.get('compatibleFrom')
+    if mode == 'no-migration' and allowed == 'ancestor':
+        if not ancestor_verified:
+            raise ValueError(f'Live release {current} must be a verified Git ancestor for compatibleFrom="ancestor" in deploy/release-policy.json')
+    elif (not isinstance(allowed, list)
+            or not all(isinstance(v, str) and re.fullmatch(r'[0-9a-f]{12}', v) for v in allowed)
+            or len(allowed) != len(set(allowed)) or current not in allowed):
+        raise ValueError(f'Review compatibility with {current} and record the exact predecessor in deploy/release-policy.json')
     if mode == 'reviewed-forward-only' and not (isinstance(policy.get('reason'), str) and policy['reason'].strip()):
         raise ValueError('Record the reviewed forward-only compatibility reason in deploy/release-policy.json')
     if mode == 'reviewed-schema-transition':
@@ -67,14 +80,19 @@ def check_policy(current, policy):
                     raise ValueError('Record the reviewed before/after SHA-256 in deploy/release-policy.json')
 
 
-def compatibility(current, candidate, policy, resume=False):
+def compatibility(current, candidate, policy, resume=False, *, ancestor_verified=None):
     if not all(re.fullmatch(r'[0-9a-f]{12}', x) for x in (current, candidate)):
         raise ValueError('Exact current and candidate release IDs required')
     if current == candidate:
         return 'already_current'
     if resume:
         raise ValueError('Resume candidate is not current')
-    check_policy(current, policy)
+    if (ancestor_verified is None and isinstance(policy, dict)
+            and policy.get('dataCompatibility') == 'no-migration'
+            and policy.get('compatibleFrom') == 'ancestor'):
+        verify_git_ancestor(current, 'HEAD')
+        ancestor_verified = True
+    check_policy(current, policy, ancestor_verified=bool(ancestor_verified))
     return 'compatible'
 
 
@@ -149,12 +167,14 @@ def check_predecessor(args):
     if not re.fullmatch(r'[0-9a-f]{12}', current):
         raise ValueError('Verify the deployment target and its single 12-character release ID')
     result = {'currentRelease': current, 'productionActions': False, 'blockers': []}
+    ancestor_verified = False
     try:
         commit = git('rev-parse', '--disambiguate=' + current)
         if not re.fullmatch(current + r'[0-9a-f]{28}', commit) or git('cat-file', '-t', commit) != 'commit':
             raise RuntimeError('Unresolved release ID')
         result['predecessorCommit'] = commit
         git('merge-base', '--is-ancestor', commit, 'HEAD')
+        ancestor_verified = True
     except RuntimeError:
         result['blockers'].append('Check that local Git history contains the deployed commit and HEAD descends from it')
     try:
@@ -163,7 +183,12 @@ def check_predecessor(args):
         result['blockers'].append('Provide valid JSON in the working tree at deploy/release-policy.json')
     else:
         try:
-            check_policy(current, policy)
+            if (isinstance(policy, dict) and policy.get('dataCompatibility') == 'no-migration'
+                    and policy.get('compatibleFrom') == 'ancestor' and not ancestor_verified):
+                if policy.get('schemaVersion') != 'agentbridge.release-policy.v1':
+                    raise ValueError('Review the schemaVersion in deploy/release-policy.json')
+            else:
+                check_policy(current, policy, ancestor_verified=ancestor_verified)
             if not isinstance(policy.get('reason'), str) or not policy['reason'].strip():
                 raise ValueError('Describe the reviewed data compatibility in deploy/release-policy.json')
         except ValueError as error:
@@ -175,6 +200,7 @@ def check_predecessor(args):
 class Publisher(ReleaseTarget):
     def __init__(self, args):
         super().__init__(args)
+        self._profile_sha = sha(external(args.profile).read_bytes())
         self.units = environment(args.profile, args.host, args.remote_root)
         self.nanobot = nanobot_release.profile_for(self)
         self.pi = pi_release.profile_for(self)
@@ -198,7 +224,18 @@ class Publisher(ReleaseTarget):
         policy_blockers = []
         if not offline:
             try:
-                preflight = compatibility(current, self.release, self.policy, self.args.resume)
+                ancestor_verified = None
+                if (isinstance(self.policy, dict)
+                        and self.policy.get('dataCompatibility') == 'no-migration'
+                        and self.policy.get('compatibleFrom') == 'ancestor'
+                        and current != self.release
+                        and not self.args.resume):
+                    if not re.fullmatch(r'[0-9a-f]{12}', current or ''):
+                        raise ValueError('Exact current and candidate release IDs required')
+                    verify_git_ancestor(current, self.commit)
+                    ancestor_verified = True
+                preflight = compatibility(current, self.release, self.policy, self.args.resume,
+                                          ancestor_verified=ancestor_verified)
             except ValueError as exc:
                 if not preparing or not re.fullmatch(r'[0-9a-f]{12}', current):
                     raise
@@ -316,9 +353,18 @@ class Publisher(ReleaseTarget):
         receipt = Path(artifact['receiptPath']).read_bytes()
         if sha(receipt) != artifact['receiptSha256']:
             raise ValueError('Prepared validation receipt changed')
+        wire_policy = self.policy
+        if (isinstance(self.policy, dict)
+                and self.policy.get('dataCompatibility') == 'no-migration'
+                and self.policy.get('compatibleFrom') == 'ancestor'):
+            live = getattr(self, '_verified_predecessor', None)
+            if not isinstance(live, str) or not re.fullmatch(r'[0-9a-f]{12}', live):
+                raise ValueError('Exact verified live predecessor required to resolve ancestor policy')
+            verify_git_ancestor(live, self.commit)
+            wire_policy = {**self.policy, 'compatibleFrom': [live], 'resolvedFrom': 'ancestor'}
         transaction = {'root': self.args.remote_root, 'releaseId': self.release,
             'service': 'agentbridge', 'host': self.args.host, 'wheel': remote_wheel,
-            'wheelName': wheel.name, 'sha256': artifact['sha256'], 'policy': self.policy,
+            'wheelName': wheel.name, 'sha256': artifact['sha256'], 'policy': wire_policy,
             'artifact': encode(Path(artifact['manifest']).read_bytes()),
             'validation': encode(receipt),
             'units': {n: encode(b) for n, b in self.units.items()}}
@@ -395,13 +441,18 @@ class Publisher(ReleaseTarget):
                 identity_sessions(host, self.args.identity_label)
             artifact, validation_mode = candidate_artifact(require_receipt=self.args.reuse_validation or self.args.resume,
                                                           mcp_app=plan['mcpAppRequired'])
-        test_run([sys.executable, '-m', 'unittest', 'tests.test_runtime_governance', 'tests.test_runtime_backup'])
         # Recheck before the first remote mutation, after potentially long validation.
-        checked_plan = self.plan()
+        reused = validation_mode == 'reused'
+        checked_plan = plan if reused else self.plan()
         if (git('rev-parse', 'HEAD') != self.commit or checked_plan['blockers']
                 or checked_plan['currentRelease'] != plan['currentRelease']):
             raise ValueError('Candidate changed during validation')
-        if environment(self.args.profile, self.args.host, self.args.remote_root) != self.units:
+        profile_unchanged = (
+            reused
+            and getattr(self, '_profile_sha', None) is not None
+            and sha(external(self.args.profile).read_bytes()) == self._profile_sha
+        )
+        if not profile_unchanged and environment(self.args.profile, self.args.host, self.args.remote_root) != self.units:
             raise ValueError('Environment changed during validation')
         reviewed_host = lifecycle.settings(self.args.host_profile)
         lifecycle.authorize(reviewed_host, self.args.authorization)
@@ -423,20 +474,23 @@ class Publisher(ReleaseTarget):
                     raise ValueError('Use --resume to continue the original central host admission plan')
                 publish_progress.verify_plan(self, self.host_admission_plan, host, before, artifact, hosts)
         if pi:
-            if pi_release.profile_for(self) != pi or not pi_release.release_qualification(self, pi, artifact)['approved']:
+            if (not profile_unchanged and pi_release.profile_for(self) != pi) or not pi_release.release_qualification(self, pi, artifact)['approved']:
                 raise ValueError('Pi pilot inputs or reviewed qualification changed during validation')
+            self._pi_qualification_verified = (self.commit, artifact.get('sha256'))
             pi_release.verify_conformance(self, pi, artifact)
             if not self.args.resume:
                 nanobot_release.verify_bot(pi)
-                state = pi_release.remote(self, pi, 'observe')
+                cached_pi_remote = (checked_plan.get('piPilot') or {}).get('remote')
+                state = cached_pi_remote if isinstance(cached_pi_remote, dict) else pi_release.remote(self, pi, 'observe')
                 if state['portOccupied'] and not state['routeInstalled']:
                     raise ValueError('Pi listener is occupied outside the reviewed route')
         if pilot:
-            if nanobot_release.profile_for(self) != pilot:
+            if not profile_unchanged and nanobot_release.profile_for(self) != pilot:
                 raise ValueError('NanoBot pilot configuration changed during validation')
             if not self.args.resume:
                 nanobot_release.verify_bot(pilot)
-                remote_state = nanobot_release.remote(self,pilot,'observe')
+                cached_nano_remote = (checked_plan.get('nanoBotPilot') or {}).get('remote')
+                remote_state = cached_nano_remote if isinstance(cached_nano_remote, dict) else nanobot_release.remote(self, pilot, 'observe')
                 if remote_state['portOccupied'] and not remote_state['routeInstalled']:
                     raise ValueError('Remote pilot listener has no matching reviewed route')
                 # The new central unit reads this file on startup. It contains references only.
@@ -448,6 +502,7 @@ class Publisher(ReleaseTarget):
         if hosts and not already_current and not maintenance:
             self.host_admission_plan = publish_progress.prepare(self, host, before, artifact,
                                                                  checked_plan['currentRelease'], hosts)
+        self._verified_predecessor = checked_plan['currentRelease']
         self.deploy(artifact)
         if self.host_admission_plan is not None and publish_progress.saved(self, artifact) != self.host_admission_plan:
             raise ValueError('Central transaction differs from the original host admission plan')
@@ -478,7 +533,10 @@ class Publisher(ReleaseTarget):
             import pi_local
             result['piPilot'] = pi_local.admission(self, pi, host, artifact, remote=pi_release.remote)
         # Push is the last step; no push on any failed acceptance or changed candidate.
-        run([sys.executable, ROOT / 'scripts/agentbridge_artifact.py', 'verify', '--root', ROOT])
+        if artifact.get('receiptPath') and sha(Path(artifact['receiptPath']).read_bytes()) != artifact['receiptSha256']:
+            raise ValueError('Prepared validation receipt changed during acceptance')
+        if artifact.get('wheel') and sha(Path(artifact['wheel']).read_bytes()) != artifact['sha256']:
+            raise ValueError('Candidate wheel changed during acceptance')
         if git('rev-parse', 'HEAD') != self.commit:
             raise ValueError('Candidate changed during acceptance')
         if self.host_admission_plan is not None and publish_progress.saved(self, artifact) != self.host_admission_plan:

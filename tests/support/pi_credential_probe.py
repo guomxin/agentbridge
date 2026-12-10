@@ -12,6 +12,7 @@ import threading
 import sys
 import time
 
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.interaction_acceptance import free_port
 from tests.support.nanobot_credential_probe import ORIGIN, credential_service
 from tests.support.pi_sdk_probe import PACKAGE, host_fixture, private
@@ -55,7 +56,7 @@ def exercise(directory, node, sdk, expire=False, *, serve=False, desktop=None):
         assert service.home.resolve().is_relative_to(directory.resolve())
         with sqlite3.connect(service.db_path) as db:
             db.execute("""INSERT OR REPLACE INTO agent_host_compatibility VALUES
-                ('pi','0.1.16','L2','isolated-pi-l2-check','isolated-fixture',CURRENT_TIMESTAMP)""")
+                ('pi',?,'L2','isolated-pi-l2-check','isolated-fixture',CURRENT_TIMESTAMP)""", (PI_ADAPTER_VERSION,))
         session = service.sessions.find(user_subject=central.subjects["a"], system_id="oa")
         service.sessions.mark_expired(session["session_id"])
         state["central"] = central

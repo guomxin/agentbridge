@@ -1,8 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": [
-    "da85b614515d"
-  ],
+  "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "This release updates the native publication workflow, its progress records and CI timing. The application data model and database schema are unchanged from da85b614515d."
+  "reason": "Default no-migration policy: any live release that is a verified Git ancestor of the candidate is eligible, and the Linux transaction enforces unchanged SQLite schemas under lock."
 }

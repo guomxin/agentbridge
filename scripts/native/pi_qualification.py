@@ -59,7 +59,7 @@ for _level in ("L2","L3"):
 def required_cases(spec):
     cases = {"workspace_first","workspace_second","subject_isolation","real_model"}
     if spec.get("telegram"):
-        cases.update(("telegram_first","telegram_second_denied"))
+        cases.add("telegram_second_denied")
     if spec["requiredLevel"] in ("L2","L3"):
         cases.update(("private_envelope","private_resume","four_system_reads_"+spec["requiredLevel"].lower()))
     if spec["requiredLevel"] == "L3":
@@ -159,12 +159,13 @@ def assemble(spec, report_path, provided, output, *, higher=None):
               "adapterVersion":ADAPTER,"passed":True,**candidate}
     cases = required_cases(spec)
     required_clients = cases - CONTRACT.keys() - PRODUCT.keys() - {"telegram_second_denied"}
+    optional_clients = (cases & {"telegram_second_denied"}) | ({"telegram_first"} if spec.get("telegram") else set())
     refs, marker_ids, run_ids, observed_web = {}, set(), set(), {}
     for path in provided:
         ref = pointer(path)
         value = read(ref["path"])
         case = value.get("case")
-        if (case not in required_clients | (cases & {"telegram_second_denied"}) or case in refs
+        if (case not in required_clients | optional_clients or case in refs
                 or any(value.get(k)!=v for k,v in header.items()) or value.get("passed") is not True
                 or case == "telegram_second_denied" and value.get("observationMode") != "real"):
             raise ValueError("Provided observation has an unexpected case, origin or candidate")

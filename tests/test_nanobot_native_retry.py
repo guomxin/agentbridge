@@ -286,3 +286,32 @@ def test_publish_retry_restores_after_lost_bind_response_and_normal_upgrade_reus
     assert host.admission(r.pub, r.spec, mac_for(), {})["ready"]
     assert "recovery" not in host.read(state_file) and active() == current_tokens
     assert len(list((root / "rollback-history").glob("*.json"))) == 2
+
+
+def test_retry_proof_accepts_verified_git_ancestor_policy(rolled, monkeypatch):
+    r = rolled
+    r.pub.commit = "b" * 40
+    r.pub.policy = {"compatibleFrom": "ancestor", "dataCompatibility": "no-migration"}
+
+    def fake_run(argv, **kwargs):
+        if argv[:2] == ["git", "rev-parse"]:
+            return r.first + "0" * 28
+        if argv[:2] == ["git", "cat-file"]:
+            return "commit"
+        if argv[:2] == ["git", "merge-base"]:
+            if argv[3] == r.first + "0" * 28 and argv[4] == r.pub.commit:
+                return ""
+            raise RuntimeError("not ancestor")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(host, "run", fake_run)
+    assert check(r)["baseRevision"] == 2
+
+    def not_ancestor(argv, **kwargs):
+        if argv[:2] == ["git", "merge-base"]:
+            raise RuntimeError("not ancestor")
+        return fake_run(argv, **kwargs)
+
+    monkeypatch.setattr(host, "run", not_ancestor)
+    with pytest.raises(ValueError, match="does not match"):
+        check(r)

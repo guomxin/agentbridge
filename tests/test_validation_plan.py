@@ -63,14 +63,22 @@ def execute(candidate):
         validation.execute_stage(root, receipt, stage)
 
 
-def test_current_plan_includes_all_node_tests_and_explicit_browser_group():
+def test_current_plan_includes_all_node_tests_and_explicit_browser_group(monkeypatch):
+    monkeypatch.delenv("AGENTBRIDGE_BROWSER_TESTS", raising=False)
     plan = validation.plan(ROOT)
     assert "tests/test_workspace_query_groups.mjs" in plan["groups"]["workspaceNode"]
     browser = plan["groups"]["browserAcceptance"]
-    assert browser["mode"] == "opt-in"
+    assert browser["mode"] == "opt-in" and browser["pythonEnabled"] is False
     assert set(browser["manualFixtures"]).isdisjoint(plan["groups"]["workspaceNode"])
     assert [s["id"] for s in plan["stages"]] == validation.CHECKS
+    assert "browser-runtime" not in validation.CHECKS
+    assert plan["options"]["browserTests"] is False
     assert plan["stages"][0]["command"][0] == str(Path(sys.executable).absolute())
+    monkeypatch.setenv("AGENTBRIDGE_BROWSER_TESTS", "1")
+    browser_plan = validation.plan(ROOT)
+    assert browser_plan["options"]["browserTests"] is True
+    assert browser_plan["groups"]["browserAcceptance"]["pythonEnabled"] is True
+    assert [s["id"] for s in browser_plan["stages"]] == ["browser-runtime", *validation.CHECKS]
     extended = validation.plan(ROOT, mcp_app=True)
     assert extended["options"]["mcpApp"] is True
     assert [s["id"] for s in extended["stages"]][-3:] == ["mcp-app-check", "mcp-app-build", "installed-wheel"]
@@ -210,3 +218,39 @@ def test_concurrent_preparations_share_one_verified_full(candidate):
     original = Path(results[0]['receiptPath'])
     artifact.begin(root, receipt)
     assert validation.digest(original) == results[0]['receiptSha256'] != validation.digest(receipt)
+
+
+def test_required_governance_and_backup_modules_verified_in_junit(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text(
+        '<testsuites>'
+        '<testcase classname="tests.test_runtime_governance.StoreTests" name="test_a"/>'
+        '<testcase classname="tests.test_runtime_backup.BackupTests" name="test_b"/>'
+        '</testsuites>'
+    )
+    validation.verify_required_junit_modules(report)
+
+    for bad_xml in (
+        '<testsuites><testcase classname="tests.test_runtime_governance.StoreTests" name="test_a"/></testsuites>',
+        '<testsuites><testcase classname="tests.test_runtime_governance.StoreTests" name="test_a"/>'
+        '<testcase classname="tests.test_runtime_backup.BackupTests" name="test_b"><skipped message="no"/></testcase></testsuites>',
+        '<testsuites><testcase classname="tests.test_runtime_governance.StoreTests" name="test_a"><failure message="boom"/></testcase>'
+        '<testcase classname="tests.test_runtime_backup.BackupTests" name="test_b"/></testsuites>',
+    ):
+        report.write_text(bad_xml)
+        with pytest.raises(ValueError, match="Required test module"):
+            validation.verify_required_junit_modules(report)
+
+
+def test_prune_old_runs_keeps_current_and_recent_directories(tmp_path):
+    import os
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    names = ["r1", "r2", "r3", "r4", "keep-me"]
+    for idx, name in enumerate(names):
+        d = runs / name
+        d.mkdir()
+        os.utime(d, (1000 + idx, 1000 + idx))
+    validation.prune_old_runs(runs, keep_run_id="keep-me", keep=3)
+    remaining = {p.name for p in runs.iterdir()}
+    assert remaining == {"keep-me", "r4", "r3"}

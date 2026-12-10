@@ -232,7 +232,9 @@ def admission(pub, spec, mac, artifact, *, remote):
             publish_progress.confirmed(pub, spec)
             return result
         check_predecessor(pub, spec, old, last)
-        prior = remote(pub, spec, "observe")
+        prior = getattr(pub, "_last_host_observe", {}).pop(("pi", pub.release), None)
+        if prior is None:
+            prior = remote(pub, spec, "observe")
         recovery = lifecycle.retry_proof(pub, spec, root, old, last, definitions, prior, recovery_remote=remote)
         if (not recovery and bool(old) != bool(prior["scopePresent"])
                 or not old and any(v[2] for v in definitions.values())):

@@ -18,6 +18,7 @@ from nanobot_agentbridge.plan_submission import PlanSubmission
 from pi_agentbridge.central import CentralTools
 from agentbridge.core.business_skills import skill_bundle
 from agentbridge.core.skill_execution import effective_skill_execution
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 
 
 def reply(value, **kwargs):
@@ -60,7 +61,7 @@ class Session:
 
 
 async def task():
-    return {"io.agentbridge/host-context": {"version": "1", "agentHost": "pi", "hostInstanceId": "pi-test", "hostVersion": "0.1.16"},
+    return {"io.agentbridge/host-context": {"version": "1", "agentHost": "pi", "hostInstanceId": "pi-test", "hostVersion": PI_ADAPTER_VERSION},
             "io.agentbridge/task": {"taskId": "original-task", "coordinatorLeaseVersion": "1"}}
 
 

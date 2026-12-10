@@ -9,6 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
 from tests.support.nanobot_controlled_write_probe import run
 from tests.support.business_draft_acceptance import OWNER
 from tests.test_action_matrix_acceptance import decide, effects
@@ -87,8 +88,8 @@ def scenario(capability):
         assert effects(fixture) == 1
         with sqlite3.connect(fixture.service.db_path) as db:
             signals = db.execute(
-                "SELECT COUNT(*) FROM agent_host_runtime_snapshots WHERE user_subject=? AND host_instance_id=? AND host_version='0.3.9' AND status='healthy'",
-                (OWNER, instance),
+                "SELECT COUNT(*) FROM agent_host_runtime_snapshots WHERE user_subject=? AND host_instance_id=? AND host_version=? AND status='healthy'",
+                (OWNER, instance, NANOBOT_ADAPTER_VERSION),
             ).fetchone()[0]
             assert signals
         return {

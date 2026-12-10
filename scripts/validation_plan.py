@@ -59,8 +59,10 @@ WORKSPACE_NODE = (
     "tests/test_pdf_preview_ui.mjs",
 )
 BROWSER_FIXTURES = ("tests/test_workspace_markdown.browser.js",)
-CHECKS = ["browser-runtime", "public-content", "current-facts", "python-full", "compileall",
+CHECKS = ["public-content", "current-facts", "python-full", "compileall",
           "pip-check", "workspace-node", "openclaw", "openclaw-pack", "installed-wheel"]
+REQUIRED_PYTHON_MODULES = ("tests.test_runtime_governance", "tests.test_runtime_backup")
+REQUIRED_PYTHON_TEST_FILES = ("tests/test_runtime_governance.py", "tests/test_runtime_backup.py")
 EVIDENCE_VERSION = 2
 CI_OUTPUT = "output/ci-validation"
 CI_PYTEST_SCOPE = ("--strict-markers", "-m", "not browser")
@@ -89,7 +91,7 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def plan(root, *, mcp_app=False, for_ci=False, ci_output=CI_OUTPUT):
+def plan(root, *, mcp_app=False, for_ci=False, ci_output=CI_OUTPUT, browser_tests=None):
     root = Path(root).resolve()
     patterns = ("test_*.mjs", "test_*.js", "*.test.mjs", "*.test.js")
     discovered = {p.relative_to(root).as_posix() for pattern in patterns
@@ -118,8 +120,13 @@ def plan(root, *, mcp_app=False, for_ci=False, ci_output=CI_OUTPUT):
         stages.append({"id": name, "command": command, "cwd": cwd, "testFiles": list(files),
                        "report": report, "reportKind": report_kind, "timeoutSeconds": timeout})
 
+    browser_enabled = (
+        False
+        if for_ci
+        else (os.environ.get("AGENTBRIDGE_BROWSER_TESTS") == "1" if browser_tests is None else bool(browser_tests))
+    )
     output = str(ci_output) if for_ci else "output/release-validation"
-    if not for_ci:
+    if browser_enabled:
         add("browser-runtime", [python, "-m", "playwright", "install", "chromium"])
     add("public-content", [python, "scripts/check_public_content.py"])
     add("current-facts", [python, "scripts/current_facts.py", "--check"])
@@ -160,12 +167,27 @@ def plan(root, *, mcp_app=False, for_ci=False, ci_output=CI_OUTPUT):
     browser_group = ({"mode": "excluded", "pytestExpression": "not browser", "manualFixtures": list(BROWSER_FIXTURES)}
                      if for_ci else
                      {"mode": "opt-in", "files": [*BROWSER_FIXTURES, "tests/test_admin_frontend_browser.py"],
-                      "pythonEnabled": os.environ.get("AGENTBRIDGE_BROWSER_TESTS") == "1",
+                      "pythonEnabled": browser_enabled,
                       "manualFixtures": list(BROWSER_FIXTURES)})
     return {"schema": "agentbridge.ci-plan.v1" if for_ci else "agentbridge.validation-plan.v1",
-            "options": {"mcpApp": bool(mcp_app)}, "stages": stages,
+            "options": {"mcpApp": bool(mcp_app), "browserTests": browser_enabled}, "stages": stages,
             "groups": {"workspaceNode": list(WORKSPACE_NODE), "python": python_tests,
                        "openclaw": plugin_tests, "browserAcceptance": browser_group}}
+
+
+def verify_required_junit_modules(path, modules=REQUIRED_PYTHON_MODULES):
+    cases = list(ET.parse(path).getroot().iter("testcase"))
+    for module in modules:
+        prefix = module + "."
+        matched = [
+            c for c in cases
+            if (c.get("classname") or "") == module or (c.get("classname") or "").startswith(prefix)
+        ]
+        if not matched or any(
+            c.find("failure") is not None or c.find("error") is not None or c.find("skipped") is not None
+            for c in matched
+        ):
+            raise ValueError(f"Required test module missing or incomplete in JUnit report: {module}")
 
 
 def test_report(path):
@@ -230,6 +252,9 @@ def execute_stage(root, receipt, stage, *, env=None, run_id=None):
             summary = record["report"]["summary"]
             if stage["reportKind"] == "junit" and (summary["failed"] or summary["passed"] == 0):
                 raise ValueError("Test report has failures or no passing tests")
+            if (stage["id"] == "python-full"
+                    and set(REQUIRED_PYTHON_TEST_FILES) <= set(stage.get("testFiles", ()))):
+                verify_required_junit_modules(report)
         record["status"] = "succeeded"
     except BaseException as exc:
         record["status"] = "failed"
@@ -263,7 +288,8 @@ def verify_stages(root, receipt, data):
     """Verify actual reports and immutable stage records, not merely their names."""
     if data.get("evidenceVersion") != EVIDENCE_VERSION or not data.get("runId"):
         raise ValueError("Legacy/incomplete validation receipt; rerun Full validation")
-    if data.get("plan") != plan(root, mcp_app=data.get("plan", {}).get("options", {}).get("mcpApp", False)):
+    options = data.get("plan", {}).get("options", {})
+    if data.get("plan") != plan(root, mcp_app=options.get("mcpApp", False), browser_tests=options.get("browserTests", False)):
         raise ValueError("Validation plan changed; rerun Full validation")
     records = []
     for stage in data["plan"]["stages"]:
@@ -287,6 +313,9 @@ def verify_stages(root, receipt, data):
                 raise ValueError("Test report changed or incomplete: " + stage["id"])
             if stage["reportKind"] == "junit" and (evidence["summary"]["failed"] or evidence["summary"]["passed"] == 0):
                 raise ValueError("Test report has no passing tests: " + stage["id"])
+            if (stage["id"] == "python-full"
+                    and set(REQUIRED_PYTHON_TEST_FILES) <= set(stage.get("testFiles", ()))):
+                verify_required_junit_modules(report)
         records.append({"id": stage["id"], "path": str(path), "sha256": digest(path)})
     if data.get("status") == "succeeded" and data.get("stageEvidence") != records:
         raise ValueError("Validation stage evidence changed; rerun Full validation")
@@ -317,6 +346,19 @@ def full_lock(root, *, wait):
         yield receipt
 
 
+def prune_old_runs(runs_dir, *, keep_run_id, keep=5):
+    runs_dir = Path(runs_dir)
+    if not runs_dir.is_dir():
+        return
+    try:
+        candidates = [p for p in runs_dir.iterdir() if p.is_dir() and not p.is_symlink() and p.name != keep_run_id]
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in candidates[max(int(keep) - 1, 0):]:
+            shutil.rmtree(stale, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _run_full(root, receipt, artifact, *, mcp_app):
     artifact.begin(root, receipt, mcp_app=mcp_app)
     current = read(receipt)
@@ -325,6 +367,7 @@ def _run_full(root, receipt, artifact, *, mcp_app):
         for stage in stages:
             execute_stage(root, receipt, stage, env=env, run_id=current["runId"])
     artifact.finish(root, receipt, run_id=current["runId"])
+    prune_old_runs(receipt.parent / "runs", keep_run_id=current["runId"])
 
 
 def artifact_module():
@@ -356,6 +399,8 @@ def prepare_candidate(root, *, reuse_only=False, mcp_app=False):
                 verified = artifact.verify(root, receipt)
                 if mcp_app and not previous["plan"]["options"]["mcpApp"]:
                     raise ValueError("MCP App stages are missing")
+                if os.environ.get("AGENTBRIDGE_BROWSER_TESTS") == "1" and not previous["plan"]["options"].get("browserTests", False):
+                    raise ValueError("Browser validation stages are missing")
             except (ValueError, OSError, AttributeError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError):
                 if reuse_only:
                     raise ValueError("No verified receipt for the requested candidate and environment") from None

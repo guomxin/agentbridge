@@ -13,6 +13,7 @@ from agentbridge.core.user_grants import PERMISSIONS
 from agentbridge.workspace.host_provision import WorkspaceHostProvision
 from agentbridge.admin.stores import AdminAuditStore
 from tests.authorization_fixtures import grant_permissions
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.nanobot_credential_probe import ORIGIN, credential_service
 from tests.support.pi_sdk_probe import private
 from tests.support.pi_workspace_acceptance import central_fixture
@@ -22,7 +23,7 @@ sys.path.insert(0, str(ROOT/"integrations/reference-host"))
 from reference_host.host_profile import CoordinatorImplementation, host_context_meta, registration_meta, task_call_meta
 from reference_host.mcp_client import AgentBridgeMcpClient
 
-PI = CoordinatorImplementation("pi", "0.1.16")
+PI = CoordinatorImplementation("pi", PI_ADAPTER_VERSION)
 
 
 async def exercise(meta, binding, principal, fixture):
@@ -141,7 +142,7 @@ def main():
             service = fixture.service
             assert service.home.resolve().is_relative_to(directory)
             with service.workspace._connect() as db:
-                db.execute("INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi','0.1.16','L3','fixture-only','probe','now')")
+                db.execute("INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi',?,'L3','fixture-only','probe','now')", (PI_ADAPTER_VERSION,))
                 fixture.account_id = db.execute("SELECT account_id FROM workspace_accounts WHERE user_subject=?",
                                                 (fixture.subjects["a"],)).fetchone()[0]
             grant_permissions(service.user_grants,fixture.subjects["a"],PERMISSIONS)

@@ -22,6 +22,7 @@ import zlib
 from agentbridge.workspace.application import WorkspaceApplication
 from agentbridge.workspace.nanobot_gateway import PiGatewayClient
 from agentbridge.workspace.telegram_pilot_links import TelegramPilotLinks
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.interaction_acceptance import free_port
 from tests.support.pi_sdk_probe import ROOT, host_fixture, private
 from tests.support.pi_workspace_acceptance import central_fixture
@@ -192,7 +193,8 @@ def fixture(directory, node, sdk, engine, *, notification_settings=False):
                 seed(SimpleNamespace(service=central.service), subject=subject, number=number)
         with sqlite3.connect(central.service.db_path) as db:
             db.execute(
-                "INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi','0.1.16','L3','isolated-web-image-test','isolated-fixture',CURRENT_TIMESTAMP)"
+                "INSERT OR REPLACE INTO agent_host_compatibility VALUES ('pi',?,'L3','isolated-web-image-test','isolated-fixture',CURRENT_TIMESTAMP)",
+                (PI_ADAPTER_VERSION,),
             )
 
     token = private(directory / "route.token", secrets.token_urlsafe(40))

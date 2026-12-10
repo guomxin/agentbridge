@@ -68,10 +68,12 @@ def checked_profile(path, environment, host_profile, units, remote_root):
         "tunnelPublicKey",
     }
     if (
-        set(spec) - {"telegram", "coordinatorPython", "requiredLevel", "displayNameChange", "routeTransition"} != flags
+        set(spec) - {"telegram", "coordinatorPython", "requiredLevel", "displayNameChange", "routeTransition", "contractReceipt"} != flags
         or spec["schema"] != "agentbridge.nanobot-mac-pilot.v1"
     ):
         raise ValueError("Unexpected NanoBot pilot configuration fields")
+    if "contractReceipt" in spec:
+        verified_conformance_receipt(spec)
     if not ALIAS.fullmatch(spec["instanceId"]) or not ALIAS.fullmatch(spec["routeRef"]):
         raise ValueError("Invalid pilot identifiers")
     migration = spec.get("displayNameChange")
@@ -259,6 +261,33 @@ def metadata(spec):
     return result
 
 
+def verified_conformance_receipt(spec):
+    ref = spec.get("contractReceipt")
+    if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+        raise ValueError("NanoBot contractReceipt must be a pinned path/sha256 reference")
+    path = private_file(ref["path"])
+    data = path.read_bytes()
+    if sha(data) != ref["sha256"]:
+        raise ValueError("NanoBot contractReceipt digest mismatch")
+    report = json.loads(data.decode("utf-8-sig"))
+    vectors = read(ROOT / "schemas/agent-host/v1/test-vectors.json")["conformanceCases"]
+    expected_ids = {v["id"] for v in vectors}
+    cases = report.get("cases")
+    if (
+        not isinstance(report, dict)
+        or report.get("schemaVersion") != "agentbridge.nanobot-conformance.v1"
+        or report.get("host") != "nanobot"
+        or report.get("adapter") != spec["adapterVersion"]
+        or report.get("sdk") != "0.4.2"
+        or report.get("passed") is not True
+        or not isinstance(cases, list)
+        or {c.get("caseId") for c in cases if isinstance(c, dict)} != expected_ids
+        or any(c.get("passed") is not True for c in cases)
+    ):
+        raise ValueError("NanoBot formal conformance receipt is incomplete or mismatched")
+    return "sha256:" + ref["sha256"]
+
+
 def reviewed_contract(spec):
     from agentbridge.core.host_contract import HostContractStore
 
@@ -272,14 +301,24 @@ def reviewed_contract(spec):
                 (spec["adapterVersion"],),
             ).fetchone()
         required = spec.get("requiredLevel", "L2")
+        approved = bool(row and row[0] == required and row[1])
+        evidence = row[1] if row else None
+        if not approved and spec.get("contractReceipt"):
+            try:
+                evidence = verified_conformance_receipt(spec)
+                approved = True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         return {
             "required": required,
-            "approved": bool(row and row[0] == required and row[1]),
-            "evidence": row[1] if row else None,
+            "approved": approved,
+            "evidence": evidence,
         }
 
 
 def remote(pub, spec, action, **extra):
+    if action in {"bind", "route_activate"} and "contractEvidence" not in extra and spec.get("contractReceipt"):
+        extra["contractEvidence"] = verified_conformance_receipt(spec)
     return remote_request(pub, metadata(spec), action, **extra)
 
 
@@ -865,6 +904,26 @@ def configure_release(pub, spec, mac, root, archive, recovery=None):
     save(archive / "host.json", config)
 
 
+def _predecessor_authorized(pub, previous):
+    allowed = pub.policy.get("compatibleFrom")
+    if isinstance(allowed, list):
+        return previous in allowed
+    if (
+        pub.policy.get("dataCompatibility") == "no-migration"
+        and allowed == "ancestor"
+        and getattr(pub, "commit", None)
+    ):
+        try:
+            commit = run(["git", "rev-parse", "--disambiguate=" + previous])
+            if not re.fullmatch(previous + r"[0-9a-f]{28}", commit) or run(["git", "cat-file", "-t", commit]) != "commit":
+                return False
+            run(["git", "merge-base", "--is-ancestor", commit, pub.commit])
+            return True
+        except RuntimeError:
+            return False
+    return False
+
+
 def retry_proof(pub, spec, root, old, last, definitions, prior, *, recovery_remote=None):
     if (
         last.get("stage") != "rolled_back"
@@ -885,7 +944,7 @@ def retry_proof(pub, spec, root, old, last, definitions, prior, *, recovery_remo
         or last.get("previous") is not None
         or not prior.get("scopePresent")
         or not re.fullmatch(r"[0-9a-f]{12}", previous)
-        or (previous != pub.release and previous not in pub.policy["compatibleFrom"])
+        or (previous != pub.release and not _predecessor_authorized(pub, previous))
         or set(definitions) != set(last["jobs"])
         or any(
             loaded != last["jobs"][label]["loaded"]
@@ -1018,7 +1077,9 @@ def _admit(pub, spec, mac, artifact):
     elif spec.get("routeTransition") and (last.get("stage") != "confirmed"
             or last.get("candidate") != pub.release or last.get("routeTransition") != spec["routeTransition"]):
         raise ValueError("NanoBot patch repeat requires its confirmed candidate and recorded transition")
-    prior = remote(pub, spec, "observe")
+    prior = getattr(pub, "_last_host_observe", {}).pop(("nanobot", pub.release), None)
+    if prior is None:
+        prior = remote(pub, spec, "observe")
     recovery = retry_proof(pub, spec, root, old, last, definitions, prior)
     name_proof = None
     if "displayNameChange" in spec:

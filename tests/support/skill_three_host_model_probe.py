@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import httpx
 
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.skill_three_host_scenarios import CASES, scenario
 from tests.test_action_matrix_acceptance import effects
 
@@ -276,7 +277,7 @@ def run_pi(args, case):
             url="http://127.0.0.1:" + str(kw["port"]),
             token_file=Path(kw["token_file"]),
             instance_id="pi-office",
-            adapter_version="0.1.16",
+            adapter_version=PI_ADAPTER_VERSION,
         )
         with host_fixture(*a, options={**options, "model": profile}, **kw) as running:
             yield running

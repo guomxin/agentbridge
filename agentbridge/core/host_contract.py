@@ -344,10 +344,7 @@ class HostContractStore:
             )
             self._bootstrap_compatibility(connection)
 
-    @staticmethod
-    def _bootstrap_compatibility(connection: sqlite3.Connection) -> None:
-        now = _utc_now()
-        builtins = (
+    BUILTIN_COMPATIBILITY = (
             ("pi", "0.1.0", "L3", "sha256:3221655a79a9254a93e2735121780fb019ecd659bb05e1f639dd1c3020de7a9b"),
             ("pi", "0.1.1", "L3", "sha256:8c88d47782d3284755f7155b54b4474852d36691ad57acefe9bd1b5e597d3224"),
             ("pi", "0.1.2", "L3", "sha256:b25a4b3481c3eecde28380b1b7af26830415c43d754b7c9d93b1e23979ae095c"),
@@ -635,8 +632,12 @@ class HostContractStore:
             ("openclaw", "0.4.140", "L3", "sha256:ab2397e4c51cc11a94f4838137b8976ae1c1dfe81c82ea3ecbeaa2ae7cb9b20e"),
             ("openclaw", "0.4.141", "L3", "sha256:62aee2d792770000fe0fcde78a9902ccf531aed7140d2dbbf882bc5492800b78"),
             ("openclaw", "0.4.142", "L3", "sha256:b33276d7e45e9fe2ae7fd26139cad1849e610c306e259d4a43971b68cf1834f0"),
-        )
-        for name, version, level, evidence in builtins:
+    )
+
+    @classmethod
+    def _bootstrap_compatibility(cls, connection: sqlite3.Connection) -> None:
+        now = _utc_now()
+        for name, version, level, evidence in cls.BUILTIN_COMPATIBILITY:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO agent_host_compatibility (
@@ -646,6 +647,43 @@ class HostContractStore:
                 """,
                 (name, version, level, evidence, now),
             )
+
+    def approve_compatibility(
+        self,
+        *,
+        implementation_name: str,
+        implementation_version: str,
+        accepted_level: str,
+        evidence_digest: str,
+        approved_by: str = "native-publish",
+        overwrite: bool = False,
+    ) -> None:
+        name = _required_text(implementation_name, "implementation_name", 80)
+        version = _required_text(implementation_version, "implementation_version", 80)
+        level = str(accepted_level or "").strip().upper()
+        if level not in HOST_LEVELS:
+            raise HostContractError(f"accepted_level is invalid: {accepted_level}")
+        digest = _required_text(evidence_digest, "evidence_digest", 256)
+        approver = _required_text(approved_by, "approved_by", 80)
+        now = _utc_now()
+        statement = (
+            """
+            INSERT OR REPLACE INTO agent_host_compatibility (
+                implementation_name, implementation_version, accepted_level,
+                evidence_digest, approved_by, approved_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """
+            if overwrite
+            else """
+            INSERT OR IGNORE INTO agent_host_compatibility (
+                implementation_name, implementation_version, accepted_level,
+                evidence_digest, approved_by, approved_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """
+        )
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(statement, (name, version, level, digest, approver, now))
 
     def negotiate(
         self,
@@ -1215,6 +1253,9 @@ class HostContractStore:
             "registrations": registrations,
             "leases": leases,
         }
+
+
+BUILTIN_HOST_COMPATIBILITY = HostContractStore.BUILTIN_COMPATIBILITY
 
 
 def _registration_from_row(row: sqlite3.Row) -> dict[str, Any]:

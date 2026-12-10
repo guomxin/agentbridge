@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.test_nanobot_native_publish import private
 import pi_local as local
 
@@ -195,6 +196,6 @@ def test_version_patch_accepts_verified_archive_after_first_native_rollback(tmp_
     local.check_predecessor(pub,spec,None,last)
     with pytest.raises(ValueError,match="reviewed predecessor"):
         local.check_predecessor(pub,spec,None,{**last,"previousScopePresent":True})
-    monkeypatch.setattr(local,"run",lambda cmd: '[project]\nversion="0.1.16"')
+    monkeypatch.setattr(local,"run",lambda cmd: f'[project]\nversion="{PI_ADAPTER_VERSION}"')
     with pytest.raises(ValueError,match="adapter version"):
         local.check_predecessor(pub,spec,None,last)

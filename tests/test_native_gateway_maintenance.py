@@ -244,7 +244,6 @@ def test_publish_starts_only_after_central_and_keeps_warmup_acceptance(maintenan
     monkeypatch.setattr(publish, 'environment', lambda *_: publisher.units)
     monkeypatch.setattr(publish, 'git', lambda *_: CANDIDATE)
     monkeypatch.setattr(publish, 'candidate_artifact', lambda **_: ({}, 'reused'))
-    monkeypatch.setattr(publish, 'test_run', lambda *_: None)
     monkeypatch.setattr(publish, 'run', lambda argv, **_: CANDIDATE if 'ls-remote' in argv else '{}')
     monkeypatch.setattr(publisher, 'deploy', lambda _: steps.append('central-confirmed'))
     original = gm.start

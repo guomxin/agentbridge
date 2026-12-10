@@ -19,6 +19,7 @@ from agentbridge.workspace.application import WorkspaceApplication
 from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID
 from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient, PiGatewayClient
 from agentbridge.workspace.skill_conversation import generate, list_turns
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
 from tests.test_workspace_skill_conversation import complete_turn
 
 OMITTED = '未选材料专用标记-8acdb37e-橙色风筝'
@@ -46,7 +47,7 @@ def exercise(args, service, app, account, instance):
     if instance == LEGACY_INSTANCE_ID:
         alternate = 'unused-nano'
         app.hosts.save_instance(alternate, host_type='nanobot', display_name='Unselected synthetic host',
-            route_ref=alternate, adapter_version='0.3.9', state='enabled', subjects=[owner],
+            route_ref=alternate, adapter_version=NANOBOT_ADAPTER_VERSION, state='enabled', subjects=[owner],
             expected_revision=0, actor='fixture', reason='detect accidental default routing')
         endpoint, _ = service.tasks.ensure_endpoint(user_subject=owner, agent_host='nanobot', account_id=aid,
             token_id='synthetic-unused', client_type='web', external_subject=aid,

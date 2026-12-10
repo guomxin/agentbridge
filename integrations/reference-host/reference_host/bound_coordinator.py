@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import re
 import sqlite3
 import stat
 import sys
+import tomllib
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
@@ -26,12 +28,28 @@ from .recovery_policy import interaction_resume_allowed
 from .state import ReferenceHostState
 from .task_driver import ReferenceTaskDriver
 
+def _load_adapter_version(package: str, attr: str, folder: str) -> str:
+    try:
+        return str(getattr(importlib.import_module(package), attr))
+    except (ImportError, AttributeError):
+        manifest = Path(__file__).resolve().parents[2] / folder / "pyproject.toml"
+        if manifest.is_file():
+            return str(tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]["version"])
+        return "0.0.0"
+
+
 IMPLEMENTATION = CoordinatorImplementation(
-    "nanobot", "0.3.9", ("web_private", "telegram_private")
+    "nanobot",
+    _load_adapter_version("nanobot_agentbridge", "COORDINATOR_VERSION", "nanobot-agentbridge"),
+    ("web_private", "telegram_private"),
 )
 
 
-PI_IMPLEMENTATION = CoordinatorImplementation("pi", "0.1.16", ("web_private", "telegram_private"))
+PI_IMPLEMENTATION = CoordinatorImplementation(
+    "pi",
+    _load_adapter_version("pi_agentbridge", "VERSION", "pi-agentbridge"),
+    ("web_private", "telegram_private"),
+)
 
 
 class UnknownCommand(NamedTuple):

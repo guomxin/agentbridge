@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.interaction_acceptance import free_port
 from tests.support.pi_sdk_probe import ROOT, host_fixture, private
 from tests.support.pi_workspace_acceptance import central_fixture
@@ -66,7 +67,7 @@ class DesktopChannel:
 
     @contextmanager
     def consumer(self, directory, port, token, accounts):
-        channel = {"hostType": "pi", "adapterVersion": "0.1.16", "enabled": True, "preparationOnly": False,
+        channel = {"hostType": "pi", "adapterVersion": PI_ADAPTER_VERSION, "enabled": True, "preparationOnly": False,
                    "botId": self.bot, "botUsername": self.username, "botCredential": self.credential,
                    "instanceId": "pi-office", "hostUrl": f"http://127.0.0.1:{port}", "hostTokenFile": token,
                    "dataDir": str(directory / "channel"), "bindings": {}, "allowWorkspacePairing": True,

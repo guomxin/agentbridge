@@ -170,7 +170,8 @@ for name in ('agentbridge', 'bscli'):
         previous = self.active_release()
         self.run("systemctl", "is-active", "--quiet", self.service)
         policy = self.config["policy"]
-        if previous not in policy["compatibleFrom"] or policy["dataCompatibility"] not in {"no-migration", "reviewed-schema-transition", "reviewed-forward-only"}:
+        allowed = policy.get("compatibleFrom")
+        if not isinstance(allowed, list) or previous not in allowed or policy["dataCompatibility"] not in {"no-migration", "reviewed-schema-transition", "reviewed-forward-only"}:
             raise RuntimeError("Release policy does not authorize this predecessor")
         if policy["dataCompatibility"] == "reviewed-forward-only" and not str(policy.get("reason", "")).strip():
             raise RuntimeError("Forward-only release requires a reviewed semantic compatibility reason")
@@ -201,15 +202,29 @@ for name in ('agentbridge', 'bscli'):
                          base64.b64decode(self.config[name]))
         # New venv, never pip-install into the running or legacy environment.
         self.run(previous_python, "-m", "venv", self.directory / "venv")
-        self.run(self.python(), "-m", "pip", "install", "--disable-pip-version-check",
-                 f"{target}[database-analysis]", timeout=900)
+        cache_dir = self.root / "pip-cache"
+        wheelhouse = self.root / "wheelhouse"
+        pip_common = (self.python(), "-m", "pip", "install", "--disable-pip-version-check")
+        if wheelhouse.is_dir() and any(wheelhouse.glob("*.whl")):
+            try:
+                self.run(*pip_common, "--no-index", "--find-links", wheelhouse,
+                         f"{target}[database-analysis]", timeout=900)
+            except subprocess.CalledProcessError:
+                self.run(*pip_common, "--cache-dir", cache_dir, "--find-links", wheelhouse,
+                         f"{target}[database-analysis]", timeout=900)
+        else:
+            self.run(*pip_common, "--cache-dir", cache_dir, f"{target}[database-analysis]", timeout=900)
         self.run(self.python(), "-m", "pip", "check")
-        self.run(self.python(), "-m", "compileall", "-q", self.directory / "venv")
-        self.user_python(False, "-c", "from agentbridge.adapters.page_scripts import load_seeyon_action_page_script as load; "
-                         "assert all(load(a)['script_source'] for a in ('ContinueSubmit','SaveDraft'))")
         module = self.user_python(False, "-c", "import agentbridge; print(agentbridge.__file__)")
         if not Path(module).is_relative_to(self.directory / "venv"):
             raise RuntimeError("service resolves unexpected agentbridge module")
+        compile_targets = [Path(module).parent]
+        bscli_dir = Path(module).parent.parent / "bscli"
+        if bscli_dir.is_dir():
+            compile_targets.append(bscli_dir)
+        self.run(self.python(), "-m", "compileall", "-q", *compile_targets)
+        self.user_python(False, "-c", "from agentbridge.adapters.page_scripts import load_seeyon_action_page_script as load; "
+                         "assert all(load(a)['script_source'] for a in ('ContinueSubmit','SaveDraft'))")
         staged_units = self.directory / "units"
         staged_units.mkdir(exist_ok=True)
         for name, encoded in self.config["units"].items():
@@ -343,16 +358,68 @@ for name in ('agentbridge', 'bscli'):
             raise
         self.complete()
 
+    def prune_old_releases(self, *, keep_confirmed=5, keep_failed=2):
+        releases_dir = self.root / "releases"
+        if not releases_dir.is_dir():
+            return
+        protected = {self.directory.resolve()}
+        if self.current.is_symlink():
+            try:
+                protected.add(self.current.resolve(strict=True))
+            except OSError:
+                pass
+        for field, base in (("previousRelease", releases_dir), ("previousCurrent", None)):
+            value = self.state.get(field)
+            if isinstance(value, str) and value:
+                try:
+                    candidate = (base / value) if base is not None else Path(value)
+                    protected.add(candidate.resolve())
+                except OSError:
+                    pass
+        confirmed, failed = [], []
+        for entry in releases_dir.iterdir():
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.resolve() in protected:
+                    continue
+                receipt = entry / "deployment.json"
+                if not receipt.is_file() or receipt.is_symlink():
+                    continue
+                data = json.loads(receipt.read_text())
+                status = data.get("status")
+                if status not in TERMINAL:
+                    continue
+                mtime = receipt.stat().st_mtime
+                if status == "confirmed":
+                    confirmed.append((mtime, entry))
+                else:
+                    failed.append((mtime, entry))
+            except (OSError, ValueError, TypeError):
+                continue
+        confirmed.sort(key=lambda item: item[0], reverse=True)
+        failed.sort(key=lambda item: item[0], reverse=True)
+        for _, stale in [*confirmed[max(int(keep_confirmed), 0):], *failed[max(int(keep_failed), 0):]]:
+            shutil.rmtree(stale, ignore_errors=True)
+
     def complete(self):
         """Resume only confirmed post-switch work; never re-install or rewind data."""
         if (self.state.get("status") != "confirmed" or self.active_release() != self.release_id
                 or self.current.resolve() != self.directory):
             raise RuntimeError("Completion requires the exact confirmed current release")
         progress = self.state.setdefault("completion", {})
-        for phase, args in (
-            ("backup_timer", ("systemctl", "enable", "--now", self.service + "-backup.timer")),
-            ("post_release_backup", ("systemctl", "start", self.service + "-backup.service")),
-        ):
+        phases = [("backup_timer", ("systemctl", "enable", "--now", self.service + "-backup.timer"))]
+        if self.config["policy"].get("dataCompatibility") == "no-migration":
+            if progress.get("post_release_backup", {}).get("status") not in ("succeeded", "skipped"):
+                progress["post_release_backup"] = {
+                    "status": "skipped",
+                    "reason": "no_migration_pre_switch_recovery_point_verified",
+                    "at": time.time(),
+                }
+                self.stage("confirmed", completion=progress)
+        else:
+            phases.append(("post_release_backup", ("systemctl", "start", self.service + "-backup.service")))
+        for phase, args in phases:
             if progress.get(phase, {}).get("status") == "succeeded":
                 continue
             progress[phase] = {"status": "running", "at": time.time()}
@@ -365,6 +432,10 @@ for name in ('agentbridge', 'bscli'):
                 raise
             progress[phase] = {"status": "succeeded", "at": time.time()}
             self.stage("confirmed", completion=progress)
+        try:
+            self.prune_old_releases(keep_confirmed=5, keep_failed=2)
+        except OSError:
+            pass
 
 
 def main():

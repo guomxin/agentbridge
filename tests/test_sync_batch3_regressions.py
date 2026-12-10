@@ -23,6 +23,7 @@ for extra in ("integrations/nanobot-agentbridge", "integrations/pi-agentbridge",
     if path_str not in sys.path:
         sys.path.insert(0, path_str)
 
+from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION  # noqa: E402
 from tests.support.nanobot_telegram_setup import INSTANCE  # noqa: E402
 from tests.test_nanobot_telegram_pairing import pair_fixture  # noqa: F401,E402
 from tests.test_nanobot_workspace_chat_mirror import mirror  # noqa: F401,E402
@@ -50,7 +51,7 @@ def test_ensure_host_task_enforces_migrated_pairing_protocol(mirror, pair_fixtur
         title="迁移后任务",
         account_id="8001",
         host_instance_id=INSTANCE,
-        host_version="0.3.9",
+        host_version=NANOBOT_ADAPTER_VERSION,
     )
     with pytest.raises(PermissionError):
         service.ensure_host_task(**common)
@@ -113,7 +114,7 @@ def test_bound_driver_sends_nanobot_protocol_v2_and_checks_pairing_generation():
     driver._clients["owner"] = FakeClient()
 
     assert driver.host_context()["io.agentbridge/telegram-pairing-version"] == 2
-    assert IMPLEMENTATION.version == "0.3.9"
+    assert IMPLEMENTATION.version == NANOBOT_ADAPTER_VERSION
     asyncio.run(driver.check_telegram())
     assert [name for name, _, _ in calls] == [
         "agentbridge_host_identity_profile",

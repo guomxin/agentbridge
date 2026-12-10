@@ -241,7 +241,7 @@ def _ensure_telegram_endpoint(db, tasks, subject, binding, bot, sender, token_id
 
 def _first_mirror_token(db, subject, binding):
     """Find the current consumer without borrowing the separate Web identity."""
-    from agentbridge.core.workspace_query_delivery import SUPPORTED_VERSIONS
+    from agentbridge.core.workspace_query_delivery import is_supported_v2_version
 
     host, instance, version = binding["host_type"], binding["instance_id"], binding["adapter_version"]
     # These pre-v2 consumers used the Web binding identity for private mirrors.
@@ -249,7 +249,7 @@ def _first_mirror_token(db, subject, binding):
     legacy_versions = {"nanobot": {"0.2.0", "0.3.0"}, "pi": {"0.1.7"}}
     if version in legacy_versions.get(host, ()):
         return binding["token_id"]
-    if version not in SUPPORTED_VERSIONS.get(host, ()):
+    if not is_supported_v2_version(host, version):
         return None
     rows = db.execute("""SELECT DISTINCT r.token_id FROM agent_host_registrations r
         JOIN agent_host_compatibility c ON c.implementation_name=r.agent_host

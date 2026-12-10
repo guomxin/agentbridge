@@ -143,10 +143,12 @@ def test_scoped_profile_runs_selected_nonbrowser_tests_with_isolated_key(dispatc
     assert validation_plan.test_report(dispatch_root / "output/ci-validation/pytest.xml")["passed"] == len(expected)
 
 
-def test_full_ci_has_all_nonbrowser_checks_and_no_formal_release_receipt():
+def test_full_ci_has_all_nonbrowser_checks_and_no_formal_release_receipt(monkeypatch):
+    monkeypatch.delenv("AGENTBRIDGE_BROWSER_TESTS", raising=False)
     local = validation_plan.plan(ROOT)
     stages = {s["id"]: s for s in ci_validation.ci_stages("full", ROOT)}
     local_ids = {s["id"] for s in local["stages"]}
+    assert "browser-runtime" not in local_ids
     assert set(stages) == local_ids - {"browser-runtime", "python-full"} | {"python-non-browser", "mcp-app-test"}
     command = stages["python-non-browser"]["command"]
     assert command[command.index("-m", 3) + 1] == "not browser"

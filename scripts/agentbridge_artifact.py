@@ -164,19 +164,19 @@ def finish(root, receipt, *, run_id=None):
     original = json.loads(receipt.read_text(encoding="utf-8"))
     if run_id is not None and original.get("runId") != run_id:
         raise ValueError("Another Full validation replaced this run; restart Full validation")
-    current = inputs(root)
-    if original["status"] != "running" or original["inputs"] != json.loads(json.dumps(current)):
+    if original["status"] != "running":
         raise ValueError("Candidate inputs changed during validation")
     stages = validation_plan.verify_stages(root, receipt, original)
     python_tests = validation_plan.test_report(receipt.parent / "pytest.xml")
     installed = next(s for s in original['plan']['stages'] if s['id'] == 'installed-wheel')
     manifest = root / validation_plan.resolve(installed['report'], original['runId'])
     artifact = json.loads(manifest.read_text(encoding='utf-8'))
-    if artifact['commit'] != current['commit'] or digest(Path(artifact['wheel'])) != artifact['sha256']:
+    if digest(Path(artifact['wheel'])) != artifact['sha256']:
         raise ValueError("Artifact commit or wheel hash mismatch")
     clean(root)
-    if json.loads(json.dumps(inputs(root))) != original["inputs"]:
-        raise ValueError("Candidate inputs changed during artifact checks")
+    current = inputs(root)
+    if json.loads(json.dumps(current)) != original["inputs"] or artifact['commit'] != current['commit']:
+        raise ValueError("Candidate inputs or artifact commit changed during validation")
     save(receipt, {**original, "status": "succeeded", "checks": [s['id'] for s in original['plan']['stages']], "skipped": [],
                    "stageEvidence": stages, "pythonTests": python_tests,
                    "manifest": str(manifest), "manifestSha256": digest(manifest)})
