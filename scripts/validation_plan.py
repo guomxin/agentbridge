@@ -6,7 +6,7 @@ unclassified Node tests fail closed instead of silently disappearing from Full.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -304,13 +304,20 @@ def test_environment():
         yield {**os.environ, "AGENTBRIDGE_SESSION_KEY_FILE": str(key), "TMPDIR": str(directory)}
 
 
-def run_full(root, *, mcp_app=False):
-    try:
-        import agentbridge_artifact as artifact
-    except ModuleNotFoundError:
-        from scripts import agentbridge_artifact as artifact
-    root = Path(root).resolve()
-    receipt = root / "output/release-validation/full.json"
+@contextmanager
+def full_lock(root, *, wait):
+    import fcntl
+    receipt = Path(root).resolve() / "output/release-validation/full.json"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    with receipt.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another Full validation is in progress in this checkout") from None
+        yield receipt
+
+
+def _run_full(root, receipt, artifact, *, mcp_app):
     artifact.begin(root, receipt, mcp_app=mcp_app)
     current = read(receipt)
     stages = current["plan"]["stages"]
@@ -320,13 +327,59 @@ def run_full(root, *, mcp_app=False):
     artifact.finish(root, receipt, run_id=current["runId"])
 
 
+def artifact_module():
+    try:
+        import agentbridge_artifact as artifact
+    except ModuleNotFoundError:
+        from scripts import agentbridge_artifact as artifact
+    return artifact
+
+
+def run_full(root, *, mcp_app=False):
+    root = Path(root).resolve()
+    with full_lock(root, wait=False) as receipt:
+        _run_full(root, receipt, artifact_module(), mcp_app=mcp_app)
+
+
+def prepare_candidate(root, *, reuse_only=False, mcp_app=False):
+    root = Path(root).resolve()
+    artifact = artifact_module()
+    with full_lock(root, wait=not reuse_only) as receipt:
+        if receipt.is_file():
+            try:
+                previous = read(receipt)
+            except (ValueError, OSError):
+                previous = {}
+            if isinstance(previous, dict) and previous.get("status") == "running":
+                raise ValueError("Interrupted Full validation; inspect the failed run and restart with validate --full")
+            try:
+                verified = artifact.verify(root, receipt)
+                if mcp_app and not previous["plan"]["options"]["mcpApp"]:
+                    raise ValueError("MCP App stages are missing")
+                return {"validation": "reused", "artifact": verified}
+            except (ValueError, OSError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError):
+                if reuse_only:
+                    raise ValueError("No verified receipt for the requested candidate and environment") from None
+        elif reuse_only:
+            raise ValueError("Missing formal validation receipt")
+        _run_full(root, receipt, artifact, mcp_app=mcp_app)
+        return {"validation": "full", "artifact": artifact.verify(root, receipt)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["full", "show"])
+    parser.add_argument("action", choices=["full", "show", "prepare"])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--mcp-app", action="store_true")
+    parser.add_argument("--reuse-only", action="store_true")
     args = parser.parse_args()
-    if args.action == "full":
+    if args.reuse_only and args.action != "prepare":
+        parser.error("--reuse-only requires prepare")
+    if args.action == "prepare":
+        with redirect_stdout(sys.stderr):
+            result = prepare_candidate(args.root, reuse_only=args.reuse_only, mcp_app=args.mcp_app)
+        print(json.dumps(result))
+    elif args.action == "full":
         run_full(args.root, mcp_app=args.mcp_app)
     else:
         print(json.dumps(plan(args.root, mcp_app=args.mcp_app), ensure_ascii=True, indent=2))

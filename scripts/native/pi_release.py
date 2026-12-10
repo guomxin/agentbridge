@@ -382,6 +382,27 @@ def reviewed_contract(pub, spec, artifact=None):
     return {"approved":approved,"required":level,"evidence":spec["contractReceipt"]["sha256"]}
 
 
+def release_qualification(pub, spec, artifact=None):
+    """Keep every client observation attributed to the release that actually ran it."""
+    from types import SimpleNamespace
+    from pi_qualification_inputs import verify_equivalent
+
+    receipt = pinned(spec["contractReceipt"])
+    original = receipt.get("commit")
+    if original == pub.commit:
+        review = reviewed_contract(pub, spec, artifact)
+    else:
+        if not re.fullmatch(r"[a-f0-9]{40}", str(original)):
+            raise ValueError("Missing original qualification commit")
+        if artifact is None:
+            from publish import candidate_artifact
+            artifact, _ = candidate_artifact(require_receipt=True)
+        verify_equivalent(pub, spec, receipt, artifact)
+        source = SimpleNamespace(commit=original, release=original[:12])
+        review = reviewed_contract(source, spec, {"sha256": receipt["wheelSha256"]})
+    return {**review, "qualificationCommit": original, "reusedQualification": original != pub.commit}
+
+
 def verify_conformance(pub, spec, artifact):
     """Reproduce candidate qualification before any production mutation."""
     qualification = pinned(spec["contractReceipt"])
@@ -428,10 +449,12 @@ def remote(pub, spec, action, **extra):
     return shared.remote_request(pub,public,"bind" if action=="provision" else action,**extra)
 
 
-def observability(pub, spec, *, offline):
-    try:
-        compatibility = reviewed_contract(pub, spec)
-    except (OSError, ValueError, KeyError, TypeError):
-        compatibility = {"approved":False,"required":spec["requiredLevel"]}
+def observability(pub, spec, *, offline, defer_qualification=False):
+    compatibility = {"approved":False,"required":spec["requiredLevel"]}
+    if not defer_qualification:
+        try:
+            compatibility = release_qualification(pub, spec)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
     return {"instance":spec["instanceId"],"adapterVersion":ADAPTER,"subjects":len(spec["subjects"]),
             "compatibility":compatibility, "remote":None if offline else remote(pub, spec, "observe")}

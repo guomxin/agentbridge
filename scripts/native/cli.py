@@ -40,7 +40,10 @@ def main():
     publish.add_argument('--identity-label', action='append', default=[])
     publish.add_argument('--expect-endpoint', action='append', default=[])
     publish.add_argument('--offline', action='store_true', help='No network, predecessor remains unverified')
-    publish.add_argument('--apply', action='store_true', help='Explicit production operation, requires reviewed host authorization')
+    action = publish.add_mutually_exclusive_group()
+    action.add_argument('--prepare', action='store_true',
+                        help='Check release inputs online and prepare or reuse the local Full and wheel without deploying')
+    action.add_argument('--apply', action='store_true', help='Explicit production operation, requires reviewed host authorization')
     publish.add_argument('--resume', action='store_true')
     rollback = publish.add_mutually_exclusive_group()
     rollback.add_argument('--rollback-nanobot', action='store_true', help='Restore the recorded NanoBot host after an approved publication')
@@ -67,6 +70,8 @@ def main():
             from validation import validate
             result = validate(full=args.full, tests=args.test, plugin=args.plugin, changed=args.changed, base=args.base)
         elif args.command == 'publish':
+            if args.prepare and (args.offline or args.resume or args.rollback_nanobot or args.rollback_pi or args.restore_pi_from):
+                raise ValueError('--prepare is for an online read-only preflight of a new release')
             if args.apply and (not args.host_profile or not args.authorization):
                 raise ValueError('--apply requires --host-profile and --authorization')
             if args.gateway_maintenance_receipt and (args.resume or args.rollback_nanobot or args.rollback_pi or args.restore_pi_from):
@@ -77,7 +82,12 @@ def main():
             else:
                 from publish import Publisher
                 publisher = Publisher(args)
-                result = publisher.execute() if args.apply else publisher.plan(offline=args.offline)
+                if args.prepare:
+                    result = publisher.prepare()
+                elif args.apply:
+                    result = publisher.execute()
+                else:
+                    result = publisher.plan(offline=args.offline)
         else:
             import lifecycle
             config = lifecycle.settings(args.profile)
@@ -102,7 +112,7 @@ def main():
                 if args.action in ('start', 'restart') and not args.authorization:
                     raise ValueError('Activation requires --authorization')
                 result = lifecycle.manage(config, args.action, args.kind, args.authorization)
-        code = 2 if result.get('status') in {'full_required', 'needs_alignment'} else 0
+        code = 2 if result.get('status') in {'full_required', 'needs_alignment', 'blocked'} else 0
         result.update(checkedAt=timestamp(), exitCode=code)
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         # No child stdout/stderr or private configuration in this report.

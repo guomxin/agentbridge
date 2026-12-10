@@ -184,6 +184,20 @@ def runtime(host):
             'hookEvidence': 'runtime-inspection-and-current-gateway-log'}
 
 
+def identity_sessions(host, labels):
+    if len(labels) < 2 or len(set(x.lower() for x in labels)) != len(labels):
+        raise ValueError('At least two distinct identity labels required')
+    sessions = {}
+    for label in labels:
+        result = smoke(host, 'SessionStatus', label)
+        if result.get('sessionStatus') != 'active' or not result.get('userSubject') or not result.get('sessionId'):
+            raise ValueError('Identity session is not active')
+        sessions[label] = (result.get('systemId'), result['userSubject'], result['sessionId'])
+    if len({identity[1] for identity in sessions.values()}) != len(labels):
+        raise ValueError('Identity subjects overlap')
+    return sessions
+
+
 def acceptance(publisher, host, labels=(), endpoints=()):
     root = publisher.args.remote_root
     context = ssl.create_default_context(cafile=host['caCertificate'])
@@ -209,24 +223,10 @@ def acceptance(publisher, host, labels=(), endpoints=()):
     if Path(host['runtimeDir'], 'warmup.pending.json').exists():
         raise ValueError('Warmup still pending')
     if labels:
-        if len(labels) < 2 or len(set(x.lower() for x in labels)) != len(labels):
-            raise ValueError('At least two distinct identity labels required')
-        baselines = {}
-        for cycle in range(2):
-            subjects = set()
-            for label in labels:
-                result = smoke(host, 'SessionStatus', label)
-                if result.get('sessionStatus') != 'active' or not result.get('userSubject') or not result.get('sessionId'):
-                    raise ValueError('Identity session is not active')
-                identity = (result.get('systemId'), result['userSubject'], result['sessionId'])
-                if label in baselines and baselines[label] != identity:
-                    raise ValueError('Identity changed during stability check')
-                baselines[label] = identity
-                subjects.add(result['userSubject'])
-            if len(subjects) != len(labels):
-                raise ValueError('Identity subjects overlap')
-            if cycle == 0:
-                time.sleep(1)
+        baselines = identity_sessions(host, labels)
+        time.sleep(1)
+        if identity_sessions(host, labels) != baselines:
+            raise ValueError('Identity changed during stability check')
         if not endpoints:
             raise ValueError('Explicit expected omnichannel endpoints required')
         args = [root + '/current/venv/bin/python', '-P', '-m', 'agentbridge.cli.main', '--home', root + '/data', 'diagnostics', 'omnichannel']

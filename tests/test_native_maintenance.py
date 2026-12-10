@@ -175,29 +175,30 @@ def test_targeted_validation_never_invokes_full_runner():
     ('invalid', True, ['verify']), ('running', False, []),
 ])
 def test_publish_reuses_only_verified_evidence(tmp_path, monkeypatch, state, strict, events):
-    monkeypatch.setattr(publish, 'ROOT', tmp_path)
+    from scripts import validation_plan
+    artifact_module = validation_plan.artifact_module()
     receipt = tmp_path / 'output/release-validation/full.json'
     if state != 'missing':
         common.save(receipt, {'status': 'running' if state == 'running' else 'succeeded'})
     calls = []
-    def verify(command):
-        assert command[2:] == ['verify', '--root', tmp_path]
+    def verify(root, checked_receipt):
+        assert root == tmp_path and checked_receipt == receipt
         calls.append('verify')
         if state == 'invalid' and 'full' not in calls:
-            raise RuntimeError('wheel or inputs changed')
-        return '{"wheel":"verified.whl"}'
-    def full(*, full):
-        assert full
+            raise ValueError('wheel or inputs changed')
+        return {'wheel': 'verified.whl'}
+    def full(root, checked_receipt, artifact, *, mcp_app):
+        assert root == tmp_path and checked_receipt == receipt and artifact is artifact_module
         calls.append('full')
-    monkeypatch.setattr(publish, 'run', verify)
-    monkeypatch.setattr(publish, 'validate', full)
+    monkeypatch.setattr(artifact_module, 'verify', verify)
+    monkeypatch.setattr(validation_plan, '_run_full', full)
     if state == 'running' or (strict and state == 'invalid'):
-        with pytest.raises((ValueError, RuntimeError)):
-            publish.candidate_artifact(require_receipt=strict)
+        with pytest.raises(ValueError):
+            validation_plan.prepare_candidate(tmp_path, reuse_only=strict)
     else:
-        artifact, mode = publish.candidate_artifact(require_receipt=strict)
-        assert artifact['wheel'] == 'verified.whl'
-        assert mode == ('full' if 'full' in events else 'reused')
+        result = validation_plan.prepare_candidate(tmp_path, reuse_only=strict)
+        assert result['artifact']['wheel'] == 'verified.whl'
+        assert result['validation'] == ('full' if 'full' in events else 'reused')
     assert calls == events
 
 
@@ -233,6 +234,58 @@ def test_resume_uses_saved_transaction_without_upload():
     assert 'transaction.json' in ssh.call_args.args[0]
 
 
+@pytest.mark.parametrize('pi_ready', [False, True])
+def test_prepare_collects_one_artifact_with_readonly_preflight_and_reports_qualification(monkeypatch, pi_ready):
+    p = object.__new__(publish.Publisher)
+    p.args = argparse.Namespace(identity_label=['first', 'second'], expect_endpoint=['a=b'], host_profile='reviewed',
+                                reuse_validation=False)
+    p.commit, p.pi = 'a' * 40, {'instanceId': 'fixture'}
+    monkeypatch.setattr(p, 'plan', lambda **_: {'blockers': [publish.PI_QUALIFICATION_BLOCKER],
+        'piPilot': {'compatibility': {'approved': False}}, 'currentRelease': 'b' * 12, 'productionActions': False})
+    monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
+    checked = []
+    monkeypatch.setattr(acceptance, 'identity_sessions', lambda host, labels: checked.extend(labels))
+    monkeypatch.setattr(publish, 'git', lambda cmd, *_: p.commit if cmd == 'rev-parse' else
+                        'integrations/mcp-app/src/index.ts' if cmd == 'diff' else '')
+    def artifact(*, require_receipt, mcp_app):
+        assert not require_receipt and mcp_app
+        return {'sha256': 'fixture'}, 'reused'
+    monkeypatch.setattr(publish, 'candidate_artifact', artifact)
+    monkeypatch.setattr(publish.pi_release, 'release_qualification',
+                        lambda *args: {'approved': pi_ready})
+    result = p.prepare()
+    assert result['status'] == ('prepared' if pi_ready else 'blocked')
+    assert result['artifact'] == {'sha256': 'fixture'} and result['validation'] == 'reused'
+    assert checked == ['first', 'second'] and not result['productionActions']
+    assert bool(result['blockers']) is not pi_ready
+
+
+def test_failed_identity_preflight_precedes_artifact_or_deployment(monkeypatch):
+    p = object.__new__(publish.Publisher)
+    p.args = argparse.Namespace(offline=False, resume=False, host_profile='reviewed', authorization='reviewed',
+                                identity_label=['first', 'second'], expect_endpoint=['a=b'])
+    monkeypatch.setattr(p, 'plan', lambda: {'blockers': [], 'remoteUrl': 'https://example.invalid'})
+    monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
+    monkeypatch.setattr(lifecycle, 'authorize', lambda *_: None)
+    monkeypatch.setattr(lifecycle, 'fingerprint', lambda *_: {})
+    monkeypatch.setattr(acceptance, 'smoke', lambda *_: {'sessionStatus': 'expired'})
+    monkeypatch.setattr(publish, 'candidate_artifact', lambda **_: pytest.fail('Full ran after failed preflight'))
+    monkeypatch.setattr(p, 'deploy', lambda *_: pytest.fail('remote mutation'))
+    with pytest.raises(ValueError, match='session is not active'):
+        p.execute()
+
+
+def test_publisher_identifies_an_existing_full_from_different_python_before_rebuilding(tmp_path, monkeypatch):
+    monkeypatch.setattr(publish, 'ROOT', tmp_path)
+    monkeypatch.setattr(publish, 'git', lambda *_: 'a' * 40)
+    common.save(tmp_path / 'output/release-validation/full.json', {
+        'status': 'succeeded', 'inputs': {'commit': 'a' * 40},
+        'plan': {'stages': [{'id':'python-full', 'command':['/a/different/venv/bin/python']}]}})
+    monkeypatch.setattr(publish, 'run', lambda *_args, **_kw: pytest.fail('started another Full'))
+    with pytest.raises(RuntimeError, match='another Python environment'):
+        publish.candidate_artifact(require_receipt=False)
+
+
 def test_failed_warmup_retains_pending(host):
     root = Path(host['runtimeDir'])
     root.mkdir()
@@ -258,6 +311,7 @@ def test_failed_deployment_cannot_push(host):
          mock.patch.object(lifecycle, 'fingerprint', return_value='same'), \
          mock.patch.object(publish, 'environment', return_value=publisher.units), \
          mock.patch.object(publish, 'git', return_value=publisher.commit), \
+         mock.patch.object(publish, 'candidate_artifact', return_value=({}, 'reused')), \
          mock.patch.object(publish, 'test_run'), \
          mock.patch.object(publish, 'run', return_value='{}') as execute, \
          mock.patch.object(publisher, 'deploy', side_effect=RuntimeError('injected failure')):
@@ -399,6 +453,7 @@ def test_host_changes_during_validation_refuse_before_deploy(host):
          mock.patch.object(lifecycle, 'fingerprint', side_effect=['before', 'changed']), \
          mock.patch.object(publish, 'environment', return_value=publisher.units), \
          mock.patch.object(publish, 'git', return_value=publisher.commit), \
+         mock.patch.object(publish, 'candidate_artifact', return_value=({}, 'reused')), \
          mock.patch.object(publish, 'test_run'), \
          mock.patch.object(publish, 'run', return_value='{}'), \
          mock.patch.object(publisher, 'deploy') as deploy:

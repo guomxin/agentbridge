@@ -197,3 +197,13 @@ def test_runner_stops_after_failure_without_finish(candidate):
         with pytest.raises(RuntimeError, match="exit 3"):
             validation.run_full(root)
     finish.assert_not_called()
+
+
+def test_concurrent_preparations_share_one_verified_full(candidate):
+    from concurrent.futures import ThreadPoolExecutor
+    root, receipt, _ = candidate
+    receipt.unlink()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(validation.prepare_candidate, (root, root)))
+    assert sorted(r['validation'] for r in results) == ['full', 'reused']
+    assert results[0]['artifact'] == results[1]['artifact'] == artifact.verify(root, receipt)

@@ -1,17 +1,21 @@
 """Native release planning/transport. Reuses the existing Linux transaction."""
 from __future__ import annotations
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import sys
+import tomllib
 import uuid
 from common import ROOT, external, private_file, read, run, save, sha, timestamp
-from validation import validate, test_run
+from validation import test_run
 import nanobot_release
 import pi_release
+
+PI_QUALIFICATION_BLOCKER = 'Pi runtime or candidate qualification is not approved'
 
 
 def git(*args):
@@ -48,27 +52,25 @@ def compatibility(current, candidate, policy, resume=False):
     return 'compatible'
 
 
-def candidate_artifact(*, require_receipt):
-    """Reuse only a receipt and wheel accepted by the formal verifier."""
-    verify = [sys.executable, ROOT / 'scripts/agentbridge_artifact.py', 'verify', '--root', ROOT]
-    if require_receipt:
-        return json.loads(run(verify)), 'reused'
+def candidate_artifact(*, require_receipt, mcp_app=False):
     receipt = ROOT / 'output/release-validation/full.json'
     if receipt.is_file():
         try:
             previous = read(receipt)
-        except (ValueError, FileNotFoundError):
-            previous = {}
-        if isinstance(previous, dict) and previous.get('status') == 'running':
-            raise ValueError('Full validation is in progress or was interrupted; finish it before publishing')
-        try:
-            verified = run(verify)
-        except RuntimeError:
-            pass  # Changed inputs require a new Full before any deployment.
-        else:
-            return json.loads(verified), 'reused'
-    validate(full=True)
-    return json.loads(run(verify)), 'full'
+            python = next(stage['command'][0] for stage in previous['plan']['stages'] if stage['id'] == 'python-full')
+            if (previous['status'] == 'succeeded' and python != sys.executable
+                    and previous['inputs']['commit'] == git('rev-parse', 'HEAD')):
+                raise RuntimeError('This candidate has a Full from another Python environment. '
+                                   'Use the original checkout and interpreter, or explicitly rebuild with validate --full.')
+        except (ValueError, KeyError, IndexError, TypeError, StopIteration):
+            pass  # The formal verifier handles malformed and legacy receipts.
+    command = [sys.executable, ROOT / 'scripts/validation_plan.py', 'prepare', '--root', ROOT]
+    if require_receipt:
+        command.append('--reuse-only')
+    if mcp_app:
+        command.append('--mcp-app')
+    result = json.loads(run(command, timeout=7200))
+    return result['artifact'], result['validation']
 
 
 class Publisher:
@@ -98,7 +100,7 @@ class Publisher:
     def ssh(self, command, *, input=None, timeout=900):
         return run(['ssh', *self.ssh_options, '-T', self.target, command], input=input, timeout=timeout)
 
-    def plan(self, *, offline=False):
+    def plan(self, *, offline=False, defer_pi_qualification=False):
         branch = git('rev-parse', '--abbrev-ref', 'HEAD')
         remote = git('remote', 'get-url', '--push', 'origin')
         # Fixed repository allowlist, HTTPS clone and SSH release are both supported.
@@ -109,21 +111,27 @@ class Publisher:
             main = git('rev-parse', 'refs/heads/main')
         except RuntimeError:
             main = None
-        clean = not git('status', '--porcelain', '--untracked-files=no')
+        clean = not git('status', '--porcelain', '--untracked-files=normal')
         branch_ok = branch == 'main' or (branch == 'HEAD' and main == self.commit)
         current = None if offline else self.ssh("sed -n 's/^AGENTBRIDGE_RELEASE_ID=//p' " + shlex.quote(self.args.remote_root + '/config/release.env'))
         preflight = 'not_checked_offline' if offline else compatibility(current, self.release, self.policy, self.args.resume)
         pilot = getattr(self, 'nanobot', None)
         pilot_plan = nanobot_release.observability(self, pilot, offline=offline) if pilot else None
         pi = getattr(self, 'pi', None)
-        pi_plan = pi_release.observability(self, pi, offline=offline) if pi else None
+        pi_plan = pi_release.observability(self, pi, offline=offline, defer_qualification=defer_pi_qualification) if pi else None
         reverting = getattr(self.args, 'rollback_nanobot', False) or getattr(self.args, 'rollback_pi', False)
+        versions = {}
+        for name, spec in (('nanobot', pilot), ('pi', pi)):
+            if spec and not reverting:
+                package = git('show', f'{self.commit}:integrations/{name}-agentbridge/pyproject.toml')
+                versions[name] = {'candidate': tomllib.loads(package)['project']['version'],
+                                  'reviewed': spec['adapterVersion']}
         maintenance = self.gateway_maintenance(offline=offline)
         return {'status': 'planned', 'commit': self.commit, 'branch': branch, 'remoteUrl': remote,
                 'gatewayMaintenance': maintenance,
                 'nanoBotPilot': pilot_plan,
                 'piPilot': pi_plan,
-                'trackedFilesClean': clean, 'releaseBranchAllowed': branch_ok,
+                'trackedFilesClean': clean, 'releaseBranchAllowed': branch_ok, 'hostVersions': versions,
                 'releasePreflight': preflight, 'currentRelease': current,
                 'unitHashes': {n: sha(v) for n, v in self.units.items()},
                 'resumeCompletion': self.args.resume, 'productionActions': False,
@@ -131,10 +139,59 @@ class Publisher:
                 'requiredAcceptance': ['governance', 'TLS/readiness', 'release-smoke', 'backup',
                     'gateway-runtime', 'conditional-restart', 'pending-warmup', 'identity-isolation'],
                 'blockers': ([] if branch_ok else ['candidate must be integrated into main']) +
-                            ([] if clean else ['commit tracked changes']) +
+                            ([] if clean else ['prepare the release in a clean checkout']) +
+                            [name + ' candidate and reviewed adapter versions differ' for name, v in versions.items()
+                             if v['candidate'] != v['reviewed']] +
                             (['NanoBot runtime level is not approved for this candidate'] if not reverting and pilot_plan and not pilot_plan['compatibility']['approved'] else []) +
-                            (['Pi runtime or candidate qualification is not approved'] if not reverting and pi_plan and not pi_plan['compatibility']['approved'] else []) +
+                            ([PI_QUALIFICATION_BLOCKER] if not reverting and pi_plan and not pi_plan['compatibility']['approved'] else []) +
                             (['remote predecessor unverified'] if offline else [])}
+
+    def check_identity_inputs(self):
+        labels = self.args.identity_label
+        if labels and (len(labels) < 2 or len(set(x.lower() for x in labels)) != len(labels)
+                       or not self.args.expect_endpoint):
+            raise ValueError('Isolation requires distinct identities and expected endpoints')
+        if any(not re.fullmatch(r'[A-Za-z0-9_.@-]+=[A-Za-z0-9_.-]+', e) for e in self.args.expect_endpoint):
+            raise ValueError('Invalid endpoint expectation')
+
+    def prepare(self):
+        """Prepare one local artifact while checking the current deployment read-only."""
+        import lifecycle
+        from acceptance import identity_sessions
+
+        plan = self.plan(defer_pi_qualification=True)
+        # Final Pi observations depend on the wheel produced here.
+        blocking = [item for item in plan['blockers'] if item != PI_QUALIFICATION_BLOCKER]
+        if blocking:
+            return {**plan, 'status': 'blocked', 'blockers': blocking}
+        self.check_identity_inputs()
+        labels = self.args.identity_label
+        if labels and not self.args.host_profile:
+            raise ValueError('Identity preflight requires the reviewed host profile')
+        host = lifecycle.settings(self.args.host_profile) if labels else None
+        mcp_app = bool(git('diff', '--name-only', plan['currentRelease'], self.commit, '--', 'integrations/mcp-app'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sessions = pool.submit(identity_sessions, host, labels) if labels else None
+            artifact, mode = candidate_artifact(require_receipt=self.args.reuse_validation, mcp_app=mcp_app)
+            if sessions:
+                sessions.result()
+        if git('rev-parse', 'HEAD') != self.commit or git('status', '--porcelain', '--untracked-files=all'):
+            raise ValueError('Candidate changed during release preparation')
+        if self.pi:
+            # Check the pinned observations once, against the verified wheel.
+            try:
+                review = pi_release.release_qualification(self, self.pi, artifact)
+                plan['piPilot']['compatibility'] = review
+                approved = review['approved']
+            except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+                approved = False
+            plan['blockers'] = [b for b in plan['blockers'] if b != PI_QUALIFICATION_BLOCKER]
+            if not approved:
+                plan['piPilot']['compatibility']['approved'] = False
+                plan['blockers'].append(PI_QUALIFICATION_BLOCKER)
+        return {**plan, 'status': 'blocked' if plan['blockers'] else 'prepared', 'validation': mode,
+                'artifact': artifact, 'checkout': str(ROOT), 'python': sys.executable,
+                'identitySessionsChecked': len(labels), 'mcpAppRequired': mcp_app}
 
     def gateway_maintenance(self, *, offline=False):
         path = getattr(self.args, 'gateway_maintenance_receipt', None)
@@ -189,7 +246,7 @@ class Publisher:
         self.ssh('bash -s', input=script, timeout=1800)
 
     def execute(self):
-        from acceptance import acceptance, warmup
+        from acceptance import acceptance, identity_sessions, warmup
         import lifecycle
         if self.args.offline:
             raise ValueError('Offline is plan-only')
@@ -209,11 +266,7 @@ class Publisher:
                 '-o', 'UserKnownHostsFile=' + str(known), '-o', 'ConnectTimeout=15'])
         host = lifecycle.settings(self.args.host_profile)
         lifecycle.authorize(host, self.args.authorization)
-        if self.args.identity_label and (len(set(x.lower() for x in self.args.identity_label)) < 2
-                or not self.args.expect_endpoint):
-            raise ValueError('Isolation requires two distinct identities and expected endpoints')
-        if any(not re.fullmatch(r'[A-Za-z0-9_.@-]+=[A-Za-z0-9_.-]+', e) for e in self.args.expect_endpoint):
-            raise ValueError('Invalid endpoint expectation')
+        self.check_identity_inputs()
         if getattr(self.args, 'rollback_pi', False):
             import pi_local
             if not self.pi or self.args.resume or getattr(self.args, 'rollback_nanobot', False):
@@ -232,6 +285,8 @@ class Publisher:
                 return nanobot_release.restore(self,self.nanobot,host)
         before = lifecycle.fingerprint(host)
         maintenance = self.gateway_maintenance()
+        if self.args.identity_label and not self.args.resume:
+            identity_sessions(host, self.args.identity_label)
         artifact, validation_mode = candidate_artifact(require_receipt=self.args.reuse_validation or self.args.resume)
         test_run([sys.executable, '-m', 'unittest', 'tests.test_runtime_governance', 'tests.test_runtime_backup'])
         # Recheck before the first remote mutation, after potentially long validation.
@@ -249,7 +304,7 @@ class Publisher:
         pilot = getattr(self, 'nanobot', None)
         pi = getattr(self, 'pi', None)
         if pi:
-            if pi_release.profile_for(self) != pi or not pi_release.reviewed_contract(self, pi, artifact)['approved']:
+            if pi_release.profile_for(self) != pi or not pi_release.release_qualification(self, pi, artifact)['approved']:
                 raise ValueError('Pi pilot inputs or reviewed qualification changed during validation')
             pi_release.verify_conformance(self, pi, artifact)
             if not self.args.resume:
@@ -304,4 +359,11 @@ class Publisher:
         run(['git', 'push', '--porcelain', 'origin', 'HEAD:refs/heads/main'], env=git_env)
         if run(['git', 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'], env=git_env).split()[0] != self.commit:
             raise ValueError('GitHub verification mismatch')
+        if pi and not self.args.resume:
+            from pi_qualification_inputs import record_baseline
+            try:
+                result['piPilot']['qualificationBaseline'] = record_baseline(self, pi, host, artifact)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                # Publishing already succeeded. A missing baseline requires fresh observations next time.
+                result['piPilot']['qualificationBaseline'] = 'unavailable'
         return {'status': 'succeeded', 'commit': self.commit, 'acceptance': result, 'validation': validation_mode, 'pushed': True}

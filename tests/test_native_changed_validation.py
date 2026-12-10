@@ -158,3 +158,23 @@ head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 def test_changed_rejects_conflicting_options(repo, options):
     result = changed(repo, *options, expected_code=2)
     assert result['status'] == 'failed'
+
+
+def test_development_runs_module_tests_and_reports_unmapped_changes(repo):
+    module = 'agentbridge/core/ledger.py'
+    suite = 'tests/test_ledger.py'
+    write(repo, module, 'value = 1\n')
+    write(repo, suite, 'def test_ledger():\n    assert True\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'register module and tests')
+    write(repo, module, 'value = 2\n')
+    result = changed(repo, '--changed')
+    assert result['selectedTests'] == [suite] and result['profile'] == 'development'
+    assert result['releaseValidation'] == 'full' and not result['formalReceipt']
+    assert (repo / result['outputDirectory'] / 'pytest.xml').is_file()
+    write(repo, 'prod.py', 'value = 2\n')
+    partial = changed(repo, '--changed', expected_code=2)
+    assert partial['status'] == 'full_required' and partial['unmappedPaths'] == ['prod.py']
+    assert partial['stages'] == ['python-development', 'public-content']
+    write(repo, suite, 'def test_ledger():\n    assert False\n')
+    assert changed(repo, '--changed', expected_code=2)['status'] == 'failed'

@@ -8,6 +8,16 @@ import uuid
 from pathlib import Path
 from common import ROOT, run
 from scripts import ci_validation, ci_validation_plan
+from scripts.validation_plan import WORKSPACE_NODE
+
+
+NATIVE_TESTS = {
+    'scripts/native/cli.py': ('tests/test_native_maintenance.py', 'tests/test_native_changed_validation.py'),
+    'scripts/native/validation.py': ('tests/test_native_changed_validation.py',),
+    'scripts/native/acceptance.py': ('tests/test_native_maintenance.py',),
+    'scripts/native/publish.py': ('tests/test_native_maintenance.py', 'tests/test_native_gateway_maintenance.py',
+                                  'tests/test_pi_native_publish.py'),
+}
 
 
 def test_run(argv, **kwargs):
@@ -64,6 +74,69 @@ def _changed_files(root, ref):
     return base, head, paths, regular_edits, bool(staged or working), unaligned
 
 
+def _development_checks(root, paths, output):
+    """Select useful local tests. The release and independent CI plans stay authoritative."""
+    python_tests, node_tests, packages, unmapped = set(), set(), set(), []
+    for name in paths:
+        path = Path(name)
+        file = root / path
+        if name in {'README.md', 'AGENTS.md'} or (name.startswith('docs/') and path.suffix == '.md'):
+            python_tests.add('tests/test_documentation.py')
+            continue
+        if not file.is_file() or file.resolve() != file:
+            unmapped.append(name)
+            continue
+        if path.parent == Path('tests') and path.name.startswith('test_') and path.suffix == '.py':
+            python_tests.add(name)
+        elif name in WORKSPACE_NODE:
+            node_tests.add(name)
+        elif name.startswith('agentbridge/workspace/static/') and path.suffix in {'.js', '.mjs', '.html', '.css'}:
+            node_tests.update(p for p in WORKSPACE_NODE if p.startswith('tests/test_workspace_'))
+        elif name.startswith('agentbridge/admin/static/') and path.suffix in {'.js', '.mjs', '.html', '.css'}:
+            node_tests.add('tests/test_admin_modules.mjs')
+        elif name.startswith('integrations/openclaw-agentbridge/') and path.suffix in {'.js', '.mjs'}:
+            packages.add('openclaw-agentbridge')
+        elif name.startswith('integrations/mcp-app/') and path.suffix in {'.ts', '.js', '.mjs', '.html', '.css'}:
+            packages.add('mcp-app')
+        elif name.startswith('agentbridge/business_skills/') and path.suffix in {'.json', '.md'}:
+            python_tests.add('tests/test_business_skills.py')
+        elif name in NATIVE_TESTS:
+            python_tests.update(NATIVE_TESTS[name])
+        elif path.suffix == '.py' and path.parts[0] in {'agentbridge', 'integrations', 'scripts'}:
+            # Host packages have their own test namespace. Generic filenames such as
+            # server.py must not accidentally select another component's server suite.
+            if path.parts[0] == 'integrations':
+                prefix = path.parts[1].split('-')[0]
+                candidates = [f'tests/test_{prefix}_{path.stem}.py']
+            else:
+                candidates = [f'tests/test_{path.stem}.py', f'tests/test_{path.parent.name}_{path.stem}.py']
+            matches = [p for p in candidates if (root / p).is_file() and (root / p).resolve() == root / p]
+            if matches:
+                python_tests.update(matches)
+            else:
+                unmapped.append(name)
+        else:
+            unmapped.append(name)
+
+    stages = []
+    if python_tests:
+        report = f'{output}/pytest.xml'
+        stages.append({'id': 'python-development', 'report': report, 'reportKind': 'junit',
+                       'command': [sys.executable, '-m', 'pytest', '-q', *ci_validation.CI_PYTEST_SCOPE,
+                                   f'--junitxml={report}', *sorted(python_tests)]})
+    if node_tests:
+        report = f'{output}/node.xml'
+        stages.append({'id': 'node-development', 'report': report, 'reportKind': 'junit',
+                       'command': ['node', '--test', '--test-reporter=junit',
+                                   f'--test-reporter-destination={report}', *sorted(node_tests)]})
+    for package in sorted(packages):
+        commands = ['test', 'pack:check'] if package == 'openclaw-agentbridge' else ['test', 'check', 'build']
+        for command in commands:
+            stages.append({'id': f'{package}-{command}', 'cwd': f'integrations/{package}',
+                           'command': ['npm', 'run', command]})
+    return stages, sorted(python_tests | node_tests), unmapped
+
+
 def _validate_changed(root, ref):
     base, head, paths, regular_edits, dirty, unaligned = _changed_files(root, ref)
     result = {'mode': 'changed', 'baseCommit': base, 'headCommit': head, 'changedPaths': paths,
@@ -77,12 +150,18 @@ def _validate_changed(root, ref):
 
     profile = ci_validation_plan.classify(paths, regular_edits=regular_edits, root=root)
     result['profile'] = profile
-    if profile == 'full':
-        return {**result, 'status': 'full_required', 'reason': 'Changes exceed targeted coverage; '
-                'run scripts/agentbridge-native validate --full on a clean, committed candidate'}
-
     output = f'output/development-validation/{uuid.uuid4().hex}'
-    stages = ci_validation.ci_stages(profile, root, output=output)
+    if profile == 'full':
+        stages, tests, unmapped = _development_checks(root, paths, output)
+        result.update(selectedTests=tests, unmappedPaths=unmapped, releaseValidation='full')
+        if unmapped and all(t == 'tests/test_documentation.py' for t in tests) and not any(
+                s.get('cwd') for s in stages):
+            return {**result, 'status': 'full_required',
+                    'reason': 'Choose targeted tests for unmapped paths during development; run Full on the release candidate'}
+        result['profile'] = 'development'
+        stages.append({'id': 'public-content', 'command': [sys.executable, 'scripts/check_public_content.py']})
+    else:
+        stages = ci_validation.ci_stages(profile, root, output=output)
     for stage in stages:
         if stage['id'] == 'public-content':
             stage['command'] = [*stage['command'], '--worktree']
@@ -96,7 +175,8 @@ def _validate_changed(root, ref):
             ci_validation.run_stages(stages, root, stream=log)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             raise RuntimeError(f'Changed-file checks failed; inspect {log.name}') from None
-    return {**result, 'status': 'succeeded', 'stages': [stage['id'] for stage in stages],
+    status = 'full_required' if result.get('unmappedPaths') else 'succeeded'
+    return {**result, 'status': status, 'stages': [stage['id'] for stage in stages],
             'outputDirectory': output, 'diagnosticLog': log.name}
 
 

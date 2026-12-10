@@ -1,0 +1,111 @@
+"""Compare a confirmed Pi deployment to a new central release before reusing client observations."""
+import json
+from pathlib import Path
+import re
+from zipfile import BadZipFile
+
+from common import private_file, read, save, sha
+from pi_same_release import git, wheel_members
+
+
+def inputs_digest(pub, spec, mac):
+    # The transition describes the switch that has already completed. A proposed
+    # new transition is rejected separately. The original qualification pointer,
+    # account bindings, SDK pins and routes are all included in the remaining spec.
+    config = {k: v for k, v in spec.items() if k != 'routeTransition'}
+    model = read(private_file(spec['modelConfigFile']))
+    private_inputs = [spec['modelConfigFile'], model['authFile'], spec['serviceTokenFile'],
+                      spec['tunnelIdentityFile'], *(Path(spec['runtimeDir']) / 'credentials' / (ref + '.token')
+                                                    for ref in spec['subjects'].values())]
+    if 'modelsFile' in model:
+        private_inputs.append(model['modelsFile'])
+    value = {'profile': config, 'host': pub.args.host, 'remoteRoot': pub.args.remote_root,
+             'units': {k: sha(v) for k, v in pub.units.items()},
+             'ca': sha(Path(mac['caCertificate']).read_bytes()),
+             'files': {str(p): sha(private_file(p).read_bytes()) for p in private_inputs}}
+    return sha(json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
+
+
+def active_release(spec):
+    from pi_local import current_target
+    root = Path(spec['runtimeDir'])
+    active = current_target(root)
+    record = read(private_file(root / 'native-release.json'))
+    if active is None or record.get('stage') != 'confirmed' or record.get('candidate') != active.name:
+        raise ValueError('Pi qualification reuse requires a confirmed active release')
+    return active
+
+
+def record_baseline(pub, spec, mac, artifact):
+    from nanobot_release import owned_directory, pilot_lock
+    from pi_local import verify_active_configuration
+    from pi_release import pinned
+
+    receipt = pinned(spec['contractReceipt'])
+    if receipt['commit'] != pub.commit:
+        return 'previous_qualification'
+    with pilot_lock(spec):
+        active = active_release(spec)
+        archived = private_file(active / 'agentbridge.whl')
+        if (active.name != pub.release or receipt['wheelSha256'] != artifact['sha256']
+                or sha(archived.read_bytes()) != artifact['sha256']):
+            raise ValueError('Active Pi archive differs from the qualified release')
+        verify_active_configuration(spec, mac, Path(spec['runtimeDir']), active)
+        directory = owned_directory(Path(spec['runtimeDir']) / 'qualifications')
+        entry = {'commit': pub.commit, 'wheelSha256': artifact['sha256'], 'inputs': inputs_digest(pub, spec, mac)}
+        path = directory / (pub.commit + '-deployment.json')
+        if path.exists():
+            if read(private_file(path)) != entry:
+                raise ValueError('Published Pi baseline differs from its recorded inputs')
+        else:
+            save(path, entry)
+    return 'recorded'
+
+
+def compatible_source(root, original, candidate):
+    if not all(re.fullmatch('[0-9a-f]{40}', value or '') for value in (original, candidate)):
+        raise ValueError('Pi qualification requires exact commit identities')
+    git(root, 'merge-base', '--is-ancestor', original, candidate)
+    names = git(root, 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
+                '--name-only', '-z', original, candidate, '--').split(b'\0')
+    for name in filter(None, names):
+        if (name in {b'README.md', b'AGENTS.md', b'deploy/release-policy.json'}
+                or name.startswith(b'docs/') and name.endswith(b'.md')
+                or name.startswith(b'integrations/openclaw-agentbridge/')):
+            continue
+        raise ValueError('Pi or shared inputs changed; qualify the new candidate')
+
+
+def verify_equivalent(pub, spec, receipt, artifact):
+    from common import ROOT
+    import lifecycle
+    from pi_local import verify_active_configuration
+
+    if 'routeTransition' in spec or pub.policy.get('dataCompatibility') != 'no-migration':
+        raise ValueError('Pi route or data transitions require fresh qualification')
+    original = receipt['commit']
+    compatible_source(ROOT, original, pub.commit)
+    root = Path(spec['runtimeDir'])
+    baseline = read(private_file(root / 'qualifications' / (original + '-deployment.json')))
+    mac = lifecycle.settings(pub.args.host_profile)
+    if baseline != {'commit': original, 'wheelSha256': receipt['wheelSha256'], 'inputs': inputs_digest(pub, spec, mac)}:
+        raise ValueError('Pi deployment inputs have changed since qualification')
+    active = active_release(spec)
+    active_commit = git(ROOT, 'rev-parse', '--verify', active.name + '^{commit}').decode().strip()
+    if not active_commit.startswith(active.name):
+        raise ValueError('Active Pi release identifier does not resolve to its commit')
+    compatible_source(ROOT, original, active_commit)
+    git(ROOT, 'merge-base', '--is-ancestor', active_commit, pub.commit)
+    verify_active_configuration(spec, mac, root, active)
+    origin = root / 'releases' / original[:12] / 'agentbridge.whl'
+    if origin.resolve() != origin or sha(private_file(origin).read_bytes()) != receipt['wheelSha256']:
+        raise ValueError('Original qualified Pi wheel is unavailable')
+    current = Path(artifact['wheel'])
+    try:
+        members = wheel_members(origin)
+        equal = (sha(current.read_bytes()) == artifact['sha256'] and wheel_members(current) == members
+                 and wheel_members(private_file(active / 'agentbridge.whl')) == members)
+    except BadZipFile:
+        equal = False
+    if not equal:
+        raise ValueError('Pi requires equal installed wheel contents for qualification reuse')

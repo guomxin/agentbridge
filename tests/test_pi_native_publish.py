@@ -194,6 +194,91 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
     assert result["complete"]
     assert pi.reviewed_contract(pub,{**spec,"contractReceipt":result["contractReceipt"]},artifact)["approved"]
     assert qualify.assemble(spec,report_ref["path"],list(reversed(inputs)),output) == result
+    import pi_qualification_inputs
+    verified = []
+    monkeypatch.setattr(pi_qualification_inputs, "verify_equivalent", lambda *args: verified.append(args))
+    next_pub = SimpleNamespace(commit="f"*40)
+    equivalent = pi.release_qualification(next_pub, {**spec,"contractReceipt":result["contractReceipt"]},
+                                          {"sha256":"9"*64})
+    assert len(verified) == 1 and equivalent["approved"] and equivalent["reusedQualification"]
+    assert equivalent["qualificationCommit"] == pub.commit
+    # The ordinary exact-candidate verifier (including the restore path) still rejects this receipt.
+    with pytest.raises(ValueError, match="differs from the candidate"):
+        pi.reviewed_contract(next_pub, {**spec,"contractReceipt":result["contractReceipt"]}, artifact)
+
+
+def test_equivalent_qualification_requires_confirmed_deployment_identical_inputs_and_wheel(tmp_path, monkeypatch):
+    import subprocess
+    import zipfile
+    import common
+    import lifecycle
+    import pi_qualification_inputs as reuse
+    import pi_local
+    from tests.test_pi_native_local import profile
+
+    repo = tmp_path / 'repository'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+    def commit(name):
+        git('add', '.')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', name)
+        return git('rev-parse', 'HEAD')
+    git('init', '-q')
+    (repo / 'README.md').write_text('initial')
+    original = commit('original')
+    (repo / 'README.md').write_text('updated')
+    candidate = commit('compatible')
+    monkeypatch.setattr(common, 'ROOT', repo)
+    (tmp_path / 'runtime').mkdir(mode=0o700)
+    root, initial, spec, mac, records = profile(tmp_path / 'runtime')
+    archive = initial.rename(initial.with_name(original[:12]))
+    (root / 'current').symlink_to(archive)
+    private(root / 'native-release.json', json.dumps({'stage':'confirmed','candidate':archive.name}))
+    private(root / 'service.token', 'synthetic service')
+    spec['tunnelIdentityFile'] = str(private(root / 'tunnel-key', 'synthetic key'))
+    model = json.loads((root / 'model.json').read_text())
+    model['authFile'] = str(private(root / 'model-auth', 'synthetic model'))
+    private(root / 'model.json', json.dumps(model))
+    mac['caCertificate'] = str(private(root / 'ca', 'synthetic CA'))
+    monkeypatch.setattr(lifecycle, 'settings', lambda _: mac)
+    pi_local.configure(spec, mac, root, archive, records)
+
+    def wheel(path, text, year):
+        with zipfile.ZipFile(path, 'w') as bundle:
+            for name, content in [('agentbridge/core.py', text), ('agentbridge.dist-info/RECORD', 'record')]:
+                bundle.writestr(zipfile.ZipInfo(name, (year,1,1,0,0,0)), content)
+        path.chmod(0o600)
+        return {'wheel': str(path), 'sha256': pi.file_digest(path)}
+    old_artifact = wheel(archive / 'agentbridge.whl', 'same', 2024)
+    new_artifact = wheel(root / 'candidate.whl', 'same', 2025)
+    receipt = {'commit': original, 'wheelSha256': old_artifact['sha256']}
+    evidence = private(root / 'receipt.json', json.dumps(receipt))
+    spec['contractReceipt'] = {'path': str(evidence), 'sha256': pi.file_digest(evidence)}
+    pub = SimpleNamespace(commit=original, release=original[:12], policy={'dataCompatibility':'no-migration'},
+                          args=SimpleNamespace(host='fixture', remote_root='/fixture', host_profile='reviewed'),
+                          units={'central': b'unit'})
+    assert reuse.record_baseline(pub,spec,mac,old_artifact) == 'recorded'
+    pub.commit, pub.release = candidate, candidate[:12]
+    reuse.verify_equivalent(pub,spec,receipt,new_artifact)
+    assert new_artifact['sha256'] != old_artifact['sha256']
+    with pytest.raises(ValueError,match='transitions'):
+        reuse.verify_equivalent(pub,{**spec,'routeTransition':{}},receipt,new_artifact)
+    with pytest.raises(ValueError,match='inputs have changed'):
+        reuse.verify_equivalent(pub,{**spec,'listenPort':49180},receipt,new_artifact)
+    token = root / 'credentials/pi-one.token'
+    before = token.read_bytes()
+    token.write_bytes(b'rotated')
+    with pytest.raises(ValueError,match='inputs have changed'):
+        reuse.verify_equivalent(pub,spec,receipt,new_artifact)
+    token.write_bytes(before)
+    changed = wheel(root / 'changed.whl', 'changed', 2025)
+    with pytest.raises(ValueError,match='wheel contents'):
+        reuse.verify_equivalent(pub,spec,receipt,changed)
+    (repo / 'shared.py').write_text('changed')
+    pub.commit = commit('shared runtime')
+    with pytest.raises(ValueError,match='shared inputs changed'):
+        reuse.verify_equivalent(pub,spec,receipt,new_artifact)
 
 
 @pytest.mark.parametrize("pillow,pdf,accepted",[("13.0.0","6.21.4",True),("12.0.0","6.21.4",False),("13.0.0","6.0.0",False)])
@@ -296,7 +381,7 @@ def test_publisher_refuses_before_staging_either_host_if_pi_conformance_changes(
     monkeypatch.setattr(publish,"git",lambda *_:publisher.commit)
     monkeypatch.setattr(publish,"test_run",lambda *_:None)
     monkeypatch.setattr(pi,"profile_for",lambda _:publisher.pi)
-    monkeypatch.setattr(pi,"reviewed_contract",lambda *_:{"approved":True})
+    monkeypatch.setattr(pi,"release_qualification",lambda *_:{"approved":True})
     def fail(*args):
         raise ValueError("isolated conformance changed")
     monkeypatch.setattr(pi,"verify_conformance",fail)
