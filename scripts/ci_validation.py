@@ -9,10 +9,10 @@ import sys
 import uuid
 
 try:
-    from ci_validation_plan import HISTORY_PYTHON_TESTS, INDEPENDENT_PYTHON_TESTS, NODE_STAGES
+    from ci_validation_plan import ADMIN_UI_PYTHON_TESTS, HISTORY_PYTHON_TESTS, INDEPENDENT_PYTHON_TESTS, NODE_STAGES
     from validation_plan import CI_OUTPUT, CI_PYTEST_SCOPE, plan, resolve, test_environment, test_report
 except ModuleNotFoundError:
-    from scripts.ci_validation_plan import HISTORY_PYTHON_TESTS, INDEPENDENT_PYTHON_TESTS, NODE_STAGES
+    from scripts.ci_validation_plan import ADMIN_UI_PYTHON_TESTS, HISTORY_PYTHON_TESTS, INDEPENDENT_PYTHON_TESTS, NODE_STAGES
     from scripts.validation_plan import CI_OUTPUT, CI_PYTEST_SCOPE, plan, resolve, test_environment, test_report
 
 RELEASE_TESTS = (
@@ -38,7 +38,7 @@ def ci_stages(profile, root, *, output=CI_OUTPUT):
             scoped_pytest(profile, output, pytest_suites[profile]),
             {"id": "public-content", "command": [sys.executable, "scripts/check_public_content.py"]},
         ]
-    if profile not in {"full", "node-tests", "node-tests-docs", "workspace-ui"}:
+    if profile not in {"full", "node-tests", "node-tests-docs", "workspace-ui", "admin-ui", "openclaw-plugin"}:
         raise ValueError("Unknown validation profile")
     stages = plan(root, for_ci=True, ci_output=output)["stages"]
     if profile == "full":
@@ -48,6 +48,14 @@ def ci_stages(profile, root, *, output=CI_OUTPUT):
         if profile == "node-tests-docs":
             checks.insert(0, scoped_pytest("docs", output, ()))
         return checks
+    if profile == "admin-ui":
+        selected = {"public-content", "workspace-node", "installed-wheel"}
+        return [scoped_pytest(profile, output, ADMIN_UI_PYTHON_TESTS),
+                *(s for s in stages if s["id"] in selected)]
+    if profile == "openclaw-plugin":
+        selected = {"public-content", "openclaw", "openclaw-pack"}
+        return [scoped_pytest("docs", output, ()),
+                *(s for s in stages if s["id"] in selected)]
     selected = {"public-content", "workspace-node", "installed-wheel"}
     return [scoped_pytest(profile, output, HISTORY_PYTHON_TESTS),
             *(s for s in stages if s["id"] in selected)]
@@ -83,7 +91,7 @@ def run_profile(profile, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True, choices=["docs", "release", "python-tests", "node-tests", "node-tests-docs", "workspace-ui", "full"])
+    parser.add_argument("--profile", required=True, choices=["docs", "release", "python-tests", "node-tests", "node-tests-docs", "workspace-ui", "admin-ui", "openclaw-plugin", "full"])
     args = parser.parse_args()
     if os.name != "posix":
         parser.error("CI validation requires macOS/Linux")

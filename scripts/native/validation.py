@@ -30,6 +30,9 @@ NATIVE_TESTS = {
     'scripts/agentbridge_release.py': ('tests/test_release_transaction.py',),
     'scripts/agentbridge_artifact.py': ('tests/test_release_artifact.py',),
     'scripts/validation_plan.py': ('tests/test_validation_plan.py', 'tests/test_ci_validation.py'),
+    'scripts/native/openclaw_plugin.py': ('tests/test_openclaw_plugin_release.py', 'tests/test_native_maintenance.py'),
+    'scripts/ci_validation.py': ('tests/test_ci_validation.py',),
+    'scripts/ci_validation_plan.py': ('tests/test_ci_validation_plan.py',),
 }
 
 

@@ -28,6 +28,16 @@ HISTORY_COMPANIONS = {
     'tests/test_workspace_history_autoload.mjs',
     'tests/test_workspace_history_integration.mjs',
 }
+ADMIN_UI_DIR = 'agentbridge/admin/static/'
+ADMIN_UI_SUFFIXES = ('.css', '.js', '.mjs', '.html')
+ADMIN_UI_PYTHON_TESTS = ('tests/test_frontend_modules.py',)
+ADMIN_UI_COMPANIONS = {'tests/test_admin_modules.mjs'}
+OPENCLAW_PLUGIN_DIR = 'integrations/openclaw-agentbridge/'
+OPENCLAW_PLUGIN_ROOT_FILES = {
+    'integrations/openclaw-agentbridge/index.js',
+    'integrations/openclaw-agentbridge/openclaw.plugin.json',
+    'integrations/openclaw-agentbridge/package.json',
+}
 NODE_STAGES = {'workspace-node', 'openclaw', 'mcp-app-test'}
 INDEPENDENT_PYTHON_TESTS = (
     'tests/test_task_feedback_acceptance.py',
@@ -78,6 +88,16 @@ def tests_have_consumers(root, paths):
     return False
 
 
+def _is_admin_ui_file(path):
+    return path.startswith(ADMIN_UI_DIR) and path.endswith(ADMIN_UI_SUFFIXES)
+
+
+def _is_openclaw_runtime(path):
+    return path in OPENCLAW_PLUGIN_ROOT_FILES or (
+        path.startswith(OPENCLAW_PLUGIN_DIR + 'lib/') and path.endswith(('.js', '.mjs'))
+    )
+
+
 def classify(paths, *, regular_edits=(), root=None):
     paths = set(paths)
     if not paths:
@@ -100,6 +120,13 @@ def classify(paths, *, regular_edits=(), root=None):
         return 'full'
     if HISTORY_UI in other:
         return 'workspace-ui' if other <= HISTORY_COMPANIONS | {HISTORY_UI} else 'full'
+    if any(_is_admin_ui_file(p) for p in other):
+        return 'admin-ui' if all(_is_admin_ui_file(p) or p in ADMIN_UI_COMPANIONS for p in other) else 'full'
+    if any(_is_openclaw_runtime(p) for p in other):
+        return 'openclaw-plugin' if all(
+            _is_openclaw_runtime(p) or (p.startswith(OPENCLAW_PLUGIN_DIR + 'test/') and p.endswith('.test.js'))
+            for p in other
+        ) else 'full'
     if not all(p.endswith(('.mjs', '.js')) for p in other):
         return 'full'
     try:

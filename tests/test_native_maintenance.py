@@ -603,3 +603,76 @@ def test_reused_validation_skips_second_plan_and_checks_artifact_before_push(tmp
     with pytest.raises(ValueError, match='wheel changed'):
         publisher.execute()
     assert not any('push' in cmd for cmd in calls)
+
+
+def test_apply_profile_defaults_resolves_pinned_inputs_and_rejects_mismatches(tmp_path):
+    identity = tmp_path / 'id_ed25519'
+    known = tmp_path / 'known_hosts'
+    gh_identity = tmp_path / 'gh_id'
+    gh_known = tmp_path / 'gh_known'
+    host_profile = tmp_path / 'mac-host.json'
+    auth = tmp_path / 'authorization.json'
+    for item in (identity, known, gh_identity, gh_known, host_profile, auth):
+        item.write_text('fixture')
+
+    full_profile = tmp_path / 'env-full.json'
+    full_profile.write_text(json.dumps({
+        'schema': 'agentbridge.environment.v1',
+        'host': '10.10.50.213',
+        'user': 'deployer',
+        'root': '/home/deployer/agentbridge',
+        'ssh': {'identity': str(identity), 'knownHosts': str(known)},
+        'github': {'identity': str(gh_identity), 'knownHosts': str(gh_known)},
+        'macHost': {'profile': str(host_profile), 'authorization': str(auth)},
+        'acceptance': {'identityLabels': ['用户甲', '用户乙'], 'expectEndpoints': ['a=telegram', 'b=web']},
+    }))
+
+    minimal = argparse.Namespace(
+        profile=str(full_profile), host=None, user=None, remote_root=None,
+        identity=None, known_hosts=None, github_identity=None, github_known_hosts=None,
+        host_profile=None, authorization=None, identity_label=[], expect_endpoint=[],
+    )
+    publish.apply_profile_defaults(minimal)
+    assert minimal.host == '10.10.50.213'
+    assert minimal.user == 'deployer'
+    assert minimal.remote_root == '/home/deployer/agentbridge'
+    assert minimal.identity == str(identity)
+    assert minimal.known_hosts == str(known)
+    assert minimal.github_identity == str(gh_identity)
+    assert minimal.github_known_hosts == str(gh_known)
+    assert minimal.host_profile == str(host_profile)
+    assert minimal.authorization == str(auth)
+    assert minimal.identity_label == ['用户甲', '用户乙']
+    assert minimal.expect_endpoint == ['a=telegram', 'b=web']
+
+    legacy_profile = tmp_path / 'env-legacy.json'
+    legacy_profile.write_text(json.dumps({
+        'schema': 'agentbridge.environment.v1',
+        'host': '10.10.50.213',
+        'root': '/home/guomao/agentbridge',
+    }))
+    missing_ssh = argparse.Namespace(profile=str(legacy_profile), identity=None, known_hosts=None)
+    with pytest.raises(ValueError, match='SSH identity and known-hosts required'):
+        publish.apply_profile_defaults(missing_ssh)
+
+    legacy_ok = argparse.Namespace(
+        profile=str(legacy_profile), host=None, user=None, remote_root=None,
+        identity=str(identity), known_hosts=str(known),
+    )
+    publish.apply_profile_defaults(legacy_ok)
+    assert (legacy_ok.host, legacy_ok.user, legacy_ok.remote_root) == ('10.10.50.213', 'root', '/home/guomao/agentbridge')
+
+    for attr, bad, msg in (
+        ('user', 'root', 'Explicit user differs'),
+        ('identity', str(gh_identity), 'Explicit SSH input differs'),
+        ('github_identity', str(identity), 'Explicit GitHub SSH input differs'),
+        ('host_profile', str(auth), 'Explicit Mac host input differs'),
+    ):
+        args = argparse.Namespace(
+            profile=str(full_profile), host=None, user=None, remote_root=None,
+            identity=None, known_hosts=None, github_identity=None, github_known_hosts=None,
+            host_profile=None, authorization=None, identity_label=[], expect_endpoint=[],
+        )
+        setattr(args, attr, bad)
+        with pytest.raises(ValueError, match=msg):
+            publish.apply_profile_defaults(args)

@@ -127,8 +127,77 @@ def mcp_app_changed(current, candidate):
         return True  # An unavailable comparison cannot narrow the release plan.
 
 
+def _resolve_profile_pair(args, section, mapping, mismatch_message):
+    for key, attr in mapping.items():
+        if key not in section:
+            continue
+        value = section[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'Invalid environment profile setting: {key}')
+        explicit = getattr(args, attr, None)
+        if explicit is not None and explicit != value:
+            raise ValueError(mismatch_message)
+        setattr(args, attr, value)
+
+
+def _resolve_profile_list(args, section, key, attr, mismatch_message):
+    if key not in section:
+        return
+    values = section[key]
+    if not isinstance(values, list) or any(not isinstance(item, str) or not item.strip() for item in values):
+        raise ValueError(f'Invalid environment profile setting: {key}')
+    explicit = list(getattr(args, attr, None) or ())
+    if explicit and explicit != values:
+        raise ValueError(mismatch_message)
+    if not explicit:
+        setattr(args, attr, list(values))
+
+
+def apply_profile_defaults(args):
+    """Fill optional target, SSH, Mac host, and acceptance defaults from --profile."""
+    profile_path = getattr(args, 'profile', None)
+    if not profile_path:
+        return None
+    profile = read(external(profile_path))
+    if not isinstance(profile, dict) or profile.get('schema') != 'agentbridge.environment.v1':
+        raise ValueError('Invalid environment profile')
+    if getattr(args, 'host', None) is None:
+        args.host = profile.get('host') or '10.10.50.213'
+    if getattr(args, 'remote_root', None) is None:
+        args.remote_root = profile.get('root') or '/home/guomao/agentbridge'
+    if 'user' in profile:
+        _resolve_profile_pair(args, profile, {'user': 'user'}, 'Explicit user differs from reviewed environment profile')
+    elif getattr(args, 'user', None) is None:
+        args.user = 'root'
+    for key, mapping, message in (
+        ('ssh', {'identity': 'identity', 'knownHosts': 'known_hosts'},
+         'Explicit SSH input differs from reviewed environment profile'),
+        ('github', {'identity': 'github_identity', 'knownHosts': 'github_known_hosts'},
+         'Explicit GitHub SSH input differs from reviewed environment profile'),
+        ('macHost', {'profile': 'host_profile', 'authorization': 'authorization'},
+         'Explicit Mac host input differs from reviewed environment profile'),
+    ):
+        if key in profile:
+            section = profile[key]
+            if not isinstance(section, dict):
+                raise ValueError(f'Invalid environment profile section: {key}')
+            _resolve_profile_pair(args, section, mapping, message)
+    if 'acceptance' in profile:
+        acceptance_cfg = profile['acceptance']
+        if not isinstance(acceptance_cfg, dict):
+            raise ValueError('Invalid environment profile section: acceptance')
+        _resolve_profile_list(args, acceptance_cfg, 'identityLabels', 'identity_label',
+                              'Explicit identity labels differ from reviewed environment profile')
+        _resolve_profile_list(args, acceptance_cfg, 'expectEndpoints', 'expect_endpoint',
+                              'Explicit expected endpoints differ from reviewed environment profile')
+    if not getattr(args, 'identity', None) or not getattr(args, 'known_hosts', None):
+        raise ValueError('SSH identity and known-hosts required via CLI or environment profile')
+    return profile
+
+
 class ReleaseTarget:
     def __init__(self, args):
+        apply_profile_defaults(args)
         self.args = args
         if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', args.host)
                 or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]*', args.user)
@@ -503,9 +572,19 @@ class Publisher(ReleaseTarget):
             self.host_admission_plan = publish_progress.prepare(self, host, before, artifact,
                                                                  checked_plan['currentRelease'], hosts)
         self._verified_predecessor = checked_plan['currentRelease']
+        staged_plugin = None
+        switched_plugin = None
+        if host.get('pluginRuntimeDir') and not maintenance and not self.args.resume:
+            import openclaw_plugin
+            if openclaw_plugin.needs_update(host['pluginRuntimeDir']):
+                staged_plugin = openclaw_plugin.stage_archive(self.commit, host['pluginRuntimeDir'])
         self.deploy(artifact)
         if self.host_admission_plan is not None and publish_progress.saved(self, artifact) != self.host_admission_plan:
             raise ValueError('Central transaction differs from the original host admission plan')
+        if staged_plugin:
+            import openclaw_plugin
+            switched_plugin = openclaw_plugin.switch_current(
+                host['pluginRuntimeDir'], Path(staged_plugin['path']), commit=self.commit)
         if lifecycle.fingerprint(host) != before:
             raise ValueError('Host inputs changed during deployment')
         root = Path(host['runtimeDir'])
@@ -521,7 +600,7 @@ class Publisher(ReleaseTarget):
             import gateway_maintenance
             gateway_maintenance.start(host, self.args.authorization, self.commit,
                                       self.args.gateway_maintenance_receipt)
-        elif restart['required']:
+        elif switched_plugin or restart['required']:
             if self.args.resume:
                 raise ValueError('Resume requires verified unchanged Gateway; restart forbidden')
             lifecycle.manage(host, 'restart', 'gateway', self.args.authorization)
@@ -544,6 +623,13 @@ class Publisher(ReleaseTarget):
         run(['git', 'push', '--porcelain', 'origin', 'HEAD:refs/heads/main'], env=git_env)
         if run(['git', 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'], env=git_env).split()[0] != self.commit:
             raise ValueError('GitHub verification mismatch')
+        if switched_plugin:
+            import openclaw_plugin
+            openclaw_plugin.prune_old_releases(
+                host['pluginRuntimeDir'],
+                keep=5,
+                protect=(switched_plugin['release'], switched_plugin.get('previous')),
+            )
         if pi:
             from pi_qualification_inputs import record_baseline
             try:
@@ -551,4 +637,7 @@ class Publisher(ReleaseTarget):
             except (OSError, ValueError, KeyError, RuntimeError):
                 # Publishing already succeeded. A missing baseline requires fresh observations next time.
                 result['piPilot']['qualificationBaseline'] = 'unavailable'
-        return {'status': 'succeeded', 'commit': self.commit, 'acceptance': result, 'validation': validation_mode, 'pushed': True}
+        payload = {'status': 'succeeded', 'commit': self.commit, 'acceptance': result, 'validation': validation_mode, 'pushed': True}
+        if switched_plugin:
+            payload['openclawPlugin'] = switched_plugin
+        return payload

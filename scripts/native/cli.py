@@ -24,11 +24,11 @@ def main():
     validation.add_argument('--test', action='append', default=[])
     publish = commands.add_parser('publish')
     publish.add_argument('--profile', required=True)
-    publish.add_argument('--host', default='10.10.50.213')
-    publish.add_argument('--user', default='root')
-    publish.add_argument('--remote-root', default='/home/guomao/agentbridge')
-    publish.add_argument('--identity', required=True)
-    publish.add_argument('--known-hosts', required=True)
+    publish.add_argument('--host', default=None)
+    publish.add_argument('--user', default=None)
+    publish.add_argument('--remote-root', default=None)
+    publish.add_argument('--identity')
+    publish.add_argument('--known-hosts')
     publish.add_argument('--github-identity')
     publish.add_argument('--github-known-hosts')
     publish.add_argument('--host-profile')
@@ -81,6 +81,8 @@ def main():
             from validation import validate
             result = validate(full=args.full, tests=args.test, plugin=args.plugin, changed=args.changed, base=args.base)
         elif args.command == 'publish':
+            from publish import apply_profile_defaults
+            apply_profile_defaults(args)
             if args.prepare and (args.offline or args.resume or args.rollback_nanobot or args.rollback_pi or args.restore_pi_from):
                 raise ValueError('--prepare is for an online read-only preflight of a new release')
             if args.apply and (not args.host_profile or not args.authorization):

@@ -19,6 +19,7 @@ def test_workflow_uses_linux_native_profiles_and_keeps_permissions_and_evidence(
         "name: repository-validation", "runs-on: ubuntu-24.04", "shell: bash",
         "contents: read", "actions: read", "persist-credentials: false", "fetch-depth: 0",
         "python scripts/ci_validation_plan.py", 'scripts/ci_validation.py --profile "$VALIDATION_PROFILE"',
+        "cache: 'pip'", "cache-dependency-path: 'pyproject.toml'",
         "- uses: actions/setup-node@v4\n        if: steps.plan.outputs.profile != 'docs' && steps.plan.outputs.profile != 'python-tests'",
         "- name: Prepare Python validation environment\n        if: steps.plan.outputs.profile != 'node-tests'",
         'python -m venv "$validation_venv"', '"${AGENTBRIDGE_TEST_PYTHON:-python}" scripts/ci_validation.py',
@@ -73,7 +74,7 @@ fi
     monkeypatch.setenv('GITHUB_ENV', str(tmp_path / 'github-env'))
     log = tmp_path / 'pip.log'
     monkeypatch.setenv('INSTALL_LOG', str(log))
-    for profile in ('docs', 'release', 'python-tests', 'node-tests-docs', 'workspace-ui', 'full'):
+    for profile in ('docs', 'release', 'python-tests', 'node-tests-docs', 'workspace-ui', 'admin-ui', 'openclaw-plugin', 'full'):
         log.write_text('')
         monkeypatch.setenv('VALIDATION_PROFILE', profile)
         subprocess.run(['bash', '-c', scripts[0]], check=True)
@@ -167,11 +168,16 @@ def test_small_profiles_run_whole_node_families_and_workspace_ui_packages_the_ch
     node = ci_validation.ci_stages("node-tests", ROOT, output=local_root)
     node_docs = ci_validation.ci_stages("node-tests-docs", ROOT, output=local_root)
     ui = ci_validation.ci_stages("workspace-ui", ROOT, output=local_root)
+    admin_ui = ci_validation.ci_stages("admin-ui", ROOT, output=local_root)
+    openclaw_plugin = ci_validation.ci_stages("openclaw-plugin", ROOT, output=local_root)
     ids = lambda stages: [s["id"] for s in stages]
     assert set(ids(node)) == {"public-content", "workspace-node", "openclaw", "mcp-app-test"}
     assert ids(node_docs) == ["python-docs", *ids(node)]
     assert ids(ui) == ["python-workspace-ui", "public-content", "workspace-node", "installed-wheel"]
-    for stage in node + node_docs + ui:
+    assert ids(admin_ui) == ["python-admin-ui", "public-content", "workspace-node", "installed-wheel"]
+    assert "tests/test_frontend_modules.py" in admin_ui[0]["command"]
+    assert ids(openclaw_plugin) == ["python-docs", "public-content", "openclaw", "openclaw-pack"]
+    for stage in node + node_docs + ui + admin_ui + openclaw_plugin:
         if stage.get("report"):
             assert stage["report"].startswith(local_root + "/")
             assert not any(validation_plan.CI_OUTPUT in arg for arg in stage["command"])

@@ -168,6 +168,10 @@ def runtime(host):
             or plugin.get('plugin', {}).get('version') != expected):
         raise ValueError('Gateway RPC/version/plugin mismatch')
     verified_hooks = require_runtime_hooks(plugin)
+    source = plugin.get('plugin', {}).get('source')
+    if host.get('pluginRuntimeDir') and isinstance(source, str) and source.strip():
+        if not Path(source).resolve().is_relative_to(Path(host['pluginRuntimeDir']).resolve()):
+            raise ValueError('Loaded OpenClaw plugin source is outside managed pluginRuntimeDir')
     # CLI plugin inspection alone is insufficient: require current Gateway registration.
     from datetime import datetime
     # observe pins ps to the C locale; parse numeric fields without depending on

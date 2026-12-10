@@ -38,6 +38,10 @@ def settings(path):
         private_file(value[name])
     host_config = read(value['configPath'])
     require_agentbridge_conversation_hooks(host_config)
+    if value.get('pluginRuntimeDir'):
+        import openclaw_plugin
+        value['pluginRuntimeDir'] = str(external(value['pluginRuntimeDir']))
+        openclaw_plugin.validate_host_config(value['pluginRuntimeDir'], host_config)
     diagnostics = host_config.get('diagnostics', {})
     if (diagnostics.get('stuckSessionWarnMs') != 30000
             or diagnostics.get('stuckSessionAbortMs') != 120000):
