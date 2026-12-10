@@ -356,14 +356,27 @@ def prepare_candidate(root, *, reuse_only=False, mcp_app=False):
                 verified = artifact.verify(root, receipt)
                 if mcp_app and not previous["plan"]["options"]["mcpApp"]:
                     raise ValueError("MCP App stages are missing")
-                return {"validation": "reused", "artifact": verified}
-            except (ValueError, OSError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError):
+            except (ValueError, OSError, AttributeError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError):
                 if reuse_only:
                     raise ValueError("No verified receipt for the requested candidate and environment") from None
+            else:
+                return prepared_release(receipt, verified, "reused")
         elif reuse_only:
             raise ValueError("Missing formal validation receipt")
         _run_full(root, receipt, artifact, mcp_app=mcp_app)
-        return {"validation": "full", "artifact": artifact.verify(root, receipt)}
+        return prepared_release(receipt, artifact.verify(root, receipt), "full")
+
+
+def prepared_release(receipt, artifact, mode):
+    # Full replaces full.json atomically. Keep this run's verified inode alongside
+    # its unique manifest so a later rebuild cannot change the transaction payload.
+    snapshot = Path(artifact['manifest']).parent / 'validation.json'
+    try:
+        os.link(receipt, snapshot)
+    except FileExistsError:
+        if snapshot.is_symlink() or digest(snapshot) != digest(receipt):
+            raise ValueError("Stored release validation differs from its verified receipt") from None
+    return {"validation": mode, "artifact": artifact, "receiptPath": str(snapshot), "receiptSha256": digest(receipt)}
 
 
 def main():

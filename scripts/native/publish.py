@@ -71,7 +71,8 @@ def candidate_artifact(*, require_receipt, mcp_app=False):
     if mcp_app:
         command.append('--mcp-app')
     result = json.loads(run(command, timeout=7200))
-    return result['artifact'], result['validation']
+    return {**result['artifact'], 'receiptPath': result['receiptPath'],
+            'receiptSha256': result['receiptSha256']}, result['validation']
 
 
 def mcp_app_changed(current, candidate):
@@ -238,11 +239,14 @@ class Publisher:
             raise ValueError('Unsafe wheel filename')
         remote_wheel = '/tmp/' + self.release + '-' + uuid.uuid4().hex + '-' + wheel.name
         encode = lambda b: base64.b64encode(b).decode('ascii')
+        receipt = Path(artifact['receiptPath']).read_bytes()
+        if sha(receipt) != artifact['receiptSha256']:
+            raise ValueError('Prepared validation receipt changed')
         transaction = {'root': self.args.remote_root, 'releaseId': self.release,
             'service': 'agentbridge', 'host': self.args.host, 'wheel': remote_wheel,
             'wheelName': wheel.name, 'sha256': artifact['sha256'], 'policy': self.policy,
             'artifact': encode(Path(artifact['manifest']).read_bytes()),
-            'validation': encode((ROOT / 'output/release-validation/full.json').read_bytes()),
+            'validation': encode(receipt),
             'units': {n: encode(b) for n, b in self.units.items()}}
         # No package/system dependency installation bypass. Original transaction handles rollback.
         script = '\n'.join([

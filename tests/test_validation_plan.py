@@ -207,3 +207,6 @@ def test_concurrent_preparations_share_one_verified_full(candidate):
         results = list(pool.map(validation.prepare_candidate, (root, root)))
     assert sorted(r['validation'] for r in results) == ['full', 'reused']
     assert results[0]['artifact'] == results[1]['artifact'] == artifact.verify(root, receipt)
+    original = Path(results[0]['receiptPath'])
+    artifact.begin(root, receipt)
+    assert validation.digest(original) == results[0]['receiptSha256'] != validation.digest(receipt)

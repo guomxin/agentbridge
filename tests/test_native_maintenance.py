@@ -186,10 +186,11 @@ def test_publish_reuses_only_verified_evidence(tmp_path, monkeypatch, state, str
         calls.append('verify')
         if state == 'invalid' and 'full' not in calls:
             raise ValueError('wheel or inputs changed')
-        return {'wheel': 'verified.whl'}
+        return {'wheel': 'verified.whl', 'manifest': str(tmp_path / 'artifact.json')}
     def full(root, checked_receipt, artifact, *, mcp_app):
         assert root == tmp_path and checked_receipt == receipt and artifact is artifact_module
         calls.append('full')
+        common.save(receipt, {'status': 'succeeded'})
     monkeypatch.setattr(artifact_module, 'verify', verify)
     monkeypatch.setattr(validation_plan, '_run_full', full)
     if state == 'running' or (strict and state == 'invalid'):
