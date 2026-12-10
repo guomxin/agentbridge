@@ -12,11 +12,16 @@ from scripts.validation_plan import WORKSPACE_NODE
 
 
 NATIVE_TESTS = {
-    'scripts/native/cli.py': ('tests/test_native_maintenance.py', 'tests/test_native_changed_validation.py'),
+    'scripts/native/cli.py': ('tests/test_native_maintenance.py', 'tests/test_native_changed_validation.py',
+                              'tests/test_native_predecessor.py', 'tests/test_native_release_timing.py'),
     'scripts/native/validation.py': ('tests/test_native_changed_validation.py',),
     'scripts/native/acceptance.py': ('tests/test_native_maintenance.py',),
     'scripts/native/publish.py': ('tests/test_native_maintenance.py', 'tests/test_native_gateway_maintenance.py',
-                                  'tests/test_pi_native_publish.py'),
+                                  'tests/test_pi_native_publish.py', 'tests/test_native_predecessor.py',
+                                  'tests/test_native_publish_progress.py'),
+    'scripts/native/publish_progress.py': ('tests/test_native_publish_progress.py',),
+    'scripts/native/release_timing.py': ('tests/test_native_release_timing.py',),
+    'deploy/release-policy.json': ('tests/test_release_policy.py',),
     'scripts/native/pi_qualification_inputs.py': ('tests/test_pi_native_publish.py',),
     'scripts/native/pi_release.py': ('tests/test_pi_native_publish.py', 'tests/test_pi_same_release.py'),
     'scripts/native/pi_local.py': ('tests/test_pi_native_local.py',),

@@ -112,14 +112,18 @@ def classify(paths, *, regular_edits=(), root=None):
     return 'node-tests-docs' if docs else 'node-tests'
 
 
-def latest_trusted(runs, sha, repository, exclude_id=None):
+def latest_main_push(runs, sha, repository, exclude_id=None):
     matches = [r for r in runs
                if r.get('id') != exclude_id and r.get('head_sha') == sha
                and r.get('event') == 'push' and r.get('path') == WORKFLOW
-               and r.get('head_repository', {}).get('full_name') == repository
+               and (r.get('head_repository') or {}).get('full_name') == repository
                and r.get('head_branch') == 'main']
     # Never search backwards past a newer failed, cancelled or pending attempt.
-    run = max(matches, key=lambda r: (r['run_number'], r.get('run_attempt', 1)), default=None)
+    return max(matches, key=lambda r: (r['run_number'], r.get('run_attempt', 1)), default=None)
+
+
+def latest_trusted(runs, sha, repository, exclude_id=None):
+    run = latest_main_push(runs, sha, repository, exclude_id)
     return run if run and run.get('status') == 'completed' and run.get('conclusion') == 'success' else None
 
 

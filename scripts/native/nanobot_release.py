@@ -975,6 +975,8 @@ def check_patch_predecessor(pub, spec, old, last):
 
 
 def _admit(pub, spec, mac, artifact):
+    import publish_progress
+    readonly = publish_progress.begin(pub, "nanobot", spec, mac)
     root = owned_directory(spec["runtimeDir"])
     definitions = managed_jobs(jobs(spec, mac))
     current = root / "current"
@@ -985,7 +987,7 @@ def _admit(pub, spec, mac, artifact):
         raise ValueError("Unknown NanoBot release pointer")
     release_state = root / "native-release.json"
     last = read(private_file(release_state)) if release_state.exists() else {}
-    if pub.args.resume:
+    if readonly:
         if (last.get("stage") != "confirmed" or last.get("candidate") != pub.release
                 or last.get("routeTransition") != spec.get("routeTransition")):
             raise ValueError("Resume requires a confirmed NanoBot host transaction")
@@ -1003,7 +1005,9 @@ def _admit(pub, spec, mac, artifact):
             )
         if "displayNameChange" in spec and not remote(pub, spec, "name_check")["matches"]:
             raise ValueError("Current host display name differs from the confirmed release")
-        return remote(pub, spec, "probe")
+        result = remote(pub, spec, "probe")
+        publish_progress.confirmed(pub, spec)
+        return result
     if last.get("stage") in {"switching", "restoring"}:
         raise ValueError(
             "An interrupted NanoBot switch requires explicit host rollback"
@@ -1052,6 +1056,7 @@ def _admit(pub, spec, mac, artifact):
             )
         wait_for_running_jobs(definitions, spec)
         return remote(pub, spec, "probe")
+    publish_progress.stamp(pub, record)
     save(release_state, record)
     try:
         change = spec.get("routeTransition")
@@ -1086,10 +1091,11 @@ def _admit(pub, spec, mac, artifact):
             raise ValueError("Published display name differs from the approved profile")
         record["stage"] = "confirmed"
         save(release_state, record)
-        return {**outcome, **identities, **({"displayNameVerified": True} if "displayNameChange" in spec else {})}
     except Exception:
         restore(pub, spec, mac, record)
         raise
+    publish_progress.confirmed(pub, spec)
+    return {**outcome, **identities, **({"displayNameVerified": True} if "displayNameChange" in spec else {})}
 
 
 def verify_subjects(spec, archive):

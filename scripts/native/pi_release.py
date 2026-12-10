@@ -75,17 +75,27 @@ def engine_identity(path):
     return {"executableSha256":file_digest(path),"versions":versions}
 
 
-def checked_reference(reference):
+def evidence_path(reference):
     if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
         raise ValueError("A pinned private evidence file is required")
-    path = private_file(reference["path"])
+    return private_file(reference["path"])
+
+
+def checked_reference(reference):
+    path = evidence_path(reference)
     if file_digest(path) != reference["sha256"]:
         raise ValueError("Private evidence digest mismatch")
     return path
 
 
 def pinned(reference):
-    return read(checked_reference(reference))
+    data = evidence_path(reference).read_bytes()
+    if hashlib.sha256(data).hexdigest() != reference["sha256"]:
+        raise ValueError("Private evidence digest mismatch")
+    document = json.loads(data.decode("utf-8-sig"))
+    if not isinstance(document, dict):
+        raise ValueError("Expected a JSON object in the pinned private evidence")
+    return document
 
 
 def verify_channel_case(case, proof, spec):
@@ -313,9 +323,29 @@ def archive_probe_matches(report):
     return json.dumps(report.get("archiveProbe"),sort_keys=True) == expected
 
 
+def verified_observation(case, reference, candidate, report, spec):
+    from pi_qualification import CONTRACT, PRODUCT, contract_measurement, product_measurement
+
+    proof = pinned(reference)
+    expected = {"schema": "agentbridge.pi-observation.v1", "case": case, "implementation": "pi",
+                "sdkVersion": SDK_VERSION, "adapterVersion": ADAPTER, **candidate}
+    if proof.get("passed") is not True or any(proof.get(k) != v for k, v in expected.items()):
+        raise ValueError("Pi qualification observation is missing or mismatched: " + case)
+    verify_channel_case(case, proof, spec)
+    if case in CONTRACT:
+        measured = contract_measurement(case, report)
+    elif case in PRODUCT or (case == "telegram_second_denied" and proof.get("observationMode") == "injected"):
+        measured = product_measurement(case)
+    else:
+        measured = {}
+    if any(proof.get(key) != value for key, value in measured.items()):
+        raise ValueError("Pi qualification measured evidence mismatch for " + case)
+    return proof
+
+
 def reviewed_contract(pub, spec, artifact=None):
     from agentbridge.core.host_contract import HostContractStore
-    from pi_qualification import CONTRACT, PRODUCT, checked_report, contract_measurement, product_measurement, required_cases
+    from pi_qualification import checked_report, required_cases
 
     if "routeTransition" in spec and spec["routeTransition"]["toRelease"] != pub.release:
         raise ValueError("The Pi route transition belongs to a different candidate")
@@ -335,25 +365,13 @@ def reviewed_contract(pub, spec, artifact=None):
         raise ValueError("Qualification refers to another Pi contract")
     cases = required_cases(spec)
     observations = receipt.get("observations", {})
+    if not isinstance(observations, dict):
+        raise ValueError("Expected pinned Pi qualification observations")
     seen_markers, seen_runs, observed_web = set(), set(), {}
     for case in cases:
-        proof = pinned(observations.get(case))
-        if (proof.get("schema") != "agentbridge.pi-observation.v1" or proof.get("case") != case
-                or proof.get("passed") is not True or proof.get("implementation") != "pi"
-                or proof.get("commit") != pub.commit or proof.get("wheelSha256") != receipt["wheelSha256"]
-                or proof.get("sdkVersion") != SDK_VERSION or proof.get("adapterVersion") != ADAPTER):
-            raise ValueError("Pi qualification observation is missing or mismatched: " + case)
-        verify_channel_case(case,proof,spec)
+        proof = verified_observation(case, observations.get(case), candidate, report, spec)
         if case in {"workspace_first","workspace_second"}:
             observed_web[case] = proof["subjectSha256"]
-        if case in CONTRACT:
-            measured = contract_measurement(case,report)
-        elif case in PRODUCT or (case == "telegram_second_denied" and proof.get("observationMode") == "injected"):
-            measured = product_measurement(case)
-        else:
-            measured = {}
-        if any(proof.get(key)!=value for key,value in measured.items()):
-            raise ValueError("Pi qualification measured evidence mismatch for "+case)
         if case in {"workspace_first","workspace_second","telegram_first"}:
             marker, run_id = proof["markerSha256"], proof["runSha256"]
             if marker in seen_markers or run_id in seen_runs:
@@ -403,9 +421,64 @@ def release_qualification(pub, spec, artifact=None):
     return {**review, "qualificationCommit": original, "reusedQualification": original != pub.commit}
 
 
+def qualification_next_steps(pub, spec, artifact, *, review=None):
+    """Describe outstanding inputs without publishing private paths or initiating a probe."""
+    from pi_qualification import CONTRACT, PRODUCT, checked_report, required_cases
+
+    if review is not None:
+        if review.get("approved"):
+            return []
+        return [{"component": "pi", "action": "review_contract_registration", "level": spec["requiredLevel"]}]
+    try:
+        receipt = pinned(spec["contractReceipt"])
+    except (OSError, ValueError, KeyError, TypeError):
+        receipt = {}
+    cases = required_cases(spec)
+    assemble = {"component": "pi", "entrypoint": "scripts/native/pi_qualification.py"}
+    if receipt.get("commit") != pub.commit or receipt.get("wheelSha256") != artifact["sha256"]:
+        # Individual evidence can already exist outside the profile. The assembler
+        # verifies the supplied files and lists which client observations remain.
+        clients = cases - CONTRACT.keys() - PRODUCT.keys() - {"telegram_second_denied"}
+        return [{**assemble, "action": "provide_candidate_qualification",
+                 "requiredInputs": ["conformance", *sorted(clients)]}]
+    candidate = {"commit": pub.commit, "wheelSha256": artifact["sha256"]}
+    try:
+        report = pinned(receipt.get("conformance"))
+        checked_report(report, candidate, spec)
+        if report["contractEvidence"] != receipt.get("contractEvidence"):
+            raise ValueError("Mismatched qualification evidence")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return [{**assemble, "action": "verify_formal_conformance", "entrypoint": "scripts/run_pi_conformance.py"}]
+    observations = receipt.get("observations")
+    observations = observations if isinstance(observations, dict) else {}
+    unavailable = []
+    for case in cases:
+        try:
+            verified_observation(case, observations.get(case), candidate, report, spec)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            unavailable.append(case)
+    if unavailable:
+        return [{**assemble, "action": "repair_qualification_references", "unavailable": sorted(unavailable)}]
+    return [{**assemble, "action": "verify_qualification_contents"}]
+
+
 def verify_conformance(pub, spec, artifact):
-    """Reproduce candidate qualification before any production mutation."""
+    """Require a verified formal archive probe for this exact candidate and wheel."""
     qualification = pinned(spec["contractReceipt"])
+    if qualification.get("commit") == pub.commit:
+        from pi_qualification import snapshot
+
+        if not reviewed_contract(pub, spec, artifact)["approved"]:
+            raise ValueError("Pi formal contract is not approved for this candidate")
+        report = pinned(qualification["conformance"])
+        checkout = snapshot()
+        if (not checkout["clean"] or checkout["commit"] != pub.commit
+                or checkout["sourceSha256"] != report.get("sourceSha256")
+                or checkout["adapterSourcesSha256"] != report.get("adapterSourcesSha256")):
+            raise ValueError("Pi source or probe code differs from its qualified formal run")
+        return "qualification"
+
+    # Observations from an equivalent deployment still require this candidate's own archive proof.
     expected = {"schema":"agentbridge.pi-conformance.v1","implementation":"pi","adapterVersion":ADAPTER,
                 "sdkVersion":SDK_VERSION,"level":spec["requiredLevel"],"formal":True,"passed":True,"sourceStable":True,"runtimeStable":True,
                 "commit":pub.commit,"wheelSha256":artifact["sha256"],"contractEvidence":qualification.get("contractEvidence"),
@@ -420,7 +493,7 @@ def verify_conformance(pub, spec, artifact):
             return False
         return archive_probe_matches(report) and conformance_evidence(report) == expected["contractEvidence"]
     if receipt_file.exists() and matches(read(private_file(receipt_file))):
-        return
+        return "candidate_cache"
     with tempfile.TemporaryDirectory(prefix="pi-release-conformance-") as directory:
         output = Path(directory) / "pi.json"
         run([sys.executable, ROOT / "scripts/run_pi_conformance.py", "--formal", "--level", spec["requiredLevel"],
@@ -429,6 +502,7 @@ def verify_conformance(pub, spec, artifact):
     if not matches(report):
         raise ValueError("Fresh Pi conformance differs from reviewed candidate evidence")
     save(receipt_file, report)
+    return "executed"
 
 
 def remote_metadata(spec):

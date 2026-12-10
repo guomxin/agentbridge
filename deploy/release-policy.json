@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "bdff281a048b"
+    "da85b614515d"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "This release changes development validation, release preparation and qualification checks. The application and database schema are unchanged from bdff281a048b."
+  "reason": "This release updates the native publication workflow, its progress records and CI timing. The application data model and database schema are unchanged from da85b614515d."
 }

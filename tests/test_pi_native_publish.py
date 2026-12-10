@@ -124,6 +124,8 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
         bad = pin("archive-qualification-"+str(index),{**receipt,"conformance":copied})
         with pytest.raises(ValueError,match="archived worker"):
             pi.reviewed_contract(pub,{**spec,"contractReceipt":bad},artifact)
+        with pytest.raises(ValueError,match="archived worker"):
+            pi.verify_conformance(pub,{**spec,"contractReceipt":bad},artifact)
     def rejects(case, override, message):
         original = observations[case]
         payload = json.loads((tmp_path/case).read_text())
@@ -170,15 +172,18 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
     spec["contractReceipt"] = pin("receipt",receipt)
     with pytest.raises(ValueError,match="pinned private evidence"):
         pi.reviewed_contract(pub,spec,artifact)
+    assert pi.qualification_next_steps(pub, spec, artifact)[0]["unavailable"] == ["telegram_second_denied"]
     observations["telegram_second_denied"] = before
     observations["real_model"] = pin("model-mock", {**receipt,"schema":"agentbridge.pi-observation.v1","case":"real_model",
                                             "passed":True,"syntheticModel":True,"modelConfigSha256":spec["modelConfigSha256"]})
     spec["contractReceipt"] = pin("receipt",receipt)
     with pytest.raises(ValueError,match="real_model"):
         pi.reviewed_contract(pub,spec,artifact)
+    assert pi.qualification_next_steps(pub, spec, artifact)[0]["unavailable"] == ["real_model"]
     monkeypatch.setattr(qualify,"fixed_candidate",lambda: {"commit":pub.commit,"wheelSha256":artifact["sha256"]})
     monkeypatch.setattr(qualify,"verify_runtime",lambda spec:None)
-    monkeypatch.setattr(qualify,"snapshot",lambda:{"sourceSha256":"2"*64})
+    checkout = {key: report[key] for key in ("clean", "commit", "sourceSha256", "adapterSourcesSha256")}
+    monkeypatch.setattr(qualify,"snapshot",lambda:checkout)
     output = tmp_path/"assembled.json"
     assert qualify.assemble(spec,report_ref["path"],[],output)["missing"] == ["real_model","telegram_first","workspace_first","workspace_second"]
     assert not output.exists()
@@ -192,7 +197,15 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
         qualify.assemble(web_only,report_ref["path"],[inputs[0],wrong["path"],inputs[-1]],output)
     result = qualify.assemble(spec,report_ref["path"],inputs,output)
     assert result["complete"]
-    assert pi.reviewed_contract(pub,{**spec,"contractReceipt":result["contractReceipt"]},artifact)["approved"]
+    qualified = {**spec, "contractReceipt": result["contractReceipt"]}
+    assert pi.reviewed_contract(pub, qualified, artifact)["approved"]
+    assert pi.verify_conformance(pub, qualified, artifact) == "qualification"
+    with monkeypatch.context() as stale:
+        stale.setattr(qualify, "snapshot", lambda: {**checkout, "sourceSha256": "9"*64})
+        with pytest.raises(ValueError, match="source or probe code"):
+            pi.verify_conformance(pub, qualified, artifact)
+    with pytest.raises(ValueError, match="different central wheel"):
+        pi.verify_conformance(pub, qualified, {"sha256": "f"*64})
     assert qualify.assemble(spec,report_ref["path"],list(reversed(inputs)),output) == result
     import pi_qualification_inputs
     verified = []
@@ -202,9 +215,17 @@ def test_candidate_qualification_requires_own_observations_and_verified_wheel(tm
                                           {"sha256":"9"*64})
     assert len(verified) == 1 and equivalent["approved"] and equivalent["reusedQualification"]
     assert equivalent["qualificationCommit"] == pub.commit
+    next_action, = pi.qualification_next_steps(next_pub, qualified, {"sha256":"9"*64})
+    assert next_action["requiredInputs"] == ["conformance", "real_model", "telegram_first", "workspace_first", "workspace_second"]
+    assert pi.qualification_next_steps(pub, qualified, artifact, review={"approved":False}) == [
+        {"component":"pi","action":"review_contract_registration","level":"L1"}]
     # The ordinary exact-candidate verifier (including the restore path) still rejects this receipt.
     with pytest.raises(ValueError, match="differs from the candidate"):
         pi.reviewed_contract(next_pub, {**spec,"contractReceipt":result["contractReceipt"]}, artifact)
+    (tmp_path/"conformance.json").write_text("{}")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        pi.verify_conformance(pub, qualified, artifact)
+    assert pi.qualification_next_steps(pub, qualified, artifact)[0]["action"] == "verify_formal_conformance"
 
 
 def test_equivalent_qualification_requires_confirmed_deployment_identical_inputs_and_wheel(tmp_path, monkeypatch):
@@ -456,7 +477,7 @@ def test_reviewed_transition_preserves_live_preimage_until_atomic_activation_the
         central.execute({**req,"action":"route_activate"})
 
 
-def test_predeployment_cache_retests_a_matching_contract_without_archive_evidence(tmp_path, monkeypatch):
+def test_cross_candidate_cache_retests_a_matching_contract_without_archive_evidence(tmp_path, monkeypatch):
     runtime = tmp_path/"runtime"
     runtime.mkdir(mode=0o700)
     directory = pi.shared.owned_directory(runtime/"qualifications")
@@ -468,7 +489,10 @@ def test_predeployment_cache_retests_a_matching_contract_without_archive_evidenc
               "adapterSourcesSha256":"4"*64,"cases":[],"probes":[]}
     report["contractEvidence"] = pi.conformance_evidence(report)
     qualification=tmp_path/"qualified.json"
-    pi.save(qualification,{"contractEvidence":report["contractEvidence"]})
+    original = tmp_path/"original.json"
+    pi.save(original, {**report, "commit":"f"*40})
+    pi.save(qualification,{"commit":"f"*40, "contractEvidence":report["contractEvidence"],
+                           "conformance":{"path":str(original), "sha256":pi.file_digest(original)}})
     spec = {"runtimeDir":str(runtime),"requiredLevel":"L1","enginePython":"/fixture/engine",
             "contractReceipt":{"path":str(qualification),"sha256":pi.file_digest(qualification)},
             "nodePath":"/fixture/node","sdkDir":"/fixture/sdk",
@@ -481,8 +505,8 @@ def test_predeployment_cache_retests_a_matching_contract_without_archive_evidenc
         calls.append(argv)
         pi.save(argv[-1],{**report,"archiveProbe":pi.expected_archive_probe(report)})
     monkeypatch.setattr(pi,"run",run)
-    for _ in range(2):
-        pi.verify_conformance(SimpleNamespace(commit=commit),spec,{"sha256":wheel})
+    for expected in ("executed", "candidate_cache"):
+        assert pi.verify_conformance(SimpleNamespace(commit=commit),spec,{"sha256":wheel}) == expected
     assert len(calls)==1 and "--formal" in calls[0]
     assert pi.archive_probe_matches(pi.read(cache))
 

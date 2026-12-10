@@ -41,6 +41,8 @@ def main():
     publish.add_argument('--expect-endpoint', action='append', default=[])
     publish.add_argument('--offline', action='store_true', help='No network, predecessor remains unverified')
     action = publish.add_mutually_exclusive_group()
+    action.add_argument('--check-predecessor', action='store_true',
+                        help='Before committing, check the working-tree release policy against the live predecessor')
     action.add_argument('--prepare', action='store_true',
                         help='Check release inputs online and prepare or reuse the local Full and wheel without deploying')
     action.add_argument('--apply', action='store_true', help='Explicit production operation, requires reviewed host authorization')
@@ -51,6 +53,9 @@ def main():
     rollback.add_argument('--restore-pi-from', metavar='CHECKOUT',
                           help='Recover the same published Pi host from its verified prior checkout')
     publish.add_argument('--reuse-validation', action='store_true')
+    status = commands.add_parser('publish-status', help='Read the independent CI result for a completed main publication')
+    status.add_argument('--publish-report', required=True, help='Private receipt from the successful publish --apply')
+    status.add_argument('--wait', action='store_true', help='Wait up to 45 minutes for CI without delaying publication')
     host = commands.add_parser('host')
     host.add_argument('action', choices=['render', 'review', 'register', 'status', 'start', 'stop', 'restart'])
     host.add_argument('--profile', required=True)
@@ -65,8 +70,14 @@ def main():
     if sys.version_info < (3, 12):
         parser.error('Python 3.12+ required')
     report = external(args.report) if args.report else Path.home() / '.local/state/agentbridge/maintenance' / ('native-run-' + uuid.uuid4().hex + '.json')
+    if args.command == 'publish-status' and report == Path(args.publish_report).expanduser().resolve():
+        parser.error('Choose a status report destination separate from the original publication receipt')
+    timeline = None
     try:
-        if args.command == 'validate':
+        if args.command == 'publish-status':
+            from release_timing import publication_status
+            result = publication_status(args.publish_report, wait=args.wait)
+        elif args.command == 'validate':
             from validation import validate
             result = validate(full=args.full, tests=args.test, plugin=args.plugin, changed=args.changed, base=args.base)
         elif args.command == 'publish':
@@ -76,12 +87,22 @@ def main():
                 raise ValueError('--apply requires --host-profile and --authorization')
             if args.gateway_maintenance_receipt and (args.resume or args.rollback_nanobot or args.rollback_pi or args.restore_pi_from):
                 raise ValueError('Gateway maintenance start cannot be combined with resume or host rollback')
-            if args.restore_pi_from:
+            if args.check_predecessor:
+                if (args.offline or args.resume or args.rollback_nanobot or args.rollback_pi or args.restore_pi_from
+                        or args.gateway_maintenance_receipt):
+                    raise ValueError('--check-predecessor requires an online check of a new release')
+                from publish import check_predecessor
+                result = check_predecessor(args)
+            elif args.restore_pi_from:
                 from pi_same_release import restore_published
                 result = restore_published(args)
             else:
                 from publish import Publisher
                 publisher = Publisher(args)
+                if (args.prepare or args.apply) and not (args.rollback_pi or args.rollback_nanobot):
+                    from release_timing import release_times, timing_directory
+                    timeline = timing_directory(publisher)
+                    release_times(timeline, start=not args.resume)
                 if args.prepare:
                     result = publisher.prepare()
                 elif args.apply:
@@ -112,7 +133,7 @@ def main():
                 if args.action in ('start', 'restart') and not args.authorization:
                     raise ValueError('Activation requires --authorization')
                 result = lifecycle.manage(config, args.action, args.kind, args.authorization)
-        code = 2 if result.get('status') in {'full_required', 'needs_alignment', 'blocked'} else 0
+        code = 2 if result.get('status') in {'full_required', 'needs_alignment', 'blocked', 'pending', 'ci_failed', 'ci_unavailable'} else 0
         result.update(checkedAt=timestamp(), exitCode=code)
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         # No child stdout/stderr or private configuration in this report.
@@ -122,7 +143,17 @@ def main():
             result['reason'] = str(error)
         print('Native maintenance failed: ' + type(error).__name__ + '; inspect inputs and private evidence.', file=sys.stderr)
         code = 2
+    if timeline is not None:
+        if args.apply:
+            from publish_progress import reported_stages
+            stages = reported_stages(publisher)
+            if stages:
+                result['hostStages'] = stages
+        result.setdefault('commit', publisher.commit)
+        result['timing'] = release_times(timeline, published=result.get('pushed') is True and code == 0)
     if report:
+        if args.command in {'publish', 'publish-status'}:
+            result['reportPath'] = str(report)
         result['command'] = args.command
         save(report, result)
     print(json.dumps(result, ensure_ascii=False))

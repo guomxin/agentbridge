@@ -265,7 +265,7 @@ def test_prepare_collects_one_artifact_with_readonly_preflight_and_reports_quali
     p = object.__new__(publish.Publisher)
     p.args = argparse.Namespace(identity_label=['first', 'second'], expect_endpoint=['a=b'], host_profile='reviewed',
                                 reuse_validation=False)
-    p.commit, p.pi = 'a' * 40, {'instanceId': 'fixture'}
+    p.commit, p.pi = 'a' * 40, {'instanceId': 'fixture', 'requiredLevel': 'L3'}
     monkeypatch.setattr(p, 'plan', lambda **_: {'blockers': [publish.PI_QUALIFICATION_BLOCKER],
         'piPilot': {'compatibility': {'approved': False}}, 'currentRelease': 'b' * 12, 'mcpAppRequired': True, 'productionActions': False})
     monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
@@ -486,3 +486,18 @@ def test_host_changes_during_validation_refuse_before_deploy(host):
         with pytest.raises(ValueError, match='changed during validation'):
             publisher.execute()
     deploy.assert_not_called()
+
+
+def test_apply_returns_outstanding_evidence_before_any_mutation(monkeypatch):
+    pub = object.__new__(publish.Publisher)
+    pub.args = argparse.Namespace(offline=False, resume=False, host_profile='reviewed',
+                                  authorization='reviewed', identity_label=[], expect_endpoint=[])
+    plan = {'blockers': [publish.PI_QUALIFICATION_BLOCKER], 'remoteUrl': 'https://test.invalid/'}
+    pending = {'status': 'blocked', 'artifact': {'sha256': 'candidate'}, 'nextActions': ['required evidence']}
+    monkeypatch.setattr(pub, 'plan', lambda: plan)
+    monkeypatch.setattr(lifecycle, 'settings', lambda _: {})
+    monkeypatch.setattr(lifecycle, 'authorize', lambda *_: None)
+    monkeypatch.setattr(lifecycle, 'fingerprint', lambda _: {})
+    monkeypatch.setattr(pub, 'prepare', lambda existing: pending if existing is plan else pytest.fail('changed plan'))
+    monkeypatch.setattr(pub, 'deploy', lambda *_: pytest.fail('deployed without qualification'))
+    assert pub.execute() == pending

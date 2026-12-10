@@ -208,7 +208,9 @@ def drain(pub, spec, definitions, remote):
 
 
 def admission(pub, spec, mac, artifact, *, remote):
+    import publish_progress
     with lifecycle.pilot_lock(spec):
+        readonly = publish_progress.begin(pub, "pi", spec, mac)
         root = Path(spec["runtimeDir"])
         state = root / "native-release.json"
         last = read(private_file(state)) if state.exists() else {}
@@ -217,7 +219,7 @@ def admission(pub, spec, mac, artifact, *, remote):
         desired, definitions = job_sets(spec, mac)
         if last.get("stage") in {"switching", "restoring"}:
             raise ValueError("Interrupted Pi switch requires recorded recovery")
-        if old == release or pub.args.resume:
+        if old == release or readonly:
             if (old != release or last.get("stage") != "confirmed" or last.get("candidate") != pub.release
                     or set(desired) != {label for label, item in definitions.items() if item[2]}):
                 raise ValueError("Pi resume requires the confirmed candidate and original jobs")
@@ -226,7 +228,9 @@ def admission(pub, spec, mac, artifact, *, remote):
             prior = remote(pub, spec, "observe")
             if not prior["scopePresent"] or not prior["tunnelAuthorized"]:
                 raise ValueError("Active Pi scope or forwarding identity differs from the confirmed release")
-            return {**ready(pub, spec, remote), **verify_subjects(spec, release)}
+            result = {**ready(pub, spec, remote), **verify_subjects(spec, release)}
+            publish_progress.confirmed(pub, spec)
+            return result
         check_predecessor(pub, spec, old, last)
         prior = remote(pub, spec, "observe")
         recovery = lifecycle.retry_proof(pub, spec, root, old, last, definitions, prior, recovery_remote=remote)
@@ -240,6 +244,7 @@ def admission(pub, spec, mac, artifact, *, remote):
             record["routeTransition"] = spec["routeTransition"]
         if recovery:
             record["recovery"] = recovery
+        publish_progress.stamp(pub, record)
         save(state, record)
         domain = f"gui/{os.getuid()}"
         try:
@@ -271,10 +276,11 @@ def admission(pub, spec, mac, artifact, *, remote):
             lifecycle.wait_for_running_jobs(desired, spec)
             record["stage"] = "confirmed"
             save(state, record)
-            return {**result, **identities}
         except Exception:
             _restore(pub, spec, mac, remote, record)
             raise
+        publish_progress.confirmed(pub, spec)
+        return {**result, **identities}
 
 
 def restore(pub, spec, mac, *, remote, record=None):
