@@ -93,9 +93,6 @@ def preimage(pub, name, spec, mac, *, central):
     last = read(private_file(state)) if os.path.lexists(state) else {}
     # Preserve existing admission/rollback rules on the initial run. Only an
     # unambiguous original installation may be started on a subsequent run.
-    stable = (pointer is None and not last) or (
-        pointer is not None and last.get('stage') == 'confirmed' and last.get('candidate') == pointer.name
-    )
     files = [spec['serviceTokenFile'], spec['modelConfigFile'], spec['tunnelIdentityFile']]
     if name == 'pi':
         model = read(private_file(spec['modelConfigFile']))
@@ -109,8 +106,18 @@ def preimage(pub, name, spec, mac, *, central):
         jobs = nanobot_release.managed_jobs(nanobot_release.jobs(spec, mac))
         observation = nanobot_release.remote(pub, spec, 'observe')
     credentials = [root / 'credentials' / (ref + '.token') for ref in spec['subjects'].values()]
+    stable = (
+        not last
+        and not pointer
+        and not any(os.path.lexists(p) for p in credentials)
+        and not any(loaded for _, _, loaded in jobs.values())
+        and not observation['scopePresent']
+        and not observation['portOccupied']
+        and not observation['tunnelAuthorized']
+    )
     wheel_hash = None
     if pointer:
+        stable = last.get('stage') == 'confirmed' and last.get('candidate') == pointer.name
         files.append(pointer / 'host.json')
         wheel = pointer / 'agentbridge.whl'
         if wheel.resolve(strict=True) != wheel or not wheel.is_file():

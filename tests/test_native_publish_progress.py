@@ -375,3 +375,29 @@ def test_publisher_dispatch_keeps_gateway_maintenance_and_normal_resume_separate
     else:
         assert admissions == [('nanobot', False), ('pi', False)]
         assert len(mac_activations) == 2
+
+
+@pytest.mark.parametrize('orphaned', [False, True])
+def test_first_host_installation_requires_an_unambiguous_empty_predecessor(fixture, orphaned):
+    f = fixture
+    root = Path(f.pub.pi['runtimeDir'])
+    (root / 'current').unlink()
+    (root / 'native-release.json').unlink()
+    for token in (root / 'credentials').iterdir():
+        token.unlink()
+    if orphaned:
+        common.save(root / 'credentials/a.token', {'unexpected': True})
+    f.observed.update(scopePresent=False, portOccupied=False, tunnelAuthorized=False)
+    progress.marker(f.pub, f.pub.pi).unlink()
+    (f.root / 'config/release.env').write_text('AGENTBRIDGE_RELEASE_ID=' + f.initial + '\n')
+    f.pub.host_admission_plan = progress.prepare(
+        f.pub, f.host, 'fingerprint', f.artifact, f.initial, {'pi': f.pub.pi}
+    )
+    (f.root / 'config/release.env').write_text('AGENTBRIDGE_RELEASE_ID=' + f.pub.release + '\n')
+    f.pub.args.resume = True
+    with nanobot_release.pilot_lock(f.pub.pi):
+        if orphaned:
+            with pytest.raises(ValueError, match='Uncertain'):
+                progress.begin(f.pub, 'pi', f.pub.pi, f.host)
+        else:
+            assert progress.begin(f.pub, 'pi', f.pub.pi, f.host) is False
