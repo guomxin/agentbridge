@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
+    <meta name="color-scheme" content="light dark">
+    <script src="/assets/workspace_theme.js?v=__WORKSPACE_ASSET_VERSION__"></script>
     <meta name="agentbridge-workspace-version" content="__WORKSPACE_ASSET_VERSION__">
     <title>Agent Workspace</title>
     <link rel="stylesheet" href="/assets/workspace.css?v=__WORKSPACE_ASSET_VERSION__">
@@ -13,14 +14,22 @@
   </head>
   <body>
     <div id="auth-view" class="auth-shell" hidden>
+      <button type="button" class="theme-toggle auth-theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
+        <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <span class="theme-label-light">暗色模式</span>
+        <span class="theme-label-dark">白天办公</span>
+      </button>
       <main class="auth-panel" aria-labelledby="auth-title">
         <div class="auth-identity">
+          <div class="auth-badge"><span class="live-dot" aria-hidden="true"></span>AGENT WORKSPACE · SECURE BRIDGE</div>
           <div class="brand-lockup">
             <span class="brand-mark" aria-hidden="true"></span>
             <strong>AgentBridge</strong>
           </div>
           <div class="bridge-diagram" aria-hidden="true"><i></i><i></i><i></i></div>
           <h1 id="auth-title">Agent Workspace</h1>
+          <p class="auth-tagline">统一会话协作、多端任务编排与受控业务执行工作台</p>
         </div>
         <div class="auth-controls">
           <div class="segmented" role="tablist" aria-label="登录方式">
@@ -99,6 +108,10 @@
         <div class="topbar-actions">
           <span id="gateway-state" class="gateway-state"><span class="status-dot"></span><span id="host-name">智能体</span></span>
           <span id="account-name" class="account-name"></span>
+          <button type="button" class="icon-command theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <button id="logout-button" class="icon-command" type="button" title="退出登录" aria-label="退出登录">退出</button>
         </div>
       </header>

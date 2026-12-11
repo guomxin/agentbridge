@@ -197,7 +197,7 @@ async function loadView(view) {
 
 function metric(label, value, hint, extra = "", iconName = "") {
   const valueClass = String(value ?? "").length > 10 ? ' class="metric-text"' : "";
-  return `<div class="metric ${extra}">${iconName ? icon(iconName, "metric-icon") : ""}<span class="label">${escapeHtml(label)}</span><strong${valueClass}>${escapeHtml(value)}</strong><span class="hint">${escapeHtml(hint)}</span></div>`;
+  return `<div class="metric ${extra}"><div class="metric-head"><span class="label">${escapeHtml(label)}</span>${iconName ? `<span class="metric-icon-wrap" aria-hidden="true">${icon(iconName, "metric-icon")}</span>` : ""}</div><strong${valueClass}>${escapeHtml(value)}</strong><span class="hint">${escapeHtml(hint)}</span></div>`;
 }
 function icon(name, extra = "") {
   return `<img class="ui-icon ${extra}" src="/assets/icon-${name}.svg" width="20" height="20" alt="">`;
@@ -227,7 +227,10 @@ async function renderOverview() {
       ${metric("开放事件", summary.open_incidents, `P0/P1 · ${summary.critical_incidents}`, summary.open_incidents ? "alert" : "", "shield-alert")}
     </div>
     <section class="architecture" aria-label="接入与执行路径">
-      <div class="architecture-head"><h2>接入与执行路径</h2><small>架构关系 · 非实时链路</small></div>
+      <div class="architecture-head">
+        <div><p class="arch-eyebrow">TOPOLOGY MATRIX</p><h2>接入与执行路径</h2></div>
+        <small class="arch-pill">架构关系 · 非实时链路</small>
+      </div>
       <div class="architecture-grid">
         <div class="architecture-node"><h3>01 / 客户端</h3><ul><li>${icon("monitor")}Workspace</li><li>${icon("send")}Telegram</li><li>${icon("handshake")}微信</li></ul></div>
         <span class="path-arrow" aria-hidden="true">→</span>
@@ -237,10 +240,22 @@ async function renderOverview() {
         <span class="path-arrow" aria-hidden="true">→</span>
         <div class="architecture-node"><h3>04 / 已配置业务系统</h3><ul>${data.systems.filter(system => system.configured).map(system => `<li>${icon("database")}${escapeHtml(system.label)}</li>`).join("") || "<li>未配置</li>"}</ul></div>
       </div>
-      <div class="write-path"><span>业务写入边界</span>准备 <b>→</b> 用户授权 <b>→</b> 提交 <b>→</b> 权威回读</div>
+      <div class="write-path">
+        <span class="write-path-label">业务写入边界</span>
+        <div class="write-stages">
+          <span class="write-stage"><i>01</i>准备</span><b>→</b>
+          <span class="write-stage"><i>02</i>用户授权</span><b>→</b>
+          <span class="write-stage"><i>03</i>提交</span><b>→</b>
+          <span class="write-stage"><i>04</i>权威回读</span>
+        </div>
+      </div>
     </section>
     <div class="governance-strip">
-      <span>接入用户<b>${summary.users}</b></span><span>有效令牌<b>${summary.active_tokens}</b></span><span>活动端点<b>${summary.active_endpoints}</b></span><span>写暂停<b>${summary.paused_policies}</b></span><span>隔离异常<b>${summary.isolation_violations}</b></span>
+      <span class="gov-item"><small>接入用户</small><b>${summary.users}</b></span>
+      <span class="gov-item"><small>有效令牌</small><b>${summary.active_tokens}</b></span>
+      <span class="gov-item"><small>活动端点</small><b>${summary.active_endpoints}</b></span>
+      <span class="gov-item ${summary.paused_policies ? "gov-warn" : ""}"><small>写暂停</small><b>${summary.paused_policies}</b></span>
+      <span class="gov-item ${summary.isolation_violations ? "gov-warn" : ""}"><small>隔离异常</small><b>${summary.isolation_violations}</b></span>
     </div>
     <div class="split">
       <section class="panel"><div class="panel-head"><h3>系统会话</h3><span>注册表快照，不代表实时在线</span></div><div class="system-list">${data.systems.map(system => `

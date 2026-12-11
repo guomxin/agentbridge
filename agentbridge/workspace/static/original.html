@@ -2,6 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="/assets/workspace_theme.js?v=__WORKSPACE_ASSET_VERSION__"></script>
   <title>查看日志原文 · AgentBridge</title>
   <link rel="stylesheet" href="/assets/original.css?v=__WORKSPACE_ASSET_VERSION__">
   <script src="/assets/original.js?v=__WORKSPACE_ASSET_VERSION__" defer></script>
@@ -11,7 +13,13 @@
     <span class="brand">
       <span class="brand-mark" aria-hidden="true"></span>Agent Workspace
     </span>
-    <a class="back-link" href="/"><span aria-hidden="true">←</span> 返回工作台</a>
+    <div class="topbar-actions">
+      <button type="button" class="theme-toggle topbar-theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
+        <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <a class="back-link" href="/"><span aria-hidden="true">←</span> 返回工作台</a>
+    </div>
   </header>
   <main>
     <header class="reading-heading">

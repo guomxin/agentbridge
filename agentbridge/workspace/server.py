@@ -55,7 +55,7 @@ WORKSPACE_STREAM_PEER_CHECK_SECONDS = 0.2
 def _workspace_asset_version() -> str:
     digest = hashlib.sha256()
     for name in (
-        "index.html", "workspace.css", "workspace.js",
+        "index.html", "workspace.css", "workspace.js", "workspace_theme.js",
         "original.html", "original.css", "original.js",
         "vendor/marked.umd.js", "vendor/purify.min.js",
     ):

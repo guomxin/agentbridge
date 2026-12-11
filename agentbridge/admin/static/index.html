@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
+  <script src="/assets/admin_theme.js"></script>
   <title>AgentBridge 管理控制台</title>
   <link rel="stylesheet" href="/assets/admin.css">
   <script type="module" src="/assets/admin.js"></script>
@@ -11,16 +12,24 @@
 <body>
   <main id="login-view" class="login-shell">
     <section class="login-brand" aria-label="AgentBridge">
+      <div class="login-badge"><span class="live-dot" aria-hidden="true"></span>CONTROL PLANE · ZERO-TRUST</div>
       <div class="login-lockup"><div class="brand-mark" aria-hidden="true"></div><p class="brand-kicker">AgentBridge</p></div>
       <h1>管理控制台</h1>
+      <p class="login-tagline">集中式身份边界、受控执行编排与可信交互审计中枢</p>
       <div class="login-planes" aria-hidden="true"><span></span><span></span><span></span></div>
       <dl class="brand-meta">
-        <div><dt>部署</dt><dd>内网中心</dd></div>
-        <div><dt>连接</dt><dd>HTTPS</dd></div>
-        <div><dt>认证</dt><dd>独立管理员账户</dd></div>
+        <div><dt>部署模式</dt><dd>内网中心</dd></div>
+        <div><dt>传输链路</dt><dd>TLS / HTTPS</dd></div>
+        <div><dt>认证体系</dt><dd>独立管理员账户</dd></div>
       </dl>
     </section>
     <section class="login-panel">
+      <button type="button" class="theme-toggle login-theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
+        <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <span class="theme-label-light">暗色模式</span>
+        <span class="theme-label-dark">白天办公</span>
+      </button>
       <form id="login-form" class="login-form">
         <div>
           <p class="eyebrow">管理员入口</p>
@@ -74,6 +83,10 @@
         </div>
         <div class="top-actions">
           <span id="freshness" class="freshness">尚未刷新</span>
+          <button type="button" class="icon-button theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <button id="refresh-button" class="icon-button" type="button" title="刷新当前页面" aria-label="刷新当前页面"><img class="ui-icon" src="/assets/icon-refresh-cw.svg" width="20" height="20" alt=""></button>
           <button id="account-button" class="account-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
             <span id="account-initial">A</span><span id="account-name">admin</span>
