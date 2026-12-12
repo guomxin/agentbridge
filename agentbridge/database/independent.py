@@ -336,7 +336,7 @@ class IndependentDatabase:
                 'queried_at': result['queried_at'], 'revision': text_revision(row['content']),
                 'paragraphs': [{'number': i, 'text': text} for i, text in enumerate(plain_text(row['content']).split('\n'), 1)]}
 
-    def execute(self, subject, capability, arguments, source_id=None, *, original=False, check_report_query=None):
+    def execute(self, subject, capability, arguments, source_id=None, *, original=False, check_report_query=None, read_task_id=None):
         if source_id is None:
             source_id = self.resolve_omitted_source(subject)
         try:
@@ -360,7 +360,11 @@ class IndependentDatabase:
                 result=self._execute(subject,capability,arguments,grant,source_id,original=True)
             else:
                 result=self._execute(subject,capability,arguments,grant,source_id)
-            self.grants.audit(subject,capability,'succeeded',{'source_id':source_id,**{k:result[k] for k in ('query_id','sql_sha256','truncated')}})
+            details = {'source_id':source_id, **{k:result[k] for k in ('query_id','sql_sha256','truncated')}}
+            if read_task_id:
+                from agentbridge.core.skill_observations import task_read_receipt
+                details.update(task_read_receipt(read_task_id, capability, source_id, arguments, result))
+            self.grants.audit(subject, capability, 'succeeded', details)
             return result
         except DatabaseRejected as exc:
             self.grants.audit(subject,capability,'rejected',{'source_id':source_id,'code':str(exc)})

@@ -87,3 +87,39 @@ def observed_usage(db, owner, *, limit=1000):
         elapsed = group.pop('elapsed_ms')
         group['mean_elapsed_ms'] = round(elapsed / group['timed_tasks']) if group['timed_tasks'] else None
     return {'loads': min(len(events), limit), 'truncated': len(events) > limit, 'groups': list(groups.values())}
+
+
+def read_scope_digest(task_id, source_id, user_id, start, end):
+    """Bind the owner filter to an opaque random task, without retaining the numeric ID."""
+    from hashlib import sha256
+    payload = json.dumps(["log-scope-v1", task_id, source_id, str(user_id), start, end], separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
+
+
+def task_read_receipt(task_id, capability, source_id, arguments, result):
+    """Store only a verifiable page receipt. No SQL arguments, evidence text or keyword."""
+    from hashlib import sha256
+    if not task_id or capability not in ("database.logs.query", "database.logs.content_analyze"):
+        return {}
+    page = page_receipt(capability, arguments, result)
+    if not page or result.get("source_id") != source_id or result.get("capability") != capability:
+        return {}
+    owner = arguments.get("user_id")
+    start, end = page.pop("start_date", None), page.pop("end_date_exclusive", None)
+    if not (owner and start and end and end > start):
+        return {}
+    # A subset matching a particular keyword, type or project is not evidence
+    # of a whole day's coverage. A second page is always partial in isolation.
+    presentation = {"page_size", "max_chars", "order", "evidence_format", "include_diagnostics"}
+    filters = set(arguments) - presentation - {"user_id", "start_date", "end_date_exclusive"}
+    if arguments.get("log_type") == "DAILY":
+        filters.discard("log_type")
+    consistent = all(isinstance(row, dict) and str(row.get("user_id")) == str(owner)
+                     and start <= str(row.get("log_date", ""))[:10] < end for row in result["rows"])
+    return {"readPage": {
+        **page,
+        "taskSha256": sha256(task_id.encode()).hexdigest(),
+        "scopeSha256": read_scope_digest(task_id, source_id, owner, start, end),
+        "matchedRows": consistent,
+        "narrowed": bool(filters),
+    }}

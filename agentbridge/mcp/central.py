@@ -4170,7 +4170,14 @@ def create_central_mcp_server(
                 result = await asyncio.to_thread(runtime.execute, identity['user_subject'], capability, arguments, source_id,
                                                  check_report_query=check_report_query)
             else:
-                result = await asyncio.to_thread(runtime.execute, identity['user_subject'], capability, arguments, source_id)
+                task = _request_task_id(ctx)
+                options = {}
+                if task and capability in {"database.logs.query", "database.logs.content_analyze"}:
+                    await _require_registered_host_call(ctx, service=service, identity=identity, task_id=task,
+                                                        require_coordinator_lease=True)
+                    options["read_task_id"] = task
+                result = await asyncio.to_thread(runtime.execute, identity['user_subject'], capability, arguments, source_id,
+                                                 **options)
         except DatabaseRejected as exc:
             return rejection_result(exc)
         _request_identity(identity_store)
