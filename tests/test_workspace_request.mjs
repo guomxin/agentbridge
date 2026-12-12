@@ -281,3 +281,28 @@ test("each tab pins host reads and event streams while explicit resources retain
   assert.deepEqual(requests, ["/api/current?view_instance=openclaw-default",
     "/api/chat/dispatches?active_only=true&view_instance=office", "/api/hosts/default"]);
 });
+
+test("chat binds one skill or explicit opt-out to the original message and safe retry, excluding display metadata", async () => {
+  const scope = createLifecycle().scope(), sent = [], failed = [];
+  const choice = {skill_id:"log-review",version:"1.0.1",profile:"review",source_id:"mine"};
+  const {fetchChatStreamResponse} = createWorkspaceRequests({document, fetch:async (path, options) => {
+    sent.push({path,body:JSON.parse(options.body)});
+    return new Response('event: chat\ndata: {"state":"error","text":"retry","safeToRetry":true}\n\n');
+  }});
+  const stream = createChatStream({state:{activeStreams:new Map()},getScope:()=>scope,fetchChatStreamResponse,
+    agentFailureMessage:v=>v,renderRunFailure:(...args)=>failed.push(args)});
+  for (const selection of [choice,{disabled:true}]) {
+    const message = "核对本周工作";
+    await assert.rejects(stream.consumeChatStream({message,idempotencyKey:"test",skillChoice:{...selection,display:"never send"}}),/retry/);
+    assert.deepEqual(sent.at(-1).body.skillChoice,selection);
+    assert.equal(sent.at(-1).body.message,message);
+    assert.equal(sent.at(-1).path,"/api/chat/send-stream");
+    assert.equal(failed.at(-1)[2],true);
+    assert.deepEqual(failed.at(-1).at(-1),{...selection,display:"never send"});
+  }
+  for (const other of [{skillTrial:{}},{hostSelection:{continuationTaskId:"existing"}}]) {
+    await assert.rejects(stream.consumeChatStream({message:"test",skillChoice:choice,...other}),/不能更换/);
+  }
+  assert.equal(sent.length,2);
+  scope.dispose();
+});

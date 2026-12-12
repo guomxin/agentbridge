@@ -5,6 +5,7 @@ import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifec
 import { createWorkspaceRequests } from "../agentbridge/workspace/static/workspace_request.mjs";
 import { createComposer } from "../agentbridge/workspace/static/workspace_forms.mjs";
 import { createSkillForms, skillPublicationCoverage, skillCandidateDiff, skillCandidateRemovals, skillCatalogModes } from "../agentbridge/workspace/static/workspace_skills.mjs";
+import { createSkillLibrary, createSkillPicker, skillDirectory } from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
 import { createSkillLeaveGuard } from "../agentbridge/workspace/static/workspace_skill_leave.mjs";
 
 test('catalog distinguishes an actionable source choice from a missing business permission', () => {
@@ -2201,4 +2202,100 @@ test('method editing counts Unicode characters rather than UTF-16 units',async()
   await over.editor.onsubmit(submitEvent(over.editor));
   assert.equal(over.calls.filter(c=>c.action==='save').length,0);
   assert.match(over.$('#draft-detail-error').textContent,/40,000/);over.view.dispose();
+});
+
+const catalogSample = {
+  source_names:{mine:"本人日志库", team:"团队日志库"},
+  items:[
+    {id:"log-review", name:"总结", version:"1.0.1", profiles:{review:{needs_source:true, sources:["mine","team"]}}},
+    {id:"custom", name:"整理", version:"1.0.2", profiles:{read:{available:true}, review:{needs_source:true, sources:["mine"]}}},
+    {id:"blocked", name:"停用", status:"disabled", profiles:{read:{available:true}}},
+  ],
+};
+
+test("skill directory searches examples and counts only successful loads still visible to this account", () => {
+  const events = [
+    {skill_id:"custom",status:"succeeded",created_at:"2026-12-12"},
+    {skill_id:"log-review",status:"succeeded",created_at:"2026-12-10"},
+    {skill_id:"log-review",status:"succeeded",created_at:"2026-12-09"},
+    ...["revoked", "blocked"].map(skill_id => ({skill_id,status:"succeeded",created_at:"2026-12-07"})),
+    {skill_id:"custom",status:"failed",created_at:"2026-12-05"},
+  ];
+  const ids = (query, filter) => skillDirectory(catalogSample.items, events, query, filter).map(row => row.item.id);
+  assert.deepEqual(ids("", "recent"), ["custom","log-review"]);
+  assert.deepEqual(ids("", "frequent"), ["log-review"]);
+  assert.deepEqual(ids("上周的工作日志"), ["log-review"]);
+  assert.deepEqual(skillDirectory(catalogSample.items, [], "", "recent"), []);
+});
+
+test("skill library starts with the catalog, loads authoring on demand and ignores an expired response", async () => {
+  const {document, $} = dom(), scope = createLifecycle().scope(), chosen = [];
+  const buttons = ["use","create","manage"].map(section => Object.assign(new Element(), {dataset:{section},classList:{toggle(){}}}));
+  $("#skill-sections").querySelectorAll = () => buttons;
+  let drafts = 0;
+  const gate = deferred();
+  const library = createSkillLibrary({document,$, state:{recentSkillEvents:[]}, api:async () => gate.promise,
+    getScope:()=>scope, loadSkillDrafts:() => drafts++, addSkillFeedback(){}, selectSkill:(item, catalog) => chosen.push(item.id)});
+  library.bind();
+  library.reset();
+  const request = library.load();
+  gate.resolve(catalogSample);
+  await request;
+  assert.equal($("#skill-list").children.length,3);
+  assert.equal(drafts,0);
+  $("#skill-list").children[0].children.find(node => node.textContent === "使用此助手").events.click();
+  assert.deepEqual(chosen,["log-review"]);
+  buttons[1].events.click();
+  buttons[2].events.click();
+  assert.equal(drafts,1);
+  assert.equal($("#skill-catalog").hidden,true);
+  assert.equal($("#skill-authoring").dataset.section,"manage");
+  const replaced = library.load();
+  scope.dispose();
+  library.reset();
+  await replaced;
+  assert.equal($("#skill-list").children.length,0);
+});
+
+test("one-turn choices retain the typed draft, discard stale sources and take precedence over shortcuts", async () => {
+  const {document, $} = dom(), scope = createLifecycle().scope();
+  const state = {composerAttachments:[]}, calls = [], input = $("#chat-form textarea[name='message']");
+  const picker = createSkillPicker({document,$,state,api:async()=>catalogSample,getScope:()=>scope,toast(){}});
+  picker.bind();
+  const composer = createComposer({document,$,state,skillPicker:picker,getScope:()=>scope,toast(){},
+    executeChatMessage:(...args)=>calls.push(args),queryOaPending:()=>assert.fail(),openToday:()=>assert.fail()});
+  const send = () => composer.sendChat({preventDefault(){},currentTarget:{elements:{message:input}}});
+  const change = (id,value) => {$(id).value = value; $(id).events.change();};
+  input.value = "查看OA待办";
+  picker.choose(catalogSample.items[0],catalogSample);
+  assert.equal(input.value,"查看OA待办");
+  assert.equal($("#composer-skill-source").children[1].textContent,"本人日志库");
+  change("#composer-skill-source","team");
+  await send();
+  assert.deepEqual(calls[0][7],{skill_id:"log-review",version:"1.0.1",profile:"review",source_id:"team"});
+  assert.equal(state.composerSkillChoice,null);
+  input.value = "今日清单";
+  await picker.expand();
+  change("#composer-skill","custom");
+  change("#composer-skill-mode","review");
+  change("#composer-skill-source","mine");
+  change("#composer-skill-mode","read");
+  assert.equal($("#composer-skill-source").hidden,true);
+  assert.deepEqual(state.composerSkillChoice,{skill_id:"custom",version:"1.0.2",profile:"read"});
+  change("#composer-skill","-");
+  await send();
+  assert.deepEqual(calls[1][7],{disabled:true});
+  input.value = "未发送的内容";
+  await picker.expand({skill_id:"custom",version:"1.0.1"});
+  await send();
+  assert.equal(calls.length,2);
+  assert.match($("#composer-skill-notice").textContent,/重新选择/);
+  $("#composer-skill-cancel").events.click();
+  assert.equal(input.value,"未发送的内容");
+  assert.equal(state.composerSkillChoice,null);
+  picker.choose(catalogSample.items[1],catalogSample);
+  composer.beginComposerTrial(trial);
+  assert.equal(state.composerSkillChoice,null);
+  assert.equal($("#composer-skill-picker").hidden,true);
+  scope.dispose();
 });

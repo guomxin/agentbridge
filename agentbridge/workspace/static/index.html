@@ -133,6 +133,16 @@
           <button id="chat-new-content" class="secondary chat-new-content" type="button" hidden>有新内容，查看最新</button>
           <form id="chat-form" class="composer">
             <div id="composer-drop-zone" class="composer-panel">
+              <div id="composer-skill-picker" class="composer-skill-picker">
+                <button type="button" id="composer-skill-open" aria-controls="composer-skill-options" aria-expanded="false" class="secondary">选择助手</button>
+                <div id="composer-skill-options" hidden>
+                  <select id="composer-skill" aria-label="本轮业务助手"></select>
+                  <select id="composer-skill-mode" aria-label="本轮助手模式" hidden></select>
+                  <select id="composer-skill-source" aria-label="本轮数据源" hidden></select>
+                  <button type="button" id="composer-skill-cancel" class="secondary">取消选择</button>
+                </div>
+                <span id="composer-skill-notice" role="status"></span>
+              </div>
               <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>
               <div id="composer-attachments" class="composer-attachments" aria-live="polite" hidden></div>
               <div class="composer-input-row">
@@ -290,8 +300,23 @@
         </section>
         <section id="view-skills" class="workspace-view" hidden>
           <header class="view-header"><div><h2>我的业务助手</h2><p>选择助手后描述需求，业务操作仍按你的权限执行。</p></div><button id="refresh-skills" type="button" class="secondary">刷新</button></header>
-          <div id="skill-authoring"></div>
-          <div id="skill-list"></div>
+          <div id="skill-sections" class="task-sections" role="group" aria-label="助手工作区">
+            <button type="button" class="secondary active" data-section="use" aria-pressed="true">使用助手</button>
+            <button type="button" class="secondary" data-section="create" aria-pressed="false">创建助手</button>
+            <button type="button" class="secondary" data-section="manage" aria-pressed="false">管理草稿</button>
+          </div>
+          <section id="skill-catalog" aria-label="助手目录">
+            <div class="skill-filters">
+              <input type="search" id="skill-search" aria-label="搜索助手" placeholder="搜索助手、用途或示例">
+              <select id="skill-order" aria-label="筛选助手">
+                <option value="all">全部助手</option>
+                <option value="recent">最近使用</option>
+                <option value="frequent">常用助手</option>
+              </select>
+            </div>
+            <div id="skill-list"></div>
+          </section>
+          <div id="skill-authoring" hidden></div>
         </section>
       </main>
       <div id="toast-region" class="toast-region" aria-live="polite"></div>

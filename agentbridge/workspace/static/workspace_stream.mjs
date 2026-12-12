@@ -2,7 +2,7 @@ import { cancellationError } from "./workspace_lifecycle.mjs";
 import { markWorkspaceTiming } from "./workspace_performance.mjs";
 
 export function createChatStream({ state, getScope, fetchChatStreamResponse, adoptLiveMessage, addLiveProgress, ensureLiveMessage, handleChatProgress, handleChatDelta, attachDispatchCancel, agentFailureMessage, renderRunFailure }) {
-  async function consumeChatStream({ message, idempotencyKey, attachments = [], skillTrial, hostSelection, onAccepted, onCanceled }) {
+  async function consumeChatStream({ message, idempotencyKey, attachments = [], skillTrial, skillChoice, hostSelection, onAccepted, onCanceled }) {
     const scope = getScope().child();
     const { controller } = scope.controller();
     const activeStream = {
@@ -10,6 +10,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
       requestMessage: message,
       requestAttachments: attachments,
       requestSkillTrial: skillTrial ? {...skillTrial} : undefined,
+      requestSkillChoice: skillChoice ? {...skillChoice} : undefined,
       runIds: new Set(),
       terminal: false,
       timelineCompleted: false,
@@ -34,6 +35,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         idempotencyKey,
         attachments,
         skillTrial: activeStream.requestSkillTrial,
+        skillChoice: activeStream.requestSkillChoice,
         hostSelection,
         activeStream,
       });
@@ -44,6 +46,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
           payload?.error?.message || payload?.error?.code || "请求失败",
         );
         error.code = payload?.error?.code;
+        error.status = response.status;
         throw error;
       }
       if (!response.body) {
@@ -140,7 +143,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
           terminalFailure.state,
         );
         renderRunFailure(runId, text, safeToRetry, message, attachments, activeStream.requestSkillTrial,
-          terminalFailure.skillTrial, onAccepted, onCanceled, terminalFailure.waitingTaskId);
+          terminalFailure.skillTrial, onAccepted, onCanceled, terminalFailure.waitingTaskId, activeStream.requestSkillChoice);
         const error = new Error(text);
         error.code =
           terminalFailure.state === "aborted"

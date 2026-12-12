@@ -1,4 +1,5 @@
 import { cancellationError, abortableDelay } from "./workspace_lifecycle.mjs";
+import { skillChoiceBinding } from "./workspace_skill_choice.mjs";
 import { skillTrialBinding } from "./workspace_skill_trial.mjs";
 
 const hostViews = new Set([
@@ -92,9 +93,13 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
     idempotencyKey,
     attachments,
     skillTrial,
+    skillChoice,
     activeStream,
     hostSelection,
   }) {
+    if (skillChoice && (skillTrial || hostSelection?.continuationTaskId)) {
+      throw new Error("试用和继续原任务时不能更换业务助手。");
+    }
     const request = {
       method: "POST",
       headers: {
@@ -109,6 +114,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
         idempotencyKey,
         ...hostSelection,
         ...(skillTrial ? {skillTrial: skillTrialBinding(skillTrial)} : {}),
+        ...(skillChoice ? {skillChoice: skillChoiceBinding(skillChoice)} : {}),
         attachments: attachments.map((item) => ({
           type: "image",
           mimeType: item.mimeType,

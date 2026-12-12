@@ -1585,6 +1585,34 @@ code {
   align-items: end;
 }
 
+.composer-skill-picker, #composer-skill-options, .skill-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.composer-skill-picker select, .composer-skill-picker button {
+  min-width: 0;
+  width: auto;
+  max-width: min(100%, 17rem);
+  min-height: 32px;
+  height: auto;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+#composer-skill-open {
+  color: var(--accent-dark);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+#composer-skill-notice {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#composer-skill-notice:empty { display: none; }
+
 .composer-skill-trial {
   padding: 12px;
   border: 1px solid var(--line);
@@ -2576,6 +2604,30 @@ td {
 
 /* Authoring and endpoint collections scroll inside the application frame. */
 #view-skills, #view-endpoints { overflow-y: auto; }
+#skill-catalog, #skill-authoring { flex: 0 0 auto; }
+#skill-sections { max-width: 100%; flex-wrap: wrap; }
+#skill-sections button { padding-inline: 12px; }
+.skill-filters { max-width: 46rem; margin: 4px 0 18px; }
+.skill-filters input { flex: 1 1 14rem; min-width: 0; }
+.skill-filters select { flex: 0 1 10rem; }
+#skill-authoring[data-section="create"] .skill-manage,
+#skill-authoring[data-section="manage"] .skill-create { display: none; }
+.skill-example {
+  display: block;
+  width: 100%;
+  padding: 10px 12px;
+  margin-top: 14px;
+  color: var(--accent-dark);
+  background: var(--accent-soft);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  line-height: 1.55;
+  font-size: 14px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.skill-example:hover { border-color: var(--accent-border); }
 #skill-authoring, #skill-list { min-width: 0; overflow-wrap: anywhere; }
 #skill-authoring, .skill-card { font-size: 14px; }
 #skill-authoring h3, .skill-card h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; color: var(--ink-strong); }

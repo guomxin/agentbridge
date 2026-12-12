@@ -4,7 +4,7 @@ import { skillReportHtml, skillProgressHtml, skillOriginHtml, comparisonText, sk
 import { createSkillConfigurationEditor, configurationProposal } from "./workspace_skill_editor.mjs";
 
 const profileLabels = {preview: "草稿预览", fill: "准备填单", review: "总结与复核", track: "进展追踪", search: "案例检索", single: "单项办理", batch: "批量办理", use: "使用"};
-const profileLabel = profile => Object.hasOwn(profileLabels, profile) ? profileLabels[profile] : profile;
+export const profileLabel = profile => Object.hasOwn(profileLabels, profile) ? profileLabels[profile] : profile;
 
 async function readDraftImport(file) {
   if (file.size > 1024 * 1024) throw new Error('文件不能超过 1 MiB。');
@@ -31,7 +31,7 @@ export function skillCatalogModes(profiles) {
     const missing = state.missing || [];
     const usable = !missing.length && Boolean(state.available || state.needs_source);
     const note = missing.length ? `当前不可用（${missing.join('；')}）` : state.needs_source ? '使用时需选择数据源' : usable ? '' : '当前不可用';
-    return {usable, text: [profileLabel(id), state.description, note].filter(Boolean).join(' · '),
+    return {id, usable, text: [profileLabel(id), state.description, note].filter(Boolean).join(' · '),
       show: Boolean(state.description || note)};
   });
 }
@@ -125,7 +125,7 @@ export function skillCandidateRemovals(changes) {
   return removed;
 }
 
-export function createSkillForms({ document, state, $, api: request, startTrial, getScope, FormData: FormDataType = globalThis.FormData, eventTarget = globalThis, confirm }) {
+export function createSkillForms({ document, state, $, api: request, startTrial, showManager, getScope, FormData: FormDataType = globalThis.FormData, eventTarget = globalThis, confirm }) {
   const leaveGuard = createSkillLeaveGuard({document, eventTarget, confirm});
   let updateGeneration = null, updateEvaluation = null, draftListPage = null;
   const adoptionsByView = new WeakMap();
@@ -189,13 +189,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     root.innerHTML = '<p role="status">正在加载草稿。</p>';
     try {
       const data=await api("/api/skill-drafts?state=active");scope.assertCurrent();
-      root.innerHTML=`<section class="draft-library"><header class="draft-library-heading"><div><h3>我的草稿</h3><p>从需求或当前对话提炼方法，先试用，再提交管理控制台审批。草稿仅自己可见。</p></div>
+      root.innerHTML=`<section class="draft-library"><header class="draft-library-heading skill-create"><div><h3>创建私有草稿</h3><p>从需求或当前对话提炼方法，先试用，再提交管理控制台审批。草稿仅自己可见。</p></div>
         <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">总结当前对话</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
-        <label class="draft-auto"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
+        <label class="draft-auto skill-create"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
         <div id="skill-workbench-home"></div><p id="draft-error" role="status"></p><div id="skill-candidate-preview"></div>
-        <div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
-        <div id="draft-list"></div><button id="draft-more" class="secondary" type="button" hidden>加载更多草稿</button><p id="draft-page-status" role="status"></p>
-        </section><div id="draft-detail"></div><h3>可用助手</h3>`;
+        <div class="skill-manage"><h3>我的草稿</h3><div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
+        <div id="draft-list"></div><button id="draft-more" class="secondary" type="button" hidden>加载更多草稿</button><p id="draft-page-status" role="status"></p></div>
+        </section><div id="draft-detail" class="skill-manage"></div>`;
       $("#draft-generate").onclick=()=>{$("#skill-generate-form").hidden=false;$("#skill-generate-material").focus();};
       renderSkillWorkbenchHome(data);
       $("#draft-auto").onchange=async e=>{try { const result = await navigateAfterAction(scope, async permit => {await draftAction("preferences",{value:{auto_draft:e.target.checked},expected_revision:data.preferences.revision}); await loadSkillDrafts(permit);}); if (result === false) e.target.checked=!e.target.checked; } catch(err){if(!scope.current()||isCancellation(err))return;$("#draft-error").textContent=err.message;e.target.checked=!e.target.checked;} };
@@ -210,6 +210,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
               else if(value.format==="agentbridge.skill-draft.v1")await draftAction("save",{proposal:value.proposal,request_key:crypto.randomUUID(),provenance:{kind:"import"}});
               else throw new Error("不支持的草稿格式");
               await loadSkillDrafts(permit);
+              if (parent.current()) showManager?.();
             });
           } catch(err){if(scope.current()&&!isCancellation(err))$("#draft-error").textContent=err.message;}
         };input.click();
@@ -260,6 +261,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
   async function showSkillDraft(id, permit, carriedEvaluation = null) {
     const view = getScope();
     if (!await leaveGuard.request(permit) || !view.current()) return false;
+    showManager?.();
     const scope = view.replace("skill-draft-detail");
     const api = scopedApi(scope);
     const draftAction = draftActions(scope);
@@ -474,9 +476,9 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const draftAction = draftActions(scope);
     const root=$('#skill-workbench-home');
     const autoEnabled=data.scopes?.items.some(x=>x.scope===data.scope&&x.enabled);
-    root.innerHTML=`<label class="draft-auto"><input id="skill-auto-scope" type="checkbox" ${autoEnabled?'checked':''}>允许从此工作台的新交互后台提炼（还需开启上方总开关）</label>
-      <form id="skill-generate-form" class="draft-editor" hidden><label>想生成什么助手？<textarea id="skill-generate-material" required maxlength="16000" placeholder="做个周报助手，只整理我给的文字。"></textarea></label><button>后台生成草稿</button><p>可填写需求或粘贴选定过程。方法保存为私有草稿；偏好和事实单独提示。</p></form>
-      <form id="skill-conversation" class="draft-editor" hidden><fieldset><legend>选择用于生成助手的对话回合</legend><div id="skill-turns"></div></fieldset><button type="button" id="skill-turns-more" class="secondary" hidden>更早的回合</button><button id="skill-turns-submit" disabled>从选定回合生成草稿</button></form>
+    root.innerHTML=`<label class="draft-auto skill-create"><input id="skill-auto-scope" type="checkbox" ${autoEnabled?'checked':''}>允许从此工作台的新交互后台提炼（还需开启上方总开关）</label>
+      <form id="skill-generate-form" class="draft-editor skill-create" hidden><label>想生成什么助手？<textarea id="skill-generate-material" required maxlength="16000" placeholder="做个周报助手，只整理我给的文字。"></textarea></label><button>后台生成草稿</button><p>可填写需求或粘贴选定过程。方法保存为私有草稿；偏好和事实单独提示。</p></form>
+      <form id="skill-conversation" class="draft-editor skill-create" hidden><fieldset><legend>选择用于生成助手的对话回合</legend><div id="skill-turns"></div></fieldset><button type="button" id="skill-turns-more" class="secondary" hidden>更早的回合</button><button id="skill-turns-submit" disabled>从选定回合生成草稿</button></form>
       <details id="skill-background-jobs"><summary>后台生成与评测</summary><button id="skill-refresh-jobs" type="button" class="secondary">刷新任务</button><div id="skill-jobs"></div></details>`;
     const fail=e=>{if (scope.current() && !isCancellation(e)) $('#draft-error').textContent=e.message;};
     $('#skill-auto-scope').onchange=async e=>{try{await draftAction('scopes',{scope:data.scope,enabled:e.target.checked});}catch(err){if(!scope.current()||isCancellation(err))return;e.target.checked=!e.target.checked;fail(err);}};
@@ -497,7 +499,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const update=async items=>{
         if(!scope.current()||updateGeneration!==update)return;
         const job=items.find(item=>item.job_id===receipt.job_id);if(!job)return;
-        const completed=job.result?.draft_id?'草稿已生成，可在下方草稿列表或后台任务中查看。':'提炼已完成，请在后台任务中查看结果。';
+        const completed=job.result?.draft_id?'草稿已生成，可在“管理草稿”或后台任务中查看。':'提炼已完成，请在后台任务中查看结果。';
         if(job.state!==previousState){
           const message={queued:'已加入后台生成队列，可继续其他工作。',running:'正在后台生成草稿，可继续其他工作。',succeeded:completed,failed:`生成失败：${job.error||'请在后台任务中查看详情。'}`,canceled:'本次生成已取消。'}[job.state];
           if(message)$('#draft-error').textContent=message;

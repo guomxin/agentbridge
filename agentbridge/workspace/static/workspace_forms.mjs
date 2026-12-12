@@ -22,7 +22,7 @@ function supportsPendingQuery(choices) {
     (host.host_type === "openclaw" && host.instance_id === "openclaw-default"));
 }
 
-export function createComposer({ document, state, $, toast, getScope, executeChatMessage, queryOaPending, openToday, FileReader = globalThis.FileReader, crypto = globalThis.crypto }) {
+export function createComposer({ document, state, $, toast, getScope, executeChatMessage, queryOaPending, openToday, skillPicker, FileReader = globalThis.FileReader, crypto = globalThis.crypto }) {
   let attachmentGeneration = 0;
   let trialScope = null;
   let quickQueryScope = null;
@@ -67,6 +67,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   function renderComposerTrial() {
     const trial = state.composerSkillTrial;
     const card = $("#composer-skill-trial");
+    if (skillPicker) $("#composer-skill-picker").hidden = Boolean(trial);
     card.replaceChildren();
     card.hidden = !trial;
     const input = $("#chat-form textarea[name='message']");
@@ -101,6 +102,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       trialScope = scope;
       scope.defer(() => { if (trialScope === scope) { trialScope = null; clearComposerTrial(); } });
     }
+    skillPicker?.clear();
     state.composerSkillTrial = {...skillTrialBinding(trial), name: trial.name};
     clearComposerAttachments();
     renderComposerTrial();
@@ -312,6 +314,17 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         clearComposerTrial(trial);
         if (textarea.value.trim() === message) textarea.value = "";
       }, () => clearComposerTrial(trial));
+      return;
+    }
+    // A deliberate choice (including opting out) belongs to this exact message.
+    // Local shortcuts would consume it without ever validating that choice.
+    if (state.composerSkillChoice) {
+      if (!skillPicker.ready()) return;
+      const choice = {...state.composerSkillChoice};
+      skillPicker.clear();
+      textarea.value = "";
+      clearComposerAttachments();
+      await executeChatMessage(message, form, attachments, undefined, undefined, undefined, undefined, choice);
       return;
     }
     const intent = openToday && !attachments.length && dayIntent(message);

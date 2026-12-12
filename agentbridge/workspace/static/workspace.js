@@ -8,7 +8,8 @@ import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
 import { createChatStream } from "./workspace_stream.mjs";
 import { createComposer } from "./workspace_forms.mjs";
-import { createSkillForms, skillCatalogModes } from "./workspace_skills.mjs";
+import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.mjs";
+import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
 import { renderSkillTrialStatus } from "./workspace_skill_trial.mjs";
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming, clearWorkspaceTimings } from "./workspace_performance.mjs";
@@ -72,6 +73,7 @@ const state = {
   toasts: new Map(),
   composerAttachments: [],
   composerSkillTrial: null,
+  composerSkillChoice: null,
 };
 
 let historyControls = null;
@@ -163,12 +165,16 @@ async function openToday(compare) {
   await todayPanel.activate(compare);
   if (compare && current.current() && state.taskPanel === "today") $("#compare-title").scrollIntoView({block:"start"});
 }
+const skillPicker = createSkillPicker({ document, $, state, api, getScope: () => sessionScope, toast });
 const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   handleComposerDrop, addComposerFiles, clearComposerAttachments, renderComposerAttachments, beginComposerTrial, clearComposerTrial, renderComposerTrial, sendChat } = createComposer({
-  document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending, openToday,
+  document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending, openToday, skillPicker,
 });
 const { loadSkillDrafts, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
-  document, state, $, api, startTrial, getScope: () => viewScope,
+  document, state, $, api, startTrial, getScope: () => viewScope, showManager: () => skillLibrary.showManager(),
+});
+const skillLibrary = createSkillLibrary({
+  document, $, state, api, getScope: () => viewScope, loadSkillDrafts, addSkillFeedback, selectSkill, emptyState,
 });
 const projectionOrder = createProjectionOrder({ onOverflow: () => scheduleChatRefresh(100, 1) });
 const projectionQueue = createProjectionQueue({
@@ -240,6 +246,8 @@ function resetWorkspaceState() {
   }
   state.tasks = [];
   state.recentSkillEvents = [];
+  skillPicker.clear();
+  skillLibrary.reset();
   state.skillHistoryRead = null;
   state.selectedTaskId = null;
   state.taskDetailRequest += 1;
@@ -337,7 +345,8 @@ function bindActions() {
   }
   taskSearch.bind();
   $("#refresh-endpoints").addEventListener("click", loadEndpoints);
-  $("#refresh-skills").addEventListener("click", loadSkills);
+  skillPicker.bind();
+  skillLibrary.bind();
   $$(".nav-item").forEach((button) => {
     button.addEventListener("click", () => switchView(button.dataset.view));
   });
@@ -539,17 +548,19 @@ async function changeDefaultHost() {
   }
 }
 
-async function reloadHostWorkspace({message, attachments, skillTrial} = {}) {
+async function reloadHostWorkspace({message, attachments, skillTrial, skillChoice} = {}) {
   const input = $("#chat-form textarea[name='message']");
   const draft = input.value || message || "";
   const images = attachments ?? [...state.composerAttachments];
   const trial = skillTrial ?? state.composerSkillTrial;
+  const choice = skillChoice ?? state.composerSkillChoice;
   const account = state.account;
   const reload = enterWorkspace(account);
   const scope = sessionScope;
   // enterWorkspace clears the preceding view synchronously. Restore the draft
   // before waiting for history so later edits cannot be overwritten.
   if (trial) beginComposerTrial(trial);
+  else if (choice) void skillPicker.expand(choice);
   state.composerAttachments = images;
   renderComposerAttachments();
   input.value = draft;
@@ -637,7 +648,10 @@ async function switchView(view, permit, {skipPanel = false} = {}) {
     if (!skipPanel) activateTaskPanel(state.taskPanel);
   }
   if (view === "endpoints") loadEndpoints();
-  if (view === "skills") loadSkills();
+  if (view === "skills") {
+    skillLibrary.reset();
+    skillLibrary.load();
+  }
   return true;
 }
 
@@ -683,49 +697,19 @@ async function startTrial(trial, permit) {
   return true;
 }
 
-async function loadSkills() {
-  const parent = viewScope;
-  if (await loadSkillDrafts() === false || !parent.current()) return;
-  const scope = viewScope.replace("skills-list");
-  const api = scopedApi(scope);
-  if (!scope.current()) return;
-  const container = $("#skill-list");
-  container.replaceChildren();
-  try {
-    const result = await api("/api/skills");
-    scope.assertCurrent();
-    if (!result.items.length) container.append(emptyState("尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"));
-    for (const item of result.items) {
-      const card = document.createElement("article");
-      card.className = "skill-card";
-      const title = document.createElement("h3"); title.textContent = item.name;
-      const text = document.createElement("p"); text.textContent = item.description;
-      const note = document.createElement("p");
-      const modes = skillCatalogModes(item.profiles);
-      const eligible = modes.some(mode => mode.usable);
-      note.textContent = item.status === "disabled" ? "已停用" : !eligible ? "当前不可用" : item.status === "trial" ? "试用 · 结果请结合来源核对" : "可用";
-      card.append(title, text, note);
-      if (modes.length > 1 || modes.some(mode => mode.show)) {
-        const list = document.createElement("ul");
-        for (const mode of modes) {
-          const line = document.createElement("li"); line.textContent = mode.text;
-          list.append(line);
-        }
-        card.append(list);
-      }
-      const button = document.createElement("button"); button.type = "button"; button.className = "secondary"; button.textContent = "使用此助手";
-      button.disabled = item.status === "disabled" || !eligible;
-      button.addEventListener("click", async () => {
-        if (await switchView("chat") === false) return;
-        clearComposerTrial();
-        const input = $("#chat-form textarea[name='message']");
-        input.value = `请使用“${item.name}”（${item.id}）助手，`;
-        input.focus();
-      });
-      card.append(button); addSkillFeedback(card,item); container.append(card);
-    }
-  } catch (error) {
-    if (isCancellation(error)) return; if (isCancellation(error)) return; container.textContent = "业务助手暂时无法加载，请稍后刷新。"; }
+async function selectSkill(item, catalog, example) {
+  const scope = sessionScope;
+  const input = $("#chat-form textarea[name='message']");
+  if (input.disabled || state.hostChanging) {
+    toast("当前消息仍在处理，请稍后选择助手。", true);
+    return;
+  }
+  if (await switchView("chat") === false || !scope.current()) return;
+  clearComposerTrial();
+  skillPicker.choose(item, catalog);
+  if (example && !input.value.trim()) input.value = example;
+  else if (example) toast("已选择助手，保留了输入框中的原文。");
+  input.focus();
 }
 
 async function loadGatewayStatus() {
@@ -852,6 +836,14 @@ function messageElement(message) {
   item.append(text);
   appendMessageImages({document, container:item, images:message.images, formatTime,
     onOpen:openImageViewer, scope:sessionScope});
+  if (message.role === "user" && message.skillChoice) {
+    const choice = message.skillChoice;
+    const note = document.createElement("small");
+    note.className = "message-meta";
+    note.textContent = choice.disabled ? "本轮不用助手" :
+      ["本轮指定助手", choice.skill_id, choice.version, profileLabel(choice.profile), choice.source_id].filter(Boolean).join(" · ");
+    item.append(note);
+  }
   if (message.timestamp || message.sourceLabel) {
     const time = document.createElement("time");
     time.className = "message-meta";
@@ -1193,6 +1185,7 @@ async function executeChatMessage(
   onAccepted,
   onCanceled,
   continuationTaskId,
+  skillChoice,
 ) {
   const scope = sessionScope;
   const api = scopedApi(scope);
@@ -1203,6 +1196,7 @@ async function executeChatMessage(
     role: "user",
     text: message,
     images: attachments,
+    skillChoice,
   });
   setTimelineNode(local, {
     key: `local:${idempotencyKey}`,
@@ -1227,18 +1221,25 @@ async function executeChatMessage(
     if (!continuationTaskId && (!choices?.default_instance_id || choices.default_unavailable)) throw new Error("请先选择可用的默认宿主。");
     const hostSelection = continuationTaskId ? {continuationTaskId}
       : {instanceId:choices.default_instance_id, expectedRevision:choices.revision};
-    await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, hostSelection, onAccepted, onCanceled });
+    await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });
     scope.assertCurrent();
     scheduleChatRefresh(500, 1);
   } catch (error) {
     if (isCancellation(error)) return;
     if (error.code === "HOST_REVISION_CONFLICT") {
-      if (await reloadHostWorkspace({message, attachments, skillTrial}))
+      if (await reloadHostWorkspace({message, attachments, skillTrial, skillChoice}))
         toast(friendlyError(error), true, "host-default");
       return;
     }
     if (!error.rendered) {
-      const text = friendlyError(error);
+      if (skillChoice && error.status >= 400 && error.status < 500 && !form.elements.message.value) {
+        form.elements.message.value = message;
+        state.composerAttachments = attachments;
+        renderComposerAttachments();
+        void skillPicker.expand(skillChoice);
+      }
+      const text = skillChoice && error.code === "INVALID_REQUEST"
+        ? "请核对助手版本、模式、来源和输入内容，再重新发送。" : friendlyError(error);
       renderRunFailure(
         error.runId || idempotencyKey,
         text,
@@ -1249,6 +1250,8 @@ async function executeChatMessage(
         undefined,
         onAccepted,
         onCanceled,
+        undefined,
+        skillChoice,
       );
       toast(text, true, error.code || "chat-failed");
     }
@@ -1288,6 +1291,7 @@ function reconcileOriginChatMessage(entry, render = true) {
         role: "user",
         text: entry.text,
         images,
+        skillChoice: entry.payload?.skillChoice,
         timestamp: entry.created_at,
         sourceLabel: entry.source?.host?.display_name,
       });
@@ -1335,6 +1339,7 @@ function reconcileOriginChatMessage(entry, render = true) {
           activeStream.onAccepted,
           activeStream.onCanceled,
           dispatchMeta?.waitingTaskId,
+          activeStream.requestSkillChoice,
         );
       } else {
         activeStream.onAccepted?.();
@@ -1456,6 +1461,7 @@ function renderRunFailure(
   onAccepted,
   onCanceled,
   waitingTaskId,
+  requestSkillChoice,
 ) {
   const live = ensureLiveMessage(runId);
   live.item.classList.add("failed");
@@ -1479,6 +1485,8 @@ function renderRunFailure(
         requestSkillTrial,
         onAccepted,
         onCanceled,
+        undefined,
+        requestSkillChoice,
       );
     });
     live.actions.append(retry);
@@ -1912,7 +1920,7 @@ async function checkClientVersion() {
     const result = await api("/api/client-version");
     scope.assertCurrent();
     const runActive = state.activeStreams.size > 0;
-    if (result.version && result.version !== CLIENT_VERSION && !runActive && canAutoReloadSkillEditor()) {
+    if (result.version && result.version !== CLIENT_VERSION && !runActive && !state.composerSkillChoice && canAutoReloadSkillEditor()) {
       location.reload();
     }
   } catch {
@@ -1970,7 +1978,7 @@ function openTimelineStream() {
 }
 
 function setBusy(form, busy) {
-  [...form.querySelectorAll("button, input, textarea")].forEach((element) => {
+  [...form.querySelectorAll("button, input, textarea, select")].forEach((element) => {
     element.disabled = busy;
   });
 }
