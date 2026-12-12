@@ -923,6 +923,7 @@ function ingestTimelineEntry(entry, render = true, advanceCursor = true) {
       }
       state.syncedMessages.set(entry.entry_id, item);
     }
+    if (entry.role === "user" && (entry.workLogRecovery || item.workLogRecovery)) renderWorkLogRecovery(item, entry.workLogRecovery);
     item.dataset.messageKey = String(entry.message_key || "");
     setTimelineNode(item, {
       key: `timeline:${entry.entry_id}`,
@@ -1271,6 +1272,7 @@ function reconcileOriginChatMessage(entry, render = true) {
       });
       state.syncedMessages.set(entry.entry_id, item);
     }
+    if (entry.workLogRecovery || item.workLogRecovery) renderWorkLogRecovery(item, entry.workLogRecovery);
     item.dataset.messageKey = messageKey;
     setTimelineNode(item, {
       key: `timeline:${entry.entry_id}`,
@@ -1400,6 +1402,25 @@ function appendWaitingTaskButton(container, taskId) {
     if (await switchView("tasks") !== false) await loadTaskDetail(taskId, {fromWaiting: true});
   });
   container.append(button);
+}
+
+function renderWorkLogRecovery(item, recovery) {
+  item.workLogRecovery?.remove();
+  delete item.workLogRecovery;
+  const label = {
+    waiting: "当天的工作日志仍在等你核对。",
+    ambiguous: "当天有多个工作日志任务，请在任务列表中核对。",
+    changed: "原填写卡已关闭或内容有变动，请在任务列表中核对最新状态。",
+    expired: "原填写卡已过期，请在任务列表中核对。",
+    unknown: "原提交结果未知，请先核对业务记录，避免重复提交。",
+    unavailable: "无法确认原填写卡的权限或状态，请在任务列表中核对。",
+  }[recovery?.state];
+  if (typeof label !== "string") return;
+  const note = document.createElement("div");
+  note.textContent = label;
+  if (recovery.state === "waiting") appendWaitingTaskButton(note, recovery.taskId);
+  item.append(note);
+  item.workLogRecovery = note;
 }
 
 function renderRunFailure(

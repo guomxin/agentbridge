@@ -60,14 +60,17 @@ test("a timed-out reply opens only the original task from the stream or restored
 });
 
 function fixture() {
+  const document = createDocument(), opened = [];
   const state = {historyMessages: new Map(), syncedMessages: new Map(), localMessages: new Map()};
   let history = [];
   const scope = {assertCurrent() {}, current: () => true};
   const bindings = {
-    state, parseTimestampMilliseconds, textHash, historyMessageKey,
+    state, document, parseTimestampMilliseconds, textHash, historyMessageKey,
+    switchView: async view => assert.equal(view, "tasks"), loadTaskDetail: async id => opened.push(id),
     sessionScope: {replace: () => scope},
     scopedApi: () => async () => ({messages: history}),
-    messageElement: message => ({dataset: {messageRole: message.role, messageTextHash: textHash(message.text)}}),
+    messageElement: message => Object.assign(document.createElement("article"),
+      {dataset: {messageRole: message.role, messageTextHash: textHash(message.text)}}),
     timelineEntryImages: () => [], renderChatTimeline() {},
     markWorkspaceTiming() {}, scrollChat() {}, scheduleTaskSync() {},
     hydrateSkillCards: async () => {}, isCancellation: () => false, readingScroll:null,
@@ -79,7 +82,7 @@ function fixture() {
     handler("reconcileOriginChatMessage", "timelineEntryImages"),
     handler("removeMatchingHistoryMessage", "renderRunFailure")].join("\n");
   const functions = new Function(...Object.keys(bindings), `${code}\nreturn {loadLegacyHistory,reconcileOriginChatMessage,ingestTimelineEntry};`)(...Object.values(bindings));
-  return {state, receive: functions.reconcileOriginChatMessage, ingest: functions.ingestTimelineEntry,
+  return {state, opened, receive: functions.reconcileOriginChatMessage, ingest: functions.ingestTimelineEntry,
     async load(messages) {
       history = messages;
       state.legacyHistoryLoaded = false;
@@ -141,4 +144,27 @@ test("ordinary Gateway receipts still suppress their own later legacy copy along
   await f.load([oldMessage]);
   assert.equal(f.state.historyMessages.size, 0);
   assert.equal(f.state.syncedMessages.size, 2);
+});
+
+test("verified work log recovery on Workspace or synced private chat only opens the original task", async () => {
+  for (const web of [true, false]) {
+    const f = fixture(), taskId = "01234567-89ab-cdef-abcd-0123456789ab";
+    const entry = {...gatewayEntry(), entry_type:"chat_message", text:"找回2026-08-30的工作日志填写卡",
+      source:{is_origin:web, client_type:web ? "web" : "telegram"}, referenceable:!web,
+      workLogRecovery:{state:"waiting", taskId}};
+    f.ingest(entry);
+    f.ingest(entry);
+    const item = f.state.syncedMessages.get(entry.entry_id);
+    assert.equal(item.children.length, web ? 1 : 2);
+    const [button] = item.workLogRecovery.children;
+    assert.equal(button.textContent, "查看原任务");
+    await button.events.click();
+    assert.deepEqual(f.opened, [taskId]);
+    for (const state of ["expired", "unknown", "ambiguous", "changed", "unavailable"]) {
+      f.ingest({...entry, workLogRecovery:{state, taskId}});
+      assert.equal(item.workLogRecovery.children.length, 0);
+    }
+    f.ingest({...entry, workLogRecovery:undefined, payload:{workLogRecovery:entry.workLogRecovery}});
+    assert.equal(item.children.length, web ? 0 : 1);
+  }
 });

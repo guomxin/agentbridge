@@ -491,6 +491,15 @@ class WorkspaceApplication:
                 continue
             try:
                 binding = self.store.task_host(account, task_id)
+                if plan and any(step.get("capability_name") == "taihua.work_log.create.prepare"
+                                and step.get("interaction_id") == card["interactionId"] for step in plan["steps"]):
+                    # A task ID from history is never a grant to issue a fresh presentation.
+                    from agentbridge.core.task_plan_validation import PlanValidationError
+                    try:
+                        self.service.validate_task_plan_execution(plan)
+                    except PlanValidationError:
+                        interactions.append(card)
+                        continue
                 presented = self.service.present_interaction(
                     user_subject=account["user_subject"],
                     agent_host=binding["host_type"],
@@ -1256,6 +1265,7 @@ class WorkspaceApplication:
 
     def _project_timeline_entries(self, account: dict, entries: list[dict]) -> list[dict]:
         from agentbridge.core.telegram_media_receipts import failure_attachment
+        from agentbridge.workspace import work_log_recovery
         endpoints = {
             endpoint["endpoint_id"]: endpoint
             for endpoint in self.service.tasks.list_endpoints(
@@ -1329,6 +1339,11 @@ class WorkspaceApplication:
                 public["source"]["host"] = hosts[entry["source_endpoint_id"]]
             if public["entry_id"] in reference_ids and str(entry.get("created_at") or "") >= cutoff_24h:
                 public["referenceable"] = True
+            if str(entry.get("created_at") or "") >= cutoff_24h:
+                recovery = work_log_recovery.project(self, account, entry, source,
+                                                     referenceable=public.get("referenceable") is True)
+                if recovery:
+                    public["workLogRecovery"] = recovery
             projected.append(public)
         return projected
 

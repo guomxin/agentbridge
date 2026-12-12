@@ -169,6 +169,120 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         self.assertEqual(first["sample_count"], 1)
         self.assertNotIn(self.task_id, str(report))
 
+    repeat_request = "把我在 2026 年 8 月 30 日的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。"
+
+    def workspace_log(self, *, telegram=False):
+        from agentbridge.workspace.application import WorkspaceApplication
+        from tests.test_workspace import FakeGateway, _create_account
+
+        account = _create_account(self.service, user_subject="user-a", username="alice", endpoint_key="telegram:*:alice")
+        app = WorkspaceApplication(service=self.service, gateway=FakeGateway())
+        self.addCleanup(app.close)
+        if telegram:
+            from tests.test_workspace_query_projection import register
+            token = self.origin["token_id"]
+            register(self.service, "user-a", "openclaw", "openclaw-gateway", token)
+            endpoint, _ = self.service.tasks.ensure_endpoint(user_subject="user-a", token_id=token, agent_host="openclaw",
+                endpoint_key="telegram:default:501", client_type="telegram", external_subject="501", account_id="default",
+                conversation_ref="agent:main:telegram:direct:501", route={"channel":"telegram","to":"501","accountId":"default"},
+                capabilities=["timeline_message","trusted_interaction"])
+        else:
+            endpoint = {"endpoint_id": account["endpoint_id"], "conversation_ref": account["openclaw_session_key"]}
+
+        def prepare(key):
+            task, _ = self.service.tasks.ensure_task(user_subject="user-a", agent_host="openclaw",
+                origin_endpoint_id=endpoint["endpoint_id"], host_task_key=key,
+                active_conversation_ref=endpoint["conversation_ref"], title="合成组合任务")
+            with patch.object(self, "new_task", return_value=task["task_id"]):
+                self.start()
+        prepare("original")
+        return account, app, endpoint, prepare
+
+    def test_workspace_recovers_only_one_original_work_log(self):
+        account, app, _, prepare = self.workspace_log()
+        with patch.object(app, "_ensure_dispatch_worker"):
+            for _ in range(2):
+                events = list(app.send_chat_stream(account, message=self.repeat_request, idempotency_key="repeat"))
+                self.assertEqual(events[-1]["state"], "final")
+                self.assertNotIn(self.task_id, str(events))
+        self.assertIsNone(app.store.claim_next_host_dispatch(account_id=account["account_id"], claim_owner="fixture"))
+
+        def recovery():
+            question, answer = app.list_timeline(account, entry_type="chat_message")
+            self.assertNotIn("workLogRecovery", answer)
+            return question.get("workLogRecovery")
+
+        self.assertEqual(recovery(), {"state":"waiting", "taskId":self.task_id})
+        self.assertEqual(self.read_calls, 2)
+        self.assertIsNone(self.write.created_payload)
+        with self.service.tasks._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM business_drafts").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM write_authorizations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM task_plans").fetchone()[0], 1)
+        with patch.object(self.service.field_submissions, "clock", return_value=datetime.now(timezone.utc)+timedelta(days=1)):
+            self.assertEqual(recovery(), {"state":"expired"})
+        with patch.object(app.store, "_view_instance_id", return_value="other-instance"):
+            self.assertEqual(app.list_timeline(account, entry_type="chat_message"), [])
+        self.fields()
+        self.assertEqual(recovery(), {"state":"changed"})
+        self.assertEqual(self.resume(self.waiting)["status"], "requires_user_action")
+        self.assertEqual(recovery(), {"state":"changed"})
+        self.assertIsNone(self.write.created_payload)
+        prepare("second")
+        with patch.object(app, "_ensure_dispatch_worker"):
+            app.send_chat_stream(account, message="找回2026-08-30的工作日志填写卡", idempotency_key="again").close()
+        self.assertEqual(app.list_timeline(account, entry_type="chat_message")[-2]["workLogRecovery"], {"state":"ambiguous"})
+
+    def test_workspace_repeat_never_reopens_unknown_or_revoked_work_log(self):
+        account, app, _, _ = self.workspace_log()
+        with patch.object(app, "_ensure_dispatch_worker"):
+            app.send_chat_stream(account, message=self.repeat_request, idempotency_key="repeat").close()
+
+        def recovery():
+            return app.list_timeline(account, entry_type="chat_message")[0]["workLogRecovery"]
+
+        with self.service.tasks._connect() as db:
+            db.execute("UPDATE agent_tasks SET status='outcome_unknown' WHERE task_id=?", (self.task_id,))
+        self.assertEqual(recovery(), {"state":"unknown"})
+        with self.service.tasks._connect() as db:
+            db.execute("UPDATE agent_tasks SET status='waiting_user' WHERE task_id=?", (self.task_id,))
+        self.tokens.revoke(self.origin["token_id"])
+        self.assertEqual(recovery(), {"state":"unavailable"})
+        self.assertFalse(any(card["presentation"].get("url") for card in app.task_detail(account, self.task_id)["interactions"]))
+        self.assertIsNone(self.write.created_payload)
+
+    def test_workspace_work_log_different_intent_or_date_still_dispatches(self):
+        account, app, _, _ = self.workspace_log()
+        with patch.object(app, "_ensure_dispatch_worker"):
+            for index, text in enumerate((self.repeat_request.replace("30 日", "31 日"),
+                    self.repeat_request.replace("1 小时", "2 小时"), self.repeat_request + "再提交。",
+                    "找回同事2026-08-30的工作日志填写卡", "找回2026-02-30的工作日志填写卡")):
+                app.send_chat_stream(account, message=text, idempotency_key=f"other-{index}").close()
+                dispatch, = app.list_chat_dispatches(account)
+                self.assertEqual(dispatch["state"], "queued")
+                app.store.cancel_host_dispatch(dispatch["dispatchId"], user_subject=account["user_subject"])
+        self.assertFalse(any("workLogRecovery" in e for e in app.list_timeline(account, entry_type="chat_message")))
+
+    def test_openclaw_private_repeat_requires_current_receipt(self):
+        account, app, endpoint, _ = self.workspace_log(telegram=True)
+        self.service.append_host_timeline_message(user_subject="user-a", token_id=self.origin["token_id"],
+            agent_host="openclaw", host_instance_id="openclaw-gateway", endpoint_key=endpoint["endpoint_key"],
+            client_type="telegram", external_subject="501", account_id=None, conversation_ref=endpoint["conversation_ref"],
+            route={"channel":"telegram","to":"501"}, role="user", projection_v2=True,
+            message_key="tg:repeat", text=self.repeat_request)
+
+        def recovery():
+            return app.list_timeline(account, entry_type="chat_message")[0].get("workLogRecovery")
+
+        self.assertEqual(recovery(), {"state":"waiting", "taskId":self.task_id})
+        self.assertEqual([card["interactionId"] for card in app.task_detail(account, self.task_id)["interactions"]
+                          if card["presentation"].get("url")], [self.waiting["interaction"]["interactionId"]])
+        with self.service.tasks._connect() as db:
+            db.execute("UPDATE telegram_history_receipts SET text_sha='other'")
+        self.assertIsNone(recovery())
+        self.assertEqual(self.read_calls, 2)
+        self.assertIsNone(self.write.created_payload)
+
     def test_cancel_retires_pending_field_card_and_prevents_submission(self):
         self.start()
         submission = self.waiting["nextAction"]["inputSubmissionId"]

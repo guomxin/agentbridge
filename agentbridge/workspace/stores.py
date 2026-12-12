@@ -970,6 +970,20 @@ class WorkspaceStore:
                     or entry["payload"].get("skillTrial") != trial_snapshot
                 ):
                     raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
+                if not (stored_attachments or skill_trial or continuation_task_id):
+                    from agentbridge.workspace.work_log_recovery import request, candidates
+                    target = request(message)
+                    if target and candidates(connection, user_subject, host["endpoint_id"], entry["created_at"], target):
+                        # Finish locally in this same transaction, before any worker can claim it.
+                        # Only the private Workspace projection may resolve the original task ID.
+                        text = "请在这条提问下核对当天工作日志的原任务状态。本次没有新建或提交日志。"
+                        tasks._append_timeline_message_in_connection(connection, user_subject=user_subject,
+                            source_endpoint_id=host["endpoint_id"], role="assistant", text=text,
+                            message_key="workspace:assistant:" + idempotency_key, enqueue_notifications=False)
+                        self._finish_host_dispatch_in_connection(connection, row=dispatch, state="completed",
+                            event={"type": "chat", "runId": idempotency_key, "state": "final", "text": text},
+                            error_code=None, now=_format_time(self._now()))
+                        return {**dispatch, "state": "completed"}, False
                 if host["host_type"] == "pi" and stored_attachments and not (skill_trial or continuation_task_id):
                     from agentbridge.workspace.pi_timeline_media import enqueue
                     enqueue(connection, tasks, dispatch, entry, stored_attachments)
