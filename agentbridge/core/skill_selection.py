@@ -40,6 +40,7 @@ _RULES = (
     "明确点名时先核对是否适用，不可用时说明原因；用户禁止替代时立即停止，只有影响结果的歧义才询问。"
     "按目标匹配 use_when、output 并排除 not_for，符合时必须先调用 agentbridge_skill_get，"
     "传入本轮目录的 skill_id、profile、expected_version 和适用的 source_id。"
+    "read_paths 按来源列出本次获准的可选读取方法。选有权限的路径，database.logs.query 可读取正文供当前助手归纳，缺少分析接口不等于不能查询。"
     "用户明确的人员、日期、来源和操作范围须贯穿查询与交付。仅一个可用来源时直接选用，多个来源无明确选择时先询问。"
     "加载成功会一次返回主说明及必读资料，可选资料用本轮 binding_id 和原路径按需读取。"
     "加载失败说明原因，不得绕过原方法或权限。新任务重新绑定，原任务续办沿用原绑定与状态。"
@@ -152,6 +153,19 @@ def _candidate(item, selection):
     return row
 
 
+def _preliminary_pending(text, items):
+    """Positive handling intent followed by an explicit read-only first stage."""
+    first = re.split(r"[。!?，,;]", text.strip(), maxsplit=1)[0]
+    if not (re.match(r"^(?:请|我想|我打算|我要|我准备|请帮我|帮我)(?:批量|逐项|逐一|分别)?(?:办理|审批|处理)", first)
+            and "待办" in first and re.search(r"先(?:只|仅)?(?:查|看|核对|确认)", text)):
+        return None
+    profile = "batch" if re.search(r"逐项|批量|所有|全部|多份|逐一|分别", first) else "single"
+    for item in items:
+        if (item.get("id") == "oa-pending" and item.get("assigned") and _available(item)
+                and (item.get("profiles", {}).get(profile) or {}).get("available")):
+            return item, profile
+
+
 def runtime_selection(catalog, query, decision):
     """One bounded projection for interactive hosts. Never truncate before ranking."""
     status = decision["status"]
@@ -161,7 +175,12 @@ def runtime_selection(catalog, query, decision):
     if status == "ordinary" and _RAW.fullmatch(text) and not re.search(
         r"助手|技能|汇总|总结|整理|归纳|追踪|分析|制定|生成|审批|草稿|填报|办理|比较|并且|然后", text.split(",")[0]
     ):
-        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT}
+        hint = ""
+        if "oa" in text.lower() and re.search("已办|已发", text):
+            hint = "通过 oa_workflow_history_query 查询已办或已发，按需用 oa_workflow_history_next 续页。先核对可用工具，不要推测缺少权限。"
+        elif "日志" in text:
+            hint = "核对原数据源可用权限后，用 database_execute 的 database.logs.query 读取日志原文。"
+        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT + hint}
     items = [item for item in catalog["items"] if item.get("assigned", True)]
     if status == "selected":
         items = [row for row in items if row["id"] == decision["id"] and row["version"] == decision["version"]]
@@ -173,6 +192,9 @@ def runtime_selection(catalog, query, decision):
             item for item in items if not item.get("assigned") or _available(item)
             or _mentions(normalized, item.get("id")) or _mentions(normalized, item.get("name"))
         ], query)
+    preliminary = _preliminary_pending(text, items) if status == "ordinary" else None
+    if preliminary:
+        items = [preliminary[0]] + [item for item in items if item is not preliminary[0]]
     lines = []
     size = 2
     omitted_profiles = False
@@ -193,6 +215,12 @@ def runtime_selection(catalog, query, decision):
         size += len(line) + 1
     more = bool(len(lines) < len(items) or catalog.get("has_more"))
     rules = _RULES
+    if preliminary:
+        match, profile = preliminary
+        arguments = {"skill_id": match["id"], "profile": profile, "expected_version": match["version"]}
+        rules = ("本轮已表达办理意图，先核对匹配范围。必须先调用 agentbridge_skill_get " +
+                 json.dumps(arguments, ensure_ascii=False) +
+                 "，再按本次只查的限制查询待办。只做核对，禁止生成审批卡、授权或提交。未匹配就停止。\n" + rules)
     if status == "selected":
         rules += "本轮只准使用点名的助手，指定版本、模式及来源必须严格匹配；未加载成功时停止。"
         rules += json.dumps({k: v for k, v in decision.items() if k != "status"}, ensure_ascii=False)

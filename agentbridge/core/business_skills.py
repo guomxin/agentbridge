@@ -424,17 +424,23 @@ class _SkillDependencies:
             missing.append("适用业务权限至少一项，例如：" + "、".join(PERMISSIONS[p]["label"] for p in alternatives[:2]))
         if requirements.get("database"):
             eligible = []
+            read_paths = {}
             for source in self._database_sources():
                 capabilities = {c["name"] for c in source["capabilities"]}
                 required = requirements["database"]
                 if all(c in capabilities for c in required.get("all", [])) and (not required.get("any") or capabilities.intersection(required["any"])):
                     eligible.append(source["source_id"])
+                    if source_id in (None, "", source["source_id"]):
+                        methods = capabilities.intersection(required.get("any", []))
+                        if methods:
+                            read_paths[source["source_id"]] = sorted(methods)
             if source_id and source_id not in eligible:
                 missing.append("所选数据源缺少查询或分析权限")
             elif not eligible:
                 missing.append("没有具备所需能力的数据源")
             return {"available": not missing and bool(source_id), "missing": missing,
-                    "needs_source": not missing and not source_id and bool(eligible), "sources": eligible}
+                    "needs_source": not missing and not source_id and bool(eligible), "sources": eligible,
+                    **({"read_paths": read_paths} if read_paths else {})}
         return {"available": not missing, "missing": missing, "needs_source": False, "sources": []}
 
 

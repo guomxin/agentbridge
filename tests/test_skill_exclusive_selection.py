@@ -172,3 +172,22 @@ def test_directory_and_structured_one_turn_controls(monkeypatch):
         directory.task.assert_not_awaited()
 
     asyncio.run(exercise())
+
+
+def test_pending_precheck_distinguishes_handling_intent_from_simple_reads():
+    from agentbridge.core.skill_selection import runtime_selection
+    target = {**skill("oa-pending", "待办办理"),
+              "profiles": {"single": {"available": True}, "batch": {"available": True}}}
+    catalog = {"items": [EXACT, target]}
+    def hint(text):
+        return runtime_selection(catalog, text, {"status": "ordinary"})["context"]
+    for request, profile in [("我打算逐项办理所有待办，先只查有没有匹配。", "batch"),
+                             ("请审批一份 OA 待办。先核对标题，不生成审批卡。", "single")]:
+        response = hint(request)
+        assert response.startswith("本轮已表达办理意图")
+        assert f'"profile": "{profile}"' in response.splitlines()[0]
+        assert "禁止生成审批卡" in response
+    assert "办理意图" not in hint("只查目前的待办，不办理。")
+    assert "oa_workflow_history_query" in hint("只列 OA 已发的标题。")
+    target["profiles"]["batch"]["available"] = False
+    assert "办理意图" not in hint("请逐项办理待办，先核对标题。")
