@@ -33,15 +33,22 @@ function confirmedList(data, evidence) {
 // Only a new, plain user message. A quote, forwarded message, attachment or
 // combined dispatch can change the intent even when its caption matches.
 export function pendingMessage(text, event, context) {
-  return isCurrentOwnOaPendingQuery(text) && ![event, event.metadata, context].some(value =>
+  return isCurrentOwnOaPendingQuery(text) && plainMessage(event, context);
+}
+
+export function plainMessage(event, context) {
+  return ![event, event.metadata, context].some(value =>
     [value?.replyToId, value?.replyToIdFull, value?.replyToBody, value?.forwardFrom,
       value?.forwardOrigin, value?.isForwarded, value?.mediaPath, value?.mediaPaths,
       value?.mediaUrl, value?.mediaUrls, value?.attachments, value?.mediaType].some(populated));
 }
 
 export function pendingDispatch(input, sourceId, text) {
-  return isCurrentOwnOaPendingQuery(text) &&
-    [input.MessageSid, input.MessageSidFull, input.MessageSidFirst, input.MessageSidLast]
+  return isCurrentOwnOaPendingQuery(text) && plainDispatch(input, sourceId, text);
+}
+
+export function plainDispatch(input, sourceId, text) {
+  return [input.MessageSid, input.MessageSidFull, input.MessageSidFirst, input.MessageSidLast]
       .every(id => id == null || String(id) === String(sourceId)) &&
     [input.RawBody, input.BodyForCommands].every(body => body == null || body === text) &&
     ![input.ReplyToId, input.ReplyToIdFull, input.ReplyToBody, input.ForwardedFrom,

@@ -79,7 +79,7 @@ export class TelegramNativeCards {
       row.value.sessionKey === sessionKey && row.value.interactionId === identifier); }
     catch { return { unreadable: true }; }
   }
-  async presentationAllowed({ sessionKey, interaction, taskId = null, standalone = false }) {
+  async presentationAllowed({ sessionKey, interaction, taskId = null, standalone = false, taskSnapshot }) {
     // Explicit /pending keeps its view semantics, but a known native source
     // must still belong to the current active endpoint. This never issues a
     // new presentation or creates a delivery intent.
@@ -90,7 +90,10 @@ export class TelegramNativeCards {
       interactionId: interaction.interactionId, type: interaction.type };
     if (record.taskId !== taskId || record.type !== interaction.type) return false;
     try {
-      const observed = await this.authority(record, this.clientFor(sessionKey));
+      // A fresh host-private snapshot already contains the owner and card state.
+      // Validate the same binding without minting a second presentation.
+      const observed = taskSnapshot ? this.verifyAuthority(record, taskSnapshot)
+        : await this.authority(record, this.clientFor(sessionKey));
       return Boolean(observed && ['pending', 'processing'].includes(observed.interaction.state));
     } catch { return false; }
   }
@@ -100,6 +103,9 @@ export class TelegramNativeCards {
       agent_host: 'openclaw', endpoint_key: record.endpointKey, interaction_id: record.interactionId,
       state_only: true,
     }, { signal, meta: hostContextMeta() });
+    return this.verifyAuthority(record, snapshot);
+  }
+  verifyAuthority(record, snapshot) {
     const endpoint = snapshot?.endpoint, task = snapshot?.task, route = endpoint?.route;
     const ownedTask = record.taskId
       ? task?.taskId === record.taskId && task.agentHost === 'openclaw' && task.userSubject === endpoint?.userSubject &&

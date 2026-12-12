@@ -19,6 +19,8 @@ process.env.OPENCLAW_CONFIG_PATH = path.join(home, 'isolated-config.json');
 const load = name => import(pathToFileURL(path.join(sdkDir, 'dist/plugin-sdk', name + '.js')).href);
 const namedRequest = '只用我账号里的河岸整理助手写总结，如果没有这个助手就停下。';
 const centralStop = '当前账号未分配你点名的助手。已按要求停止。';
+const recover = '请找回我的 2026 年 8 月 30 日工作日志填写卡。';
+const workLogStatus = '我这边等超时了，请核对 2026 年 8 月 30 日那张工作日志原卡是否还在等我填写。只查原任务状态，不重做，不提交。';
 const wire = [], projectionCalls = [], hookContexts = [], centralRows = new Map();
 let mode = 'ok', projectionAckLost = false, unexpectedNetwork = 0, modelHooks = 0, normalDispatch = 0, ordinaryControl = 0, h, resetHooks;
 const server = http.createServer(async (request, response) => {
@@ -54,7 +56,17 @@ try {
   const install = () => {
     const projectionStore = new TimelineLocalStore(path.join(home, 'projection')); h.stores.push(projectionStore);
     h.router.configuredIdentities = () => [{ binding: h.binding, client: h.client }];
+    const card = h.card(1, 'business_input');
+    Object.assign(card.presentation, { individualized: true, presentationId: 'synthetic-recovery',
+      url: 'https://cards.example.test/flow/input/synthetic-original/present/synthetic-recovery' });
     h.extraTool = async (name, args) => {
+      if (name === 'agentbridge_host_task_continuation_resolve') {
+        assert.ok([recover, workLogStatus].includes(args.work_log_request));
+        return { status: 'waiting', endpointId: h.endpoint.endpointId, taskId: h.taskId,
+          interactionId: card.interactionId, lookupOnly: args.work_log_request === workLogStatus };
+      }
+      if (name === 'agentbridge_host_task_snapshot') return { status: 'succeeded', endpoint: h.endpoint, interaction: card,
+        task: { ...h.task, status: 'waiting_user', currentInteractionId: card.interactionId } };
       if (name === 'agentbridge_skill_catalog' && args.selection_request === namedRequest) {
         return { items: [], exclusive_selection: { status: 'stop', message: centralStop } };
       }
@@ -138,13 +150,27 @@ try {
   assert.equal(receipt?.receipt, 810); assert.equal(centralRows.size, referenceRows + 1);
   resetInboundDedupe(); h.restart(); install(); await dispatch(32, namedRequest);
   assert.equal(wire.length, 10); assert.equal(centralRows.size, referenceRows + 1);
+  await dispatch(34, recover);
+  assert.equal(wire.length, 11);
+  assert.equal(wire.at(-1).reply_parameters?.message_id ?? wire.at(-1).reply_to_message_id, 34);
+  const buttons = wire.at(-1).reply_markup?.inline_keyboard?.flat() || [];
+  assert.ok(buttons.length > 0 && buttons.every(button =>
+    (button.url || button.web_app?.url) === 'https://cards.example.test/flow/input/synthetic-original/present/synthetic-recovery'));
+  await dispatch(35, workLogStatus);
+  assert.equal(wire.at(-1).text, '原工作日志填写卡仍在等待本人填写，本次没有新建或提交。');
+  assert.ok(!wire.at(-1).reply_markup?.inline_keyboard);
+  assert.equal(h.calls.filter(call => call.name === 'agentbridge_host_task_snapshot').length, 1);
+  assert.doesNotMatch(JSON.stringify([projectionCalls, h.referenceStore.entries()]), /synthetic-recovery/);
+  assert.equal(wire.length, 12); assert.equal(centralRows.size, referenceRows + 3);
   await sdk.patchSessionEntry({ sessionKey: h.sessionKey, storePath: cfg.session.store, readConsistency: 'latest',
     update: () => ({ sendPolicy: 'deny' }) });
-  await dispatch(24); await dispatch(33, namedRequest); assert.equal(wire.length, 10); assert.equal(centralRows.size, referenceRows + 1);
+  await dispatch(24); await dispatch(33, namedRequest); await dispatch(36, recover);
+  assert.equal(wire.length, 12); assert.equal(centralRows.size, referenceRows + 3);
   assert.equal(unexpectedNetwork, 0); assert.equal(modelHooks, 0);
   console.log(JSON.stringify({ passed: true, sdkVersion: JSON.parse(readFileSync(path.join(sdkDir, 'package.json'))).version,
     proof: 'official-dispatcher-hooks-session-read-and-outbound-loopback', referencePositiveReceipts: 6, unknownHttpAttempts: 1,
     rateLimitHttpAttempts: 1, restartResends: 0, referenceNormalDispatcherSends: 0, modelEntries: modelHooks,
+    workLogReopened: 1, workLogStatusOnly: 1, workLogSnapshots: 1,
     centralProjectionReceipts: referenceRows, skillStopReceipts: 1, skillStopOriginalReplyId: 32, projectionAckLossRecovered: true, concurrentDuplicateSends: 0, concurrentDistinctSources: 2,
     ordinaryControlReplies: normalDispatch, deniedSdkSessionSends: 0, businessToolCalls: 0, realTelegram: false, polling: false }));
 } finally { resetHooks?.(); h?.close(); await new Promise(resolve => server.close(resolve)); rmSync(home, { recursive: true, force: true }); }
