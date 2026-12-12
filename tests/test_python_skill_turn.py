@@ -228,3 +228,31 @@ def test_incomplete_or_conflicting_pages_cannot_supply_context(issue):
     run, context = asyncio.run(c.turn())
     assert run.exclusive_stop and not context and not run.turn_material
     assert c.names.count(GET) == 1 and c.names.count(READ) <= 2
+
+
+@pytest.mark.parametrize("skill_id,profile", [
+    (None, None), ("issue-tracking", "track"), ("log-review", "review"), ("similar-cases", "search")
+])
+def test_scoped_delivery_guidance_keeps_the_full_evidence_for_internal_matching(skill_id, profile):
+    async def exercise():
+        session = Central()
+        if skill_id:
+            session.route["preload"].update(skill_id=skill_id, profile=profile)
+            session.item["id"] = skill_id
+            session.item["profiles"] = {profile: session.item["profiles"]["review"]}
+            session.payload.update(skill_id=skill_id, profile=profile)
+        else:
+            session.route.pop("preload")
+            session.route["kind"] = "direct"
+        text = "出站请求已恢复。\n采购合同已签。"
+        session.pages = [page(text=text)]
+        run, instructions = await session.turn("限本人当日日志，只看外部调用故障。")
+        assert not run.exclusive_stop
+        assert json.loads(run.turn_material)["logs"][0]["content"] == text
+        assert session.names.count(READ) == 1
+        assert ("逐字保留" in instructions) == (skill_id is None)
+        assert ("排除项只计数" in instructions) == bool(skill_id)
+        assert ("只引用与本题相关的段落" in instructions) == bool(skill_id)
+        assert ("没有独立案例" in instructions) == (skill_id == "similar-cases")
+        assert ("措辞不同" in instructions) == bool(skill_id)
+    asyncio.run(exercise())
