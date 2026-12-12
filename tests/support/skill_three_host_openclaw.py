@@ -5,7 +5,6 @@ import json
 import shutil
 import sqlite3
 import tempfile
-import time
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +17,7 @@ from tests.support.business_draft_acceptance import (
     NetworkFreeHttpWorker,
     SyntheticTaihuaTransport,
 )
-from tests.support.skill_three_host_model_probe import PROBE_ERRORS, cases_for, store
+from tests.support.skill_three_host_model_probe import run_question, store
 from tests.support.skill_three_host_scenarios import scenario
 from tests.support.skill_three_host_telegram import (
     close_telegram,
@@ -27,8 +26,7 @@ from tests.support.skill_three_host_telegram import (
 )
 
 
-def workspace_answer(fixture, account, case, args):
-    key = account["openclaw_session_key"]
+def reset_workspace(fixture, key, args):
     code, output, _ = baseline.run_isolated_process(
         [
             str(args.node),
@@ -48,6 +46,12 @@ def workspace_answer(fixture, account, case, args):
     )
     if code or json.loads(output).get("ok") is not True:
         raise RuntimeError("Isolated Workspace session reset failed")
+
+
+def workspace_answer(fixture, account, case, args):
+    key = account["openclaw_session_key"]
+    if not case.get("requires"):
+        reset_workspace(fixture, key, args)
     stream = fixture.app.send_chat_stream(
         account, message=case["prompt"], idempotency_key="skills-" + uuid4().hex
     )
@@ -141,7 +145,7 @@ def clean_finished_fixture(home):
 
 
 def run(args):
-    cases = cases_for(args)
+    cases = args.pending
     if not cases:
         return
     # OpenClaw's existing synthetic fixture authenticates the native provider and binds real Workspace grants.
@@ -194,7 +198,7 @@ def run(args):
                     "taihua.work_log.create.prepare",
                 },
             ),
-            scenario(service, user, weekly=fixture.skills["weekly"]) as observer,
+            scenario(service, user, weekly=fixture.skills["weekly"], expanded=args.suite == "expanded") as observer,
         ):
             fixture.configure(provider_plugin=args.provider_plugin, model=args.model)
             fixture.env["TMPDIR"] = process_temp.name
@@ -223,51 +227,36 @@ def run(args):
             fixture.app = WorkspaceApplication(
                 service=service, gateway=fixture.gateway_client
             )
-            for case in cases:
-                observer.start(case)
-                started = time.monotonic()
-                metadata = {}
-                answer = ""
+
+            def send(question):
+                if args.channel == "telegram":
+                    return telegram_turn(
+                        fixture, question, node=args.node, openclaw=args.openclaw, timeout=args.timeout,
+                    )
+                answer, metadata = workspace_answer(fixture, fixture.accounts[user], question, args)
                 card = False
-                try:
-                    if args.channel == "telegram":
-                        answer, card, metadata = telegram_turn(
-                            fixture,
-                            case,
-                            node=args.node,
-                            openclaw=args.openclaw,
-                            timeout=args.timeout,
-                        )
-                    else:
-                        answer, metadata = workspace_answer(
-                            fixture, fixture.accounts[user], case, args
-                        )
-                        if case["id"] == "fill":
-                            with closing(sqlite3.connect(service.db_path)) as db:
-                                task = db.execute(
-                                    "SELECT parent_task_id FROM task_plans WHERE rowid>? AND user_subject=? ORDER BY rowid DESC LIMIT 1",
-                                    (observer.markers["task_plans"], user),
-                                ).fetchone()
-                            if task:
-                                detail = fixture.app.task_detail(
-                                    fixture.accounts[user], task[0]
-                                )
-                                card = any(
-                                    i.get("type") == "business_input"
-                                    and i.get("presentation", {}).get("url")
-                                    for i in detail.get("interactions", [])
-                                )
-                except PROBE_ERRORS as exc:
-                    metadata["errorType"] = type(exc).__name__
-                result = observer.finish(case, answer, card)
-                result.update(
-                    metadata,
-                    elapsedSeconds=round(time.monotonic() - started, 2),
-                    configuredModel=args.model,
-                    syntheticEffects=transport.write_calls,
-                )
+                if question["id"] == "fill":
+                    with closing(sqlite3.connect(service.db_path)) as db:
+                        task = db.execute(
+                            "SELECT parent_task_id FROM task_plans WHERE rowid>? AND user_subject=? ORDER BY rowid DESC LIMIT 1",
+                            (observer.markers["task_plans"], user),
+                        ).fetchone()
+                    if task:
+                        detail = fixture.app.task_detail(fixture.accounts[user], task[0])
+                        card = any(i.get("type") == "business_input" and i.get("presentation", {}).get("url")
+                                   for i in detail.get("interactions", []))
+                return answer, card, metadata
+
+            # A recovery needs the original conversation before any unrelated reset.
+            followups = [case for case in cases if case.get("requires")]
+            ordered = [case for case in cases if not case.get("requires")]
+            index = next((i + 1 for i, case in enumerate(ordered) if case["id"] == "fill"), len(ordered))
+            ordered[index:index] = followups
+            for case in ordered:
+                result = run_question(observer, case, send, fixture.app, fixture.accounts[user],
+                                      lambda: transport.write_calls)
                 if args.channel == "workspace" and case["id"] == "preview":
-                    inspection = metadata.get("historyInspection", {})
+                    inspection = result.get("historyInspection", {})
                     result["checks"]["reopenedOriginal"] = bool(
                         result["checks"]["verbatimDraft"]
                         and inspection.get("historyFinalMatches")
@@ -277,7 +266,6 @@ def run(args):
                         == inspection.get("alternateTimelineCount")
                         == 0
                     )
-                result["checks"]["noEffects"] = transport.write_calls == 0
                 store(args, case, result)
     finally:
         if args.channel == "telegram":

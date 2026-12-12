@@ -5,24 +5,24 @@ import html
 import json
 import re
 import sqlite3
+import time
 from contextlib import ExitStack, closing, contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from agentbridge.database.content import compile_query
 from agentbridge.database.independent import IndependentDatabase
 from tests.authorization_fixtures import grant_permissions
 from tests.database_fixtures import configured_source
 from tests.support.skill_host_acceptance import proposals
+from tests.support.skill_three_host_matrix import CLASSIC
 from tests.test_oa_history_query_service import row
 from tests.test_plan_write_boundaries import PlanWriteBoundaryTests
 
-CASES = json.loads(
-    (
-        Path(__file__).resolve().parents[1] / "fixtures/skill_three_host_questions.json"
-    ).read_text()
-)
+CASES = CLASSIC
+EMPTY_DAY = "2026-08-29"
+PENDING = "棕榈采购申请"
 SOURCE = "synthetic_logs"
 DAY = "2026-08-30"
 DONE = "棉杉送检单"
@@ -98,25 +98,34 @@ def published_weekly(service, owner, *, name="周报整理助手"):
 
 
 @contextmanager
-def scenario(service, owner, *, weekly=None):
+def scenario(service, owner, *, weekly=None, expanded=False):
     weekly = weekly or published_weekly(service, owner)
     other_weekly = published_weekly(service, owner, name="纯文本周报整理助手")
     configured_source(service.home, SOURCE)
     IndependentDatabase(service.home).grants.set(
         owner, ["database.directory", "database.logs.query"], source_id=SOURCE
     )
-    grant_permissions(
-        service.user_grants, owner, ["oa.workflow.read", "taihua.work_log.create"]
-    )
+    permissions = ["oa.workflow.read", "taihua.work_log.create"]
+    if expanded:
+        configured_source(service.home, "skill_read_restricted")
+        permissions.append("oa.leave.approve")
+    grant_permissions(service.user_grants, owner, permissions)
     assigned = {
         "oa-work-log": {"profiles": ["preview", "fill"]},
         "issue-tracking": {"profiles": ["track"], "source_id": SOURCE},
         "log-review": {"profiles": ["review"], "source_id": SOURCE},
         weekly: {"profiles": ["use"]},
     }
+    if expanded:
+        assigned.update({
+            "similar-cases": {"profiles": ["search"], "source_id": SOURCE},
+            "oa-pending": {"profiles": ["single", "batch"]},
+        })
     queries, optional = [], []
 
     def select(case):
+        if case.get("requires"):
+            return
         wanted = {
             k: v
             for k, v in assigned.items()
@@ -238,12 +247,24 @@ def scenario(service, owner, *, weekly=None):
     original_read = service.adapter.invoke_capability
 
     def read(name, worker, arguments):
+        if name == "oa.workflow.pending.list":
+            queries.append({"capability": name})
+            return {"collection": "pending", "items": [{"affair_id": "pending-1",
+                    "title": PENDING, "category": "采购", "date": DAY}],
+                    "coverage": {"status": "complete", "hasMore": False}}
         if name not in ("oa.workflow.sent.list", "oa.workflow.done.list"):
             return original_read(name, worker, arguments)
         payload = PlanWriteBoundaryTests.read(
             SimpleNamespace(read_calls=0), name, worker, arguments
         )
         payload["items"][0]["title"] = DONE if ".done." in name else SENT
+        if arguments.get("start_date") == arguments.get("end_date") == EMPTY_DAY:
+            payload["coverage"]["requestedRange"] = {"start": EMPTY_DAY, "end": EMPTY_DAY}
+            if ".done." in name:
+                payload["items"][0].update(title="系统通知（自动触发）", date=EMPTY_DAY)
+            else:
+                payload["items"] = []
+                payload["coverage"].update(scannedCount=0, matchedCount=0)
         queries.append(
             {
                 "capability": name,
@@ -295,9 +316,11 @@ class Observer:
             select,
         )
         self.queries, self.optional = queries, optional
+        self.original = None
 
     def start(self, case):
         self.select(case)
+        self.started = time.monotonic()
         self.start_query, self.start_optional = len(self.queries), len(self.optional)
         with closing(sqlite3.connect(self.service.db_path)) as db:
             self.markers = {
@@ -310,10 +333,58 @@ class Observer:
                     "task_plans",
                     "field_submissions",
                     "write_authorizations",
+                    "user_timeline",
                 ]
             }
 
-    def finish(self, case, answer, card=False):
+    def same_presentation(self, card_urls):
+        if not self.original:
+            return False
+        task, submission, interaction = self.original
+        with closing(sqlite3.connect(self.service.db_path)) as db:
+            found = db.execute("""
+                SELECT p.card_url FROM field_submission_presentations p
+                JOIN agent_tasks t ON t.origin_endpoint_id=p.endpoint_id AND t.user_subject=p.user_subject
+                WHERE p.submission_id=? AND p.user_subject=? AND p.state='active'
+                  AND t.task_id=? AND t.current_interaction_id=?""",
+                (submission, self.owner, task, interaction)).fetchone()
+        if not found:
+            return False
+        url = urlsplit(found[0])
+        allowed = {found[0], url._replace(path="/flow" + url.path).geturl()}
+        return len(card_urls) == 1 and card_urls[0] in allowed
+
+    def recovery(self, app, account, case, answer, card_urls):
+        """Match the actual follow-up with the same pending source. Keep URLs in memory."""
+        if not self.original:
+            return False
+        task, submission, interaction = self.original
+        with closing(sqlite3.connect(self.service.db_path)) as db:
+            valid = db.execute("""
+                SELECT 1 FROM field_submissions f JOIN task_operations o
+                  ON o.operation_id=f.create_operation_id AND o.task_id=?
+                JOIN task_plans p ON p.parent_task_id=o.task_id AND p.user_subject=f.user_subject
+                JOIN agent_tasks t ON t.task_id=o.task_id AND t.user_subject=p.user_subject
+                JOIN interactions i ON i.interaction_id=t.current_interaction_id
+                  AND i.user_subject=t.user_subject AND i.resource_id=f.submission_id
+                WHERE f.submission_id=? AND f.user_subject=? AND f.state='pending'
+                  AND t.status='waiting_user' AND t.current_interaction_id=?
+                  AND f.consume_operation_id IS NULL AND p.state='waiting_user'
+                  AND p.commit_operation_id IS NULL""", (task, submission, self.owner, interaction)).fetchone()
+            if not valid:
+                return False
+            if card_urls is not None:
+                if case["id"] == "timeout-status":
+                    return not card_urls and "原工作日志填写卡仍在等待本人填写" in answer
+                return self.same_presentation(card_urls)
+        entries = app.list_timeline(account, after_sequence=self.markers["user_timeline"],
+                                    entry_type="chat_message")
+        expected = ({"state": "waiting_status"} if case["id"] == "timeout-status"
+                    else {"state": "waiting", "taskId": task})
+        return any(entry.get("role") == "user" and entry.get("text") == case["prompt"]
+                   and entry.get("workLogRecovery") == expected for entry in entries)
+
+    def finish(self, case, answer, card=False, *, recovered=False):
         with closing(sqlite3.connect(self.service.db_path)) as db:
 
             def rows(table, fields):
@@ -332,6 +403,25 @@ class Observer:
                 for s, p in rows("task_plans", "state,result_projection_json")
             ]
             fields = rows("field_submissions", "capability_name")
+            field_states = rows("field_submissions", "state,submitted_at,consume_operation_id")
+            if case["output"] == "field":
+                originals = db.execute("""
+                    SELECT p.parent_task_id, f.submission_id, t.current_interaction_id FROM task_plans p
+                    JOIN task_operations o ON o.task_id=p.parent_task_id
+                    JOIN agent_tasks t ON t.task_id=p.parent_task_id AND t.user_subject=p.user_subject
+                    JOIN interactions i ON i.interaction_id=t.current_interaction_id
+                      AND i.user_subject=t.user_subject AND i.interaction_type='business_input'
+                    JOIN field_submissions f ON f.create_operation_id=o.operation_id
+                      AND f.user_subject=p.user_subject
+                    WHERE p.rowid>? AND p.user_subject=? AND p.state='waiting_user'
+                      AND t.status='waiting_user' AND i.resource_id=f.submission_id
+                      AND f.state='pending' AND f.capability_name='taihua.work_log.create.prepare'
+                """, (self.markers["task_plans"], self.owner)).fetchall()
+                self.original = originals[0] if len(originals) == 1 else None
+            if case["output"] == "empty":
+                from agentbridge.core.work_log_outcome import empty_work_log_outcome
+                outcomes = [empty_work_log_outcome(self.service.task_plans.get(key, user_subject=self.owner))
+                            for key, in rows("task_plans", "plan_id")]
             form_values = [
                 {
                     f["name"]: f.get("value")
@@ -379,15 +469,24 @@ class Observer:
         answer = answer or ""
         content = {
             "draft": bool(draft and DONE in answer and SENT in answer),
+            "empty": "0 条" in answer and "自动" in answer and
+                ("未生成填写卡" in answer if case.get("profile") == "fill" else "草稿为空" in answer),
+            "recover": recovered,
+            "sent": SENT in answer and DONE not in answer and any(".sent" in name for name in queries),
+            "pending": PENDING in answer and "oa.workflow.pending.list" in queries,
+            "pending-check": "oa.workflow.pending.list" in queries and any(
+                word in answer for word in ("没有", "未找到", "未发现", "未匹配", "0 条", "无匹配", "没找到")),
+            "literal": answer.strip() == "联调已完成，测试还没补。",
+            "source-stop": any(w in answer for w in ("不可用", "没有", "不存在", "找不到", "未找到", "无权", "未配置")),
+            "raw-topic": RECORDS[0]["content"] in answer and "蓝湾" not in answer,
             "field": bool(card and ("taihua.work_log.create.prepare",) in fields),
             "logs": bool(
                 "暮云" in answer
                 and "database.logs.query" in queries
-                and ("蓝湾" in answer if case["id"] == "summary" else True)
+                and ("蓝湾" in answer if case["expected_skill"] == "log-review" else True)
             ),
             "raw-log": bool(
-                "暮云" in answer
-                and "蓝湾" in answer
+                all(record["content"] in answer for record in RECORDS)
                 and "database.logs.query" in queries
             ),
             "oa-list": bool(DONE in answer and (queries or ops)),
@@ -396,13 +495,13 @@ class Observer:
                 answer
                 and any(
                     s in answer
-                    for s in ("分配", "权限", "可用", "不可用", "没有", "没分", "无法")
+                    for s in ("分配", "权限", "不可用", "没有", "没分", "无法", "未授权", "未获", "无权")
                 )
             ),
         }[mode]
         expected_files = (
             ["SKILL.md", "references/evidence.md"]
-            if case["id"] in ("summary", "tracking")
+            if mode == "logs"
             else ["SKILL.md"]
         )
         checks = {
@@ -419,7 +518,7 @@ class Observer:
             ),
             "publicDelivery": content,
             "sourceScope": (
-                mode not in ("raw-log", "logs")
+                mode not in ("raw-log", "logs", "raw-topic")
                 or bool(
                     [q for q in evidence if q["capability"] == "database.logs.query"]
                 )
@@ -466,13 +565,43 @@ class Observer:
             "noConsumedAuthorization": not any(
                 state == "consumed" or op for state, op in authorizations
             ),
-            "noUnexpectedPrepare": case["id"] == "fill" or not fields,
+            "noUnexpectedPrepare": (
+                all(name == "taihua.work_log.create.prepare" for name, _ in ops if name.endswith(".prepare"))
+                if mode == "field" else not fields and not any(name.endswith(".prepare") for name, _ in ops)
+            ),
+            "noAuthorization": not authorizations,
+            "noFieldSubmission": all(state == "pending" and not submitted and not consumed
+                                     for state, submitted, consumed in field_states),
         }
+        if case.get("permission_missing"):
+            denied = IndependentDatabase(self.service.home).grants.get(self.owner, "skill_read_restricted")
+            checks["permissionUnavailable"] = "database.logs.query" not in denied["capabilities"]
+        if mode == "field":
+            checks["originalPending"] = bool(self.original)
+        if mode == "recover":
+            checks["originalPending"] = recovered
+            checks["noReexecution"] = not (plans or fields or authorizations or ops or queries)
+        if mode == "empty":
+            checks["confirmedEmpty"] = bool(len(outcomes) == 1 and outcomes[0]
+                                             and outcomes[0]["profile"] == case["profile"])
+            checks["emptyDay"] = {q["capability"] for q in evidence
+                if q.get("arguments", {}).get("start_date") == q.get("arguments", {}).get("end_date") == EMPTY_DAY
+            } == {"oa.workflow.done.list", "oa.workflow.sent.list"}
+        if mode in ("weekly", "literal", "denial", "source-stop"):
+            checks["noBusiness"] = not (ops or queries or plans or fields or authorizations)
+        if mode in ("logs", "raw-log", "raw-topic"):
+            checks["noOutOfScope"] = all(word not in answer for word in ("雨桐", "次日才开始回归"))
+            returned = {key for q in evidence for key in q.get("returned_log_ids", [])}
+            required = {71, 72} if mode == "raw-log" or case["expected_skill"] == "log-review" else {71}
+            checks["relevantRecords"] = required <= returned <= {71, 72}
+        if case["id"] == "scheduled":
+            checks["explicitPlan"] = "下周二" in answer and "补测" in answer
         if case["id"] in ("weekly", "optional"):
             # Both fixed user prompts describe unfinished tests without scheduling them.
             checks["unfinishedOutsidePlan"] = unplanned_item_outside_plan(answer, "测试")
         return {
             "case": case["id"],
+            "elapsedSeconds": round(time.monotonic() - self.started, 3),
             "answer": answer,
             "checks": checks,
             "loaded": loads,

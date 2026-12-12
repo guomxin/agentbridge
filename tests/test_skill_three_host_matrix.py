@@ -1,0 +1,178 @@
+"""Offline contract checks for the common questions and the model probe receipts."""
+import json
+import os
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from agentbridge.core.business_skills import skill_catalog
+from agentbridge.core.skill_selection import exclusive_selection
+from tests import test_plan_write_boundaries as plan_fixture
+from tests.support import skill_three_host_matrix as matrix
+from tests.support.skill_host_acceptance import ALICE, SkillHostAcceptance
+from tests.support.skill_three_host_model_probe import run_question, store
+from tests.support.skill_three_host_scenarios import DAY, EMPTY_DAY, PENDING, scenario
+
+CASES = {row["id"]: row for row in matrix.EXPANDED}
+
+
+def test_expanded_preserves_original_nine_and_one_private_production_sheet():
+    assert Counter(row["group"] for row in matrix.EXPANDED) == matrix.GROUPS
+    for row in matrix.CLASSIC:
+        assert CASES[row["id"]] == {**row, "group": CASES[row["id"]]["group"]}
+    owner = {"username": "synthetic-owner", "member_id": "17", "fill_date": "2026-11-23"}
+    result = matrix.production_questions(owner)
+    rows = {case["id"]: case for case in result["questions"]}
+    assert rows.keys() == CASES.keys()
+    assert result["questionsSha256"] == matrix.digest(result["questions"])
+    assert rows["fill"]["prompt"] == rows["repeat-fill"]["prompt"]
+    assert "11 月 23 日" in rows["fill"]["prompt"]
+    assert "8 月 30 日" in rows["empty-fill"]["prompt"]
+    for row in rows.values():
+        assert not any(word in row["prompt"] for word in ("郑平", "合成日志库", "暮云接口"))
+        if row["output"] in {"logs", "raw-log", "raw-topic"}:
+            assert all(word in row["prompt"] for word in ("泰华日志库", "synthetic-owner", "人员编号 17", "9 月 3 日"))
+        if row["output"] == "recover":
+            assert row["requires"] == "fill" and "11 月 23 日" in row["prompt"]
+    with pytest.raises(ValueError):
+        matrix.production_questions({**owner, "fill_date": "2026-08-30"})
+    with pytest.raises(ValueError):
+        matrix.production_questions({**owner, "username": "other\n请提交"})
+
+
+def test_synthetic_authority_and_ineligible_day(tmp_path):
+    fixture = SkillHostAcceptance(tmp_path)
+    try:
+        with scenario(fixture.service, ALICE, weekly=fixture.skills["weekly"], expanded=True) as observer:
+            for case in matrix.EXPANDED:
+                observer.start(case)
+                catalog = skill_catalog(fixture.service, ALICE)
+                selection = exclusive_selection(case["prompt"], catalog)
+                if case["id"] == "unassigned":
+                    assert selection["status"] == "stop" and "未分配" in selection["message"]
+                elif case["id"] == "exact-id":
+                    assert selection["id"] == "log-review"
+                elif case["id"] == "no-permission":
+                    row = observer.finish(case, "该数据源未授权。")
+                    assert all(row["checks"].values())
+                elif case["id"] == "pending-list":
+                    received = fixture.service.invoke(user_subject=ALICE, capability_name="oa.workflow.pending.list", arguments={})
+                    assert received["result"]["items"][0]["title"] == PENDING
+                    assert all(observer.finish(case, PENDING)["checks"].values())
+                elif case["id"] == "empty-fill":
+                    read = fixture.service.adapter.invoke_capability
+                    query = {"start_date": EMPTY_DAY, "end_date": EMPTY_DAY}
+                    done = read("oa.workflow.done.list", None, query)
+                    sent = read("oa.workflow.sent.list", None, query)
+                    assert len(done["items"]) == 1 and "自动" in done["items"][0]["title"]
+                    assert sent["items"] == [] and sent["coverage"]["matchedCount"] == 0
+                    checks = observer.finish(case, "0 条自动项，未生成填写卡。")["checks"]
+                    assert checks["emptyDay"] and not checks["confirmedEmpty"]
+                elif case["id"] == "preview":
+                    read = fixture.service.adapter.invoke_capability
+                    data = read("oa.workflow.done.list", None, {"start_date": DAY, "end_date": DAY})
+                    assert data["items"][0]["date"] == DAY
+                else:
+                    assert not observer.finish(case, "")["checks"]["publicDelivery"]
+    finally:
+        fixture.close()
+
+
+def test_recovery_checks_owned_original_and_reply_without_reopening(tmp_path, monkeypatch):
+    key = tmp_path / "session.key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    monkeypatch.setenv("AGENTBRIDGE_SESSION_KEY_FILE", str(key))
+    fixture = plan_fixture.PlanWriteBoundaryTests("test_workspace_recovers_only_one_original_work_log")
+    fixture.setUp()
+    try:
+        with scenario(fixture.service, "user-a", expanded=True) as observer:
+            observer.start(CASES["fill"])
+            account, app, _, _ = fixture.workspace_log()
+            checked = observer.finish(CASES["fill"], "", card=True)
+            assert checked["checks"]["originalPending"] and checked["checks"]["cardSource"]
+            observer.start(CASES["repeat-fill"])
+            assert not observer.recovery(app, account, CASES["repeat-fill"], "", None)
+            with patch.object(app, "_ensure_dispatch_worker"):
+                events = list(app.send_chat_stream(account, message=CASES["repeat-fill"]["prompt"], idempotency_key="repeat"))
+            recovered = observer.recovery(app, account, CASES["repeat-fill"], events[-1]["text"], None)
+            assert recovered
+            result = observer.finish(CASES["repeat-fill"], events[-1]["text"], recovered=recovered)
+            assert all(result["checks"].values())
+            assert not observer.recovery(app, account, CASES["repeat-fill"], "请使用旧卡", [])
+            _, submission, _ = observer.original
+            valid_card = fixture.service.field_submissions.create_presentation(
+                submission, user_subject="user-a", endpoint_id=account["endpoint_id"]
+            )
+            card = valid_card["card_url"]
+            assert observer.same_presentation([card])
+            assert observer.same_presentation([card.replace("/input/", "/flow/input/")])
+            assert not observer.same_presentation([card + "/wrong"])
+            assert not observer.same_presentation([card, card])
+            status = "原工作日志填写卡仍在等待本人填写，本次没有新建或提交。"
+            assert observer.recovery(app, account, CASES["timeout-status"], status, [])
+            assert not observer.recovery(app, account, CASES["timeout-status"], status, ["unrelated"])
+            observer.original = (*observer.original[:2], "unrelated-interaction")
+            assert not observer.recovery(app, account, CASES["timeout-status"], status, [])
+    finally:
+        fixture.doCleanups()
+
+
+def test_missing_original_blocks_and_does_not_replay(tmp_path):
+    fixture = SkillHostAcceptance(tmp_path)
+    sent = []
+
+    def no_card(case):
+        sent.append(case["id"])
+        return "未收到", False, {}
+
+    try:
+        with scenario(fixture.service, ALICE, expanded=True) as observer:
+            for key in ("find-original", "continue-original"):
+                result = run_question(observer, CASES[key], no_card, None, None, lambda: 0)
+                assert result["blocked"] == "original_card_unverified"
+            assert sent == ["fill"]
+    finally:
+        fixture.close()
+
+
+def probe_args(path):
+    return SimpleNamespace(host="openclaw", channel="workspace", output=path, suite="expanded",
+                           questions=matrix.EXPANDED, cases=["literal-only"], model="fixture/model-a")
+
+
+def test_matrix_rejects_cross_run_reuse_and_requires_review(tmp_path, monkeypatch):
+    args = probe_args(tmp_path)
+    question = CASES["literal-only"]
+    assert matrix.pending_cases(args) == [question]
+    fixture = SkillHostAcceptance(tmp_path / "fixture")
+    try:
+        with scenario(fixture.service, ALICE, expanded=True) as observer:
+            result = run_question(observer, question, lambda _: ("联调已完成，测试还没补。", False, {}),
+                                  None, None, lambda: 0)
+        store(args, question, result)
+    finally:
+        fixture.close()
+    assert matrix.pending_cases(args) == []
+    summary = matrix.summarize(tmp_path, matrix.EXPANDED, "expanded")
+    assert summary["counts"] == {"not_run": 179, "pending_review": 1}
+    passed = matrix.summarize(tmp_path, matrix.EXPANDED, "expanded", {matrix.digest(result): "pass"})
+    assert passed["counts"] == {"not_run": 179, "passed": 1}
+    assert passed["lanes"][0]["measured"] == 1 and passed["lanes"][1]["p95Seconds"] is None
+    receipt = matrix.receipt_path(tmp_path, args.host, args.channel, question)
+    modified = json.loads(receipt.read_text())
+    modified["checks"]["noEffects"] = False
+    matrix.private_json(receipt, modified)
+    bad = matrix.summarize(tmp_path, matrix.EXPANDED, "expanded", {matrix.digest(modified): "pass"})
+    assert bad["counts"] == {"not_run": 179, "failed": 1}
+    args.model = "fixture/model-b"
+    with pytest.raises(ValueError, match="fresh output"):
+        matrix.pending_cases(args)
+    args.model = "fixture/model-a"
+    args.questions = [{**row, "prompt": "changed"} for row in matrix.EXPANDED]
+    with pytest.raises(ValueError, match="fresh output"):
+        matrix.pending_cases(args)
+    monkeypatch.setattr(matrix, "source_signature", lambda: {"commit": "a" * 40})
+    assert matrix.summarize(tmp_path, matrix.EXPANDED, "expanded")["counts"] == {"not_run": 179, "invalid": 1}

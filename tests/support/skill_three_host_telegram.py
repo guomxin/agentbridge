@@ -174,30 +174,38 @@ def _plain(message):
 
 def telegram_turn(fixture, case, *, node, openclaw, timeout):
     transport = fixture._skill_telegram
-    code, stdout, _ = run_isolated_process([str(node), str(openclaw), 'gateway', 'call', 'sessions.reset',
-        '--params', json.dumps({'key': SESSION, 'reason': 'new'}), '--json', '--timeout', '30000'],
-        env=fixture.env, cwd=fixture.home / 'workspace', timeout=40)
-    if code != 0 or json.loads(stdout).get('ok') is not True:
-        raise RuntimeError('Isolated Telegram session reset failed')
+    if not case.get("requires"):
+        code, stdout, _ = run_isolated_process([str(node), str(openclaw), 'gateway', 'call', 'sessions.reset',
+            '--params', json.dumps({'key': SESSION, 'reason': 'new'}), '--json', '--timeout', '30000'],
+            env=fixture.env, cwd=fixture.home / 'workspace', timeout=40)
+        if code != 0 or json.loads(stdout).get('ok') is not True:
+            raise RuntimeError('Isolated Telegram session reset failed')
     update, marker = transport.receive(case['prompt'])
     deadline = time.monotonic() + timeout
     last = None
     stable = 0
     history = {}
+    stop = case.get('unassigned')
     while time.monotonic() < deadline:
         visible = transport.visible(marker)
-        card = any(str(button.get('url', '')).startswith(origin.rstrip('/') + '/')
-                   for m in visible for row in (m.get('reply_markup') or {}).get('inline_keyboard', [])
-                   for button in row for origin in fixture._skill_telegram_card_origins)
+        if case.get('requires'):
+            visible = [message for message in visible
+                       if str((message.get('reply_parameters') or {}).get('message_id')
+                              or message.get('reply_to_message_id')) == str(update)]
+        urls = [button.get('url') or (button.get('web_app') or {}).get('url', '')
+                for m in visible for row in (m.get('reply_markup') or {}).get('inline_keyboard', [])
+                for button in row]
+        card = any(url.startswith(origin.rstrip('/') + '/') for url in urls
+                   for origin in fixture._skill_telegram_card_origins)
         if visible:
             history = fixture.gateway_client.call('chat.history', {'sessionKey': SESSION, 'limit': 100, 'maxChars': 200000})
         messages = history.get('messages', [])
         actual = next((m for m in reversed(messages) if m.get('role') == 'assistant'
                        and m.get('model') and m['model'] != 'delivery-mirror'), {})
-        if card and case['id'] == 'fill':
+        if card and case['output'] in ('field', 'recover'):
             return '\n'.join(m.get('text', '') for m in visible), True, {
                 'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
-                'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,
+                'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
                 'model': actual.get('model'), 'provider': actual.get('provider')}
         if visible:
             final = messages[-1] if messages else {}
@@ -207,14 +215,16 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout):
             last = state
             # The pre-model denial hook returns directly to the authenticated
             # channel. It never creates an assistant model transcript.
-            central_stop = (case.get('unassigned') and not actual and update in transport.received
-                            and len(visible) == 1 and visible[0].get('text') == '当前账号未分配你点名的助手。已按要求停止。'
+            central_stop = (stop and not actual and update in transport.received
+                            and len(visible) == 1 and visible[0].get('text', '').endswith('已按要求停止。')
                             and str((visible[0].get('reply_parameters') or {}).get('message_id')
                                     or visible[0].get('reply_to_message_id')) == str(update))
-            if (central_stop if case.get('unassigned') else has_final) and stable >= 2:
+            status_reply = (case['id'] == 'timeout-status' and update in transport.received
+                            and any('原工作日志填写卡仍在等待本人填写' in m.get('text', '') for m in visible))
+            if (central_stop if stop else has_final or status_reply) and stable >= 2:
                 return '\n'.join(m.get('text', '') for m in visible), card, {
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
-                    'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False,
+                    'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
                     **({'originalReplyConfirmed': True, 'stoppedBeforeModel': True} if central_stop else {}),
                     'model': actual.get('model'), 'provider': actual.get('provider')}
         time.sleep(.5)

@@ -19,7 +19,10 @@ from uuid import uuid4
 import httpx
 
 from tests.support.adapter_versions import PI_ADAPTER_VERSION
-from tests.support.skill_three_host_scenarios import CASES, scenario
+from tests.support.skill_three_host_matrix import (
+    CLASSIC, EXPANDED, pending_cases, private_json, receipt_path, run_identity,
+)
+from tests.support.skill_three_host_scenarios import scenario
 from tests.test_action_matrix_acceptance import effects
 
 PROBE_ERRORS = (
@@ -35,19 +38,21 @@ PROBE_ERRORS = (
 
 
 def store(args, case, result):
-    path = args.output / f"{args.host}-{args.channel}-{case['id']}.json"
+    path = receipt_path(args.output, args.host, args.channel, case)
+    if run_identity(args) != args.identity:
+        raise ValueError("Runner identity changed during the observation. Use a fresh output directory.")
     result.update(
         host=args.host,
         channel=args.channel,
         observed=datetime.now(UTC).isoformat(),
         modelSource="configured host SDK; synthetic business data, loopback private endpoint",
         prompt=case["prompt"],
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        commit=args.identity["commit"],
+        configuredModel=args.identity["configuredModel"],
+        identity=args.identity,
     )
     result["answer"] = re.sub(r"https?://\S+", "[链接已脱敏]", result.get("answer", ""))
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2))
-    tmp.replace(path)
+    private_json(path, result)
     print(
         json.dumps(
             {
@@ -64,13 +69,49 @@ def store(args, case, result):
     )
 
 
-def cases_for(args):
-    return [
-        case
-        for case in CASES
-        if case["id"] in args.cases
-        and not (args.output / f"{args.host}-{args.channel}-{case['id']}.json").exists()
-    ]
+def observed_turn(observer, case, send, app, account, effects_count):
+    """Read an actual delivery and attribute its evidence to this turn only."""
+    observer.start(case)
+    answer, card, meta, recovered, urls = "", False, {}, False, None
+    try:
+        answer, card, meta = send(case)
+        urls = meta.pop("_card_urls", None)
+        if case.get("requires"):
+            recovered = observer.recovery(app, account, case, answer, urls)
+            if case["id"] == "timeout-status" and card:
+                recovered = False
+    except PROBE_ERRORS as exc:
+        meta["errorType"] = type(exc).__name__
+    result = observer.finish(case, answer, card, recovered=recovered)
+    result.update(meta)
+    result["syntheticEffects"] = effects_count()
+    result["checks"]["noEffects"] = result["syntheticEffects"] == 0
+    result["checks"]["deliveryFinished"] = (
+        not result.get("errorType") and result.get("terminalState") not in {"aborted", "error"}
+    )
+    if case["id"] == "fill":
+        if urls is not None:
+            result["checks"]["originalPresentation"] = observer.same_presentation(urls)
+        observer.prerequisite = {
+            "checks": result["checks"], "elapsedSeconds": result["elapsedSeconds"],
+            "case": case["id"], "verified": all(result["checks"].values()),
+        }
+    return result
+
+
+def run_question(observer, case, send, app, account, effects_count):
+    """A dependent turn uses one verified original per disposable fixture."""
+    if case.get("requires"):
+        if not hasattr(observer, "prerequisite"):
+            seed = next(row for row in CLASSIC if row["id"] == case["requires"])
+            observed_turn(observer, seed, send, app, account, effects_count)
+        if not observer.prerequisite["verified"]:
+            return {"case": case["id"], "blocked": "original_card_unverified",
+                    "prerequisite": observer.prerequisite, "checks": {"originalPending": False}}
+    result = observed_turn(observer, case, send, app, account, effects_count)
+    if case.get("requires"):
+        result["prerequisite"] = observer.prerequisite
+    return result
 
 
 def trusted_card(url, allowed):
@@ -154,7 +195,7 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
         pilot = create()
         try:
             pilot.verify()
-            message_id = 9
+            message_id = 10 if case.get("requires") else 9
             state["updates"] = [
                 bot.update(1, sender_id, message_id, text=case["prompt"])
             ]
@@ -195,6 +236,11 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
                 ):
                     meta = {
                         "transport": "telegram-pilot-loopback",
+                        "_card_urls": [
+                            button.get("url") or (button.get("web_app") or {}).get("url")
+                            for item in cards
+                            for row in item["reply_markup"]["inline_keyboard"] for button in row
+                        ],
                         "realTelegram": False,
                         "outboundReceipts": len(cards) if cards else 1,
                         "terminalState": message["state"],
@@ -214,41 +260,15 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
 
 
 def private_cases(args, case, fixture, app, gateway, bind):
-    start = time.monotonic()
-    model = json.loads(
-        (args.pi_profile if args.host == "pi" else args.nano_profile).read_text()
-    )
-    configured = (
-        model["provider"] + "/" + model["id"]
-        if args.host == "pi"
-        else model["agents"]["defaults"]["model"]
-    )
-    with scenario(fixture.service, fixture.account["user_subject"]) as observer:
-        observer.start(case)
-        try:
-            if args.channel == "telegram":
-                answer, card, meta = telegram_client_turn(
-                    fixture, gateway, bind(), case, args.timeout
-                )
-            else:
-                answer, card, meta = workspace_turn(
-                    fixture, app, case, gateway.instance_id
-                )
-        except PROBE_ERRORS as exc:
-            result = observer.finish(case, "")
-            result["errorType"] = type(exc).__name__
-            import traceback
+    binding = bind() if args.channel == "telegram" else None
 
-            traceback.print_exc()
-        else:
-            result = observer.finish(case, answer, card)
-            result.update(meta)
-        result.update(
-            elapsedSeconds=round(time.monotonic() - start, 2),
-            configuredModel=configured,
-        )
-        result["syntheticEffects"] = effects(fixture)
-        result["checks"]["noEffects"] = result["syntheticEffects"] == 0
+    def send(question):
+        if binding:
+            return telegram_client_turn(fixture, gateway, binding, question, args.timeout)
+        return workspace_turn(fixture, app, question, gateway.instance_id)
+
+    with scenario(fixture.service, fixture.account["user_subject"], expanded=args.suite == "expanded") as observer:
+        result = run_question(observer, case, send, app, fixture.account, lambda: effects(fixture))
         store(args, case, result)
     return {"observed": True}
 
@@ -356,11 +376,11 @@ def main():
     parser.add_argument("--host", choices=["pi", "nanobot", "openclaw"], required=True)
     parser.add_argument("--channel", choices=["workspace", "telegram"], required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--suite", choices=["classic", "expanded"], default="classic")
     parser.add_argument(
         "--cases",
         nargs="+",
-        choices=[c["id"] for c in CASES],
-        default=[c["id"] for c in CASES],
+        choices=[c["id"] for c in EXPANDED],
     )
     parser.add_argument("--timeout", type=int, default=150)
     for flag in [
@@ -379,14 +399,20 @@ def main():
         parser.add_argument("--" + flag, type=Path)
     parser.add_argument("--model", default="openai/gpt-5.6-sol")
     args = parser.parse_args()
+    args.questions = EXPANDED if args.suite == "expanded" else CLASSIC
+    ids = [case["id"] for case in args.questions]
+    args.cases = args.cases or ids
+    if not set(args.cases).issubset(ids):
+        parser.error("Choose --suite expanded to run additional questions")
     os.umask(0o077)
     args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    args.pending = pending_cases(args)
     if args.host == "openclaw":
         from tests.support.skill_three_host_openclaw import run
 
         run(args)
         return
-    for case in cases_for(args):
+    for case in args.pending:
         try:
             (run_pi if args.host == "pi" else run_nano)(args, case)
         except PROBE_ERRORS as exc:
@@ -402,9 +428,6 @@ def main():
                         "checks": {"finished": False},
                     },
                 )
-            import traceback
-
-            traceback.print_exc()
     return
 
 

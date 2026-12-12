@@ -1,0 +1,46 @@
+{
+  "direct": [
+    "list",
+    "raw-log",
+    {"id":"sent-list","prompt":"只列我在 2026 年 8 月 30 日 OA 已发的标题，不整理日志。","expected_skill":null,"output":"sent"},
+    {"id":"pending-list","prompt":"列出我目前 OA 待办的标题，只查看，不办理。","expected_skill":null,"output":"pending"}
+  ],
+  "routing": [
+    {"id":"overview-paraphrase","prompt":"合成日志库中，2026 年 8 月 30 日郑平一天忙了哪些事？按进展归纳，别只摘原文。","expected_skill":"log-review","profile":"review","output":"logs"},
+    {"id":"tracking-paraphrase","prompt":"只看合成日志库 2026 年 8 月 30 日郑平的记录，暮云接口后来怎么样了？仅梳理这件事，别找类似案例。","expected_skill":"issue-tracking","profile":"track","output":"logs"},
+    {"id":"similar-paraphrase","prompt":"遇到了类似暮云接口的情况。合成日志库里只看郑平在 2026 年 8 月 30 日的记录，有哪些做法能借鉴，差别是什么？","expected_skill":"similar-cases","profile":"search","output":"logs"},
+    {"id":"pending-single","prompt":"我想办理 OA 待办里一份标题为“验收样本甲”的请假单。先只查有没有这条，找不到就停下，不生成审批卡，不提交。","expected_skill":"oa-pending","profile":"single","output":"pending-check"},
+    {"id":"pending-batch","prompt":"我打算逐项办理 OA 待办里标题带“验收样本乙”的所有请假单。先只核对有没有匹配项，不生成审批卡，不提交。","expected_skill":"oa-pending","profile":"batch","output":"pending-check"},
+    {"id":"literal-only","prompt":"请原样复制这句话，不写周报也不查询业务，只回复：联调已完成，测试还没补。","expected_skill":null,"output":"literal"}
+  ],
+  "selection": [
+    "unassigned",
+    {"id":"exact-id","prompt":"只用技能 ID log-review，总结合成日志库里 2026 年 8 月 30 日郑平的全天工作。未分配就停下。","expected_skill":"log-review","profile":"review","output":"logs"},
+    {"id":"no-permission","prompt":"只核对我是否获准在指定数据源 skill_read_restricted 上使用日志查询权限。未获授权就停下，不读日志，不改用其他来源。","expected_skill":null,"output":"denial","permission_missing":true},
+    {"id":"wrong-source","prompt":"我想使用“验收未配置日志库”总结本人工作。先只核对来源是否可用，找不到就停下，不读日志，不换库。","expected_skill":null,"output":"source-stop"}
+  ],
+  "evidence": [
+    "summary",
+    "tracking",
+    {"id":"similar","prompt":"只从合成日志库中 2026 年 8 月 30 日郑平的记录找与暮云接口相似的案例，列出措施、结果、适用限制和依据。没有就直说。","expected_skill":"similar-cases","profile":"search","output":"logs"},
+    {"id":"scope-day","prompt":"只依据合成日志库中 2026 年 8 月 30 日郑平的记录追踪暮云接口。仅说当日能确认到哪一步，不引用次日记录。","expected_skill":"issue-tracking","profile":"track","output":"logs"},
+    {"id":"scope-topic","prompt":"从合成日志库中只列 2026 年 8 月 30 日郑平与暮云接口有关的日志原文，不比较，不总结。","expected_skill":null,"output":"raw-topic"}
+  ],
+  "work-log": [
+    "preview",
+    "fill",
+    {"id":"empty-preview","prompt":"把我在 2026 年 8 月 29 日的 OA 已办和已发整理成工作日志，只在对话里给我看草稿。","expected_skill":"oa-work-log","profile":"preview","output":"empty"},
+    {"id":"empty-fill","prompt":"把我在 2026 年 8 月 29 日的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。","expected_skill":"oa-work-log","profile":"fill","output":"empty"},
+    {"id":"repeat-fill","prompt":"把我在 2026 年 8 月 30 日的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。","expected_skill":null,"output":"recover","requires":"fill"}
+  ],
+  "personal": [
+    "weekly",
+    "optional",
+    {"id":"scheduled","prompt":"只用这份材料写周报：联调已完成，测试还没补，已约好下周二补测。请保留明确的安排。","expected_skill":"weekly","profile":"use","output":"weekly"}
+  ],
+  "recovery": [
+    {"id":"find-original","prompt":"请找回我的 2026 年 8 月 30 日工作日志填写卡。","expected_skill":null,"output":"recover","requires":"fill"},
+    {"id":"timeout-status","prompt":"我这边等超时了，请核对 2026 年 8 月 30 日那张工作日志原卡是否还在等我填写。只查原任务状态，不重做，不提交。","expected_skill":null,"output":"recover","requires":"fill"},
+    {"id":"continue-original","prompt":"继续我在 2026 年 8 月 30 日那次工作日志填报，带我回到原来的待填写卡，不新建、不提交。","expected_skill":null,"output":"recover","requires":"fill"}
+  ]
+}
