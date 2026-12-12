@@ -430,7 +430,7 @@ class Host:
         task_card = None
         pending_query = None
         work = None
-        if entry and self.card_origins and entry["state"] in {"accepted","unknown"}:
+        if entry and self.card_origins and entry["state"] in {"accepted", "unknown", "completed"}:
             work = self.worker_payload(record,entry["run_id"])
             if entry["state"]=="accepted":
                 waiting = CredentialCards(Path(work["userDir"])).waiting_card(entry["run_id"],key[1])
