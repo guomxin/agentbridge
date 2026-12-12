@@ -13,6 +13,11 @@ from .telegram_identity import verify_telegram_binding
 from .telegram_presentation import interaction_can_open, normalize_interaction
 
 
+def _interaction_key(value):
+    # Interaction keys are URL-safe opaque IDs. Only task IDs use UUIDs.
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{16,128}", value))
+
+
 def _owned(task, request):
     return (
         isinstance(task, dict)
@@ -92,7 +97,7 @@ async def navigate(host, record, body):
             if original.get("status") != "waiting":
                 return {"state": original.get("status", "unavailable")}
             if (original.get("endpointId") != request["endpoint"] or not identifier(original.get("taskId"))
-                    or not identifier(original.get("interactionId"))):
+                    or not _interaction_key(original.get("interactionId"))):
                 raise web.HTTPForbidden()
             if original.get("lookupOnly") is True:
                 return {"state": "waiting_user", "lookupOnly": True, "taskId": original["taskId"]}
@@ -123,7 +128,7 @@ async def navigate(host, record, body):
                 for task in result.get("tasks", []) if _owned(task, request)
             ]}
         if kind == "interaction":
-            valid_key = isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key)
+            valid_key = _interaction_key(key)
         else:
             valid_key = identifier(key)
         if not valid_key:

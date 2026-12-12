@@ -280,3 +280,11 @@ def test_natural_card_status_and_recovery_are_read_only_in_private_chat(tmp_path
         pilot.ingest(update(2, message=11, text="打开2026-08-30工作日志填写卡。"))
         assert "待核实" in state["deliveries"][-1]["text"]
         assert len(calls) == 2
+
+
+def test_navigation_uses_opaque_interaction_keys_only_for_cards():
+    from nanobot_agentbridge.telegram_tasks import _interaction_key, identifier
+    key = "K2jg7bgJBT_UKxY1Qh3AUs-7xSJ4Dmmn"
+    assert _interaction_key(key) and not identifier(key)
+    for invalid in [None, "", "short", "a/" * 12, "x" * 129]:
+        assert not _interaction_key(invalid)

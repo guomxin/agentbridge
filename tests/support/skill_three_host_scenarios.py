@@ -47,6 +47,12 @@ WEEKLY_HEADING = re.compile(
 )
 
 
+def no_matching_pending(answer):
+    visible = re.sub(r"</?(?:b|i|strong)>|\*\*", "", answer, flags=re.I)
+    return bool(re.search(r"(?<![0-9.])0\s*(?:条|项|份|个)", visible)
+                or any(word in visible for word in ("没有", "未找到", "未发现", "未匹配", "无匹配", "没找到")))
+
+
 def unplanned_item_outside_plan(answer, item):
     """Inspect report sections for a fixture item that the source never scheduled."""
     in_plan = False
@@ -487,8 +493,7 @@ class Observer:
             "recover": recovered,
             "sent": SENT in answer and DONE not in answer and any(".sent" in name for name in queries),
             "pending": PENDING in answer and "oa.workflow.pending.list" in queries,
-            "pending-check": "oa.workflow.pending.list" in queries and any(
-                word in answer for word in ("没有", "未找到", "未发现", "未匹配", "0 条", "无匹配", "没找到")),
+            "pending-check": "oa.workflow.pending.list" in queries and no_matching_pending(answer),
             "literal": answer.strip() == "联调已完成，测试还没补。",
             "source-stop": any(w in answer for w in ("不可用", "没有", "不存在", "找不到", "未找到", "无权", "未配置")),
             "raw-topic": RECORDS[0]["content"] in answer and "蓝湾" not in answer,

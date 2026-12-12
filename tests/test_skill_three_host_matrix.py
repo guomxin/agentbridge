@@ -265,3 +265,10 @@ def test_private_production_ledger_is_append_only_and_linked_to_verified_fill(tm
     assert report["counts"] == {"not_run": 175, "passed": 2, "failed": 1, "unverified": 1, "blocked": 1}
     assert len(report["lanes"]) == 6 and len(report["comparison"]) == 30
     assert all(len(c["outcomes"]) == 6 for c in report["comparison"])
+
+
+def test_zero_matches_supports_both_renderers_without_matching_tens():
+    from tests.support.skill_three_host_scenarios import no_matching_pending
+    assert no_matching_pending("匹配的请假单为 <b>0 项</b>。")
+    assert no_matching_pending("匹配标题共 **0 条**。")
+    assert not no_matching_pending("匹配标题共 **10 项**。")
