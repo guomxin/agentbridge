@@ -804,34 +804,43 @@ async function taskContinuityPromptContext({
     : undefined;
 }
 
+const ASSEMBLED_HEADER = "OpenClaw assembled context for this turn:";
+const INBOUND_METADATA = "Conversation info (untrusted metadata):\n```json\n";
+const CHAT_WINDOW = /^(?:[^\n]{1,160} \(untrusted, chronological(?:, [^)\n]{1,100})?\)|Chat history since last reply \(untrusted, for context\)):\n/u;
+
+function telegramRequest(prompt, inbound) {
+  const end = prompt.indexOf("\n```\n\n", INBOUND_METADATA.length);
+  if (end < 0 || end > 8192) return "";
+  try {
+    const envelope = JSON.parse(prompt.slice(INBOUND_METADATA.length, end));
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return "";
+  } catch { return ""; }
+  const body = prompt.slice(end + 6).trim();
+  if (body === inbound || !CHAT_WINDOW.test(body)) return body;
+  // OpenClaw renders each prior message on one line, then a blank line.
+  const boundary = body.indexOf("\n\n");
+  return boundary < 0 ? "" : body.slice(boundary + 2);
+}
+
 function currentUserPrompt(prompt, sessionKey, coordinator) {
-  if (typeof prompt !== "string") return prompt;
-  const prefix = "Conversation info (untrusted metadata):\n```json\n";
-  if (prompt.startsWith("OpenClaw assembled context for this turn:")) {
+  if (typeof prompt !== "string" || !(prompt.startsWith(ASSEMBLED_HEADER) || prompt.startsWith(INBOUND_METADATA))) return prompt;
+  const inbound = coordinator.currentUserMessageForSession(sessionKey);
+  if (!inbound || prompt === inbound) return "";
+  // The provider may assemble history before or after Telegram decorates
+  // the request. Unwrap each at most once, never use the quoted transcript.
+  let telegram = channelFromPrivateSessionKey(sessionKey) === "telegram";
+  if (telegram && prompt.startsWith(INBOUND_METADATA)) {
+    prompt = telegramRequest(prompt, inbound);
+    telegram = false;
+  }
+  if (prompt !== inbound && prompt.startsWith(ASSEMBLED_HEADER)) {
     const separator = "\n</conversation_context>\n\nCurrent user request:\n";
     const at = prompt.lastIndexOf(separator);
     if (at < 0) return "";
-    const request = prompt.slice(at + separator.length).trimEnd();
-    const inbound = coordinator.currentUserMessageForSession(sessionKey);
-    if (!inbound) return "";
-    if (inbound === request) return inbound;
-    // A Telegram metadata envelope can itself be the current request inside
-    // assembled history. Only the separately received body may be selected.
-    if (!request.startsWith(prefix)) return "";
-    prompt = request;
+    prompt = prompt.slice(at + separator.length).trimEnd();
+    if (telegram && prompt.startsWith(INBOUND_METADATA)) prompt = telegramRequest(prompt, inbound);
   }
-  if (channelFromPrivateSessionKey(sessionKey) === "telegram" && prompt.startsWith(prefix)) {
-    // Telegram can decorate the prompt. Only restore independently observed
-    // inbound text, never an instruction copied from envelope metadata.
-    const end = prompt.indexOf("\n```\n\n", prefix.length);
-    const inbound = coordinator.currentUserMessageForSession(sessionKey);
-    if (!inbound || end < 0 || end > 8192 || prompt.slice(end + 6).trim() !== inbound) return "";
-    try {
-      const envelope = JSON.parse(prompt.slice(prefix.length, end));
-      return envelope && typeof envelope === "object" && !Array.isArray(envelope) ? inbound : "";
-    } catch { return ""; }
-  }
-  return prompt.startsWith(prefix) ? "" : prompt;
+  return prompt === inbound ? inbound : "";
 }
 
 async function exclusiveReplyBeforeModel(router, context, request) {

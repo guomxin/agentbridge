@@ -362,7 +362,7 @@ async function prepareRead(identity, catalog, route, selection, router, context,
         Object.assign(entry, {status:"selected", id, version, profile, source_id, precheck:Boolean(intent.check)});
         reservation = reserveSkillLoad(router, context, identity, intent.args);
         if (reservation.rejection || !reservation.createsBinding) throw new Error("reservation failed");
-        contextText = await loadInstructions(identity.client, intent, reservation, current);
+        contextText = await loadInstructions(identity.client, intent, reservation, current, context);
       } else {
         contextText = route.context + "\n" + readInstructions(intent.logs);
       }
