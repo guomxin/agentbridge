@@ -314,10 +314,11 @@ def scenario(service, owner, *, weekly=None, expanded=False):
     observer = Observer(service, owner, weekly, select, queries, optional)
     real_route = skill_selection.runtime_selection
 
-    def observe_route(catalog, query, decision):
-        response = real_route(catalog, query, decision)
+    def observe_route(catalog, query, decision, **kwargs):
+        response = real_route(catalog, query, decision, **kwargs)
         observer.routes.append({"kind": response["kind"], "exact_prompt": query == observer.prompt,
-                                "pending_check": bool(response.get("pending_check"))})
+                                "pending_check": bool(response.get("pending_check")),
+                                "preload": bool(response.get("preload")), "log_scope": bool(response.get("log_request"))})
         return response
 
     with ExitStack() as stack:
