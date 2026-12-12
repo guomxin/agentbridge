@@ -50,7 +50,7 @@ const grant =
     : null;
 const message =
   mode === "send-stream"
-    ? requiredText(input.message, "message", 20_000)
+    ? requiredText(input.message, "message", 20_384)
     : null;
 const attachments =
   mode === "send-stream" ? normalizeChatAttachments(input.attachments) : [];

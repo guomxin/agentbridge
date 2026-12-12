@@ -862,6 +862,8 @@ class WorkspaceStore:
         attachment_store: TimelineAttachmentStore,
         media_base_url: str,
         skill_trial: dict | None = None,
+        skill_choice: dict | None = None,
+        validate_skill_choice: Callable[[dict], None] | None = None,
         expected_revision: int | None = None,
         instance_id: str | None = None,
         continuation_task_id: str | None = None,
@@ -935,7 +937,8 @@ class WorkspaceStore:
                     origin_endpoint_id=host["endpoint_id"],
                     conversation_ref=host["session_key"],
                     message_key=message_key,
-                    payload_hash=_host_dispatch_payload_hash(message, stored_attachments, skill_trial, continuation_task_id),
+                    payload_hash=_host_dispatch_payload_hash(
+                        message, stored_attachments, skill_trial, continuation_task_id, skill_choice),
                     idempotency_key=idempotency_key,
                     attachment_refs=[item["attachment_id"] for item in stored_attachments],
                     deadline_seconds=60,
@@ -944,6 +947,10 @@ class WorkspaceStore:
                 # expiration or while a different request fills the queue.
                 if reused:
                     return dispatch, True
+                if skill_choice is not None:
+                    if skill_trial or continuation_task_id or validate_skill_choice is None:
+                        raise ValueError("不能在试用或续办时更换助手。")
+                    validate_skill_choice(skill_choice)
                 trial_snapshot = None
                 if skill_trial is not None:
                     if validate_skill_trial is None:
@@ -959,7 +966,8 @@ class WorkspaceStore:
                     _workspace_chat=not (skill_trial or continuation_task_id),
                     text=message,
                     payload={"attachments": timeline_attachments,
-                             **({'skillTrial': trial_snapshot} if trial_snapshot else {})},
+                             **({'skillTrial': trial_snapshot} if trial_snapshot else {}),
+                             **({'skillChoice': skill_choice} if skill_choice else {})},
                 )
                 # Older releases could leave a timeline message without a
                 # dispatch. Never attach a new payload hash to different text.
@@ -968,9 +976,10 @@ class WorkspaceStore:
                     or entry["text"] != message.replace("\0", "").strip()
                     or (entry["payload"].get("attachments") or []) != timeline_attachments
                     or entry["payload"].get("skillTrial") != trial_snapshot
+                    or entry["payload"].get("skillChoice") != skill_choice
                 ):
                     raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
-                if not (stored_attachments or skill_trial or continuation_task_id):
+                if not (stored_attachments or skill_trial or skill_choice or continuation_task_id):
                     from agentbridge.workspace.work_log_recovery import request, candidates
                     target = request(message)
                     if target and candidates(connection, user_subject, host["endpoint_id"], entry["created_at"], target):
@@ -2340,6 +2349,7 @@ def _host_dispatch_payload_hash(
     attachments: list[dict],
     skill_trial: dict | None = None,
     continuation_task_id: str | None = None,
+    skill_choice: dict | None = None,
 ) -> str:
     canonical = {
         "message": message,
@@ -2357,6 +2367,8 @@ def _host_dispatch_payload_hash(
         canonical['continuationTaskId'] = continuation_task_id
     if skill_trial is not None:
         canonical['skillTrial'] = skill_trial
+    if skill_choice is not None:
+        canonical['skillChoice'] = skill_choice
     encoded = json.dumps(
         canonical,
         ensure_ascii=False,

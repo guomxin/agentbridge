@@ -30,6 +30,7 @@ from agentbridge.core.timeline_attachments import (
     public_attachment,
 )
 from agentbridge.workspace.gateway import GatewayRequestError, OpenClawGatewayClient
+from agentbridge.workspace.skill_choice import host_message, normalize_choice, verify_choice
 from agentbridge.workspace.stores import WorkspaceConflictError, normalize_skill_trial
 from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID
 from agentbridge.workspace.performance import WorkspacePerformance
@@ -1580,6 +1581,7 @@ class WorkspaceApplication:
         idempotency_key: str | None = None,
         attachments: list[dict] | None = None,
         skill_trial: dict | None = None,
+        skill_choice: dict | None = None,
         instance_id: str | None = None,
         expected_revision: int | None = None,
         continuation_task_id: str | None = None,
@@ -1589,6 +1591,9 @@ class WorkspaceApplication:
         message = str(message or "").strip()
         normalized_attachments = _validated_chat_attachments(attachments)
         skill_trial = normalize_skill_trial(skill_trial)
+        skill_choice = normalize_choice(skill_choice)
+        if skill_choice and (skill_trial or continuation_task_id):
+            raise ValueError("不能在试用或续办时更换助手。")
         if skill_trial is not None and (not message or len(message) > 3000 or '\0' in message or normalized_attachments):
             raise ValueError('短试用仅支持1至3000字的文本，不支持附件')
         if not message and normalized_attachments:
@@ -1607,6 +1612,8 @@ class WorkspaceApplication:
             media_base_url=self.service.trusted_card_base_url,
             instance_id=instance_id, expected_revision=expected_revision, continuation_task_id=continuation_task_id,
             skill_trial=skill_trial,
+            skill_choice=skill_choice,
+            validate_skill_choice=lambda choice: verify_choice(self.service, account["user_subject"], choice),
             validate_skill_trial=lambda db, trial: self.service.skill_authoring.validate_workspace_trial(
                 db, account['user_subject'], trial),
         )
@@ -1843,7 +1850,7 @@ class WorkspaceApplication:
             return
 
         try:
-            message, attachments = self._host_dispatch_payload(dispatch)
+            message, attachments = self._host_dispatch_payload(dispatch, for_host=True)
             trial = self.store.skill_trial_for_dispatch(dispatch['dispatch_id'], user_subject=dispatch['user_subject'])
         except Exception as exc:
             self._fail_dispatch_before_accept(
@@ -2012,6 +2019,7 @@ class WorkspaceApplication:
     def _host_dispatch_payload(
         self,
         dispatch: dict,
+        *, for_host: bool = False,
     ) -> tuple[str, list[dict]]:
         entry = self.service.tasks.get_timeline_message(
             user_subject=dispatch["user_subject"],
@@ -2037,7 +2045,12 @@ class WorkspaceApplication:
                     "content": base64.b64encode(record["body"]).decode("ascii"),
                 }
             )
-        return str(entry["text"]), attachments
+        text = str(entry["text"])
+        choice = normalize_choice(entry["payload"].get("skillChoice"))
+        if for_host and choice:
+            verify_choice(self.service, dispatch["user_subject"], choice)
+            text = host_message(choice, text)
+        return text, attachments
 
     def _defer_dispatch(self, dispatch: dict, error_code: str) -> None:
         retry_count = max(int(dispatch.get("retry_count") or 0), 0)
@@ -2446,6 +2459,7 @@ class WorkspaceApplication:
         idempotency_key: str | None = None,
         attachments: list[dict] | None = None,
         skill_trial: dict | None = None,
+        skill_choice: dict | None = None,
         instance_id: str | None = None,
         expected_revision: int | None = None,
         continuation_task_id: str | None = None,
@@ -2458,6 +2472,7 @@ class WorkspaceApplication:
             idempotency_key=idempotency_key,
             attachments=attachments,
             skill_trial=skill_trial,
+            skill_choice=skill_choice,
             instance_id=instance_id, expected_revision=expected_revision, continuation_task_id=continuation_task_id,
         ):
             if item.get("type") != "accepted":

@@ -320,7 +320,7 @@ def create_workspace_http_server(
                     return
                 if route.path == "/api/skills":
                     from agentbridge.core.business_skills import skill_catalog
-                    self._json(200, skill_catalog(application.service, account["user_subject"]))
+                    self._json(200, skill_catalog(application.service, account["user_subject"], source_names=True))
                     return
                 if original_match:
                     from agentbridge.database.independent import DatabaseRejected, rejection_result
@@ -1435,18 +1435,21 @@ def _public_gateway_stream_error(error: GatewayRequestError) -> dict[str, Any]:
 
 
 def _chat_host_selection(body: dict) -> dict:
+    choice = {"skill_choice": body["skillChoice"]} if "skillChoice" in body else {}
     if "continuationTaskId" in body:
+        if choice:
+            raise ValueError("继续原任务时不能更换助手。")
         key = _required_string(body, "continuationTaskId")
         if not re.fullmatch(r"[0-9a-f-]{36}", key) or {"instanceId", "expectedRevision"} & body.keys():
             raise ValueError("原任务标识无效。")
         return {"continuation_task_id": key}
     if not ({"instanceId", "expectedRevision"} & body.keys()):
-        return {}
+        return choice
     instance_id = _required_string(body, "instanceId")
     revision = body.get("expectedRevision")
     if type(revision) is not int or revision < 0:
         raise ValueError("请选择实例，并提供当前设置版本。")
-    return {"instance_id": instance_id, "expected_revision": revision}
+    return {"instance_id": instance_id, "expected_revision": revision, **choice}
 
 
 def _required_string(body: dict, name: str) -> str:

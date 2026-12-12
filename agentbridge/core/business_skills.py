@@ -441,7 +441,7 @@ def dependency_state(service, subject, manifest, profile, source_id=None):
     return _SkillDependencies(service, subject).state(manifest["profiles"][profile], source_id)
 
 
-def skill_catalog(service, subject, *, include_all=False):
+def skill_catalog(service, subject, *, include_all=False, source_names=False):
     store = service.skills
     global_config = store.config("global")
     user = store.config("user:" + subject)
@@ -468,8 +468,15 @@ def skill_catalog(service, subject, *, include_all=False):
                       "assigned": bool(settings), "settings": settings,
                       "requires_source": any("database" in manifest["profiles"][p] for p in choices),
                       "profiles": profiles, "profile_choices": choices})
-    return {"schemaVersion": PROTOCOL, "items": items, "revision": user["revision"],
-            "global_revision": global_config["revision"], "has_more": False}
+    result = {"schemaVersion": PROTOCOL, "items": items, "revision": user["revision"],
+              "global_revision": global_config["revision"], "has_more": False}
+    if source_names:
+        eligible = {sid for item in items for profile in item["profiles"].values() for sid in profile["sources"]}
+        result["source_names"] = {
+            source["source_id"]: source.get("name") or source["source_id"]
+            for source in dependencies._database_sources() if source["source_id"] in eligible
+        } if eligible else {}
+    return result
 
 
 def validate_binding(service, subject, binding, *, capability=None):

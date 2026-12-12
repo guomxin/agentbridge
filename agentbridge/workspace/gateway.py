@@ -172,7 +172,7 @@ class OpenClawGatewayClient:
             "sessionKey": (session_key, 16, 1_024),
             "endpointKey": (endpoint_key, 1, 768),
             "grant": (grant, 32, 256),
-            "message": (message, 1, 20_000),
+            "message": (message, 1, 20_384),
             "idempotencyKey": (idempotency_key, 1, 128),
         }
         normalized: dict[str, str] = {}
