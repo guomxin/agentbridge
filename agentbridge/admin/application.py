@@ -14,6 +14,7 @@ from agentbridge.admin.stores import (
 )
 from agentbridge.core.central_service import CentralCapabilityService, session_response
 from agentbridge.core.mcp_identities import McpIdentityTokenStore
+from agentbridge.core.oa_pending_diagnostics import pending_coverage_report
 from agentbridge.core.user_grants import PERMISSIONS
 from agentbridge.core.runtime_diagnostics import HOST_CONTROL_DIAGNOSTICS
 from agentbridge.core.workspace_sync_diagnostics import message_latency
@@ -226,12 +227,14 @@ class AdminControlPlane:
         slo = self.service.runtime_governance.refresh_slo_rollups(hours=24)
         with self.service.tasks._connect() as db:
             db.execute("BEGIN")
+            pending_coverage = pending_coverage_report(db, self.service.registry)
             latency = message_latency(db)
         return {
             "generated_at": _utc_now(),
             "summary": self.service.runtime_governance.summary(),
             "evaluation": evaluation,
             "slo": slo,
+            "oa_pending_coverage": pending_coverage,
             "message_latency": latency,
             "observations": self.service.runtime_governance.list_observations(limit=20),
             "recent_signals": self.service.runtime_governance.list_signals(limit=30),

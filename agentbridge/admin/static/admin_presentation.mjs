@@ -70,20 +70,30 @@ export function table(headers, rows, filterable = false) {
 export function messageLatencyHtml(report) {
   if (!report) return "";
   const duration = value => value === 0 ? "&lt;1 ms" : fmtDuration(value);
+  const hostName = name => ({openclaw: "OpenClaw", nanobot: "NanoBot", pi: "Pi"})[name] || "--";
+  const rate = (n, total) => total ? `${(100*n/total).toFixed(1)}%（${n}/${total}）` : "--";
   const rows = report.rows.map(item => {
-    const host = {openclaw: "OpenClaw", nanobot: "NanoBot", pi: "Pi"}[item.host] || "--";
+    const host = hostName(item.host);
     const entry = item.entry === "telegram" ? "Telegram" : "Workspace";
     const stage = {reply: "提问入账至回复入账", telegram_receipt: "回复入账至 Telegram 回执",
-      quick_query: "快捷待办受理至查询成功"}[item.stage] || "--";
+      quick_query: "快捷待办受理至查询成功", first_card: "任务创建至首张办理卡关联",
+      result_receipt: "待办结果至 Telegram 回执"}[item.stage] || "--";
     return `<tr><td>${escapeHtml(host)}</td><td>${entry}</td><td>${escapeHtml(stage)}</td>
       <td>${escapeHtml(item.sample_count)}</td><td>${escapeHtml(item.unmeasured_count)}</td>
       <td>${duration(item.p50_ms)}</td><td>${duration(item.p95_ms)}</td></tr>`;
   });
+  const outcomes = (report.dispatches || []).map(d =>
+    `<tr><td>${escapeHtml(hostName(d.host))}</td><td>${escapeHtml(rate(d.timeout, d.terminal))}</td>
+      <td>${escapeHtml(rate(d.unknown, d.terminal))}</td></tr>`);
   return `<div class="view-head section-spaced"><div><h2>对话与投递耗时</h2>
     <p>按中央入账时间统计最近 ${escapeHtml(report.window_hours)} 小时。工作台对话请求、Telegram 历史和任务各取最近 ${escapeHtml(report.tail_limit)} 条记录。</p>
-    <p>回复可能包含任务状态。快捷查询含登录等待。镜像只统计已入队的回复，所有分段收到回执才计时。</p>
+    <p>回复可能包含任务状态。快捷查询含登录等待。镜像只统计已入队的回复，所有分段收到回执才计时。首张办理卡只含填写和授权卡，记录关联时间，不代表屏幕显示时间。</p>
     <p>未计时包括等待中、查询失败和证据不足的记录。Telegram 需按原消息配对，OpenClaw 私聊目前缺少这项关联。</p></div></div>
-    ${table(["宿主", "提问入口", "计时区间", "样本", "未计时", "P50", "P95"], rows)}`;
+    ${table(["宿主", "提问入口", "计时区间", "样本", "未计时", "P50", "P95"], rows)}
+    <div class="view-head section-spaced"><div><h2>工作台异常与恢复</h2>
+      <p>分母为已结束的宿主请求。超时只按明确的错误码计数，可能同时计入接收或结果未知。</p>
+      <p>“查看原任务”详情读取成功率 ${escapeHtml(rate(report.opened?.succeeded, report.opened?.attempts))}。按服务器收到的入口请求计数，不代表业务已完成。</p>
+    </div></div>${table(["宿主", "超时率", "未知率"], outcomes)}`;
 }
 export function filterRow(searchText, status, cells) {
   return `<tr data-filter-text="${escapeHtml(String(searchText).toLowerCase())}" data-filter-status="${escapeHtml(status || "")}">${cells}</tr>`;
@@ -155,4 +165,19 @@ export function skillReviewQualityHtml(q, selectedProfiles = [], {canReview = fa
     }).join('')}`:''}
     ${problemHtml}
     ${manual?`<p>申请中有模式仅有人工样例。批准时须说明人工验证方法；此说明不会被标为独立评测通过。</p><label>人工验证说明<textarea name="manual_quality_reason" maxlength="1000">${escapeHtml(q.manual_quality_reason||'')}</textarea></label>`:''}`;
+}
+
+export function pendingCoverageHtml(report) {
+  if (!report) return "";
+  const count = key => escapeHtml(report[key]);
+  const rows = report.rows.map(item => {
+    const status = {candidate: "候选", unsupported: "未支持", unknown: "未判定"}[item.outcome] || "未判定";
+    const cells = [item.template, item.registered_node, item.observed_node, status, item.reason, item.count];
+    return `<tr>${cells.map(value => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
+  });
+  return `<div class="view-head section-spaced"><div><h2>OA 待办适配情况</h2>
+    <p>从最近 ${count("operation_limit")} 条操作中取近 ${count("window_hours")} 小时最多 ${count("query_limit")} 次成功查询。本次取到 ${count("query_count")} 次，其中完整 ${count("complete_count")} 次，未取全 ${count("partial_count")} 次，记录无效或超限 ${count("invalid_count")} 次。</p>
+    <p>仅统计完整查询中待办出现的 ${count("observation_count")} 项次，同一待办跨查询重复计数。未支持 ${count("unsupported_count")} 项次，未判定 ${count("unknown_count")} 项次，候选 ${count("candidate_count")} 项次。</p>
+    <p>实际节点未判定 ${count("unknown_node_count")} 项次。候选仅表示命中当前初筛规则，未核验权限、表单或节点。无法据此判断是否转人工。</p></div></div>
+    ${table(["模板候选或类别", "登记节点或动作", "列表记录节点", "初筛结果", "原因", "出现次数"], rows)}`;
 }

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { createViewScope, createTimerSlot } from '../agentbridge/admin/static/admin_lifecycle.mjs';
 import { createAdminApi, csrfToken, restoreAdminSession } from '../agentbridge/admin/static/admin_request.mjs';
 import { createModalController, skillReviewDecision } from '../agentbridge/admin/static/admin_forms.mjs';
-import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, messageLatencyHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
+import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, pendingCoverageHtml, messageLatencyHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
 
 test('latency distinguishes missing replies, fast measurements and complete mirror receipts', () => {
   const row = {host: 'nanobot', entry: 'workspace', stage: 'reply', sample_count: 2, unmeasured_count: 3};
-  const html = messageLatencyHtml({window_hours: 24, tail_limit: 2048, rows: [
+  const html = messageLatencyHtml({window_hours: 24, tail_limit: 2048,
+    dispatches: [{host: 'pi', terminal: 5, timeout: 2, unknown: 1}],
+    opened: {attempts: 4, succeeded: 3}, rows: [
     {...row, p50_ms: 0, p95_ms: 1500},
     {...row, stage: 'telegram_receipt', p50_ms: null, p95_ms: null, sample_count: 0},
     {...row, host: '<script>', entry: 'telegram', p50_ms: 100, p95_ms: 250},
@@ -17,6 +19,8 @@ test('latency distinguishes missing replies, fast measurements and complete mirr
   assert.match(html, /&lt;1 ms.*1.5 秒/);
   assert.match(html, /回复入账至 Telegram 回执[\s\S]*<td>--<\/td><td>--<\/td>/);
   assert.match(html, /快捷待办受理至查询成功[\s\S]*2.5 秒.*6.5 秒/);
+  assert.match(html, /读取成功率 75.0%（3\/4）/);
+  assert.match(html, /Pi[\s\S]*40.0%（2\/5）[\s\S]*20.0%（1\/5）/);
   assert.doesNotMatch(html, /<script>/);
   assert.equal(messageLatencyHtml(undefined), '');
 });
@@ -344,4 +348,20 @@ test('a canceled history page read cannot change controls in a newly rendered re
   assert.equal(errors.length,1);assert.equal(errors[0].name,'AbortError');
   assert.equal(replacement.disabled,true);
   assert.equal(replacementStatus.textContent,'新视图正在加载');
+});
+
+test('OA diagnostics separate query coverage, unsupported observations and missing nodes', () => {
+  const html = pendingCoverageHtml({
+    operation_limit: 2048, query_limit: 64, window_hours: 24, query_count: 4,
+    complete_count: 2, partial_count: 1, invalid_count: 1, observation_count: 5,
+    candidate_count: 0, unknown_count: 0, unsupported_count: 5, unknown_node_count: 5,
+    rows: [{template: "采购类", registered_node: "—", observed_node: "未判定",
+      outcome: "unsupported", reason: "未匹配模板规则<script>", count: 5, title: "private-title"}]
+  });
+  assert.match(html, /完整 2 次，未取全 1 次/);
+  assert.match(html, /跨查询重复计数。未支持 5 项次/);
+  assert.match(html, /实际节点未判定 5 项次/);
+  assert.match(html, /采购类.*未判定.*未支持.*未匹配模板规则&lt;script&gt;/);
+  assert.doesNotMatch(html, /private-title|<script>/);
+  assert.equal(pendingCoverageHtml(undefined), "");
 });

@@ -1397,7 +1397,7 @@ function appendWaitingTaskButton(container, taskId) {
   button.className = "secondary";
   button.textContent = "查看原任务";
   button.addEventListener("click", async () => {
-    if (await switchView("tasks") !== false) await loadTaskDetail(taskId);
+    if (await switchView("tasks") !== false) await loadTaskDetail(taskId, {fromWaiting: true});
   });
   container.append(button);
 }
@@ -1581,7 +1581,7 @@ async function loadTasks(options = {}) {
   await taskSearch.load(options);
 }
 
-async function loadTaskDetail(taskId) {
+async function loadTaskDetail(taskId, {fromWaiting = false} = {}) {
   if (state.taskPanel === 'watches') selectTaskPanel('records', {load:false});
   const scope = viewScope.replace("task-detail");
   const api = scopedApi(scope);
@@ -1594,7 +1594,7 @@ async function loadTaskDetail(taskId) {
   if (!preserveDetail) detail.replaceChildren(emptyState("正在读取任务"));
   try {
     const ticket = projectionOrder.begin();
-    const result = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+    const result = await api(`/api/tasks/${encodeURIComponent(taskId)}${fromWaiting ? "?from=waiting" : ""}`);
     scope.assertCurrent();
     if (state.selectedTaskId === taskId && detailRequest === state.taskDetailRequest) {
       if (projectionOrder.accept(taskId, ticket)) {

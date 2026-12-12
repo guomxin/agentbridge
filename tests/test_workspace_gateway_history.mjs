@@ -30,7 +30,10 @@ test("a timed-out reply opens only the original task from the stream or restored
   const bindings = {document, state, renderSkillTrialStatus() {}, ensureLiveMessage:() => live,
     scrollChat() {}, addLiveProgress() {}, renderChatTimeline() {}, setTimelineNode() {},
     messageElement:() => document.createElement("article"), removeMatchingHistoryMessage() {},
-    switchView:async view => assert.equal(view, "tasks"), loadTaskDetail:async id => opened.push(id)};
+    switchView:async view => assert.equal(view, "tasks"), loadTaskDetail:async (id, options) => {
+      assert.deepEqual(options, {fromWaiting: true});
+      opened.push(id);
+    }};
   const code = [handler("reconcileOriginChatMessage", "timelineEntryImages"),
     handler("appendWaitingTaskButton", "renderRunFailure"), handler("renderRunFailure", "attachDispatchCancel")].join("\n");
   const ui = new Function(...Object.keys(bindings),

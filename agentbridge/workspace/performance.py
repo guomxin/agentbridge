@@ -15,12 +15,12 @@ class WorkspacePerformance:
         self._seen = set()
 
     def record_action(self, account, kind, request_key, *, started, started_at, task_id=None, status="succeeded"):
-        if kind not in {"query", "selection", "recovery_probe", "recovery_prepare"} or not isinstance(request_key, str) or not re.fullmatch(r"[A-Za-z0-9_:-]{16,128}", request_key):
+        if kind not in {"query", "selection", "recovery_probe", "recovery_prepare", "open_original"} or not isinstance(request_key, str) or not re.fullmatch(r"[A-Za-z0-9_:-]{16,128}", request_key):
             return
         try:
             trace, _ = self.governance.ensure_trace(user_subject=account["user_subject"], task_id=task_id,
                 request_id=f"workspace-action:{kind}:{request_key}", origin_endpoint_id=account["endpoint_id"],
-                host_type="workspace", request_kind="read" if kind in {"query", "recovery_probe"} else "interaction", lock_timeout=.02)
+                host_type="workspace", request_kind="read" if kind in {"query", "recovery_probe", "open_original"} else "interaction", lock_timeout=.02)
             self.governance.record_timing(trace_id=trace["trace_id"], stage=f"workspace.action.{kind}",
                 started_at=started_at, duration_ms=max(0, round((time.perf_counter()-started)*1000)), status=status,
                 metadata={"requestId":request_key, "taskId":task_id, "durationClock":"central.monotonic"},

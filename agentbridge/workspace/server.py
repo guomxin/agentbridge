@@ -390,13 +390,8 @@ def create_workspace_http_server(
                     route.path,
                 )
                 if task_match:
-                    self._json(
-                        200,
-                        application.task_detail(
-                            account,
-                            task_match.group(1),
-                        ),
-                    )
+                    detail = application.open_original_task if query.get("from") == ["waiting"] else application.task_detail
+                    self._json(200, detail(account, task_match.group(1)))
                     return
                 if route.path == "/api/oa-daily-digest":
                     self._json(200, application.daily_digest_settings(account))

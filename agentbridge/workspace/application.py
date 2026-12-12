@@ -288,6 +288,12 @@ class WorkspaceApplication:
         self.require_task_origin(account, task_id)
         return self._task_projection(account, task_id, include_history=True)
 
+    def open_original_task(self, account: dict, task_id: str) -> dict:
+        # This navigation hint never grants access. Keep read timings off the
+        # original business trace, including when ownership checks fail.
+        with self._time_business_action(account, "open_original", {"requestKey": str(uuid4())}):
+            return self.task_detail(account, task_id)
+
     def task_page(self, account: dict, *, q: str | None = None, system_id: str | None = None,
                   status: str = "all", updated_from: str | None = None, updated_to: str | None = None,
                   cursor: str | None = None, before_updated_at: str | None = None,
@@ -2129,7 +2135,8 @@ class WorkspaceApplication:
             dispatch["dispatch_id"],
             claim_token=dispatch["claim_token"],
             state="result_unknown",
-            error_code="HOST_RUN_RESULT_UNAVAILABLE",
+            error_code=("HOST_RUN_RESULT_TIMEOUT" if self.store.host_dispatch_result_deadline_passed(dispatch)
+                        else "HOST_RUN_RESULT_UNAVAILABLE"),
             event={
                 "type": "chat",
                 "runId": run_id,

@@ -144,7 +144,7 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         self.assertEqual(event["waitingTaskId"], self.task_id)
 
         def available():
-            detail = app.task_detail(account, event["waitingTaskId"])
+            detail = app.open_original_task(account, event["waitingTaskId"])
             return [item["interactionId"] for item in detail["interactions"] if item["presentation"].get("url")]
 
         self.assertEqual(available(), [self.waiting["interaction"]["interactionId"]])
@@ -156,6 +156,18 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         self.assertEqual(available(), [])
         self.assertIsNone(self.write.created_payload)
         self.assertEqual(self.read_calls, 2)
+        from agentbridge.core.workspace_sync_diagnostics import message_latency
+        from agentbridge.core.tasks import TaskNotFound
+        with self.assertRaises(TaskNotFound):
+            app.open_original_task(account, "00000000-0000-0000-0000-000000000000")
+        with self.service.tasks._connect() as db:
+            report = message_latency(db)
+        self.assertEqual(report["opened"], {"attempts": 5, "succeeded": 4})
+        self.assertEqual(report["dispatches"], [{"host": dispatch["agent_host"], "terminal": 1,
+                                                 "unknown": 1, "timeout": 0}])
+        first, = [r for r in report["rows"] if r["stage"] == "first_card"]
+        self.assertEqual(first["sample_count"], 1)
+        self.assertNotIn(self.task_id, str(report))
 
     def test_cancel_retires_pending_field_card_and_prevents_submission(self):
         self.start()

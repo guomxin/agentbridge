@@ -11,13 +11,14 @@ from .runtime_governance import _percentile
 _TAIL_LIMIT = 2048
 _WORKSPACE = """
     WITH recent AS (
-        SELECT dispatch_id, user_subject, agent_host, origin_endpoint_id, message_key, accepted_run_id
+        SELECT dispatch_id, user_subject, agent_host, origin_endpoint_id, message_key, accepted_run_id,
+               state, last_error_code
         FROM agent_host_dispatches ORDER BY rowid DESC LIMIT ?
     ), runs AS (
         SELECT *, count(*) OVER (PARTITION BY user_subject, origin_endpoint_id, accepted_run_id) AS matches
         FROM recent
     )
-    SELECT d.agent_host AS host, q.created_at AS question, r.created_at AS reply,
+    SELECT d.agent_host AS host, q.created_at AS question, r.created_at AS reply, d.state, d.last_error_code,
            count(m.delivery_id) AS parts,
            CASE WHEN count(m.delivery_id) = min(m.part_count) AND min(m.part_count) = max(m.part_count)
                   AND min(m.part_index) = 1 AND max(m.part_index) = count(m.delivery_id)
@@ -91,6 +92,33 @@ _QUICK_QUERY = """
 """
 
 
+# A task can ask for credentials first. Only count the first linked business
+# input or authorization card. This does not assert delivery or rendering.
+_CARDS = """
+    WITH recent AS (SELECT rowid AS id FROM agent_tasks ORDER BY rowid DESC LIMIT ?)
+    SELECT t.agent_host AS host, t.created_at AS requested,
+           CASE WHEN e.client_type='telegram' THEN 'telegram' ELSE 'workspace' END AS entry,
+           min(l.linked_at) AS ready
+    FROM recent JOIN agent_tasks t ON t.rowid=recent.id
+    JOIN client_endpoints e ON e.endpoint_id=t.origin_endpoint_id AND e.user_subject=t.user_subject
+        AND e.agent_host=t.agent_host AND e.client_type IN ('web','webchat','telegram')
+    JOIN task_interactions l ON l.task_id=t.task_id AND l.user_subject=t.user_subject
+    JOIN interactions i ON i.interaction_id=l.interaction_id AND i.user_subject=l.user_subject
+        AND i.interaction_type IN ('business_input','execution_authorization')
+    GROUP BY t.task_id
+"""
+
+_RESULT_RECEIPTS = """
+    WITH recent AS (SELECT * FROM workspace_query_deliveries ORDER BY rowid DESC LIMIT ?)
+    SELECT t.agent_host AS host, d.source_finished AS completed,
+           CASE WHEN d.state='sent' AND d.outcome='sent' AND typeof(d.receipt)='integer'
+                     AND d.receipt BETWEEN 1 AND 9007199254740991 THEN d.due END AS receipt
+    FROM recent d JOIN agent_tasks t ON t.task_id=d.task_id
+    JOIN workspace_query_destinations p ON p.question_id=d.question_id AND p.subject=t.user_subject
+        AND p.source=t.origin_endpoint_id AND p.host=t.agent_host AND p.selection='paired'
+"""
+
+
 def _timestamp(value):
     try:
         stamp = datetime.fromisoformat(value)
@@ -104,6 +132,8 @@ def message_latency(db, now=None):
     now = now or datetime.now(timezone.utc)
     start = now - timedelta(hours=24)
     groups = defaultdict(list)
+    outcomes = defaultdict(lambda: {"terminal": 0, "timeout": 0, "unknown": 0})
+    opened = {"attempts": 0, "succeeded": 0}
 
     def measure(host, entry, stage, first, last, count=1):
         if host not in {"openclaw", "nanobot", "pi"} or first is None or not start <= first <= now:
@@ -117,7 +147,17 @@ def message_latency(db, now=None):
             row[1] == "selection" for row in db.execute("PRAGMA table_info(workspace_query_destinations)")):
         for row in db.execute(_WORKSPACE, (_TAIL_LIMIT,)):
             reply = _timestamp(row["reply"])
-            measure(row["host"], "workspace", "reply", _timestamp(row["question"]), reply)
+            question = _timestamp(row["question"])
+            measure(row["host"], "workspace", "reply", question, reply)
+            if (question and start <= question <= now and row["host"] in {"openclaw", "pi", "nanobot"}
+                    and row["state"] in {"completed", "failed", "expired", "failed_before_accept",
+                                         "acceptance_unknown", "result_unknown", "stopped", "canceled"}):
+                summary = outcomes[row["host"]]
+                summary["terminal"] += 1
+                summary["unknown"] += int(row["state"] in {"acceptance_unknown", "result_unknown"})
+                summary["timeout"] += int(row["last_error_code"] in {
+                    "HOST_QUEUE_TIMEOUT", "HOST_ACCEPT_TIMEOUT", "HOST_RUN_RESULT_TIMEOUT", "GATEWAY_TIMEOUT",
+                    "GATEWAY_RUN_TIMEOUT_ABORTED", "GATEWAY_RUN_TIMEOUT_ABORT_UNCONFIRMED"})
             # For a confirmed 'sent' outcome settle() stores central receipt
             # time in due. In every other state it can be a future deadline.
             if row["parts"]:
@@ -131,6 +171,20 @@ def message_latency(db, now=None):
         for row in db.execute(_QUICK_QUERY, (_TAIL_LIMIT,)):
             measure(row["host"], row["entry"], "quick_query", _timestamp(row["requested"]),
                     _timestamp(row["completed"]))
+    if {"agent_tasks", "client_endpoints", "task_interactions", "interactions"} <= tables:
+        for row in db.execute(_CARDS, (_TAIL_LIMIT,)):
+            measure(row["host"], row["entry"], "first_card", _timestamp(row["requested"]), _timestamp(row["ready"]))
+    if {"agent_tasks", "workspace_query_deliveries", "workspace_query_destinations"} <= tables and any(
+            row[1] == "selection" for row in db.execute("PRAGMA table_info(workspace_query_destinations)")):
+        for row in db.execute(_RESULT_RECEIPTS, (_TAIL_LIMIT,)):
+            measure(row["host"], "workspace", "result_receipt", _timestamp(row["completed"]), _timestamp(row["receipt"]))
+    if "runtime_spans" in tables:
+        for row in db.execute("""SELECT status, started_at FROM runtime_spans
+                WHERE stage='workspace.action.open_original' ORDER BY started_at DESC LIMIT ?""", (_TAIL_LIMIT,)):
+            stamp = _timestamp(row["started_at"])
+            if stamp and start <= stamp <= now and row["status"] in {"succeeded", "failed"}:
+                opened["attempts"] += 1
+                opened["succeeded"] += int(row["status"] == "succeeded")
 
     rows = []
     for (host, entry, stage), samples in sorted(groups.items()):
@@ -139,7 +193,9 @@ def message_latency(db, now=None):
                      "unmeasured_count": len(samples) - len(values),
                      "p50_ms": _percentile(values, 0.50) if values else None,
                      "p95_ms": _percentile(values, 0.95) if values else None})
-    return {"window_hours": 24, "tail_limit": _TAIL_LIMIT, "rows": rows}
+    return {"window_hours": 24, "tail_limit": _TAIL_LIMIT, "rows": rows,
+            "dispatches": [{"host": host, **counts} for host, counts in sorted(outcomes.items())],
+            "opened": opened}
 
 
 def snapshot(db, subject, now):

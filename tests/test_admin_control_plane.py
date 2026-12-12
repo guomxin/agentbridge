@@ -1346,6 +1346,8 @@ class AdminHttpServerTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 200)
                 self.assertIn("slo", governance)
+                self.assertEqual(governance["oa_pending_coverage"]["observation_count"], 0)
+                self.assertEqual(governance["oa_pending_coverage"]["rows"], [])
                 self.assertEqual(governance["message_latency"]["window_hours"], 24)
                 self.assertEqual(governance["message_latency"]["rows"], [])
                 self.assertEqual(

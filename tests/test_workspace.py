@@ -2772,8 +2772,15 @@ class WorkspaceHttpServerTests(unittest.TestCase):
                     "package": package, "request_key": "http-standard-import"}},
                     ensure_ascii=False, separators=(",", ":")).encode()
                 self.assertGreater(len(body), 128 * 1024)
-                self.assertEqual(_request(port, "POST", path, body=body, origin=origin)[0], 401)
-                self.assertEqual(_request(port, "POST", path, body=body, origin=origin, cookies=cookies)[0], 401)
+                def check_early_auth_rejection(payload):
+                    # The server must reject before consuming any upload. Sending
+                    # the whole body while it closes can cause a TCP reset.
+                    for session in (None, cookies):
+                        reply = _request(port, "POST", path, origin=origin, cookies=session,
+                                         expect_continue_bytes=len(payload))
+                        self.assertEqual(reply[0], 401)
+
+                check_early_auth_rejection(body)
 
                 # The JSON object is unchanged by padding, so these failures must
                 # come from the wire byte budget, before any action is dispatched.
@@ -2810,8 +2817,7 @@ class WorkspaceHttpServerTests(unittest.TestCase):
                         wire = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
                         self.assertGreater(len(wire), 128 * 1024)
                         self.assertLess(len(wire), 514 * 1024)
-                        self.assertEqual(_request(port, "POST", path, body=wire, origin=origin)[0], 401)
-                        self.assertEqual(_request(port, "POST", path, body=wire, origin=origin, cookies=cookies)[0], 401)
+                        check_early_auth_rejection(wire)
                         status, _, updated = _request(port, "POST", path, body=wire.ljust(514 * 1024), origin=origin, **auth)
                         self.assertEqual(status, 200, updated)
                         self.assertEqual(updated["revision"], index + 2)
@@ -3541,10 +3547,15 @@ def _request(
     origin: str | None = None,
     cookies: dict[str, str] | None = None,
     csrf: str | None = None,
+    expect_continue_bytes: int | None = None,
 ) -> tuple[int, http.client.HTTPMessage, dict]:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     headers = {"Host": f"127.0.0.1:{port}"}
     payload = None
+    if expect_continue_bytes is not None:
+        assert body is None and expect_continue_bytes > 0
+        headers.update({"Content-Type": "application/json", "Expect": "100-continue",
+                        "Content-Length": str(expect_continue_bytes)})
     if body is not None:
         payload = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"

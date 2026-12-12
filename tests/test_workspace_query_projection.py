@@ -128,6 +128,10 @@ def test_shortcut_projects_without_a_model_and_binds_one_send(openclaw, button):
         assert control('ack', outcome='sent', receipt=7) == {'recorded':True}
         assert control('ack', outcome='sent', receipt=8) == {'recorded':False}
         with svc.tasks._connect() as db:
+            from agentbridge.core.workspace_sync_diagnostics import message_latency
+            result, = [r for r in message_latency(db)["rows"] if r["stage"] == "result_receipt"]
+            assert result["sample_count"] == 1 and result["entry"] == "workspace"
+            assert result["p50_ms"] == result["p95_ms"] >= 0
             assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == 1
             assert db.execute('SELECT count(*) FROM agent_host_dispatches').fetchone()[0] == 0
 
