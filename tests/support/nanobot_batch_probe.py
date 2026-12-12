@@ -27,7 +27,7 @@ def exercise(*,fixture,binding,instance,gateway,model,browser=False,skill=False)
     def reply(data):
         if skill and not any(m.get("role")=="tool" and m.get("tool_call_id")=="load-batch-skill" for m in data["messages"]):
             return None,{"id":"load-batch-skill","type":"function","function":{"name":"mcp_ab_agentbridge_skill_get",
-                "arguments":json.dumps({"skill_id":"oa-pending","expected_version":"1.5.1","profile":"batch"})}}
+                "arguments":json.dumps({"skill_id":"oa-pending","expected_version":"1.5.2","profile":"batch"})}}
         assert name in {t["function"]["name"] for t in data["tools"]}
         for row in data["messages"]:
             if row.get("role")=="tool" and row.get("tool_call_id")==identifier:

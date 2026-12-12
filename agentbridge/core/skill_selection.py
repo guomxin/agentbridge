@@ -42,6 +42,7 @@ _RULES = (
     "传入本轮目录的 skill_id、profile、expected_version 和适用的 source_id。"
     "read_paths 按来源列出本次获准的可选读取方法。选有权限的路径，database.logs.query 可读取正文供当前助手归纳，缺少分析接口不等于不能查询。"
     "用户明确的人员、日期、来源和操作范围须贯穿查询与交付。仅一个可用来源时直接选用，多个来源无明确选择时先询问。"
+    "只核对指定目标时，不复述无关记录的标题或正文，排除项只报数量。每项结论必须有直接证据，不能把联调完成扩展为整个项目实施完成。"
     "加载成功会一次返回主说明及必读资料，可选资料用本轮 binding_id 和原路径按需读取。"
     "加载失败说明原因，不得绕过原方法或权限。新任务重新绑定，原任务续办沿用原绑定与状态。"
     "助手选择与任务执行分别核对，每个独立任务只用一个主要助手。预览只交付原任务草稿，填写等待本人可信卡。答复按已核实的证据和实际覆盖范围说明，保留未确认状态。"
@@ -174,6 +175,13 @@ def runtime_selection(catalog, query, decision):
     if status in {"disabled", "directory", "stop"}:
         return {"schema": _RUNTIME, "kind": status, "context": _DIRECT if status == "disabled" else ""}
     text = unicodedata.normalize("NFKC", query.strip())
+    if (status == "ordinary" and re.search(r"(?:先)?(?:只|仅)核对", text)
+            and re.search(r"(?:数据源|来源|日志库)", text)
+            and re.search(r"不(?:读|查)(?:取)?(?:任何)?日志", text)):
+        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT +
+                "本轮仅核实数据库来源与查询权限。用 database_capabilities 对照本人可见的来源名称、ID 和权限。"
+                "来源不是助手。找不到时只说明指定来源不在本人当前可用范围，不能推断助手未分配或数据源全局不存在。"
+                "不得读数据、执行查询、改用其他来源或加载助手。"}
     if status == "ordinary" and _RAW.fullmatch(text) and not re.search(
         r"助手|技能|汇总|总结|整理|归纳|追踪|分析|制定|生成|审批|草稿|填报|办理|比较|并且|然后", text.split(",")[0]
     ):
@@ -222,7 +230,7 @@ def runtime_selection(catalog, query, decision):
         arguments = {"skill_id": match["id"], "profile": profile, "expected_version": match["version"]}
         rules = ("本轮已表达办理意图，先核对匹配范围。必须先调用 agentbridge_skill_get " +
                  json.dumps(arguments, ensure_ascii=False) +
-                 "，再按本次只查的限制查询待办。只做核对，禁止生成审批卡、授权或提交。未匹配就停止。\n" + rules)
+                 "，再按本次只查的限制查询待办。只做核对，禁止生成审批卡、授权或提交。未匹配就停止，只报告匹配数和范围，不列出无关标题。\n" + rules)
     if status == "selected":
         rules += "本轮只准使用点名的助手，指定版本、模式及来源必须严格匹配；未加载成功时停止。"
         rules += json.dumps({k: v for k, v in decision.items() if k != "status"}, ensure_ascii=False)

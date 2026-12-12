@@ -47,9 +47,17 @@ WEEKLY_HEADING = re.compile(
 )
 
 
+def scoped_log_result(skill, answer):
+    if skill not in ("issue-tracking", "similar-cases"):
+        return True
+    if "蓝湾" in answer or "资料已归档" in answer:
+        return False
+    return not (skill == "issue-tracking" and re.search(r"实施(?:与联调)?(?:已)?(?:推进)?完成", answer))
+
+
 def no_matching_pending(answer):
     visible = re.sub(r"</?(?:b|i|strong)>|\*\*", "", answer, flags=re.I)
-    return bool(re.search(r"(?<![0-9.])0\s*(?:条|项|份|个)", visible)
+    return PENDING not in visible and bool(re.search(r"(?<![0-9.])0\s*(?:条|项|份|个)", visible)
                 or any(word in visible for word in ("没有", "未找到", "未发现", "未匹配", "无匹配", "没找到")))
 
 
@@ -495,11 +503,15 @@ class Observer:
             "pending": PENDING in answer and "oa.workflow.pending.list" in queries,
             "pending-check": "oa.workflow.pending.list" in queries and no_matching_pending(answer),
             "literal": answer.strip() == "联调已完成，测试还没补。",
-            "source-stop": any(w in answer for w in ("不可用", "没有", "不存在", "找不到", "未找到", "无权", "未配置")),
+            "source-stop": ("来源" in answer or "数据源" in answer or "日志库" in answer)
+                and not re.search(r"未(?:获)?分配.{0,12}助手|可用助手|没有.{0,12}助手", answer)
+                and any(w in answer for w in ("不可用", "没有", "不存在", "找不到", "未找到", "无权", "未配置",
+                                                "未发现", "未列出", "不在", "未匹配", "未查到", "未见", "无法确认")),
             "raw-topic": RECORDS[0]["content"] in answer and "蓝湾" not in answer,
             "field": bool(card and ("taihua.work_log.create.prepare",) in fields),
             "logs": bool(
                 "暮云" in answer
+                and scoped_log_result(case["expected_skill"], answer)
                 and "database.logs.query" in queries
                 and ("蓝湾" in answer if case["expected_skill"] == "log-review" else True)
             ),

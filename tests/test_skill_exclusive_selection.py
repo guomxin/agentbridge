@@ -211,3 +211,12 @@ def test_python_pending_precheck_requires_bound_mode_and_excludes_approval(monke
     run.binding = "sample"
     assert run.permits("oa_workflow_pending_list")
     assert not run.permits("agentbridge_task_plan_prepare")
+
+
+def test_plain_source_availability_check_is_not_an_assistant_lookup():
+    from agentbridge.core.skill_selection import runtime_selection
+    request = "我想使用“私有日志库”总结本人工作。先只核对来源是否可用，找不到就停下，不读日志，不换库。"
+    catalog = {"items": [EXACT]}
+    result = runtime_selection(catalog, request, exclusive_selection(request, catalog))
+    assert result["kind"] == "direct"
+    assert "database_capabilities" in result["context"] and EXACT["name"] not in result["context"]

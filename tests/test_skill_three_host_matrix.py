@@ -272,3 +272,13 @@ def test_zero_matches_supports_both_renderers_without_matching_tens():
     assert no_matching_pending("匹配的请假单为 <b>0 项</b>。")
     assert no_matching_pending("匹配标题共 **0 条**。")
     assert not no_matching_pending("匹配标题共 **10 项**。")
+
+
+def test_recovery_and_evidence_must_not_quote_unrelated_items():
+    from tests.support.skill_three_host_scenarios import no_matching_pending, scoped_log_result, PENDING
+    assert not no_matching_pending("未找到匹配项，唯一待办标题为" + PENDING)
+    assert not scoped_log_result("issue-tracking", "已排除无关的蓝湾事项")
+    assert not scoped_log_result("similar-cases", "另一事项的资料已归档")
+    assert not scoped_log_result("issue-tracking", "实施与联调已推进完成")
+    assert scoped_log_result("issue-tracking", "已完成联调。未见回归的记录。")
+    assert scoped_log_result("log-review", "蓝湾资料已归档。")
