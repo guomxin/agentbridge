@@ -1229,7 +1229,7 @@ def create_central_mcp_server(
         from agentbridge.core.business_skills import SkillRejected, dependency_state, META_KEY, skill_bundle, validate_binding
         from agentbridge.core.skill_execution import effective_skill_execution
         identity = _request_identity(identity_store)
-        host,_ = await _require_registered_host_call(ctx, service=service, identity=identity, minimum_level="L1")
+        host, registration = await _require_registered_host_call(ctx, service=service, identity=identity, minimum_level="L1")
         pinned_task = _request_task_id(ctx) if host["agentHost"] in PRIVATE_BOT_HOSTS else None
         if pinned_task:
             await _require_registered_host_call(ctx,service=service,identity=identity,minimum_level="L3",
@@ -1272,7 +1272,8 @@ def create_central_mcp_server(
                 return {"status": "rejected", "error": {"code": exc.code, "message": str(exc)}}
         result = await asyncio.to_thread(load)
         await asyncio.to_thread(service.skills.record_load, identity["user_subject"], skill_id, profile, "SKILL.md", result,
-                                agent_host=host["agentHost"])
+                                agent_host=host["agentHost"], accepted_level=registration.get("acceptedLevel"),
+                                skill_run=_request_meta(ctx).get("io.agentbridge/skill-run"))
         return result
 
     async def invoke(

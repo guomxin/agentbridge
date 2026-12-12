@@ -243,6 +243,28 @@ class BusinessSkillsTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             SkillRegistry(root)
 
+    def test_private_run_hashes_only_correlate_successful_l3_openclaw_loads(self):
+        run = {"runIdSha256": "a" * 64, "sessionKeySha256": "d" * 64}
+        for i, (host, level, meta, status) in enumerate([
+            ("openclaw", "L3", run, "succeeded"), ("openclaw", "L2", run, "succeeded"),
+            ("pi", "L3", run, "succeeded"), ("openclaw", "L3", run, "rejected"),
+            ("openclaw", "L3", {**run, "extra": "private"}, "succeeded"),
+            ("openclaw", "L3", {**run, "sessionKeySha256": "private"}, "succeeded"),
+            ("openclaw", "L3", None, "succeeded"),
+        ]):
+            self.store.record_load("alice", "log-review", "review", "SKILL.md",
+                                   {"status": status, "binding_id": str(i)}, agent_host=host,
+                                   accepted_level=level, skill_run=meta)
+        self.store.record_load("alice", "log-review", "review", "SKILL.md",
+                               {"status": "succeeded", "binding_id": "0"}, agent_host="openclaw",
+                               accepted_level="L3", skill_run={**run, "runIdSha256": "c" * 64})
+        with self.store._connect() as db:
+            records = [json.loads(row[0]) for row in db.execute(
+                "SELECT payload_json FROM skill_load_events ORDER BY rowid")]
+        self.assertEqual([row.get("skillRun") for row in records], [run] + [None] * 6)
+        self.assertNotIn("private", json.dumps(records))
+        self.assertNotIn("skillRun", json.dumps(self.store.load_history("alice")))
+
     def test_load_cards_are_deduplicated_and_scoped_to_user(self):
         result = {"status": "succeeded", "binding_id": "binding", "version": "1.0.0"}
         for resource in ("SKILL.md", "SKILL.md", "references/evidence.md"):
