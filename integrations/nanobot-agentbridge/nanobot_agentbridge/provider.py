@@ -6,12 +6,19 @@ class CheckedProvider:
     def __init__(self, config):
         self.provider = make_provider(config)
         self.failed = False
+        self.read_task = None
         self.skill_context = ""
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
 
     async def chat_stream_with_retry(self, **kwargs):
+        if getattr(self.read_task, "input_monitor", None):
+            # Close the SDK transcript with the verified pending status.
+            # No further model invocation can supply the user's form fields.
+            from nanobot.providers.base import LLMResponse
+            from .pending_input import PENDING_TEXT
+            return LLMResponse(content=PENDING_TEXT)
         try:
             if self.skill_context:
                 messages = kwargs["messages"]

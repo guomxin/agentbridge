@@ -111,7 +111,10 @@ async def run(request: dict) -> None:
     binding = Conversation(request["subject"],request["endpoint"],request["conversation"])
     channel = channel_for(request["endpointKey"])
 
+    context = None
     async def emit(delta: str) -> None:
+        if getattr(context, "input_monitor", None):
+            return
         print(json.dumps({"kind":"delta","text":delta},ensure_ascii=False),flush=True)
     async with authenticated_session(request) as (session,meta,level):
         if channel=="telegram":
@@ -179,6 +182,13 @@ async def run(request: dict) -> None:
         answer = await run_readonly(config,session,binding,message,emit,user_request=request["message"],
                     channel=channel,media=media,credential_login=can_present,coordinator_tool=coordinator_tool,deliver_private=deliver if can_present else None,
                     trusted_origins=frozenset(request.get("trustedCardOrigins",[])),allowed_tools=request.get("allowedToolNames"),**skill_args)
+    if getattr(context, "input_monitor", None):
+        # The SDK session is now closed. Keep only its original, already
+        # admitted coordinator alive, without holding the subject's chat lock.
+        job, proof = context.input_monitor
+        print(json.dumps({"kind": "pending_input", "proof": proof}), flush=True)
+        await asyncio.gather(job, return_exceptions=True)
+        return
     print(json.dumps({"kind":"final","text":answer},ensure_ascii=False),flush=True)
 
 

@@ -283,6 +283,11 @@ class CentralTools(ToolRegistry):
         self.read_task = read_task
         self.task_files = task_files
 
+    def prepare_call(self, name, params):
+        if getattr(self.read_task, "input_monitor", None):
+            return None, params, ToolResult.error("原任务等待本人填写，本轮不再调用工具。")
+        return super().prepare_call(name, params)
+
     def get_definitions(self):
         definitions=super().get_definitions()
         if self.skill_run is None:
@@ -406,6 +411,7 @@ async def run_readonly(
             return skill_run.exclusive_stop
     provider = CheckedProvider(config)
     provider.skill_context = instructions
+    provider.read_task = read_task
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(

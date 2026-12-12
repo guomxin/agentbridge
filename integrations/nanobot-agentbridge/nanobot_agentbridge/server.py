@@ -22,6 +22,7 @@ from . import COORDINATOR_VERSION, VERSION
 from .private_files import private_directory, private_file, private_text
 from .cards import CredentialCards, coordinated_waiting, present_coordinated, present_credential
 from .media import clear_stale_images, staged_attachments, validate_attachments
+from .pending_input import PENDING_TEXT, original_input, input_proof
 from .runs import RunCoordinator
 from .session_pool import McpSessionPool, open_host_session
 from .worker import channel_for
@@ -134,6 +135,7 @@ class Host:
         from .enrollment import Enrollment
         self.enrollment = Enrollment(self, spec.get("enrollmentSenders", {}))
         self.runs = RunCoordinator(self.state / "runs")
+        self.input_monitors = {}
         from .commands import CommandQueue
         self.commands=CommandQueue(self)
         self.mcp_pool = McpSessionPool()
@@ -200,7 +202,8 @@ class Host:
     async def _execute_worker(self, record, run_id, message, emit, *, trial, request_key, media) -> str:
         queued_at = time.monotonic()
         payload = self.worker_payload(record,run_id)
-        payload.update(message=message,trial=trial,requestKey=request_key,media=media)
+        payload.update(message=message, trial=trial, requestKey=request_key, media=media,
+                       privateInputHandoff=bool(self.coordinator and self.skills and trial is None))
         subject = record["user_subject"]
         directory = Path(payload["userDir"])
         # The model subprocess gets the same bundled central library as its parent.
@@ -235,6 +238,14 @@ class Host:
                     process.stdin.close()
                     async for line in process.stdout:
                         event = json.loads(line)
+                        if event.get("kind") == "pending_input" and final is None and payload["privateInputHandoff"]:
+                            item = await asyncio.to_thread(original_input, payload)
+                            if not item or event.get("proof") != input_proof(payload, item):
+                                raise RuntimeError("Private input no longer confirmed")
+                            job = asyncio.create_task(self._monitor_input(process))
+                            self.input_monitors[run_id] = job
+                            job.add_done_callback(lambda _: self.input_monitors.pop(run_id, None))
+                            return PENDING_TEXT
                         text = event.get("text")
                         if (
                             not isinstance(text, str)
@@ -251,9 +262,30 @@ class Host:
                     raise RuntimeError("SDK outcome unavailable")
                 return final
             finally:
-                if process.returncode is None:
-                    process.kill()
+                if run_id not in self.input_monitors:
+                    if process.returncode is None:
+                        process.kill()
+                    await process.wait()
+
+    @staticmethod
+    async def _monitor_input(process):
+        try:
+            # The sidecar owns its original 244s deadline. This grace only
+            # bounds the isolated worker, never another attempt at preparation.
+            async with asyncio.timeout(250):
                 await process.wait()
+        except TimeoutError:
+            pass
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+    async def close_input_monitors(self):
+        jobs = list(self.input_monitors.values())
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     async def handle(self, request: web.Request) -> web.Response:
         try:
@@ -544,6 +576,7 @@ def create_app(spec: dict) -> web.Application:
     async def close(_app):
         await host.commands.close()
         await host.runs.close()
+        await host.close_input_monitors()
         await host.mcp_pool.close()
 
     app.on_cleanup.append(close)
