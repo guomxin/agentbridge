@@ -1,4 +1,6 @@
 """Keep provider diagnostics outside SDK text, history and Workspace events."""
+from dataclasses import replace
+
 from nanobot.providers.factory import make_provider
 
 
@@ -44,7 +46,17 @@ class CheckedProvider:
                 else:
                     content = [*content, {"type": "text", "text": with_material("", self.turn_material)}]
                 kwargs["messages"] = [messages[0], {**current, "content": content}]
+                # Responses replay rebuilds user input from pending_messages and
+                # ignores the replacement above. Use a fresh request for this turn.
+                context = kwargs.get("provider_context")
+                if context is not None:
+                    kwargs["provider_context"] = replace(
+                        context, conversation_state=None, compaction=None, on_native_compaction=None
+                    )
             response = await self.provider.chat_stream_with_retry(**kwargs)
+            if self.turn_material:
+                # Do not checkpoint the injected source body into future model turns.
+                response = replace(response, provider_state=None, provider_compaction_state=None)
         except Exception:
             self.failed = True
             raise RuntimeError("Model provider unavailable") from None
