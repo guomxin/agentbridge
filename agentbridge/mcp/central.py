@@ -1165,12 +1165,15 @@ def create_central_mcp_server(
     async def agentbridge_skill_catalog(selection_request: Annotated[str, Field(max_length=20000)] | None = None) -> dict[str, Any]:
         from agentbridge.core.business_skills import skill_catalog
         identity = _request_identity(identity_store)
-        result = await asyncio.to_thread(skill_catalog, service, identity["user_subject"])
+        methods = {} if selection_request else None
+        result = await asyncio.to_thread(skill_catalog, service, identity["user_subject"],
+                                         source_names=bool(selection_request), methods=methods)
         if selection_request:
             from agentbridge.core.skill_selection import exclusive_selection, runtime_selection
             decision = exclusive_selection(selection_request, result)
             result["exclusive_selection"] = decision
-            result["routing"] = runtime_selection(result, selection_request, decision)
+            result["routing"] = runtime_selection(result, selection_request, decision, methods=methods)
+            result.pop("source_names", None)
         result.update(await asyncio.to_thread(service.skill_catalog_stamps, identity["user_subject"], catalog=result))
         result["authoring"] = await asyncio.to_thread(service.skill_authoring.preferences, identity["user_subject"])
         return result

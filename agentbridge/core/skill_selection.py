@@ -3,6 +3,7 @@ import json
 import re
 import unicodedata
 
+from agentbridge.core.skill_turn import turn_hints
 from agentbridge.core.skill_ranking import _mentions, rank_skill_candidates
 
 
@@ -169,7 +170,7 @@ def _preliminary_pending(text, items):
             return item, profile
 
 
-def runtime_selection(catalog, query, decision):
+def runtime_selection(catalog, query, decision, *, methods=None):
     """One bounded projection for interactive hosts. Never truncate before ranking."""
     status = decision["status"]
     if status in {"disabled", "directory", "stop"}:
@@ -178,19 +179,24 @@ def runtime_selection(catalog, query, decision):
     if (status == "ordinary" and re.search(r"(?:先)?(?:只|仅)核对", text)
             and re.search(r"(?:数据源|来源|日志库)", text)
             and re.search(r"不(?:读|查)(?:取)?(?:任何)?日志", text)):
-        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT +
+        code = re.search(r"(?:数据源|来源)\s*(?:ID)?\s*[:=]?\s*([a-z][a-z0-9_-]{0,63})(?![a-z0-9_-])", text, re.I)
+        return {"schema": _RUNTIME, "kind": "direct",
+                **({"permission_check": {"source_id": code[1]}} if code else {}), "context": _DIRECT +
                 "本轮仅核实数据库来源与查询权限。用 database_capabilities 对照本人可见的来源名称、ID 和权限。"
                 "来源不是助手。找不到时只说明指定来源不在本人当前可用范围，不能推断助手未分配或数据源全局不存在。"
                 "不得读数据、执行查询、改用其他来源或加载助手。"}
-    if status == "ordinary" and _RAW.fullmatch(text) and not re.search(
-        r"助手|技能|汇总|总结|整理|归纳|追踪|分析|制定|生成|审批|草稿|填报|办理|比较|并且|然后", text.split(",")[0]
+    # A punctuation mark inside an explicit owner qualifier does not end the request.
+    header = re.sub(r"\(用户名\s*[A-Za-z0-9_.@-]+,\s*人员编号\s*[0-9]+\)", "(人员编号)", text)
+    if status == "ordinary" and _RAW.fullmatch(header) and not re.search(
+        r"助手|技能|汇总|总结|整理|归纳|追踪|分析|制定|生成|审批|草稿|填报|办理|比较|并且|然后", header.split(",")[0]
     ):
         hint = ""
         if "oa" in text.lower() and re.search("已办|已发", text):
             hint = "通过 oa_workflow_history_query 查询已办或已发，按需用 oa_workflow_history_next 续页。先核对可用工具，不要推测缺少权限。"
         elif "日志" in text:
             hint = "核对原数据源可用权限后，用 database_execute 的 database.logs.query 读取日志原文。"
-        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT + hint}
+        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT + hint,
+                **turn_hints(catalog, text, decision, methods or {}, raw=True)}
     items = [item for item in catalog["items"] if item.get("assigned", True)]
     if status == "selected":
         items = [row for row in items if row["id"] == decision["id"] and row["version"] == decision["version"]]
@@ -237,5 +243,6 @@ def runtime_selection(catalog, query, decision):
     if more or omitted_profiles:
         rules += "本轮只列候选，未匹配或缺少模式时先用 agentbridge_skill_catalog 空参数查完整目录，不能据此判定助手不存在。"
     return {"schema": _RUNTIME, "kind": status, "has_more": more, "total": len(items),
-            **({"pending_check": arguments} if preliminary else {}),
+            **({"pending_check": arguments, "preload": arguments.copy()} if preliminary else
+               turn_hints(catalog, text, decision, methods or {})),
             "context": rules + "\n[" + ",".join(lines) + "]"}

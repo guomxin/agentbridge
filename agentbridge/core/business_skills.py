@@ -449,7 +449,7 @@ def dependency_state(service, subject, manifest, profile, source_id=None):
     return _SkillDependencies(service, subject).state(manifest["profiles"][profile], source_id)
 
 
-def skill_catalog(service, subject, *, include_all=False, source_names=False):
+def skill_catalog(service, subject, *, include_all=False, source_names=False, methods=None):
     store = service.skills
     global_config = store.config("global")
     user = store.config("user:" + subject)
@@ -469,6 +469,9 @@ def skill_catalog(service, subject, *, include_all=False, source_names=False):
             if settings and isinstance(description, str) and description.strip():
                 state["description"] = description.strip()
             profiles[name] = state
+            if methods is not None:
+                from agentbridge.core.skill_turn import method_properties
+                methods[sid, name] = method_properties(manifest, name)
         items.append({"id": sid, "name": manifest["name"], "description": manifest["description"],
                       "selection": manifest["selection"],
                       "version": manifest["version"], "content_hash": item["content_hash"],

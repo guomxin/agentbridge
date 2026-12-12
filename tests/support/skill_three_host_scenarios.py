@@ -115,7 +115,7 @@ def published_weekly(service, owner, *, name="周报整理助手"):
 def scenario(service, owner, *, weekly=None, expanded=False):
     weekly = weekly or published_weekly(service, owner)
     other_weekly = published_weekly(service, owner, name="纯文本周报整理助手")
-    configured_source(service.home, SOURCE)
+    configured_source(service.home, SOURCE, name="合成日志库")
     IndependentDatabase(service.home).grants.set(
         owner, ["database.directory", "database.logs.query"], source_id=SOURCE
     )
