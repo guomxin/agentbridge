@@ -45,6 +45,27 @@ def _trial_metadata(db, dispatch, question, snapshot):
 QUEUE_TIMEOUT_TEXT = "排队等待超时，请求尚未发送给所选宿主，可以重新发起。"
 
 
+def _waiting_task_id(db, dispatch):
+    """A chat timeout can leave a governed task waiting on its own clock.
+
+    Capture only the exact run's recorded task, never a card or a permission to
+    resume it. Workspace rechecks access and the current interaction on open.
+    """
+    if not dispatch["accepted_run_id"]:
+        return None
+    row = db.execute(
+        """SELECT t.task_id FROM agent_tasks t
+           JOIN task_interactions i ON i.task_id=t.task_id AND i.user_subject=t.user_subject
+                AND i.interaction_id=t.current_interaction_id
+           WHERE t.user_subject=? AND t.agent_host=? AND t.host_task_key=?
+             AND t.origin_endpoint_id=? AND t.active_conversation_ref=?
+             AND t.status='waiting_user' AND i.last_state='pending'""",
+        (dispatch["user_subject"], dispatch["agent_host"], dispatch["accepted_run_id"],
+         dispatch["origin_endpoint_id"], dispatch["conversation_ref"]),
+    ).fetchone()
+    return row["task_id"] if row else None
+
+
 def record(db, dispatch, state, event, now, *, error_code=None):
     if state not in TEXT:
         return event
@@ -75,6 +96,11 @@ def record(db, dispatch, state, event, now, *, error_code=None):
         supplied = event.get("text")
         if isinstance(supplied, str) and supplied.strip():
             public["text"] = supplied.replace("\0", "").strip()[:200_000]
+    elif state == "result_unknown":
+        task_id = _waiting_task_id(db, dispatch)
+        if task_id:
+            public["text"] = "未能确认智能体的最终回复。上次核对时，原任务还在等你操作。请查看最新进度，系统不会自动重发。"
+            public["waitingTaskId"] = payload["workspaceDispatch"]["waitingTaskId"] = task_id
     db.execute("""INSERT OR IGNORE INTO user_timeline(entry_id,user_subject,entry_type,dedupe_key,
         source_endpoint_id,task_id,role,text,payload_json,created_at)
         VALUES(?,?,'chat_message',?,?,NULL,'assistant',?,?,?)""",

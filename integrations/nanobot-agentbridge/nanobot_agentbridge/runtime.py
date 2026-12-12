@@ -356,6 +356,7 @@ async def run_readonly(
         }
     cursor = None
     seen = set()
+    pending_reader = None
     while True:
         page = await session.list_tools(cursor=cursor)
         for definition in page.tools:
@@ -370,17 +371,24 @@ async def run_readonly(
             if definition.name in governed and definition.name in allowed:
                 tools.register(CoordinatorTool(host_request,task_context,definition,skill_run))
             if definition.name in projected:
-                tools.register(
-                    CentralReadTool(
-                        definition, session, binding, deliver_private, trusted_origins, tools
-                    )
-                )
+                reader = CentralReadTool(definition, session, binding, deliver_private, trusted_origins, tools)
+                tools.register(reader)
+                if (definition.name == "oa_workflow_pending_list" and reader.name in tools.tool_names
+                        and definition.annotations and definition.annotations.readOnlyHint is True):
+                    pending_reader = reader
         cursor = page.nextCursor
         if cursor is None:
             break
         if cursor in seen:
             raise ValueError("Invalid central tool catalog cursor")
         seen.add(cursor)
+    if (channel == "telegram" and not media and user_request == question and read_task
+            and pending_reader and business_context and credential_login and deliver_private
+            and not (skill_run and (skill_run.selection or skill_run.pending))):
+        answer = await read_task.direct_pending_query(question, pending_reader.execute)
+        if answer is not None:
+            await emit(answer)
+            return answer
     from .skill_context import selection_request, skill_context, UNCONFIRMED
     requested = selection_request(question if user_request is None else user_request)
     can_select = skill_run is not None and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= projected

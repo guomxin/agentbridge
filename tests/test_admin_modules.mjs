@@ -3,7 +3,23 @@ import assert from 'node:assert/strict';
 import { createViewScope, createTimerSlot } from '../agentbridge/admin/static/admin_lifecycle.mjs';
 import { createAdminApi, csrfToken, restoreAdminSession } from '../agentbridge/admin/static/admin_request.mjs';
 import { createModalController, skillReviewDecision } from '../agentbridge/admin/static/admin_forms.mjs';
-import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration } from '../agentbridge/admin/static/admin_presentation.mjs';
+import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, messageLatencyHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
+
+test('latency distinguishes missing replies, fast measurements and complete mirror receipts', () => {
+  const row = {host: 'nanobot', entry: 'workspace', stage: 'reply', sample_count: 2, unmeasured_count: 3};
+  const html = messageLatencyHtml({window_hours: 24, tail_limit: 2048, rows: [
+    {...row, p50_ms: 0, p95_ms: 1500},
+    {...row, stage: 'telegram_receipt', p50_ms: null, p95_ms: null, sample_count: 0},
+    {...row, host: '<script>', entry: 'telegram', p50_ms: 100, p95_ms: 250},
+    {...row, stage: 'quick_query', p50_ms: 2500, p95_ms: 6500}
+  ]});
+  assert.match(html, /NanoBot.*Workspace.*提问入账至回复入账/);
+  assert.match(html, /&lt;1 ms.*1.5 秒/);
+  assert.match(html, /回复入账至 Telegram 回执[\s\S]*<td>--<\/td><td>--<\/td>/);
+  assert.match(html, /快捷待办受理至查询成功[\s\S]*2.5 秒.*6.5 秒/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.equal(messageLatencyHtml(undefined), '');
+});
 
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b)=>{resolve=a;reject=b;}); return {promise,resolve,reject}; };
 const response = (value, status=200) => ({ok: status < 400, status, json: async()=>value});

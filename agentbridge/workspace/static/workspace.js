@@ -1311,6 +1311,7 @@ function reconcileOriginChatMessage(entry, render = true) {
           entry.payload?.skillTrial,
           activeStream.onAccepted,
           activeStream.onCanceled,
+          dispatchMeta?.waitingTaskId,
         );
       } else {
         activeStream.onAccepted?.();
@@ -1348,6 +1349,9 @@ function reconcileOriginChatMessage(entry, render = true) {
       sourceLabel: entry.source?.host?.display_name,
     });
     if (failed) item.classList.add("failed");
+    if (failed && dispatchMeta?.state === "result_unknown") {
+      appendWaitingTaskButton(item, dispatchMeta.waitingTaskId);
+    }
     state.syncedMessages.set(entry.entry_id, item);
     renderSkillTrialStatus(document, {item}, entry.payload?.skillTrial);
   }
@@ -1386,6 +1390,18 @@ function removeMatchingHistoryMessage(entry) {
   }
 }
 
+function appendWaitingTaskButton(container, taskId) {
+  if (typeof taskId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(taskId)) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = "查看原任务";
+  button.addEventListener("click", async () => {
+    if (await switchView("tasks") !== false) await loadTaskDetail(taskId);
+  });
+  container.append(button);
+}
+
 function renderRunFailure(
   runId,
   text,
@@ -1396,14 +1412,17 @@ function renderRunFailure(
   trialReceipt,
   onAccepted,
   onCanceled,
+  waitingTaskId,
 ) {
   const live = ensureLiveMessage(runId);
   live.item.classList.add("failed");
   live.text.textContent = text;
   live.actions.replaceChildren();
-  addLiveProgress(runId, "处理未完成", "failed");
+  addLiveProgress(runId, waitingTaskId ? "智能体回复未确认" : "处理未完成", "failed");
   renderSkillTrialStatus(document, live, trialReceipt || requestSkillTrial);
-  if (canRetry && requestMessage) {
+  if (waitingTaskId) {
+    appendWaitingTaskButton(live.actions, waitingTaskId);
+  } else if (canRetry && requestMessage) {
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "secondary retry-command";

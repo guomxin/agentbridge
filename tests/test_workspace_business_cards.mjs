@@ -324,6 +324,39 @@ test("parallel independent interactions remain available inside the same task an
   assert.match(findClass(f.chat,"interaction-history").textContent,/事项 first.*事项 second/);
 });
 
+test("a reopened plan only offers the current pending step and retires it when the original task changes", () => {
+  const f = fixture({renderTaskPlan:() => f.document.createElement("section")});
+  const current = interaction("current"), r = result(1,"waiting_user",[interaction("previous"), current]);
+  r.task.current_interaction_id = "current";
+  r.plan = {state:"waiting_user", currentStepKey:"draft",
+    steps:[{stepKey:"draft", state:"waiting_user", interactionId:"current"}]};
+  function check(expected) {
+    r.task.version++;
+    f.upsertTaskCard(r);
+    f.renderTaskDetail(r);
+    for (const root of [f.chat,f.detail]) assert.deepEqual(links(root).map(node => node.href), expected);
+  }
+  check(["https://cards.example.test/current"]);
+  r.plan.currentStepKey = "other";
+  check([]);
+  r.plan.currentStepKey = "draft";
+  r.plan.state = "outcome_unknown";
+  check([]);
+  r.plan.state = "waiting_user";
+  for (const state of ["processing", "expired", "completed", "superseded"]) {
+    current.state = state;
+    check([]);
+  }
+  current.state = "pending";
+  current.confirmation = {mode:"single", state:"recorded"};
+  check([]);
+  delete current.confirmation;
+  for (const status of ["superseded", "outcome_unknown", "canceled", "expired", "succeeded"]) {
+    r.task.status = status;
+    check([]);
+  }
+});
+
 test("reconciling timeline neighbours never detaches an unchanged focused control", () => {
   const document = createDocument(), root = document.createElement("main"), first = document.createElement("p"), card = document.createElement("article"), link = document.createElement("a");
   card.append(link); root.append(first,card); link.focus();

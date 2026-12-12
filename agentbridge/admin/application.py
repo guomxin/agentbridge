@@ -16,6 +16,7 @@ from agentbridge.core.central_service import CentralCapabilityService, session_r
 from agentbridge.core.mcp_identities import McpIdentityTokenStore
 from agentbridge.core.user_grants import PERMISSIONS
 from agentbridge.core.runtime_diagnostics import HOST_CONTROL_DIAGNOSTICS
+from agentbridge.core.workspace_sync_diagnostics import message_latency
 from agentbridge.core.sessions import SessionPrincipalMismatch
 from agentbridge.workspace.gateway import OpenClawGatewayClient
 from agentbridge.workspace.host_provision import WorkspaceHostProvision
@@ -223,11 +224,15 @@ class AdminControlPlane:
                 task_diagnostics=self.service.tasks.runtime_diagnostics(),
             )
         slo = self.service.runtime_governance.refresh_slo_rollups(hours=24)
+        with self.service.tasks._connect() as db:
+            db.execute("BEGIN")
+            latency = message_latency(db)
         return {
             "generated_at": _utc_now(),
             "summary": self.service.runtime_governance.summary(),
             "evaluation": evaluation,
             "slo": slo,
+            "message_latency": latency,
             "observations": self.service.runtime_governance.list_observations(limit=20),
             "recent_signals": self.service.runtime_governance.list_signals(limit=30),
             "recent_recoveries": self.service.runtime_governance.list_recovery_actions(limit=30),

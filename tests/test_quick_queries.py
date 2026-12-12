@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import timedelta
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
 from unittest import TestCase
@@ -12,9 +13,29 @@ from uuid import uuid4
 from agentbridge.core import actionable_results as actions, quick_queries as queries
 from agentbridge.core.capability_runtime import RequiresUserAction
 from agentbridge.core.tasks import TaskIntegrityError
+from agentbridge.workspace.host_instances import HostInstanceConflict
 from tests.authorization_fixtures import grant_permissions
 from tests.support.latency_acceptance import LatencyAcceptanceFixture, LatencyContract, JsonHttpClient, OWNER
 from tests.test_workspace import PASSWORD
+
+
+def test_closed_pending_intent_matches_workspace_and_host_interpreters():
+    texts = [request + suffix for request in sorted(queries.CURRENT_OWN_OA_PENDING)
+             for suffix in ("", "事项", "列表", "事项列表", "并同意", "详情", "（只看今天）")]
+    texts.extend(["我有哪些OA待办？", "我的 OA 待办事项有哪些？", "我的 OA 里有哪些待办",
+                  "我目前有哪些ＯＡ待办事项？", "请帮我看看我的 OA 待办事项列表。",
+                  "OA待办", "我的OA待办有哪些要审批", "查一下我的OA待办\n并同意", "我有哪些待办",
+                  "请帮我查看OA待办\u200b", "查\n看OA待办", "查OA待办" + " " * 76, None, 123])
+    match = queries._is_current_own_pending_query
+    script = """
+      import {readFileSync} from "node:fs";
+      import {isCurrentOwnOaPendingQuery} from "./agentbridge/workspace/static/workspace_quick_query.mjs";
+      console.log(JSON.stringify(JSON.parse(readFileSync(0, "utf8")).map(isCurrentOwnOaPendingQuery)));
+    """
+    result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=Path(__file__).resolve().parents[1],
+                            input=json.dumps(texts), text=True, capture_output=True, check=True, timeout=15)
+    for text, matched in zip(texts, json.loads(result.stdout), strict=True):
+        assert matched == match(text), text
 
 
 class QuickQueryTests(TestCase):
@@ -160,11 +181,16 @@ class QuickQueryTests(TestCase):
     def test_server_accepts_only_closed_personal_query_text_and_telegram_never_accepts_user_message(self):
         for text in queries.CURRENT_OWN_OA_PENDING:
             self.assertTrue(queries._is_current_own_pending_query(text))
-        for text in ("查看OA待办", "查询 OA 待办。", "查看我当前的OA待办事项", "查询本人当前ＯＡ待办？"):
+        for text in ("查看OA待办", "查询 OA 待办。", "查看我当前的OA待办事项", "查询本人当前ＯＡ待办？",
+                     "请帮我看一下我的 OA 待办事项列表。", "我的 OA 待办有哪些？", "我目前有哪些ＯＡ待办事项？",
+                     "我的OA里有哪些待办", "列出当前 OA 待办", "帮我查下 OA 待办列表"):
             self.assertTrue(queries._is_current_own_pending_query(text), text)
         for text in ("查询昨天OA待办", "查询张三的OA待办", "查看OA待办并审批", "不要查看OA待办",
                      "翻译：查看OA待办", "“查看OA待办”", "查看OA待办\n并提交", "查\n看OA待办",
-                     "查看OA待办（仅会议）", "查看OA待办??", "", None, {}, 3):
+                     "查看OA待办（仅会议）", "查看OA待办??", "OA待办", "我有哪些待办", "我今天有哪些OA待办",
+                     "我的OA待办有多少", "请查看OA待办详情", "请帮我看看OA待办并审批", "看看他的OA待办",
+                     "我的OA待办有哪些要审批", "列出OA待办列表列表", "请帮我查询OA待办\u200b",
+                     "查OA待办" + " " * 76, "", None, {}, 3):
             body = {"requestKey": uuid4().hex, "userMessage": text}
             with self.subTest(text=text), self.assertRaises(actions.ActionableResultError):
                 self.queue(body)
@@ -279,19 +305,46 @@ class QuickQueryTests(TestCase):
         self.assertEqual(self.service.resume_interaction(user_subject=OWNER, interaction_id=interaction_id)["status"], "ignored")
         self.assertEqual(self.count("operations"), 2)
 
-    def test_nanobot_quick_query_resolves_original_binding_before_and_after_login(self):
+    def bind_query_host(self, host, instance):
         directory = self.service.workspace.hosts
         account_id = self.account["account_id"]
         choices = directory.choices(account_id)
-        directory.save_instance("nano-query", host_type="nanobot", display_name="NanoBot",
-            route_ref="nano-query", adapter_version="0.3.0", state="enabled", subjects=[OWNER],
+        directory.save_instance(instance, host_type=host, display_name=host,
+            route_ref=instance, adapter_version="0.3.0", state="enabled", subjects=[OWNER],
             expected_revision=0, actor="fixture", reason="quick query regression")
         endpoint, _ = self.service.tasks.ensure_endpoint(user_subject=OWNER, token_id="fixture",
-            agent_host="nanobot", endpoint_key=f"workspace:nano-query:{account_id}", client_type="web",
-            external_subject=account_id, account_id=account_id, conversation_ref="original-nano-query")
-        directory.bind(account_id, "nano-query", endpoint_id=endpoint["endpoint_id"], credential_ref="fixture")
-        directory.set_default(account_id, "nano-query", expected_revision=choices["revision"])
-        self.context = {"endpointId": endpoint["endpoint_id"], "hostType": "nanobot", "hostInstanceId": "nano-query"}
+            agent_host=host, endpoint_key=f"workspace:{instance}:{account_id}", client_type="web",
+            external_subject=account_id, account_id=account_id, conversation_ref=f"original-{instance}")
+        directory.bind(account_id, instance, endpoint_id=endpoint["endpoint_id"], credential_ref="fixture")
+        selected = directory.set_default(account_id, instance, expected_revision=choices["revision"])
+        self.context = {"endpointId": endpoint["endpoint_id"], "hostType": host, "hostInstanceId": instance}
+        return endpoint, selected["revision"]
+
+    def test_typed_query_uses_original_host_after_default_changes_and_never_dispatches_model(self):
+        for host in ("nanobot", "pi"):
+            with self.subTest(host=host):
+                instance = host + "-query"
+                endpoint, revision = self.bind_query_host(host, instance)
+                body = {"requestKey": uuid4().hex, "userMessage": "我目前有哪些 ＯＡ 待办事项？",
+                        "instanceId": instance, "expectedRevision": revision}
+                queued = self.queue(body)
+                self.service.workspace.hosts.set_default(self.account["account_id"], "openclaw-default",
+                                                         expected_revision=revision)
+                with self.assertRaises(HostInstanceConflict):
+                    self.queue({**body, "requestKey": uuid4().hex})
+                self.assertEqual(self.queue(body)["taskId"], queued["taskId"])
+                reply = self.execute(queued)
+                self.assertEqual(reply["queryResult"]["endpointId"], endpoint["endpoint_id"])
+                self.assertEqual(reply["status"], "succeeded")
+                message = next(m for m in self.user_messages() if m["source_endpoint_id"] == endpoint["endpoint_id"])
+                self.assertEqual(message["text"], body["userMessage"])
+        self.assertEqual(len(self.user_messages()), 2)
+        self.assertEqual(self.count("operations"), 2)
+        self.assertEqual(self.count("agent_host_dispatches"), 0)
+        self.assertEqual(self.fixture.audit()["downstreamWriteCount"], 0)
+
+    def test_nanobot_quick_query_resolves_original_binding_before_and_after_login(self):
+        endpoint, _ = self.bind_query_host("nanobot", "nano-query")
         fresh = self.execute(self.queue())
         self.assertEqual(fresh["queryResult"]["endpointId"], endpoint["endpoint_id"])
         self.expire_session()

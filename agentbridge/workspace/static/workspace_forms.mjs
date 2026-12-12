@@ -11,6 +11,15 @@ const SUPPORTED_COMPOSER_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
+function supportsPendingQuery(choices) {
+  // A legacy composer has no picker. A null directory in the current
+  // Workspace means the chosen host and revision have not loaded yet.
+  if (choices === undefined) return true;
+  if (!choices?.default_instance_id || choices.default_unavailable || !Number.isSafeInteger(choices.revision)) return false;
+  const host = choices.items?.find(item => item.instance_id === choices.default_instance_id);
+  return host?.selectable === true && (["nanobot", "pi"].includes(host.host_type) ||
+    (host.host_type === "openclaw" && host.instance_id === "openclaw-default"));
+}
 
 export function createComposer({ document, state, $, toast, getScope, executeChatMessage, queryOaPending, FileReader = globalThis.FileReader, crypto = globalThis.crypto }) {
   let attachmentGeneration = 0;
@@ -43,7 +52,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       if (textarea.value.trim() === request.userMessage) textarea.value = "";
       else toast("已恢复上次查询，当前修改的文字尚未发送。", false, "plain-oa-query-recovered");
     } catch (error) {
-      if (error.code === "HOST_REVISION_CONFLICT") quickQueryRequest = null;
+      if (error.code === "HOST_REVISION_CONFLICT" && quickQueryRequest === request) quickQueryRequest = null;
       if (!isCancellation(error) && scope.current()) {
         toast(error.message || "查询暂未确认，重新发送可恢复本次查询。", true, "plain-oa-query");
       }
@@ -304,8 +313,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       }, () => clearComposerTrial(trial));
       return;
     }
-    const useGatewayShortcut = !state.hostChoices || state.hostChoices.default_instance_id === "openclaw-default";
-    if (queryOaPending && (quickQueryRequest || useGatewayShortcut) && !attachments.length && isCurrentOwnOaPendingQuery(message)) {
+    if (queryOaPending && !attachments.length && isCurrentOwnOaPendingQuery(message)
+        && (quickQueryRequest || supportsPendingQuery(state.hostChoices))) {
       await sendPendingQuery(message, form);
       return;
     }

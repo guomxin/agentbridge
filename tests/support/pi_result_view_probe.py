@@ -128,10 +128,12 @@ class ResultViews:
         try:
             tg = gateway.resolve_telegram_sender(8801, 501)
             assert tg and post("telegram-route", botId="8801", senderId="502").status_code == 403
-            def read(message_id, arguments, expected, partial=False):
+            def read(message_id, arguments, expected, partial=False, *, direct_count=None):
                 model.arguments = arguments
+                prior_calls = model.calls
+                question = "我的 OA 待办有哪些？" if direct_count is not None else "请查阅本人的办公待办。"
                 update = {"message": {"message_id":message_id, "date":int(time()), "chat":{"type":"private","id":501},
-                                      "from":{"id":501,"is_bot":False}, "text":"请查阅本人的办公待办。"}}
+                                      "from":{"id":501,"is_bot":False}, "text":question}}
                 before = len(bot.messages)
                 channel.ingest(update)
                 row = channel._record(501, message_id)
@@ -145,9 +147,14 @@ class ResultViews:
                         break
                     sleep(.1)
                 assert row["state"] == "completed" and not model.failures, (row["state"], model.failures)
-                result = model.result["result"]
-                assert bool(result["items"]) == expected and result["coverage"]["status"] == ("partial" if partial else "complete")
-                assert row["hasResultView"] == expected, (row["hasResultView"], list(model.result))
+                if direct_count is None:
+                    result = model.result["result"]
+                    assert bool(result["items"]) == expected and result["coverage"]["status"] == ("partial" if partial else "complete")
+                    count, answer = len(result["items"]), "已读取本人的待办。"
+                else:
+                    assert model.calls == prior_calls
+                    count, answer = direct_count, f"本次查到 {direct_count} 项 OA 待办。"
+                assert row["hasResultView"] == expected
                 assert post("events", **request, runId=run).json()["hasResultView"] == expected
                 # Deliberately wait for completion before the first consumer poll.
                 channel.reconcile()
@@ -159,7 +166,7 @@ class ResultViews:
                 assert (request_state[0] if request_state else None) == expected_state
                 assert channel.result_cards.pending is None
                 deliveries = bot.messages[before:]
-                assert sum(item["text"] == "已读取本人的待办。" for item in deliveries) == 1
+                assert sum(item["text"] == answer for item in deliveries) == 1
                 assert channel._record(501, message_id)["state"] == "delivered"
                 cards = [item for item in deliveries if item.get("reply_markup")]
                 assert len(cards) == int(expected and not partial), (len(cards), len(deliveries))
@@ -170,7 +177,7 @@ class ResultViews:
                     assert len(buttons) == 2 and buttons[0]["web_app"]["url"] == buttons[1]["url"]
                     origin = urlsplit(buttons[1]["url"])
                     assert "https://" + origin.netloc == ORIGIN and origin.path.startswith("/results/")
-                    assert str(len(result["items"])) in cards[0]["text"]
+                    assert str(count) in cards[0]["text"]
                 else:
                     assert post("result-view", **request, runId=run).json()["available"] is False
                 return len(cards)
@@ -207,6 +214,7 @@ class ResultViews:
             assert views.query_status(ticket, queued["taskId"])["state"] == "succeeded"
             fresh_ticket = fresh[0]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"].rsplit("/", 1)[1]
             assert fresh_ticket != ticket and views.read(fresh_ticket)["selectionAvailable"]
+            assert read(14, {}, True, direct_count=len(model.result["result"]["items"])) == 1
             empty = read(12, {"keyword":"未命中合成关键字"}, False)
             central.matrix.oa.arm("pending_partial")
             partial = read(13, {}, True, partial=True)

@@ -122,6 +122,41 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.service.require_task_result_access(user_subject="user-a", task_id=self.task_id)
 
+    def test_workspace_reopens_only_the_current_work_log_card_after_host_timeout(self):
+        from agentbridge.workspace.application import WorkspaceApplication
+        from tests.test_workspace import FakeGateway, _create_account
+
+        account = _create_account(self.service, user_subject="user-a", username="alice", endpoint_key="telegram:*:alice")
+        app = WorkspaceApplication(service=self.service, gateway=FakeGateway())
+        self.addCleanup(app.close)
+        with patch.object(app, "_ensure_dispatch_worker"):
+            app.send_chat_stream(account, message="合成日志", idempotency_key="initial-request").close()
+        dispatch = app.store.claim_next_host_dispatch(account_id=account["account_id"], claim_owner="fixture")
+        dispatch = app.store.mark_host_dispatch_accepted(dispatch["dispatch_id"], claim_token=dispatch["claim_token"],
+                                                          run_id="work-log-run")
+        task, _ = self.service.tasks.ensure_task(user_subject="user-a", agent_host=dispatch["agent_host"],
+            origin_endpoint_id=dispatch["origin_endpoint_id"], host_task_key=dispatch["accepted_run_id"],
+            active_conversation_ref=dispatch["conversation_ref"], title="合成组合任务")
+        with patch.object(self, "new_task", return_value=task["task_id"]):
+            self.start()
+        app._finish_result_unknown(dispatch, account)
+        event = app.store.list_host_dispatch_events(dispatch["dispatch_id"])[-1]["payload"]
+        self.assertEqual(event["waitingTaskId"], self.task_id)
+
+        def available():
+            detail = app.task_detail(account, event["waitingTaskId"])
+            return [item["interactionId"] for item in detail["interactions"] if item["presentation"].get("url")]
+
+        self.assertEqual(available(), [self.waiting["interaction"]["interactionId"]])
+        self.fields()
+        self.assertEqual(available(), [])
+        authorization = self.resume(self.waiting)
+        self.assertEqual(available(), [authorization["interaction"]["interactionId"]])
+        self.assertEqual(self.cancel_from_other_thread()["status"], "canceled")
+        self.assertEqual(available(), [])
+        self.assertIsNone(self.write.created_payload)
+        self.assertEqual(self.read_calls, 2)
+
     def test_cancel_retires_pending_field_card_and_prevents_submission(self):
         self.start()
         submission = self.waiting["nextAction"]["inputSubmissionId"]

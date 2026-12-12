@@ -19,6 +19,7 @@ class TaskContext:
         self.task_table = "planning_repairs" if repair_source else "tasks"
         self.meta = None
         self.read_outcome = None
+        self.pending_list_summary = None
         self.delegated = False
         self.waiting_oa_login = False
         self.db = Path(request["userDir"]) / "coordinated-runs.sqlite3"
@@ -146,6 +147,8 @@ class TaskContext:
 
     def observe_read(self, tool, result):
         """Only explicit central read receipts can close an otherwise unowned run."""
+        if tool == "oa_workflow_pending_list":
+            self.pending_list_summary = None
         if result is None or result.isError or result.meta:
             self.delegated = True
             return
@@ -156,12 +159,19 @@ class TaskContext:
             and data.get("status") == "succeeded"
             and re.fullmatch(r"telegram:[0-9]+:[0-9]+", self.request.get("endpointKey", ""))
         ):
+            task_id = self.meta["io.agentbridge/task"]["taskId"]
+            expected = {"taskId": task_id, "userSubject": self.request.get("subject"),
+                        "capability": "oa.workflow.pending.list"}
+            if data.get("interaction") or any(k in data and data[k] != v for k, v in expected.items()):
+                self.delegated = True
+                return
             payload = data.get("result") if isinstance(data.get("result"), dict) else data
-            items = payload.get("items") if isinstance(payload, dict) else None
-            coverage = payload.get("coverage") if isinstance(payload, dict) else None
-            if isinstance(items, list) and len(items) > 0:
-                complete = isinstance(coverage, dict) and coverage.get("status") == "complete"
-                task_id = self.meta["io.agentbridge/task"]["taskId"]
+            items, coverage = payload.get("items"), payload.get("coverage")
+            complete = (isinstance(coverage, dict) and coverage.get("status") == "complete"
+                        and coverage.get("hasMore", False) is False)
+            if isinstance(items, list):
+                self.pending_list_summary = (len(items), complete)
+            if isinstance(items, list) and items:
                 with sqlite3.connect(self.db) as db:
                     db.execute(
                         "INSERT OR REPLACE INTO pending_queries VALUES(?,?,?,?,?)",
@@ -177,6 +187,24 @@ class TaskContext:
             self.read_outcome = outcome
         elif data.get("status") in {"failed", "rejected", "unknown", "requires_user_action", "partial"}:
             self.delegated = True
+
+    async def direct_pending_query(self, message, read):
+        """An explicit, unfiltered Telegram read uses the existing authenticated tool once."""
+        from agentbridge.core.pending_query_intent import is_current_own_pending_query
+
+        if (not re.fullmatch(r"telegram:[0-9]+:[0-9]+", self.request.get("endpointKey", ""))
+                or not is_current_own_pending_query(message)):
+            return None
+        self.pending_list_summary = None
+        # No model fallback after starting the tool. Only its bound receipt can
+        # establish a count. The private card and result-view senders are unchanged.
+        await read()
+        if self.pending_list_summary is None:
+            return "本次未能确认 OA 待办结果，请在原任务查看登录或查询状态。"
+        count, complete = self.pending_list_summary
+        if not complete:
+            return f"本次读到 {count} 项 OA 待办，结果尚不完整。"
+        return f"本次查到 {count} 项 OA 待办。" if count else "当前没有 OA 待办。"
 
     async def finish_confirmed_read(self):
         if not self.meta or self.delegated or self.read_outcome is None:

@@ -93,14 +93,14 @@ def test_repair_can_choose_new_sender_without_restoring_old_implicit_sender(mirr
 
 
 def migration_setup(mirror, pair_fixture):
-    from agentbridge.core.workspace_query_delivery import VERSIONS
+    from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION
     from tests.test_workspace_query_projection import register
     service, links, accounts, owner, other, ask, deploy = mirror
     credential = pair_fixture[0].tokens["a"]
     with service.tasks._connect() as db:
         db.execute("UPDATE workspace_host_instances SET adapter_version=? WHERE instance_id=?",
-                   (VERSIONS["nanobot"], INSTANCE))
-    register(service, owner, "nanobot", INSTANCE, credential)
+                   (NANOBOT_ADAPTER_VERSION, INSTANCE))
+    register(service, owner, "nanobot", INSTANCE, credential, version=NANOBOT_ADAPTER_VERSION)
     return service, links, accounts, owner, other, credential
 
 

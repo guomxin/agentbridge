@@ -149,6 +149,56 @@ def _authorization(app, task, subject="user-a"):
     return interaction
 
 
+@pytest.mark.parametrize("different", [None, "run", "conversation", "endpoint", "unknown", "superseded"])
+def test_timeout_can_open_only_the_original_waiting_task(context, different):
+    app, account, gateway, endpoint = context
+    dispatch = _claim(app, account)
+    run = str(uuid4())
+    dispatch = app.store.mark_host_dispatch_accepted(dispatch["dispatch_id"], claim_token=dispatch["claim_token"],
+                                                      run_id=run)
+    task, _ = app.service.tasks.ensure_task(user_subject=account["user_subject"], agent_host=dispatch["agent_host"],
+        host_task_key=run if different != "run" else str(uuid4()),
+        origin_endpoint_id=dispatch["origin_endpoint_id"] if different != "endpoint" else endpoint["endpoint_id"],
+        active_conversation_ref=dispatch["conversation_ref"] if different != "conversation" else "another",
+        title="Synthetic waiting task")
+    card = _authorization(app, task)
+    if different in {"unknown", "superseded"}:
+        with app.service.tasks._connect() as db:
+            db.execute("UPDATE agent_tasks SET status=? WHERE task_id=?",
+                       ("outcome_unknown" if different == "unknown" else "superseded", task["task_id"]))
+    with patch.object(app.service, "present_interaction", wraps=app.service.present_interaction) as present:
+        app._finish_result_unknown(dispatch, account)
+        present.assert_not_called()
+        event = app.store.list_host_dispatch_events(dispatch["dispatch_id"])[-1]["payload"]
+        answer, = [row for row in app.list_timeline(account, entry_type="chat_message") if row["role"] == "assistant"]
+        expected = None if different else task["task_id"]
+        assert event.get("waitingTaskId") == answer["payload"]["workspaceDispatch"].get("waitingTaskId") == expected
+        assert event["safeToRetry"] is False
+        assert "https://" not in str(event) and card["interactionId"] not in str(answer)
+        assert app.store.get_host_dispatch(dispatch["dispatch_id"])["state"] == "result_unknown"
+        if not different:
+            assert "原任务" in event["text"] == answer["text"]
+            detail = app.task_detail(account, task["task_id"])
+            assert detail["task"]["status"] == "waiting_user"
+            assert detail["interaction"]["interactionId"] == card["interactionId"]
+            assert detail["interaction"]["presentation"]["endpointId"] == dispatch["origin_endpoint_id"]
+            present.reset_mock()
+            # The message is historical. Access after expiry must never issue another card.
+            with patch.object(app.service.write_authorizations, "clock",
+                              return_value=datetime.now(timezone.utc) + timedelta(days=1)):
+                expired = app.task_detail(account, task["task_id"])
+            assert expired["task"]["status"] == expired["interaction"]["state"] == "expired"
+            assert expired["interaction"]["presentation"] == {}
+            present.assert_not_called()
+        elif different in {"unknown", "superseded"}:
+            assert app.task_detail(account, task["task_id"])["interaction"]["presentation"] == {}
+            present.assert_not_called()
+    assert not [row for row in gateway.calls if row[0] == "send_stream"]
+    with app.service.tasks._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM write_authorizations WHERE state='consumed'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM agent_tasks").fetchone()[0] == 1
+
+
 def test_current_interaction_after_first_hundred_is_present_in_snapshot_and_detail(context):
     app, account, _, _ = context
     task = _task(app, account)

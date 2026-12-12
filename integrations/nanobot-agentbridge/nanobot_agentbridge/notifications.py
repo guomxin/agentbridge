@@ -414,6 +414,13 @@ async def notifications(host, record, action, body, *, paired_session=None):
                 from .native_card_state import remember
                 source = remember(host, record, {**card, "taskId": task["taskId"]})
                 _record_claim(path, delivery, req["endpoint"], run_ref, attempt)
+                # The paired notification may observe the original card before
+                # the chat poll. A presentation is not a Telegram receipt.
+                original = pres_payload["interaction"]
+                if (source and local_run and req.get("hostType") == "pi" and host.coordinator
+                        and original.get("taskId") == task["taskId"]
+                        and original.get("interactionId") == interaction_id):
+                    host.coordinator.presented(local_run, original)
                 deliveries.append({
                     "kind": "trusted_interaction",
                     "deliveryId": delivery,

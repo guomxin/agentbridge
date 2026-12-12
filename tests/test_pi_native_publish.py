@@ -600,7 +600,14 @@ def test_cross_candidate_reuse_skips_conformance_when_archive_probe_matches(tmp_
     assert pi.verify_conformance(SimpleNamespace(commit=candidate_commit), spec, {"sha256": wheel}) == "reused_qualification"
 
 
-@pytest.mark.parametrize(("old_version", "new_version"), [("0.1.0", "0.1.1"), ("0.1.15", pi.ADAPTER)])
+def _patch_offset(version, offset):
+    family, patch = version.rsplit(".", 1)
+    return f"{family}.{int(patch) + offset}"
+
+
+@pytest.mark.parametrize(("old_version", "new_version"), [
+    ("0.1.0", "0.1.1"), (_patch_offset(pi.ADAPTER, -1), pi.ADAPTER),
+])
 @pytest.mark.parametrize("first_closed", [False, True])
 def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path, monkeypatch, first_closed, old_version, new_version):
     import hashlib
@@ -635,11 +642,9 @@ def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path
             root.setattr(os,"geteuid",lambda:0)
             return invoke("stage",serviceSecret="fixture-service")
 
-    skipped_version = "0.1.2" if old_version == "0.1.0" else f"0.1.{int(pi.ADAPTER.split('.')[-1]) + 1}"
-    if skipped_version:
-        skipped = {**current, "adapterVersion": skipped_version, "routeTransition": transition}
-        with pytest.raises(ValueError, match="reviewed versions"):
-            central.transition_routes(config, skipped, candidate)
+    skipped = {**current, "adapterVersion": _patch_offset(old_version, 2), "routeTransition": transition}
+    with pytest.raises(ValueError, match="reviewed versions"):
+        central.transition_routes(config, skipped, candidate)
     assert stage()["routeState"]=="predecessor"
     assert manifest.read_bytes()==original and version()["adapter_version"]==old_version
     if not first_closed:

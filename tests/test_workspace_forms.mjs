@@ -147,6 +147,42 @@ test("plain personal OA query uses the closed read once, while attachments and t
   assert.equal(reads.length, 1);assert.equal(f.messages[1][3].draft_id, "trial");f.scope.dispose();
 });
 
+test("typed list requests pin the chosen Workspace host and revision without a model turn", async () => {
+  const items = ["openclaw", "nanobot", "pi"].map(host_type => ({
+    host_type, instance_id: host_type === "openclaw" ? "openclaw-default" : "custom-" + host_type, selectable: true,
+  }));
+  const text = "请帮我看看我的 ＯＡ 待办事项列表。";
+  for (const {instance_id} of items) {
+    const reads = [];
+    const f = composerFixture({queryOaPending: async payload => reads.push(payload)});
+    f.state.hostChoices = {items, default_instance_id: instance_id, revision: 7};
+    const input = {value: text}, event = {preventDefault() {}, currentTarget: {elements: {message: input}}};
+    await f.forms.sendChat(event);
+    assert.deepEqual(reads, [{requestKey: "0", userMessage: text, instanceId: instance_id, expectedRevision: 7}]);
+    assert.equal(input.value, "");
+    assert.deepEqual(f.messages, []);
+    input.value = "请帮我看看我的 OA 待办并审批";
+    await f.forms.sendChat(event);
+    assert.equal(f.messages.length, 1);
+    assert.equal(reads.length, 1);
+    f.scope.dispose();
+  }
+});
+
+test("an unavailable, unrecognized or unversioned host never receives a new quick query", async () => {
+  const item = {instance_id: "office", host_type: "pi", selectable: true};
+  const choices = {items: [item], default_instance_id: "office", revision: 7};
+  const reads = [];
+  const f = composerFixture({queryOaPending: async payload => reads.push(payload)});
+  for (const override of [null, {items: []}, {items: [{...item, selectable: false}]}, {default_unavailable: true},
+    {items: [{...item, host_type: "another"}]}, {revision: undefined}, {default_instance_id: "unknown"}]) {
+    f.state.hostChoices = override && {...choices, ...override};
+    await f.forms.sendChat({preventDefault() {}, currentTarget: {elements: {message: {value: "我有哪些OA待办？"}}}});
+  }
+  assert.deepEqual(reads, []);
+  f.scope.dispose();
+});
+
 test("an uncertain plain query retains the same request and text until its original receipt is recovered", async () => {
   let attempt = 0, key = 0;
   const reads = [];
@@ -160,6 +196,37 @@ test("an uncertain plain query retains the same request and text until its origi
   assert.equal(reads[0].requestKey, reads[1].requestKey);assert.equal(input.value, "");
   input.value = "查询OA待办";await f.forms.sendChat({preventDefault() {}, currentTarget: form});
   assert.notEqual(reads[1].requestKey, reads[2].requestKey);f.scope.dispose();
+});
+
+test("a stale host revision response cannot clear a newer host's uncertain query", async () => {
+  let scope = createLifecycle().scope(), key = 0;
+  const reads = [], old = deferred();
+  const f = composerFixture({getScope: () => scope, crypto: {randomUUID: () => String(++key)},
+    queryOaPending: async payload => {
+      reads.push(payload);
+      if (reads.length === 1) {
+        await old.promise;
+        throw Object.assign(Error("旧版本"), {code: "HOST_REVISION_CONFLICT"});
+      }
+      if (reads.length === 2) throw Error("超时");
+    }});
+  const send = (host, revision) => {
+    f.state.hostChoices = {items: [{instance_id: host, host_type: host, selectable: true}],
+      default_instance_id: host, revision};
+    return f.forms.sendChat({preventDefault() {}, currentTarget: {elements: {message: {value: "我有哪些OA待办？"}}}});
+  };
+  const pending = send("pi", 4);
+  scope.dispose();
+  scope = createLifecycle().scope();
+  await send("nanobot", 5);
+  old.resolve();
+  await pending;
+  await send("nanobot", 5);
+  assert.equal(reads[2], reads[1]);
+  assert.equal(reads[2].instanceId, "nanobot");
+  assert.equal(reads[2].expectedRevision, 5);
+  scope.dispose();
+  f.scope.dispose();
 });
 
 test("a late shortcut receipt cannot clear the next account's composer or recovery identity", async () => {

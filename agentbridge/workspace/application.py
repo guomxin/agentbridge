@@ -20,6 +20,7 @@ from agentbridge.core.central_service import CentralCapabilityService
 from agentbridge.core.user_grants import UserGrantConflict
 from agentbridge.core.task_plans import task_plan_response
 from agentbridge.core.task_projections import workspace_batch_projection
+from agentbridge.core.task_state_rules import ACTIVE_TASK_STATUSES
 from agentbridge.core.tasks import TaskNotFound, WORKSPACE_RESPONSE_MAX_CHARACTERS
 from agentbridge.core.session_secrets import SessionSecretError
 from agentbridge.core.timeline_attachments import (
@@ -444,7 +445,7 @@ class WorkspaceApplication:
                 # Never turn a stale or foreign task pointer into an unscoped
                 # interaction lookup. Only the exact owned link may be shown.
                 pass
-        interactions = []
+        observations = []
         login_instance = None
         for linked in linked_interactions:
             try:
@@ -453,46 +454,22 @@ class WorkspaceApplication:
                     interaction_id=linked["interaction_id"],
                 )
                 interaction = response["interaction"]
-                if interaction.get("state") in {"pending", "processing"}:
-                    binding = self.store.task_host(account, task_id)
-                    response = self.service.present_interaction(
-                        user_subject=account["user_subject"],
-                        agent_host=binding["host_type"],
-                        endpoint_key=binding["endpoint_key"],
-                        interaction_id=linked["interaction_id"],
-                        continuous_flow=True,
-                    )
-                    interaction = response["interaction"]
-                elif interaction["type"] == "credential" and interaction["display"].get("systemId") == "oa":
-                    interaction = {**interaction, "presentation": {}}
-                    if interaction["state"] == "expired" and linked["interaction_id"] == current_id:
-                        login_instance = self.store.task_host(account, task_id)["instance_id"]
-                interactions.append(
+                if (interaction["type"] == "credential" and interaction["display"].get("systemId") == "oa"
+                        and interaction["state"] == "expired" and linked["interaction_id"] == current_id):
+                    login_instance = self.store.task_host(account, task_id)["instance_id"]
+                observations.append(
                     {
                         **interaction,
+                        "presentation": {},
                         "linkedAt": linked["linked_at"],
                         "lastObservedAt": linked["last_observed_at"],
                     }
                 )
             except (KeyError, PermissionError, RuntimeError):
                 continue
-        if task["status"] in {"active", "running", "waiting_user"} and any(
-                card["interactionId"] == current_id and card["type"] == "credential"
-                and card["state"] not in {"pending", "processing"} for card in interactions):
-            # Project the terminal credential observation made by this request.
-            observed_task = self.service.tasks.get_task(task_id, user_subject=account["user_subject"])
-            if (observed_task["current_interaction_id"] == current_id
-                    and observed_task["current_operation_id"] == task["current_operation_id"]):
-                task = observed_task
-        interaction = next(
-            (
-                item
-                for item in interactions
-                if item.get("interactionId")
-                == task.get("current_interaction_id")
-            ),
-            None,
-        )
+        if observations and task["status"] in ACTIVE_TASK_STATUSES:
+            # Observing an expired or consumed card can retire the original task.
+            task = self.service.tasks.get_task(task_id, user_subject=account["user_subject"])
         plan = self.service.task_plans.get_for_task(
             parent_task_id=task_id,
             user_subject=account["user_subject"],
@@ -501,6 +478,29 @@ class WorkspaceApplication:
             parent_task_id=task_id,
             user_subject=account["user_subject"],
         )
+        interactions = []
+        for card in observations:
+            if not _can_present_task_card(task, card, plan, batch):
+                interactions.append(card)
+                continue
+            try:
+                binding = self.store.task_host(account, task_id)
+                presented = self.service.present_interaction(
+                    user_subject=account["user_subject"],
+                    agent_host=binding["host_type"],
+                    endpoint_key=binding["endpoint_key"],
+                    interaction_id=card["interactionId"],
+                    continuous_flow=True,
+                )["interaction"]
+            except (KeyError, PermissionError, RuntimeError):
+                continue
+            if presented.get("taskId") != task_id or presented.get("interactionId") != card["interactionId"]:
+                continue
+            card.update(presented)
+            if card["state"] != "pending":
+                card["presentation"] = {}
+            interactions.append(card)
+        interaction = next((card for card in interactions if card["interactionId"] == task["current_interaction_id"]), None)
         from agentbridge.core.actionable_results import preparation_source_task_ids
         with self.service.tasks._connect() as connection:
             actionable_sources = preparation_source_task_ids(connection, account["user_subject"], task_id, service=self.service)
@@ -2579,6 +2579,22 @@ def _public_account(account: dict) -> dict:
         "state": account["state"],
         "lastLoginAt": account["last_login_at"],
     }
+
+
+def _can_present_task_card(task: dict, card: dict, plan: dict | None, batch: dict | None) -> bool:
+    """Only serial workflows have a single current card. Independent cards may coexist."""
+    if task["status"] not in ACTIVE_TASK_STATUSES or card.get("state") != "pending":
+        return False
+    interaction_id = card["interactionId"]
+    if plan:
+        return (plan["state"] == "waiting_user" and task["current_interaction_id"] == interaction_id
+                and any(step["step_key"] == plan["current_step_key"] and step["state"] == "waiting_user"
+                        and step.get("interaction_id") == interaction_id for step in plan["steps"]))
+    if batch:
+        return (batch["state"] in {"running", "waiting_user"}
+                and any(item["ordinal"] == batch["current_ordinal"] and item.get("interaction_id") == interaction_id
+                        for item in batch["items"]))
+    return True
 
 
 def _public_task(task: dict) -> dict:

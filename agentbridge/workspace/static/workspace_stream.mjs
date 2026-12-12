@@ -139,7 +139,8 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
           safeToRetry,
           terminalFailure.state,
         );
-        renderRunFailure(runId, text, safeToRetry, message, attachments, activeStream.requestSkillTrial, terminalFailure.skillTrial, onAccepted, onCanceled);
+        renderRunFailure(runId, text, safeToRetry, message, attachments, activeStream.requestSkillTrial,
+          terminalFailure.skillTrial, onAccepted, onCanceled, terminalFailure.waitingTaskId);
         const error = new Error(text);
         error.code =
           terminalFailure.state === "aborted"

@@ -101,6 +101,10 @@ class PiRuntime:
                         await central.require_binding()
                         if name in central.definitions:
                             emit("tool_finished", name)
+                        if central.governed_result and central.governed_result[0] == "waiting":
+                            # The server emits the authoritative waiting text. A further
+                            # model turn cannot complete or authorize the user's card.
+                            return {"text": ""}
                         await write({"runId": run, "kind": "result", "callId": call_id, "text": text,
                                      "visibleTools": central.visible_tools()})
                     else:

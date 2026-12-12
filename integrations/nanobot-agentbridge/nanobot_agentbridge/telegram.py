@@ -772,6 +772,11 @@ class TelegramPilot:
                 if has_view and not self.result_cards:
                     self._deliver_result_view(chat, message, binding, digest, key, run_id)
             elif evidence["state"] == "completed":
+                # A Pi chat may finish as soon as its private card is presented.
+                # Do not close the original message underneath that in-flight
+                # presentation. drain() rechecks the same binding and dedupe key.
+                if (chat, message) in self.native_cards.pending:
+                    continue
                 answer = telegram_answer(evidence.get("final_text"))
                 if self.direct_replies._row(chat, message):
                     with self.db:

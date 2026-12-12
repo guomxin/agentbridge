@@ -366,8 +366,7 @@ class HostContractStoreTests(unittest.TestCase):
 
     def test_single_source_adapter_versions_stay_aligned(self) -> None:
         import sys
-        import tomllib
-        from agentbridge.core.workspace_query_delivery import VERSIONS, is_supported_v2_version
+        from tests.support.adapter_versions import NANOBOT_ADAPTER_VERSION, PI_ADAPTER_VERSION
 
         sys.path.insert(0, str(ROOT / "integrations/nanobot-agentbridge"))
         sys.path.insert(0, str(ROOT / "integrations/pi-agentbridge"))
@@ -378,15 +377,40 @@ class HostContractStoreTests(unittest.TestCase):
         import pi_release
         from reference_host.bound_coordinator import IMPLEMENTATION, PI_IMPLEMENTATION
 
-        nano_ver = tomllib.loads((ROOT / "integrations/nanobot-agentbridge/pyproject.toml").read_text())["project"]["version"]
-        pi_ver = tomllib.loads((ROOT / "integrations/pi-agentbridge/pyproject.toml").read_text())["project"]["version"]
-        self.assertEqual(nanobot_agentbridge.COORDINATOR_VERSION, nano_ver)
-        self.assertEqual(IMPLEMENTATION.version, nano_ver)
-        self.assertEqual(VERSIONS["nanobot"], nano_ver)
-        self.assertEqual(pi_agentbridge.VERSION, pi_ver)
-        self.assertEqual(PI_IMPLEMENTATION.version, pi_ver)
-        self.assertEqual(pi_release.ADAPTER, pi_ver)
-        self.assertEqual(VERSIONS["pi"], pi_ver)
+        self.assertEqual(nanobot_agentbridge.COORDINATOR_VERSION, NANOBOT_ADAPTER_VERSION)
+        self.assertEqual(IMPLEMENTATION.version, NANOBOT_ADAPTER_VERSION)
+        self.assertEqual(pi_agentbridge.VERSION, PI_ADAPTER_VERSION)
+        self.assertEqual(PI_IMPLEMENTATION.version, PI_ADAPTER_VERSION)
+        self.assertEqual(pi_release.ADAPTER, PI_ADAPTER_VERSION)
+
+    def test_query_protocol_distinguishes_builtin_baselines_from_dynamic_candidates(self) -> None:
+        from agentbridge.core.workspace_query_delivery import VERSIONS, is_supported_v2_version
+        from tests.support.adapter_versions import adapter_version
+
+        def negotiate(host, version):
+            profile = {**self.profile, "hostInstanceId": f"{host}-test",
+                       "implementation": {"name": host, "version": version}}
+            result = self.store.negotiate(user_subject="user-a", token_id="token-a", profile=profile)
+            return result["acceptedLevel"], result["compatibilityStatus"]
+
+        for host in ("nanobot", "pi"):
+            with self.subTest(host=host):
+                baseline = VERSIONS[host]
+                candidate = adapter_version(host)
+                self.assertTrue(is_supported_v2_version(host, baseline))
+                self.assertTrue(is_supported_v2_version(host, candidate))
+                self.assertEqual(negotiate(host, baseline), ("L3", "approved"))
+                self.assertEqual(candidate.rsplit(".", 1)[0], baseline.rsplit(".", 1)[0])
+                self.assertGreaterEqual(int(candidate.split(".")[-1]), int(baseline.split(".")[-1]))
+                # Protocol eligibility alone cannot grant a new package L3.
+                if candidate != baseline:
+                    self.assertEqual(negotiate(host, candidate), ("L1", "unrecognized"))
+                    self.store.approve_compatibility(
+                        implementation_name=host, implementation_version=candidate, accepted_level="L3",
+                        evidence_digest="sha256:" + "b" * 64, approved_by="isolated-fixture",
+                    )
+                self.assertEqual(negotiate(host, candidate), ("L3", "approved"))
+                self.assertEqual(negotiate(host, baseline), ("L3", "approved"))
         self.assertTrue(is_supported_v2_version("pi", "0.1.99"))
         self.assertFalse(is_supported_v2_version("pi", "0.1.7"))
 

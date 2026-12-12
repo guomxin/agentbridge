@@ -276,6 +276,19 @@ class Host:
                         SimpleNamespace(inputSchema=central.definitions[PLAN]["parameters"]), central.skill,
                         central.contextual_reads.intersection(central.definitions), central.governed, host_type="pi", govern=govern)
                     central.repair = PlanningRepair(central)
+            pending_tool = "oa_workflow_pending_list"
+            if (channel == "telegram" and not images and not documents and central.task_context
+                    and pending_tool in central.contextual_reads and pending_tool in central.visible_tools()):
+                async def read_pending():
+                    emit("tool_started", pending_tool)
+                    await central.call(pending_tool, {})
+                    await central.require_binding()
+                    emit("tool_finished", pending_tool)
+
+                answer = await central.task_context.direct_pending_query(message, read_pending)
+                if answer is not None:
+                    emit("delta", answer)
+                    return answer
             from nanobot_agentbridge.skill_context import selection_request, skill_context, UNCONFIRMED
             requested = selection_request(message)
             skill_instructions = None
@@ -305,7 +318,7 @@ class Host:
                 elif outcome in {"closed", "expired", "canceled", "failed"}:
                     answer = "原任务的可信办理已结束，未核验成功写入。"
                 elif outcome == "waiting":
-                    answer = "原任务正在等待你的可信卡确认。"
+                    answer = "原任务还在等你操作。请通过可信卡或工作台原任务查看最新进度，无需重复发起。"
                 else:
                     raise UnconfirmedOperation()
                 emit("delta", answer)
@@ -505,6 +518,8 @@ class Host:
                     if card:
                         from nanobot_agentbridge.native_card_state import remember
                         source = remember(self, record, card["interaction"], run=row["id"], request_key=request_key)
+                        if source and governed and self.coordinator:
+                            self.coordinator.presented(row["id"], card["interaction"])
                         return {**card, "cardRevision": waiting["revision"], **({"nativeCardSource": source} if source else {})}
         if action == "result-view" and pending:
             from nanobot_agentbridge.telegram_presentation import normalize_result_view
@@ -569,6 +584,8 @@ def create_app(spec):
                 await host.commands.close()
             await host.control_sessions.close()
             await host.ledger.close()
+            if host.coordinator:
+                await host.coordinator.close()
 
     app = Starlette(routes=[Route("/v1/{action}", host.handle, methods=["POST"])], lifespan=lifespan)
     app.state.host = host

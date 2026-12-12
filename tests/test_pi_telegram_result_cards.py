@@ -231,3 +231,16 @@ def test_binding_revoked_while_original_result_is_being_issued(setup, monkeypatc
     assert state(channel) == "binding_changed"
     assert channel.db.execute("SELECT COUNT(*) FROM telegram_card_deliveries").fetchone()[0] == 0
     assert bot.cards == 0 and bot.replies == 1
+
+
+def test_completed_poll_waits_for_the_original_native_card_read(setup):
+    from concurrent.futures import Future
+    channel, _, gateway, bot, _, _ = setup
+    gateway.dispatch_evidence = lambda *args: dict(prompt_observed=True, observed_run_id="original-run",
+        state="completed", final_text="原任务正在等待你的可信卡确认。")
+    channel.native_cards.pending[501, 33] = ("original-run", {}, "digest", Future())
+    channel.reconcile()
+    assert channel._record(501, 33)["state"] == "working" and bot.replies == 0
+    channel.native_cards.pending.pop((501, 33))
+    settle(channel)
+    assert channel._record(501, 33)["state"] == "delivered" and bot.replies == 1

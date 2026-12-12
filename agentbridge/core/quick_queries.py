@@ -12,30 +12,18 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import re
-import unicodedata
 from uuid import uuid4
 
 from agentbridge.core import actionable_results as actions
+from agentbridge.core.pending_query_intent import (
+    CURRENT_OWN_OA_PENDING as CURRENT_OWN_OA_PENDING,
+    is_current_own_pending_query as _is_current_own_pending_query,
+)
 from agentbridge.core.store_transactions import store_transaction
 
 COMMAND_KIND = "oa_pending_query"
 CAPABILITY = "oa.workflow.pending.list"
 QUERY_TTL_SECONDS = 600
-CURRENT_OWN_OA_PENDING = frozenset({
-    "查看oa待办", "查询oa待办", "查oa待办", "查一下oa待办",
-    "查看我的oa待办", "查询我的oa待办", "查看当前oa待办", "查询当前oa待办",
-    "查看我当前的oa待办", "查询我当前的oa待办",
-    "查看本人当前oa待办", "查询本人当前oa待办",
-    "帮我查一下oa待办", "帮我查询oa待办", "帮我查看oa待办",
-})
-
-
-def _is_current_own_pending_query(message):
-    if not isinstance(message, str) or len(message) > 80:
-        return False
-    plain = unicodedata.normalize("NFKC", message).strip().replace(" ", "").replace("\t", "")
-    plain = re.sub(r"[。.!?]$", "", plain).lower()
-    return plain.removesuffix("事项") in CURRENT_OWN_OA_PENDING
 
 
 def _body(body, *, allow_user_message=False):

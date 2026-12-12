@@ -26,6 +26,8 @@ class Coordinator:
     def __init__(self, host):
         self.host = host
         self.governed_runs = set()
+        self.presentations = {}
+        self.monitors = {}
         self.program = executable(host.spec["coordinatorProgram"])
         if not host.spec.get("trustedCardOrigins"):
             raise ValueError("The coordinator requires trusted card origins")
@@ -63,6 +65,8 @@ class Coordinator:
                         continue
                     self.host.commands.recover_queries(record)
                     for run, task, phase in recovery_rows(self.host.user_directory(record), key[1]):
+                        if run in self.monitors:
+                            continue
                         if run in jobs and not jobs[run].done():
                             continue
                         if run in jobs:
@@ -99,7 +103,10 @@ class Coordinator:
             request["mode"] = "durable_plan"
         if skill_pin:
             request["skillPin"] = skill_pin
-        outcome = await self.invoke(request)
+        if plan and record["endpoint_key"].startswith("telegram:"):
+            outcome = await self._telegram_plan(request, record)
+        else:
+            outcome = await self.invoke(request)
         if plan and admission_rejection(outcome, task_id=meta["io.agentbridge/task"]["taskId"], idempotency_key="pi:" + run):
             central.governed_result = None
             central.governed_fingerprint = None
@@ -107,6 +114,48 @@ class Coordinator:
             return outcome
         central.governed_result = (outcome, tool)
         return outcome
+
+    def presented(self, run, card):
+        """Only a fresh, privately presented input card can end the chat wait."""
+        signal = self.presentations.get(run)
+        if (signal and not signal.done() and card.get("type") == "business_input"
+                and card.get("state") == "pending" and card.get("interactionId")):
+            signal.set_result((card.get("taskId"), card["interactionId"]))
+
+    async def _telegram_plan(self, request, record):
+        # The chat has a 240s budget including model time. Keep the same
+        # coordinator alive after handing off to the original private card.
+        run = request["runId"]
+        signal = self.presentations[run] = asyncio.get_running_loop().create_future()
+        job = asyncio.create_task(self.invoke(request))
+        try:
+            await asyncio.wait((job, signal), return_when=asyncio.FIRST_COMPLETED)
+            if not job.done():
+                task, interaction = signal.result()
+                waiting = self.waiting(record, run)
+                if (waiting and task == request["task"]["taskId"] == waiting["task"]
+                        and waiting["interaction"] == interaction and waiting["kind"] == "business_input"):
+                    self.monitors[run] = job
+                    job.add_done_callback(lambda done: self._monitor_finished(run, done))
+                    return "waiting"
+            return await job
+        finally:
+            self.presentations.pop(run, None)
+            if run not in self.monitors and not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+
+    def _monitor_finished(self, run, job):
+        self.monitors.pop(run, None)
+        if not job.cancelled():
+            # Recovery only observes the original journal on errors or timeouts.
+            job.exception()
+
+    async def close(self):
+        jobs = list(self.monitors.values())
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     async def invoke(self, payload):
         process = await asyncio.create_subprocess_exec(str(self.program), stdin=asyncio.subprocess.PIPE,

@@ -1,5 +1,146 @@
 """Read-only aggregate diagnostics for the durable Workspace mirror ledgers."""
 
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+from .runtime_governance import _percentile
+
+
+# Take a bounded tail *before* joining the timelines. There is no global date
+# index on these ledgers. Never match a reply by proximity or current pairing.
+_TAIL_LIMIT = 2048
+_WORKSPACE = """
+    WITH recent AS (
+        SELECT dispatch_id, user_subject, agent_host, origin_endpoint_id, message_key, accepted_run_id
+        FROM agent_host_dispatches ORDER BY rowid DESC LIMIT ?
+    ), runs AS (
+        SELECT *, count(*) OVER (PARTITION BY user_subject, origin_endpoint_id, accepted_run_id) AS matches
+        FROM recent
+    )
+    SELECT d.agent_host AS host, q.created_at AS question, r.created_at AS reply,
+           count(m.delivery_id) AS parts,
+           CASE WHEN count(m.delivery_id) = min(m.part_count) AND min(m.part_count) = max(m.part_count)
+                  AND min(m.part_index) = 1 AND max(m.part_index) = count(m.delivery_id)
+                  AND min(m.state = 'sent' AND m.outcome IS 'sent' AND typeof(m.receipt) = 'integer'
+                          AND m.receipt BETWEEN 1 AND 9007199254740991
+                          AND julianday(m.due) IS NOT NULL AND m.due >= r.created_at)
+                THEN max(m.due) END AS receipt
+    FROM runs d
+    JOIN user_timeline q ON q.user_subject = d.user_subject AND q.source_endpoint_id = d.origin_endpoint_id
+        AND q.dedupe_key = 'message:' || d.message_key AND q.role = 'user'
+    LEFT JOIN user_timeline r ON d.matches = 1 AND d.accepted_run_id <> ''
+        AND r.user_subject = d.user_subject AND r.source_endpoint_id = d.origin_endpoint_id
+        AND r.dedupe_key = 'message:workspace:assistant:' || d.accepted_run_id AND r.role = 'assistant'
+    LEFT JOIN workspace_query_destinations p ON p.question_id = q.entry_id AND p.subject = q.user_subject
+        AND p.source = q.source_endpoint_id AND p.host = d.agent_host AND p.selection = 'paired'
+    LEFT JOIN workspace_text_deliveries m ON m.question_id = p.question_id AND m.entry_id = r.entry_id
+        AND m.kind = 'assistant' AND m.request_id = d.dispatch_id
+    GROUP BY d.dispatch_id
+"""
+
+# telegram_timeline_projection.append pins both roles to the original incoming
+# message in scope_json. Legacy/unscoped rows and OpenClaw's distinct platform
+# ids cannot prove the correspondence. Count their questions as unmeasured.
+_TELEGRAM = """
+    WITH recent AS (
+        SELECT subject, message_key, entry_id, endpoint_id, authority, role, scope_json
+        FROM telegram_history_receipts ORDER BY rowid DESC LIMIT ?
+    ), entries AS (
+        SELECT e.agent_host AS host, r.subject, r.endpoint_id, r.authority, r.role, r.entry_id, t.created_at,
+               CASE WHEN e.agent_host IN ('nanobot', 'pi') AND json_valid(r.scope_json) THEN
+                   CASE WHEN json_array_length(r.scope_json) = 12
+                          AND json_extract(r.scope_json, '$[0]') = r.subject
+                          AND json_extract(r.scope_json, '$[1]') = e.agent_host
+                          AND json_type(r.scope_json, '$[9]') = 'integer'
+                          AND json_extract(r.scope_json, '$[9]') BETWEEN 1 AND 9007199254740991
+                          AND json_extract(r.scope_json, '$[11]') = r.authority
+                        THEN r.scope_json END
+               END AS source
+        FROM recent r
+        JOIN client_endpoints e ON e.endpoint_id = r.endpoint_id AND e.user_subject = r.subject
+            AND e.client_type = 'telegram'
+        JOIN user_timeline t ON t.entry_id = r.entry_id AND t.user_subject = r.subject
+            AND t.source_endpoint_id = r.endpoint_id AND t.role = r.role
+            AND t.dedupe_key = 'message:' || r.message_key
+    )
+    SELECT host, min(CASE WHEN role = 'user' THEN created_at END) AS question,
+           sum(role = 'user') AS questions,
+           CASE WHEN sum(role = 'assistant') = 1 AND sum(role = 'user') = 1
+                THEN min(CASE WHEN role = 'assistant' THEN created_at END) END AS reply
+    FROM entries GROUP BY host, subject, endpoint_id, authority, coalesce(source, entry_id)
+    HAVING sum(role = 'user') > 0
+"""
+
+# Quick OA queries bypass model dispatch. Include queue and login wait, ending
+# at central task completion, not at an inferred UI render or Telegram send.
+_QUICK_QUERY = """
+    WITH recent AS (SELECT rowid AS id FROM agent_tasks ORDER BY rowid DESC LIMIT ?)
+    SELECT t.agent_host AS host, t.created_at AS requested,
+           CASE WHEN e.client_type='telegram' THEN 'telegram' ELSE 'workspace' END AS entry,
+           CASE WHEN t.status='succeeded' AND o.status='succeeded'
+                  AND o.capability_name='oa.workflow.pending.list' THEN t.finished_at END AS completed
+    FROM recent JOIN agent_tasks t ON t.rowid=recent.id
+    JOIN client_endpoints e ON e.endpoint_id=t.origin_endpoint_id AND e.user_subject=t.user_subject
+        AND e.agent_host=t.agent_host AND e.client_type IN ('web','webchat','telegram')
+    LEFT JOIN task_operations l ON l.task_id=t.task_id AND l.user_subject=t.user_subject
+        AND l.operation_id=t.current_operation_id
+    LEFT JOIN operations o ON o.operation_id=l.operation_id AND o.user_subject=t.user_subject
+    WHERE t.host_task_key GLOB 'quick-query:*'
+        AND CASE WHEN json_valid(t.summary_json) THEN json_extract(t.summary_json,'$.command.kind') END
+            = 'oa_pending_query'
+"""
+
+
+def _timestamp(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo is not None else None
+
+
+def message_latency(db, now=None):
+    """Summarize central wall time only. No text, endpoints or receipt ids leave SQLite."""
+    now = now or datetime.now(timezone.utc)
+    start = now - timedelta(hours=24)
+    groups = defaultdict(list)
+
+    def measure(host, entry, stage, first, last, count=1):
+        if host not in {"openclaw", "nanobot", "pi"} or first is None or not start <= first <= now:
+            return
+        measured = round((last - first).total_seconds() * 1000) if last and first <= last <= now else None
+        groups[host, entry, stage].extend([measured] * count)
+
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"agent_host_dispatches", "user_timeline", "workspace_text_deliveries",
+            "workspace_query_destinations"} <= tables and any(
+            row[1] == "selection" for row in db.execute("PRAGMA table_info(workspace_query_destinations)")):
+        for row in db.execute(_WORKSPACE, (_TAIL_LIMIT,)):
+            reply = _timestamp(row["reply"])
+            measure(row["host"], "workspace", "reply", _timestamp(row["question"]), reply)
+            # For a confirmed 'sent' outcome settle() stores central receipt
+            # time in due. In every other state it can be a future deadline.
+            if row["parts"]:
+                measure(row["host"], "workspace", "telegram_receipt", reply, _timestamp(row["receipt"]))
+    if {"telegram_history_receipts", "user_timeline", "client_endpoints"} <= tables and any(
+            row[1] == "scope_json" for row in db.execute("PRAGMA table_info(telegram_history_receipts)")):
+        for row in db.execute(_TELEGRAM, (_TAIL_LIMIT,)):
+            measure(row["host"], "telegram", "reply", _timestamp(row["question"]),
+                    _timestamp(row["reply"]), row["questions"])
+    if {"agent_tasks", "client_endpoints", "task_operations", "operations"} <= tables:
+        for row in db.execute(_QUICK_QUERY, (_TAIL_LIMIT,)):
+            measure(row["host"], row["entry"], "quick_query", _timestamp(row["requested"]),
+                    _timestamp(row["completed"]))
+
+    rows = []
+    for (host, entry, stage), samples in sorted(groups.items()):
+        values = [value for value in samples if value is not None]
+        rows.append({"host": host, "entry": entry, "stage": stage, "sample_count": len(values),
+                     "unmeasured_count": len(samples) - len(values),
+                     "p50_ms": _percentile(values, 0.50) if values else None,
+                     "p95_ms": _percentile(values, 0.95) if values else None})
+    return {"window_hours": 24, "tail_limit": _TAIL_LIMIT, "rows": rows}
+
 
 def snapshot(db, subject, now):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}

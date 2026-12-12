@@ -2,7 +2,7 @@ import { reconcileChildren } from "./workspace_dom.mjs";
 
 // Pure projections shared by timeline cards and task details.
 export const TERMINAL_TASK_STATES = new Set([
-  "succeeded", "failed", "partially_succeeded", "outcome_unknown", "canceled", "expired",
+  "succeeded", "failed", "partially_succeeded", "outcome_unknown", "canceled", "expired", "superseded",
 ]);
 
 export function taskInteractions(result) {
@@ -13,7 +13,14 @@ export function taskInteractions(result) {
 export function actionableTaskInteractions(result) {
   if (TERMINAL_TASK_STATES.has(result.task?.status)) return [];
   const pending = taskInteractions(result).filter(item =>
-    ["pending", "processing"].includes(item.state));
+    ["pending", "processing"].includes(item.state) && item.confirmation?.state !== "recorded");
+  if (result.plan) {
+    const plan = result.plan;
+    const current = plan.steps?.find(step => step.stepKey === plan.currentStepKey);
+    if (plan.state !== "waiting_user" || current?.state !== "waiting_user" || !current.interactionId
+        || current.interactionId !== result.task?.current_interaction_id) return [];
+    return pending.filter(item => item.interactionId === current.interactionId);
+  }
   if (result.batch) {
     if (!["running", "waiting_user"].includes(result.batch.state)) return [];
     const current = result.batch.items?.find(item => item.ordinal === result.batch.currentOrdinal);

@@ -345,9 +345,8 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       text(row.copy, interaction.confirmation?.mode === "single" ?
         "请填写并核对本次事项，在可信页面一次确认提交；提交后将核对业务结果。" :
         interaction.message || "请在可信页面完成当前操作。");
-      const url = trustedInteractionUrl(interaction.presentation?.url);
-      row.action.hidden = !url || interaction.interactionId === primaryInteractionId ||
-        (interaction.type === "credential" && interaction.display?.systemId === "oa" && interaction.state !== "pending");
+      const url = interaction.state === "pending" && trustedInteractionUrl(interaction.presentation?.url);
+      row.action.hidden = !url || interaction.interactionId === primaryInteractionId;
       if (url) row.action.href = url;
       else row.action.removeAttribute("href");
       text(row.action, interactionActionLabel(interaction.type, interaction.display));
