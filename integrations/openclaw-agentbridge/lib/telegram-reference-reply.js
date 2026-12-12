@@ -109,7 +109,7 @@ export class TelegramReferenceReply {
     const sourceId = input.MessageSidFull ?? input.MessageSid ?? input.MessageSidFirst ?? input.MessageSidLast;
     const text = input.BodyForCommands || input.RawBody || input.Body;
     const source = this.sources.get(this.sourceKey(sessionKey, sourceId));
-    const privateRead = source?.candidate && event.sourceReplyDeliveryMode === 'message_tool_only' &&
+    const privateRead = (source?.candidate || source?.workLog) && event.sourceReplyDeliveryMode === 'message_tool_only' &&
       !event.isTailDispatch && event.sendPolicy === 'allow' && !event.inboundAudio && !event.images?.length &&
       input.InboundEventKind !== 'room_event' && !input.ExplicitDeliverRoute && input.CommandSource !== 'native' &&
       plainDispatch(input, sourceId, text) &&
@@ -134,7 +134,7 @@ export class TelegramReferenceReply {
         trigger: 'user', channel: input.OriginatingChannel ?? input.Surface ?? input.Provider,
         messageProvider: input.Provider, chatId: peer(input.ChatId ?? input.To), channelId: peer(input.OriginatingTo ?? input.To),
         senderId: input.SenderId, channelContext: input.ChannelContext };
-      if (privateRead && this.validTurn(source, original, text) && this.reference.turn(sessionKey) === source.turn) {
+      if (privateRead && !source.workLog && this.validTurn(source, original, text) && this.reference.turn(sessionKey) === source.turn) {
         const key = this.receiptKey(source);
         if (this.store?.lookup(key)?.kind === 'telegram-skill-read-v1' ||
             this.readTurns.get(sessionKey)?.source === source && this.readTurns.get(sessionKey).runId)
@@ -144,9 +144,18 @@ export class TelegramReferenceReply {
         this.readTurns.set(sessionKey, {source, original});
         if (this.readTurns.size > 500) this.readTurns.delete(this.readTurns.keys().next().value);
         if (!source.exclusive) return undefined;
-      } else if (privateRead && !source.exclusive) return undefined;
+      } else if (privateRead && !source.workLog && !source.exclusive) return undefined;
       const result = await this.reply({ cleanedBody: text }, original);
-      if (!result) return undefined;
+      if (!result) {
+        // Resolve an existing card first. Only the fall-through to an
+        // ordinary/new plan may produce a centrally verified no-effect reply.
+        if (privateRead && source.workLog && this.validTurn(source, original, text) &&
+            this.reference.turn(sessionKey) === source.turn) {
+          this.readTurns.set(sessionKey, {source, original});
+          if (this.readTurns.size > 500) this.readTurns.delete(this.readTurns.keys().next().value);
+        }
+        return undefined;
+      }
     }
     let confirmed = false;
     try {
@@ -165,7 +174,7 @@ export class TelegramReferenceReply {
     if (!turn || !runId || !context.sessionId || !text || !this.store || turn.runId && turn.runId !== runId ||
         !this.validTurn(turn.source, turn.original, text) || this.reference.turn(sessionKey) !== turn.source.turn ||
         this.coordinator.skillTrialForSession(sessionKey) || this.reference.blocked(turn.original)) return;
-    const preloaded = readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text);
+    const preloaded = !turn.source.workLog && readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text);
     // A work-log projection is only available after the authenticated plan
     // completes. Remember its source, without admitting ordinary model text.
     Object.assign(turn, {runId, sessionId:context.sessionId, projectionOnly:!preloaded});

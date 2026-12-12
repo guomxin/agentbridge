@@ -246,7 +246,9 @@ export function readyPrivateRead(router, context, identity, prompt) {
   if (!identity?.bound) return false;
   const key = skillRunKey(context, identity, router);
   const entry = key && runState(router).exclusive?.get(key);
-  return Boolean(entry?.ready && (entry.intent?.logs || entry.intent?.permission || entry.intent?.check) &&
+  // loadInstructions admits only verified read effects or a pending
+  // precheck. This includes text-only skills without a log source.
+  return Boolean(entry?.ready && (entry.intent?.logs || entry.intent?.permission || entry.intent?.args) &&
     entry.promptHash === createHash("sha256").update(prompt).digest("hex"));
 }
 

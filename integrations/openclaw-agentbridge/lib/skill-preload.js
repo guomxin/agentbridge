@@ -66,6 +66,8 @@ export function readGuard(intent, name, params) {
   if (name === "agentbridge_skill_authoring" && params?.action === "resource" && intent.optional
       && params.data?.path === intent.optional)
     return reject("SKILL_RESOURCE_LOADED", "该参考资料已按本轮绑定加载，请直接使用本轮资料。");
+  if (intent.args && ["message", "openclawmessage"].includes(name))
+    return reject("SKILL_READ_DELIVERY_ONLY", "只读助手请使用普通最终正文，不得另行投递。");
   if (!intent.logs) return null;
   const {source_id, start_date, end_date_exclusive} = intent.logs;
   if (name === "database_capabilities" && params?.source_id === source_id &&

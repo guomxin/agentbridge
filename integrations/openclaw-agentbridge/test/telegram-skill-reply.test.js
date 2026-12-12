@@ -125,3 +125,35 @@ for (const mode of ['preview','empty','waiting','unrelated']) {
     }
   });
 }
+
+test('a new fill receives only the original empty projection, never a model response or a second card', async t=>{
+  const h=fixture(t);
+  const text='把我在 2026 年 8 月 29 日的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。';
+  h.event.ctx.RawBody=h.event.ctx.BodyForCommands=text;
+  h.extraTool=async name=>name==='agentbridge_host_task_continuation_resolve'?{status:'new'}:undefined;
+  h.receive('17',text);
+  assert.equal(await h.hooks.reply_dispatch(h.event,{}),undefined);
+  assert.equal(h.reference.bindRead(h.contextRead,text),undefined);
+  const identity=h.router.resolveToolContext();
+  rememberSkillBinding(h.router,h.contextRead,identity,{status:'succeeded',binding_id:'new',skill_id:'oa-work-log',profile:'fill'});
+  const plan={taskId:'t',planId:'p',state:'succeeded',effectOutcome:'no_effect',terminalReason:'no_eligible_source_items',
+    emptyWorkLog:{profile:'fill',message:'0 条，未生成填写卡'}};
+  captureWorkLogDraft(h.router,h.contextRead,identity,'t',{structuredContent:{plan}});
+  await h.end();await h.end();
+  assert.equal(h.sends.length,1);assert.equal(h.sends[0].payload.text,'0 条，未生成填写卡');
+  assert.equal(h.sends[0].replyToId,'17');
+});
+
+for (const effect of ['read','write']) test('text composition delivery requires a verified read preload: '+effect, async t=>{
+  const h=fixture(t), args={skill_id:'synthetic-weekly',expected_version:'1.0.0',profile:'use'};
+  h.catalog={items:[{id:args.skill_id,assigned:true,version:'1.0.0',profiles:{use:{available:true}}}],
+    routing:{schema:'agentbridge.skill-routing.v1',kind:'ordinary',preload:args}};
+  const catalog=h.extraTool;
+  h.extraTool=async(name,input)=>name==='agentbridge_skill_get'?{status:'succeeded',binding_id:'current',version:'1.0.0',
+    skill_id:args.skill_id,profile:'use',loaded_resources:['SKILL.md'],optional_resources:[],content:'本轮周报',
+    execution:{effects:[effect],capabilities:[]}}:catalog(name,input);
+  await h.fire();
+  assert.equal(h.sends.length, effect==='read'?1:0);
+  for(const name of ['message','openclawmessage'])
+    assert.ok(boundSkillToolGuard(h.router,h.contextRead,h.router.resolveToolContext(),name,{}));
+});
