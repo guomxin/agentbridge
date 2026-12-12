@@ -203,6 +203,11 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             env=fixture.env, cwd=fixture.home / 'workspace', timeout=40)
         if code != 0 or json.loads(stdout).get('ok') is not True:
             raise RuntimeError('Isolated Telegram session reset failed')
+    previous = {}
+    if continuous and case.get('unassigned'):
+        before = fixture.gateway_client.call('chat.history', {'sessionKey': SESSION, 'limit': 100, 'maxChars': 200000})
+        previous = next((m for m in reversed(before.get('messages', [])) if m.get('role') == 'assistant'
+                         and m.get('model') and m['model'] != 'delivery-mirror'), {})
     update, marker = transport.receive(case['prompt'])
     deadline = time.monotonic() + timeout
     last = None
@@ -236,7 +241,7 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             last = state
             # The pre-model denial hook returns directly to the authenticated
             # channel. It never creates an assistant model transcript.
-            central_stop = (stop and not actual and update in transport.received
+            central_stop = (stop and previous == actual and update in transport.received
                             and len(visible) == 1 and visible[0].get('text', '').endswith('已按要求停止。')
                             and str((visible[0].get('reply_parameters') or {}).get('message_id')
                                     or visible[0].get('reply_to_message_id')) == str(update))
@@ -247,7 +252,8 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
                     **({'originalReplyConfirmed': True, 'stoppedBeforeModel': True} if central_stop else {}),
-                    'model': actual.get('model'), 'provider': actual.get('provider')}
+                    'model': None if central_stop else actual.get('model'),
+                    'provider': None if central_stop else actual.get('provider')}
         time.sleep(.5)
     raise TimeoutError('Actual Telegram channel did not deliver a final response within the observation interval')
 
