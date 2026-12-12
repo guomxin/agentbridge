@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { boundSkillToolGuard, businessSkillContext, releaseSkillRun, releaseSkillSession,
@@ -56,6 +57,10 @@ test("named read redeems the current directory once per run, with all mandatory 
   const load=f.calls.find(c=>c.name==="agentbridge_skill_get");
   assert.deepEqual(load.args,{...read,source_id:"source"});
   assert.equal(load.options.meta["io.agentbridge/host-context"].agentHost,"openclaw");
+  assert.deepEqual(load.options.meta["io.agentbridge/skill-run"], {
+    sessionKeySha256:createHash("sha256").update(context.sessionKey).digest("hex"),
+    runIdSha256:createHash("sha256").update(context.runId).digest("hex"),
+  });
   assert.equal(f.router.catalogCache.size,0);
   assert.deepEqual(skillBindingMeta(f.router,context,f.identity),{"agentbridge/skill":{bindingId:"current"}});
   assert.ok(f.guard("agentbridge_skill_get",load.args));

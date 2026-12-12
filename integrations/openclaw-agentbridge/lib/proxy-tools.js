@@ -5,6 +5,7 @@ import {
 import { extractToolPayload } from "./mcp-client.js";
 import { skillBindingMeta, reserveSkillLoad, draftSampleGuard, workspaceSkillTrialGuard, boundSkillToolGuard, captureWorkLogDraft } from "./business-skills.js";
 import { staticToolScope } from "./tool-scopes.js";
+import { skillRunMeta } from "./skill-preload.js";
 import { skillEvaluationOriginMeta } from "./skill-evaluation-origin.js";
 import {
   HOST_CONTEXT_META_KEY,
@@ -476,6 +477,7 @@ function createProxyTool({
               ...hostContextMeta(),
               ...skillEvaluationOriginMeta(identityRouter, skillContext, identity, descriptor.name, callParams),
               ...skillBindingMeta(identityRouter, skillContext, identity),
+              ...(skillLoad ? skillRunMeta(skillContext) : {}),
               ...(trial ? { "agentbridge/skill-trial": { dispatchId: trial.dispatch_id } } : {}),
               ...(taskId
                 ? {

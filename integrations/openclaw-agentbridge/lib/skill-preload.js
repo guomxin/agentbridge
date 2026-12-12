@@ -4,11 +4,18 @@ import { createHash } from "node:crypto";
 import { hostContextMeta } from "./host-contract.js";
 
 const QUERY = "database.logs.query";
-const ownerHash = value => createHash("sha256").update(String(value)).digest("hex");
+const digest = value => createHash("sha256").update(String(value)).digest("hex");
+// Evidence for read-only turns that create no business task. These digests
+// are never tool arguments, selectors, credentials or authorization inputs.
+export function skillRunMeta(context) {
+  const {sessionKey, runId} = context;
+  if (!sessionKey || typeof sessionKey !== "string" || !runId || typeof runId !== "string") return {};
+  return {"io.agentbridge/skill-run":{sessionKeySha256:digest(sessionKey),runIdSha256:digest(runId)}};
+}
 function scopeForRun(logs) {
   if (!logs) return null;
   const {source_id,start_date,end_date_exclusive,owner_id} = logs;
-  return {source_id,start_date,end_date_exclusive,ownerHash:ownerHash(owner_id)};
+  return {source_id,start_date,end_date_exclusive,ownerHash:digest(owner_id)};
 }
 const sourceId = value => typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/u.test(value);
 const day = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value)
@@ -67,7 +74,7 @@ export function readGuard(intent, name, params) {
   const a = params?.arguments;
   if (name === "database_execute" && params?.source_id === source_id && params.capability === QUERY &&
       a?.start_date === start_date && a.end_date_exclusive === end_date_exclusive &&
-      (typeof a.user_id === "string" || Number.isSafeInteger(a.user_id)) && ownerHash(a.user_id) === intent.logs.ownerHash &&
+      (typeof a.user_id === "string" || Number.isSafeInteger(a.user_id)) && digest(a.user_id) === intent.logs.ownerHash &&
       !Object.hasOwn(a, "log_id")) return null;
   return reject("SKILL_LOG_SCOPE_REQUIRED", "仅可按本轮指定的来源、人员编号、日期起止查询日志正文，请勿改用历史参数、其他来源或单篇 ID。");
 }
@@ -91,9 +98,9 @@ export async function permissionInstructions(client, source_id) {
   return "本轮已经通过本人能力目录完成权限核对，只报告以下结果，不再调用工具，不推测来源是否存在。\n" + verdict + "没有读取日志，也没有切换来源。";
 }
 
-export async function loadInstructions(client, intent, reservation, current) {
+export async function loadInstructions(client, intent, reservation, current, context) {
   const {args, logs, optional, check, hash} = intent;
-  const loaded = await client.callTool("agentbridge_skill_get", args, {meta:hostContextMeta()});
+  const loaded = await client.callTool("agentbridge_skill_get", args, {meta:{...hostContextMeta(),...skillRunMeta(context)}});
   const fail = () => {throw new Error("skill preload not verified");};
   if (!current() || loaded?.isError || loaded?._meta || loaded?.meta || loaded?.status !== "succeeded" || loaded.skill_id !== args.skill_id ||
       loaded.profile !== args.profile || (hash && loaded.content_hash !== hash) ||

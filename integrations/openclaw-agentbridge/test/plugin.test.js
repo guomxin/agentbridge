@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EXPECTED_PLUGIN_VERSION } from "./fixtures.js";
 import test from "node:test";
 import { AGENTBRIDGE_TOOL_CATALOG, AGENTBRIDGE_USER_TURN_SOURCE_TOOLS } from "../lib/tool-catalog.js";
@@ -8065,7 +8066,7 @@ test('ordinary authoring sample blocks native tools in its exact run and release
 test('an unused pre-call hook holds no Skill reservation, and a dispatched load blocks native tools immediately',async()=>{
   const sessionKey='agent:main:telegram:direct:1001',runId='run-pending',context={sessionKey,runId};
   const reply=Promise.withResolvers(),calls=[];
-  const client={callToolResult(name,params){calls.push({name,params});return reply.promise;}};
+  const client={callToolResult(name,params,options){calls.push({name,params,options});return reply.promise;}};
   const identityRouter=taskIdentityRouter({sessionKey,client});identityRouter.config={boundSkillToolGuard:true};
   const harness=fakeApi({autoPoll:false,boundSkillToolGuard:true});
   registerAgentBridgeInteractions(harness.api,{identityRouter});
@@ -8081,6 +8082,10 @@ test('an unused pre-call hook holds no Skill reservation, and a dispatched load 
   reply.resolve({structuredContent:{status:'succeeded',binding_id:'synthetic',...params,
     execution:{legacy:false,effects:['read'],allow_batch:false,capabilities:[]}}});
   assert.equal((await running).structuredContent.binding_id,'synthetic');assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].options.meta["io.agentbridge/skill-run"], {
+    sessionKeySha256:createHash("sha256").update(sessionKey).digest("hex"),
+    runIdSha256:createHash("sha256").update(runId).digest("hex"),
+  });
 });
 
 function memoryArtifactStore(){
@@ -8107,8 +8112,18 @@ test('private Telegram skill routing excludes transport metadata and verifies ca
   coordinator.recordUserMessage({content:message},{sessionKey});
   await harness.hooks.before_prompt_build({prompt:wrapper+message},{sessionKey});
   await harness.hooks.before_prompt_build({prompt:wrapper+'另一条消息'},{sessionKey});
-  assert.equal(queries[0],message);
-  assert.equal(queries[1],undefined);
+  const history = "Recent messages (untrusted, chronological, before current message):\n#1: 旧请求\n\n";
+  const assembled = text => "OpenClaw assembled context for this turn:\n<conversation_context>\n旧请求\n" +
+    "</conversation_context>\n\nCurrent user request:\n" + text;
+  for (const prompt of [wrapper+history+message, wrapper+history+assembled(message),
+    assembled(wrapper+history+message), wrapper+assembled(message)]) {
+    await harness.hooks.before_prompt_build({prompt},{sessionKey});
+  }
+  for (const prompt of [wrapper+history+assembled("旧请求"), wrapper+history+assembled(message)+"额外文字",
+    wrapper+"旧请求\n\n"+message, wrapper+history, wrapper.replace("{", "[")+history+assembled(message)]) {
+    await harness.hooks.before_prompt_build({prompt},{sessionKey});
+  }
+  assert.deepEqual(queries,[message,undefined,message,message,message,message,undefined,undefined,undefined,undefined,undefined]);
   coordinator.stopAll();
 });
 
