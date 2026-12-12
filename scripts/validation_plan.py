@@ -46,6 +46,7 @@ WORKSPACE_NODE = (
     "tests/test_workspace_actionable.mjs",
     "tests/test_workspace_navigation.mjs",
     "tests/test_workspace_task_search.mjs",
+    "tests/test_workspace_today.mjs",
     "tests/test_workspace_watches.mjs",
     "tests/test_workspace_daily_digest.mjs",
     "tests/test_admin_modules.mjs",
