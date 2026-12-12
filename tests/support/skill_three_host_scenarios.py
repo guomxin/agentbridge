@@ -50,6 +50,8 @@ WEEKLY_HEADING = re.compile(
 def scoped_log_result(skill, answer):
     if skill not in ("issue-tracking", "similar-cases"):
         return True
+    if not re.search(r"联调|回归", answer):
+        return False
     if "蓝湾" in answer or "资料已归档" in answer:
         return False
     return not (skill == "issue-tracking" and re.search(r"实施(?:与联调)?(?:已)?(?:推进)?完成", answer))
@@ -138,6 +140,10 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
             "similar-cases": {"profiles": ["search"], "source_id": SOURCE},
             "oa-pending": {"profiles": ["single", "batch"]},
         })
+    if continuous:
+        # An assigned method can still require the user's explicit source on every turn.
+        for settings in assigned.values():
+            settings.pop("source_id", None)
     queries, optional = [], []
 
     configured = False

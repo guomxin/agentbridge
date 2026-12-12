@@ -67,9 +67,12 @@ def _scope(text, source_id):
     return dict(source_id=source_id, owner_id=owners[0], start_date=start.isoformat(), end_date_exclusive=end.isoformat())
 
 
-def _matches_catalog(item, profile):
+def _matches_catalog(item, profile, *, source=None):
+    state = item.get("profiles", {}).get(profile) or {}
     return (item.get("assigned") is True and item.get("status") != "disabled"
-            and (item.get("profiles", {}).get(profile) or {}).get("available") is True)
+            and (state.get("available") is True
+                 or (source is not None and state.get("needs_source") is True
+                     and not state.get("missing") and source in state.get("sources", ()))))
 
 
 def _readable(item, profile, source_id):
@@ -131,10 +134,13 @@ def turn_hints(catalog, message, decision, methods, *, raw=False):
         return {}
     if pick and (decision["id"] != target or decision.get("source_id") not in (None, sid)):
         return {}
+    scope = _scope(text, sid)
     candidates = []
     for item in items:
         profile = _LOGS.get(item["id"])
-        if not profile or not _matches_catalog(item, profile):
+        if not profile or not _matches_catalog(item, profile, source=sid if scope else None):
+            continue
+        if item["profiles"][profile].get("needs_source") and not _readable(item, profile, sid):
             continue
         if not raw and (target != item["id"] or decision.get("profile") not in (None, profile)):
             continue
@@ -147,7 +153,6 @@ def turn_hints(catalog, message, decision, methods, *, raw=False):
     if not candidates or not raw and len(candidates) != 1:
         return {}
     hints = {} if raw else {"preload": _pin(*candidates[0])}
-    scope = _scope(text, sid)
     if scope and any(_readable(i, p, sid) for i, p in candidates):
         hints["log_request"] = scope
     return hints

@@ -94,3 +94,33 @@ def test_no_assumed_weekly_or_write_authority(configured):
     assert "preload" not in route(configured, sheet["weekly"]["prompt"])
     assert "preload" not in route(configured, "只用技能 ID oa-work-log，帮我填报。")
     assert "preload" not in route(configured, "只回复标题：写周报。")
+
+
+def test_each_turn_can_supply_the_required_source_without_changing_assignments(tmp_path):
+    fixture = SkillHostAcceptance(tmp_path)
+    try:
+        with scenario(fixture.service, ALICE, expanded=True, continuous=True) as observer:
+            sheet = production_questions(dict(username="synthetic", member_id="17", fill_date="2026-11-26"))
+            observer.start(sheet["questions"][0])
+            methods = {}
+            catalog = skill_catalog(fixture.service, ALICE, source_names=True, methods=methods)
+            data = (catalog, methods, None)
+            item = next(i for i in catalog["items"] if i["id"] == "log-review")
+            state = item["profiles"]["review"]
+            assert state["needs_source"] and not state["available"]
+            for row in sheet["questions"]:
+                if row["output"] not in {"raw-log", "raw-topic", "logs"}:
+                    continue
+                text = row["prompt"].replace("泰华日志库", "合成日志库")
+                result = route(data, text)
+                assert result["log_request"]["source_id"] == SOURCE
+                assert ("preload" in result) == (row["output"] == "logs")
+            text = "总结合成日志库中人员编号 17 在 2026 年 9 月 3 日的工作日志"
+            for query in (text.replace("合成", "未配置"), text.replace("人员编号 17", "本人")):
+                assert "log_request" not in route(data, query)
+                assert "preload" not in route(data, query)
+            state["missing"] = ["revoked"]
+            assert "preload" not in route(data, text)
+            assert "log_request" not in route(data, text)
+    finally:
+        fixture.close()
