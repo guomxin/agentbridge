@@ -282,7 +282,7 @@ def create_workspace_http_server(
                     },
                 )
                 return
-            account = self._authenticate()
+            account = self._authenticate(touch=route.path != "/api/notifications")
             if account is None:
                 return
             query = parse_qs(route.query)
@@ -343,8 +343,10 @@ def create_workspace_http_server(
                         status = 404 if str(exc) == 'DATABASE_LOG_NOT_FOUND' else 403 if str(exc) in {'DATABASE_CAPABILITY_DENIED', 'DATABASE_AUTHORIZATION_CHANGED'} else 400
                         self._json(status, rejection_result(exc))
                     return
-                if route.path in {"/api/today", "/api/daily-comparison"}:
-                    if route.path == "/api/today":
+                if route.path in {"/api/today", "/api/daily-comparison", "/api/notifications"}:
+                    if route.path == "/api/notifications":
+                        result = application.notifications(account)
+                    elif route.path == "/api/today":
                         result = application.today(account)
                     else:
                         if len(query.get("date", [])) != 1:
@@ -672,6 +674,9 @@ def create_workspace_http_server(
                 if telegram_link:
                     self._json(200, application.telegram_link_action(account, telegram_link.group(1), body))
                     return
+                if route.path == "/api/notifications/read":
+                    self._json(200, application.notifications(account, mark=True, body=body))
+                    return
                 if route.path == "/api/hosts/default":
                     if set(body) != {"instanceId", "expectedRevision"}:
                         raise ValueError("请选择实例，并提供当前设置版本。")
@@ -887,7 +892,7 @@ def create_workspace_http_server(
                 session=result["session"],
             )
 
-        def _session(self, *, require_csrf: bool = False) -> dict | None:
+        def _session(self, *, require_csrf: bool = False, touch: bool = True) -> dict | None:
             csrf_token = (
                 self.headers.get("X-AgentBridge-CSRF")
                 if require_csrf
@@ -897,11 +902,11 @@ def create_workspace_http_server(
                 return None
             return application.session(
                 self._cookie(SESSION_COOKIE),
-                csrf_token=csrf_token,
+                csrf_token=csrf_token, touch=touch,
             )
 
-        def _authenticate(self, *, require_csrf: bool = False) -> dict | None:
-            account = self._session(require_csrf=require_csrf)
+        def _authenticate(self, *, require_csrf: bool = False, touch: bool = True) -> dict | None:
+            account = self._session(require_csrf=require_csrf, touch=touch)
             if account is None:
                 self._json(
                     401,

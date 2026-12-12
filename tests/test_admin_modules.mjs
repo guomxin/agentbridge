@@ -7,7 +7,7 @@ import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml,
 
 test('latency distinguishes missing replies, fast measurements and complete mirror receipts', () => {
   const row = {host: 'nanobot', entry: 'workspace', stage: 'reply', sample_count: 2, unmeasured_count: 3};
-  const html = messageLatencyHtml({window_hours: 24, tail_limit: 2048,
+  const html = messageLatencyHtml({window_hours: 24, tail_limit: 2048, openclaw_unlinked_replies: 3,
     dispatches: [{host: 'pi', terminal: 5, timeout: 2, unknown: 1}],
     opened: {attempts: 4, succeeded: 3}, rows: [
     {...row, p50_ms: 0, p95_ms: 1500},
@@ -15,6 +15,7 @@ test('latency distinguishes missing replies, fast measurements and complete mirr
     {...row, host: '<script>', entry: 'telegram', p50_ms: 100, p95_ms: 250},
     {...row, stage: 'quick_query', p50_ms: 2500, p95_ms: 6500}
   ]});
+  assert.match(html, /OpenClaw 有 3 条回复缺少可验证的原消息标识/);
   assert.match(html, /NanoBot.*Workspace.*提问入账至回复入账/);
   assert.match(html, /&lt;1 ms.*1.5 秒/);
   assert.match(html, /回复入账至 Telegram 回执[\s\S]*<td>--<\/td><td>--<\/td>/);

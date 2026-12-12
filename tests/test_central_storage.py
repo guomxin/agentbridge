@@ -130,6 +130,7 @@ class CentralStorageTests(unittest.TestCase):
                     ['index', 'pi_workspace_images_destination'],
                     ['table', 'taihua_log_reminders'],
                     ['table', 'taihua_log_checks'],
+                    ['table', 'workspace_notification_reads'],
                     ['index', 'idx_taihua_log_reminders_due'],
                 ]
                 self.assertEqual([[r[0], r[1]] for r in schema],

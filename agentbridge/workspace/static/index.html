@@ -108,6 +108,10 @@
         <div class="topbar-actions">
           <span id="gateway-state" class="gateway-state"><span class="status-dot"></span><span id="host-name">智能体</span></span>
           <span id="account-name" class="account-name"></span>
+          <button type="button" id="inbox-open" class="icon-command" aria-label="通知中心" aria-haspopup="dialog" aria-controls="inbox-panel" title="通知中心">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8" aria-hidden="true"><path d="M5 11a7 7 0 1 1 14 0c0 4 2 4 2 6H3c0-2 2-2 2-6ZM10 20q2 2 4 0"/></svg>
+            <span id="inbox-count" aria-live="polite" hidden></span>
+          </button>
           <button type="button" class="icon-command theme-toggle" data-theme-toggle title="切换显示模式" aria-label="切换显示模式" aria-pressed="false">
             <svg class="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
             <svg class="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
@@ -115,6 +119,21 @@
           <button id="logout-button" class="icon-command" type="button" title="退出登录" aria-label="退出登录">退出</button>
         </div>
       </header>
+
+      <dialog id="inbox-panel" aria-labelledby="inbox-heading">
+        <header>
+          <h2 id="inbox-heading">通知中心</h2>
+          <button type="button" class="icon-command" id="inbox-close" aria-label="关闭通知中心" autofocus>×</button>
+        </header>
+        <div class="inbox-tools">
+          <button type="button" id="inbox-filter" class="secondary" aria-pressed="false">只看未读</button>
+          <button type="button" id="inbox-read" class="secondary" disabled>本页标为已读</button>
+        </div>
+        <p id="inbox-status" role="status"></p>
+        <button id="inbox-retry" type="button" class="secondary" hidden>重新读取</button>
+        <div id="inbox-list"></div>
+        <footer>已读仅影响通知中心，不会更改 OA 事项状态。</footer>
+      </dialog>
 
       <main class="workspace-main">
         <aside id="credential-notice" role="status" hidden></aside>

@@ -1992,7 +1992,8 @@ class CentralCapabilityService:
             if delivery["payload_type"] == "timeline_message":
                 if agent_host in PRIVATE_BOT_HOSTS:
                     event = {key: value for key, value in event.items() if key != "pairProof"}
-                if "targetEndpointBinding" in event:
+                scheduled = "targetEndpointBinding" in event
+                if scheduled:
                     from agentbridge.core.oa_daily_digest import is_current_digest_destination
 
                     if not is_current_digest_destination(self, delivery):
@@ -2012,7 +2013,8 @@ class CentralCapabilityService:
                         "event": None,
                         "deliveryMode": "timeline_message",
                         "interaction": None,
-                        "message": _timeline_notification_message(event),
+                        # These validated publications already start with a business title.
+                        "message": event["text"] if scheduled else _timeline_notification_message(event),
                         "timeline": event,
                         "attachments": list(event.get("attachments") or []),
                     }

@@ -65,6 +65,7 @@ def test_real_presence_read_publishes_once_to_exact_selection_and_uses_actual_ac
         note, = ctx.claim()
         assert "未查到今天的日志记录" in note["message"] and "漏报" not in note["message"]
         assert "targetEndpointBinding" not in note["timeline"]
+        assert note["message"].startswith("泰华本人日志 · ")
         assert ctx.service.validate_host_notification(**ctx.scope, delivery_id=note["deliveryId"],
             attempt_count=note["attemptCount"])["allowed"]
         ctx.service.tasks.acknowledge_outbox(user_subject=OWNER, endpoint_id=ctx.tg,

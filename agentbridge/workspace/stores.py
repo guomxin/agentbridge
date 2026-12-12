@@ -120,6 +120,13 @@ class WorkspaceStore:
                     last_login_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS workspace_notification_reads (
+                    account_id TEXT NOT NULL,
+                    notice_id TEXT NOT NULL,
+                    read_at TEXT NOT NULL,
+                    PRIMARY KEY (account_id, notice_id)
+                ) WITHOUT ROWID;
+
                 CREATE TABLE IF NOT EXISTS workspace_sessions (
                     session_id TEXT PRIMARY KEY,
                     account_id TEXT NOT NULL,

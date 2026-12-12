@@ -204,7 +204,10 @@ def test_openclaw_reply_requires_original_inbound_id_and_matching_bot_and_author
         db.execute("UPDATE user_timeline SET created_at=? WHERE dedupe_key LIKE '%:user:103'",
                    ((now - timedelta(seconds=2)).isoformat(),))
         db.execute("UPDATE user_timeline SET created_at=? WHERE role='assistant'", (now.isoformat(),))
-        row, = message_latency(db, now)['rows']
+        metrics = message_latency(db, now)
+        assert metrics["openclaw_unlinked_replies"] == 1
+        assert message_latency(db, now + timedelta(hours=25))["openclaw_unlinked_replies"] == 0
+        row, = metrics['rows']
         assert row == {'host': 'openclaw', 'entry': 'telegram', 'stage': 'reply', 'sample_count': 1,
                        'unmeasured_count': 3, 'p50_ms': 2000, 'p95_ms': 2000}
         for change in ("authority='changed'", "scope_json='bad'", "scope_json=NULL",

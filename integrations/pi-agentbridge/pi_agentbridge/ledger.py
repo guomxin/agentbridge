@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import json
+import logging
 import math
 import sqlite3
 from uuid import uuid4
@@ -89,6 +90,7 @@ class Ledger:
         return self.lookup(binding, key)
 
     async def _run(self, run, binding, execute):
+        stage = "admission"
         try:
             async with self.locks.setdefault(binding, asyncio.Lock()):
                 rows = self.db.execute("""SELECT r.prompt,r.answer,u.usage FROM runs r LEFT JOIN history_usage u ON u.run=r.id
@@ -99,7 +101,11 @@ class Ledger:
                     if size > 64_000:
                         break
                     history.append({**dict(row), "usage": json.loads(row["usage"]) if row["usage"] else None})
+                stage = "model"
                 def emit(kind, text):
+                    nonlocal stage
+                    if kind in ("tool_started", "tool_finished", "delta"):
+                        stage = kind
                     with self.db:
                         self.event(run, kind, text)
                 answer = await execute(run, history[::-1], emit)
@@ -108,8 +114,16 @@ class Ledger:
             raise
         except UnconfirmedOperation:
             self.finish(run, "unknown", "中央尚未核验原任务的业务结果，请在原任务中核对。")
-        except Exception:
+        except Exception as exc:
             self.finish(run, "unknown")
+            # Internal diagnostics only. No exception text, arguments, answer or binding.
+            category = next((name for cls, name in (
+                (TimeoutError, "timeout"), (PermissionError, "binding_or_permission"),
+                (ConnectionError, "transport"), (ValueError, "invalid_data"),
+                (sqlite3.Error, "storage"), (RuntimeError, "runtime"),
+            ) if isinstance(exc, cls)), "other")
+            logging.getLogger(__name__).warning("Pi result unknown run=%s last_stage=%s category=%s",
+                                               run, stage, category)
         else:
             self.finish(run, "completed", answer)
 

@@ -137,3 +137,22 @@ def test_original_telegram_query_flag_survives_terminal_poll_and_is_scoped(tmp_p
         assert await host.action("result-view", body) == {"available":False}
 
     asyncio.run(exercise())
+
+
+def test_unknown_pi_tool_has_safe_diagnostics_and_never_replays(tmp_path, caplog):
+    async def exercise():
+        ledger = Ledger(tmp_path, "pi-test")
+        calls = []
+        async def fail(run, history, emit):
+            calls.append(run)
+            emit("tool_started", "synthetic-private-tool")
+            raise TimeoutError("synthetic-private-detail")
+        args = ("owner", "synthetic-private-binding", "request", "digest", "synthetic-private-prompt", fail)
+        row = ledger.accept(*args)
+        await ledger.active[row["id"]]
+        assert ledger.accept(*args)["state"] == "unknown"
+        assert calls == [row["id"]]
+        assert "last_stage=tool_started category=timeout" in caplog.text
+        assert "synthetic-private" not in caplog.text
+        await ledger.close()
+    asyncio.run(exercise())

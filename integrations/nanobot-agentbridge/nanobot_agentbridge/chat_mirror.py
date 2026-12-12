@@ -29,7 +29,10 @@ def projected_chat(item, workspace_endpoint, *, host_type="nanobot"):
             or role not in ("user", "assistant") or text is None or not identifier(line.get("entryId"))
             or source.get("endpointId") != workspace_endpoint or source.get("clientType") not in ("web", "webchat")):
         return None
-    return {"entryId": line["entryId"], "role": role, "text": text}
+    message = {"entryId": line["entryId"], "role": role, "text": text}
+    if kind == digest_kind:
+        message["scheduled"] = True
+    return message
 
 
 def chat_claim(database, endpoint, delivery, attempt, *, register=False):
@@ -48,7 +51,9 @@ def chat_claim(database, endpoint, delivery, attempt, *, register=False):
                           (delivery, endpoint, attempt)).fetchone() is not None
 
 
-def telegram_parts(role, text):
+def telegram_parts(role, text, *, scheduled=False):
+    if scheduled and role == "assistant":
+        return split_telegram_text(text)
     prefix = "【网页端 · " + ("你" if role == "user" else "智能体") + "】\n"
     return split_telegram_text(text, prefix=prefix)
 
@@ -81,7 +86,12 @@ class ChatMirrors:
                 or binding.get("endpoint_key") != f"telegram:{pilot.bot_id}:{chat}"):
             return
         key = (pilot.bot_id, chat, delivery)
-        digest = hashlib.sha256(json.dumps([binding_digest, entry, role, text], ensure_ascii=False).encode()).hexdigest()
+        scheduled = event.get("scheduled") is True and role == "assistant"
+        material = [binding_digest, entry, role, text]
+        if scheduled:
+            # A different prefix also changes part boundaries. Never mix two formats on retry.
+            material.append("scheduled-v1")
+        digest = hashlib.sha256(json.dumps(material, ensure_ascii=False).encode()).hexdigest()
         with pilot.db:
             pilot.db.execute("INSERT OR IGNORE INTO chat_mirror_receipts VALUES(?,?,?,?,?)", (*key, entry, digest))
             proof = pilot.db.execute("SELECT digest FROM chat_mirror_receipts WHERE bot=? AND chat=? AND delivery=?", key).fetchone()
@@ -89,7 +99,7 @@ class ChatMirrors:
             return
         params = {"binding": binding, "deliveryId": delivery, "attempt": attempt}
         delivered = True
-        for part, chunk in enumerate(telegram_parts(role, text)):
+        for part, chunk in enumerate(telegram_parts(role, text, scheduled=scheduled)):
             segment = (*key, part)
             prior = pilot.db.execute("SELECT state FROM chat_mirror_parts WHERE bot=? AND chat=? AND delivery=? AND part=?", segment).fetchone()
             if prior:

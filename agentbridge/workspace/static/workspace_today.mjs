@@ -196,7 +196,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
   date.addEventListener("change", () => { followToday = date.value === today; return compare(); });
   $("#compare-today").addEventListener("click", () => { followToday = true; date.value = today; return compare(); });
   live.addEventListener("click", () => compare(true));
-  return {activate, deactivate, schedule, refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
+  return {ready:() => Boolean(today && scope?.current()), activate, deactivate, schedule, refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
     deactivate(); date.value = ""; pendingRequest = null; followToday = true;
   }};
 }

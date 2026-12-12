@@ -262,3 +262,24 @@ def test_discovery_only_uses_each_provisioned_person_and_ignores_shared_sender(m
     assert asyncio.run(routes.mirror_peers({"botId":str(BOT)})) == {"senderIds":["501", "502"]}
     with pytest.raises(web_errors.HTTPForbidden):
         asyncio.run(routes.mirror_peers({"botId":"1000"}))
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+@pytest.mark.parametrize("text", ["泰华本人日志 · 合成提醒", "OA 每日简报\n合成事项"])
+def test_validated_schedule_already_has_business_title(tmp_path, host, text):
+    from agentbridge.core.chat_mirror import private_bot_digest_kind
+    message = event(text, role="assistant", kind="workspace_chat")
+    row = claim_item(message)
+    row["timeline"]["mirrorKind"] = private_bot_digest_kind(host)
+    projected = projected_chat(row, "web-first", host_type=host)
+    assert projected["scheduled"] is True
+    gateway, api = Gateway(), Api()
+    gateway.events = [{**message, **projected}]
+    p = pilot(tmp_path, api, gateway)
+    try:
+        p.poll_once()
+        settle(p, reconcile=False)
+        assert [sent["text"] for sent in api.sent] == [text]
+        assert len(gateway.validations) == 1 and gateway.acks[0]["delivered"] is True
+    finally:
+        close(p)

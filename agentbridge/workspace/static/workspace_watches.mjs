@@ -456,6 +456,7 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
       if (verified) events = result.events;
       detailNotice = verified ? '' : '关注记录有更新，请刷新详情后再操作。';
       renderList(); renderDetail();
+      return verified;
     } catch (error) {
       if (isCancellation(error) || !current(scope, epoch) || ticket !== detailTicket) return;
       detailNotice = errorMessage(error);

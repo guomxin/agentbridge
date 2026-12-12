@@ -16,6 +16,7 @@ import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming, clearWorkspaceTimings } from "./workspace_performance.mjs";
 import { createProjectionQueue, createProjectionOrder, applyCurrentSnapshot, enqueueActionableSources } from "./workspace_projection.mjs";
 import { createWorkspaceViewState, createReadingScroll, createPreparationHandoff, timelineNodeMatchesKey } from './workspace_navigation.mjs';
+import { createNotifications } from './workspace_notifications.mjs';
 import { createToday } from './workspace_today.mjs';
 import { createTaskSearch } from './workspace_task_search.mjs';
 import { createBusinessWatches } from './workspace_watches.mjs';
@@ -159,6 +160,28 @@ const todayPanel = createToday({document, $, getScope:() => viewScope, selection
     await selectTaskPanel("watches");
     if (current.current() && state.taskPanel === "watches") await businessWatches.select(id);
   }});
+const inbox = createNotifications({document, $, toast,
+  request:async (path,scope,options) => {
+    const data = await scopedApi(scope)(path,options);
+    if (data.accountId !== state.account?.accountId) throw new Error('Workspace account changed');
+    return data;
+  },
+  navigate:async item => {
+    const alreadyInTasks = state.activeView === 'tasks';
+    const current = sessionScope;
+    if (await switchView('tasks', undefined, {skipPanel:true}) === false || !current.current()) return false;
+    const view = viewScope;
+    const target = item.kind === 'watch' ? 'watches' : 'today';
+    if (!alreadyInTasks || state.taskPanel !== target)
+      await selectTaskPanel(target);
+    if (!view.current() || state.taskPanel !== target) return false;
+    if (item.kind === 'watch') return businessWatches.select(item.watchId);
+    if (!todayPanel.ready()) return false;
+    const anchor = $(item.kind === 'log' ? '#log-reminder-settings' : '#today-title');
+    if (item.kind === 'log') anchor.open = true;
+    anchor.scrollIntoView({block:'start'});
+    return true;
+  }});
 async function openToday(compare) {
   const current = sessionScope;
   if (await switchView("tasks", undefined, {skipPanel:true}) === false || !current.current()) return;
@@ -232,6 +255,7 @@ function resetWorkspaceState() {
   $("#workspace-host").disabled = true;
   $("#workspace-host").replaceChildren();
   $("#host-name").textContent = "智能体";
+  inbox.reset();
   todayPanel.reset();
   businessWatches.reset();
   dailyDigestSettings.reset();
@@ -591,6 +615,7 @@ async function enterWorkspace(account) {
   $("#auth-view").hidden = true;
   $("#app-view").hidden = false;
   $("#account-name").textContent = account.username;
+  void inbox.start(accountScope);
   await loadHostChoices(accountScope);
   if (!accountScope.current()) return;
   if (await switchView("chat") === false || !accountScope.current()) return;
@@ -1877,6 +1902,7 @@ function stopWorkspaceObservers() {
 
 function refreshWorkspaceState() {
   if (!state.account || document.visibilityState === "hidden") return;
+  inbox.refresh();
   reconcileTimeline();
   checkClientVersion();
   loadGatewayStatus();

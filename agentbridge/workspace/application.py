@@ -79,6 +79,10 @@ class WorkspaceChatResult:
 
 
 class WorkspaceApplication:
+    def notifications(self, account, **kwargs):
+        from .notifications import inbox
+        return inbox(self, account, **kwargs)
+
     def today(self, account):
         from .today import snapshot
         return snapshot(self, account)

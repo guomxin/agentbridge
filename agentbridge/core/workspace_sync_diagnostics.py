@@ -103,10 +103,12 @@ _TELEGRAM = """
     )
     SELECT host, min(CASE WHEN role = 'user' THEN created_at END) AS question,
            sum(role = 'user') AS questions,
+           min(CASE WHEN host='openclaw' AND role='assistant' AND source IS NULL
+                    THEN created_at END) AS unlinked_at,
            CASE WHEN sum(role = 'assistant') = 1 AND sum(role = 'user') = 1
                 THEN min(CASE WHEN role = 'assistant' THEN created_at END) END AS reply
     FROM entries GROUP BY host, subject, endpoint_id, authority, coalesce(source, entry_id)
-    HAVING sum(role = 'user') > 0
+    HAVING sum(role = 'user') > 0 OR unlinked_at IS NOT NULL
 """
 
 # Quick OA queries bypass model dispatch. Include queue and login wait, ending
@@ -172,6 +174,7 @@ def message_latency(db, now=None):
     now = now or datetime.now(timezone.utc)
     start = now - timedelta(hours=24)
     groups = defaultdict(list)
+    unlinked = 0
     outcomes = defaultdict(lambda: {"terminal": 0, "timeout": 0, "unknown": 0})
     opened = {"attempts": 0, "succeeded": 0}
 
@@ -207,6 +210,11 @@ def message_latency(db, now=None):
         db.create_function("telegram_openclaw_source", 3, _openclaw_source, deterministic=True)
         db.create_function("telegram_legacy_message", 5, telegram_legacy_message, deterministic=True)
         for row in db.execute(_TELEGRAM, (_TAIL_LIMIT,)):
+            stamp = _timestamp(row["unlinked_at"])
+            if stamp and start <= stamp <= now:
+                unlinked += 1
+            if not row["questions"]:
+                continue
             measure(row["host"], "telegram", "reply", _timestamp(row["question"]),
                     _timestamp(row["reply"]), row["questions"])
     if {"agent_tasks", "client_endpoints", "task_operations", "operations"} <= tables:
@@ -237,7 +245,7 @@ def message_latency(db, now=None):
                      "p95_ms": _percentile(values, 0.95) if values else None})
     return {"window_hours": 24, "tail_limit": _TAIL_LIMIT, "rows": rows,
             "dispatches": [{"host": host, **counts} for host, counts in sorted(outcomes.items())],
-            "opened": opened}
+            "openclaw_unlinked_replies": unlinked, "opened": opened}
 
 
 def snapshot(db, subject, now):
