@@ -112,9 +112,12 @@ def published_weekly(service, owner, *, name="周报整理助手"):
 
 
 @contextmanager
-def scenario(service, owner, *, weekly=None, expanded=False):
+def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
     weekly = weekly or published_weekly(service, owner)
     other_weekly = published_weekly(service, owner, name="纯文本周报整理助手")
+    if continuous:
+        # Keep one catalog across all turns, including the unavailable near-name check.
+        weekly = other_weekly
     configured_source(service.home, SOURCE, name="合成日志库")
     IndependentDatabase(service.home).grants.set(
         owner, ["database.directory", "database.logs.query"], source_id=SOURCE
@@ -137,8 +140,11 @@ def scenario(service, owner, *, weekly=None, expanded=False):
         })
     queries, optional = [], []
 
+    configured = False
+
     def select(case):
-        if case.get("requires"):
+        nonlocal configured
+        if case.get("requires") or (continuous and configured):
             return
         wanted = {
             k: v
@@ -147,7 +153,10 @@ def scenario(service, owner, *, weekly=None, expanded=False):
         }
         if case.get("unassigned"):
             wanted[other_weekly] = {"profiles": ["use"]}
-        revision = service.skills.config("user:" + owner)["revision"]
+        current = service.skills.config("user:" + owner)
+        if continuous:
+            wanted = assigned
+        revision = current["revision"]
         service.skills.save(
             "user:" + owner,
             wanted,
@@ -155,6 +164,7 @@ def scenario(service, owner, *, weekly=None, expanded=False):
             actor="fixture",
             reason="fixed case assignment",
         )
+        configured = True
 
     def execute_db(_db, subject, capability, arguments, grant, source_id, **opts):
         if (subject, source_id) != (owner, SOURCE) or capability not in (

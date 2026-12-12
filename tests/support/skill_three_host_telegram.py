@@ -195,9 +195,9 @@ def telegram_card_urls(messages):
     return urls
 
 
-def telegram_turn(fixture, case, *, node, openclaw, timeout):
+def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
     transport = fixture._skill_telegram
-    if not case.get("requires"):
+    if not continuous and not case.get("requires"):
         code, stdout, _ = run_isolated_process([str(node), str(openclaw), 'gateway', 'call', 'sessions.reset',
             '--params', json.dumps({'key': SESSION, 'reason': 'new'}), '--json', '--timeout', '30000'],
             env=fixture.env, cwd=fixture.home / 'workspace', timeout=40)

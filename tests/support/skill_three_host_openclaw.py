@@ -50,7 +50,7 @@ def reset_workspace(fixture, key, args):
 
 def workspace_answer(fixture, account, case, args):
     key = account["openclaw_session_key"]
-    if not case.get("requires"):
+    if not getattr(args, "continuous", False) and not case.get("requires"):
         reset_workspace(fixture, key, args)
     stream = fixture.app.send_chat_stream(
         account, message=case["prompt"], idempotency_key="skills-" + uuid4().hex
@@ -145,6 +145,7 @@ def clean_finished_fixture(home):
 
 
 def run(args):
+    continuous = getattr(args, "continuous", False)
     cases = args.pending
     if not cases:
         return
@@ -198,7 +199,7 @@ def run(args):
                     "taihua.work_log.create.prepare",
                 },
             ),
-            scenario(service, user, weekly=fixture.skills["weekly"], expanded=args.suite == "expanded") as observer,
+            scenario(service, user, weekly=fixture.skills["weekly"], expanded=args.suite == "expanded", continuous=continuous) as observer,
         ):
             fixture.configure(provider_plugin=args.provider_plugin, model=args.model)
             fixture.env["TMPDIR"] = process_temp.name
@@ -231,7 +232,7 @@ def run(args):
             def send(question):
                 if args.channel == "telegram":
                     return telegram_turn(
-                        fixture, question, node=args.node, openclaw=args.openclaw, timeout=args.timeout,
+                        fixture, question, node=args.node, openclaw=args.openclaw, timeout=args.timeout, continuous=continuous,
                     )
                 answer, metadata = workspace_answer(fixture, fixture.accounts[user], question, args)
                 card = False
@@ -252,7 +253,7 @@ def run(args):
             ordered = [case for case in cases if not case.get("requires")]
             index = next((i + 1 for i, case in enumerate(ordered) if case["id"] == "fill"), len(ordered))
             ordered[index:index] = followups
-            for case in ordered:
+            for case in (cases if continuous else ordered):
                 result = run_question(observer, case, send, fixture.app, fixture.accounts[user],
                                       lambda: transport.write_calls)
                 if args.channel == "workspace" and case["id"] == "preview":

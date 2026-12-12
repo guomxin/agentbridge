@@ -45,6 +45,12 @@ def expanded_cases():
 EXPANDED = expanded_cases()
 
 
+def continuous_questions(questions):
+    """Mirror the verified owner disambiguation used by the live question sheet."""
+    owner = "我本人（用户名 synthetic-zheng，人员编号 17）"
+    return [{**case, "prompt": case["prompt"].replace("郑平", owner)} for case in questions]
+
+
 def digest(value):
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
@@ -69,13 +75,14 @@ def production_questions(params):
     log = date.fromisoformat(params.get("log_date", "2026-09-03"))
     empty = date.fromisoformat(params.get("empty_date", "2026-08-30"))
     fill = date.fromisoformat(params["fill_date"])
-    if fill == empty:
+    card_day = date.fromisoformat(params["work_log_date"]) if params.get("work_log_date") else fill
+    if empty in {fill, card_day}:
         raise ValueError("The verified nonempty date must differ from the empty date")
     owner = f"我本人（用户名 {username}，人员编号 {member}）"
     rows = []
     for case in EXPANDED:
         text = case["prompt"]
-        day = fill
+        day = card_day if case["output"] in {"draft", "field", "recover"} else fill
         if "合成日志库" in text:
             text = text.replace("合成日志库", "泰华日志库").replace("郑平", owner)
             text = text.replace("暮云接口", topic)
@@ -116,6 +123,8 @@ def run_identity(args):
     return {"schema": "skill-probe.v2", "environment": "isolated", "host": args.host,
             "channel": args.channel, "suite": args.suite, "adapterVersion": version,
             "configuredModel": configured_model(args), "questionsSha256": digest(args.questions),
+            **({"conversation": "continuous", "order": [q["id"] for q in args.questions if q["id"] in args.cases]}
+               if getattr(args, "continuous", False) else {}),
             **source_signature()}
 
 
@@ -144,6 +153,12 @@ def pending_cases(args):
             todo.append(case)
         elif not valid_receipt(json.loads(receipt.read_text()), args.identity, case):
             raise ValueError(f"Unverified or stale receipt: {receipt.name}. Use a fresh output directory.")
+    if getattr(args, "continuous", False):
+        selected = args.identity["order"]
+        if any(q.get("requires") not in {None, *selected} for q in args.questions if q["id"] in selected):
+            raise ValueError("A continuous sequence must include its original fill")
+        if todo and len(todo) != len(selected):
+            raise ValueError("Cannot resume a lost conversation. Use a fresh output directory.")
     if not path.exists():
         private_json(path, args.identity)
     return todo
@@ -193,6 +208,13 @@ def summarize(directory, questions, suite, reviews=None):
     """Only evidence tied to this candidate and independently reviewed can pass."""
     current = source_signature()
     rows = []
+    modes = {json.loads(path.read_text()).get("conversation", "single")
+             for path in directory.glob("*-manifest.json")}
+    if len(modes) > 1:
+        raise ValueError("Do not combine continuous and independent runs")
+    mode = next(iter(modes), "single")
+    if mode == "continuous":
+        questions = continuous_questions(questions)
     for host in HOSTS:
         for channel in CHANNELS:
             manifest = directory / f"{host}-{channel}-manifest.json"
@@ -229,7 +251,7 @@ def summarize(directory, questions, suite, reviews=None):
                     item["status"] = "passed"
                 else:
                     item["status"] = "pending_review"
-    return {**current, "environment": "isolated", "suite": suite, "questionsSha256": digest(questions),
+    return {**current, "conversation": mode, "environment": "isolated", "suite": suite, "questionsSha256": digest(questions),
             "counts": dict(Counter(r["status"] for r in rows)),
             "lanes": measurements(rows), "rows": rows}
 

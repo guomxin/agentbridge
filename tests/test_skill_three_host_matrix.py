@@ -282,3 +282,48 @@ def test_recovery_and_evidence_must_not_quote_unrelated_items():
     assert not scoped_log_result("issue-tracking", "实施与联调已推进完成")
     assert scoped_log_result("issue-tracking", "已完成联调。未见回归的记录。")
     assert scoped_log_result("log-review", "蓝湾资料已归档。")
+
+
+def test_change_only_the_six_verified_card_dates():
+    params = dict(username="test", member_id="17", fill_date="2026-11-23")
+    before = matrix.production_questions(params)["questions"]
+    after = matrix.production_questions({**params, "work_log_date": "2026-11-26"})["questions"]
+    changed = {a["id"] for a, b in zip(before, after) if a != b}
+    assert changed == {"preview", "fill", "repeat-fill", "find-original", "timeout-status", "continue-original"}
+    for a, b in zip(before, after):
+        if a != b:
+            assert {**a, "prompt": a["prompt"].replace("11 月 23 日", "11 月 26 日")} == b
+
+
+def test_continuous_run_requires_original_and_never_resumes_mid_conversation(tmp_path):
+    args = probe_args(tmp_path)
+    args.continuous = True
+    args.questions = matrix.continuous_questions(args.questions)
+    assert len(args.questions) == 30
+    assert "人员编号 17" in args.questions[1]["prompt"]
+    assert "人员编号" not in matrix.EXPANDED[1]["prompt"]
+    args.cases = ["repeat-fill"]
+    with pytest.raises(ValueError, match="original fill"):
+        matrix.pending_cases(args)
+    args.cases = ["repeat-fill", "fill"]
+    first, second = matrix.pending_cases(args)
+    assert args.identity["order"] == [first["id"], second["id"]] == ["fill", "repeat-fill"]
+    store(args, first, {"case": "fill", "checks": {"finished": False}})
+    with pytest.raises(ValueError, match="fresh"):
+        matrix.pending_cases(args)
+    matrix.private_json(tmp_path / "pi-workspace-manifest.json", {})
+    with pytest.raises(ValueError, match="combine"):
+        matrix.summarize(tmp_path, args.questions, args.suite)
+
+
+def test_continuous_scenario_has_one_assignment_for_the_whole_conversation(tmp_path):
+    fixture = SkillHostAcceptance(tmp_path)
+    try:
+        with scenario(fixture.service, ALICE, expanded=True, continuous=True) as observer:
+            revisions = []
+            for question in matrix.continuous_questions(matrix.EXPANDED):
+                observer.select(question)
+                revisions.append(fixture.service.skills.config("user:" + ALICE)["revision"])
+            assert len(set(revisions)) == 1
+    finally:
+        fixture.close()

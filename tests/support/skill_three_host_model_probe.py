@@ -7,7 +7,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -20,7 +20,7 @@ import httpx
 
 from tests.support.adapter_versions import PI_ADAPTER_VERSION
 from tests.support.skill_three_host_matrix import (
-    CLASSIC, EXPANDED, pending_cases, private_json, receipt_path, run_identity,
+    CLASSIC, EXPANDED, continuous_questions, pending_cases, private_json, receipt_path, run_identity,
 )
 from tests.support.skill_three_host_scenarios import scenario
 from tests.test_action_matrix_acceptance import effects
@@ -176,7 +176,8 @@ def workspace_turn(fixture, app, case, instance):
         stream.close()
 
 
-def telegram_client_turn(fixture, gateway, binding, case, timeout):
+@contextmanager
+def telegram_conversation(fixture, gateway, binding, timeout):
     from tests.support import nanobot_telegram_loopback as bot
     from tests.support.channel_idle import close
     from tests.support.skill_three_host_telegram import telegram_card_urls
@@ -196,62 +197,69 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
         pilot = create()
         try:
             pilot.verify()
-            message_id = 10 if case.get("requires") else 9
-            state["updates"] = [
-                bot.update(1, sender_id, message_id, text=case["prompt"])
-            ]
-            end = time.monotonic() + timeout
-            while time.monotonic() < end:
-                pilot.poll_once()
-                message = pilot.db.execute(
-                    "SELECT run_id, state, receipt FROM messages WHERE chat=? AND message=?",
-                    (sender_id, message_id),
-                ).fetchone()
-                sent = [
-                    item
-                    for item in state["deliveries"]
-                    if item.get("chat_id") == sender_id
-                    and (item.get("reply_parameters") or {}).get("message_id")
-                    == message_id
+            sequence = 0
+
+            def send(case):
+                nonlocal sequence
+                sequence += 1
+                message_id = 8 + sequence
+                state["updates"] = [
+                    bot.update(sequence, sender_id, message_id, text=case["prompt"])
                 ]
-                cards = [
-                    item
-                    for item in sent
-                    if any(
-                        trusted_card(
-                            button.get("url")
-                            or (button.get("web_app") or {}).get("url"),
-                            fixture.service.trusted_card_base_url,
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    pilot.poll_once()
+                    message = pilot.db.execute(
+                        "SELECT run_id, state, receipt FROM messages WHERE chat=? AND message=?",
+                        (sender_id, message_id),
+                    ).fetchone()
+                    sent = [
+                        item
+                        for item in state["deliveries"]
+                        if item.get("chat_id") == sender_id
+                        and (item.get("reply_parameters") or {}).get("message_id")
+                        == message_id
+                    ]
+                    cards = [
+                        item
+                        for item in sent
+                        if any(
+                            trusted_card(
+                                button.get("url")
+                                or (button.get("web_app") or {}).get("url"),
+                                fixture.service.trusted_card_base_url,
+                            )
+                            for row in (item.get("reply_markup") or {}).get(
+                                "inline_keyboard", []
+                            )
+                            for button in row
                         )
-                        for row in (item.get("reply_markup") or {}).get(
-                            "inline_keyboard", []
+                    ]
+                    if message and (
+                        cards
+                        or message["state"] == "delivered"
+                        and message["receipt"]
+                        and sent
+                    ):
+                        meta = {
+                            "transport": "telegram-pilot-loopback",
+                            "_card_urls": telegram_card_urls(sent),
+                            "realTelegram": False,
+                            "outboundReceipts": len(cards) if cards else 1,
+                            "terminalState": message["state"],
+                            "run": message["run_id"],
+                        }
+                        return (
+                            "\n".join(m.get("text", "") for m in (cards or sent)),
+                            bool(cards),
+                            meta,
                         )
-                        for button in row
-                    )
-                ]
-                if message and (
-                    cards
-                    or message["state"] == "delivered"
-                    and message["receipt"]
-                    and sent
-                ):
-                    meta = {
-                        "transport": "telegram-pilot-loopback",
-                        "_card_urls": telegram_card_urls(sent),
-                        "realTelegram": False,
-                        "outboundReceipts": len(cards) if cards else 1,
-                        "terminalState": message["state"],
-                        "run": message["run_id"],
-                    }
-                    return (
-                        "\n".join(m.get("text", "") for m in (cards or sent)),
-                        bool(cards),
-                        meta,
-                    )
-                time.sleep(0.2)
-            raise TimeoutError(
-                "Telegram client received no final message or trusted card"
-            )
+                    time.sleep(0.2)
+                raise TimeoutError(
+                    "Telegram client received no final message or trusted card"
+                )
+
+            yield send
         finally:
             close(pilot)
 
@@ -259,14 +267,14 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
 def private_cases(args, case, fixture, app, gateway, bind):
     binding = bind() if args.channel == "telegram" else None
 
-    def send(question):
-        if binding:
-            return telegram_client_turn(fixture, gateway, binding, question, args.timeout)
-        return workspace_turn(fixture, app, question, gateway.instance_id)
-
-    with scenario(fixture.service, fixture.account["user_subject"], expanded=args.suite == "expanded") as observer:
-        result = run_question(observer, case, send, app, fixture.account, lambda: effects(fixture))
-        store(args, case, result)
+    continuous = getattr(args, "continuous", False)
+    transport = (telegram_conversation(fixture, gateway, binding, args.timeout)
+                 if binding else nullcontext(lambda q: workspace_turn(fixture, app, q, gateway.instance_id)))
+    with scenario(fixture.service, fixture.account["user_subject"], expanded=args.suite == "expanded",
+                  continuous=continuous) as observer, transport as send:
+        for question in (args.pending if continuous else [case]):
+            result = run_question(observer, question, send, app, fixture.account, lambda: effects(fixture))
+            store(args, question, result)
     return {"observed": True}
 
 
@@ -373,6 +381,8 @@ def main():
     parser.add_argument("--host", choices=["pi", "nanobot", "openclaw"], required=True)
     parser.add_argument("--channel", choices=["workspace", "telegram"], required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--continuous", action="store_true",
+                        help="Retain the same conversation, catalog and private endpoint in question bank order.")
     parser.add_argument("--suite", choices=["classic", "expanded"], default="classic")
     parser.add_argument(
         "--cases",
@@ -397,6 +407,8 @@ def main():
     parser.add_argument("--model", default="openai/gpt-5.6-sol")
     args = parser.parse_args()
     args.questions = EXPANDED if args.suite == "expanded" else CLASSIC
+    if args.continuous:
+        args.questions = continuous_questions(args.questions)
     ids = [case["id"] for case in args.questions]
     args.cases = args.cases or ids
     if not set(args.cases).issubset(ids):
@@ -409,10 +421,12 @@ def main():
 
         run(args)
         return
-    for case in args.pending:
+    for case in (args.pending[:1] if args.continuous else args.pending):
         try:
             (run_pi if args.host == "pi" else run_nano)(args, case)
         except PROBE_ERRORS as exc:
+            if args.continuous:
+                raise
             if not (
                 args.output / f"{args.host}-{args.channel}-{case['id']}.json"
             ).exists():
