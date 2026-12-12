@@ -7,7 +7,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -126,6 +126,61 @@ def trusted_card(url, allowed):
     )
 
 
+def completed_workspace_card(fixture, app, account, instance, key, event):
+    """A completed chat may have retired its live link. Check its existing task card instead."""
+    run, dispatch_id = event.get("runId"), event.get("dispatchId")
+    if not run or not dispatch_id:
+        return None
+    dispatch = app.store.get_host_dispatch(dispatch_id, user_subject=account["user_subject"])
+    if (dispatch["state"] != "completed" or dispatch["dispatch_id"] != dispatch_id
+            or dispatch["accepted_run_id"] != run
+            or dispatch["idempotency_key"] != key or dispatch["instance_id"] != instance
+            or dispatch["account_id"] != account["account_id"] or dispatch["user_subject"] != account["user_subject"]):
+        return None
+    app.store.dispatch_binding(dispatch)
+    # Never use detail projection to manufacture the first presentation.
+    with closing(sqlite3.connect(fixture.service.db_path)) as db:
+        rows = db.execute("""
+            SELECT t.task_id,i.interaction_id,x.card_url
+            FROM agent_tasks t JOIN task_plans p ON p.parent_task_id=t.task_id AND p.user_subject=t.user_subject
+            JOIN task_plan_steps s ON s.plan_id=p.plan_id AND s.step_key=p.current_step_key
+              AND s.operation_id=t.current_operation_id AND s.interaction_id=t.current_interaction_id
+            JOIN task_interactions ti ON ti.task_id=t.task_id AND ti.user_subject=t.user_subject
+              AND ti.interaction_id=s.interaction_id AND ti.last_state='pending'
+            JOIN interactions i ON i.interaction_id=ti.interaction_id AND i.user_subject=t.user_subject
+              AND i.operation_id=s.operation_id AND i.interaction_type='business_input'
+            JOIN field_submissions f ON f.user_subject=t.user_subject AND f.submission_id=i.resource_id
+              AND f.create_operation_id=s.operation_id AND f.capability_name=s.capability_name
+            JOIN field_submission_presentations x ON x.submission_id=f.submission_id AND x.user_subject=t.user_subject
+              AND x.endpoint_id=t.origin_endpoint_id AND x.state='active'
+            WHERE t.user_subject=? AND t.agent_host=? AND t.origin_endpoint_id=? AND t.active_conversation_ref=?
+              AND t.host_task_key=? AND t.status='waiting_user' AND p.state='waiting_user' AND s.state='waiting_user'
+              AND s.capability_name='taihua.work_log.create.prepare' AND p.commit_operation_id IS NULL
+              AND f.state='pending' AND f.consume_operation_id IS NULL AND f.submitted_at IS NULL
+              AND x.opened_at IS NULL AND x.submitted_at IS NULL
+              AND min(julianday(i.expires_at),julianday(f.expires_at),julianday(x.expires_at))>julianday('now')
+        """, (account["user_subject"], dispatch["agent_host"], dispatch["origin_endpoint_id"],
+              dispatch["conversation_ref"], run)).fetchall()
+    if len(rows) != 1:
+        return None
+    task, interaction, original = rows[0]
+    if not any(t["task_id"] == task and t["status"] == "waiting_user" and t["current_interaction_id"] == interaction
+               for t in app.list_tasks(account, active_only=True)):
+        return None
+    detail = app.task_detail(account, task)
+    current = detail.get("interaction") or {}
+    presentation = current.get("presentation") or {}
+    url = presentation.get("url")
+    parsed = urlsplit(original)
+    if (current.get("taskId") == task and current.get("interactionId") == interaction
+            and current.get("state") == "pending" and current.get("type") == "business_input"
+            and presentation.get("endpointId") == dispatch["origin_endpoint_id"]
+            and url in (original, parsed._replace(path="/flow" + parsed.path).geturl())
+            and trusted_card(url, fixture.service.trusted_card_base_url)):
+        return url
+    return None
+
+
 def workspace_turn(fixture, app, case, instance):
     account = fixture.service.workspace.get_account(fixture.account["account_id"])
     selected = app.hosts.choices(account["account_id"])
@@ -133,10 +188,11 @@ def workspace_turn(fixture, app, case, instance):
         selected = app.hosts.set_default(
             account["account_id"], instance, expected_revision=selected["revision"]
         )
+    key = "skills-" + uuid4().hex
     stream = app.send_chat_stream(
         account,
         message=case["prompt"],
-        idempotency_key="skills-" + uuid4().hex,
+        idempotency_key=key,
         instance_id=instance,
         expected_revision=selected["revision"],
     )
@@ -151,11 +207,16 @@ def workspace_turn(fixture, app, case, instance):
                 event.get("kind") == "private_interaction"
                 and event.get("status") == "waiting_private"
             ):
-                url = app.private_card_url(
-                    account,
-                    event["dispatchId"],
-                    expected_revision=event["cardRevision"],
-                )
+                revision = event["cardRevision"]
+                try:
+                    url = app.private_card_url(account, event["dispatchId"], expected_revision=revision)
+                except KeyError:
+                    if case.get("id") != "fill":
+                        raise
+                    url = completed_workspace_card(fixture, app, account, instance, key, event)
+                    if not url:
+                        raise
+                    meta.update(cardSource="workspace-task", _card_urls=[url])
                 return (
                     "",
                     trusted_card(url, fixture.service.trusted_card_base_url),
@@ -166,6 +227,11 @@ def workspace_turn(fixture, app, case, instance):
                 "error",
                 "aborted",
             ):
+                if case.get("id") == "fill" and event["state"] == "final":
+                    url = completed_workspace_card(fixture, app, account, instance, key, event)
+                    if url:
+                        return "", True, {**meta, "terminalState": "final", "cardSource": "workspace-task",
+                                          "_card_urls": [url]}
                 return (
                     event.get("text", ""),
                     False,
