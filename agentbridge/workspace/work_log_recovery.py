@@ -25,6 +25,10 @@ _STATUS = re.compile(
 _PREPARE = "taihua.work_log.create.prepare"
 
 
+FOUND_REPLY = "请在这条提问下核对当天工作日志的原任务状态。本次没有新建或提交日志。"
+NOT_FOUND_REPLY = "没有找到当天可核实的原工作日志填写卡。本次没有新建或提交日志。"
+
+
 def lookup_only(text):
     return bool(_STATUS.fullmatch(unicodedata.normalize("NFKC", text).replace(" ", "").lower()))
 
@@ -209,3 +213,59 @@ def project(app, account, entry, source, *, referenceable):
             return {"state": "expired" if exc.code == "DRAFT_EXPIRED" else "unavailable"}
         except (KeyError, ValueError, TypeError, PermissionError, RuntimeError):
             return {"state": "unavailable"}
+
+
+def verified_local_completion(db, dispatch):
+    """Prove a locally completed request without inventing a host acceptance.
+
+    Historical answers describe the original transaction. The card may have
+    expired or been submitted since then, so never look it up again here.
+    """
+    from agentbridge.workspace.stores import _host_dispatch_payload_hash
+
+    d = dispatch
+    key = d["idempotency_key"]
+    if (d["state"] != "completed" or not key or d["message_key"] != "workspace:user:" + key
+            or not d["finished_at"] or d["updated_at"] != d["finished_at"]
+            or d["attempt_count"] != 0 or d["retry_count"] != 0 or d["had_tool_activity"] != 0
+            or d["attachment_refs_json"] != "[]"
+            or any(d[k] is not None for k in ("accepted_at", "accepted_run_id", "request_sent_at",
+                                             "claim_owner", "claim_token", "claim_expires_at", "last_error_code"))):
+        return False
+    pair = db.execute("""
+        SELECT q.text AS question, q.payload_json AS question_data, a.text AS answer, a.payload_json AS answer_data
+        FROM client_endpoints e
+        JOIN workspace_accounts w ON w.account_id=e.external_subject AND w.user_subject=e.user_subject
+        JOIN user_timeline q ON q.user_subject=e.user_subject AND q.source_endpoint_id=e.endpoint_id
+        JOIN user_timeline a ON a.user_subject=e.user_subject AND a.source_endpoint_id=e.endpoint_id
+        WHERE e.endpoint_id=? AND e.user_subject=? AND w.account_id=? AND e.client_type='web'
+          AND e.agent_host=? AND e.endpoint_key=? AND e.conversation_ref=?
+          AND q.dedupe_key=? AND a.dedupe_key=? AND q.sequence<a.sequence
+          AND q.role='user' AND a.role='assistant' AND q.task_id IS NULL AND a.task_id IS NULL
+          AND q.entry_type='chat_message' AND a.entry_type='chat_message'
+    """, (d["origin_endpoint_id"], d["user_subject"], d["account_id"], d["agent_host"], d["host_binding_ref"],
+          d["conversation_ref"], "message:" + d["message_key"], "message:workspace:assistant:" + key)).fetchone()
+    if not pair or pair["answer"] not in (FOUND_REPLY, NOT_FOUND_REPLY):
+        return False
+    target = request(pair["question"])
+    if not target or (target[1] is not None and pair["answer"] != FOUND_REPLY):
+        return False
+    if (pair["question_data"] != '{"attachments":[]}' or pair["answer_data"] != '{}'
+            or d["payload_hash"] != _host_dispatch_payload_hash(pair["question"], [])):
+        return False
+
+    # Any claim, send, acceptance, retry or extra event disqualifies a local response.
+    events = db.execute("""SELECT event_name, payload_json, created_at FROM agent_host_dispatch_events
+                           WHERE dispatch_id=? ORDER BY rowid LIMIT 3""", (d["dispatch_id"],)).fetchall()
+    if len(events) != 2:
+        return False
+    queued, finished = events
+    try:
+        return (queued["event_name"] == "host_dispatch_created" and queued["created_at"] == d["created_at"]
+                and json.loads(queued["payload_json"]) == {"type": "progress", "runId": key, "kind": "system",
+                                                          "phase": "queued", "label": "请求已保存，正在连接智能体"}
+                and finished["event_name"] == "host_dispatch_completed" and finished["created_at"] == d["finished_at"]
+                and json.loads(finished["payload_json"]) == {"type": "chat", "runId": key, "state": "final",
+                                                            "text": pair["answer"]})
+    except (ValueError, TypeError):
+        return False

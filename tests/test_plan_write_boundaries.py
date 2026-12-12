@@ -1,10 +1,12 @@
 """Real central stores and plan runner; all downstream systems are simulated."""
 from tests.authorization_fixtures import authorized_service, grant_permissions
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
@@ -16,7 +18,7 @@ from agentbridge.core.field_submissions import FieldSubmissionStateError
 from agentbridge.core.mcp_identities import McpIdentityTokenStore
 from agentbridge.core.task_plan_runtime import TaskPlanRuntime
 from agentbridge.core.task_plans import step_idempotency_key
-from agentbridge.core.tasks import TaskNotFound
+from agentbridge.core.tasks import TaskHubStore, TaskNotFound
 from tests import test_central_service as central_fixtures
 from tests import test_taihua_adapter as taihua_fixtures
 from tests import test_task_plan_runtime as runtime_fixtures
@@ -205,6 +207,56 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         entries = app.list_timeline(account, entry_type="chat_message")
         self.assertEqual(entries[0]["workLogRecovery"], {"state": "waiting_status"})
         self.assertIsNone(app.store.claim_next_host_dispatch(account_id=account["account_id"], claim_owner="fixture"))
+
+    def test_runtime_inspection_recognizes_only_proven_local_work_log_replies(self):
+        account, app, _, _ = self.workspace_log()
+        with patch.object(app, "_ensure_dispatch_worker"):
+            for key, question, answer in (
+                ("local-hit", self.repeat_request, "核对当天工作日志"),
+                ("local-miss", "找回2026-08-29的工作日志填写卡", "没有找到"),
+            ):
+                events = list(app.send_chat_stream(account, message=question, idempotency_key=key))
+                self.assertEqual(events[-1]["state"], "final")
+                self.assertIn(answer, events[-1]["text"])
+                self.assertFalse(any(event["type"] == "accepted" for event in events))
+
+        def mismatches(path):
+            return TaskHubStore.inspect_runtime(path)["isolation"]["violations"]["host_dispatch_acceptance_mismatch"]
+
+        self.assertEqual(mismatches(self.service.db_path), 0)
+        question = " WHERE dedupe_key='message:workspace:user:local-hit'"
+        answer = " WHERE dedupe_key='message:workspace:assistant:local-hit'"
+        dispatch = " WHERE idempotency_key='local-hit'"
+        terminal = (" WHERE event_name='host_dispatch_completed' AND dispatch_id IN "
+                    "(SELECT dispatch_id FROM agent_host_dispatches" + dispatch + ")")
+        wrong_endpoint = ("UPDATE user_timeline SET source_endpoint_id=(SELECT endpoint_id FROM client_endpoints "
+                          "WHERE user_subject='user-a' AND client_type='telegram' LIMIT 1)")
+        mutations = {
+            "missing question": "DELETE FROM user_timeline" + question,
+            "different question endpoint": wrong_endpoint + question,
+            "unrelated question": "UPDATE user_timeline SET text='查询本人待办'" + question,
+            "missing reply": "DELETE FROM user_timeline" + answer,
+            "different reply endpoint": wrong_endpoint + answer,
+            "different reply": "UPDATE user_timeline SET text='其他回复'" + answer,
+            "sent": "UPDATE agent_host_dispatches SET request_sent_at=created_at" + dispatch,
+            "attempted": "UPDATE agent_host_dispatches SET attempt_count=1" + dispatch,
+            "missing terminal": "DELETE FROM agent_host_dispatch_events" + terminal,
+            "wrong run": "UPDATE agent_host_dispatch_events SET payload_json=json_set(payload_json,'$.runId','local-miss')" + terminal,
+            "forged payload": "UPDATE agent_host_dispatch_events SET payload_json=json_set(payload_json,'$.text','其他回复')" + terminal,
+            "accepted without run": "UPDATE agent_host_dispatches SET state='accepted'" + dispatch,
+            "run without time": "UPDATE agent_host_dispatches SET accepted_run_id=idempotency_key" + dispatch,
+        }
+        # inspect_runtime opens its own read-only connection. Corrupt one committed
+        # copy at a time while retaining an independent genuine reply as a control.
+        snapshot = Path(self.temp.name) / "inspection.sqlite3"
+        with self.service.tasks._connect() as source:
+            for label, mutation in mutations.items():
+                with self.subTest(label=label):
+                    with closing(sqlite3.connect(snapshot)) as copy:
+                        source.backup(copy)
+                        self.assertEqual(copy.execute(mutation).rowcount, 1)
+                        copy.commit()
+                    self.assertEqual(mismatches(snapshot), 1)
 
     def test_workspace_recovers_only_one_original_work_log(self):
         account, app, _, prepare = self.workspace_log()

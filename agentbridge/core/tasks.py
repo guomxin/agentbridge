@@ -3965,6 +3965,8 @@ class TaskHubStore:
         )
         connection.row_factory = sqlite3.Row
         try:
+            # Local completion evidence must be read from one committed snapshot.
+            connection.execute("BEGIN")
             users = {
                 str(row["user_subject"])
                 for table in (
@@ -4328,21 +4330,21 @@ class TaskHubStore:
                        OR account.user_subject <> dispatch.user_subject
                        OR endpoint.user_subject <> dispatch.user_subject
                 """
-                violation_queries["host_dispatch_acceptance_mismatch"] = """
-                    SELECT COUNT(*) AS count
-                    FROM agent_host_dispatches
-                    WHERE (
-                        state IN ('accepted', 'completed')
-                        AND accepted_run_id IS NULL
-                    ) OR (
-                        accepted_run_id IS NOT NULL
-                        AND accepted_at IS NULL
-                    )
-                """
             violations = {
                 name: int(connection.execute(query).fetchone()["count"])
                 for name, query in violation_queries.items()
             }
+            if has_host_dispatches:
+                from agentbridge.workspace.work_log_recovery import verified_local_completion
+
+                missing = connection.execute("""
+                    SELECT * FROM agent_host_dispatches
+                    WHERE (state IN ('accepted', 'completed') AND accepted_run_id IS NULL)
+                       OR (accepted_run_id IS NOT NULL AND accepted_at IS NULL)
+                """)
+                violations["host_dispatch_acceptance_mismatch"] = sum(
+                    not verified_local_completion(connection, dispatch) for dispatch in missing
+                )
             totals = connection.execute(
                 """
                 SELECT
