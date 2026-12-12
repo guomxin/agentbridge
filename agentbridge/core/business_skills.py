@@ -218,7 +218,8 @@ class SkillStore:
                 "SELECT p.skill_id,v.payload_json FROM skill_publications p JOIN skill_versions v ON v.skill_id=p.skill_id AND v.version=p.version")}
         return {**self.registry.items, **authored}
 
-    def record_load(self, subject, sid, profile, resource, result, *, agent_host=None):
+    def record_load(self, subject, sid, profile, resource, result, *, agent_host=None,
+                    accepted_level=None, skill_run=None):
         if result.get("status") == "succeeded" and resource != "SKILL.md":
             return  # Loading a reference does not trigger another assistant.
         item = self.all_items().get(sid) if sid in self.registry.items or sid in self.config("user:" + subject)["value"] else None
@@ -229,6 +230,12 @@ class SkillStore:
                    "message": (result.get("error") or {}).get("message")}
         if agent_host in {"openclaw", "nanobot", "pi"}:
             payload["agent_host"] = agent_host
+        # Correlation only. A host observation never confers authority or replaces a task lease.
+        if (agent_host == "openclaw" and accepted_level == "L3"
+                and result.get("status") == "succeeded" and result.get("binding_id")
+                and isinstance(skill_run, dict) and set(skill_run) == {"runIdSha256", "sessionKeySha256"}
+                and all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in skill_run.values())):
+            payload["skillRun"] = dict(skill_run)
         event_id = str(uuid4())
         dedupe = result.get("binding_id") or event_id
         with self._connect() as db:
@@ -257,8 +264,9 @@ class SkillStore:
 
     def load_history(self, subject, limit=50):
         with self._connect() as db:
-            return [{"event_id": row["event_id"], "created_at": row["created_at"], **json.loads(row["payload_json"])}
-                    for row in db.execute("SELECT * FROM skill_load_events WHERE user_subject=? ORDER BY created_at DESC LIMIT ?",
+            return [{"event_id": row["event_id"], "created_at": row["created_at"], **json.loads(row["visible"])}
+                    for row in db.execute("SELECT event_id,created_at,json_remove(payload_json,'$.skillRun') AS visible "
+                                          "FROM skill_load_events WHERE user_subject=? ORDER BY created_at DESC LIMIT ?",
                                           (subject, min(max(limit, 1), 100)))]
 
     def task_presentation(self, subject, task_id):
