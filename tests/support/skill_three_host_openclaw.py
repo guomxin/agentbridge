@@ -210,7 +210,7 @@ def run(args):
                 "allowedCardOrigins"
             ] = [service.trusted_card_base_url]
             if args.channel == "telegram":
-                configure_telegram(fixture, config)
+                configure_telegram(fixture, config, reply_mode=args.telegram_reply_mode)
             config_file.write_text(json.dumps(config))
             fixture.validate_host(node=args.node, openclaw=args.openclaw)
             fixture.prepare_provider(

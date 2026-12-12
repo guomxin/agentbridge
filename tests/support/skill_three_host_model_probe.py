@@ -445,6 +445,8 @@ def run_nano(args, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", choices=["pi", "nanobot", "openclaw"], required=True)
+    parser.add_argument("--telegram-reply-mode", choices=["message_tool", "automatic"], default="message_tool",
+                        help="OpenClaw Telegram visibility policy on the isolated Bot API")
     parser.add_argument("--channel", choices=["workspace", "telegram"], required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--continuous", action="store_true",

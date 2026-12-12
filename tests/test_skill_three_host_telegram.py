@@ -32,6 +32,7 @@ def observe(monkeypatch, case, frames):
         return messages
 
     fixture = SimpleNamespace(
+        _skill_reply_mode="message_tool",
         _skill_telegram=SimpleNamespace(receive=lambda _: (2, 10), received={2}, visible=visible),
         gateway_client=SimpleNamespace(call=lambda *_: {"messages": list(history)}),
         _skill_telegram_card_origins=("https://fixture.invalid",),
@@ -87,3 +88,33 @@ def test_recovery_must_reply_to_current_request_and_keeps_duplicate_cards(monkey
 def test_conflicting_targets_are_not_set_aside_as_delayed():
     conflict = {**sent(11, "mixed", 1), "reply_to_message_id": 2}
     assert tg.turn_receipts([conflict], 2) == ([conflict], [])
+
+
+@pytest.mark.parametrize("mode", ["message_tool", "automatic"])
+def test_isolated_policy_never_imports_a_real_bot_or_delivers_to_another_peer(mode):
+    import shutil
+    fixture = SimpleNamespace(env={})
+    config = {"plugins": {"allow": [], "entries": {"agentbridge-interactions": {"config": {}}}}}
+    tg.configure_telegram(fixture, config, reply_mode=mode)
+    try:
+        assert config["channels"]["telegram"]["apiRoot"].startswith("http://127.0.0.1:")
+        assert config["channels"]["telegram"]["botToken"] == tg.TOKEN
+        assert ("message" in config["tools"]["allow"]) == (mode == "message_tool")
+        assert config.get("messages", {}).get("visibleReplies", "automatic") == mode
+        transport = fixture._skill_telegram
+        with pytest.raises(ValueError):
+            transport.call("sendMessage", {"chat_id": 502, "text": "wrong peer"})
+        with pytest.raises(AssertionError, match="another Telegram peer"):
+            transport.visible(0)
+    finally:
+        tg.close_telegram(fixture)
+        shutil.rmtree(fixture._skill_telegram_tmp)
+
+
+@pytest.mark.parametrize("case", ["similar", "similar-paraphrase", "pending-single", "pending-batch"])
+def test_duplicate_private_finals_do_not_pass(monkeypatch, case):
+    frames = [([sent(11, "one", 2), sent(12, "two", 2)], transcript("current"))] * 3
+    with pytest.raises(AssertionError, match="exactly one"):
+        observe(monkeypatch, {"id": case}, frames)
+    _, _, meta = observe(monkeypatch, {"id": case}, [([sent(11, "one", 2)], transcript("current"))] * 3)
+    assert meta["replyMode"] == "message_tool" and meta["replyReceipts"] == [11]

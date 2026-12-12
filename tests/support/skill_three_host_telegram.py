@@ -27,6 +27,7 @@ class LoopbackTelegram:
         self.updates = []
         self.messages = {}
         self.calls = []
+        self.wrong_recipient = False
         self.sequence = 1000
         self.stopped = False
         self.received = set()
@@ -91,7 +92,8 @@ class LoopbackTelegram:
             if method in {'deleteWebhook', 'setMyCommands', 'deleteMyCommands', 'sendChatAction', 'setMessageReaction', 'answerCallbackQuery'}:
                 return True
             if method in {'sendMessage', 'editMessageText', 'editMessageReplyMarkup', 'deleteMessage'}:
-                if str(body.get('chat_id')) not in {'501', '502'}:
+                if str(body.get('chat_id')) != str(PEER):
+                    self.wrong_recipient = True
                     raise ValueError('Only synthetic private recipients are allowed')
                 if method == 'sendMessage':
                     self.sequence += 1
@@ -127,6 +129,8 @@ class LoopbackTelegram:
 
     def visible(self, after):
         with self.condition:
+            if self.wrong_recipient:
+                raise AssertionError("Delivery to another Telegram peer")
             return [dict(m) for mid, m in sorted(self.messages.items()) if mid > after and m['chat']['id'] == PEER]
 
     def close(self):
@@ -138,9 +142,21 @@ class LoopbackTelegram:
         self.thread.join(timeout=5)
 
 
-def configure_telegram(fixture, config: dict) -> None:
+def configure_telegram(fixture, config: dict, *, reply_mode="message_tool") -> None:
     if getattr(fixture, '_skill_telegram', None) is not None:
         raise ValueError('Telegram transport is already configured')
+    # Use the real, message-capable Telegram dispatch policy. The fake API
+    # remains the only possible destination and no non-synthetic keys are used.
+    if reply_mode not in ("message_tool", "automatic"):
+        raise ValueError("Unsupported reply mode")
+    fixture._skill_reply_mode = reply_mode
+    allowed = ["agentbridge-interactions"]
+    if reply_mode == "message_tool":
+        allowed.append("message")
+        config.setdefault("messages", {})["visibleReplies"] = reply_mode
+    else:
+        config.get("messages", {}).pop("visibleReplies", None)
+    config.setdefault("tools", {})["allow"] = allowed
     transport = LoopbackTelegram()
     fixture._skill_telegram = transport
     # Codex derives its native-hook relay ID from agent + session, while its
@@ -281,7 +297,11 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             terminal = turn_terminal(messages, case["prompt"])
             finished = central_stop if stop else recovery or (replies and terminal)
             if finished and stable >= 2:
+                if case["id"] in {"similar", "similar-paraphrase", "pending-single", "pending-batch"}:
+                    if len(visible) != 1 or len(replies) != 1 or card:
+                        raise AssertionError("Expected exactly one original private read reply, without cards")
                 return '\n'.join(m.get('text', '') for m in visible), card, {
+                    'replyMode': fixture._skill_reply_mode,
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': True,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
                     'originalReplyConfirmed': True, 'replyReceipts': [m['message_id'] for m in replies],
