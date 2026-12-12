@@ -2,33 +2,14 @@
 import hashlib
 import json
 from pathlib import Path
-import re
 import zipfile
 from zipfile import BadZipFile
 
 from common import private_file, read, save, sha
 from pi_same_release import git, wheel_members
+from host_scope import affected
 
 _PI_IGNORED_WHEEL_PREFIXES = ('agentbridge/admin/static/',)
-_PI_CONFORMANCE_TEST_FILES = frozenset({
-    b'tests/test_pi_private_telegram.py',
-    b'tests/test_pi_central.py',
-    b'tests/test_pi_journal_conformance.py',
-    b'tests/test_pi_workspace_result_views.py',
-    b'tests/test_pi_resume_observation.py',
-})
-_PI_ALLOWED_EXACT = frozenset({
-    b'README.md',
-    b'AGENTS.md',
-    b'deploy/release-policy.json',
-    b'scripts/ci_validation.py',
-    b'scripts/ci_validation_plan.py',
-    b'scripts/validation_plan.py',
-    b'scripts/agentbridge_artifact.py',
-    b'scripts/agentbridge_release.py',
-    b'scripts/check_public_content.py',
-    b'scripts/current_facts.py',
-})
 
 
 def inputs_digest(pub, spec, mac):
@@ -94,24 +75,7 @@ def record_baseline(pub, spec, mac, artifact):
 
 
 def compatible_source(root, original, candidate):
-    if not all(re.fullmatch('[0-9a-f]{40}', value or '') for value in (original, candidate)):
-        raise ValueError('Pi qualification requires exact commit identities')
-    git(root, 'merge-base', '--is-ancestor', original, candidate)
-    names = git(root, 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
-                '--name-only', '-z', original, candidate, '--').split(b'\0')
-    for name in filter(None, names):
-        if (name in _PI_ALLOWED_EXACT
-                or (name.startswith(b'docs/') and name.endswith(b'.md'))
-                or name.startswith((
-                    b'integrations/openclaw-agentbridge/',
-                    b'integrations/mcp-app/',
-                    b'agentbridge/admin/static/',
-                    b'.github/',
-                    b'scripts/native/',
-                ))
-                or (name.startswith(b'tests/') and not name.startswith(b'tests/support/pi_')
-                    and name not in _PI_CONFORMANCE_TEST_FILES)):
-            continue
+    if 'pi' in affected(root, original, candidate):
         raise ValueError('Pi or shared inputs changed; qualify the new candidate')
 
 

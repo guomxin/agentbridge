@@ -11,14 +11,26 @@ from scripts import ci_validation, ci_validation_plan
 from scripts.validation_plan import WORKSPACE_NODE
 
 
+HOST_QUALIFICATION_TESTS = (
+    'tests/test_native_host_qualification.py', 'tests/test_host_release_echo.py',
+    'tests/test_openclaw_release_workspace.py', 'tests/test_nanobot_release_workspace.py',
+)
+
+
 NATIVE_TESTS = {
+    'scripts/native/host_scope.py': ('tests/test_native_host_qualification.py', 'tests/test_pi_native_publish.py'),
+    'scripts/native/host_observation.py': HOST_QUALIFICATION_TESTS,
+    'scripts/native/host_qualification.py': HOST_QUALIFICATION_TESTS,
+    'tests/support/host_release_echo.py': HOST_QUALIFICATION_TESTS,
+    'tests/support/openclaw_release_workspace.py': ('tests/test_openclaw_release_workspace.py', 'tests/test_host_release_echo.py'),
+    'tests/support/nanobot_release_workspace.py': ('tests/test_nanobot_release_workspace.py', 'tests/test_host_release_echo.py'),
     'scripts/native/cli.py': ('tests/test_native_maintenance.py', 'tests/test_native_changed_validation.py',
                               'tests/test_native_predecessor.py', 'tests/test_native_release_timing.py'),
     'scripts/native/validation.py': ('tests/test_native_changed_validation.py',),
     'scripts/native/acceptance.py': ('tests/test_native_maintenance.py',),
     'scripts/native/publish.py': ('tests/test_native_maintenance.py', 'tests/test_native_gateway_maintenance.py',
                                   'tests/test_pi_native_publish.py', 'tests/test_native_predecessor.py',
-                                  'tests/test_native_publish_progress.py'),
+                                  'tests/test_native_publish_progress.py', 'tests/test_native_host_qualification.py'),
     'scripts/native/publish_progress.py': ('tests/test_native_publish_progress.py',),
     'scripts/native/release_timing.py': ('tests/test_native_release_timing.py',),
     'deploy/release-policy.json': ('tests/test_release_policy.py',),

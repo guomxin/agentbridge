@@ -1,0 +1,163 @@
+"""Exercise the loopback central server, enrollment, worker launcher and cleanup offline."""
+from argparse import Namespace
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+
+pytest.importorskip("fcntl", reason="Native releases require POSIX")
+from tests.support import nanobot_release_workspace as release
+
+
+# No model, business services or Telegram consumer. This worker supports readiness only.
+READY_WORKER = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import sys
+host = json.loads(Path(sys.argv[-1]).read_text())
+class Ready(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != '/v1/ready' or self.headers['Authorization'] != 'Bearer ' + Path(host['serviceTokenFile']).read_text():
+            return self.send_error(403)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({'instance':host['instanceId'], 'available':True,
+            'adapterVersion':'0.3.9' if 'coordinatorProgram' in host else '0.2.0'}).encode())
+HTTPServer(('127.0.0.1',host['listenPort']), Ready).serve_forever()
+"""
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    home = tmp_path / "empty"
+    home.mkdir(mode=0o700)
+    pilot = tmp_path / "pilot"
+    pilot.mkdir(mode=0o700)
+    config = pilot / "model.json"
+    release.private_file(config, json.dumps({"agents": {"defaults": {
+        "provider": "openai_codex", "model": "openai-codex/gpt-5.6-sol"}}}).encode())
+    release.private_file(pilot / "oauth", b"synthetic")
+    wheel = tmp_path / "full.whl"
+    wheel.write_bytes(b"test wheel")
+    spec = dict(runtimeDir=str(pilot), enginePython=sys.executable, coordinatorPython=sys.executable,
+                requiredLevel="L3", adapterVersion="0.3.9", modelConfigFile=str(config),
+                modelOAuthTokenFile=str(pilot / "oauth"), telegram={"botId": "unused"},
+                centralMcpUrl="https://unused.invalid", serviceTokenFile=str(pilot / "never-used"))
+    options = Namespace(commit="a" * 40, wheel=wheel, wheel_sha256=release.sha(wheel.read_bytes()))
+
+    def archive(pub, local, artifact):
+        root = Path(local["runtimeDir"])
+        assert root.is_relative_to(home.resolve()) and pub.commit == options.commit
+        target = root / "releases" / pub.release
+        adapter = target / "nanobot_agentbridge"
+        adapter.mkdir(parents=True)
+        (adapter / "__init__.py").touch()
+        (adapter / "server.py").write_text(READY_WORKER)
+        (target / "agentbridge.whl").write_bytes(artifact["wheel"].read_bytes())
+        return target
+
+    monkeypatch.setattr(release, "run", lambda args: "a" * 40)
+    monkeypatch.setattr(release.native, "archive_bridge", archive)
+    for name in ("NANOBOT_ROUTES_FILE", "PI_ROUTES_FILE", "SESSION_KEY_FILE"):
+        monkeypatch.setenv("AGENTBRIDGE_" + name, "unused")
+    return home, spec, options
+
+
+@pytest.mark.parametrize("level", ["L2", "L3"])
+def test_isolated_workspace_and_worker(runtime, level):
+    home, spec, options = runtime
+    if level == "L2":
+        spec.update(requiredLevel=level, adapterVersion="0.2.0")
+        del spec["coordinatorPython"]
+    original = deepcopy(spec)
+    with release.workspace(home, spec, options) as (app, accounts, model):
+        assert model == "openai-codex/gpt-5.6-sol" and app.service.text_only
+        assert all(len({a[field] for a in accounts}) == 2 for field in ("username", "account_id", "user_subject"))
+        root = Path(os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"]).parent
+        host = json.loads((root / "current/host.json").read_text())
+        assert "telegramPilot" not in host and "AGENTBRIDGE_PI_ROUTES_FILE" not in os.environ
+        assert ("coordinatorProgram" in host) == (level == "L3")
+        assert host["modelOAuthTokenFile"] == spec["modelOAuthTokenFile"]
+        assert Path(host["serviceTokenFile"]).is_relative_to(root)
+        assert urlsplit(host["mcpUrl"]).hostname == "127.0.0.1"
+        assert len({b["tokenFile"] for b in host["bindings"]}) == 2
+        for account, binding in zip(accounts, host["bindings"], strict=True):
+            assert binding["modelConfigFile"] == spec["modelConfigFile"]
+            assert binding["user_subject"] == account["user_subject"]
+            assert app.service.user_grants.get(account["user_subject"])["permissions"] == []
+            assert app.store.current_host(account["account_id"])["endpoint_id"] == binding["endpoint_id"]
+            assert [item["instance_id"] for item in app.hosts.choices(account["account_id"])["items"]] == [release.INSTANCE]
+            assert app.login(username=account["username"], password=release.PASSWORD)
+    assert app._dispatch_stop.is_set() and not list(home.iterdir())
+    for port in (host["listenPort"], urlsplit(host["mcpUrl"]).port):
+        with socket.socket() as check:
+            assert check.connect_ex(("127.0.0.1", port)) != 0
+    assert spec == original
+    for name in ("NANOBOT_ROUTES_FILE", "PI_ROUTES_FILE", "SESSION_KEY_FILE"):
+        assert os.environ["AGENTBRIDGE_" + name] == "unused"
+
+
+def test_attempted_business_operation_invalidates_observation(runtime):
+    with pytest.raises(RuntimeError, match="business operation"), release.workspace(*runtime) as (app, _, _):
+        with pytest.raises(PermissionError):
+            app.service.invoke(capability_name="oa.workflow.pending.list")
+    assert not list(runtime[0].iterdir())
+
+
+def test_mcp_business_tool_is_detected_even_if_denied_before_invoke(runtime):
+    with pytest.raises(RuntimeError, match="business operation"), release.workspace(*runtime) as (app, _, _):
+        root = Path(os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"]).parent
+        host = json.loads((root / "current/host.json").read_text())
+        binding = host["bindings"][0]
+        with httpx.Client(trust_env=False, headers={
+            "Authorization": "Bearer " + Path(binding["tokenFile"]).read_text(),
+            "Accept": "application/json, text/event-stream",
+        }) as client:
+            def call(name):
+                result = client.post(host["mcpUrl"], json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": {}}})
+                result.raise_for_status()
+                return result.json()["result"]
+
+            assert not call("agentbridge_server_profile")["isError"]
+            assert call("oa_workflow_pending_list")["isError"]
+        assert app.service.denied_business_attempts == [{"tool": "oa_workflow_pending_list"}]
+    assert not list(runtime[0].iterdir())
+
+
+def test_mismatched_worker_exits_before_observation(runtime, monkeypatch):
+    monkeypatch.setattr(release.NanoBotGatewayClient, "readiness", lambda self: {
+        "available": True, "adapterVersion": "unreviewed", "capabilities": ["chat"]})
+    with pytest.raises(ValueError, match="worker identity"), release.workspace(*runtime):
+        pytest.fail("Unexpected worker")
+    assert not list(runtime[0].iterdir())
+    assert os.environ["AGENTBRIDGE_SESSION_KEY_FILE"] == "unused"
+
+
+@pytest.mark.parametrize("wrong", ["home", "model", "contract", "commit", "wheel"])
+def test_rejects_unreviewed_inputs_before_launch(runtime, wrong, monkeypatch):
+    home, spec, options = runtime
+    if wrong == "home":
+        home = Path(spec["runtimeDir"])
+    elif wrong == "model":
+        path = Path(spec["modelConfigFile"])
+        config = json.loads(path.read_text())
+        config["agents"]["defaults"]["provider"] = "custom"
+        path.write_text(json.dumps(config))
+    elif wrong == "contract":
+        spec["adapterVersion"] = "unknown"
+    elif wrong == "commit":
+        options.commit = "b" * 40
+    else:
+        options.wheel.write_bytes(b"changed")
+    monkeypatch.setattr(release, "_start_worker", lambda *args: pytest.fail("Unexpected worker"))
+    with pytest.raises(ValueError), release.workspace(home, spec, options):
+        pytest.fail("Expected input rejection")
+    assert not list(runtime[0].iterdir())

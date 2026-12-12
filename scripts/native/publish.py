@@ -11,6 +11,8 @@ import sys
 import tomllib
 import uuid
 from common import ROOT, external, private_file, read, run, save, sha, timestamp
+import host_qualification
+import host_scope
 import nanobot_release
 import pi_release
 from pi_same_release import ORIGINS
@@ -322,7 +324,10 @@ class Publisher(ReleaseTarget):
                 versions[name] = {'candidate': tomllib.loads(package)['project']['version'],
                                   'reviewed': spec['adapterVersion']}
         maintenance = self.gateway_maintenance(offline=offline)
+        scope = None if reverting else host_scope.plan(
+            ROOT, current, self.commit, getattr(self, 'policy', {}), pilot, pi)
         return {'status': 'planned', 'commit': self.commit, 'branch': branch, 'remoteUrl': remote,
+                'hostScope': scope,
                 'gatewayMaintenance': maintenance,
                 'nanoBotPilot': pilot_plan,
                 'piPilot': pi_plan,
@@ -387,6 +392,10 @@ class Publisher(ReleaseTarget):
                 plan['piPilot']['compatibility']['approved'] = False
                 plan['blockers'].append(PI_QUALIFICATION_BLOCKER)
                 plan['nextActions'] = pi_release.qualification_next_steps(self, self.pi, artifact, review=review)
+        if plan.get('hostScope'):
+            if not self.args.host_profile:
+                raise ValueError('Scoped Workspace verification requires the reviewed Mac host profile')
+            host_qualification.review(self, plan, artifact, host or lifecycle.settings(self.args.host_profile))
         return {**plan, 'status': 'blocked' if plan['blockers'] else 'prepared', 'validation': mode,
                 'artifact': artifact, 'checkout': str(ROOT), 'python': sys.executable,
                 'identitySessionsChecked': len(labels)}
@@ -439,6 +448,8 @@ class Publisher(ReleaseTarget):
             'units': {n: encode(b) for n, b in self.units.items()}}
         if getattr(self, 'host_admission_plan', None) is not None:
             transaction['hostAdmissionPlan'] = self.host_admission_plan
+        if getattr(self, 'host_workspace', None) is not None:
+            transaction['hostWorkspace'] = self.host_workspace
         # No package/system dependency installation bypass. Original transaction handles rollback.
         script = '\n'.join([
             'set -euo pipefail', 'umask 077',
@@ -530,6 +541,15 @@ class Publisher(ReleaseTarget):
             raise ValueError('Host configuration changed during validation')
         if self.gateway_maintenance() != maintenance:
             raise ValueError('Gateway maintenance evidence changed during validation')
+        if checked_plan.get('hostScope'):
+            # Re-read private captures even on --reuse-validation. No route staging,
+            # channel activation or deployment may precede this review.
+            if sha(external(self.args.profile).read_bytes()) != self._profile_sha:
+                raise ValueError('Environment profile changed during validation')
+            self.host_workspace = host_qualification.review(self, checked_plan, artifact, reviewed_host)
+            if checked_plan['blockers']:
+                return {**checked_plan, 'status': 'blocked', 'artifact': artifact, 'validation': validation_mode,
+                        'checkout': str(ROOT), 'python': sys.executable}
         pilot = getattr(self, 'nanobot', None)
         pi = getattr(self, 'pi', None)
         import publish_progress
@@ -638,6 +658,8 @@ class Publisher(ReleaseTarget):
                 # Publishing already succeeded. A missing baseline requires fresh observations next time.
                 result['piPilot']['qualificationBaseline'] = 'unavailable'
         payload = {'status': 'succeeded', 'commit': self.commit, 'acceptance': result, 'validation': validation_mode, 'pushed': True}
+        if checked_plan.get('hostScope'):
+            payload.update(hostScope=checked_plan['hostScope'], hostObservations=checked_plan['hostObservations'])
         if switched_plugin:
             payload['openclawPlugin'] = switched_plugin
         return payload
