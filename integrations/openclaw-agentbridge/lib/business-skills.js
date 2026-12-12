@@ -242,6 +242,14 @@ export function rememberSkillBinding(router, context, identity, payload) {
     at: router.skillRunNow?.() ?? Date.now() });
 }
 
+export function readyPrivateRead(router, context, identity, prompt) {
+  if (!identity?.bound) return false;
+  const key = skillRunKey(context, identity, router);
+  const entry = key && runState(router).exclusive?.get(key);
+  return Boolean(entry?.ready && (entry.intent?.logs || entry.intent?.permission || entry.intent?.check) &&
+    entry.promptHash === createHash("sha256").update(prompt).digest("hex"));
+}
+
 export function boundSkillToolGuard(router, context, identity, toolName, params, { proxy = false } = {}) {
   if (closedRun(router, context)) return closedRunRejection();
   const restrictions = runState(router).exclusive;

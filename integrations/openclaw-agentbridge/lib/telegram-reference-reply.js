@@ -3,7 +3,8 @@ import { compactCompletedEntries, openProjectionLocalStore } from './timeline-st
 import { checkedReceipt, sendFailure, singleAttemptConfig } from './workspace-query-delivery.js';
 import { canonicalTelegramAccount, sameTelegramAccount, telegramBotRouteRef } from './telegram-identity.js';
 import { hostContextMeta, HOST_CONTEXT_META_KEY } from './host-contract.js';
-import { exactCatalog, selectionRequest } from './business-skills.js';
+import { finalReadText, readDeliveryInstruction, unavailableRead } from './telegram-skill-reply.js';
+import { exactCatalog, selectionRequest, readyPrivateRead } from './business-skills.js';
 import { publicTimelineText } from './timeline-projection.js';
 import { pendingDispatch, pendingMessage, pendingReply, plainDispatch, plainMessage } from './telegram-pending.js';
 import { unavailable as workLogUnavailable, workLogMessage, workLogReply } from './telegram-work-log.js';
@@ -21,6 +22,7 @@ export class TelegramReferenceReply {
   constructor({ api, router, coordinator, reference, sharedState, store, loadSessionSdk, now = Date.now }) {
     this.api = api; this.router = router; this.coordinator = coordinator; this.reference = reference; this.now = now;
     this.store = store === undefined ? openProjectionLocalStore(api, 'telegram-reference-replies-v1') : store;
+    this.readTurns = sharedState.telegramReadTurns ||= new Map();
     this.loadSessionSdk = loadSessionSdk || (() => import('openclaw/plugin-sdk/session-store-runtime'));
     this.sources = sharedState.telegramReferenceSources ||= new Map();
   }
@@ -42,6 +44,7 @@ export class TelegramReferenceReply {
   }
   capture(event, context) {
     const sessionKey = event.sessionKey || context.sessionKey;
+    this.readTurns.delete(sessionKey);
     const sourceKey = this.sourceKey(sessionKey, event.messageId);
     this.sources.delete(sourceKey);
     const text = event.content ?? event.text;
@@ -49,7 +52,9 @@ export class TelegramReferenceReply {
     const exclusive = !selection && Boolean(selectionRequest(text));
     const pending = !selection && !exclusive && pendingMessage(text, event, context);
     const workLog = !selection && !exclusive && workLogMessage(text) && plainMessage(event, context);
-    if (!selection && !exclusive && !pending && !workLog) return;
+    const candidate = !selection && !pending && !workLog && plainMessage(event, context) &&
+      typeof text === 'string' && text.trim().length > 0 && text.length <= 20000 && !/^[!/]/u.test(text.trim());
+    if (!selection && !exclusive && !pending && !workLog && !candidate) return;
     const scope = this.scope(sessionKey), sourceId = event.messageId, turn = this.reference.turn(sessionKey);
     if (!scope || !turn || !positive(sourceId) || typeof text !== 'string' || !text.isWellFormed() ||
         context.channelId !== 'telegram' || peer(event.senderId) !== scope.route.to || peer(event.from) !== scope.route.to ||
@@ -63,12 +68,13 @@ export class TelegramReferenceReply {
         event.isGroup === true || context.isGroup === true || event.metadata?.isGroup === true ||
         context.messageId != null && String(context.messageId) !== String(sourceId)) return;
     this.sources.set(sourceKey, { ...scope, sourceId: String(sourceId), turn, selection: structuredClone(selection), ...(exclusive ? { exclusive: true } : {}),
-      ...(pending ? { pending: true } : {}), ...(workLog ? { workLog: true } : {}), sourceTextSha256: hash(text.trim()) });
+      ...(candidate ? { candidate: true } : {}), ...(pending ? { pending: true } : {}), ...(workLog ? { workLog: true } : {}), sourceTextSha256: hash(text.trim()) });
     // Only volatile received-event snapshots, never persisted sends, are bounded.
     if (this.sources.size > 500) this.sources.delete(this.sources.keys().next().value);
   }
   sourceKey(sessionKey, sourceId) { return JSON.stringify([sessionKey, String(sourceId)]); }
   forget(sessionKey) {
+    this.readTurns.delete(sessionKey);
     for (const [key, value] of this.sources) if (value.sessionKey === sessionKey) this.sources.delete(key);
   }
   validTurn(source, context, text) {
@@ -103,9 +109,14 @@ export class TelegramReferenceReply {
     const sourceId = input.MessageSidFull ?? input.MessageSid ?? input.MessageSidFirst ?? input.MessageSidLast;
     const text = input.BodyForCommands || input.RawBody || input.Body;
     const source = this.sources.get(this.sourceKey(sessionKey, sourceId));
+    const privateRead = source?.candidate && event.sourceReplyDeliveryMode === 'message_tool_only' &&
+      !event.isTailDispatch && event.sendPolicy === 'allow' && !event.inboundAudio && !event.images?.length &&
+      input.InboundEventKind !== 'room_event' && !input.ExplicitDeliverRoute && input.CommandSource !== 'native' &&
+      plainDispatch(input, sourceId, text) &&
+      typeof text === 'string' && hash(text.trim()) === source.sourceTextSha256;
     const referenceContext = { sessionKey, runId: event.runId, referenceTurn: source?.turn };
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') || typeof text !== 'string' ||
-        !(source?.pending || source?.workLog || source?.exclusive || source?.selection || this.reference.select(text, referenceContext))) return undefined;
+        !(privateRead || source?.pending || source?.workLog || source?.exclusive || source?.selection || this.reference.select(text, referenceContext))) return undefined;
     if (source?.pending && (!pendingDispatch(input, sourceId, text) || hash(text.trim()) !== source.sourceTextSha256)) return undefined;
     if (source?.workLog && (!plainDispatch(input, sourceId, text) || hash(text.trim()) !== source.sourceTextSha256)) return undefined;
     if (source?.selection || !source) this.reference.lock(referenceContext);
@@ -119,10 +130,22 @@ export class TelegramReferenceReply {
         [input.MessageThreadId, event.originatingThreadId].every(value => value == null || value === '') &&
         (!event.shouldRouteToOriginating || event.originatingChannel === 'telegram' &&
           peer(event.originatingTo) === source?.route.to && sameTelegramAccount(event.originatingAccountId, source?.route.accountId))) {
-      const result = await this.reply({ cleanedBody: text }, { ...referenceContext, sourceId: String(sourceId), signal: context.abortSignal,
+      const original = { ...referenceContext, sourceId: String(sourceId), signal: context.abortSignal,
         trigger: 'user', channel: input.OriginatingChannel ?? input.Surface ?? input.Provider,
         messageProvider: input.Provider, chatId: peer(input.ChatId ?? input.To), channelId: peer(input.OriginatingTo ?? input.To),
-        senderId: input.SenderId, channelContext: input.ChannelContext });
+        senderId: input.SenderId, channelContext: input.ChannelContext };
+      if (privateRead && this.validTurn(source, original, text) && this.reference.turn(sessionKey) === source.turn) {
+        const key = this.receiptKey(source);
+        if (this.store?.lookup(key)?.kind === 'telegram-skill-read-v1' ||
+            this.readTurns.get(sessionKey)?.source === source && this.readTurns.get(sessionKey).runId)
+          return {handled:true, queuedFinal:false, counts:{tool:0,block:0,final:0}};
+        // Let the host run its own authorized resolver exactly once. Starting
+        // a second resolver here queues a follow-up behind this same turn.
+        this.readTurns.set(sessionKey, {source, original});
+        if (this.readTurns.size > 500) this.readTurns.delete(this.readTurns.keys().next().value);
+        if (!source.exclusive) return undefined;
+      } else if (privateRead && !source.exclusive) return undefined;
+      const result = await this.reply({ cleanedBody: text }, original);
       if (!result) return undefined;
     }
     let confirmed = false;
@@ -136,18 +159,47 @@ export class TelegramReferenceReply {
     context.markIdle?.('message_completed');
     return { handled: true, queuedFinal: confirmed, counts: { tool: 0, block: 0, final: confirmed ? 1 : 0 } };
   }
+  bindRead(context, text) {
+    const {sessionKey, runId} = context;
+    const turn = this.readTurns.get(sessionKey);
+    if (!turn || !runId || !context.sessionId || !text || !this.store || turn.runId && turn.runId !== runId ||
+        !this.validTurn(turn.source, turn.original, text) || this.reference.turn(sessionKey) !== turn.source.turn ||
+        this.coordinator.skillTrialForSession(sessionKey) || this.reference.blocked(turn.original) ||
+        !readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text)) return;
+    Object.assign(turn, {runId, sessionId:context.sessionId});
+    return readDeliveryInstruction;
+  }
+  async finishRead(event, context) {
+    const {sessionKey, runId} = context;
+    const turn = this.readTurns.get(sessionKey);
+    if (!turn?.runId || turn.runId !== runId || event.runId && event.runId !== runId) return;
+    this.readTurns.delete(sessionKey);
+    const text = this.coordinator.currentUserMessageForSession(sessionKey);
+    const current = () => text && this.reference.turn(sessionKey) === turn.source.turn &&
+      !this.coordinator.skillTrialForSession(sessionKey) && !this.reference.blocked(turn.original) &&
+      this.validTurn(turn.source, turn.original, text);
+    if (!current() || turn.sessionId && context.sessionId && turn.sessionId !== context.sessionId) return;
+    const answer = finalReadText(event);
+    await this.reply({cleanedBody:text}, {...turn.original,
+      privateFinal:{text:answer || unavailableRead, current, sessionId:turn.sessionId}});
+    const saved = this.store.lookup(this.receiptKey(turn.source));
+    const confirmed = saved?.state === 'sent' && positive(saved.receipt);
+    this.api.logger.info?.('AgentBridge private read mode=message_tool_only final=' +
+      (answer ? 'text' : 'unconfirmed') + ' delivery=' + (confirmed ? 'confirmed' : 'unknown'));
+    return confirmed;
+  }
   receiptKey(source) { return 'reply:' + hash(JSON.stringify([source.sessionKey, source.botRouteRef, source.sourceId])); }
   async reply(event, context) {
     const sessionKey = context.sessionKey, text = event.cleanedBody;
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') ||
         typeof text !== 'string') return undefined;
     const source = this.sources.get(this.sourceKey(sessionKey, context.sourceId));
-    if (!source?.exclusive && !source?.pending && !source?.workLog) this.reference.lock(context);
+    if (!context.privateFinal && !source?.exclusive && !source?.pending && !source?.workLog) this.reference.lock(context);
     try {
       if (!this.store || !this.validTurn(source, context, text)) return handled;
       const sdk = await this.loadSessionSdk();
       const storePath = sdk.resolveStorePath(this.api.config.session?.store, { agentId: sessionKey.split(':')[1] });
-      context.sessionId = sdk.getSessionEntry({ sessionKey, agentId: sessionKey.split(':')[1], storePath, readConsistency: 'latest' })?.sessionId ?? null;
+      context.sessionId = context.privateFinal?.sessionId ?? sdk.getSessionEntry({ sessionKey, agentId: sessionKey.split(':')[1], storePath, readConsistency: 'latest' })?.sessionId ?? null;
       if (!this.validTurn(source, context, text) || !this.canSend(sdk, context)) return handled;
       const key = this.receiptKey(source);
       const original = this.store.lookup(key);
@@ -157,8 +209,12 @@ export class TelegramReferenceReply {
       }
       const current = () => this.validTurn(source, context, text) && this.canSend(sdk, context)
         && !this.reference.blocked(context) && !this.coordinator.skillTrialForSession(sessionKey);
-      let message, pending, workLog;
-      if (source.workLog) {
+      let message, pending, workLog, read;
+      if (context.privateFinal) {
+        read = context.privateFinal;
+        if (!read.current()) return handled;
+        message = read.text;
+      } else if (source.workLog) {
         if (!current()) return handled;
         try {
           workLog = await workLogReply({ source, text, client: this.reference.identity(sessionKey).client,
@@ -198,9 +254,8 @@ export class TelegramReferenceReply {
       let replyText = publicTimelineText(message);
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
       if (!replyText || !adapter?.sendPayload || !this.validTurn(source, context, text) || !this.canSend(sdk, context)) return handled;
-      // Fixed public text is bounded by referenceMessage (at most 8 short
-      // candidates). HTML is escaped before the SDK, never interpreted as a
-      // model-supplied presentation, URL or delivery target.
+      // Only escaped, bounded text reaches the SDK. Never accept the model's
+      // choice of presentation, buttons, delivery target or transport.
       let wireText = replyText.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
       if (wireText.length > 3500) return handled;
       let payload = { text: wireText };
@@ -219,6 +274,7 @@ export class TelegramReferenceReply {
           payload = { text: wireText };
         }
       }
+      if (read && !read.current()) return handled;
       if (workLog && !current()) return handled;
       if (!this.validTurn(source, context, text) || !this.canSend(sdk, context) ||
           pending?.current && !pending.current()) return handled;
@@ -229,6 +285,7 @@ export class TelegramReferenceReply {
         record.kind = 'telegram-work-log-recovery-v1';
         record.taskId = workLog.taskId ?? null;
       }
+      if (read) record.kind = 'telegram-skill-read-v1';
       if (pending) {
         this.store.update(key, value => {
           if (value?.state !== 'reading' || value.identityRef !== source.identityRef) throw Error('PENDING_QUERY_OWNER_CHANGED');
@@ -250,7 +307,7 @@ export class TelegramReferenceReply {
       try {
         const result = await this.coordinator.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
           cfg: singleAttemptConfig(this.api.config), ...source.route,
-          ...(source.exclusive || pending || workLog ? { replyToId: source.sourceId } : {}), text: wireText, payload,
+          ...(source.exclusive || pending || workLog || read ? { replyToId: source.sourceId } : {}), text: wireText, payload,
           formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
         }));
         if (this.store.lookup(key).state !== 'sent') await capture(result);

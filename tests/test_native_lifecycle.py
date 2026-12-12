@@ -64,7 +64,7 @@ def test_runtime_native_inspection_needs_every_hook_and_permission():
         acceptance.require_runtime_hooks(report)
 
 
-@pytest.mark.parametrize('version', ['0.4.135', '0.4.136', '0.4.137', '0.4.138', '0.4.139', '0.4.140', '0.4.141', '0.4.142', '0.4.143', '0.4.144', '0.4.145', '0.4.146', '0.4.147'])
+@pytest.mark.parametrize('version', ['0.4.135', '0.4.136', '0.4.137', '0.4.138', '0.4.139', '0.4.140', '0.4.141', '0.4.142', '0.4.143', '0.4.144', '0.4.145', '0.4.146', '0.4.147', '0.4.148'])
 def test_reference_reply_version_requires_original_source_dispatch_fallback_and_reset(version):
     required = acceptance.required_runtime_hooks(version)
     assert acceptance.REFERENCE_REPLY_HOOKS <= required
