@@ -248,6 +248,8 @@ async def recover(host):
                 host.commands.recover_queries(record)
                 directory = Path(host.worker_payload(record, None)["userDir"])
                 for run, task, phase in recovery_rows(directory, record["endpoint_id"]):
+                    if run in getattr(host, "input_monitors", {}):
+                        continue  # The original private worker still owns this wait.
                     existing = jobs.get(run)
                     if existing and not existing.done():
                         continue

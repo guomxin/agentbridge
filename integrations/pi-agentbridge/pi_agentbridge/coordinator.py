@@ -103,8 +103,12 @@ class Coordinator:
             request["mode"] = "durable_plan"
         if skill_pin:
             request["skillPin"] = skill_pin
+        if plan:
+            from nanobot_agentbridge.pending_input import work_log_plan
         if plan and record["endpoint_key"].startswith("telegram:"):
             outcome = await self._telegram_plan(request, record)
+        elif plan and work_log_plan(skill_pin):
+            outcome = await self._workspace_input(central, request)
         else:
             outcome = await self.invoke(request)
         if plan and admission_rejection(outcome, task_id=meta["io.agentbridge/task"]["taskId"], idempotency_key="pi:" + run):
@@ -141,6 +145,25 @@ class Coordinator:
             return await job
         finally:
             self.presentations.pop(run, None)
+            if run not in self.monitors and not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+
+    async def _workspace_input(self, central, request):
+        # The Workspace card lives on the original central task. Do not make
+        # completing the chat conditional on the user clicking its open action.
+        from nanobot_agentbridge.pending_input import before_completion
+
+        run = request["runId"]
+        job = asyncio.create_task(self.invoke(request))
+        try:
+            item = await before_completion(job, request, central.session, central.meta)
+            if item and not job.done():
+                self.monitors[run] = job
+                job.add_done_callback(lambda done: self._monitor_finished(run, done))
+                return "waiting"
+            return await job
+        finally:
             if run not in self.monitors and not job.done():
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)

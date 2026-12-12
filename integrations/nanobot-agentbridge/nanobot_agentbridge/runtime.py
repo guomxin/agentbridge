@@ -18,6 +18,7 @@ from .coordinated_tools import CoordinatorTool
 from .provider import CheckedProvider
 from .draft_tools import AUTHORING, DraftTool
 from .plans import PLAN,PlanTool
+from .plan_catalog import CATALOG, PlanDetails
 from .watch_tools import WATCH_MUTATIONS, WatchTool
 from .business_reads import BUSINESS_READS, CONTEXT_FREE_READS
 from .file_generation import DESCRIPTIONS, FILE_TOOLS, SEARCH, TaskFiles, parameters
@@ -153,6 +154,19 @@ class CentralReadTool(Tool):
         self.deliver_private = deliver_private
         self.trusted_origins = trusted_origins
         self.registry = registry
+        self.details = PlanDetails() if self.read_only else None
+
+    @property
+    def read_only(self):
+        # The SDK may batch these requests. All business tools, login, skill
+        # selection and plan admission remain exclusive barriers.
+        return (self.definition.name == CATALOG
+                and getattr(getattr(self.definition, "annotations", None), "readOnlyHint", None) is True)
+
+    @property
+    def concurrency_safe(self):
+        skill = self.registry.skill_run
+        return bool(self.read_only and skill and skill.binding and not skill.pending)
 
     @property
     def name(self) -> str:
@@ -238,6 +252,10 @@ class CentralReadTool(Tool):
                     self.definition.name, kwargs, session=self.session, business_context=self.registry.business_context,
                     skill=skill, binding=self.binding)
                 return json.dumps(public, ensure_ascii=False)
+            if self.details and self.details.eligible(skill, kwargs):
+                result = await self.details.read(skill, kwargs)
+                # Catalog lookup cannot initiate any private delivery.
+                return await project_result(result, self.binding, None, self.trusted_origins)
             if skill is not None and (skill.selection or self.definition.name == "agentbridge_skill_get"):
                 result = await skill.call(self.definition.name, kwargs)
             elif self.registry.business_context and self.definition.name in BUSINESS_READS - CONTEXT_FREE_READS:
@@ -282,6 +300,11 @@ class CentralTools(ToolRegistry):
         self.business_context = business_context
         self.read_task = read_task
         self.task_files = task_files
+
+    def prepare_call(self, name, params):
+        if getattr(self.read_task, "input_monitor", None):
+            return None, params, ToolResult.error("原任务等待本人填写，本轮不再调用工具。")
+        return super().prepare_call(name, params)
 
     def get_definitions(self):
         definitions=super().get_definitions()
@@ -409,6 +432,7 @@ async def run_readonly(
     provider = CheckedProvider(config)
     provider.skill_context = instructions
     provider.turn_material = skill_run.turn_material if skill_run else None
+    provider.read_task = read_task
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(

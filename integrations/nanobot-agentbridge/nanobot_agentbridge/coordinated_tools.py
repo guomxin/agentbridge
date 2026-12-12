@@ -6,6 +6,8 @@ from pathlib import Path
 
 from nanobot.agent.tools.base import Tool
 
+from .pending_input import before_completion, input_proof, PENDING_TEXT, work_log_plan
+
 
 PROTECTED_ARGUMENTS = frozenset({"idempotency_key","authorization_id","input_submission_id","approved","decision"})
 
@@ -85,26 +87,20 @@ async def run_governed(request, context, tool_name, arguments, skill_pin, *, pla
         payload.update(task=meta["io.agentbridge/task"], tool=tool_name, arguments=arguments)
         if plan:
             payload["mode"] = "durable_plan"
-        proc = await asyncio.create_subprocess_exec(
-            request["coordinatorProgram"],
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            cwd=Path(request["userDir"]),
-            limit=8192,
-        )
-        try:
-            async with asyncio.timeout(244):
-                data, _ = await proc.communicate(json.dumps(payload).encode())
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
-        outcome = (
-            json.loads(data).get("outcome")
-            if proc.returncode == 0 and len(data) <= 4096
-            else "unknown"
-        )
+        if plan and work_log_plan(skill_pin) and request.get("privateInputHandoff"):
+            job = asyncio.create_task(_invoke(request, payload))
+            try:
+                item = await before_completion(job, payload, context.session, context.host_meta)
+                if item and not job.done():
+                    context.input_monitor = (job, input_proof(payload, item))
+                    return PENDING_TEXT
+                outcome = await job
+            finally:
+                if not getattr(context, "input_monitor", None) and not job.done():
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+        else:
+            outcome = await _invoke(request, payload)
         if isinstance(outcome, dict):
             return outcome if plan else "本次业务结果有待核对，请在原任务中查看。"
         if plan and outcome == "no_effect":
@@ -118,3 +114,26 @@ async def run_governed(request, context, tool_name, arguments, skill_pin, *, pla
         }.get(outcome, "本次业务结果有待核对，请在原任务中查看。")
     except Exception:
         return "本次业务结果有待核对，请在原任务中查看。"
+
+
+async def _invoke(request, payload):
+    proc = await asyncio.create_subprocess_exec(
+        request["coordinatorProgram"],
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd=Path(request["userDir"]),
+        limit=8192,
+    )
+    try:
+        async with asyncio.timeout(244):
+            data, _ = await proc.communicate(json.dumps(payload).encode())
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+    return (
+        json.loads(data).get("outcome")
+        if proc.returncode == 0 and len(data) <= 4096
+        else "unknown"
+    )
