@@ -146,13 +146,12 @@ def test_rotation_subject_pairing_generation_and_long_poll_are_isolated(control)
     asyncio.run(check())
 
 
-def test_each_pi_delivery_rechecks_current_subject_and_exact_pairing_generation(control, channel_grant):
-    from starlette.exceptions import HTTPException
-    from pi_agentbridge.channel_delivery import Delivery
+@pytest.fixture
+def paired_host(control, tmp_path):
     from pi_agentbridge.server import binding_key
     from pi_agentbridge.telegram_routes import PiTelegramRoutes
 
-    sessions, counts, owners, binding = control
+    sessions, _, _, binding = control
     web = {**binding("first", "A"), "endpoint_key": "workspace:pi-test:first"}
     sessions.spec.update(requiredLevel="L3", coordinatorProgram="/unused-in-this-test",
                          trustedCardOrigins=["https://isolated.invalid"],
@@ -160,6 +159,18 @@ def test_each_pi_delivery_rechecks_current_subject_and_exact_pairing_generation(
     host = SimpleNamespace(spec=sessions.spec, instance="pi-test", bindings={binding_key(web): web},
                            control_sessions=sessions, coordinator=True, commands=None, cards=SimpleNamespace(origins=[]))
     host.telegram = PiTelegramRoutes(host)
+    host.worker_payload = lambda record, _: {"endpoint": record["endpoint_id"],
+        "endpointKey": record["endpoint_key"], "userDir": str(tmp_path)}
+    return host
+
+
+def test_each_pi_delivery_rechecks_current_subject_and_exact_pairing_generation(control, channel_grant, paired_host):
+    from starlette.exceptions import HTTPException
+    from pi_agentbridge.channel_delivery import Delivery
+    from pi_agentbridge.server import binding_key
+
+    sessions, counts, owners, _ = control
+    host = paired_host
 
     async def run():
         try:
@@ -187,5 +198,52 @@ def test_each_pi_delivery_rechecks_current_subject_and_exact_pairing_generation(
                     pytest.fail("Revoked token was accepted")
         finally:
             await sessions.close()
+
+    asyncio.run(run())
+
+
+def test_pi_result_issue_uses_a_separate_session_while_legacy_image_claim_blocks(paired_host, channel_grant, tmp_path):
+    from nanobot_agentbridge.workspace_query_delivery import record_claim
+    from pi_agentbridge.channel_delivery import dispatch
+    from pi_agentbridge.server import binding_key
+
+    host = paired_host
+    entered, release = asyncio.Event(), asyncio.Event()
+    task, delivery = str(uuid4()), str(uuid4())
+
+    def install(api):
+        @api.tool()
+        async def agentbridge_host_telegram_workspace_media(action: str, endpoint_key: str, pairing_ref: str) -> dict[str, Any]:
+            assert action == "claim" and pairing_ref == channel_grant["generation"]
+            entered.set()
+            await release.wait()
+            return {"available": False}
+
+        @api.tool()
+        def agentbridge_host_workspace_result_view(agent_host: str, action: str, endpoint_key: str, pairing_ref: str,
+                                                   delivery_id: str, attempt_count: int) -> dict[str, Any]:
+            assert action == "issue" and agent_host == "pi" and delivery_id == delivery and attempt_count == 1
+            return {"available": True, "leaseExpiresAt": "2099-01-01T00:00:00+00:00", "publicText": "已查到 3 项 OA 待办。"}
+
+    channel_grant["install"] = install
+
+    async def run():
+        try:
+            route = await host.telegram.action("telegram-route", {"botId": "8801", "senderId": "501"})
+            record = await host.telegram.delivery_hint(binding_key(route["binding"]))
+            pairing = channel_grant["generation"]
+            record_claim(tmp_path / "coordinated-runs.sqlite3", record["endpoint_id"], delivery, 1, task, pairing)
+            probe = asyncio.create_task(dispatch(host, record, "telegram-workspace-media", {"action": "claim"}))
+            try:
+                async with asyncio.timeout(3):
+                    await entered.wait()
+                    issued = await dispatch(host, record, "telegram-workspace-result-view", {"action": "issue",
+                        "deliveryId": delivery, "attempt": 1, "sourceTaskId": task, "pairingRef": pairing})
+                assert issued["available"] and not probe.done()
+            finally:
+                release.set()
+                assert await probe == {"available": False}
+        finally:
+            await host.control_sessions.close()
 
     asyncio.run(run())

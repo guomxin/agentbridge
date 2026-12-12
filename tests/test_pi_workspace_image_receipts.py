@@ -51,7 +51,7 @@ def receipt_host(pi, paired, tmp_path, monkeypatch):
 
         async def call_in_lane(name, args, **kwargs):
             assert lane == {
-                'claim': 'delivery-issue-card',
+                'claim': 'workspace-image-claim',
                 'read': 'delivery-issue-card',
                 'begin': 'delivery-permit',
             }[args['action']]

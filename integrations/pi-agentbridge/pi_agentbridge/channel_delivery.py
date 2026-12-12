@@ -97,8 +97,11 @@ async def dispatch(host, record, action, body):
     if action == "telegram-artifact-file":
         delivery.lane = "delivery-issue-card" if body.get("withBody") is True else "delivery-permit"
     elif action == "telegram-workspace-media":
-        delivery.lane = ("delivery-issue-card" if body.get("action") in {"claim", "read"}
-                         else "delivery-receipt" if body.get("action") == "ack" else "delivery-permit")
+        delivery.lane = {
+            "claim": "workspace-image-claim",
+            "read": "delivery-issue-card",
+            "ack": "delivery-receipt",
+        }.get(body.get("action"), "delivery-permit")
     try:
         if action in {"telegram-workspace-result-view", "telegram-workspace-media-v2"} and "pairingRef" in body and body.get("action") != "ack":
             from nanobot_agentbridge.workspace_query_delivery import delivery_lane
