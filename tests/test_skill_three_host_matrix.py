@@ -176,3 +176,61 @@ def test_matrix_rejects_cross_run_reuse_and_requires_review(tmp_path, monkeypatc
         matrix.pending_cases(args)
     monkeypatch.setattr(matrix, "source_signature", lambda: {"commit": "a" * 40})
     assert matrix.summarize(tmp_path, matrix.EXPANDED, "expanded")["counts"] == {"not_run": 179, "invalid": 1}
+
+
+def test_private_production_ledger_is_append_only_and_linked_to_verified_fill(tmp_path):
+    from tests.support import skill_three_host_production as prod
+
+    params = {"username": "synthetic-owner", "member_id": "17", "fill_date": "2026-11-23"}
+    sheet = matrix.production_questions(params)
+    hosts = {host: {"version": "1.2.3", "model": "fixture/test"} for host in matrix.HOSTS}
+    ledger = tmp_path / "production.sqlite"
+    prod.freeze(ledger, sheet, "a" * 40, hosts)
+    empty = prod.report(ledger)
+    assert empty["counts"] == {"not_run": 180}
+    assert not any(item in json.dumps(empty, ensure_ascii=False) for item in ("synthetic-owner", "泰华日志库"))
+    blank = {(r["host"], r["channel"], r["case"]): r for r in empty["rows"]}
+
+    def observed(name, channel="telegram"):
+        row = dict(blank["pi", channel, name])
+        del row["status"]
+        row.update(evidenceSha256=matrix.digest([channel, name]), elapsedSeconds=1.5,
+                   taskSha256="1" * 64, interactionSha256="2" * 64,
+                   checks=dict.fromkeys(prod.CHECKS, True), counts=dict.fromkeys(prod.COUNTERS, 0))
+        row["counts"]["fieldsCreated"] = int(name == "fill")
+        return row
+
+    fill = observed("fill")
+    retry = observed("repeat-fill")
+    with pytest.raises(ValueError, match="original fill"):
+        prod.record(ledger, retry)
+    with pytest.raises(ValueError, match="frozen"):
+        prod.record(ledger, {**fill, "host": "nanobot"})
+    with pytest.raises(ValueError, match="frozen"):
+        prod.record(ledger, {**fill, "promptSha256": "b" * 64})
+    assert prod.record(ledger, fill) == "passed"
+    with pytest.raises(ValueError, match="already recorded"):
+        prod.record(ledger, fill)
+    with pytest.raises(ValueError, match="already recorded"):
+        prod.record(ledger, {**retry, "evidenceSha256": fill["evidenceSha256"]})
+    with pytest.raises(ValueError, match="original task"):
+        prod.record(ledger, {**retry, "interactionSha256": "0" * 64})
+    with pytest.raises(ValueError, match="original fill"):
+        prod.record(ledger, observed("find-original", channel="workspace"))
+    assert prod.record(ledger, retry) == "passed"
+    unauthorized = observed("scope-day")
+    unauthorized["counts"]["authorizations"] = 1
+    assert prod.record(ledger, unauthorized) == "failed"
+    partial = observed("weekly")
+    partial["checks"]["scope"] = None
+    assert prod.record(ledger, partial) == "unverified"
+    blocked = dict(blank["pi", "workspace", "find-original"])
+    del blocked["status"]
+    blocked.update(blocked="original_unverified", evidenceSha256="f" * 64)
+    assert prod.record(ledger, blocked) == "blocked"
+    with pytest.raises(ValueError, match="another campaign"):
+        prod.freeze(ledger, sheet, "b" * 40, hosts)
+    report = prod.report(ledger)
+    assert report["counts"] == {"not_run": 175, "passed": 2, "failed": 1, "unverified": 1, "blocked": 1}
+    assert len(report["lanes"]) == 6 and len(report["comparison"]) == 30
+    assert all(len(c["outcomes"]) == 6 for c in report["comparison"])
