@@ -8111,3 +8111,75 @@ test('private Telegram skill routing excludes transport metadata and verifies ca
   assert.equal(queries[1],undefined);
   coordinator.stopAll();
 });
+
+test("preload isolates current user content inside consecutive assembled Telegram prompts", async () => {
+  const sessionKey = "agent:main:telegram:direct:1234";
+  const seen = [];
+  const args = {skill_id:"oa-pending",profile:"single",expected_version:"1.0.0"};
+  const client = {async callTool(name, payload) {
+    seen.push([name, payload.selection_request]);
+    if (name === "agentbridge_skill_catalog") {
+      const yes = payload.selection_request === "核对这项申请";
+      return {
+        items:[{id:args.skill_id,assigned:true,version:"1.0.0",profiles:{single:{available:true}}}],
+        routing:{schema:"agentbridge.skill-routing.v1",kind:yes?"ordinary":"direct",context:"本轮直查",
+          ...(yes ? {preload:args,pending_check:args} : {})},
+      };
+    }
+    assert.equal(name,"agentbridge_skill_get");
+    return {status:"succeeded",skill_id:args.skill_id,profile:args.profile,version:"1.0.0",binding_id:"bound-a",
+      execution:{effects:["read","controlled_write"],capabilities:["oa.workflow.pending.list"]},
+      loaded_resources:["SKILL.md"],optional_resources:[],content:"当前受限方法"};
+  }};
+  const identityRouter={enabled:true, resolveToolContext:()=>({bound:true,binding:{key:"tg-1"},client}),
+    planningPolicyForBinding:()=>({skillProtocol:"agentbridge.skills.v1",modelContext:"policy"}),removeSession(){}};
+  const harness=fakeApi({autoPoll:false,syncTimeline:false});
+  const coordinator=registerAgentBridgeInteractions(harness.api,{identityRouter});
+  const wrapped = msg => "OpenClaw assembled context for this turn:\n<conversation_context>\n历史核对这项申请" +
+    "\n</conversation_context>\n\nCurrent user request:\nConversation info (untrusted metadata):\n\x60\x60\x60json\n{}\n\x60\x60\x60\n\n" + msg;
+  for (const [runId,msg] of [["r1","核对这项申请"],["r2","查询一条标题"]]) {
+    const ctx={sessionKey,runId};
+    coordinator.recordUserMessage({content:msg},ctx);
+    const result=await harness.hooks.before_prompt_build({prompt:wrapped(msg)},ctx);
+    assert.equal(result.prependContext.includes("当前受限方法"),runId==="r1");
+    assert.ok(!result.prependSystemContext.includes("当前受限方法"));
+    await harness.hooks.agent_end({success:true},ctx);
+  }
+  assert.deepEqual(seen,[["agentbridge_skill_catalog","核对这项申请"],["agentbridge_skill_get",undefined],
+    ["agentbridge_skill_catalog","查询一条标题"]]);
+  coordinator.stopAll();
+});
+
+test("Telegram rewrites only the original target and exact run when delivery puts the run ID in context", async () => {
+  const {rememberSkillBinding,captureWorkLogDraft}=await import("../lib/business-skills.js");
+  const sessionKey="agent:main:telegram:direct:1234";
+  const context={channelId:"telegram",conversationId:"1234",accountId:"default",sessionKey,runId:"own-run"};
+  const identity={bound:true,binding:{key:"tg",channel:"telegram",senderId:"1234"},client:{}};
+  const identityRouter={enabled:true,resolveToolContext:()=>identity,removeSession(){}};
+  const harness=fakeApi({autoPoll:false,syncTimeline:false});
+  const coordinator=registerAgentBridgeInteractions(harness.api,{identityRouter});
+  rememberSkillBinding(identityRouter,context,identity,{status:"succeeded",binding_id:"b",
+    skill_id:"oa-work-log",profile:"preview"});
+  const plan={planId:"plan",taskId:"task",state:"running"};
+  const capture=(task,fields)=>captureWorkLogDraft(identityRouter,context,identity,task,
+    {structuredContent:{plan:{...plan,...fields}}});
+  const end={state:"succeeded",resultProjection:{schemaVersion:"agentbridge.plan-result-projection.v1",
+    visibility:"user_private",kind:"private_draft",result:{draft:"合成草稿"}}};
+  const send=(event={},ctx={})=>harness.hooks.reply_payload_sending(
+    {kind:"final",channel:"telegram",sessionKey,payload:{text:"额外说明 合成草稿"},...event},
+    {...context,...ctx});
+  capture(null,end);
+  assert.equal(send(),undefined);
+  capture("task",{});
+  capture(null,{...end,planId:"other"});
+  assert.equal(send(),undefined);
+  capture(null,end);
+  await harness.hooks.agent_end({success:true},context);
+  assert.equal(send({runId:"other"}),undefined);
+  assert.equal(send({}, {conversationId:"5678"}),undefined);
+  assert.equal(send({}, {accountId:"elsewhere"}),undefined);
+  assert.equal(send({}, {runId:undefined}),undefined);
+  assert.deepEqual(send({kind:"block"}),{cancel:true});
+  assert.equal(send().payload.text,"合成草稿");
+  coordinator.stopAll();
+});
