@@ -188,6 +188,26 @@ def test_pending_precheck_distinguishes_handling_intent_from_simple_reads():
         assert f'"profile": "{profile}"' in response.splitlines()[0]
         assert "禁止生成审批卡" in response
     assert "办理意图" not in hint("只查目前的待办，不办理。")
+    assert "办理意图" not in hint("请审批待办，先核对标题，再生成审批卡，不提交。")
     assert "oa_workflow_history_query" in hint("只列 OA 已发的标题。")
     target["profiles"]["batch"]["available"] = False
     assert "办理意图" not in hint("请逐项办理待办，先核对标题。")
+
+
+def test_python_pending_precheck_requires_bound_mode_and_excludes_approval(monkeypatch):
+    from agentbridge.core.skill_selection import runtime_selection
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/nanobot-agentbridge"))
+    from nanobot_agentbridge.skill_context import skill_context
+    from nanobot_agentbridge.skill_scope import SkillRun
+    message = "我打算办理全部 OA 待办，先只查标题。"
+    catalog = {"items": [{**skill("oa-pending", "待办办理"), "profiles":{"batch":{"available":True}}}]}
+    catalog["routing"] = runtime_selection(catalog, message, {"status":"ordinary"})
+    session = AsyncMock()
+    session.call_tool.return_value = SimpleNamespace(isError=False, structuredContent=catalog)
+    run = SkillRun(session, AsyncMock())
+    asyncio.run(skill_context(session, prompt=message, skill_run=run))
+    assert run.exclusive_id == "oa-pending" and run.exclusive_profile == "batch"
+    assert run.permits("agentbridge_skill_get") and not run.permits("oa_workflow_pending_list")
+    run.binding = "sample"
+    assert run.permits("oa_workflow_pending_list")
+    assert not run.permits("agentbridge_task_plan_prepare")

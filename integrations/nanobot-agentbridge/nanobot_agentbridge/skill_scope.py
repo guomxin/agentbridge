@@ -110,6 +110,7 @@ class SkillRun:
         self.optional_resources = set()
         self.load_unknown = False
         self.work_log_receipt = None
+        self.pending_check = False
         self.exclusive_id = None
         self.exclusive_version = None
         self.exclusive_stop = None
@@ -154,6 +155,8 @@ class SkillRun:
         }
 
     def permits(self, name):
+        if self.pending_check and name not in {"agentbridge_skill_get", "agentbridge_skill_catalog", "oa_workflow_pending_list"}:
+            return False
         if self.without_skills and name.startswith("agentbridge_skill_"):
             return False
         if self.exclusive_stop:

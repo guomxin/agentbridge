@@ -157,7 +157,9 @@ def _preliminary_pending(text, items):
     """Positive handling intent followed by an explicit read-only first stage."""
     first = re.split(r"[。!?，,;]", text.strip(), maxsplit=1)[0]
     if not (re.match(r"^(?:请|我想|我打算|我要|我准备|请帮我|帮我)(?:批量|逐项|逐一|分别)?(?:办理|审批|处理)", first)
-            and "待办" in first and re.search(r"先(?:只|仅)?(?:查|看|核对|确认)", text)):
+            and "待办" in first and re.search(r"先(?:只|仅)?(?:查|看|核对|确认)", text)
+            and re.search(r"先(?:只|仅)|不(?:生成|出示|办理|提交|审批)|到此为止", text)
+            and not re.search(r"(?:后|再|然后|接着|就)(?:帮我)?(?:生成|出示|办理|提交|审批)", text)):
         return None
     profile = "batch" if re.search(r"逐项|批量|所有|全部|多份|逐一|分别", first) else "single"
     for item in items:
@@ -227,4 +229,5 @@ def runtime_selection(catalog, query, decision):
     if more or omitted_profiles:
         rules += "本轮只列候选，未匹配或缺少模式时先用 agentbridge_skill_catalog 空参数查完整目录，不能据此判定助手不存在。"
     return {"schema": _RUNTIME, "kind": status, "has_more": more, "total": len(items),
+            **({"pending_check": arguments} if preliminary else {}),
             "context": rules + "\n[" + ",".join(lines) + "]"}

@@ -78,4 +78,18 @@ async def skill_context(session, host_meta=None, *, request=None, skill_run=None
         route = runtime_selection(catalog, query, decision if request else {"status": "ordinary"})
     if route["kind"] in {"direct", "disabled"} and skill_run is not None:
         skill_run.without_skills = True
+    precheck = route.get("pending_check")
+    if precheck and route["kind"] == "ordinary" and skill_run is not None:
+        if not isinstance(precheck, dict) or not any(
+                row.get("id") == precheck.get("skill_id") == "oa-pending"
+                and row.get("version") == precheck.get("expected_version")
+                and precheck.get("profile") in ("single", "batch")
+                and row.get("profiles", {}).get(precheck["profile"], {}).get("available")
+                for row in catalog["items"]):
+            skill_run.exclusive_stop = UNCONFIRMED
+            return ""
+        skill_run.exclusive_id = precheck["skill_id"]
+        skill_run.exclusive_version = precheck["expected_version"]
+        skill_run.exclusive_profile = precheck["profile"]
+        skill_run.pending_check = True
     return route["context"]

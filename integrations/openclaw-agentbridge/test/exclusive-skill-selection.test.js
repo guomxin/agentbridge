@@ -84,3 +84,19 @@ test("ranked cache entries are isolated by prompt and never satisfy a scoped sel
   assert.ok([...router.catalogCache.keys()].every(key=>!key.includes("材料")));
   assert.match((await exactCatalog(identity,"只使用技能 ID：weekly@1.0.0，整理")).stop,/未能核实/);
 });
+
+test("a pending precheck must load its declared mode and cannot prepare or submit", async () => {
+  const router = {config:{}};
+  const check = {skill_id:"oa-pending", profile:"batch", expected_version:"1.5.1"};
+  const identity = {...account, client: {callTool: async () => ({
+    items:[{id:check.skill_id, version:check.expected_version, profiles:{batch:{available:true}}}],
+    routing:{schema:"agentbridge.skill-routing.v1", kind:"ordinary", pending_check:check, context:"先核对"}
+  })}};
+  await businessSkillContext(identity, "我想办理所有待办，先只核对标题。", {router, context});
+  const guard = (name, args={}) => boundSkillToolGuard(router, context, identity, name, args);
+  assert.equal(guard("agentbridge_skill_get", check), null);
+  assert.equal(guard("oa_workflow_pending_list").error.code, "SKILL_EXCLUSIVE_SELECTION");
+  assert.equal(guard("agentbridge_skill_get", {...check, profile:"single"}).error.code, "SKILL_EXCLUSIVE_SELECTION");
+  assert.equal(guard("agentbridge_task_plan_prepare").error.code, "SKILL_PRECHECK_READ_ONLY");
+  releaseSkillRun(router, context);
+});

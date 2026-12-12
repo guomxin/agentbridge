@@ -296,15 +296,26 @@ def scenario(service, owner, *, weekly=None, expanded=False):
         optional.append({k: item[k] for k in ("path", "binding_id", "version")})
         return item
 
+    from agentbridge.core import skill_selection
+    observer = Observer(service, owner, weekly, select, queries, optional)
+    real_route = skill_selection.runtime_selection
+
+    def observe_route(catalog, query, decision):
+        response = real_route(catalog, query, decision)
+        observer.routes.append({"kind": response["kind"], "exact_prompt": query == observer.prompt,
+                                "pending_check": bool(response.get("pending_check"))})
+        return response
+
     with ExitStack() as stack:
         for obj, key, value in [
+            (skill_selection, "runtime_selection", observe_route),
             (IndependentDatabase, "_execute", execute_db),
             (service.adapter, "invoke_capability", read),
             (service.oa_history_query_service, "read_page", page),
             (service.skill_authoring.workbench, "resource", resource),
         ]:
             stack.enter_context(patch.object(obj, key, value))
-        yield Observer(service, owner, weekly, select, queries, optional)
+        yield observer
 
 
 class Observer:
@@ -317,8 +328,10 @@ class Observer:
         )
         self.queries, self.optional = queries, optional
         self.original = None
+        self.routes, self.prompt = [], None
 
     def start(self, case):
+        self.routes, self.prompt = [], case.get("prompt")
         self.select(case)
         self.started = time.monotonic()
         self.start_query, self.start_optional = len(self.queries), len(self.optional)
@@ -604,6 +617,7 @@ class Observer:
             "elapsedSeconds": round(time.monotonic() - self.started, 3),
             "answer": answer,
             "checks": checks,
+            "routes": self.routes,
             "loaded": loads,
             "operations": ops,
             "optional": resources,

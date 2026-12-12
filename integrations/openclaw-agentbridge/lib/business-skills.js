@@ -245,6 +245,9 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
   if (selection?.status === "disabled" && toolName.startsWith("agentbridge_skill_")) {
     return { status: "rejected", error: { code: "SKILL_DISABLED_FOR_TURN", message: "本轮不使用业务助手。" } };
   }
+  if (selection?.precheck && !["agentbridge_skill_catalog", "agentbridge_skill_get", "oa_workflow_pending_list"].includes(toolName)) {
+    return { status: "rejected", error: { code: "SKILL_PRECHECK_READ_ONLY", message: "本轮仅核对待办，不生成审批卡或提交。" } };
+  }
   if (selection && selection.status !== "disabled") {
     const mismatch = toolName === "agentbridge_skill_get"
       ? params?.skill_id !== selection.id || params?.expected_version !== selection.version
@@ -252,7 +255,8 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
         || selection.source_id && params?.source_id !== selection.source_id
       : !runState(router).bindings.get(key)?.bindingId && toolName !== "agentbridge_skill_catalog";
     if (selection.stop || mismatch) return { status: "rejected", error: { code: "SKILL_EXCLUSIVE_SELECTION",
-      message: selection.stop || "本轮只能先加载用户点名的助手及其指定版本、模式和来源。" } };
+      message: selection.stop || (selection.precheck ? "请先按本轮目录加载待办办理助手，再只读核对匹配项。"
+        : "本轮只能先加载用户点名的助手及其指定版本、模式和来源。") } };
   }
   const enforceScope = router.config?.boundSkillToolGuard === true || (proxy && selection?.status === "selected");
   if (!enforceScope && !proxy) return null;
@@ -295,7 +299,11 @@ export async function businessSkillContext(identity, prompt = "", options = {}) 
   const resolved = requested ? await exactCatalog(identity, requested) : null;
   const catalog = resolved ? resolved.catalog : await skillCatalog(identity, { ...options, query: queryText(prompt) });
   const route = catalog?.routing?.schema === ROUTING_SCHEMA ? catalog.routing : null;
-  if (resolved?.selection || resolved?.stop || route?.kind === "direct") {
+  const check = route?.kind === "ordinary" && route.pending_check;
+  if (check && !catalog.items?.some(item => item.id === "oa-pending" && item.id === check.skill_id
+      && item.version === check.expected_version && ["single", "batch"].includes(check.profile)
+      && item.profiles?.[check.profile]?.available)) return UNCONFIRMED_SELECTION;
+  if (resolved?.selection || resolved?.stop || route?.kind === "direct" || check) {
     const key = skillRunKey(options.context || {}, identity, options.router);
     if (!key || !options.router) return UNCONFIRMED_SELECTION;
     const runs = runState(options.router).exclusive ??= new Map();
@@ -303,7 +311,9 @@ export async function businessSkillContext(identity, prompt = "", options = {}) 
       releaseSkillRun(options.router, options.context);
       return UNCONFIRMED_SELECTION;
     }
-    const restriction = resolved?.selection || (resolved?.stop ? { stop: resolved.stop } : { status: "disabled" });
+    const restriction = resolved?.selection || (resolved?.stop ? { stop: resolved.stop }
+      : check ? {status:"selected", id:check.skill_id, version:check.expected_version, profile:check.profile, precheck:true}
+      : { status: "disabled" });
     if (!runs.has(key)) runs.set(key, restriction);
     if (resolved?.stop) return resolved.stop;
     if (restriction.status === "disabled") return route?.context || UNCONFIRMED_SELECTION;
