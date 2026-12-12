@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import time
+from weakref import WeakValueDictionary
 from typing import Any, Callable
 
 from .private_files import private_text
@@ -63,7 +64,9 @@ class McpSessionPool:
         self.max_entries = max(int(max_entries), 1)
         self._session_factory = session_factory
         self._clock = clock or time.monotonic
-        self._locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+        # A waiter holds a strong reference even between notify and acquiring
+        # the lock. Removing such a lock during eviction would split one lane.
+        self._locks = WeakValueDictionary()
         self._entries: dict[tuple[Any, ...], _PooledSession] = {}
 
     def _slot_key(self, request: dict[str, Any], lane: str) -> tuple[Any, ...]:
@@ -140,7 +143,9 @@ class McpSessionPool:
             if key == current_key:
                 continue
             lock = self._locks.get(key)
-            if lock is not None and lock.locked():
+            # Another checkout can replace this entry while a previous close
+            # yields. Never evict that replacement using the old timestamps.
+            if self._entries.get(key) is not entry or lock is not None and lock.locked():
                 continue
             if (
                 entry.task.done()
@@ -150,9 +155,7 @@ class McpSessionPool:
                 popped = self._entries.pop(key, None)
                 if popped is not None:
                     await popped.close()
-                if lock is not None and not lock.locked():
-                    self._locks.pop(key, None)
-        while len(self._entries) >= self.max_entries:
+        while current_key not in self._entries and len(self._entries) >= self.max_entries:
             candidates = [
                 (entry.last_used, key)
                 for key, entry in self._entries.items()
@@ -164,26 +167,29 @@ class McpSessionPool:
             popped = self._entries.pop(oldest_key, None)
             if popped is not None:
                 await popped.close()
-            lock = self._locks.get(oldest_key)
-            if lock is not None and not lock.locked():
-                self._locks.pop(oldest_key, None)
 
     @asynccontextmanager
     async def session(self, request: dict[str, Any], *, lane: str = "control"):
-        token_hash = self._token_hash(request)
         key = self._slot_key(request, lane)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             now = self._clock()
             await self._evict_expired_idle(key, now)
+            token_hash = self._token_hash(request)
             entry = self._entries.get(key)
-            if entry is not None and not self._is_fresh(entry, token_hash, now):
+            if entry is not None and not self._is_fresh(entry, token_hash, self._clock()):
                 self._entries.pop(key, None)
                 await entry.close()
                 entry = None
             if entry is None:
                 entry = await self._open(request, token_hash)
                 self._entries[key] = entry
+            # A credential rotation can race both handshakes and waiting for
+            # the per-lane lock. Never hand the previous client to the caller.
+            if entry.token_hash != self._token_hash(request) or entry.task.done():
+                self._entries.pop(key, None)
+                await entry.close()
+                raise PermissionError("MCP binding changed before checkout")
             request["controlledPrepares"] = dict(entry.controlled_prepares)
             try:
                 yield entry.session, dict(entry.meta), entry.level

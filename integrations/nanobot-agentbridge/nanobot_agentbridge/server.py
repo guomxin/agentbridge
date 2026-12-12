@@ -238,6 +238,9 @@ class Host:
                     process.stdin.close()
                     async for line in process.stdout:
                         event = json.loads(line)
+                        if event.get("kind") == "failed" and final is None:
+                            from .turn_transport import WorkerFailure
+                            raise WorkerFailure(event.get("category"), event.get("stage"))
                         if event.get("kind") == "pending_input" and final is None and payload["privateInputHandoff"]:
                             item = await asyncio.to_thread(original_input, payload)
                             if not item or event.get("proof") != input_proof(payload, item):

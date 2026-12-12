@@ -110,9 +110,13 @@ class RunCoordinator:
         except asyncio.CancelledError:
             self._finish(run_id, "unknown")
             raise
-        except Exception:
-            # SDK/provider exceptions can contain tool payloads. Record only the safe outcome.
+        except Exception as exc:
+            from .turn_transport import WorkerFailure, category
+            import logging
             self._finish(run_id, "unknown")
+            logging.getLogger(__name__).warning("NanoBot result unknown run=%s stage=%s category=%s",
+                run_id, exc.stage if isinstance(exc, WorkerFailure) else "host",
+                exc.category if isinstance(exc, WorkerFailure) else category(exc))
         else:
             self._finish(run_id, "completed", answer)
 

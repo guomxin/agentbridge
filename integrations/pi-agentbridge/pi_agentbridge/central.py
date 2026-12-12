@@ -220,7 +220,8 @@ def declared_profile(spec):
 async def registered_session(spec, token):
     tls = ssl.create_default_context(cafile=spec.get("caFile"))
     def client_factory(headers=None, timeout=None, auth=None):
-        return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, verify=tls,
+        from nanobot_agentbridge.turn_transport import transport
+        return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, transport=transport(tls),
                                  follow_redirects=False, trust_env=False)
     instance = spec["instanceId"]
     context = {"version": "1", "agentHost": "pi", "hostInstanceId": instance, "hostVersion": VERSION}
@@ -230,6 +231,8 @@ async def registered_session(spec, token):
                                      httpx_client_factory=client_factory) as (read, write, _):
         async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as session:
             await session.initialize()
+            from nanobot_agentbridge.turn_transport import TracedSession
+            session = TracedSession(session, "Pi")
             registered = await session.call_tool("agentbridge_host_register", {}, meta={**meta, "io.agentbridge/host-profile": profile})
             if registered.isError:
                 raise PermissionError("Pi registration failed")

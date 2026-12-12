@@ -286,3 +286,23 @@ test("parses Streamable HTTP SSE data responses", () => {
   );
   assert.deepEqual(parsed.result, { ok: true });
 });
+
+test("catalog retries one refused connection but never ambiguous outcomes or task calls", async () => {
+  for (const [name, failure, count] of [
+    ["agentbridge_skill_catalog","ECONNREFUSED",2], ["agentbridge_task_plan_catalog","EAI_AGAIN",2],
+    ["agentbridge_skill_catalog","ECONNRESET",1], ["agentbridge_skill_catalog","http",1],
+    ["agentbridge_skill_get","ECONNREFUSED",1], ["agentbridge_host_task_finish","EAI_AGAIN",1],
+    ["oa_workflow_pending_list","ECONNREFUSED",1], ["agentbridge_task_plan_prepare","ECONNREFUSED",1],
+  ]) {
+    let attempts=0;
+    const client=createAgentBridgeMcpClient({hostConfig:{mcp:{servers:{agentbridge:{
+      url:"http://127.0.0.1:9001/mcp",headers:{Authorization:"Bearer synthetic-only"}}}}},
+      serverName:"agentbridge",fetchImpl:async()=>{
+        attempts++;
+        if (failure==="http") return new Response("",{status:503});
+        throw Object.assign(new Error("connection failed"),{code:failure});
+      }});
+    await assert.rejects(client.callTool(name,{}),McpCallError);
+    assert.equal(attempts,count);
+  }
+});

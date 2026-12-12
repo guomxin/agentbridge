@@ -117,11 +117,8 @@ class Ledger:
         except Exception as exc:
             self.finish(run, "unknown")
             # Internal diagnostics only. No exception text, arguments, answer or binding.
-            category = next((name for cls, name in (
-                (TimeoutError, "timeout"), (PermissionError, "binding_or_permission"),
-                (ConnectionError, "transport"), (ValueError, "invalid_data"),
-                (sqlite3.Error, "storage"), (RuntimeError, "runtime"),
-            ) if isinstance(exc, cls)), "other")
+            from nanobot_agentbridge.turn_transport import category as failure_category
+            category = failure_category(exc)
             logging.getLogger(__name__).warning("Pi result unknown run=%s last_stage=%s category=%s",
                                                run, stage, category)
         else:

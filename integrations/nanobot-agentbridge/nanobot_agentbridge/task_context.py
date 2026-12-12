@@ -222,12 +222,48 @@ class TaskContext:
         if not self.meta or self.delegated or self.read_outcome is None:
             return
         task = self.meta["io.agentbridge/task"]
-        result = await self.session.call_tool("agentbridge_host_task_finish", {
-            "agent_host": self.host_type, "task_id": task["taskId"], "outcome": self.read_outcome,
-            "reason": "confirmed_read_receipt", "causation_ref": self.request["runId"],
-        }, meta=self.meta)
+        from .turn_transport import category
+        try:
+            result = await self.session.call_tool("agentbridge_host_task_finish", {
+                "agent_host": self.host_type, "task_id": task["taskId"], "outcome": self.read_outcome,
+                "reason": "confirmed_read_receipt", "causation_ref": self.request["runId"],
+            }, meta=self.meta)
+        except Exception as exc:
+            # Only the ACK of a completed non-delegated read can be recovered.
+            # A lost ACK is never permission to call finish or issue a query again.
+            if (self.read_outcome == "succeeded" and category(exc) in {"timeout", "transport"}
+                    and await self._confirmed_closed_read(task)):
+                return
+            raise
         if result.isError:
             raise PermissionError("Central completion of the read could not be confirmed")
+
+    async def _confirmed_closed_read(self, task):
+        import asyncio
+        req = self.request
+        if (not req.get("runId") or task.get("hostRunId") != req["runId"] or
+                not req.get("endpoint") or task.get("endpointId") != req["endpoint"] or
+                not req.get("conversation") or task.get("conversationRef") != req["conversation"]):
+            return False
+        try:
+            async with asyncio.timeout(5):
+                result = await self.session.call_tool("agentbridge_host_task_snapshot", {
+                    "agent_host": self.host_type, "endpoint_key": req["endpointKey"],
+                    "task_id": task["taskId"], "event_limit": 1, "artifact_limit": 1,
+                }, meta=self.host_meta)
+            data = result.structuredContent or {}
+            actual = data.get("task") or {}
+            return bool(not result.isError and data.get("status") == "succeeded"
+                        and data.get("schemaVersion") == "agentbridge.host-task-snapshot.v1"
+                        and (data.get("endpoint") or {}).get("endpointId") == req["endpoint"]
+                        and actual.get("taskId") == task["taskId"] and actual.get("status") == "succeeded"
+                        and actual.get("agentHost") == self.host_type and actual.get("userSubject") == req["subject"]
+                        and actual.get("activeConversationRef") == req["conversation"]
+                        and actual.get("originEndpointId") == req["endpoint"] and actual.get("finishedAt")
+                        and not actual.get("currentOperationId") and not actual.get("currentInteractionId")
+                        and not data.get("interaction") and not data.get("plan") and not data.get("batchVerification"))
+        except Exception:
+            return False
 
 
 def pending_query_for_run(directory: Path, run_id: str, endpoint: str) -> dict | None:

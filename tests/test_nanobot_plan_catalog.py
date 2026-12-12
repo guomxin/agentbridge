@@ -93,3 +93,38 @@ def test_only_exact_versioned_details_are_eligible():
         assert not PlanDetails.eligible(skill, {**query(1), **override})
     skill.pending = True
     assert not PlanDetails.eligible(skill, query(1))
+
+
+@pytest.mark.parametrize("cancel_all", [True, False])
+def test_cancel_during_lease_lookup_is_local_to_waiter(cancel_all):
+    async def exercise():
+        skill, details = Skill(), PlanDetails()
+        entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def check():
+            entered.set()
+            try:
+                await release.wait()
+                return {"original": skill.binding}
+            finally:
+                finished.set()
+
+        skill.task = check
+        first, second = [asyncio.create_task(details.read(skill, query(i))) for i in (1, 2)]
+        await asyncio.wait_for(entered.wait(), 1)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not finished.is_set() and not skill.calls
+        if cancel_all:
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            assert not skill.calls
+        else:
+            release.set()
+            skill.release.set()
+            assert await asyncio.wait_for(second, 1) == "read_2"
+            assert skill.calls == ["read_2"]
+        assert finished.is_set() and not details.checks and not details.waiters
+    asyncio.run(exercise())

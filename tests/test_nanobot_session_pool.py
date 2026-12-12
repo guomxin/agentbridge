@@ -539,3 +539,49 @@ def test_notifications_passes_clamped_wait_seconds_only_when_positive(tmp_path, 
     assert "wait_seconds" not in claim_calls[1]
     assert claim_calls[2]["wait_seconds"] == 2.0
     assert claim_calls[3]["wait_seconds"] == 15.0
+
+
+def test_waiter_rechecks_rotated_credentials_after_lane_lock(tmp_path):
+    async def exercise():
+        token = _write_private(tmp_path/"credential", "first")
+        request = _req(token)
+        opened = []
+
+        @asynccontextmanager
+        async def connect(_request):
+            opened.append(token.read_text())
+            yield len(opened), {}, "L3"
+
+        pool = McpSessionPool(session_factory=connect)
+        async def checkout():
+            async with pool.session(request) as (session, _, _):
+                return session
+
+        async with pool.session(request):
+            queued = asyncio.create_task(checkout())
+            await asyncio.sleep(0)
+            token.write_text("second")
+        assert await queued == 2
+        assert opened == ["first", "second"]
+        await pool.close()
+
+    asyncio.run(exercise())
+
+
+def test_rotation_during_handshake_cannot_lend_stale_client(tmp_path):
+    async def exercise():
+        token = _write_private(tmp_path/"credential", "first")
+
+        @asynccontextmanager
+        async def connect(_request):
+            token.write_text("second")
+            yield object(), {}, "L3"
+
+        pool = McpSessionPool(session_factory=connect)
+        with pytest.raises(PermissionError):
+            async with pool.session(_req(token)):
+                pytest.fail("stale client borrowed")
+        assert not pool._entries
+        await pool.close()
+
+    asyncio.run(exercise())

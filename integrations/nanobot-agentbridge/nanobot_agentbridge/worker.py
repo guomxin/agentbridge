@@ -21,6 +21,7 @@ from nanobot_agentbridge import COORDINATOR_VERSION, VERSION
 from nanobot_agentbridge.cards import RUN_BUDGET_SECONDS, credential_wait_budget, wait_for_credential
 from nanobot_agentbridge.private_files import private_text
 from nanobot_agentbridge.runtime import Conversation, run_readonly
+from nanobot_agentbridge.turn_transport import TracedSession, category, phase, transport
 
 
 def channel_for(endpoint_key: str) -> str:
@@ -77,14 +78,15 @@ async def authenticated_session(request):
     token = private_text(Path(request["tokenFile"])).strip()
     tls = ssl.create_default_context(cafile=request.get("caFile"))
     async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token},trust_env=False,
-                                 verify=tls,follow_redirects=False,timeout=30,
-                                 limits=httpx.Limits(keepalive_expiry=3.5)) as http:
+                                 transport=transport(tls), follow_redirects=False,
+                                 timeout=httpx.Timeout(30, connect=8)) as http:
         async with streamable_http_client(request["mcpUrl"],http_client=http) as (read,write,_):
             # The Telegram notification claim can long-poll for 15 seconds. Business workers
             # have their own longer deadlines for interactive operations.
             deadline = timedelta(seconds=30) if request.get("pooledSession") else None
             async with ClientSession(read, write, read_timeout_seconds=deadline) as session:
                 await session.initialize()
+                session = TracedSession(session, "NanoBot")
                 meta,level = await verify_subject(session,request)
                 yield session,meta,level
 
@@ -195,6 +197,7 @@ async def run(request: dict) -> None:
 if __name__=="__main__":
     try:
         asyncio.run(run(json.load(sys.stdin)))
-    except Exception:
-        # A provider exception can include tool results. It must not enter public logs.
+    except Exception as exc:
+        # Only fixed metadata crosses the worker boundary.
+        print(json.dumps({"kind": "failed", "category": category(exc), "stage": phase(exc)}), flush=True)
         raise SystemExit(1) from None

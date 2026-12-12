@@ -13,6 +13,7 @@ class PlanDetails:
     def __init__(self):
         self.slots = asyncio.Semaphore(3)
         self.checks = {}
+        self.waiters = {}
 
     @staticmethod
     def eligible(skill, arguments):
@@ -38,12 +39,19 @@ class PlanDetails:
         if not check or check.done():
             check = asyncio.create_task(self._check(skill, binding))
             self.checks[key] = check
+        self.waiters[check] = self.waiters.get(check, 0) + 1
         try:
-            # A cancelled batch must not leave an orphaned lease refresh.
-            meta = await check
+            # One cancelled detail must not cancel the other readers' lease.
+            meta = await asyncio.shield(check)
         finally:
-            if self.checks.get(key) is check:
-                self.checks.pop(key, None)
+            self.waiters[check] -= 1
+            if not self.waiters[check]:
+                del self.waiters[check]
+                if self.checks.get(key) is check:
+                    del self.checks[key]
+                if not check.done():
+                    check.cancel()
+                await asyncio.gather(check, return_exceptions=True)
         async with self.slots:
             self._require(skill, binding)
             return await skill.session.call_tool(CATALOG, arguments, meta=meta)

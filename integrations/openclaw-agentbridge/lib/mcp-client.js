@@ -69,7 +69,11 @@ export function createAgentBridgeMcpClient({
   async function request(method, params, { signal, retry } = {}) {
     const startedAt = performance.now();
     let outcome = "completed";
-    const policy = normalizeRetryPolicy(retry);
+    const catalog = retry === undefined && (method === "tools/list" || method === "tools/call" &&
+      ["agentbridge_skill_catalog", "agentbridge_task_plan_catalog", "database_capabilities"].includes(params.name));
+    // Only recover a failed connection before any request body could be
+    // accepted. A reset, response failure, HTTP status or abort is ambiguous.
+    const policy = normalizeRetryPolicy(catalog ? {delaysMs: [150]} : retry);
     let attempt = 0;
     let lastError = null;
     let operationId;
@@ -90,6 +94,8 @@ export function createAgentBridgeMcpClient({
         if (error instanceof McpCallError) {
           error.attempts = attempt;
         }
+        if (catalog && (error.code !== "MCP_UNREACHABLE" ||
+            !["ECONNREFUSED", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(error.transportCode))) throw error;
         const delayMs = policy?.delaysMs[attempt - 1];
         if (!transportRetryAllowed({
           retryable: error instanceof McpCallError && error.retryable === true,

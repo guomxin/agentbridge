@@ -702,6 +702,8 @@ def test_semver_patch_steps_optional_route_hashes_and_dynamic_contract_evidence(
     pi_spec = {"hostType": "pi"}
     nano_spec = {"hostType": "nanobot"}
     assert central.is_allowed_patch_step(pi_spec, "0.1.23", "0.1.24")
+    assert central.is_allowed_patch_step(pi_spec, "0.1.24", "0.1.25")
+    assert central.is_allowed_patch_step(nano_spec, "0.3.16", "0.3.17")
     assert central.is_allowed_patch_step(nano_spec, "0.3.15", "0.3.16")
     for bad_old, bad_new in (("0.1.15", "0.1.17"), ("0.1.2", "0.1.1"), ("0.1.16", "0.2.0"), ("0.2.0", "0.2.1")):
         assert not central.is_allowed_patch_step(pi_spec, bad_old, bad_new)
