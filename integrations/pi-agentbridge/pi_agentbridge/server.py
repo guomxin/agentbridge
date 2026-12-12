@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 import uvicorn
 
-from . import SDK_VERSION, VERSION
+from . import SDK_VERSION, VERSION, log_count
 from .cards import Cards
 from .central import connect, ControlSessions, PLAN
 from .coordinator import Coordinator
@@ -178,7 +178,9 @@ class Host:
             for key in self.verified_bindings:
                 self.commands.recover_queries(self.bindings[key])
 
-    async def execute(self, record, run, history, emit, message, images, *, trial=None, request_key=None, documents=""):
+    async def execute(self, record, run, history, emit, message, images, *, today=None, trial=None, request_key=None, documents=""):
+        if today is None:
+            today = log_count.beijing_day()
         if record["endpoint_key"].startswith("telegram:") and not await self.telegram.verified(binding_key(record)):
             raise PermissionError("Telegram pairing is no longer active")
         async with self.bound_session(record) as central:
@@ -276,6 +278,11 @@ class Host:
                         SimpleNamespace(inputSchema=central.definitions[PLAN]["parameters"]), central.skill,
                         central.contextual_reads.intersection(central.definitions), central.governed, host_type="pi", govern=govern)
                     central.repair = PlanningRepair(central)
+            day = log_count.count_day(message, today) if not images and not documents else None
+            if day is not None and central.level == "L3":
+                answer = await log_count.answer_count(central, day, emit)
+                emit("delta", answer)
+                return answer
             pending_tool = "oa_workflow_pending_list"
             if (channel == "telegram" and not images and not documents and central.task_context
                     and pending_tool in central.contextual_reads and pending_tool in central.visible_tools()):
@@ -302,8 +309,11 @@ class Host:
             elif requested:
                 emit("delta", UNCONFIRMED)
                 return UNCONFIRMED
+            instructions = log_count.calendar_context(today)
+            if skill_instructions:
+                instructions += "\n\n" + skill_instructions
             event = await self.invoke_model("chat", run=run, subject=record["user_subject"], history=history,
-                                            emit=emit, central=central, system=skill_instructions,
+                                            emit=emit, central=central, system=instructions,
                                             message=model_message, images=images)
             if central.task_context:
                 await central.task_context.finish_confirmed_read()
@@ -482,9 +492,11 @@ class Host:
                 raise HTTPException(400)
             digest_parts = [message, ids] if trial is None else [message, ids, trial]
             digest = hashlib.sha256(json.dumps(digest_parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            # A previous run on this binding may keep the new turn queued past midnight.
+            today = log_count.beijing_day()
             row = self.ledger.accept(key[0], binding, request_key, digest, message,
                     lambda run, history, emit: self.execute(record, run, history, emit, message, images,
-                                                          trial=trial, request_key=request_key, documents=documents))
+                                                          today=today, trial=trial, request_key=request_key, documents=documents))
             return {"runId": row["id"], "state": row["state"]}
         row = self.ledger.lookup(binding, request_key)
         waiting = self.cards.waiting(row["id"]) if row and row["state"] == "accepted" else None
