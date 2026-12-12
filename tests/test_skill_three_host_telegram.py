@@ -153,3 +153,29 @@ def test_message_only_standalone_fill_requires_the_terminal_and_one_original_car
     with pytest.raises(TimeoutError):
         observe(monkeypatch, {"id": "fill", "output": "field"},
                 [([card, sent(12, "dup", card=True)], done)] * 12)
+
+
+@pytest.mark.parametrize("wrong", [None, "tool", "prompt", "session", "error"])
+def test_only_completed_current_plan_can_explain_a_host_projection(tmp_path, wrong):
+    import json
+
+    fixture = SimpleNamespace(home=tmp_path, _skill_reply_mode="message_tool")
+    folder = tmp_path / "openclaw/agents/main/sessions"
+    folder.mkdir(parents=True)
+    plan = "agentbridge_task_plan_prepare"
+    messages = [{"role": "user", "sourceChannel": "telegram", "senderId": "501", "content": "query"}]
+    for key, name in [("notice", "message"), ("task", plan), ("other", "message")]:
+        messages.extend([
+            {"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "name": name, "id": key, "arguments": {"action": "send"}}]},
+            {"role": "toolResult", "toolName": name, "toolCallId": "unknown" if name == plan and wrong == "tool" else key,
+             "isError": wrong == "error", "content": [{"type": "toolResult", "text": json.dumps(
+                 {"ok": True, "messageId": "11" if key == "notice" else "12"})}]},
+        ])
+    data = {"threadId": "thread", "turnId": "turn"}
+    frames = [{"type": "model.completed", "data": {**data, "messagesSnapshot": messages}},
+              {"type": "session.ended", "data": {**data, "status": "success" if wrong != "session" else "interrupted"}}]
+    (folder / "original.jsonl").write_text("\n".join(map(json.dumps, frames)))
+    wire = [{**sent(mid, "text"), "chat": {"id": 501}} for mid in (11, 12)]
+    assert tg.native_send_receipt(fixture, "other" if wrong == "prompt" else "query", wire, 1,
+                                  plan=True) == (None if wrong else [11])

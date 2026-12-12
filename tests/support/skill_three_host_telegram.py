@@ -251,7 +251,29 @@ def turn_terminal(messages, prompt):
     return None
 
 
-def native_send_receipt(fixture, prompt, visible, update):
+def tool_receipt(assistant, result, delivered):
+    if (assistant.get("role") != "assistant" or assistant.get("stopReason") != "toolUse" or
+            result.get("role") != "toolResult" or result.get("toolName") != "message"
+            or result.get("isError") is not False or not result.get("toolCallId")):
+        return None
+    calls = [c for c in assistant.get("content", []) if isinstance(c, dict) and c.get("type") == "toolCall"
+             and c.get("name") == "message" and c.get("id") == result["toolCallId"]
+             and (c.get("arguments") or {}).get("action") == "send"]
+    if len(calls) != 1:
+        return None
+    for part in result.get("content", []):
+        if not isinstance(part, dict) or part.get("type") != "toolResult":
+            continue
+        try:
+            receipt = json.loads(part.get("text", ""))
+        except (ValueError, TypeError):
+            continue
+        if isinstance(receipt, dict) and receipt.get("ok") is True and str(receipt.get("messageId")) in delivered:
+            return int(receipt["messageId"])
+    return None
+
+
+def native_send_receipt(fixture, prompt, visible, update, *, plan=False):
     """Match the SDK's completed message(send) to the actual loopback Bot API id.
 
     In message-tool mode a final send can end in a tool result, without
@@ -293,25 +315,26 @@ def native_send_receipt(fixture, prompt, visible, update):
             if (len(messages) < 3 or user.get("sourceChannel") != "telegram" or
                     str(user.get("senderId")) != str(PEER) or _plain(user).strip() != prompt.strip()):
                 continue
-            assistant, result = messages[-2:]
-            if (assistant.get("role") != "assistant" or assistant.get("stopReason") != "toolUse" or
-                    result.get("role") != "toolResult" or result.get("toolName") != "message"
-                    or result.get("isError") is not False or not result.get("toolCallId")):
-                continue
-            calls = [c for c in assistant.get("content", []) if isinstance(c, dict) and c.get("type") == "toolCall"
-                     and c.get("name") == "message" and c.get("id") == result["toolCallId"]
-                     and (c.get("arguments") or {}).get("action") == "send"]
-            if len(calls) != 1:
-                continue
-            for part in result.get("content", []):
-                if not isinstance(part, dict) or part.get("type") != "toolResult":
-                    continue
-                try:
-                    receipt = json.loads(part.get("text", ""))
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(receipt, dict) and receipt.get("ok") is True and str(receipt.get("messageId")) in delivered:
-                    completed[key] = int(receipt["messageId"])
+            if plan:
+                # A host projection can end without model text. Require a
+                # successful plan call in this turn. Only a proven message
+                # receipt preceding the first plan can be a progress notice.
+                current = messages[1 + max(i for i, m in enumerate(messages) if m is user):]
+                progress = []
+                for assistant, result in zip(current, current[1:]):
+                    name = result.get("toolName")
+                    if (name in ("agentbridge_task_plan_prepare", "agentbridge_task_plan_get")
+                            and result.get("role") == "toolResult" and result.get("isError") is False
+                            and result.get("toolCallId") and assistant.get("role") == "assistant"
+                            and any(isinstance(c, dict) and c.get("type") == "toolCall"
+                                    and c.get("name") == name and c.get("id") == result["toolCallId"]
+                                    for c in assistant.get("content", []))):
+                        completed[key] = progress
+                        break
+                    if mid := tool_receipt(assistant, result, delivered):
+                        progress.append(mid)
+            elif mid := tool_receipt(*messages[-2:], delivered):
+                completed[key] = mid
     return None
 
 
@@ -361,6 +384,12 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             terminal = turn_terminal(messages, case["prompt"])
             native = (native_send_receipt(fixture, case["prompt"], visible, update)
                       if stable >= 2 and not stop and not case.get("requires") and not terminal else None)
+            plan = (native_send_receipt(fixture, case["prompt"], visible, update, plan=True)
+                    if stable >= 2 and case.get("output") in {"field", "draft", "empty"} else None)
+            notices = [m for m in visible if m["message_id"] in (plan or [])
+                       and not telegram_card_urls([m]) and not reply_target(m)]
+            body = [m for m in visible if m not in notices]
+            projection = plan is not None and len(body) == len(replies) == 1 and body == replies
             unconfirmed = (len(visible) == len(replies) == 1 and
                            replies[0].get("text") == "本次未能确认完整的只读答复，请在原会话核对任务状态。未自动重试。")
             if unconfirmed and stable >= 2:
@@ -369,14 +398,15 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             # message-only fills. observed_turn also verifies this exact URL
             # against the current task, interaction and active presentation.
             standalone = bool(case["id"] == "fill" and fixture._skill_reply_mode == "message_tool"
-                              and terminal and card and len(urls) == len(visible) == 1
-                              and not any(k in visible[0] for k in ("reply_parameters", "reply_to_message_id")))
-            finished = central_stop if stop else recovery or (replies and terminal) or native or standalone
+                              and (terminal or plan is not None) and card and len(urls) == len(body) == 1
+                              and not any(k in body[0] for k in ("reply_parameters", "reply_to_message_id")))
+            finished = central_stop if stop else recovery or (replies and terminal) or native or standalone or projection
             if finished and stable >= 2:
                 if case["id"] in {"similar", "similar-paraphrase", "pending-single", "pending-batch"}:
                     if len(visible) != 1 or len(replies) != 1 or card:
                         raise AssertionError("Expected exactly one original private read reply, without cards")
-                return '\n'.join(m.get('text', '') for m in visible), card, {
+                return '\n'.join(m.get('text', '') for m in body), card, {
+                    'planTerminal': plan is not None, 'progressReceipts': [m['message_id'] for m in notices],
                     'replyMode': fixture._skill_reply_mode,
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': True,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
