@@ -1,7 +1,7 @@
 {
   "schemaVersion": "agentbridge.skills.v1",
   "id": "log-review",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "name": "日志总结与事项复核",
   "description": "回答一段时间整体做了哪些工作，汇总日志中的各项成果、计划和问题并复核覆盖；聚焦某个工作主题如何推进、目前到哪一步时使用事项进展追踪。",
   "executionMode": "read_exploration",

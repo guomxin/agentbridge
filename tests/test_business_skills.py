@@ -193,6 +193,21 @@ class BusinessSkillsTests(unittest.TestCase):
         self.assertTrue(all("SKILL.md" in item["resources"] for item in self.store.registry.items.values()))
         self.assertTrue(all(set(item["selection"]) == {"use_when", "not_for", "output"} for item in result["items"]))
 
+    def test_log_profiles_bundle_scope_guidance_with_shared_evidence(self):
+        evidence = self.store.registry.get("log-review")["resources"]["references/evidence.md"]
+        self.assertIn("排除的记录仅可计数", evidence)
+        for skill, profile, rule in [
+            ("log-review", "review", "阶段完成不代表整项完成"),
+            ("issue-tracking", "track", "只输出目标事项"),
+            ("similar-cases", "search", "比较案例与用户当前情形"),
+        ]:
+            with self.subTest(skill=skill):
+                item = self.store.registry.get(skill)
+                result = skill_bundle({"snapshot": item, "profile": profile})
+                self.assertEqual(item["resources"]["references/evidence.md"], evidence)
+                self.assertIn(evidence, result["content"])
+                self.assertIn(rule, result["content"])
+
     def test_bundle_is_profile_scoped_and_historical_snapshot_is_pinned(self):
         item = copy.deepcopy(self.store.registry.get("log-review"))
         binding = {"snapshot": item, "profile": "review"}
