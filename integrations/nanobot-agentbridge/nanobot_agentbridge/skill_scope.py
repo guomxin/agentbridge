@@ -117,6 +117,8 @@ class SkillRun:
         self.exclusive_profile = None
         self.exclusive_source = None
         self.without_skills = False
+        self.preloaded = False
+        self.turn_material = None
 
     @property
     def work_log_profile(self):
@@ -155,6 +157,8 @@ class SkillRun:
         }
 
     def permits(self, name):
+        if self.turn_material or (self.preloaded and name == "agentbridge_skill_get"):
+            return False
         if self.pending_check and name not in {"agentbridge_skill_get", "agentbridge_skill_catalog", "oa_workflow_pending_list"}:
             return False
         if self.without_skills and name.startswith("agentbridge_skill_"):

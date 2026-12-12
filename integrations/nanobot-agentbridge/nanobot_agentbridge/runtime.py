@@ -400,12 +400,15 @@ async def run_readonly(
         return UNCONFIRMED
     instructions = ""
     if can_select:
-        instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested, skill_run=skill_run, prompt=prompt)
+        available = {name.removeprefix("mcp_ab_") for name in tools.tool_names}
+        instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested,
+                                           skill_run=skill_run, prompt=prompt, available=available, tracker=read_task)
         if skill_run.exclusive_stop:
             await emit(skill_run.exclusive_stop)
             return skill_run.exclusive_stop
     provider = CheckedProvider(config)
     provider.skill_context = instructions
+    provider.turn_material = skill_run.turn_material if skill_run else None
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(

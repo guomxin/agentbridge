@@ -7,6 +7,7 @@ class CheckedProvider:
         self.provider = make_provider(config)
         self.failed = False
         self.skill_context = ""
+        self.turn_material = None
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
@@ -25,6 +26,17 @@ class CheckedProvider:
                     kwargs["messages"] = [{**first, "content": content}, *messages[1:]]
                 else:
                     kwargs["messages"] = [{"role": "system", "content": self.skill_context}, *messages]
+            if self.turn_material:
+                # Keep the receipt out of saved SDK history and do not re-use earlier log answers.
+                from .skill_turn import with_material
+                messages = kwargs["messages"]
+                current = next(m for m in reversed(messages) if m["role"] == "user")
+                content = current["content"]
+                if isinstance(content, str):
+                    content = with_material(content, self.turn_material)
+                else:
+                    content = [*content, {"type": "text", "text": with_material("", self.turn_material)}]
+                kwargs["messages"] = [messages[0], {**current, "content": content}]
             response = await self.provider.chat_stream_with_retry(**kwargs)
         except Exception:
             self.failed = True

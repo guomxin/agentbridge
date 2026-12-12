@@ -31,7 +31,8 @@ def selection_request(message):
     return None
 
 
-async def skill_context(session, host_meta=None, *, request=None, skill_run=None, prompt=""):
+async def skill_context(session, host_meta=None, *, request=None, skill_run=None, prompt="",
+                        available=None, tracker=None, verify=None, emit=None):
     query = request or prompt.strip()[:20000]
     try:
         result = await session.call_tool("agentbridge_skill_catalog", {"selection_request": query} if query else {}, meta=host_meta)
@@ -74,6 +75,7 @@ async def skill_context(session, host_meta=None, *, request=None, skill_run=None
                 skill_run.exclusive_stop = UNCONFIRMED
         if skill_run.exclusive_stop:
             return ""
+    authenticated_route = route is not None
     if route is None:
         route = runtime_selection(catalog, query, decision if request else {"status": "ordinary"})
     if route["kind"] in {"direct", "disabled"} and skill_run is not None:
@@ -92,4 +94,7 @@ async def skill_context(session, host_meta=None, *, request=None, skill_run=None
         skill_run.exclusive_version = precheck["expected_version"]
         skill_run.exclusive_profile = precheck["profile"]
         skill_run.pending_check = True
+    if authenticated_route and skill_run is not None and available is not None:
+        from .skill_turn import prepare_turn
+        return await prepare_turn(skill_run, catalog["items"], route, available, tracker, verify=verify, emit=emit)
     return route["context"]

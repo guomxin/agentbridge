@@ -63,6 +63,12 @@ class PiRuntime:
                "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
         payload = {"runId": run, "mode": mode, "model": self.model, "system": system, "message": message,
                    "history": history, "images": images, "tools": list(central.definitions.values()) if central else []}
+        if central and central.skill and central.skill.turn_material:
+            # The in-memory model gets this turn's data only. Public history retains the original question.
+            from nanobot_agentbridge.skill_turn import with_material
+            payload.update(history=[], tools=[], message=with_material(message, central.skill.turn_material))
+        elif central and central.skill and central.skill.preloaded:
+            payload["tools"] = [central.definitions[name] for name in central.visible_tools()]
         worker = Path(__file__).with_name("worker.mjs")
         proc = await asyncio.create_subprocess_exec(str(self.node), str(worker), str(self.sdk),
                 cwd=directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
