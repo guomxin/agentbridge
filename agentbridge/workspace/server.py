@@ -334,6 +334,18 @@ def create_workspace_http_server(
                         status = 404 if str(exc) == 'DATABASE_LOG_NOT_FOUND' else 403 if str(exc) in {'DATABASE_CAPABILITY_DENIED', 'DATABASE_AUTHORIZATION_CHANGED'} else 400
                         self._json(status, rejection_result(exc))
                     return
+                if route.path in {"/api/today", "/api/daily-comparison"}:
+                    if route.path == "/api/today":
+                        result = application.today(account)
+                    else:
+                        if len(query.get("date", [])) != 1:
+                            raise ValueError("请选择一个对照日期。")
+                        result = application.daily_comparison(account, _query_value(query, "date"))
+                    if not self._stream_session_matches(account, self._cookie(SESSION_COOKIE)):
+                        self._json(401, {"error": {"code": "AUTHENTICATION_REQUIRED"}})
+                        return
+                    self._json(200, result)
+                    return
                 if route.path == "/api/tasks":
                     self._json(200, application.task_page(account,
                         q=_query_value(query, "q"), system_id=_query_value(query, "system_id"),
@@ -624,6 +636,15 @@ def create_workspace_http_server(
                     )
                 )
                 telegram_link = re.fullmatch(r"/api/hosts/telegram/(begin|migrate|confirm|revoke)", route.path)
+                if route.path == "/api/daily-comparison":
+                    if not isinstance(body, dict) or not isinstance(body.get("date"), str):
+                        raise ValueError("请选择一个对照日期。")
+                    result = application.daily_comparison(account, body["date"], refresh=body)
+                    if not self._stream_session_matches(account, self._cookie(SESSION_COOKIE)):
+                        self._json(401, {"error": {"code": "AUTHENTICATION_REQUIRED"}})
+                        return
+                    self._json(200, result)
+                    return
                 if route.path == "/api/skill-conversation":
                     from agentbridge.workspace.skill_conversation import generate
                     self._json(200, generate(application.service.skill_authoring, account, body))

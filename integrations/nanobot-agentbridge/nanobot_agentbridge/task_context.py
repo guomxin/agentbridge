@@ -20,6 +20,7 @@ class TaskContext:
         self.meta = None
         self.read_outcome = None
         self.pending_list_summary = None
+        self.pending_operation = None
         self.delegated = False
         self.waiting_oa_login = False
         self.db = Path(request["userDir"]) / "coordinated-runs.sqlite3"
@@ -149,6 +150,7 @@ class TaskContext:
         """Only explicit central read receipts can close an otherwise unowned run."""
         if tool == "oa_workflow_pending_list":
             self.pending_list_summary = None
+            self.pending_operation = None
         if result is None or result.isError or result.meta:
             self.delegated = True
             return
@@ -171,6 +173,11 @@ class TaskContext:
                         and coverage.get("hasMore", False) is False)
             if isinstance(items, list):
                 self.pending_list_summary = (len(items), complete)
+                if complete:
+                    from .telegram_pending_read import confirmed_operation, remember_answer
+                    self.pending_operation = confirmed_operation(data, task_id, self.request.get("subject"))
+                    if items and self.pending_operation:
+                        remember_answer(self.db, task_id, self.pending_operation)
             if isinstance(items, list) and items:
                 with sqlite3.connect(self.db) as db:
                     db.execute(
@@ -196,6 +203,7 @@ class TaskContext:
                 or not is_current_own_pending_query(message)):
             return None
         self.pending_list_summary = None
+        self.pending_operation = None
         # No model fallback after starting the tool. Only its bound receipt can
         # establish a count. The private card and result-view senders are unchanged.
         await read()
@@ -204,7 +212,11 @@ class TaskContext:
         count, complete = self.pending_list_summary
         if not complete:
             return f"本次读到 {count} 项 OA 待办，结果尚不完整。"
-        return f"本次查到 {count} 项 OA 待办。" if count else "当前没有 OA 待办。"
+        answer = f"本次查到 {count} 项 OA 待办。" if count else "当前没有 OA 待办。"
+        if self.pending_operation:
+            from .telegram_pending_read import remember_answer
+            remember_answer(self.db, self.meta["io.agentbridge/task"]["taskId"], self.pending_operation, answer)
+        return answer
 
     async def finish_confirmed_read(self):
         if not self.meta or self.delegated or self.read_outcome is None:

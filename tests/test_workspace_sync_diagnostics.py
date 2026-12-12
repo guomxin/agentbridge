@@ -176,3 +176,66 @@ def test_telegram_latency_pairs_only_the_original_source_and_generation(mirror, 
             assert message_latency(db, now)['rows'] == [
                 {**row, 'sample_count': 0, 'unmeasured_count': 2, 'p50_ms': None, 'p95_ms': None}]
             db.execute('ROLLBACK TO invalid_source')
+
+
+def test_openclaw_reply_requires_original_inbound_id_and_matching_bot_and_authority(openclaw):
+    fixture, token, endpoint = openclaw
+    service = fixture.service
+
+    def project(role, receipt, original=None, namespace='a'):
+        return service.append_host_timeline_message(
+            user_subject=OWNER, token_id=token, agent_host='openclaw', host_instance_id='openclaw-gateway',
+            endpoint_key=endpoint['endpoint_key'], client_type='telegram', external_subject='501',
+            conversation_ref=endpoint['conversation_ref'], account_id='default', projection_v2=True,
+            route={'channel': 'telegram', 'to': '501', 'accountId': 'default', 'threadId': None},
+            message_key=f'telegram:v2:{namespace * 64}:{role}:{receipt}', role=role,
+            source_message_id=original, text='相同的合成消息')['entry']['entryId']
+
+    for key in (101, 102, 103, 104):
+        project('user', key)
+    project('assistant', 201, 103)
+    project('assistant', 202, 102, 'b')  # another bot
+    project('assistant', 203)  # legacy reply, no source proof
+    project('assistant', 204, 101)
+    project('assistant', 205, 101)  # ambiguous duplicate
+    with service.tasks._connect() as db:
+        now = actions._now()
+        db.execute("UPDATE user_timeline SET created_at=? WHERE role='user'", ((now - timedelta(seconds=8)).isoformat(),))
+        db.execute("UPDATE user_timeline SET created_at=? WHERE dedupe_key LIKE '%:user:103'",
+                   ((now - timedelta(seconds=2)).isoformat(),))
+        db.execute("UPDATE user_timeline SET created_at=? WHERE role='assistant'", (now.isoformat(),))
+        row, = message_latency(db, now)['rows']
+        assert row == {'host': 'openclaw', 'entry': 'telegram', 'stage': 'reply', 'sample_count': 1,
+                       'unmeasured_count': 3, 'p50_ms': 2000, 'p95_ms': 2000}
+        for change in ("authority='changed'", "scope_json='bad'", "scope_json=NULL",
+                       "scope_json=json_set(scope_json,'$[9]', true)",
+                       "scope_json=json_set(scope_json,'$[3]', 'changed')"):
+            db.execute('SAVEPOINT changed')
+            db.execute(f"UPDATE telegram_history_receipts SET {change} WHERE role='assistant'")
+            assert message_latency(db, now)['rows'] == [
+                {**row, 'sample_count': 0, 'unmeasured_count': 4, 'p50_ms': None, 'p95_ms': None}]
+            db.execute('ROLLBACK TO changed')
+
+
+def test_openclaw_native_pending_counts_only_the_bound_successful_operation(openclaw):
+    fixture, token, endpoint = openclaw
+    service = fixture.service
+    task = service.ensure_host_task(
+        user_subject=OWNER, token_id=token, agent_host='openclaw', host_instance_id='openclaw-gateway',
+        endpoint_key=endpoint['endpoint_key'], client_type='telegram', external_subject='501',
+        conversation_ref=endpoint['conversation_ref'], account_id='default', title='合成查询',
+        tool_name='oa_workflow_pending_list', route={'channel': 'telegram', 'to': '501', 'accountId': 'default'},
+        host_task_key=endpoint['conversation_ref'] + '|telegram-pending:' + 'b' * 64)['task']
+    operation, _ = service.operations.create(user_subject=OWNER, capability_name='oa.workflow.pending.list',
+                                             capability_version='1', input_summary={})
+    completed = service.operations.mark_succeeded(operation['operation_id'], {'items': [], 'coverage': {'status': 'complete'}})
+    service.tasks.link_operation(task_id=task['taskId'], user_subject=OWNER, operation=completed)
+    with service.tasks._connect() as db:
+        now = actions._now()
+        db.execute('UPDATE agent_tasks SET created_at=?, finished_at=? WHERE task_id=?',
+                   ((now - timedelta(seconds=4)).isoformat(), now.isoformat(), task['taskId']))
+        row, = message_latency(db, now)['rows']
+        assert row == {'host': 'openclaw', 'entry': 'telegram', 'stage': 'quick_query', 'sample_count': 1,
+                       'unmeasured_count': 0, 'p50_ms': 4000, 'p95_ms': 4000}
+        db.execute("UPDATE operations SET capability_name='oa.workflow.sent.list'")
+        assert message_latency(db, now)['rows'][0]['sample_count'] == 0

@@ -136,6 +136,7 @@ export function createAgentBridgeProxyTools({
   skillTrialResultHandler = null,
   trustedResultHandler = null,
   trustedResultContextFactory = null,
+  privatePendingGuard = null,
   performanceRecorder = null,
   logger = null,
 }) {
@@ -192,6 +193,7 @@ export function createAgentBridgeProxyTools({
         skillTrialResultHandler,
         trustedResultHandler,
         trustedResultContextFactory,
+        privatePendingGuard,
         performanceRecorder,
         logger,
       }),
@@ -254,6 +256,7 @@ function createProxyTool({
   skillTrialResultHandler,
   trustedResultHandler,
   trustedResultContextFactory,
+  privatePendingGuard,
   performanceRecorder,
   logger,
 }) {
@@ -303,6 +306,7 @@ function createProxyTool({
             toolCallId, toolName: descriptor.name });
         } catch { /* Missing trusted delivery context suppresses only the optional result card. */ }
       }
+      if (privatePendingGuard && !resultViewIssuance?.isCurrent()) return null;
       const normalizedParams = normalizeParams(rawParams);
       const trial = skillTrialResolver?.(context.sessionKey);
       const trialBlocked = workspaceSkillTrialGuard(trial, descriptor.name, normalizedParams);
@@ -423,6 +427,9 @@ function createProxyTool({
       }
       if (stalePlanningCall()) return stalePlanningResult();
       const taskId = resolution?.taskId || null;
+      // A lost local journal cannot turn an existing central task into a
+      // second read, lease renewal, card or status message.
+      if (privatePendingGuard && !resolution?.freshTask) return null;
       const coordinatorLease = taskId
         ? resolution?.coordinatorLease || await renewCoordinatorLease({
             client: identity.client,
@@ -435,13 +442,18 @@ function createProxyTool({
       const transportRecovery = {};
       // Without a binding, a first GET creates one at the center. A dropped
       // receipt cannot be retried as though it were an idempotent lookup.
-      const retry = skillLoad?.createsBinding ? null : safeTransportRetryPolicy({
+      const retry = privatePendingGuard || skillLoad?.createsBinding ? null : safeTransportRetryPolicy({
         descriptor,
         logger,
         transportRecovery,
       });
       try {
         if (stalePlanningCall()) return stalePlanningResult();
+        if (privatePendingGuard && (!coordinatorLease?.version ||
+            !resultViewIssuance?.bindEndpoint({ sourceTaskId: taskId, endpointId: resolution.originEndpointId,
+              endpoint: resolution.endpoint }) || !privatePendingGuard(resolution))) {
+          return null;
+        }
         // Task resolution and lease renewal can yield while another tool starts
         // loading a Skill. Check again before sending any business arguments.
         const blocked = skillLoad ? skillLoad.check()
@@ -564,6 +576,7 @@ function createProxyTool({
           resolution?.originEndpointId && identity.binding?.channel === "telegram" &&
           channelFromPrivateSessionKey(context.sessionKey) === "telegram" &&
           result?.isError !== true && extractToolPayload(result)?.status === "succeeded" &&
+          (!privatePendingGuard || privatePendingGuard(resolution)) &&
           resultViewIssuance?.bindEndpoint({ sourceTaskId: taskId,
             endpointId: resolution.originEndpointId, endpoint: resolution.endpoint }) === true) {
         try {
@@ -855,7 +868,10 @@ async function resolveTaskId({
     } else {
       if (!independentReadCall) taskIdBinder?.(sessionKey, descriptor.name, taskId);
     }
-    return { taskId, createdForCall: independentReadCall && response?.reused?.task === false,
+    return { taskId, freshTask: response?.status === "succeeded" && response.reused?.task === false &&
+        response.task.agentHost === "openclaw" && response.task.activeConversationRef === sessionKey &&
+        response.endpoint?.userSubject && response.task.userSubject === response.endpoint.userSubject,
+      createdForCall: independentReadCall && response?.reused?.task === false,
       originEndpointId: boundedText(response?.task?.originEndpointId, 128), endpoint: response?.endpoint,
       ...(reusableEnsureLease(response?.coordinatorLease, taskId)
       ? { coordinatorLease: response.coordinatorLease } : {}) };

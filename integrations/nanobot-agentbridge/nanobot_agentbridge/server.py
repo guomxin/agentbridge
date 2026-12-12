@@ -412,6 +412,7 @@ class Host:
         if action == "lookup":
             if entry is None:
                 return {"runId": None}
+            from .telegram_pending_read import lookup_answer
             return {
                 "runId": entry["run_id"],
                 "state": entry["state"],
@@ -419,6 +420,8 @@ class Host:
                 "hasPrivateCard": bool(waiting or task_card),
                 "cardRevision": card_revision,
                 "hasResultView": bool(pending_query),
+                **(lookup_answer(work["userDir"], entry["run_id"], key[1], entry["answer"])
+                   if work and entry["state"] == "completed" else {}),
             }
         if entry is None or body.get("runId") != entry["run_id"]:
             raise web.HTTPForbidden()

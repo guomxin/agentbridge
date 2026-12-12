@@ -439,6 +439,8 @@ class NanoBotGatewayClient:
             "has_private_card": bool(result.get("hasPrivateCard")),
             "card_revision": result.get("cardRevision", 0),
             "has_result_view": bool(result.get("hasResultView")),
+            **({"pending_read": result["pendingRead"]} if result["state"] == "completed"
+               and isinstance(result.get("pendingRead"), dict) else {}),
             "final_text": result.get("answer")
             if result["state"] == "completed"
             else None,

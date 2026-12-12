@@ -43,6 +43,7 @@ export class TimelinePublisher {
     event = {},
     context = {},
     taskId = null,
+    originalMessageId = null,
   }) {
     const normalizedText = safeText(text, 50_000);
     if (
@@ -63,7 +64,7 @@ export class TimelinePublisher {
     }
     const binding = resolved.binding;
     if (binding.channel === "telegram" && this.projection) {
-      return this.projection.capture({ resolved, sessionKey, endpointKey, role, text, event, context, taskId });
+      return this.projection.capture({ resolved, sessionKey, endpointKey, role, text, event, context, taskId, originalMessageId });
     }
     const messageKey = this.messageKey({
       sessionKey,

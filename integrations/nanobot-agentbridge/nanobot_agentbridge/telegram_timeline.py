@@ -6,6 +6,7 @@ import re
 import time
 
 from agentbridge.core.chat_mirror import PUBLIC_TEXT_MAX_CHARACTERS, public_mirror_text
+from agentbridge.core.telegram_delivery_diagnostics import timeline_message_key
 from agentbridge.workspace.gateway import GatewayRequestError
 from .telegram_text import split_telegram_text
 
@@ -119,9 +120,11 @@ async def _central_publish(session, meta, instance, record, body, host_type, *, 
     _, bot, sender = record["endpoint_key"].split(":")
     key = f"tg:{bot}:{sender}:{body['messageId']}"
     mode, role, text = body.get("projectionMode"), body["role"], body["text"]
-    material = json.dumps([instance, record["endpoint_id"], key, role], separators=(",", ":")).encode()
-    message_key = host_type + ":telegram:" + hashlib.sha256(material).hexdigest()
-    result = await session.call_tool("agentbridge_host_timeline_append", {
+    message_key = timeline_message_key(host_type, instance, record["endpoint_id"], key, role)
+    # An inherited NanoBot pairing has no generation timestamp. Both roles
+    # already use the original incoming message, never the Bot reply id.
+    legacy = host_type == "nanobot" and mode and source is None and not receipt_only
+    arguments = {
         "agent_host": host_type, "endpoint_key": record["endpoint_key"], "client_type": "telegram",
         "external_subject": sender, "conversation_ref": record["session_key"], "account_id": bot,
         "route": {"channel": "telegram", "accountId": bot, "to": sender},
@@ -129,9 +132,17 @@ async def _central_publish(session, meta, instance, record, body, host_type, *, 
         "role": role, "text": text,
         **({"projection_v2": True} if mode else {}),
         **({"projection_receipt_only": True} if receipt_only else {}),
+        **({"source_message_id": body["messageId"]} if legacy else {}),
         **({"source_message_id": source["messageId"], "received_at": source["receivedAt"],
             "pairing_ref": source["pairingRef"]} if source is not None else {}),
-    }, meta=meta)
+    }
+    result = await session.call_tool("agentbridge_host_timeline_append", arguments, meta=meta)
+    if legacy and result.isError:
+        # A previous release may have committed this immutable key without
+        # the id. Only check its existing receipt, never append a second time.
+        original = {k: v for k, v in arguments.items() if k != "source_message_id"}
+        result = await session.call_tool("agentbridge_host_timeline_append",
+            {**original, "projection_receipt_only": True}, meta=meta)
     receipt = result.structuredContent or {}
     if receipt_only and not result.isError and receipt.get("status") == "unavailable" and receipt.get("recorded") is False:
         return {"recorded": False}

@@ -219,3 +219,14 @@ test('recover compacts oldest completed sent records near capacity while preserv
   assert(remainingSent.length<=5,`expected compaction down to target, got ${remainingSent.length}`);
   assert(remainingSent.some(e=>e.value.sequence===8));
 });
+
+test('only a pinned native source can link a sent receipt to the original Telegram id', async () => {
+  const h = setup();
+  await h.capture('11');
+  await h.capture('12', '公开答复', {role: 'assistant', originalMessageId: 11});
+  await h.capture('13', '普通答复', {role: 'assistant', event: {messageId: '13', replyToId: '11'}});
+  assert.equal(h.requests[0].source_message_id, undefined);
+  assert.equal(h.requests[1].source_message_id, 11);
+  assert.match(h.requests[1].message_key, /:assistant:12$/);
+  assert.equal(h.requests[2].source_message_id, undefined);
+});

@@ -25,6 +25,10 @@ class DirectReplies:
                     bot INTEGER NOT NULL,chat INTEGER NOT NULL,message INTEGER NOT NULL,part INTEGER NOT NULL,
                     state TEXT NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,not_before REAL NOT NULL DEFAULT 0,
                     receipt INTEGER,PRIMARY KEY(bot,chat,message,part),UNIQUE(bot,chat,receipt));
+                CREATE TABLE IF NOT EXISTS telegram_pending_replies(
+                    bot INTEGER NOT NULL,chat INTEGER NOT NULL,message INTEGER NOT NULL,
+                    task_id TEXT NOT NULL,operation TEXT NOT NULL,digest TEXT NOT NULL,requires_card INTEGER NOT NULL,
+                    PRIMARY KEY(bot,chat,message));
                 UPDATE telegram_direct_reply_attempts SET state='delivery_unknown' WHERE state='sending';
             """)
 
@@ -37,6 +41,14 @@ class DirectReplies:
     def _row(self, chat, message):
         return self.db.execute("SELECT * FROM telegram_direct_replies WHERE bot=? AND chat=? AND message=?",
                                (self.pilot.bot_id, chat, message)).fetchone()
+
+    def remember_pending(self, chat, message, answer, proof):
+        if (isinstance(proof, dict) and proof.get("digest") == hashlib.sha256(answer.encode()).hexdigest()
+                and type(proof.get("requiresCard")) is bool
+                and all(isinstance(proof.get(k), str) and proof[k] for k in ("taskId", "operationId"))):
+            self.db.execute("INSERT OR IGNORE INTO telegram_pending_replies VALUES(?,?,?,?,?,?,?)",
+                (self.pilot.bot_id, chat, message, proof["taskId"], proof["operationId"], proof["digest"],
+                 int(proof["requiresCard"])))
 
     def _finish(self, key, state, reason=None):
         with self.db:

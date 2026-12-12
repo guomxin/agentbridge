@@ -78,6 +78,45 @@ class WorkspaceChatResult:
 
 
 class WorkspaceApplication:
+    def today(self, account):
+        from .today import snapshot
+        return snapshot(self, account)
+
+    def daily_comparison(self, account, day, *, refresh=None):
+        from .daily_comparison import compare_day
+        if refresh is None:
+            if not self.store.view_instance_id(account):
+                raise PermissionError("当前宿主不可用。")
+            return compare_day(self.service, account, day)
+        if (not isinstance(refresh, dict) or set(refresh) != {"date", "instanceId", "expectedRevision"}
+                or not isinstance(refresh["instanceId"], str) or type(refresh["expectedRevision"]) is not int):
+            raise ValueError("请选择日期并确认当前宿主。")
+
+        def verify_origin():
+            with self.store._connect() as db:
+                db.execute("BEGIN")
+                binding = self.hosts.resolve(db, account["account_id"], instance_id=refresh["instanceId"],
+                                             expected_revision=refresh["expectedRevision"])
+                if binding["user_subject"] != account["user_subject"]:
+                    raise PermissionError("工作台账号已变化。")
+                return binding["endpoint_id"]
+
+        origin = verify_origin()
+        subject = account["user_subject"]
+        with self._comparison_lock:
+            if subject in self._comparing:
+                raise WorkspaceConflictError("本人已有对照查询正在进行，请稍后刷新已有记录。")
+            self._comparing.add(subject)
+        try:
+            pinned = {**account, "_workspace_view_instance": refresh["instanceId"]}
+            report = compare_day(self.service, pinned, day, refresh=True)
+            if verify_origin() != origin:
+                raise PermissionError("工作台绑定已变化，请刷新。")
+            return report
+        finally:
+            with self._comparison_lock:
+                self._comparing.discard(subject)
+
     def daily_digest_settings(self, account):
         return self.service.oa_digest_settings.get(account)
 
@@ -113,6 +152,8 @@ class WorkspaceApplication:
         self.host_routes = dict(host_routes or {})
         self.gateway = gateway
         self.performance = WorkspacePerformance(service.runtime_governance)
+        self._comparison_lock = threading.Lock()
+        self._comparing: set[str] = set()
         self._dispatch_instance_id = f"workspace-{uuid4()}"
         self._dispatch_stop = threading.Event()
         self._dispatch_workers_lock = threading.Lock()

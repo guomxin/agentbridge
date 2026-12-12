@@ -88,7 +88,7 @@ export function messageLatencyHtml(report) {
   return `<div class="view-head section-spaced"><div><h2>对话与投递耗时</h2>
     <p>按中央入账时间统计最近 ${escapeHtml(report.window_hours)} 小时。工作台对话请求、Telegram 历史和任务各取最近 ${escapeHtml(report.tail_limit)} 条记录。</p>
     <p>回复可能包含任务状态。快捷查询含登录等待。镜像只统计已入队的回复，所有分段收到回执才计时。首张办理卡只含填写和授权卡，记录关联时间，不代表屏幕显示时间。</p>
-    <p>未计时包括等待中、查询失败和证据不足的记录。Telegram 需按原消息配对，OpenClaw 私聊目前缺少这项关联。</p></div></div>
+    <p>未计时包括等待中、查询失败和证据不足的记录。Telegram 仅按原消息配对，OpenClaw 仅统计保留原消息关联和发送回执的私聊回复。</p></div></div>
     ${table(["宿主", "提问入口", "计时区间", "样本", "未计时", "P50", "P95"], rows)}
     <div class="view-head section-spaced"><div><h2>工作台异常与恢复</h2>
       <p>分母为已结束的宿主请求。超时只按明确的错误码计数，可能同时计入接收或结果未知。</p>

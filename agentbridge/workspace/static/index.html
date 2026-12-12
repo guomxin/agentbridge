@@ -157,8 +157,29 @@
           </header>
           <div class="task-sections" role="tablist" aria-label="任务视图">
             <button id="task-records-tab" class="secondary active" type="button" role="tab" aria-selected="true" aria-controls="task-records-panel">任务记录</button>
+            <button id="today-tab" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="today-panel" tabindex="-1">今日清单</button>
             <button id="business-watches-tab" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="business-watches-panel" tabindex="-1">我关注的事项</button>
           </div>
+          <section id="today-panel" role="tabpanel" aria-labelledby="today-tab" hidden>
+            <div class="today-bar">
+              <div><h3 id="today-title">今日清单</h3><p id="today-status" role="status"></p></div>
+              <button type="button" class="secondary" id="today-oa">查询 OA 待办</button>
+            </div>
+            <div id="today-groups"></div>
+            <section class="day-compare" aria-labelledby="compare-title">
+              <div class="today-bar">
+                <div><h3 id="compare-title">OA 与泰华工作日志对照</h3><p>按北京时间对照本人已办、已发和日志。只读查询，不生成或提交日志。</p></div>
+                <div class="day-controls">
+                  <input id="compare-date" type="date" aria-label="对照日期" required>
+                  <button type="button" class="secondary" id="compare-today">今天</button>
+                  <button type="button" class="primary" id="compare-live">实时对照</button>
+                </div>
+              </div>
+              <p id="compare-status" role="status"></p>
+              <div id="compare-sources"></div>
+              <div id="compare-results"></div>
+            </section>
+          </section>
           <div id="task-records-panel" class="task-records-panel" role="tabpanel" aria-labelledby="task-records-tab">
           <form id="task-filters" class="task-filters">
             <label class="task-search-label">任务名称<input id="task-search" type="search" maxlength="200" placeholder="搜索任务"></label>

@@ -2,8 +2,11 @@
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import json
+import re
 
 from .runtime_governance import _percentile
+from .telegram_delivery_diagnostics import telegram_legacy_message
 
 
 # Take a bounded tail *before* joining the timelines. There is no global date
@@ -39,23 +42,57 @@ _WORKSPACE = """
     GROUP BY d.dispatch_id
 """
 
-# telegram_timeline_projection.append pins both roles to the original incoming
-# message in scope_json. Legacy/unscoped rows and OpenClaw's distinct platform
-# ids cannot prove the correspondence. Count their questions as unmeasured.
+def _openclaw_source(scope_json, role, message_key):
+    """Pair native replies with an actual user key in the same bot namespace.
+
+    The user's final key segment is its original id. For an assistant it is
+    the outgoing receipt, never the incoming id. Only a pinned original
+    supplied separately by the native sender allows these two to be paired.
+    """
+    if not isinstance(message_key, str) or role not in ("user", "assistant"):
+        return None
+    key = re.fullmatch(r"telegram:v2:([0-9a-f]{64}):(user|assistant):([1-9][0-9]{0,15})", message_key)
+    if not key or key[2] != role or int(key[3]) >= 2**53:
+        return None
+    try:
+        scope = json.loads(scope_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(scope, list) or len(scope) != 12 or scope[10:] != [None, None]:
+        return None
+    original = scope[9]
+    if role == "user" and original is None:
+        original = int(key[3])
+    if (type(original) is not int or not 0 < original < 2**53
+            or (role == "user") != (original == int(key[3]))):
+        return None
+    return json.dumps([scope[:9], key[1], original], separators=(",", ":"))
+
+
+# A source must match both the complete frozen identity and the incoming id.
+# Unscoped, ambiguous and pre-upgrade answers remain unmeasured.
 _TELEGRAM = """
     WITH recent AS (
         SELECT subject, message_key, entry_id, endpoint_id, authority, role, scope_json
         FROM telegram_history_receipts ORDER BY rowid DESC LIMIT ?
     ), entries AS (
         SELECT e.agent_host AS host, r.subject, r.endpoint_id, r.authority, r.role, r.entry_id, t.created_at,
-               CASE WHEN e.agent_host IN ('nanobot', 'pi') AND json_valid(r.scope_json) THEN
+               CASE WHEN json_valid(r.scope_json) THEN
                    CASE WHEN json_array_length(r.scope_json) = 12
                           AND json_extract(r.scope_json, '$[0]') = r.subject
                           AND json_extract(r.scope_json, '$[1]') = e.agent_host
-                          AND json_type(r.scope_json, '$[9]') = 'integer'
-                          AND json_extract(r.scope_json, '$[9]') BETWEEN 1 AND 9007199254740991
-                          AND json_extract(r.scope_json, '$[11]') = r.authority
-                        THEN r.scope_json END
+                        THEN CASE
+                          WHEN e.agent_host = 'openclaw' AND length(r.authority)=64
+                                AND r.authority NOT GLOB '*[^0-9a-f]*'
+                            THEN telegram_openclaw_source(r.scope_json, r.role, r.message_key)
+                          WHEN e.agent_host IN ('nanobot', 'pi')
+                            AND json_type(r.scope_json, '$[9]') = 'integer'
+                            AND json_extract(r.scope_json, '$[9]') BETWEEN 1 AND 9007199254740991
+                            AND (json_extract(r.scope_json, '$[11]') = r.authority
+                              OR (length(r.authority)=64 AND r.authority NOT GLOB '*[^0-9a-f]*'
+                                AND telegram_legacy_message(e.agent_host,r.scope_json,r.endpoint_id,r.role,r.message_key)))
+                            THEN r.scope_json
+                        END END
                END AS source
         FROM recent r
         JOIN client_endpoints e ON e.endpoint_id = r.endpoint_id AND e.user_subject = r.subject
@@ -86,9 +123,12 @@ _QUICK_QUERY = """
     LEFT JOIN task_operations l ON l.task_id=t.task_id AND l.user_subject=t.user_subject
         AND l.operation_id=t.current_operation_id
     LEFT JOIN operations o ON o.operation_id=l.operation_id AND o.user_subject=t.user_subject
-    WHERE t.host_task_key GLOB 'quick-query:*'
-        AND CASE WHEN json_valid(t.summary_json) THEN json_extract(t.summary_json,'$.command.kind') END
-            = 'oa_pending_query'
+    WHERE CASE WHEN json_valid(t.summary_json) THEN
+        (t.host_task_key GLOB 'quick-query:*' AND json_extract(t.summary_json,'$.command.kind') = 'oa_pending_query')
+        OR (t.agent_host='openclaw' AND e.client_type='telegram'
+            AND t.host_task_key GLOB '*|telegram-pending:*'
+            AND json_type(t.summary_json,'$.telegramPendingQuery') = 'true')
+        END
 """
 
 
@@ -164,6 +204,8 @@ def message_latency(db, now=None):
                 measure(row["host"], "workspace", "telegram_receipt", reply, _timestamp(row["receipt"]))
     if {"telegram_history_receipts", "user_timeline", "client_endpoints"} <= tables and any(
             row[1] == "scope_json" for row in db.execute("PRAGMA table_info(telegram_history_receipts)")):
+        db.create_function("telegram_openclaw_source", 3, _openclaw_source, deterministic=True)
+        db.create_function("telegram_legacy_message", 5, telegram_legacy_message, deterministic=True)
         for row in db.execute(_TELEGRAM, (_TAIL_LIMIT,)):
             measure(row["host"], "telegram", "reply", _timestamp(row["question"]),
                     _timestamp(row["reply"]), row["questions"])

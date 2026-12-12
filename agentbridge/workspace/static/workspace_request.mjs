@@ -2,6 +2,7 @@ import { cancellationError, abortableDelay } from "./workspace_lifecycle.mjs";
 import { skillTrialBinding } from "./workspace_skill_trial.mjs";
 
 const hostViews = new Set([
+  "/api/today", "/api/daily-comparison",
   "/api/current", "/api/history", "/api/tasks", "/api/tasks/history", "/api/tasks/projections",
   "/api/artifacts/history", "/api/events", "/api/events/stream", "/api/timeline", "/api/timeline/stream",
   "/api/skill-conversation", "/api/chat/dispatches", "/api/chat/history", "/api/gateway", "/api/credential-health",

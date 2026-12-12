@@ -493,6 +493,8 @@ async def notifications(host, record, action, body, *, paired_session=None):
                 })
                 continue
             if local_run:
+                from .telegram_pending_read import terminal_operation
+                pending = terminal_operation(task, event)
                 _record_claim(path, delivery, req["endpoint"], local_run, attempt)
                 deliveries.append(
                     {
@@ -501,6 +503,7 @@ async def notifications(host, record, action, body, *, paired_session=None):
                         "runId": local_run,
                         "taskId": task["taskId"],
                         "status": TERMINAL[kind],
+                        **({"pendingReadOperation": pending} if pending else {}),
                     }
                 )
             elif tg_command:
@@ -649,11 +652,17 @@ class TerminalMessages:
 
     def _deliver_terminal_event(self, chat, binding, digest, event, original_message):
         from .telegram_errors import TelegramUnavailable, numeric
+        from .telegram_pending_read import reply_confirmed
 
         pilot = self.pilot
         delivery = event["deliveryId"]
         active, proof = pilot._binding(chat)
         if active != binding or proof != digest:
+            return
+        # Recheck on the sole sending thread, including when the successful
+        # read event arrived before the original answer's Telegram receipt.
+        if reply_confirmed(pilot, chat, original_message, digest, event):
+            self._ack_receipt(binding, delivery, event["runId"], event["attempt"], True)
             return
         with pilot.db:
             inserted = pilot.db.execute(
@@ -704,6 +713,7 @@ class TerminalMessages:
             self._ack_receipt(binding, delivery, event["runId"], event["attempt"], row[0] == "delivered")
 
     def flush_deferred(self, *, chat=None, run_id=None):
+        from .telegram_pending_read import awaiting_card
         self.workspace_queries.drain()
         self.steps.drain()
         if self.workspace_results:
@@ -729,6 +739,11 @@ class TerminalMessages:
                 (pilot.bot_id, item_chat, binding["user_subject"], digest, event["runId"]),
             ).fetchone()
             if not original:
+                continue
+            # Give only the first in-flight card a short chance to settle.
+            # Never wait for retries, and never infer success from elapsed time.
+            if (awaiting_card(pilot, item_chat, original["message"], event)
+                    and now < min(expires_at - 1, event.setdefault("_cardWaitUntil", now + 5))):
                 continue
             self._deferred_terminal.pop(key, None)
             try:
@@ -895,7 +910,8 @@ class TerminalMessages:
             ).fetchone()
             if not original:
                 continue
-            if original["state"] in ("accepting", "working"):
+            from .telegram_pending_read import awaiting_card
+            if original["state"] in ("accepting", "working") or awaiting_card(pilot, chat, original["message"], event):
                 # Keep this leased delivery in memory so reconcile() flushes it immediately
                 # once the LLM reply completes instead of waiting for the 60s central lease timeout.
                 key = (chat, event["deliveryId"])

@@ -498,6 +498,9 @@ class Host:
         if action == "lookup":
             if not row:
                 return {"runId": None}
+            if row["state"] == "completed" and self.coordinator and key[2].startswith("telegram:"):
+                from nanobot_agentbridge.telegram_pending_read import lookup_answer
+                flags.update(lookup_answer(self.user_directory(record), row["id"], key[1], row["answer"]))
             return {"runId": row["id"], "state": row["state"], "answer": row["answer"], **flags}
         if row is None or row["id"] != body.get("runId"):
             raise HTTPException(403)

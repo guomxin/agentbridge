@@ -183,7 +183,7 @@ export class DurableTimelineProjection {
     const routeNamespace=hash(JSON.stringify([this.router.endpoint?.url,binding.channel,account,botId,sessionKey,endpointKey]));
     return {routeNamespace,namespace:hash(JSON.stringify([credential,routeNamespace]))};
   }
-  capture({resolved,sessionKey,endpointKey,role,text,event={},context={},taskId=null}) {
+  capture({resolved,sessionKey,endpointKey,role,text,event={},context={},taskId=null,originalMessageId=null}) {
     const selected=publicTimelineText(text);
     if (!selected) return Promise.resolve(false);
     const binding=resolved.binding;
@@ -203,6 +203,12 @@ export class DurableTimelineProjection {
       const request={agent_host:'openclaw',projection_v2:true,endpoint_key:endpointKey,client_type:'telegram',external_subject:binding.senderId,
         conversation_ref:sessionKey,message_key:messageKey,role,text:selected,account_id:binding.accountId ?? null,label:binding.label ?? null,
         route:{channel:'telegram',to,accountId:binding.accountId ?? null,threadId:null},task_id:taskId ?? null};
+      // Only the authenticated native reply path owns an exact incoming id.
+      // Keep the outgoing receipt as the idempotency key. Do not guess from
+      // the session's latest turn or untrusted event metadata.
+      if (role === 'assistant' && Number.isSafeInteger(originalMessageId) && originalMessageId > 0) {
+        request.source_message_id = originalMessageId;
+      }
       record=this.journal.reserve({schemaVersion:NAMESPACE,namespace,messageKey,bindingKey:binding.key,sessionKey,endpointKey,
         payloadHash:requestHash(request,hash(text)),sourceTextSha256:hash(text),textSha256:hash(selected),request,createdAt:this.now()});
       if (record.state==='sent') return Promise.resolve(this.hasMatchingReceipt(record,record));

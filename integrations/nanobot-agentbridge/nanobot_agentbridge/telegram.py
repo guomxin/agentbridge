@@ -780,6 +780,7 @@ class TelegramPilot:
                 answer = telegram_answer(evidence.get("final_text"))
                 if self.direct_replies._row(chat, message):
                     with self.db:
+                        self.direct_replies.remember_pending(chat, message, answer, evidence.get("pending_read"))
                         self.timeline.queue(chat, message, "assistant", answer,
                             projection_mode="host_result_v2", source_state="completed")
                 self.deliver(chat, message, answer, ordinary=True)

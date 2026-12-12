@@ -2421,7 +2421,18 @@ class CentralCapabilityService:
             raise ValueError("task_scope is invalid")
         if planning_repair_source_task_id and (tool_name != "agentbridge_task_plan_prepare" or task_scope != "independent"):
             raise TaskIntegrityError("planning repair source requires an independent plan preparation")
-        if agent_host in PRIVATE_BOT_HOSTS and (client_type == "telegram" or endpoint_key.startswith("telegram:")):
+        private_pending = agent_host == "openclaw" and "|telegram-pending:" in host_task_key
+        if private_pending:
+            # This host-native shortcut is for an existing private endpoint.
+            # Ordinary ensure_endpoint can register or reactivate an endpoint.
+            from .telegram_timeline_projection import _source
+            if (tool_name != "oa_workflow_pending_list" or client_type != "telegram"
+                    or not re.fullmatch(re.escape(conversation_ref) + r"\|telegram-pending:[0-9a-f]{64}", host_task_key)):
+                raise TaskIntegrityError("Invalid Telegram pending query source")
+            self.user_grants.require_capability(user_subject, "oa.workflow.pending.list")
+            endpoint = self.tasks.endpoint_for_key(user_subject=user_subject, agent_host=agent_host, endpoint_key=endpoint_key)
+            endpoint_reused = True
+        elif agent_host in PRIVATE_BOT_HOSTS and (client_type == "telegram" or endpoint_key.startswith("telegram:")):
             from agentbridge.workspace.telegram_pilot_links import TelegramPilotLinks
             parts = endpoint_key.split(":")
             if (len(parts) != 3 or parts[0] != "telegram" or client_type != "telegram"
@@ -2564,6 +2575,13 @@ class CentralCapabilityService:
                 minimum_level="L3",
             )
         with store_transaction(self.tasks) as connection:
+            if private_pending:
+                from .task_projections import _endpoint_from_row
+                current, _ = _source(connection, user_subject, agent_host, host_instance_id, token_id,
+                                     endpoint_key, external_subject, account_id, conversation_ref, route)
+                if current["endpoint_id"] != endpoint["endpoint_id"]:
+                    raise TaskIntegrityError("Telegram endpoint changed before pending query")
+                endpoint = _endpoint_from_row(current)
             task, task_reused = self.tasks.ensure_task(
                 user_subject=user_subject,
                 agent_host=agent_host,
@@ -2572,6 +2590,7 @@ class CentralCapabilityService:
                 active_conversation_ref=conversation_ref,
                 title=title,
                 summary={**({"workspaceQueryGroup": workspace_query_group} if workspace_query_group else {}),
+                    **({"telegramPendingQuery": True} if private_pending else {}),
                     **({"planRepair": plan_repair} if plan_repair else {}),
                     **({"piReportPlan": planning_report_plan_id} if planning_report_plan_id else {})} or None,
                 connection=connection,

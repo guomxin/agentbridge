@@ -14,6 +14,7 @@ import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming, clearWorkspaceTimings } from "./workspace_performance.mjs";
 import { createProjectionQueue, createProjectionOrder, applyCurrentSnapshot, enqueueActionableSources } from "./workspace_projection.mjs";
 import { createWorkspaceViewState, createReadingScroll, createPreparationHandoff, timelineNodeMatchesKey } from './workspace_navigation.mjs';
+import { createToday } from './workspace_today.mjs';
 import { createTaskSearch } from './workspace_task_search.mjs';
 import { createBusinessWatches } from './workspace_watches.mjs';
 import { createDailyDigestSettings } from './workspace_daily_digest.mjs';
@@ -147,9 +148,24 @@ const businessWatches = createBusinessWatches({document, $, getScope:() => viewS
   request:(path,scope,options) => scopedApi(scope)(path,options)});
 const dailyDigestSettings = createDailyDigestSettings({document, $, getScope:() => viewScope,
   request:(path,scope,options) => scopedApi(scope)(path,options)});
+const todayPanel = createToday({document, $, getScope:() => viewScope, selection:() => state.hostChoices,
+  request:(path,scope,options) => scopedApi(scope)(path,options), queryPending:queryOaPending,
+  openTask:taskId => loadTaskDetail(taskId),
+  openWatch:async id => {
+    const current = viewScope;
+    await selectTaskPanel("watches");
+    if (current.current() && state.taskPanel === "watches") await businessWatches.select(id);
+  }});
+async function openToday(compare) {
+  const current = sessionScope;
+  if (await switchView("tasks", undefined, {skipPanel:true}) === false || !current.current()) return;
+  selectTaskPanel("today", {load:false});
+  await todayPanel.activate(compare);
+  if (compare && current.current() && state.taskPanel === "today") $("#compare-title").scrollIntoView({block:"start"});
+}
 const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   handleComposerDrop, addComposerFiles, clearComposerAttachments, renderComposerAttachments, beginComposerTrial, clearComposerTrial, renderComposerTrial, sendChat } = createComposer({
-  document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending,
+  document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending, openToday,
 });
 const { loadSkillDrafts, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
   document, state, $, api, startTrial, getScope: () => viewScope,
@@ -171,7 +187,7 @@ const projectionQueue = createProjectionQueue({
       invalidate: sourceId => projectionOrder.invalidate(sourceId),
       enqueue: sourceId => projectionQueue.enqueue(sourceId),
     });
-    if (state.activeView === "tasks" && state.taskPanel !== 'watches' && state.selectedTaskId === detail.task.task_id) loadTaskDetail(detail.task.task_id);
+    if (state.activeView === "tasks" && state.taskPanel === 'records' && state.selectedTaskId === detail.task.task_id) loadTaskDetail(detail.task.task_id);
   },
   retire: retireTaskCard,
   render: () => { renderChatTimeline(); scrollChat(); },
@@ -207,6 +223,7 @@ function resetWorkspaceState() {
   $("#workspace-host").disabled = true;
   $("#workspace-host").replaceChildren();
   $("#host-name").textContent = "智能体";
+  todayPanel.reset();
   businessWatches.reset();
   dailyDigestSettings.reset();
   selectTaskPanel('records', {load:false});
@@ -302,18 +319,20 @@ function bindActions() {
     loadGatewayStatus();
   });
   $("#refresh-tasks").addEventListener("click", () => {
+    if (state.taskPanel === 'today') return todayPanel.refresh();
     if (state.taskPanel !== 'watches') return loadTasks();
     businessWatches.refresh();
     dailyDigestSettings.refresh({review:true});
   });
-  $('#task-records-tab').addEventListener('click', () => selectTaskPanel('records'));
-  $('#business-watches-tab').addEventListener('click', () => selectTaskPanel('watches'));
-  for (const [id, panel] of [['#task-records-tab','records'], ['#business-watches-tab','watches']]) {
+  for (const [i, [id, panel]] of taskTabs.entries()) {
+    $(id).addEventListener('click', () => selectTaskPanel(panel));
     $(id).addEventListener('keydown', event => {
       if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
       event.preventDefault();
-      const target = event.key === 'Home' ? 'records' : event.key === 'End' ? 'watches' : panel === 'records' ? 'watches' : 'records';
-      selectTaskPanel(target); $(target === 'records' ? '#task-records-tab' : '#business-watches-tab').focus();
+      const index = event.key === "Home" ? 0 : event.key === "End" ? taskTabs.length - 1 :
+        (i + (event.key === "ArrowLeft" ? -1 : 1) + taskTabs.length) % taskTabs.length;
+      const [tab, next] = taskTabs[index];
+      selectTaskPanel(next); $(tab).focus();
     });
   }
   taskSearch.bind();
@@ -591,12 +610,13 @@ async function logout() {
   location.reload();
 }
 
-async function switchView(view, permit) {
+async function switchView(view, permit, {skipPanel = false} = {}) {
   if (view === state.activeView && view === "skills") return true;
   const previousScope = viewScope;
   if (!await canLeaveSkillEditor(permit) || !previousScope.current()) return false;
   if (view !== 'chat') preparationHandoff.cancel();
   if (view !== state.activeView) {
+    todayPanel.deactivate();
     businessWatches.deactivate();
     dailyDigestSettings.deactivate();
     viewScope.dispose();
@@ -614,35 +634,36 @@ async function switchView(view, permit) {
   });
   if (view === "tasks") {
     $("#task-detail").classList.add("mobile-empty");
-    if (state.taskPanel === 'watches') {
-      businessWatches.activate();
-      dailyDigestSettings.activate();
-    }
-    else loadTasks();
+    if (!skipPanel) activateTaskPanel(state.taskPanel);
   }
   if (view === "endpoints") loadEndpoints();
   if (view === "skills") loadSkills();
   return true;
 }
 
-function selectTaskPanel(panel, {load = true} = {}) {
-  const watches = panel === 'watches';
-  state.taskPanel = watches ? 'watches' : 'records';
-  for (const [id, selected] of [['#task-records-tab', !watches], ['#business-watches-tab', watches]]) {
-    $(id).classList.toggle('active', selected); $(id).setAttribute('aria-selected', String(selected));
-    $(id).tabIndex = selected ? 0 : -1;
+const taskTabs = [["#task-records-tab","records"], ["#today-tab","today"], ["#business-watches-tab","watches"]];
+function activateTaskPanel(panel) {
+  if (panel === "today") return todayPanel.activate();
+  if (panel === "watches") {
+    dailyDigestSettings.activate();
+    return businessWatches.activate();
   }
-  $('#task-records-panel').hidden = watches; $('#business-watches-panel').hidden = !watches;
-  if (watches) { viewScope.replace('task-detail').dispose(); state.taskDetailRequest++; }
+  return loadTasks();
+}
+
+function selectTaskPanel(panel, {load = true} = {}) {
+  state.taskPanel = panel;
+  for (const [id, name] of taskTabs) {
+    const selected = panel === name;
+    $(id).classList.toggle("active", selected); $(id).setAttribute("aria-selected", String(selected));
+    $(id).tabIndex = selected ? 0 : -1;
+    $(id.replace("-tab","-panel")).hidden = !selected;
+  }
+  if (panel !== "records") { viewScope.replace("task-detail").dispose(); state.taskDetailRequest++; }
+  todayPanel.deactivate();
   businessWatches.deactivate();
   dailyDigestSettings.deactivate();
-  if (load && state.activeView === 'tasks') {
-    if (watches) {
-      businessWatches.activate();
-      dailyDigestSettings.activate();
-    }
-    else loadTasks();
-  }
+  if (load && state.activeView === "tasks") return activateTaskPanel(panel);
 }
 
 async function openBusinessWatch(target) {
@@ -1590,6 +1611,7 @@ function scheduleTaskSync(taskId, eventType) {
   if (!taskId) return;
   projectionOrder.invalidate(taskId);
   projectionQueue.enqueue(taskId);
+  todayPanel.schedule();
   lifecycle.clearTimer(state.taskListTimer);
   state.taskListTimer = sessionScope.timeout(() => loadTasks({automatic:true}), 260);
   if (["task.operation.failed", "task.operation.outcome_unknown"].includes(eventType)) {
@@ -1603,7 +1625,7 @@ async function loadTasks(options = {}) {
 }
 
 async function loadTaskDetail(taskId, {fromWaiting = false} = {}) {
-  if (state.taskPanel === 'watches') selectTaskPanel('records', {load:false});
+  if (state.taskPanel !== 'records') selectTaskPanel('records', {load:false});
   const scope = viewScope.replace("task-detail");
   const api = scopedApi(scope);
   state.selectedTaskId = taskId;
@@ -1846,6 +1868,7 @@ function refreshWorkspaceState() {
   checkClientVersion();
   loadGatewayStatus();
   if (state.activeView === 'tasks' && state.taskPanel === 'watches') dailyDigestSettings.refresh();
+  if (state.activeView === 'tasks' && state.taskPanel === 'today') todayPanel.refresh();
   if (!state.eventSource) openTimelineStream();
 }
 

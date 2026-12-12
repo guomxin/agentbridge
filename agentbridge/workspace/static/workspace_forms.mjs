@@ -1,3 +1,4 @@
+import { dayIntent } from "./workspace_today.mjs";
 import { isCancellation, cancellationError } from "./workspace_lifecycle.mjs";
 import { skillTrialTitle, skillTrialBinding } from "./workspace_skill_trial.mjs";
 import { isCurrentOwnOaPendingQuery } from "./workspace_quick_query.mjs";
@@ -21,7 +22,7 @@ function supportsPendingQuery(choices) {
     (host.host_type === "openclaw" && host.instance_id === "openclaw-default"));
 }
 
-export function createComposer({ document, state, $, toast, getScope, executeChatMessage, queryOaPending, FileReader = globalThis.FileReader, crypto = globalThis.crypto }) {
+export function createComposer({ document, state, $, toast, getScope, executeChatMessage, queryOaPending, openToday, FileReader = globalThis.FileReader, crypto = globalThis.crypto }) {
   let attachmentGeneration = 0;
   let trialScope = null;
   let quickQueryScope = null;
@@ -311,6 +312,12 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         clearComposerTrial(trial);
         if (textarea.value.trim() === message) textarea.value = "";
       }, () => clearComposerTrial(trial));
+      return;
+    }
+    const intent = openToday && !attachments.length && dayIntent(message);
+    if (intent) {
+      textarea.value = "";
+      await openToday(intent === "compare");
       return;
     }
     if (queryOaPending && !attachments.length && isCurrentOwnOaPendingQuery(message)
