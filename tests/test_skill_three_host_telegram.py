@@ -118,3 +118,28 @@ def test_duplicate_private_finals_do_not_pass(monkeypatch, case):
         observe(monkeypatch, {"id": case}, frames)
     _, _, meta = observe(monkeypatch, {"id": case}, [([sent(11, "one", 2)], transcript("current"))] * 3)
     assert meta["replyMode"] == "message_tool" and meta["replyReceipts"] == [11]
+
+
+@pytest.mark.parametrize("mismatch", [None, "peer", "tool", "other", "old", "id", "unfinished", "failed"])
+def test_private_message_tool_requires_actual_matching_bot_receipt(tmp_path, mismatch):
+    import json
+
+    folder = tmp_path / "openclaw/agents/main/sessions"
+    folder.mkdir(parents=True)
+    fixture = SimpleNamespace(home=tmp_path, _skill_reply_mode="message_tool")
+    messages = [
+        {"role": "user", "sourceChannel": "telegram", "senderId": "502" if mismatch == "peer" else "501",
+         "content": "old" if mismatch == "old" else "query"},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "t1", "name": "message", "arguments": {"action": "send"}}]},
+        {"role": "toolResult", "toolName": "message", "toolCallId": "bad" if mismatch == "tool" else "t1",
+         "isError": False, "content": [{"type": "toolResult", "text": json.dumps(
+             {"ok": True, "messageId": "12" if mismatch == "id" else "11"})}]},
+    ]
+    key = {"threadId": "thread", "turnId": "turn"}
+    records = [{"type": "model.completed", "data": {**key, "messagesSnapshot": messages}}]
+    if mismatch != "unfinished":
+        records.append({"type": "session.ended", "data": {**key, "status": "error" if mismatch == "failed" else "success"}})
+    (folder / "test.jsonl").write_text("\n".join(map(json.dumps, records)))
+    wire = {**sent(11, "answer", 3 if mismatch == "other" else None), "chat": {"id": 501}}
+    assert tg.native_send_receipt(fixture, "query", [wire], 2) == (None if mismatch else 11)

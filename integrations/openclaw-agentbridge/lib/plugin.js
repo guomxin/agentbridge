@@ -358,7 +358,10 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
     const delivery = result && telegramReferenceReply.bindRead(
       context, currentUserPrompt(event.prompt, context.sessionKey, coordinator),
     );
-    return result ? { ...result, prependSystemContext: [HOST_CONTEXT_GUIDANCE,result.prependSystemContext,delivery].filter(Boolean).join("\n\n") } : result;
+    return result ? { ...result,
+      prependSystemContext: [HOST_CONTEXT_GUIDANCE,result.prependSystemContext,delivery].filter(Boolean).join("\n\n"),
+      ...(delivery ? {prependContext: [result.prependContext, delivery].filter(Boolean).join("\n\n")} : {}),
+    } : result;
   });
 
   // 2026.7.1 exposes per-provider-call diagnostics. TTFB is available; a first

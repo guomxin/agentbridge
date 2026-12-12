@@ -251,6 +251,70 @@ def turn_terminal(messages, prompt):
     return None
 
 
+def native_send_receipt(fixture, prompt, visible, update):
+    """Match the SDK's completed message(send) to the actual loopback Bot API id.
+
+    In message-tool mode a final send can end in a tool result, without
+    assistant text or Telegram reply_to metadata. A send attempt alone,
+    an assistant mirror, and a generic tool success are all insufficient.
+    """
+    if fixture._skill_reply_mode != "message_tool" or not getattr(fixture, "home", None):
+        return None
+    directory = fixture.home / "openclaw/agents/main/sessions"
+    delivered = {str(m["message_id"]) for m in visible
+                 if m.get("chat", {}).get("id") == PEER and m.get("text")
+                 and (reply_target(m) == str(update) or
+                      not any(k in m for k in ("reply_parameters", "reply_to_message_id")))}
+    if not delivered:
+        return None
+    for path in directory.glob("*.jsonl"):
+        completed = {}
+        try:
+            lines = path.read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            if '"model.completed"' not in line and '"session.ended"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # Last frame may still be in flight.
+            data = record.get("data") or {}
+            key = data.get("threadId"), data.get("turnId")
+            if not all(key) or any(data.get(k) for k in ("promptError", "aborted", "timedOut", "yieldDetected")):
+                continue
+            if record.get("type") == "session.ended" and data.get("status") == "success" and key in completed:
+                return completed[key]
+            if record.get("type") != "model.completed":
+                continue
+            messages = data.get("messagesSnapshot") or []
+            user = next((m for m in reversed(messages) if m.get("role") == "user"), {})
+            if (len(messages) < 3 or user.get("sourceChannel") != "telegram" or
+                    str(user.get("senderId")) != str(PEER) or _plain(user).strip() != prompt.strip()):
+                continue
+            assistant, result = messages[-2:]
+            if (assistant.get("role") != "assistant" or assistant.get("stopReason") != "toolUse" or
+                    result.get("role") != "toolResult" or result.get("toolName") != "message"
+                    or result.get("isError") is not False or not result.get("toolCallId")):
+                continue
+            calls = [c for c in assistant.get("content", []) if isinstance(c, dict) and c.get("type") == "toolCall"
+                     and c.get("name") == "message" and c.get("id") == result["toolCallId"]
+                     and (c.get("arguments") or {}).get("action") == "send"]
+            if len(calls) != 1:
+                continue
+            for part in result.get("content", []):
+                if not isinstance(part, dict) or part.get("type") != "toolResult":
+                    continue
+                try:
+                    receipt = json.loads(part.get("text", ""))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(receipt, dict) and receipt.get("ok") is True and str(receipt.get("messageId")) in delivered:
+                    completed[key] = int(receipt["messageId"])
+    return None
+
+
 def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
     transport = fixture._skill_telegram
     if not continuous and not case.get("requires"):
@@ -295,7 +359,13 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
             # The initial fill card is a proactive send during tool execution.
             # Keep it, but wait for this turn's terminal assistant AND wire reply.
             terminal = turn_terminal(messages, case["prompt"])
-            finished = central_stop if stop else recovery or (replies and terminal)
+            native = (native_send_receipt(fixture, case["prompt"], visible, update)
+                      if stable >= 2 and not stop and not case.get("requires") and not terminal else None)
+            unconfirmed = (len(visible) == len(replies) == 1 and
+                           replies[0].get("text") == "本次未能确认完整的只读答复，请在原会话核对任务状态。未自动重试。")
+            if unconfirmed and stable >= 2:
+                raise RuntimeError("Private read outcome not confirmed")
+            finished = central_stop if stop else recovery or (replies and terminal) or native
             if finished and stable >= 2:
                 if case["id"] in {"similar", "similar-paraphrase", "pending-single", "pending-batch"}:
                     if len(visible) != 1 or len(replies) != 1 or card:
@@ -304,7 +374,7 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
                     'replyMode': fixture._skill_reply_mode,
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': True,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
-                    'originalReplyConfirmed': True, 'replyReceipts': [m['message_id'] for m in replies],
+                    'originalReplyConfirmed': bool(replies), 'nativeSendReceipt': native, 'replyReceipts': [m['message_id'] for m in replies],
                     'priorTurnDeliveries': late, 'modelTerminal': bool(terminal),
                     **({'stoppedBeforeModel': True} if central_stop else {}),
                     'model': (terminal or {}).get('model'), 'provider': (terminal or {}).get('provider')}

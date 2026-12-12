@@ -40,6 +40,8 @@ class Model:
         self.business_calls = 0
         self.builtins = set()
         self.history_checks = 0
+        self.overload_after_tool = False
+        self.continued = 0
 
     def reply(self, data):
         self.model_inputs += 1
@@ -48,6 +50,14 @@ class Model:
         if self.builtins:
             raise ValueError("unexpected_native_or_control_tool")
         messages = data["messages"]
+        if self.overload_after_tool and messages[-1].get("role") == "tool":
+            assert all(s in str(messages[-1]["content"]) for s in ("采购申请", "验收申请"))
+            if not self.failures:
+                assert names
+                raise ValueError("overloaded")  # model_server turns this into a provider error
+            assert not names and self.failures == ["overloaded"]
+            self.continued += 1
+            return "本人有采购申请和验收申请。", None
         if not names:
             if any(m.get("role") == "tool" for m in messages):
                 raise ValueError("sample_received_business_tools")
@@ -153,6 +163,7 @@ def pi_fixture(directory, node, sdk):
 def verify(post, model, accounts):
     assert post("ready").json()["hostType"] == "pi"
     runs = {}
+    model.overload_after_tool = True
     for label, binding in accounts.items():
         key = "pi-sdk-" + label
         payload = {"binding": binding, "requestKey": key}
@@ -182,7 +193,8 @@ def verify(post, model, accounts):
         time.sleep(.1)
     assert (second["state"], second["answer"], model.history_checks) == ("completed", "只读对话。", 1), (second["state"],model.history_checks)
     assert post("skill-model", binding=accounts["a"], system="文本试用", prompt="模型样例").json()["execution"] == "tool_free_completion"
-    assert not model.failures and not model.builtins and model.business_calls == 1
+    assert model.failures == ["overloaded"] and model.continued == 1
+    assert not model.builtins and model.business_calls == 1
     return {"passed": True, "sdk": "1.6.0", "adapter": PI_ADAPTER_VERSION, "subjects": 2, "businessReads": model.business_calls,
             "syntheticModel": True, "syntheticDownstream": True}
 

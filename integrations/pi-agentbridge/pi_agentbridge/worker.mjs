@@ -68,9 +68,17 @@ async function main() {
     getSystemPromptSource: () => undefined, getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
     extendResources() {}, async reload() {},
   };
+  // The SDK can resume the same in-memory projection after an explicit
+  // overload. Never restart the user turn or replay a dispatched tool.
+  let called = false, resumed = false, answerOnly = false, streamed = false;
+  const settingsManager = sdk.SettingsManager.inMemory({
+    retry: { enabled: false, maxRetries: 1, baseDelayMs: 1800 }, compaction: { enabled: false },
+  });
   const tools = request.tools.map(definition => ({
     ...definition, label: definition.name,
     async execute(callId, args) {
+      if (answerOnly) throw new Error("Model continuation cannot dispatch tools");
+      called = true;
       send("tool", { callId, name: definition.name, arguments: args });
       const next = await input.next();
       if (next.done) throw new Error("Tool connection closed");
@@ -102,14 +110,30 @@ async function main() {
   const { session } = await sdk.createAgentSession({
     cwd: process.cwd(), agentDir: process.env.PI_CODING_AGENT_DIR, modelRuntime: runtime, model, resourceLoader: loader,
     tools: names, customTools: tools, sessionManager: manager, thinkingLevel: "off",
-    settingsManager: sdk.SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+    settingsManager,
   });
   try {
     if (session.getActiveToolNames().sort().join(",") !== [...names].sort().join(",")) throw new Error("Unexpected tools");
     let settled;
     session.subscribe(event => {
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        streamed ||= !!event.assistantMessageEvent.delta;
         send("delta", { text: event.assistantMessageEvent.delta });
+      } else if (event.type === "message_end" && event.message.role === "assistant") {
+        const m = event.message;
+        if (answerOnly && (m.stopReason === "toolUse" || m.content?.some(p => p.type === "toolCall"))) {
+          void session.abort();
+          return;
+        }
+        const overloaded = m.stopReason === "error" && /\boverloaded\b/i.test(m.errorMessage ?? "");
+        const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
+        settingsManager.setRetryEnabled(!resumed && !streamed && empty && overloaded);
+        if (m.stopReason === "error") send("model_error", { reason: overloaded ? "overload" : "provider" });
+      } else if (event.type === "auto_retry_start") {
+        resumed = true;
+        answerOnly = called;
+        if (answerOnly) session.setActiveToolsByName([]);
+        settingsManager.setRetryEnabled(false);
       } else if (event.type === "agent_settled") {
         settled = !event.aborted;
       }

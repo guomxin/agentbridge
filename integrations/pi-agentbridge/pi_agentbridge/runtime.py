@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -89,6 +90,8 @@ class PiRuntime:
                         final = event
                     elif kind == "final" and mode != "ready" and isinstance(event.get("text"), str) and len(event["text"]) <= 200_000:
                         final = event
+                    elif kind == "model_error" and mode == "chat" and event.get("reason") in ("overload", "provider"):
+                        logging.getLogger(__name__).warning("Pi model run=%s category=%s", run, event["reason"])
                     elif kind == "delta" and mode == "chat" and isinstance(event.get("text"), str):
                         total += len(event["text"])
                         if total > 200_000:
