@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { rankSkillCandidates } from "./skill-ranking.js";
-import { boundToolScope } from "./tool-scopes.js";
+import { loadInstructions, permissionInstructions, readGuard, readInstructions, readIntent } from "./skill-preload.js";
+import { boundToolScope, staticToolScope } from "./tool-scopes.js";
 
 const LIMIT_CUE = /^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只(?:能|准|允许)?|仅(?:限|能|允许)?|务必只)(?:使用|调用|选用|启用|用)|(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|^(?:please\s+)?(?:only\s+use|use\s+only)\s+/iu;
 const SKILL_CUE = /助手|助理|技能|账号|帐号|账户|名为|[“「《"\x60]|(?:skill|assistant)\b|[a-z0-9]+[-_.][a-z0-9]+/iu;
@@ -118,13 +119,21 @@ function draftReceipts(router) {
   return receipts;
 }
 export function captureWorkLogDraft(router, context, identity, taskId, result) {
-  if (!taskId || result?.isError || result?._meta || result?.meta || identity.binding?.channel !== "telegram") return;
+  if (result?.isError || result?._meta || result?.meta || identity.binding?.channel !== "telegram") return;
   const key = skillRunKey(context, identity, router);
   const binding = key && runState(router).bindings.get(key);
   if (binding?.skillId !== "oa-work-log" || !["preview", "fill"].includes(binding.profile)) return;
-  const plan = result.structuredContent?.plan;
+  const plan = result?.structuredContent?.plan;
   const projection = plan?.resultProjection;
-  if (plan?.taskId !== taskId || plan.state !== "succeeded" || !plan.planId) return;
+  if (!plan?.taskId || !plan.planId || (taskId && taskId !== plan.taskId)) return;
+  // A later plan_get is not itself a task-creating call. It may complete only
+  // the plan witnessed by this run's own authenticated prepare.
+  if (binding.workPlan) {
+    if (binding.workPlan.id !== plan.planId || binding.workPlan.task !== plan.taskId) return;
+  } else if (taskId && ["running", "waiting_user", "succeeded"].includes(plan.state)) {
+    binding.workPlan = {id:plan.planId, task:taskId};
+  } else return;
+  if (plan.state !== "succeeded") return;
   let text;
   if (plan.effectOutcome === "no_effect" && plan.terminalReason === "no_eligible_source_items" &&
       plan.emptyWorkLog?.profile === binding.profile && typeof plan.emptyWorkLog.message === "string" &&
@@ -242,6 +251,18 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
     return { status: "rejected", error: { code: "SKILL_EXCLUSIVE_SELECTION",
       message: "缺少本轮助手选择上下文，请核对原任务。" } };
   }
+  if (selection?.preparation) {
+    if (selection.stop) return {status:"rejected", error:{code:"SKILL_PRELOAD_FAILED",message:selection.stop}};
+    if (!selection.ready) return pendingLoadRejection();
+    const guard = readGuard(selection.intent, toolName, params);
+    if (guard) return guard;
+  } else if (restrictions && !selection && context.runId && context.sessionKey) {
+    for (const [other, restriction] of restrictions) {
+      if (!restriction.preparation) continue;
+      const [, session, run] = JSON.parse(other);
+      if (context.sessionKey === session && context.runId === run) return closedRunRejection();
+    }
+  }
   if (selection?.status === "disabled" && toolName.startsWith("agentbridge_skill_")) {
     return { status: "rejected", error: { code: "SKILL_DISABLED_FOR_TURN", message: "本轮不使用业务助手。" } };
   }
@@ -258,7 +279,7 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
       message: selection.stop || (selection.precheck ? "请先按本轮目录加载待办办理助手，再只读核对匹配项。"
         : "本轮只能先加载用户点名的助手及其指定版本、模式和来源。") } };
   }
-  const enforceScope = router.config?.boundSkillToolGuard === true || (proxy && selection?.status === "selected");
+  const enforceScope = router.config?.boundSkillToolGuard === true || (proxy && selection?.status === "selected") || Boolean(selection?.intent?.args);
   if (!enforceScope && !proxy) return null;
   const entries = runState(router).bindings;
   if (unresolvedRestriction(router, context, identity, entries, !enforceScope)) return {
@@ -294,11 +315,81 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
   return null;
 }
 
+const LOAD_STOP = "本轮助手加载或必需资料未能核实。已停止，不可重试或使用历史资料。";
+const PERMISSION_STOP = "本轮未能确认指定来源的权限。已停止，不能据此判断有无权限。";
+
+// Multiple prompt-build attempts for one run share one load, including its
+// failure. The run key also includes the current credential and endpoint.
+async function prepareRead(identity, catalog, route, selection, router, context, key, prompt) {
+  if (!key || skillRunKey(context, identity, router) !== key) return UNCONFIRMED_SELECTION;
+  const state = runState(router);
+  const runs = state.exclusive ??= new Map();
+  const promptHash = createHash("sha256").update(prompt).digest("hex");
+  const prior = runs.get(key);
+  if (prior) {
+    if (prior.promptHash !== promptHash || !prior.preparation) return UNCONFIRMED_SELECTION;
+    return prior.preparation;
+  }
+  if (runs.size >= MAX_RUN_STATES || state.bindings.has(key) || state.samples.has(key)) {
+    releaseSkillRun(router, context);
+    return UNCONFIRMED_SELECTION;
+  }
+  const entry = {promptHash,status:"disabled"};
+  runs.set(key,entry);
+  const current = () => {
+    if (runs.get(key) !== entry || skillRunKey(context, identity, router) !== key) return false;
+    if (!router.resolveToolContext) return true;
+    const active = router.resolveToolContext({sessionKey:context.sessionKey});
+    return Boolean(active?.bound && active.client === identity.client && skillRunKey(context,active,router) === key);
+  };
+  entry.preparation = Promise.resolve().then(async () => {
+    let reservation;
+    try {
+      const intent = readIntent(catalog, route, selection);
+      if (!intent || !current()) throw new Error("unverified route");
+      const allowed = router.allowedToolNamesForBinding?.(identity.binding);
+      const scope = staticToolScope(router.config?.toolScope);
+      const tools = [intent.args && "agentbridge_skill_get", intent.optional && "agentbridge_skill_authoring",
+        intent.permission && "database_capabilities", intent.logs && "database_execute"].filter(Boolean);
+      if (tools.some(name => (allowed && !allowed.has(name)) || (scope && !scope.has(name))))
+        throw new Error("unavailable tool");
+      entry.intent = intent;
+      let contextText;
+      if (intent.permission) {
+        contextText = await permissionInstructions(identity.client, intent.permission);
+      } else if (intent.args) {
+        const {skill_id:id, expected_version:version, profile, source_id} = intent.args;
+        Object.assign(entry, {status:"selected", id, version, profile, source_id, precheck:Boolean(intent.check)});
+        reservation = reserveSkillLoad(router, context, identity, intent.args);
+        if (reservation.rejection || !reservation.createsBinding) throw new Error("reservation failed");
+        contextText = await loadInstructions(identity.client, intent, reservation, current);
+      } else {
+        contextText = route.context + "\n" + readInstructions(intent.logs);
+      }
+      if (!current()) throw new Error("stale turn");
+      entry.ready = true;
+      return contextText;
+    } catch {
+      if (runs.get(key) === entry && reservation?.createsBinding) state.bindings.delete(key);
+      entry.stop = route.permission_check ? PERMISSION_STOP : LOAD_STOP;
+      return entry.stop;
+    } finally {
+      reservation?.release?.();
+    }
+  });
+  return entry.preparation;
+}
+
 export async function businessSkillContext(identity, prompt = "", options = {}) {
+  const run = options.context || {};
+  const originalKey = options.router && run.runId ? skillRunKey(run, identity, options.router) : null;
   const requested = selectionRequest(prompt);
   const resolved = requested ? await exactCatalog(identity, requested) : null;
   const catalog = resolved ? resolved.catalog : await skillCatalog(identity, { ...options, query: queryText(prompt) });
   const route = catalog?.routing?.schema === ROUTING_SCHEMA ? catalog.routing : null;
+  if (route && (route.preload || route.log_request || route.permission_check || route.optional_resource)) {
+    return prepareRead(identity, catalog, route, resolved?.selection, options.router, run, originalKey, prompt);
+  }
   const check = route?.kind === "ordinary" && route.pending_check;
   if (check && !catalog.items?.some(item => item.id === "oa-pending" && item.id === check.skill_id
       && item.version === check.expected_version && ["single", "batch"].includes(check.profile)
@@ -366,7 +457,7 @@ export async function skillCatalog(identity, { router = null, now = () => Date.n
         continue;
       }
       const valid = /^(?:sha256:)?[a-f0-9]{64}$/u.test(catalog?.catalogVersion || "") && /^(?:sha256:)?[a-f0-9]{64}$/u.test(catalog?.permissionVersion || "");
-      if (valid) {
+      if (valid && !catalog.routing?.log_request && !catalog.routing?.permission_check && !catalog.routing?.preload) {
         router.rememberCatalogVersions?.(identity.binding, catalog);
         const copy = structuredClone(catalog);
         if (JSON.stringify(copy).length <= 1_000_000) {
