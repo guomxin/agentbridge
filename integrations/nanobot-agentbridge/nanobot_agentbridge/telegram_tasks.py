@@ -51,7 +51,7 @@ async def navigate(host, record, body):
     if operation == "card_state":
         from .native_card_state import read
         return await read(host, record, body)
-    if operation not in {"list", "history", "continue", "stop", "public_reference"}:
+    if operation not in {"list", "history", "continue", "stop", "public_reference", "work_log"}:
         raise web.HTTPBadRequest()
     request = host.worker_payload(record, None)
     if not host.coordinator or not request["endpointKey"].startswith("telegram:"):
@@ -83,6 +83,20 @@ async def navigate(host, record, body):
             return reply.structuredContent or {}
 
         target = body.get("target") or {}
+        original = None
+        if operation == "work_log":
+            text = body.get("text")
+            if not isinstance(text, str) or not 0 < len(text) <= 160 or target:
+                raise web.HTTPBadRequest()
+            original = await read("agentbridge_host_task_continuation_resolve", {**endpoint, "work_log_request": text})
+            if original.get("status") != "waiting":
+                return {"state": original.get("status", "unavailable")}
+            if (original.get("endpointId") != request["endpoint"] or not identifier(original.get("taskId"))
+                    or not identifier(original.get("interactionId"))):
+                raise web.HTTPForbidden()
+            if original.get("lookupOnly") is True:
+                return {"state": "waiting_user", "lookupOnly": True, "taskId": original["taskId"]}
+            target = {"kind": "task", "id": original["taskId"]}
         kind, key = target.get("kind"), target.get("id")
         if operation == "history" or kind == "history_task":
             if kind == "history_task" and (operation != "continue" or not identifier(key)):
@@ -193,6 +207,9 @@ async def navigate(host, record, body):
                 return {**summary, "state": "canceled"}
             return {**summary, "state": "stop_unconfirmed"}
         card = snapshot.get("interaction") or {}
+        if original and (card.get("interactionId") != original["interactionId"]
+                         or card.get("type") != "business_input" or card.get("state") != "pending"):
+            return {"state": "unavailable"}
         if (state == "waiting_user" and card.get("interactionId") == task.get("currentInteractionId")
                 and card.get("taskId") == task_id and _valid_until(card.get("expiresAt"))):
             normalized = normalize_interaction(card, frozenset(host.card_origins))

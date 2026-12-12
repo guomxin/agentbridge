@@ -481,6 +481,11 @@ class TelegramPilot:
         if ordinary:
             # Publish the durable intake independently of model admission.
             self.timeline.advance()
+            if "工作日志" in text:
+                from agentbridge.workspace.work_log_recovery import request
+                if request(text) and self.navigation.handle(
+                        chat_id, message_id, binding, digest, None, "continue", None, work_log=text):
+                    return
         if not ordinary:
             # Buttons, replies and slash commands never authorize or resume a business task.
             if navigation:

@@ -1,5 +1,5 @@
 """Read-only recovery of one original OA-derived work-log form, never a new prepare."""
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import re
@@ -12,14 +12,28 @@ _DAY = r"([0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}-[0-9]{2}-[0-9]{2})"
 _FILL = re.compile(r"把我在" + _DAY + r"的oa(?:已办和已发|已发和已办)填成([0-9]{1,2}(?:\.[05])?)小时工作日志,"
                    r"先给我填写卡核对,不提交[。.]?")
 _REOPEN = re.compile(r"(?:请)?(?:找回|打开)(?:我)?(?:的)?" + _DAY + r"(?:的)?工作日志填写卡[。.]?")
+_CONTINUE = re.compile(
+    r"(?:请)?(?:继续|恢复|返回)(?:我)?(?:在)?" + _DAY +
+    r"(?:那次|的)?工作日志(?:填报|填写)(?:,?(?:带我回到|打开|找回)(?:原来的|原)?(?:待)?填写卡)?"
+    r"(?:,?不新建[、,]?不提交)?[。.]?"
+)
+_STATUS = re.compile(
+    r"(?:我这边)?(?:等)?(?:超时了?,?)?(?:请)?(?:核对|查看|查询|查一下)(?:我)?(?:的)?" + _DAY +
+    r"(?:那张|的)?工作日志(?:原卡|填写卡)(?:是否还在等我填写|的?状态)"
+    r"(?:[。.，,]?只查原任务状态,不重做,不提交)?[。.]?"
+)
 _PREPARE = "taihua.work_log.create.prepare"
+
+
+def lookup_only(text):
+    return bool(_STATUS.fullmatch(unicodedata.normalize("NFKC", text).replace(" ", "").lower()))
 
 
 def request(text):
     if not isinstance(text, str) or len(text) > 160 or "工作日志" not in text:
         return None
     value = unicodedata.normalize("NFKC", text).replace(" ", "").lower()
-    match = _FILL.fullmatch(value) or _REOPEN.fullmatch(value)
+    match = _FILL.fullmatch(value) or _REOPEN.fullmatch(value) or _CONTINUE.fullmatch(value) or _STATUS.fullmatch(value)
     if not match:
         return None
     try:
@@ -100,6 +114,55 @@ def _current_form(service, db, subject, row):
     return "waiting"
 
 
+def original_state(service, db, subject, row):
+    service.require_task_result_access(user_subject=subject, task_id=row["task_id"])
+    if "outcome_unknown" in (row["state"], row["status"]):
+        return "unknown"
+    if "expired" in (row["state"], row["status"]):
+        return "expired"
+    return _current_form(service, db, subject, row)
+
+
+def telegram_original(service, *, text, subject, token, host, host_instance, registration,
+                      endpoint_key, pairing_protocol):
+    """Resolve one original form. This read never issues a presentation or a new task."""
+    from agentbridge.core.native_telegram_card_state import read_state
+
+    target = request(text)
+    if not target:
+        return {"status": "ordinary"}
+    endpoint = service.tasks.endpoint_for_key(user_subject=subject, agent_host=host, endpoint_key=endpoint_key)
+    if (endpoint["client_type"] != "telegram" or endpoint["state"] != "active"
+            or endpoint["token_id"] != token):
+        raise PermissionError("需要原私聊的有效绑定。")
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        matches = candidates(db, subject, endpoint["endpoint_id"], datetime.now(timezone.utc).isoformat(), target)
+        if not matches:
+            return {"status": "new" if target[1] is not None else "not_found"}
+        if len(matches) > 1:
+            return {"status": "ambiguous"}
+        row = matches[0]
+        if (json.loads(row["authority_snapshot_json"] or "{}") or {}).get("tokenId") != token:
+            raise PermissionError("原任务身份已变动。")
+        try:
+            state = original_state(service, db, subject, row)
+        except BusinessDraftError as exc:
+            return {"status": "expired" if exc.code == "DRAFT_EXPIRED" else "unavailable"}
+        if state != "waiting":
+            return {"status": state}
+    current = read_state(service, subject=subject, token=token, registration=registration, host_instance=host_instance,
+                         host=host, endpoint_key=endpoint_key, interaction_id=row["interaction_id"],
+                         pairing_protocol=pairing_protocol)
+    card = current["interaction"]
+    if (card["state"] != "pending" or card["type"] != "business_input"
+            or card["taskId"] != row["task_id"] or card["interactionId"] != row["interaction_id"]
+            or current["endpoint"]["endpointId"] != endpoint["endpoint_id"]):
+        return {"status": "changed"}
+    return {"status": "waiting", "taskId": row["task_id"], "interactionId": row["interaction_id"],
+            "endpointId": endpoint["endpoint_id"], "lookupOnly": lookup_only(text)}
+
+
 def project(app, account, entry, source, *, referenceable):
     """Only the owned Workspace or a verified original private-chat receipt can link."""
     if (entry.get("entry_type") != "chat_message" or entry.get("role") != "user" or entry.get("task_id")
@@ -138,12 +201,9 @@ def project(app, account, entry, source, *, referenceable):
             token = (json.loads(row["authority_snapshot_json"] or "{}") or {}).get("tokenId")
             if not token or telegram and token != source["token_id"]:
                 return None
-            app.service.require_task_result_access(user_subject=subject, task_id=row["task_id"])
-            if "outcome_unknown" in (row["state"], row["status"]):
-                return {"state": "unknown"}
-            if "expired" in (row["state"], row["status"]):
-                return {"state": "expired"}
-            state = _current_form(app.service, db, subject, row)
+            state = original_state(app.service, db, subject, row)
+            if state == "waiting" and lookup_only(entry["text"]):
+                return {"state": "waiting_status"}
             return {"state": state, **({"taskId": row["task_id"]} if state == "waiting" else {})}
         except BusinessDraftError as exc:
             return {"state": "expired" if exc.code == "DRAFT_EXPIRED" else "unavailable"}

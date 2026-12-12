@@ -1430,6 +1430,7 @@ function renderWorkLogRecovery(item, recovery) {
   delete item.workLogRecovery;
   const label = {
     waiting: "当天的工作日志仍在等你核对。",
+    waiting_status: "原工作日志填写卡仍在等待本人填写，本次没有新建或提交。",
     ambiguous: "当天有多个工作日志任务，请在任务列表中核对。",
     changed: "原填写卡已关闭或内容有变动，请在任务列表中核对最新状态。",
     expired: "原填写卡已过期，请在任务列表中核对。",

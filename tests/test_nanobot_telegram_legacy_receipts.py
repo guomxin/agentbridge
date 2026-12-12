@@ -256,3 +256,27 @@ def test_same_sender_repaired_on_same_endpoint_cannot_read_old_grant(mirror, pai
     assert inspect() == ({"allowed":False}, [], [])
     assert pair()["endpointId"] == endpoint["endpointId"]
     assert inspect() == ({"allowed":False}, [], [])
+
+
+def test_natural_card_status_and_recovery_are_read_only_in_private_chat(tmp_path, monkeypatch):
+    with fixture(tmp_path) as (state, _, create):
+        pilot = create()
+        old = pilot.gateway._request
+        calls = []
+
+        def gateway(action, body, **kwargs):
+            if action != "telegram-task":
+                return old(action, body, **kwargs)
+            assert body["operation"] == "work_log"
+            calls.append(body["text"])
+            if len(calls) == 1:
+                return {"state": "waiting_user", "lookupOnly": True}
+            return {"state": "unknown"}
+
+        monkeypatch.setattr(pilot.gateway, "_request", gateway)
+        pilot.ingest(update(1, message=10, text="查看2026年8月30日工作日志填写卡的状态"))
+        assert "仍在等待" in state["deliveries"][-1]["text"]
+        assert "reply_markup" not in state["deliveries"][-1]
+        pilot.ingest(update(2, message=11, text="打开2026-08-30工作日志填写卡。"))
+        assert "待核实" in state["deliveries"][-1]["text"]
+        assert len(calls) == 2

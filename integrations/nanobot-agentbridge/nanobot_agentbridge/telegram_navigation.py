@@ -108,7 +108,7 @@ class TelegramNavigation:
                 return {"kind": "legacy_history"}
         return None
 
-    def handle(self, chat, message, binding, digest, reply, verb, ordinal):
+    def handle(self, chat, message, binding, digest, reply, verb, ordinal, *, work_log=None):
         pilot = self.pilot
 
         def send(text, *, target=None, formatted=None, native_source=None):
@@ -145,6 +145,34 @@ class TelegramNavigation:
                 self.remember(chat, receipt, digest, target)
                 pilot.db.execute("UPDATE messages SET state=?, receipt=? WHERE bot=? AND chat=? AND message=?",
                                  ("delivered" if receipt else "delivery_unknown", receipt, pilot.bot_id, chat, message))
+
+        if work_log:
+            try:
+                result = pilot.gateway._request("telegram-task", {"binding": binding, "operation": "work_log",
+                                                                   "text": work_log})
+            except GatewayRequestError:
+                result = {}
+            state = result.get("state")
+            if state == "new":
+                return False
+            if result.get("lookupOnly") is True and state == "waiting_user":
+                send("原工作日志填写卡仍在等待本人填写，本次没有新建或提交。")
+                return True
+            original = result.get("interaction")
+            if original and state == "waiting_user" and original.get("type") == "business_input":
+                parsed = urlsplit(str((original.get("presentation") or {}).get("url", "")))
+                params = render_interaction_message(original, frozenset({f"https://{parsed.netloc}"}))
+                if params and params.get("reply_markup"):
+                    send(params["text"], target={"kind": "task", "id": result["taskId"]}, formatted=params,
+                         native_source=result.get("nativeCardSource"))
+                    return True
+            send({"ambiguous": "找到多张同日填写卡，请用 /pending 核对原任务。",
+                  "unknown": "原任务结果待核实，本次没有重做。",
+                  "expired": "原填写卡已过期，请核对原任务。",
+                  "changed": "原填写卡已经关闭或内容有变动，请在工作台核对。",
+                  "not_found": "没有找到当天可核实的原工作日志填写卡。"}.get(
+                     state, "暂时无法核对原工作日志填写卡，请在本人工作台查看。"))
+            return True
 
         target = self.quoted(chat, digest, reply) if reply is not None else None
         if reply is not None and not target:

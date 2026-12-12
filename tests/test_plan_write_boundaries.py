@@ -198,6 +198,14 @@ class PlanWriteBoundaryTests(unittest.TestCase):
         prepare("original")
         return account, app, endpoint, prepare
 
+    def test_read_only_original_status_does_not_offer_a_new_card(self):
+        account, app, _, _ = self.workspace_log()
+        with patch.object(app, "_ensure_dispatch_worker"):
+            list(app.send_chat_stream(account, message="查看2026年8月30日工作日志填写卡的状态", idempotency_key="status"))
+        entries = app.list_timeline(account, entry_type="chat_message")
+        self.assertEqual(entries[0]["workLogRecovery"], {"state": "waiting_status"})
+        self.assertIsNone(app.store.claim_next_host_dispatch(account_id=account["account_id"], claim_owner="fixture"))
+
     def test_workspace_recovers_only_one_original_work_log(self):
         account, app, _, prepare = self.workspace_log()
         with patch.object(app, "_ensure_dispatch_worker"):
@@ -262,6 +270,36 @@ class PlanWriteBoundaryTests(unittest.TestCase):
                 self.assertEqual(dispatch["state"], "queued")
                 app.store.cancel_host_dispatch(dispatch["dispatchId"], user_subject=account["user_subject"])
         self.assertFalse(any("workLogRecovery" in e for e in app.list_timeline(account, entry_type="chat_message")))
+
+    def test_private_lookup_reuses_only_the_verified_original_without_preparing(self):
+        from agentbridge.workspace.work_log_recovery import telegram_original
+        _, _, endpoint, prepare = self.workspace_log(telegram=True)
+        token = self.origin["token_id"]
+        with self.service.tasks._connect() as db:
+            registration = db.execute("""SELECT registration_id,accepted_level FROM agent_host_registrations
+                WHERE token_id=? AND agent_host='openclaw' AND user_subject='user-a'""", (token,)).fetchone()
+        scope = dict(subject="user-a", token=token, host="openclaw", host_instance="openclaw-gateway",
+                     endpoint_key=endpoint["endpoint_key"], pairing_protocol=None,
+                     registration={"registrationId":registration[0], "acceptedLevel":registration[1]})
+        def resolve(text):
+            return telegram_original(self.service, text=text, **scope)
+        for text in (self.repeat_request, "请找回我的2026年8月30日工作日志填写卡。",
+                     "继续我在 2026 年 8 月 30 日那次工作日志填报，带我回到原来的待填写卡，不新建、不提交。"):
+            self.assertEqual(resolve(text), {"status":"waiting", "taskId":self.task_id, "lookupOnly":False,
+                             "interactionId":self.waiting["interaction"]["interactionId"], "endpointId":endpoint["endpoint_id"]})
+        self.assertTrue(resolve("我这边等超时了，请核对2026年8月30日那张工作日志原卡是否还在等我填写。只查原任务状态，不重做，不提交。")["lookupOnly"])
+        self.assertEqual(resolve("打开2026-08-31工作日志填写卡")["status"], "not_found")
+        self.assertEqual(resolve(self.repeat_request.replace("30 日","31 日"))["status"], "new")
+        self.assertEqual(resolve("仅查看已办")["status"], "ordinary")
+        with self.assertRaises(PermissionError):
+            telegram_original(self.service, text=self.repeat_request, **{**scope, "token":"different"})
+        with self.service.tasks._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task_plans").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM write_authorizations").fetchone()[0], 0)
+        self.assertEqual(self.read_calls, 2)
+        prepare("second")
+        self.assertEqual(resolve(self.repeat_request)["status"], "ambiguous")
+        self.assertIsNone(self.write.created_payload)
 
     def test_openclaw_private_repeat_requires_current_receipt(self):
         account, app, endpoint, _ = self.workspace_log(telegram=True)

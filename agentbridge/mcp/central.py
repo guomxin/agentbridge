@@ -6640,14 +6640,23 @@ def create_central_mcp_server(
         allow_follow_up: bool = False,
         max_age_minutes: Annotated[int, Field(ge=1, le=10_080)] = 1_440,
         limit: Annotated[int, Field(ge=1, le=20)] = 8,
+        work_log_request: Annotated[str | None, Field(min_length=1, max_length=160)] = None,
     ) -> dict[str, Any]:
         identity = _request_identity(identity_store)
-        await _require_registered_host_call(
+        host, registration = await _require_registered_host_call(
             ctx,
             service=service,
             identity=identity,
             agent_host=agent_host,
         )
+        if work_log_request is not None:
+            from agentbridge.workspace.work_log_recovery import telegram_original
+            if task_id or ordinal or source_client_type or cross_endpoint_only:
+                raise ValueError("找回工作日志不能同时选择其他任务。")
+            return await asyncio.to_thread(
+                telegram_original, service, text=work_log_request, subject=identity["user_subject"],
+                host=agent_host, token=identity["token_id"], host_instance=host["hostInstanceId"],
+                registration=registration, endpoint_key=endpoint_key, pairing_protocol=_request_meta(ctx).get(PROTOCOL_META))
         return await _run_host_control(
             "agentbridge_host_task_continuation_resolve",
             service.resolve_host_task_continuation,

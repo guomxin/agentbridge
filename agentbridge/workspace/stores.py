@@ -982,10 +982,13 @@ class WorkspaceStore:
                 if not (stored_attachments or skill_trial or skill_choice or continuation_task_id):
                     from agentbridge.workspace.work_log_recovery import request, candidates
                     target = request(message)
-                    if target and candidates(connection, user_subject, host["endpoint_id"], entry["created_at"], target):
+                    matches = candidates(connection, user_subject, host["endpoint_id"], entry["created_at"], target) if target else []
+                    if target and (matches or target[1] is None):
                         # Finish locally in this same transaction, before any worker can claim it.
                         # Only the private Workspace projection may resolve the original task ID.
                         text = "请在这条提问下核对当天工作日志的原任务状态。本次没有新建或提交日志。"
+                        if not matches:
+                            text = "没有找到当天可核实的原工作日志填写卡。本次没有新建或提交日志。"
                         tasks._append_timeline_message_in_connection(connection, user_subject=user_subject,
                             source_endpoint_id=host["endpoint_id"], role="assistant", text=text,
                             message_key="workspace:assistant:" + idempotency_key, enqueue_notifications=False)
