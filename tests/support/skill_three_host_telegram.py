@@ -5,6 +5,7 @@ service and configured model run normally; no production Bot token is imported.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import tempfile
@@ -106,8 +107,9 @@ class LoopbackTelegram:
                            'chat': {'id': int(body['chat_id']), 'type': 'private'},
                            'from': {'id': BOT, 'is_bot': True, 'first_name': 'Isolated Skill'}}
                 message.update({k: body[k] for k in ('text', 'reply_markup', 'reply_parameters', 'reply_to_message_id') if k in body})
-                if isinstance(message.get('reply_markup'), str):
-                    message['reply_markup'] = json.loads(message['reply_markup'])
+                for key in ('reply_markup', 'reply_parameters'):
+                    if isinstance(message.get(key), str):
+                        message[key] = json.loads(message[key])
                 self.messages[mid] = message
                 self.condition.notify_all()
                 return message
@@ -195,6 +197,44 @@ def telegram_card_urls(messages):
     return urls
 
 
+def reply_target(message):
+    targets = {str(value) for value in (
+        (message.get("reply_parameters") or {}).get("message_id"), message.get("reply_to_message_id")
+    ) if value is not None}
+    return next(iter(targets)) if len(targets) == 1 else None
+
+
+def turn_receipts(messages, update):
+    """Only a reply to a known, earlier synthetic inbound can be set aside.
+
+    LoopbackTelegram.receive assigns contiguous inbound message IDs starting at
+    one. Native cards may not carry reply metadata. Keep every unaddressed or
+    conflicting receipt, including multiple answers to this same input.
+    """
+    current, late = [], []
+    for message in messages:
+        target = reply_target(message)
+        if target and target.isascii() and target.isdecimal() and 0 < int(target) < update:
+            late.append({"messageId": message["message_id"], "replyTo": int(target),
+                         "receiptSha256": sha256(json.dumps(message, sort_keys=True).encode()).hexdigest()})
+        else:
+            current.append(message)
+    return current, late
+
+
+def turn_terminal(messages, prompt):
+    # A delivery mirror or an earlier answer is not a model completion. Match
+    # only the latest user's own text and the latest real assistant response.
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            if _plain(messages[i]).strip() != prompt.strip():
+                return None
+            actual = next((m for m in reversed(messages[i + 1:]) if m.get("role") == "assistant"
+                           and m.get("model") and m["model"] != "delivery-mirror"), {})
+            return actual if actual.get("stopReason") == "stop" and _plain(actual).strip() else None
+    return None
+
+
 def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
     transport = fixture._skill_telegram
     if not continuous and not case.get("requires"):
@@ -212,48 +252,42 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
     deadline = time.monotonic() + timeout
     last = None
     stable = 0
-    history = {}
     stop = case.get('unassigned')
     while time.monotonic() < deadline:
-        visible = transport.visible(marker)
-        if case.get('requires'):
-            visible = [message for message in visible
-                       if str((message.get('reply_parameters') or {}).get('message_id')
-                              or message.get('reply_to_message_id')) == str(update)]
-        urls = telegram_card_urls(visible)
-        card = any(url.startswith(origin.rstrip('/') + '/') for url in urls
-                   for origin in fixture._skill_telegram_card_origins)
-        if visible:
+        visible, late = turn_receipts(transport.visible(marker), update)
+        replies = [m for m in visible if reply_target(m) == str(update)]
+        if visible and update in transport.received:
+            urls = telegram_card_urls(visible)
+            card = any(url.startswith(origin.rstrip('/') + '/') for url in urls
+                       for origin in fixture._skill_telegram_card_origins)
             history = fixture.gateway_client.call('chat.history', {'sessionKey': SESSION, 'limit': 100, 'maxChars': 200000})
-        messages = history.get('messages', [])
-        actual = next((m for m in reversed(messages) if m.get('role') == 'assistant'
-                       and m.get('model') and m['model'] != 'delivery-mirror'), {})
-        if card and case['output'] in ('field', 'recover'):
-            return '\n'.join(m.get('text', '') for m in visible), True, {
-                'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
-                'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
-                'model': actual.get('model'), 'provider': actual.get('provider')}
-        if visible:
-            final = messages[-1] if messages else {}
-            has_final = final.get('role') == 'assistant' and final.get('stopReason') not in {'toolUse', 'tool_use'} and _plain(final).strip()
-            state = tuple((m['message_id'], m.get('text', '')) for m in visible)
+            messages = history.get('messages', [])
+            actual = next((m for m in reversed(messages) if m.get('role') == 'assistant'
+                           and m.get('model') and m['model'] != 'delivery-mirror'), {})
+            state = json.dumps(visible, sort_keys=True)
             stable = stable + 1 if state == last else 0
             last = state
-            # The pre-model denial hook returns directly to the authenticated
-            # channel. It never creates an assistant model transcript.
-            central_stop = (stop and previous == actual and update in transport.received
-                            and len(visible) == 1 and visible[0].get('text', '').endswith('已按要求停止。')
-                            and str((visible[0].get('reply_parameters') or {}).get('message_id')
-                                    or visible[0].get('reply_to_message_id')) == str(update))
-            status_reply = (case['id'] == 'timeout-status' and update in transport.received
-                            and any('原工作日志填写卡仍在等待本人填写' in m.get('text', '') for m in visible))
-            if (central_stop if stop else has_final or status_reply) and stable >= 2:
+            # Only the native denial and recovery paths can complete without a
+            # fresh model turn. Both must reply to this exact inbound message.
+            central_stop = (stop and previous == actual and len(visible) == len(replies) == 1
+                            and replies[0].get('text', '').endswith('已按要求停止。'))
+            recovery = case.get("requires") and (
+                any(url.startswith(origin.rstrip('/') + '/') for url in telegram_card_urls(replies)
+                    for origin in fixture._skill_telegram_card_origins)
+                or case['id'] == 'timeout-status' and any(
+                    '原工作日志填写卡仍在等待本人填写' in m.get('text', '') for m in replies))
+            # The initial fill card is a proactive send during tool execution.
+            # Keep it, but wait for this turn's terminal assistant AND wire reply.
+            terminal = turn_terminal(messages, case["prompt"])
+            finished = central_stop if stop else recovery or (replies and terminal)
+            if finished and stable >= 2:
                 return '\n'.join(m.get('text', '') for m in visible), card, {
-                    'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': update in transport.received,
+                    'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': True,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
-                    **({'originalReplyConfirmed': True, 'stoppedBeforeModel': True} if central_stop else {}),
-                    'model': None if central_stop else actual.get('model'),
-                    'provider': None if central_stop else actual.get('provider')}
+                    'originalReplyConfirmed': True, 'replyReceipts': [m['message_id'] for m in replies],
+                    'priorTurnDeliveries': late, 'modelTerminal': bool(terminal),
+                    **({'stoppedBeforeModel': True} if central_stop else {}),
+                    'model': (terminal or {}).get('model'), 'provider': (terminal or {}).get('provider')}
         time.sleep(.5)
     raise TimeoutError('Actual Telegram channel did not deliver a final response within the observation interval')
 
