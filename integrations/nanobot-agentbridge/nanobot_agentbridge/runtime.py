@@ -216,6 +216,8 @@ class CentralReadTool(Tool):
         try:
             skill = self.registry.skill_run
             name = self.definition.name
+            if skill and not skill.permits(name):
+                return ToolResult.error("本轮助手选择未开放该调用。")
             system = name.partition("_")[0]
             workspace_login = (self.registry.workspace_oa and name in {"oa_session_login", "oa_workflow_pending_list"}
                                and not (skill and skill.selection))
@@ -390,14 +392,15 @@ async def run_readonly(
             await emit(answer)
             return answer
     from .skill_context import selection_request, skill_context, UNCONFIRMED
-    requested = selection_request(question if user_request is None else user_request)
+    prompt = question if user_request is None else user_request
+    requested = selection_request(prompt)
     can_select = skill_run is not None and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= projected
     if requested and not can_select:
         await emit(UNCONFIRMED)
         return UNCONFIRMED
     instructions = ""
     if can_select:
-        instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested, skill_run=skill_run)
+        instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested, skill_run=skill_run, prompt=prompt)
         if skill_run.exclusive_stop:
             await emit(skill_run.exclusive_stop)
             return skill_run.exclusive_stop

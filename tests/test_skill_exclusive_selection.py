@@ -87,3 +87,88 @@ async def exercise_python_host(monkeypatch):
         rejected = await selected.call("agentbridge_skill_get", {"skill_id": key, "profile": "use", "expected_version": version})
         assert rejected.isError
     selected.task.assert_not_awaited()
+
+
+@pytest.mark.parametrize("size", [25, 50, 100])
+def test_runtime_ranks_before_shortlisting_and_scopes_to_available_assignments(size):
+    import json
+    from agentbridge.core.skill_selection import runtime_selection
+
+    target = skill("summarize", "群星进度汇总")
+    target["settings"] = {"source_id": "demo"}
+    target["selection"] = {"use_when": "复盘群星进度", "not_for": "仅查原文", "output": "进度摘要"}
+    items = [skill(f"other-{i}", f"整理方法{i}") for i in range(size-1)]
+    catalog = {"items": [*items, target], "has_more": False}
+    question = "请复盘群星进度并给出进度摘要。"
+    result = runtime_selection(catalog, question, exclusive_selection(question, catalog))
+    candidates = json.loads(result["context"].splitlines()[-1])
+    assert result["total"] == size and result["has_more"]
+    assert len(candidates) == 20 and candidates[0]["id"] == "summarize"
+    assert candidates[0]["source_id"] == "demo"
+    assert "空参数查完整目录" in result["context"]
+    target["status"] = "disabled"
+    assert "summarize" not in runtime_selection(catalog, question, {"status": "ordinary"})["context"]
+    target["assigned"] = False
+    assert "summarize" not in runtime_selection(catalog, "请用群星进度汇总", {"status": "ordinary"})["context"]
+
+
+@pytest.mark.parametrize("text", [
+    "只列我在 2026 年 8 月 30 日 OA 已办中的事项标题。",
+    "只列合成库里郑平的工作日志原文，不总结。",
+    "只列我在当天 OA 已发的标题，不整理日志。",
+    "列出我目前 OA 待办的标题，只查看，不办理。",
+])
+def test_direct_reads_do_not_inject_skill_candidates(text):
+    from agentbridge.core.skill_selection import runtime_selection
+
+    catalog = {"items": [EXACT]}
+    assert runtime_selection(catalog, text, exclusive_selection(text, catalog))["kind"] == "direct"
+    combined = "只列摘要并分析来源标题。"
+    assert runtime_selection(catalog, combined, exclusive_selection(combined, catalog))["kind"] == "ordinary"
+
+
+def test_directory_and_structured_one_turn_controls(monkeypatch):
+    from agentbridge.core.skill_selection import runtime_selection
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "integrations/nanobot-agentbridge"))
+    from nanobot_agentbridge.skill_context import selection_request, skill_context
+    from nanobot_agentbridge.skill_scope import SkillRun
+
+    selected = skill("report", "记录核对助手")
+    selected["profiles"] = {"review": {"needs_source": True, "sources": ["records", "extra"]}}
+    catalog = {"items": [selected, {**NEAR, "name": "report", "status": "disabled"}], "has_more": False}
+    command = "只使用技能 ID：report@1.0.1，模式：review，来源：records，请求：" + "甲" * 20000
+    decision = exclusive_selection(command, catalog)
+    assert decision == {"status": "selected", "id": "report", "version": "1.0.1",
+                        "profile": "review", "source_id": "records"}
+    assert exclusive_selection("只使用技能 ID：report，请求：文字", catalog)["status"] == "selected"
+    for changed in ("report@2.0.0", "report@1.0.1，模式：other", "report@1.0.1，来源：other", "report@bad"):
+        assert exclusive_selection(f"只使用技能 ID：{changed}，请求：文字", catalog)["status"] == "stop"
+
+    async def run(message):
+        req = selection_request(message)
+        assert req and "甲" not in req
+        result = exclusive_selection(req, catalog)
+        data = {**catalog, "exclusive_selection": result, "routing": runtime_selection(catalog, req, result)}
+        session = AsyncMock()
+        session.call_tool.return_value = SimpleNamespace(isError=False, structuredContent=data)
+        scope = SkillRun(session, AsyncMock())
+        prompt = await skill_context(session, request=req, skill_run=scope, prompt=message)
+        return scope, prompt
+
+    async def exercise():
+        scope, prompt = await run(command)
+        assert "report" in prompt and "review" in prompt and "records" in prompt and "usr-text-weekly" not in prompt
+        params = {"skill_id": "report", "expected_version": "1.0.1", "profile": "review", "source_id": "records"}
+        for changed in ({"source_id": "extra"}, {"profile": "other"}, {"expected_version": "2.0.0"}):
+            assert (await scope.call("agentbridge_skill_get", {**params, **changed})).isError
+        scope.task.assert_not_awaited()
+        plain, _ = await run("本轮不使用任何助手，请求：原样输出。")
+        assert plain.permits("oa_workflow_pending_list")
+        assert not plain.permits("agentbridge_skill_get") and not plain.permits("agentbridge_skill_authoring")
+        directory, prompt = await run("查看可用助手")
+        assert not prompt and "report@1.0.1" in directory.exclusive_stop and NEAR["id"] not in directory.exclusive_stop
+        directory.task.assert_not_awaited()
+
+    asyncio.run(exercise())

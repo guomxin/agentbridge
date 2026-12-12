@@ -293,7 +293,7 @@ class Host:
             requested = selection_request(message)
             skill_instructions = None
             if central.skill and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= central.definitions.keys():
-                skill_instructions = await skill_context(central.session, central.meta, request=requested, skill_run=central.skill)
+                skill_instructions = await skill_context(central.session, central.meta, request=requested, skill_run=central.skill, prompt=message)
                 if central.skill.exclusive_stop:
                     emit("delta", central.skill.exclusive_stop)
                     return central.skill.exclusive_stop

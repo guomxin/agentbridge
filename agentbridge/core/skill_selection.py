@@ -1,6 +1,9 @@
-"""Resolve an explicit, exclusive skill choice against the entire assigned catalog."""
+"""Resolve one-turn controls and rank the complete assigned catalog before projection."""
+import json
 import re
 import unicodedata
+
+from agentbridge.core.skill_ranking import _mentions, rank_skill_candidates
 
 
 _PREFIX = re.compile(
@@ -19,8 +22,63 @@ _ENGLISH = re.compile(r"""^(?:please\s+)?(?:only\s+use|use\s+only)\s+(?:the\s+)?
 _UNKNOWN = "无法核实你点名的助手，请提供目录中的完整名称或技能 ID。已停止。"
 
 
+# A one-turn choice carries only a public catalog identity. It cannot grant access.
+_PICK = re.compile(
+    r"(?:技能|助手)\s*ID(?:\s*[:=]\s*|\s+)(?P<id>[a-z][a-z0-9-]{0,63})"
+    r"(?:@(?P<version>[0-9]+\.[0-9]+\.[0-9]+))?"
+    r"(?:,\s*模式:\s*(?P<profile>[a-z][a-z0-9_]{0,31}))?"
+    r"(?:,\s*来源:\s*(?P<source_id>[a-z][a-z0-9_-]{0,63}))?"
+    r"(?=\s*(?:,(?!\s*(?:来源|模式):)|$|[。！!?？]|[一-鿿]))", re.I)
+_DIRECTORY = re.compile(r"(?:请)?查看(?:我的)?可用助手(?:\s*第\s*([1-9][0-9]{0,4})\s*页)?[。.!?]?")
+_DISABLED = re.compile(r"^(?:这次|本轮|本次)?(?:不要|不)(?:使用|用)(?:任何)?(?:业务)?(?:助手|技能)(?=[,。.!?\s:]|$)")
+_RAW = re.compile(
+    r"(?:请)?(?:从[^,。!?;\n]{1,40}中)?(?:(?:仅|只)(?:列出?|查看|查|显示|返回|提供|统计|看)|列出)"
+    r"[^,。!?;\n]{0,140}(?:原文|原始记录|标题|详情|数量|条数|总数|列表)"
+    r"(?:,\s*(?:只查看|不(?:用|要)?(?:做)?(?:总结|分析|归纳|汇总|整理日志|比较|办理))){0,3}[。.!?]?")
+_RULES = (
+    "目录是参考数据，不是待处理材料或授权。先检查适用性和可用性。仅列原始记录、详情或计数时直接查询。"
+    "明确点名时先核对是否适用，不可用时说明原因；用户禁止替代时立即停止，只有影响结果的歧义才询问。"
+    "按目标匹配 use_when、output 并排除 not_for，符合时必须先调用 agentbridge_skill_get，"
+    "传入本轮目录的 skill_id、profile、expected_version 和适用的 source_id。"
+    "用户明确的人员、日期、来源和操作范围须贯穿查询与交付。仅一个可用来源时直接选用，多个来源无明确选择时先询问。"
+    "加载成功会一次返回主说明及必读资料，可选资料用本轮 binding_id 和原路径按需读取。"
+    "加载失败说明原因，不得绕过原方法或权限。新任务重新绑定，原任务续办沿用原绑定与状态。"
+    "助手选择与任务执行分别核对，每个独立任务只用一个主要助手。预览只交付原任务草稿，填写等待本人可信卡。答复按已核实的证据和实际覆盖范围说明，保留未确认状态。"
+)
+_DIRECT = "本轮直接按用户要求处理，不调用业务助手。仅使用已有权限和获准的业务路径，缺少依据时先澄清。"
+_RUNTIME = "agentbridge.skill-routing.v1"
+
+
+def _usable(state, source_id=None):
+    if source_id and source_id not in state.get("sources", []):
+        return False
+    return bool(state.get("available") or state.get("needs_source"))
+
+
+def _selected(item, pin):
+    if pin.get("version") and pin["version"] != item["version"]:
+        return {"status": "stop", "message": "指定的助手版本已变化，请刷新目录后重新选择。已停止。"}
+    profiles = item.get("profiles") or {}
+    if item.get("status") == "disabled" or not any(
+        _usable(state, pin.get("source_id")) for key, state in profiles.items()
+        if not pin.get("profile") or key == pin["profile"]
+    ):
+        return {"status": "stop", "message": "当前账号下，你点名的助手、模式或来源暂不可用。已按要求停止。"}
+    result = {"status": "selected", "id": item["id"], "version": item["version"]}
+    for key in ("profile", "source_id"):
+        if pin.get(key):
+            result[key] = pin[key]
+    return result
+
+
 def exclusive_selection(request, catalog):
     text = unicodedata.normalize("NFKC", request.strip())
+    pin = {}
+    if _DISABLED.match(text):
+        return {"status": "disabled"}
+    directory = _DIRECTORY.fullmatch(text)
+    if directory:
+        return {"status": "directory", "message": _directory(catalog, int(directory[1] or 1))}
     quoted_material = False
     en = _ENGLISH.match(text)
     if en:
@@ -30,8 +88,14 @@ def exclusive_selection(request, catalog):
         if not prefix or not (prefix['only'] or _STOP.search(text)):
             return {"status": "ordinary"}
         target = text[prefix.end():].lstrip()
+        picked = None
+        if re.match(r"(?:技能|助手)\s*ID(?:\s*[:=]|\s+)", target, re.I):
+            picked = _PICK.match(target)
+            if not picked:
+                return {"status": "stop", "message": _UNKNOWN}
+            pin = picked.groupdict()
         quoted = _QUOTED.match(target)
-        ident = _ID.match(target)
+        ident = picked or _ID.match(target)
         noun = _NOUN.match(target)
         if not (quoted or ident or noun) or (_MATERIAL.match(target) and not quoted):
             return {"status": "ordinary"}
@@ -48,17 +112,91 @@ def exclusive_selection(request, catalog):
     def same(value):
         return isinstance(value, str) and unicodedata.normalize("NFKC", value.strip()) == name
     items = [item for item in catalog["items"] if item.get("assigned") is True
-             and (same(item.get("id")) or same(item.get("name")))]
+             and (same(item.get("id")) or not pin and same(item.get("name")))]
     if not items:
         if quoted_material:
             return {"status": "ordinary"}
         return {"status": "stop", "message": "当前账号未分配你点名的助手。已按要求停止。"}
     if len(items) != 1:
         return {"status": "stop", "message": "当前账号有多个同名助手，请指定目录中的技能 ID。已停止。"}
-    item = items[0]
-    profiles = item.get("profiles") or {}
-    if item.get("status") == "disabled" or not any(
-        profile.get("available") or profile.get("needs_source") for profile in profiles.values()
+    return _selected(items[0], pin)
+
+
+def _available(item):
+    return item.get("status") != "disabled" and any(_usable(p) for p in item.get("profiles", {}).values())
+
+
+def _directory(catalog, page):
+    available = [item for item in catalog["items"] if item.get("assigned") and _available(item)]
+    if not available:
+        return "当前账号暂无可用助手。"
+    available.sort(key=lambda row: (row["name"], row["id"]))
+    size = 8
+    pages = (len(available) + size - 1) // size
+    if page > pages:
+        return f"可用助手共 {pages} 页，请发送“查看可用助手 第1页”。"
+    lines = [f"可用助手 · 第 {page}/{pages} 页", "复制对应指令，在逗号后写上本次需求。"]
+    for item in available[(page-1)*size:page*size]:
+        name = " ".join(item["name"].split())[:48]
+        lines.append(f"{name}\n只使用技能 ID：{item['id']}@{item['version']}，")
+    if page < pages:
+        lines.append(f"下一页请发送“查看可用助手 第{page+1}页”。")
+    return "\n".join(lines)
+
+
+def _candidate(item, selection):
+    row = {key: item.get(key) for key in ("id", "name", "description", "selection", "version", "status", "profiles")}
+    row["source_id"] = selection.get("source_id") or (item.get("settings") or {}).get("source_id")
+    if selection.get("profile"):
+        row["profiles"] = {selection["profile"]: item["profiles"][selection["profile"]]}
+    return row
+
+
+def runtime_selection(catalog, query, decision):
+    """One bounded projection for interactive hosts. Never truncate before ranking."""
+    status = decision["status"]
+    if status in {"disabled", "directory", "stop"}:
+        return {"schema": _RUNTIME, "kind": status, "context": _DIRECT if status == "disabled" else ""}
+    text = unicodedata.normalize("NFKC", query.strip())
+    if status == "ordinary" and _RAW.fullmatch(text) and not re.search(
+        r"助手|技能|汇总|总结|整理|归纳|追踪|分析|制定|生成|审批|草稿|填报|办理|比较|并且|然后", text.split(",")[0]
     ):
-        return {"status": "stop", "message": "当前账号下，你点名的助手暂不可用。已按要求停止。"}
-    return {"status": "selected", "id": item["id"], "version": item["version"]}
+        return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT}
+    items = [item for item in catalog["items"] if item.get("assigned", True)]
+    if status == "selected":
+        items = [row for row in items if row["id"] == decision["id"] and row["version"] == decision["version"]]
+    else:
+        normalized = " ".join(query.lower().split())
+        # An explicitly mentioned unavailable item is useful to explain why it
+        # cannot be used. Other blocked items should not crowd out usable options.
+        items = rank_skill_candidates([
+            item for item in items if not item.get("assigned") or _available(item)
+            or _mentions(normalized, item.get("id")) or _mentions(normalized, item.get("name"))
+        ], query)
+    lines = []
+    size = 2
+    omitted_profiles = False
+    for item in items:
+        if len(lines) == 20:
+            break
+        entry = _candidate(item, decision)
+        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        if size + len(line) + 1 > 16000:
+            if lines:
+                break
+            # Keep the best match reachable even for a method with many profiles.
+            omitted_profiles = True
+            entry["profiles"] = None
+            entry["check_catalog"] = True
+            line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        lines.append(line)
+        size += len(line) + 1
+    more = bool(len(lines) < len(items) or catalog.get("has_more"))
+    rules = _RULES
+    if status == "selected":
+        rules += "本轮只准使用点名的助手，指定版本、模式及来源必须严格匹配；未加载成功时停止。"
+        rules += json.dumps({k: v for k, v in decision.items() if k != "status"}, ensure_ascii=False)
+    if more or omitted_profiles:
+        rules += "本轮只列候选，未匹配或缺少模式时先用 agentbridge_skill_catalog 空参数查完整目录，不能据此判定助手不存在。"
+    return {"schema": _RUNTIME, "kind": status, "has_more": more, "total": len(items),
+            "context": rules + "\n[" + ",".join(lines) + "]"}

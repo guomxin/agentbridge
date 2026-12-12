@@ -113,6 +113,9 @@ class SkillRun:
         self.exclusive_id = None
         self.exclusive_version = None
         self.exclusive_stop = None
+        self.exclusive_profile = None
+        self.exclusive_source = None
+        self.without_skills = False
 
     @property
     def work_log_profile(self):
@@ -151,6 +154,8 @@ class SkillRun:
         }
 
     def permits(self, name):
+        if self.without_skills and name.startswith("agentbridge_skill_"):
+            return False
         if self.exclusive_stop:
             return False
         if self.exclusive_id and not self.binding and name not in {"agentbridge_skill_catalog", "agentbridge_skill_get"}:
@@ -219,6 +224,8 @@ class SkillRun:
                 )
                 if (
                     (self.exclusive_id is not None and (requested[0], requested[2]) != (self.exclusive_id, self.exclusive_version))
+                    or (self.exclusive_profile and requested[1] != self.exclusive_profile)
+                    or (self.exclusive_source and requested[3] != self.exclusive_source)
                     or not all(isinstance(v, str) and v for v in requested[:3])
                     or self.selection
                     and self.selection != requested
@@ -252,7 +259,8 @@ class SkillRun:
                 fields = result.structuredContent or {}
                 if (result.isError or fields.get("binding_id") != self.binding
                         or fields.get("version") != self.selection[2] or fields.get("path") != data["path"]
-                        or not isinstance(fields.get("content"), str) or result.meta):
+                        or (self.exclusive_source and (fields.get("settings") or {}).get("source_id") != self.exclusive_source)
+                or not isinstance(fields.get("content"), str) or result.meta):
                     return reject()
                 public = {key: fields[key] for key in ("binding_id", "version", "path", "content")}
                 return CallToolResult(content=[TextContent(type="text", text=json.dumps(public, ensure_ascii=False))],
@@ -350,6 +358,7 @@ class SkillRun:
                 or not isinstance(effects, list) or any(not isinstance(effect, str) for effect in effects)
                 or capabilities is not None and (not isinstance(capabilities, list) or any(not isinstance(capability, str) for capability in capabilities))
                 or not isinstance(fields.get("settings") or {}, dict)
+                or (self.exclusive_source and (fields.get("settings") or {}).get("source_id") != self.exclusive_source)
                 or not isinstance(fields.get("content"), str)
                 or not isinstance(fields.get("loaded_resources"), list)
                 or any(not isinstance(path, str) for path in fields.get("loaded_resources", []))

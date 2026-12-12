@@ -207,3 +207,21 @@ test('an exact match and an ordinary material constraint return to the host with
   assert.equal(h.referenceStore.entries().length, 0);
   assert.equal(h.sends.length, 0);
 });
+
+test('private skill directory uses the original Telegram reply once and never starts a model turn', async t => {
+  const h = fixture(t);
+  const request = '查看可用助手';
+  h.extraTool = async (name, args) => {
+    assert.equal(name, 'agentbridge_skill_catalog');
+    assert.equal(args.selection_request, request);
+    return {items: [], routing: {schema: 'agentbridge.skill-routing.v1', kind: 'directory'},
+      exclusive_selection: {status: 'directory', message: '合成助手\n只使用技能 ID：summary@1.0.1，'}};
+  };
+  h.receive('50', request);
+  assert.equal((await h.ask(request)).handled, true);
+  h.receive('50', request);
+  await h.ask(request);
+  assert.equal(h.sends.length, 1);
+  assert.match(h.sends[0].text, /summary@1\.0\.1/);
+  assert.equal(h.sends[0].replyToId, '50');
+});

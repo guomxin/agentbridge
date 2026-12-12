@@ -36,6 +36,8 @@ class CoordinatorTool(Tool):
         return self.schema
 
     async def execute(self, **kwargs):
+        if self.skill_scope and not self.skill_scope.permits(self.definition.name):
+            return "本轮助手选择未开放该办理能力。"
         skill_pin=None
         if (
             getattr(self, "skill_scope", None) is not None

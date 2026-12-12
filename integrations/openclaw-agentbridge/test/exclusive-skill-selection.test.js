@@ -42,3 +42,45 @@ test("the full authenticated catalog pins both identity and version before prese
   releaseSkillRun(router, context);
   assert.equal(guard("database_execute", {}, {sessionKey:context.sessionKey}), null);
 });
+
+test("per-turn controls pin profile and source and suppress assistant use for opt-outs", async () => {
+  const pick = "只使用技能 ID：report@1.0.1，模式：review，来源：demo";
+  assert.equal(selectionRequest(pick + "，请求：" + "甲".repeat(20000)), pick);
+  const decision = { status: "selected", id: "report", version: "1.0.1", profile: "review", source_id: "demo" };
+  const router = { config: {} };
+  const identity = { ...account, client: { callTool: async (name, args) => {
+    const selected = args.selection_request === pick;
+    return { items: [{...item, id:"report"}], exclusive_selection: selected ? decision : {status:"disabled"},
+      routing: {schema:"agentbridge.skill-routing.v1",kind:selected?"selected":"disabled",context:"合成中央规则"} };
+  } } };
+  const output = await businessSkillContext(identity, pick + "，请求：请处理", {router, context});
+  assert.match(output, /合成中央规则/);
+  const load = {skill_id:"report",expected_version:"1.0.1",profile:"review",source_id:"demo"};
+  const guard = args => boundSkillToolGuard(router, context, identity, "agentbridge_skill_get", args);
+  assert.equal(guard(load), null);
+  for (const changed of [{profile:"another"}, {source_id:"other"}, {source_id:undefined}]) assert.ok(guard({...load,...changed}));
+  const disabled = {...context,runId:"disabled"};
+  await businessSkillContext(identity, "本轮不使用任何助手，请求：只读", {router,context:disabled});
+  assert.ok(boundSkillToolGuard(router, disabled, identity, "agentbridge_skill_get", load));
+  assert.ok(boundSkillToolGuard(router, disabled, identity, "agentbridge_skill_authoring", {}));
+  assert.equal(boundSkillToolGuard(router, disabled, identity, "oa_workflow_pending_list", {}),null);
+  assert.equal(guard(load),null);
+});
+
+test("ranked cache entries are isolated by prompt and never satisfy a scoped selection", async () => {
+  const stamp = "a".repeat(64);
+  const router = {catalogCache:new Map(),catalogCacheKeyForBinding:()=>"owner",
+    catalogVersionsForBinding:()=>({catalogVersion:stamp,permissionVersion:stamp})};
+  const seen = [];
+  const identity = {...account,client:{callTool:async (_, args) => {
+    seen.push(args.selection_request);
+    return {items:[item],catalogVersion:stamp,permissionVersion:stamp,
+      routing:{schema:"agentbridge.skill-routing.v1",kind:"ordinary",context:"候选"+seen.length}};
+  }}};
+  for (const [query,index] of [["材料一",1],["材料二",2],["材料一",1]]) {
+    assert.ok((await businessSkillContext(identity, query, {router})).includes("候选"+index));
+  }
+  assert.deepEqual(seen,["材料一","材料二"]);
+  assert.ok([...router.catalogCache.keys()].every(key=>!key.includes("材料")));
+  assert.match((await exactCatalog(identity,"只使用技能 ID：weekly@1.0.0，整理")).stop,/未能核实/);
+});

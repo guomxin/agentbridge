@@ -109,6 +109,8 @@ class DraftActions:
         return {**saved, "output": output}
 
     async def execute(self, action=None, data=None, **extra):
+        if self.skill_run and not self.skill_run.permits(AUTHORING):
+            return "本轮助手选择未开放该调用。"
         if action == "resource":
             if extra or not self.skill_run or not self.skill_run.binding or self.skill_run.pending:
                 return self.error("请先成功加载本轮助手，再读取其可选资料。")

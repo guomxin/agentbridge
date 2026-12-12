@@ -65,7 +65,7 @@ class WatchActions:
 
     async def execute(self, **arguments):
         name = self.definition.name
-        if (self.skill_run and (self.skill_run.selection or self.skill_run.pending)
+        if (self.skill_run and (self.skill_run.selection or self.skill_run.pending or self.skill_run.exclusive_id)
                 or set(arguments) - set(self.parameters["properties"])):
             return self.error("当前模式未开放此关注设置。")
         notify = arguments.pop("notify_telegram", None)
