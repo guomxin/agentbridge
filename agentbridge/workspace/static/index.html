@@ -176,6 +176,35 @@
               <button type="button" class="secondary" id="today-oa">查询 OA 待办</button>
             </div>
             <div id="today-groups"></div>
+            <details class="day-reminder" id="log-reminder-settings">
+              <summary>泰华工作日志提醒 <span id="log-reminder-summary"></span></summary>
+              <div class="day-reminder-body">
+                <p id="log-reminder-note">仅在完整查询后未找到本人当日记录时提醒，不判断是否漏填，也不填写或提交日志。</p>
+                <form id="log-reminder-form" autocomplete="off" novalidate hidden>
+                  <div class="day-reminder-fields">
+                    <div>
+                      <label class="business-watch-check"><input id="log-reminder-enabled" type="checkbox"> 订阅每日提醒</label>
+                      <label class="business-watch-check"><input id="log-reminder-allowed" type="checkbox" aria-describedby="log-reminder-note"> 允许后台读取本人当日的泰华工作日志</label>
+                    </div>
+                    <label>核验时间（北京时间）
+                      <input id="log-reminder-time" type="time" step="60">
+                    </label>
+                    <fieldset>
+                      <legend>接收渠道</legend>
+                      <label class="business-watch-check"><input id="log-reminder-workspace" type="checkbox"> 本人工作台</label>
+                      <label>本人 Telegram 私聊
+                        <select id="log-reminder-telegram" aria-describedby="log-reminder-telegram-note"></select>
+                      </label>
+                      <p id="log-reminder-telegram-note" hidden></p>
+                    </fieldset>
+                  </div>
+                  <button id="log-reminder-save" type="submit" class="secondary" disabled>保存设置</button>
+                </form>
+                <p id="log-reminder-runs" hidden></p>
+                <p id="log-reminder-status" role="status" aria-live="polite"></p>
+                <button type="button" class="secondary" id="log-reminder-reload" hidden>重新读取设置</button>
+              </div>
+            </details>
             <section class="day-compare" aria-labelledby="compare-title">
               <div class="today-bar">
                 <div><h3 id="compare-title">OA 与泰华工作日志对照</h3><p>按北京时间对照本人已办、已发和日志。只读查询，不生成或提交日志。</p></div>

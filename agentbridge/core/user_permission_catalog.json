@@ -626,6 +626,15 @@
       "resource": "绑定下游账号实际可见范围"
     },
     {
+      "id": "taihua.work_log.my.watch",
+      "label": "本人日志后台核验",
+      "capabilities": [],
+      "tools": [],
+      "legacy_scopes": [],
+      "dependencies": "本人日志查询，另需本人在工作台授权并开启提醒",
+      "resource": "仅按北京时间核验本人当日日志是否已有记录"
+    },
+    {
       "id": "taihua.work_log.team.read",
       "label": "团队日志查询",
       "capabilities": [

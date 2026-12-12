@@ -2868,7 +2868,7 @@ td {
 #today-groups, #compare-sources, .day-record {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
 }
-.today-box, .day-compare {
+.today-box, .day-compare, .day-reminder {
   min-width: 0; border: 1px solid var(--line-strong); border-radius: 14px; overflow-wrap: anywhere;
   background: var(--surface); padding: 16px; box-shadow: var(--shadow);
 }
@@ -2892,6 +2892,20 @@ td {
 .today-row:focus-visible { outline-offset:-2px; }
 .today-row strong { font-weight:550; font-size:14px; line-height:1.45; }
 .today-empty { padding:18px 0; text-align:center; background:var(--soft); border-radius:9px; }
+.day-reminder { margin-top:16px; padding:0; }
+.day-reminder summary { cursor:pointer; padding:13px 16px; color:var(--ink-strong); font-size:15px; font-weight:600; line-height:1.6; }
+.day-reminder summary:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:14px; }
+#log-reminder-summary { margin-left:8px; font-size:13px; font-weight:400; color:var(--muted); }
+#log-reminder-summary[data-attention="true"] { color:var(--amber); }
+.day-reminder-body { display:grid; gap:8px; padding:0 16px 16px; grid-template-columns:minmax(0,1fr); justify-items:start; }
+.day-reminder-body form { width:100%; min-width:0; }
+.day-reminder-fields { display:flex; align-items:flex-start; flex-wrap:wrap; gap:8px 20px; margin-bottom:10px; }
+.day-reminder-fields > label { margin-top:8px; }
+.day-reminder-fields fieldset { flex:1 1 240px; margin:0; min-width:0; padding:0 12px 10px; border:1px solid var(--line); border-radius:10px; }
+.day-reminder-fields legend { color:var(--muted); font-size:12px; }
+.day-reminder-fields select { min-width:0; }
+#today-panel #log-reminder-telegram-note { margin-top:5px; }
+#log-reminder-status:empty { display:none; }
 .day-compare { margin-top:16px; padding:20px; }
 .day-compare .today-bar { margin-top:0; }
 .day-controls { gap:6px; }

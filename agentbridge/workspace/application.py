@@ -118,6 +118,12 @@ class WorkspaceApplication:
             with self._comparison_lock:
                 self._comparing.discard(subject)
 
+    def log_reminder_settings(self, account):
+        return self.service.taihua_log_reminder.get(account)
+
+    def update_log_reminder_settings(self, account, body):
+        return self.service.taihua_log_reminder.update(account, body)
+
     def daily_digest_settings(self, account):
         return self.service.oa_digest_settings.get(account)
 

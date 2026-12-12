@@ -1,4 +1,5 @@
 import {isCancellation} from './workspace_lifecycle.mjs';
+import {createLogReminder} from './workspace_log_reminder.mjs';
 
 const clock = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"});
 const stamp = value => {
@@ -28,6 +29,7 @@ const states = {linked:"已关联", candidate:"待确认", unmatched:"未匹配"
 const sourceStatus = {complete:"已取全", partial:"未取全", unavailable:"不可用", empty:"未查询", missing:"未查询"};
 
 export function createToday({document, $, getScope, selection, request, queryPending, openTask, openWatch}) {
+  const reminder = createLogReminder({document, $, request});
   const el = (tag, cls, value = "") => {
     const e = document.createElement(tag); e.className = cls; e.textContent = value; return e;
   };
@@ -164,11 +166,14 @@ export function createToday({document, $, getScope, selection, request, queryPen
   }
   function deactivate() {
     scope?.dispose(); scope = null; autoTimer = null; comparing = querying = false;
+    reminder.deactivate();
     today = null; groups.replaceChildren(); clearReport(); controls();
   }
   async function activate(showComparison = false) {
     deactivate();
     scope = getScope().replace("today");
+    // The board and explicit comparison do not depend on reminder availability.
+    void reminder.activate(scope);
     await load({showComparison});
   }
   pending.addEventListener("click", async () => {
@@ -191,7 +196,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
   date.addEventListener("change", () => { followToday = date.value === today; return compare(); });
   $("#compare-today").addEventListener("click", () => { followToday = true; date.value = today; return compare(); });
   live.addEventListener("click", () => compare(true));
-  return {activate, deactivate, schedule, refresh:() => load(), reset:() => {
+  return {activate, deactivate, schedule, refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
     deactivate(); date.value = ""; pendingRequest = null; followToday = true;
   }};
 }

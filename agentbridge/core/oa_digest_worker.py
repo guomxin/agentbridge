@@ -1,4 +1,4 @@
-"""Run due Workspace OA digests without depending on an open page."""
+"""Run scheduled Workspace publications without depending on an open page."""
 
 import logging
 import threading
@@ -8,10 +8,10 @@ _LOG = logging.getLogger(__name__)
 
 
 class OADigestWorker:
-    def __init__(self, settings):
+    def __init__(self, settings, *, name="oa-digest"):
         self.settings = settings
         self._stopped = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="agentbridge-oa-digest", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=f"agentbridge-{name}", daemon=True)
 
     def start(self):
         self._thread.start()
@@ -25,10 +25,6 @@ class OADigestWorker:
             try:
                 result = self.settings.run_due(limit=4, should_stop=self._stopped.is_set)
                 if result["claimed"]:
-                    _LOG.info(
-                        "OA digest cycle published=%d partial=%d reused=%d failed=%d discarded=%d",
-                        result["published"], result["partial"], result["reused"],
-                        result["failed"], result["discarded"],
-                    )
+                    _LOG.info("%s cycle %s", self._thread.name, result)
             except Exception as exc:
-                _LOG.warning("OA digest scheduler deferred: %s", type(exc).__name__)
+                _LOG.warning("%s scheduler deferred: %s", self._thread.name, type(exc).__name__)

@@ -7397,6 +7397,8 @@ def serve_central_mcp(
     business_watches.start()
     if daily_digests is not None:
         daily_digests.start()
+        log_reminders = OADigestWorker(service.taihua_log_reminder, name="taihua-log-reminder")
+        log_reminders.start()
     try:
         mcp = create_central_mcp_server(
             service=service,
@@ -7422,6 +7424,7 @@ def serve_central_mcp(
         login_stop.set()
         login_worker.join(timeout=10)
         if daily_digests is not None:
+            log_reminders.stop()
             daily_digests.stop()
         business_watches.stop()
         governance.stop()

@@ -1,6 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": "ancestor",
-  "dataCompatibility": "no-migration",
-  "reason": "Default no-migration policy: any live release that is a verified Git ancestor of the candidate is eligible, and the Linux transaction enforces unchanged SQLite schemas under lock."
+  "compatibleFrom": [
+    "757a9658ba0f"
+  ],
+  "dataCompatibility": "reviewed-schema-transition",
+  "reason": "Add only the opt-in Taihua personal log reminder settings, per-day checks and their indexes. Verified against the complete four-database schema without copying business data.",
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "550b78e48a9b08592ac398b2b49e20fc78e646e420d9cb185050d58ce905ac69",
+      "afterSha256": "f86b213022076f20659df0ac9ba2f2ec172f6cb79279480c3a29d3d4e9fe7be2"
+    }
+  }
 }

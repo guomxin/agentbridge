@@ -155,6 +155,8 @@ def is_current_digest_destination(service, delivery) -> bool:
     binding = payload["targetEndpointBinding"]
     if not isinstance(binding, str) or payload.get("entryId") != delivery["event_id"]:
         return False
+    if binding.startswith("taihua-log:"):
+        return service.taihua_log_reminder.can_deliver(delivery)
     owner = delivery["user_subject"]
     with service.tasks._connect() as connection:
         connection.execute("BEGIN")
@@ -394,10 +396,10 @@ def _scheduled_watch_since(connection, owner, now):
     return min(now, max(watermarks)) if watermarks else now - timedelta(days=1)
 
 
-def _queue_paired_digest(connection, owner, recipient, event_id, report, binding, now):
+def _queue_paired_digest(connection, owner, recipient, event_id, text, binding, now):
     """Only the scheduler may enqueue this body for the user's explicitly selected Bot."""
     payload = {
-        "mirrorKind": private_bot_digest_kind(recipient["agent_host"]), "entryId": event_id, "role": "assistant", "text": report.text,
+        "mirrorKind": private_bot_digest_kind(recipient["agent_host"]), "entryId": event_id, "role": "assistant", "text": text,
         "createdAt": now, "source": {"endpointId": recipient["_workspace_endpoint"], "clientType": "web"},
         "pairProof": recipient["_pair_proof"], "targetEndpointBinding": binding,
     }
@@ -411,7 +413,7 @@ def _queue_paired_digest(connection, owner, recipient, event_id, report, binding
     mark_transaction_change(connection, user_subject=owner, topics=("notifications",))
 
 
-def _queue_private_telegram_digest(service, connection, owner, workspace, telegram, report, binding, now):
+def _queue_private_telegram_digest(service, connection, owner, workspace, telegram, text, binding, now):
     # The outbox event ID need not reference the shared timeline. In
     # Telegram-only mode the body exists solely in the exact recipient's queue.
     event_id = str(uuid4())
@@ -419,12 +421,49 @@ def _queue_private_telegram_digest(service, connection, owner, workspace, telegr
         connection,
         entry={
             "entry_id": event_id, "user_subject": owner, "sequence": None, "role": "assistant",
-            "text": report.text, "payload_json": "{}", "task_id": None, "created_at": now,
+            "text": text, "payload_json": "{}", "task_id": None, "created_at": now,
         },
         source_endpoint_id=workspace[0], target_endpoint_id=telegram[0],
         target_endpoint_binding=binding, timeline_visible=False,
     )
     return event_id
+
+
+def enqueue_scheduled_message(service, connection, *, owner, workspace, send_workspace, telegram,
+                              binding, message_key, text, payload, published_at):
+    """Atomically publish to the selected timeline and/or one verified private chat."""
+    paired_recipient = None
+    if telegram is not None:
+        recipient = check_digest_telegram_endpoint(connection, owner, telegram[0])
+        if recipient["agent_host"] in PRIVATE_BOT_HOSTS:
+            paired_recipient = recipient
+    timeline_entry_id = None
+    if send_workspace:
+        entry, _ = service.tasks._append_timeline_message_in_connection(
+            connection, user_subject=owner, source_endpoint_id=workspace[0],
+            message_key=message_key, role="assistant", text=text, payload=payload,
+            target_endpoint_id=telegram[0] if telegram is not None else None,
+            target_endpoint_binding=binding, enqueue_notifications=telegram is not None and paired_recipient is None,
+        )
+        timeline_entry_id = entry["entry_id"]
+    delivery_id = None
+    if telegram is not None:
+        if paired_recipient is not None:
+            event_id = timeline_entry_id or str(uuid4())
+            _queue_paired_digest(connection, owner, paired_recipient, event_id, text, binding, published_at)
+        else:
+            event_id = timeline_entry_id or _queue_private_telegram_digest(
+                service, connection, owner, workspace, telegram, text, binding, published_at,
+            )
+        delivery = connection.execute(
+            """SELECT delivery_id FROM notification_outbox
+               WHERE user_subject = ? AND event_id = ? AND endpoint_id = ? AND payload_type = 'timeline_message'""",
+            (owner, event_id, telegram[0]),
+        ).fetchone()
+        if delivery is None:
+            raise TaskIntegrityError("daily digest did not queue its selected Telegram delivery")
+        delivery_id = delivery["delivery_id"]
+    return timeline_entry_id, delivery_id
 
 
 def publish_scheduled_oa_digest(service, setting, *, now, clock=None) -> dict:
@@ -487,44 +526,18 @@ def publish_scheduled_oa_digest(service, setting, *, now, clock=None) -> dict:
             return outcome("endpoint_unavailable")
 
         binding = None
-        paired_recipient = None
         if telegram is not None:
-            recipient = check_digest_telegram_endpoint(connection, owner, telegram[0])
-            if recipient["agent_host"] in PRIVATE_BOT_HOSTS:
-                paired_recipient = recipient
             binding = _delivery_binding(service, (workspace, *telegram), grant_revision, oa_authority,
                                         settings_version=current["version"])
-        timeline_entry_id = None
         published_at = finished_at.astimezone(timezone.utc).isoformat()
-        if current["send_workspace"]:
-            entry, _ = service.tasks._append_timeline_message_in_connection(
-                connection, user_subject=owner, source_endpoint_id=workspace[0],
-                message_key=_message_key(local_date.isoformat(), False), role="assistant", text=report.text,
-                payload={_METADATA_KEY: {
-                    "localDate": local_date.isoformat(), "trial": False,
-                    "watchWatermark": watermark.astimezone(timezone.utc).isoformat(),
-                }},
-                target_endpoint_id=telegram[0] if telegram is not None else None,
-                target_endpoint_binding=binding, enqueue_notifications=telegram is not None and paired_recipient is None,
-            )
-            timeline_entry_id = entry["entry_id"]
-        delivery_id = None
-        if telegram is not None:
-            if paired_recipient is not None:
-                event_id = timeline_entry_id or str(uuid4())
-                _queue_paired_digest(connection, owner, paired_recipient, event_id, report, binding, published_at)
-            else:
-                event_id = timeline_entry_id or _queue_private_telegram_digest(
-                    service, connection, owner, workspace, telegram, report, binding, published_at,
-                )
-            delivery = connection.execute(
-                """SELECT delivery_id FROM notification_outbox
-                   WHERE user_subject = ? AND event_id = ? AND endpoint_id = ? AND payload_type = 'timeline_message'""",
-                (owner, event_id, telegram[0]),
-            ).fetchone()
-            if delivery is None:
-                raise TaskIntegrityError("daily digest did not queue its selected Telegram delivery")
-            delivery_id = delivery["delivery_id"]
+        timeline_entry_id, delivery_id = enqueue_scheduled_message(
+            service, connection, owner=owner, workspace=workspace, send_workspace=current["send_workspace"],
+            telegram=telegram, binding=binding, message_key=_message_key(local_date.isoformat(), False),
+            text=report.text, published_at=published_at, payload={_METADATA_KEY: {
+                "localDate": local_date.isoformat(), "trial": False,
+                "watchWatermark": watermark.astimezone(timezone.utc).isoformat(),
+            }},
+        )
         connection.execute(
             """INSERT INTO oa_digest_runs (
                 user_subject, local_date, settings_version, published_at, watch_watermark,

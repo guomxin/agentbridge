@@ -285,8 +285,10 @@ class CentralCapabilityService:
         self._task_plan_authority_resolver = None
         from agentbridge.core.business_watch_service import BusinessWatchService
         from agentbridge.core.oa_digest_settings import OADigestSettings
+        from agentbridge.core.taihua_log_reminder import TaihuaLogReminder
         self.business_watch = BusinessWatchService(self)
         self.oa_digest_settings = OADigestSettings(self)
+        self.taihua_log_reminder = TaihuaLogReminder(self)
         self.oa_history_query_service.target_ref_factory = self.business_watch.target_reference
         self.write_authorizations.decision_observer = self._record_authorization_decision
 
@@ -1998,6 +2000,7 @@ class CentralCapabilityService:
                             user_subject=user_subject, endpoint_id=endpoint["endpoint_id"],
                             delivery_id=delivery["delivery_id"], succeeded=False,
                             retry_after_seconds=300, expected_attempt_count=delivery["attempt_count"],
+                            terminal_failure=str(event["targetEndpointBinding"]).startswith("taihua-log:"),
                         )
                         continue
                     event = {key: value for key, value in event.items() if key != "targetEndpointBinding"}

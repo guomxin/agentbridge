@@ -13,7 +13,12 @@ function setup(handler) {
   const document=createDocument(), root=createLifecycle().scope(), nodes=new Map(), opened=[], requests=[];
   const $=id=>{if(!nodes.has(id)) nodes.set(id,document.createElement("div"));return nodes.get(id);};
   const controller=createToday({document,$,getScope:()=>root,selection:()=>({revision:4,default_instance_id:"pi"}),
-    request:async(path,scope,opt)=>{requests.push({path, ...opt});return path==="/api/today"?data:handler(opt);},
+    request:async(path,scope,opt)=>{
+      requests.push({path, ...opt});
+      if(path==="/api/taihua-log-reminder") return {enabled:false,backgroundAllowed:false,canConfigure:true,
+        workspace:true,time:"17:30",telegramEndpointId:null,telegramAvailable:false,telegramOptions:[],version:0};
+      return path==="/api/today"?data:handler(opt);
+    },
     openTask:id=>opened.push(id),openWatch:id=>opened.push(id)});
   return {controller,$,root,opened,requests};
 }
@@ -28,7 +33,11 @@ test("closed self-service phrases do not consume custom or write requests",()=>{
 test("board uses old results until explicit refresh, warns on partial data and opens only original records",async t=>{
   const h=setup(()=>report);t.after(()=>h.root.dispose());
   await h.controller.activate();
-  assert.equal(h.requests.length,2);assert.ok(h.requests.every(r=>!r.method));
+  assert.deepEqual(h.requests.map(r=>r.path).sort(),["/api/daily-comparison?date=2026-12-12","/api/taihua-log-reminder","/api/today"]);
+  assert.match(h.$("#log-reminder-summary").textContent,/已关闭/);
+  await h.controller.refresh();
+  assert.equal(h.requests.filter(r=>r.path==="/api/taihua-log-reminder").length,2);
+  assert.ok(h.requests.every(r=>!r.method));
   assert.match(h.$("#today-groups").textContent,/待办未取全/);
   assert.match(h.$("#compare-status").textContent,/来源不完整/);
   assert.match(h.$("#compare-results").textContent,/<img>/);
