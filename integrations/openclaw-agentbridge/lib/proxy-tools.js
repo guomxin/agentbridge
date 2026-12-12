@@ -576,7 +576,7 @@ function createProxyTool({
           resolution?.originEndpointId && identity.binding?.channel === "telegram" &&
           channelFromPrivateSessionKey(context.sessionKey) === "telegram" &&
           result?.isError !== true && extractToolPayload(result)?.status === "succeeded" &&
-          (!privatePendingGuard || privatePendingGuard(resolution)) &&
+          (!privatePendingGuard || privatePendingGuard(resolution, result)) &&
           resultViewIssuance?.bindEndpoint({ sourceTaskId: taskId,
             endpointId: resolution.originEndpointId, endpoint: resolution.endpoint }) === true) {
         try {

@@ -13,8 +13,13 @@ const fixture = t => {
   const h = referenceFixture(home);
   t.after(() => { h.close(); rmSync(home, { recursive: true, force: true }); });
   h.router.clientForBinding = () => h.client;
-  h.result = { status: 'succeeded', userSubject: h.endpoint.userSubject, taskId: h.taskId,
-    capability: 'oa.workflow.pending.list', result: { collection: 'pending', count: 1,
+  // Match capability_runtime's operation envelope rather than the admin
+  // operation detail projection: no top-level userSubject/capability/taskId.
+  h.result = { protocolVersion: '0.1', status: 'succeeded', operationId: 'synthetic-op', error: null,
+    nextAction: null, interaction: null, reused: false, evidenceRefs: [],
+    taskObservation: { schemaVersion: 'agentbridge.task-observation.v1', taskId: h.taskId,
+      operationIds: ['synthetic-op'], interactionIds: [], taskStatus: 'succeeded', taskVersion: 3 },
+    result: { collection: 'pending', count: 1,
       items: [{ title: 'private-title', affair_id: 'private-id' }], coverage: { status: 'complete' } } };
   h.view = { schemaVersion: 'agentbridge.result-view.v1', sourceTaskId: h.taskId, selectionAvailable: true,
     expiresAt: new Date(h.now + 3_600_000).toISOString(), sourceExpiresAt: new Date(h.now + 60_000).toISOString(),
@@ -104,7 +109,7 @@ test('partial, empty, wrong-owner and unknown reads do not imply full results or
   const h = fixture(t);
   h.result.result.coverage.status = 'partial';
   await h.run(); assert.match(h.sends[0].text, /尚不完整/);
-  h.result.result = { items: [], coverage: { status: 'complete' } };
+  h.result.result = { collection: 'pending', count: 0, items: [], coverage: { status: 'complete' } };
   await h.run('18'); assert.match(h.sends[1].text, /没有 OA/);
   h.result.userSubject = 'other';
   await h.run('19'); assert.match(h.sends[2].text, /未能确认/);
@@ -147,4 +152,24 @@ test('recover only the confirmed public projection, with original task and messa
   assert.deepEqual(h.projections[1], h.projections[0]);
   assert.equal(h.projections[1].originalMessageId, 17);
   assert.equal(h.projections[1].taskId, h.taskId);
+});
+
+test('unbound, contradictory and ambiguous evidence cannot issue a result view or report a count', async t => {
+  const h = fixture(t), base = h.result;
+  let id = 30;
+  for (const change of [
+    { taskId: 'wrong' }, { userSubject: 'another' }, { capability: 'oa.workflow.sent.list' },
+    { capabilityEffect: 'write' }, { operationId: 'wrong' }, { error: {code: 'UNKNOWN'} },
+    { taskObservation: undefined }, { result: { ...base.result, collection: 'sent' } },
+    { result: { ...base.result, count: 2 } },
+    ...[{ taskId: 'wrong' }, { schemaVersion: 'other' }, { taskStatus: 'failed' }, { taskVersion: 0 },
+      { operationIds: [] }, { operationIds: ['synthetic-op', 'extra'] }, { interactionIds: ['one'] }]
+      .map(change => ({ taskObservation: { ...base.taskObservation, ...change } })),
+  ]) {
+    h.result = { ...base, ...change };
+    assert.equal((await h.run(String(++id))).queuedFinal, true);
+    assert.match(h.sends.at(-1).text, /未能确认/);
+    assert.equal(h.sends.at(-1).payload.channelData, undefined);
+  }
+  assert.equal(h.calls.filter(c => c.name === 'agentbridge_result_view').length, 0);
 });
