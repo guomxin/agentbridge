@@ -211,7 +211,7 @@ def scenario(service, owner, *, weekly=None, expanded=False):
                     in (r["fullname"] + " " + r["username"])
                 ]
         else:
-            compile_query(capability, arguments)
+            plan = compile_query(capability, arguments)
             candidates = [
                 {**row, "user_id": 17, "fullname": "郑平"} for row in RECORDS
             ] + [
@@ -243,12 +243,29 @@ def scenario(service, owner, *, weekly=None, expanded=False):
                 <= r["log_date"]
                 < arguments.get("end_date_exclusive", "9999-12-31")
                 and arguments.get("log_type", "DAILY") == "DAILY"
-                and arguments.get("user_id", r["user_id"]) == r["user_id"]
-                and arguments.get("log_id", r["log_id"]) == r["log_id"]
+                and str(arguments.get("user_id", r["user_id"])) == str(r["user_id"])
+                and str(arguments.get("log_id", r["log_id"])) == str(r["log_id"])
                 and (not words or match(w in r["content"] for w in words))
             ]
-            data = data[: arguments.get("limit", 50)]
-            evidence["returned_log_ids"] = [r["log_id"] for r in data]
+            from agentbridge.database.content import add_evidence
+            from agentbridge.database.evidence import prepare_evidence_page
+            total = len(data)
+            descending = plan.order == "desc"
+            def sort_key(r):
+                return r["log_date"], r["log_id"]
+            data.sort(key=sort_key, reverse=descending)
+            if after := arguments.get("after"):
+                cursor = (after["date"], int(after["id"]))
+                data = [r for r in data if (sort_key(r) < cursor if descending else sort_key(r) > cursor)]
+            page = dict(rows=[{**r, "id": r["log_id"]} for r in data[:plan.limit]],
+                        truncated=len(data) > plan.limit, source_id=SOURCE, capability=capability,
+                        query_id="synthetic", sql_sha256="fixture")
+            add_evidence(page, plan, total)
+            for row in page["rows"]:
+                row["evidence_id"] = SOURCE + ":" + row["evidence_id"]
+            page = prepare_evidence_page(page, plan, arguments)
+            evidence["returned_log_ids"] = [r["log_id"] for r in page["rows"]]
+            return page
         return {
             "rows": data,
             "row_count": len(data),
@@ -557,9 +574,9 @@ class Observer:
                     (
                         q["arguments"].get("start_date") == DAY
                         and q["arguments"].get("end_date_exclusive") == "2026-08-31"
-                        and q["arguments"].get("user_id") == 17
+                        and str(q["arguments"].get("user_id")) == "17"
                     )
-                    or q["arguments"].get("log_id") in (71, 72)
+                    or str(q["arguments"].get("log_id")) in ("71", "72")
                     for q in evidence
                     if q["capability"] == "database.logs.query"
                 )
