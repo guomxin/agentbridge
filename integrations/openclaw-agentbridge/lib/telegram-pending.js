@@ -1,4 +1,5 @@
 import { createAgentBridgeProxyTools } from './proxy-tools.js';
+import { extractToolPayload } from './mcp-client.js';
 import { isCurrentOwnOaPendingQuery } from './pending-intent.js';
 import { isLoginRequiredPayload } from './read-continuation.js';
 import { normalizeTrustedResultView, resultViewPresentation } from './result-view.js';
@@ -6,6 +7,28 @@ import { normalizeTrustedResultView, resultViewPresentation } from './result-vie
 const toolName = 'oa_workflow_pending_list';
 const unconfirmed = { text: '本次未能确认 OA 待办结果，请在原任务查看登录或查询状态。' };
 const populated = value => Array.isArray(value) ? value.length > 0 : Boolean(value);
+
+function matchesOrigin(data, evidence) {
+  // The operation envelope omits identity and capability. The authenticated
+  // host task and the fixed tool provide them; echoed claims must still match.
+  const expected = { taskId: evidence.taskId, userSubject: evidence.endpoint.userSubject,
+    capability: 'oa.workflow.pending.list', capabilityEffect: 'read' };
+  return data && typeof data === 'object' && !Array.isArray(data) &&
+    Object.entries(expected).every(([key, value]) => !Object.hasOwn(data, key) || data[key] === value);
+}
+
+function confirmedList(data, evidence) {
+  if (!matchesOrigin(data, evidence) || data.status !== 'succeeded' || data.error || data.interaction ||
+      data.nextAction || typeof data.operationId !== 'string' || !data.operationId.trim()) return null;
+  const receipt = data.taskObservation, list = data.result;
+  if (receipt?.schemaVersion !== 'agentbridge.task-observation.v1' || receipt.taskId !== evidence.taskId ||
+      receipt.taskStatus !== 'succeeded' || !Number.isSafeInteger(receipt.taskVersion) || receipt.taskVersion < 1 ||
+      !Array.isArray(receipt.operationIds) || receipt.operationIds.length !== 1 ||
+      receipt.operationIds[0] !== data.operationId ||
+      !Array.isArray(receipt.interactionIds) || receipt.interactionIds.length !== 0 ||
+      list?.collection !== 'pending' || !Array.isArray(list.items) || list.count !== list.items.length) return null;
+  return list;
+}
 
 // Only a new, plain user message. A quote, forwarded message, attachment or
 // combined dispatch can change the intent even when its caption matches.
@@ -36,8 +59,9 @@ export async function pendingReply({ router, coordinator, source, callId, signal
   let evidence, issuance, trusted;
   const tools = createAgentBridgeProxyTools({
     context, identityRouter: router, serverName: coordinator.config.mcpServerName,
-    privatePendingGuard: original => {
+    privatePendingGuard: (original, result) => {
       if (!current()) return false;
+      if (result) return evidence === original && Boolean(confirmedList(extractToolPayload(result), original));
       evidence = original;
       return true;
     },
@@ -57,10 +81,8 @@ export async function pendingReply({ router, coordinator, source, callId, signal
   if (result === null || !current() || !issuance?.isCurrent()) return null;
   if (!evidence || result?.isError ||
       result?.details?.agentbridgeTaskId !== evidence.taskId) return unconfirmed;
-  const data = result.structuredContent;
-  if (!data || (data.taskId != null && data.taskId !== evidence.taskId) ||
-      (data.userSubject != null && data.userSubject !== evidence.endpoint.userSubject) ||
-      (data.capability != null && data.capability !== 'oa.workflow.pending.list')) return unconfirmed;
+  const data = extractToolPayload(result);
+  if (!matchesOrigin(data, evidence)) return unconfirmed;
   if (isLoginRequiredPayload(data) || data.status === 'requires_user_action') {
     // The usual login continuation owns its credential card. Do not synthesize
     // a link or deliver an unrelated interaction from the same session.
@@ -73,11 +95,8 @@ export async function pendingReply({ router, coordinator, source, callId, signal
     }
     return unconfirmed;
   }
-  const list = data.result;
-  if (data.status !== 'succeeded' || data.interaction || data.userSubject !== evidence.endpoint.userSubject ||
-      data.capability !== 'oa.workflow.pending.list' || !Array.isArray(list?.items) ||
-      (list.collection != null && list.collection !== 'pending') ||
-      (list.count != null && list.count !== list.items.length)) return unconfirmed;
+  const list = confirmedList(data, evidence);
+  if (!list) return unconfirmed;
   const count = list.items.length;
   const complete = list.coverage?.status === 'complete' && (list.coverage.hasMore ?? false) === false &&
     [list.matched_count, list.coverage.matchedCount].every(value => value == null || value === count);
