@@ -172,6 +172,29 @@ def _plain(message):
     return '\n'.join(p.get('text', '') for p in content if p.get('type') == 'text')
 
 
+def telegram_card_urls(messages):
+    """Count one presentation per message, preserving duplicate sends and conflicting targets."""
+    urls = []
+    for message in messages:
+        rows = (message.get('reply_markup') or {}).get('inline_keyboard', [])
+        buttons = [button for row in rows for button in row]
+        if len(buttons) == 2:
+            # The native Telegram renderers expose the same card in the
+            # embedded Web App and the external browser. Only this exact
+            # pair on a single receipt can represent one presentation.
+            embedded = [b['web_app'].get('url') for b in buttons if b.get('web_app') and 'url' not in b]
+            external = [b['url'] for b in buttons if b.get('url') and 'web_app' not in b]
+            if len(embedded) == 1 and embedded == external:
+                urls.append(embedded[0])
+                continue
+        for button in buttons:
+            if 'web_app' in button and 'url' in button:
+                urls.extend([button['url'], button['web_app']['url']])
+            else:
+                urls.append(button.get('url') or (button.get('web_app') or {}).get('url', ''))
+    return urls
+
+
 def telegram_turn(fixture, case, *, node, openclaw, timeout):
     transport = fixture._skill_telegram
     if not case.get("requires"):
@@ -192,9 +215,7 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout):
             visible = [message for message in visible
                        if str((message.get('reply_parameters') or {}).get('message_id')
                               or message.get('reply_to_message_id')) == str(update)]
-        urls = [button.get('url') or (button.get('web_app') or {}).get('url', '')
-                for m in visible for row in (m.get('reply_markup') or {}).get('inline_keyboard', [])
-                for button in row]
+        urls = telegram_card_urls(visible)
         card = any(url.startswith(origin.rstrip('/') + '/') for url in urls
                    for origin in fixture._skill_telegram_card_origins)
         if visible:

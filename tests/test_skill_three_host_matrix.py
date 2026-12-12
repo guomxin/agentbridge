@@ -14,6 +14,7 @@ from tests.support import skill_three_host_matrix as matrix
 from tests.support.skill_host_acceptance import ALICE, SkillHostAcceptance
 from tests.support.skill_three_host_model_probe import run_question, store
 from tests.support.skill_three_host_scenarios import DAY, EMPTY_DAY, PENDING, scenario
+from tests.support.skill_three_host_telegram import telegram_card_urls
 
 CASES = {row["id"]: row for row in matrix.EXPANDED}
 
@@ -118,6 +119,36 @@ def test_recovery_checks_owned_original_and_reply_without_reopening(tmp_path, mo
             assert not observer.recovery(app, account, CASES["timeout-status"], status, [])
     finally:
         fixture.doCleanups()
+
+
+def test_telegram_dual_open_buttons_count_once_only_on_one_matching_receipt(tmp_path):
+    from tests.support.channel_idle import close
+    from tests.support.nanobot_telegram_loopback import fixture
+    from tests.test_nanobot_telegram_presentation import ALLOWED, _interaction, render_interaction_message
+
+    card = _interaction()
+    with fixture(tmp_path) as (wire, _, create):
+        pilot = create()
+        try:
+            binding, digest = pilot._binding(501)
+            pilot._deliver_card_once(501, 9, binding, digest, "interaction:" + card["interactionId"],
+                                     render_interaction_message(card, ALLOWED))
+            message, = wire["deliveries"]
+        finally:
+            close(pilot)
+    assert message["reply_parameters"]["message_id"] == 9
+    embedded, browser = message["reply_markup"]["inline_keyboard"][0]
+    assert telegram_card_urls([message]) == [card["presentation"]["url"]]
+    assert len(telegram_card_urls([message, message])) == 2
+
+    def keyboard(*buttons):
+        return {"reply_markup": {"inline_keyboard": [buttons]}}
+
+    assert len(telegram_card_urls([keyboard(embedded), keyboard(browser)])) == 2
+    assert len(telegram_card_urls([keyboard(browser, browser)])) == 2
+    assert len(telegram_card_urls([keyboard(embedded, embedded)])) == 2
+    assert len(telegram_card_urls([keyboard(embedded, {**browser, "url": browser["url"] + "/wrong"})])) == 2
+    assert len(telegram_card_urls([keyboard({**embedded, **browser})])) == 2
 
 
 def test_missing_original_blocks_and_does_not_replay(tmp_path):

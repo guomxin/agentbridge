@@ -179,6 +179,7 @@ def workspace_turn(fixture, app, case, instance):
 def telegram_client_turn(fixture, gateway, binding, case, timeout):
     from tests.support import nanobot_telegram_loopback as bot
     from tests.support.channel_idle import close
+    from tests.support.skill_three_host_telegram import telegram_card_urls
 
     bot_id = int(binding["endpoint_key"].split(":")[1])
     sender_id = 501
@@ -236,11 +237,7 @@ def telegram_client_turn(fixture, gateway, binding, case, timeout):
                 ):
                     meta = {
                         "transport": "telegram-pilot-loopback",
-                        "_card_urls": [
-                            button.get("url") or (button.get("web_app") or {}).get("url")
-                            for item in cards
-                            for row in item["reply_markup"]["inline_keyboard"] for button in row
-                        ],
+                        "_card_urls": telegram_card_urls(sent),
                         "realTelegram": False,
                         "outboundReceipts": len(cards) if cards else 1,
                         "terminalState": message["state"],
