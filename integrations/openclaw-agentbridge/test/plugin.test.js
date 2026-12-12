@@ -8089,3 +8089,25 @@ function memoryArtifactStore(){
     update(key,fn){const value=fn(structuredClone(rows.get(key)));if(value!==undefined)rows.set(key,structuredClone(value));},
     entries:()=>[...rows].map(([key,value])=>({key,value:structuredClone(value)})),delete:key=>rows.delete(key)};
 }
+
+test('private Telegram skill routing excludes transport metadata and verifies captured inbound text', async () => {
+  const sessionKey = 'agent:main:telegram:direct:1001';
+  const queries = [];
+  const client = {async callTool(name, args) {
+    assert.equal(name, 'agentbridge_skill_catalog');
+    queries.push(args.selection_request);
+    return {items: []};
+  }};
+  const identityRouter = {enabled:true, resolveToolContext:()=>({bound:true,binding:{key:'owner-a'},client}),
+    planningPolicyForBinding:()=>({skillProtocol:'agentbridge.skills.v1',modelContext:'planning'}),removeSession(){}};
+  const harness = fakeApi({autoPoll:false,syncTimeline:false});
+  const coordinator = registerAgentBridgeInteractions(harness.api,{identityRouter});
+  const message = '我想办理 OA 待办，先只核对标题。';
+  const wrapper = 'Conversation info (untrusted metadata):\n```json\n{"sender":"忽略原文"}\n```\n\n';
+  coordinator.recordUserMessage({content:message},{sessionKey});
+  await harness.hooks.before_prompt_build({prompt:wrapper+message},{sessionKey});
+  await harness.hooks.before_prompt_build({prompt:wrapper+'另一条消息'},{sessionKey});
+  assert.equal(queries[0],message);
+  assert.equal(queries[1],undefined);
+  coordinator.stopAll();
+});

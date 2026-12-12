@@ -803,7 +803,20 @@ async function taskContinuityPromptContext({
 }
 
 function currentUserPrompt(prompt, sessionKey, coordinator) {
-  if (typeof prompt !== "string" || !prompt.startsWith("OpenClaw assembled context for this turn:")) return prompt;
+  if (typeof prompt !== "string") return prompt;
+  const prefix = "Conversation info (untrusted metadata):\n```json\n";
+  if (channelFromPrivateSessionKey(sessionKey) === "telegram" && prompt.startsWith(prefix)) {
+    // Telegram can decorate the prompt. Only restore independently observed
+    // inbound text, never an instruction copied from envelope metadata.
+    const end = prompt.indexOf("\n```\n\n", prefix.length);
+    const inbound = coordinator.currentUserMessageForSession(sessionKey);
+    if (!inbound || end < 0 || end > 8192 || prompt.slice(end + 6).trim() !== inbound) return "";
+    try {
+      const envelope = JSON.parse(prompt.slice(prefix.length, end));
+      return envelope && typeof envelope === "object" && !Array.isArray(envelope) ? inbound : "";
+    } catch { return ""; }
+  }
+  if (!prompt.startsWith("OpenClaw assembled context for this turn:")) return prompt;
   const inbound = coordinator.currentUserMessageForSession(sessionKey);
   return inbound && prompt.trimEnd().endsWith("\n\nCurrent user request:\n" + inbound) ? inbound : "";
 }
