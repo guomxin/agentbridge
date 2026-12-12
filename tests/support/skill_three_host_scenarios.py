@@ -59,7 +59,10 @@ def scoped_log_result(skill, answer):
 
 def no_matching_pending(answer):
     visible = re.sub(r"</?(?:b|i|strong)>|\*\*", "", answer, flags=re.I)
-    return PENDING not in visible and bool(re.search(r"(?<![0-9.])0\s*(?:条|项|份|个)", visible)
+    labeled_zero = re.search(
+        r"(?:^|[。；\n])\s*匹配数量\s*[：:]\s*0(?=\s*(?:[。；，,\n]|$))", visible
+    ) and re.search(r"(?:查询|核对)范围\s*[：:]\s*当前全部\s*OA\s*待办", visible)
+    return PENDING not in visible and bool(labeled_zero or re.search(r"(?<![0-9.])0\s*(?:条|项|份|个)", visible)
                 or any(word in visible for word in ("没有", "未找到", "未发现", "未匹配", "无匹配", "没找到")))
 
 

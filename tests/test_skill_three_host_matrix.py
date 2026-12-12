@@ -272,6 +272,13 @@ def test_zero_matches_supports_both_renderers_without_matching_tens():
     assert no_matching_pending("匹配的请假单为 <b>0 项</b>。")
     assert no_matching_pending("匹配标题共 **0 条**。")
     assert not no_matching_pending("匹配标题共 **10 项**。")
+    scope = "核对范围：当前全部 OA 待办"
+    assert no_matching_pending("匹配数量：0。  \n" + scope)
+    assert no_matching_pending("匹配数量：<b>0</b>  \n" + scope)
+    for number in ("10", "0.1", "00", "0/3", "0 或更多"):
+        assert not no_matching_pending(f"匹配数量：{number}。\n{scope}")
+    assert not no_matching_pending("匹配数量：0。")
+    assert not no_matching_pending("其他数量：0。\n" + scope)
 
 
 def test_recovery_and_evidence_must_not_quote_unrelated_items():
