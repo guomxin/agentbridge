@@ -253,6 +253,9 @@ def test_scoped_delivery_guidance_keeps_the_full_evidence_for_internal_matching(
         assert ("逐字保留" in instructions) == (skill_id is None)
         assert ("排除项只计数" in instructions) == bool(skill_id)
         assert ("只引用与本题相关的段落" in instructions) == bool(skill_id)
-        assert ("没有独立案例" in instructions) == (skill_id == "similar-cases")
+        for rule in ("目标事项本身不算独立案例", "只问其他案例", "不再展开",
+                     "仅当用户要求借鉴时，即使没有独立案例", "目标事项明确记载的步骤",
+                     "未验证的效果", "借鉴依据不足", "不虚构案例或措施"):
+            assert (rule in instructions) == (skill_id == "similar-cases")
         assert ("措辞不同" in instructions) == bool(skill_id)
     asyncio.run(exercise())

@@ -82,6 +82,24 @@ test("named read redeems the current directory once per run, with all mandatory 
   assert.ok(f.guard("database_execute",query,next));
 });
 
+test("similar cases separate evidence from comparison and respect the requested scope", async () => {
+  const preload = {skill_id:"similar-cases", profile:"search", expected_version:version};
+  const f = fixture({preload,log_request:scope});
+  const advice = await f.build("有哪些做法能借鉴，差异在哪里？");
+  assert.match(advice,/明确要求.*借鉴/);
+  assert.match(advice,/目标事项.*步骤.*提炼/);
+  assert.match(advice,/没有独立案例.*无法比较/);
+  assert.match(advice,/缺少.*依据.*不得编造/);
+  assert.match(advice,/无关记录.*均不要输出/);
+  const only = await f.build("只找其他相似案例，没有就直说。",{...context,runId:"r2"});
+  assert.match(only,/只问有无.*简短.*不展开/);
+  assert.equal(f.count("agentbridge_skill_get"),2);
+  for (const other of [{preload:read}, {kind:"direct"}]) {
+    const unrelated = fixture({...other,log_request:scope});
+    assert.doesNotMatch(await unrelated.build("按原范围读取日志"),/明确要求.*借鉴/);
+  }
+});
+
 test("weekly optional file is redeemed only when promised by this version and with the same binding", async () => {
   const weekly = {skill_id:"report",profile:"use",expected_version:version};
   const f=fixture({preload:weekly,optional_resource:optional});

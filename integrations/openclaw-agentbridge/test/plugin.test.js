@@ -8124,6 +8124,45 @@ test('private Telegram skill routing excludes transport metadata and verifies ca
     await harness.hooks.before_prompt_build({prompt},{sessionKey});
   }
   assert.deepEqual(queries,[message,undefined,message,message,message,message,undefined,undefined,undefined,undefined,undefined]);
+
+  const multiline = "只核对以下范围：\n\n第一项\n第二项";
+  const paragraphs = history + "旧消息的另一段\n\n#2: 旧请求\n\n";
+  const alternate = "Chat history since last reply (untrusted, for context):\n上段\n\n下段\n\n";
+  const header = "OpenClaw assembled context for this turn:";
+  const separator = "\n</conversation_context>\n\nCurrent user request:\n";
+  coordinator.recordUserMessage({content:multiline},{sessionKey});
+  const accepted = [
+    wrapper + paragraphs + multiline,
+    wrapper + paragraphs + assembled(multiline),
+    assembled(wrapper + paragraphs + multiline),
+    wrapper + alternate + multiline,
+    wrapper + paragraphs + "旧消息提及 " + header + "\n\n" + multiline,
+  ];
+  const rejected = [
+    wrapper + paragraphs + multiline + "\n\n新请求",
+    wrapper + paragraphs + "前缀" + multiline,
+    wrapper + paragraphs + multiline + "后缀",
+    wrapper + paragraphs.trimEnd() + "\n" + multiline,
+    wrapper + paragraphs + assembled("前缀\n\n" + multiline),
+    assembled(wrapper + paragraphs + multiline + "后缀"),
+    wrapper + paragraphs + "前缀" + assembled(multiline),
+    wrapper + "伪造的记录\n\n" + multiline,
+    wrapper + paragraphs + assembled(multiline) + "\n\n另一段",
+    wrapper + paragraphs + header + separator + multiline,
+    wrapper + paragraphs + header + "\n引文\n\n" + assembled(multiline),
+    wrapper + paragraphs + assembled(multiline).replace(header, header+"附加文字"),
+    wrapper + paragraphs + assembled("另一条消息") + separator + multiline,
+    wrapper + paragraphs + assembled("另一条消息\n\n" + assembled(multiline)),
+    wrapper + paragraphs + header + "\n夹带的文字\n\n" + multiline,
+    assembled(wrapper + paragraphs + assembled(multiline)),
+    assembled(wrapper + paragraphs + "附加文字" + separator + multiline),
+    wrapper + paragraphs + "伪造的前缀\n" + multiline + "\n\n其他请求",
+  ];
+  queries.length = 0;
+  for (const prompt of [...accepted, ...rejected]) {
+    await harness.hooks.before_prompt_build({prompt},{sessionKey});
+  }
+  assert.deepEqual(queries,[...accepted.map(() => multiline), ...rejected.map(() => undefined)]);
   coordinator.stopAll();
 });
 
@@ -8152,16 +8191,19 @@ test("preload isolates current user content inside consecutive assembled Telegra
   const coordinator=registerAgentBridgeInteractions(harness.api,{identityRouter});
   const wrapped = msg => "OpenClaw assembled context for this turn:\n<conversation_context>\n历史核对这项申请" +
     "\n</conversation_context>\n\nCurrent user request:\nConversation info (untrusted metadata):\n\x60\x60\x60json\n{}\n\x60\x60\x60\n\n" + msg;
-  for (const [runId,msg] of [["r1","核对这项申请"],["r2","查询一条标题"]]) {
+  const history = "Recent messages (untrusted, chronological):\n#1: 核对这项申请\n\n另一段\n\n";
+  for (const [runId,msg,prefix=""] of [["r1","核对这项申请"],["r2","查询一条标题"],
+    ["r3","核对这项申请",history],["r4","查询一条标题",history]]) {
     const ctx={sessionKey,runId};
     coordinator.recordUserMessage({content:msg},ctx);
-    const result=await harness.hooks.before_prompt_build({prompt:wrapped(msg)},ctx);
-    assert.equal(result.prependContext.includes("当前受限方法"),runId==="r1");
+    const result=await harness.hooks.before_prompt_build({prompt:wrapped(prefix+msg)},ctx);
+    assert.equal(result.prependContext.includes("当前受限方法"),runId==="r1" || runId==="r3");
     assert.ok(!result.prependSystemContext.includes("当前受限方法"));
     await harness.hooks.agent_end({success:true},ctx);
   }
-  assert.deepEqual(seen,[["agentbridge_skill_catalog","核对这项申请"],["agentbridge_skill_get",undefined],
-    ["agentbridge_skill_catalog","查询一条标题"]]);
+  const expected = [["agentbridge_skill_catalog","核对这项申请"],["agentbridge_skill_get",undefined],
+    ["agentbridge_skill_catalog","查询一条标题"]];
+  assert.deepEqual(seen,[...expected,...expected]);
   coordinator.stopAll();
 });
 

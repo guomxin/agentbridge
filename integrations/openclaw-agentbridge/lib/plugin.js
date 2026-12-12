@@ -30,7 +30,7 @@ import { createHostPerformance, observeHostSync } from "./performance.js";
 import { createTaskCommandRunner } from "./task-commands.js";
 import { canonicalTelegramAccount, sameTelegramAccount } from "./telegram-identity.js";
 
-export const PLUGIN_VERSION = "0.4.146";
+export const PLUGIN_VERSION = "0.4.147";
 
 // Only fixed host guidance enters system context. Catalogs, trial material and
 // task history keep their existing data context and do not gain authority.
@@ -816,10 +816,15 @@ function telegramRequest(prompt, inbound) {
     if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return "";
   } catch { return ""; }
   const body = prompt.slice(end + 6).trim();
-  if (body === inbound || !CHAT_WINDOW.test(body)) return body;
-  // OpenClaw renders each prior message on one line, then a blank line.
-  const boundary = body.indexOf("\n\n");
-  return boundary < 0 ? "" : body.slice(boundary + 2);
+  const history = CHAT_WINDOW.exec(body);
+  if (body === inbound || !history) return body;
+  // Both history and the current message can contain blank lines. Anchor
+  // the boundary to the full captured message, allowing one host envelope.
+  if (!body.endsWith(inbound)) return "";
+  const prefix = body.slice(0, -inbound.length);
+  const nested = prefix.indexOf("\n\n" + ASSEMBLED_HEADER);
+  if (nested >= 0) return nested > history[0].length ? body.slice(nested + 2) : "";
+  return prefix.length > history[0].length + 2 && prefix.endsWith("\n\n") ? inbound : "";
 }
 
 function currentUserPrompt(prompt, sessionKey, coordinator) {
@@ -828,17 +833,22 @@ function currentUserPrompt(prompt, sessionKey, coordinator) {
   if (!inbound || prompt === inbound) return "";
   // The provider may assemble history before or after Telegram decorates
   // the request. Unwrap each at most once, never use the quoted transcript.
-  let telegram = channelFromPrivateSessionKey(sessionKey) === "telegram";
-  if (telegram && prompt.startsWith(INBOUND_METADATA)) {
-    prompt = telegramRequest(prompt, inbound);
-    telegram = false;
-  }
+  const telegram = channelFromPrivateSessionKey(sessionKey) === "telegram";
+  const outerMetadata = telegram && prompt.startsWith(INBOUND_METADATA);
+  if (outerMetadata) prompt = telegramRequest(prompt, inbound);
   if (prompt !== inbound && prompt.startsWith(ASSEMBLED_HEADER)) {
     const separator = "\n</conversation_context>\n\nCurrent user request:\n";
-    const at = prompt.lastIndexOf(separator);
+    // A second closing marker inside quoted Telegram history cannot replace
+    // the current request or skip the transport envelope checks.
+    const at = telegram ? prompt.indexOf(separator) : prompt.lastIndexOf(separator);
     if (at < 0) return "";
+    if (telegram) {
+      const envelope = prompt.slice(0, at + 1);
+      if (!envelope.startsWith(ASSEMBLED_HEADER + "\n") || !envelope.includes("\n<conversation_context>\n") ||
+          envelope.includes(ASSEMBLED_HEADER, ASSEMBLED_HEADER.length)) return "";
+    }
     prompt = prompt.slice(at + separator.length).trimEnd();
-    if (telegram && prompt.startsWith(INBOUND_METADATA)) prompt = telegramRequest(prompt, inbound);
+    if (telegram && !outerMetadata && prompt.startsWith(INBOUND_METADATA)) prompt = telegramRequest(prompt, inbound);
   }
   return prompt === inbound ? inbound : "";
 }

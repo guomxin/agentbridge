@@ -701,8 +701,8 @@ def test_pi_patch_upgrades_original_scope_and_restores_only_its_version(tmp_path
 def test_semver_patch_steps_optional_route_hashes_and_dynamic_contract_evidence(tmp_path, monkeypatch):
     pi_spec = {"hostType": "pi"}
     nano_spec = {"hostType": "nanobot"}
-    assert central.is_allowed_patch_step(pi_spec, "0.1.20", "0.1.21")
-    assert central.is_allowed_patch_step(nano_spec, "0.3.13", "0.3.14")
+    assert central.is_allowed_patch_step(pi_spec, "0.1.21", "0.1.22")
+    assert central.is_allowed_patch_step(nano_spec, "0.3.14", "0.3.15")
     for bad_old, bad_new in (("0.1.15", "0.1.17"), ("0.1.2", "0.1.1"), ("0.1.16", "0.2.0"), ("0.2.0", "0.2.1")):
         assert not central.is_allowed_patch_step(pi_spec, bad_old, bad_new)
 
