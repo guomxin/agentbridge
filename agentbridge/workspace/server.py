@@ -293,6 +293,10 @@ def create_workspace_http_server(
                         raise ValueError("工作台宿主标识无效。")
                     account = {**account, "_workspace_view_instance": values[0]}
                 original_match = re.fullmatch(r'/api/database/logs/([a-z][a-z0-9_-]{0,63})/([0-9]{1,19})', route.path)
+                if route.path == "/api/personal-methods":
+                    from agentbridge.workspace.personal_methods import catalog
+                    self._json(200, catalog(application.service.skill_authoring, account["user_subject"]))
+                    return
                 if route.path == "/api/skill-conversation":
                     from agentbridge.workspace.skill_conversation import list_turns
                     before = _query_int(query, "before", 0)
@@ -301,8 +305,13 @@ def create_workspace_http_server(
                 if route.path == "/api/skill-drafts":
                     authoring = application.service.skill_authoring
                     draft_id = query.get("id", [None])[0]
-                    self._json(200, {**authoring.get(account["user_subject"], draft_id),
-                                     "authoring_catalog":application.skill_authoring_catalog()} if draft_id else {
+                    if draft_id:
+                        from agentbridge.workspace.personal_methods import catalog
+                        draft = authoring.get(account["user_subject"], draft_id)
+                        self._json(200, {**draft, "authoring_catalog":application.skill_authoring_catalog(),
+                                         "personal_method":catalog(authoring, account["user_subject"], draft_id, draft["revision"])})
+                        return
+                    self._json(200, {
                         **(authoring.list_page(account["user_subject"], state=_query_value(query, 'state') or 'active',
                                               cursor=_query_value(query, 'cursor'), limit=_query_int(query, 'limit', 50))
                            if any(k in query for k in ('state', 'cursor', 'limit')) else authoring.list(account["user_subject"])),
@@ -636,6 +645,14 @@ def create_workspace_http_server(
                     )
                 )
                 telegram_link = re.fullmatch(r"/api/hosts/telegram/(begin|migrate|confirm|revoke)", route.path)
+                if route.path == "/api/personal-methods":
+                    from agentbridge.workspace.personal_methods import action
+                    result = action(application, account, body)
+                    if not self._stream_session_matches(account, self._cookie(SESSION_COOKIE)):
+                        self._json(401, {"error": {"code": "AUTHENTICATION_REQUIRED"}})
+                        return
+                    self._json(200, result)
+                    return
                 if route.path == "/api/daily-comparison":
                     if not isinstance(body, dict) or not isinstance(body.get("date"), str):
                         raise ValueError("请选择一个对照日期。")

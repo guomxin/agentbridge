@@ -190,7 +190,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
   return {bind, choose, clear, expand, ready};
 }
 
-export function createSkillLibrary({document, $, state, api, getScope, selectSkill, addSkillFeedback, loadSkillDrafts, emptyState}) {
+export function createSkillLibrary({document, $, state, api, getScope, selectSkill, addSkillFeedback, loadSkillDrafts, emptyState, personalMethods}) {
   const list = $("#skill-list");
   const search = $("#skill-search");
   const order = $("#skill-order");
@@ -212,6 +212,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
   function reset() {
     catalog = null;
     draftsLoaded = false;
+    personalMethods?.reset();
     order.value = "all";
     search.value = "";
     $("#skill-authoring").replaceChildren();
@@ -226,12 +227,13 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
   }
 
   function render() {
+    personalMethods?.render();
     if (!catalog) return;
     list.replaceChildren();
     const rows = skillDirectory(catalog.items, state.recentSkillEvents, search.value, order.value);
     if (!rows.length) {
       const message = !catalog.items.length ? "尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"
-        : search.value.trim() ? "没有匹配的助手，请尝试其他关键词。"
+        : search.value.trim() ? "没有匹配的业务助手，请尝试其他关键词。"
         : order.value === "frequent" ? "最近的记录中还没有使用两次及以上的助手。" : "暂无最近使用的助手。";
       list.append(emptyState(message));
     }
@@ -269,6 +271,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     const scope = getScope().replace("skills-list");
     catalog = null;
     list.textContent = "正在加载助手…";
+    personalMethods?.load();
     try {
       const result = await api("/api/skills", {scope});
       scope.assertCurrent();
@@ -285,7 +288,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     for (const button of sectionButtons) button.addEventListener("click", () => {
       const section = button.dataset.section;
       show(section);
-      if (section === "use") render();
+      if (section === "use") { render(); personalMethods?.load(); }
       else if (!draftsLoaded) {
         draftsLoaded = true;
         loadSkillDrafts();

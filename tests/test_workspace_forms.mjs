@@ -5,6 +5,7 @@ import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifec
 import { createWorkspaceRequests } from "../agentbridge/workspace/static/workspace_request.mjs";
 import { createComposer } from "../agentbridge/workspace/static/workspace_forms.mjs";
 import { createSkillForms, skillPublicationCoverage, skillCandidateDiff, skillCandidateRemovals, skillCatalogModes } from "../agentbridge/workspace/static/workspace_skills.mjs";
+import {createPersonalMethods} from "../agentbridge/workspace/static/workspace_personal_methods.mjs";
 import { createSkillLibrary, createSkillPicker, skillDirectory } from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
 import { createSkillLeaveGuard } from "../agentbridge/workspace/static/workspace_skill_leave.mjs";
 
@@ -2298,4 +2299,94 @@ test("one-turn choices retain the typed draft, discard stale sources and take pr
   assert.equal(state.composerSkillChoice,null);
   assert.equal($("#composer-skill-picker").hidden,true);
   scope.dispose();
+});
+
+test("only an eligible, saved revision may be enabled for private reuse or disabled", async () => {
+  const initial = {...editableDraft(), personal_method:{
+    draft_id:"draft", revision:3, eligible:true, enabled:false, event_id:null,
+  }};
+  const sent = [];
+  const f = skillFixture({initial, onRequest: (path, options) => {
+    if (path !== "/api/personal-methods") return;
+    assert.equal(options.csrf, true);
+    const {body} = options;
+    sent.push(body);
+    return {...initial.personal_method, profile:body.profile, enabled:body.action === "enable", event_id:"changed"};
+  }});
+  await f.forms.showSkillDraft("draft");
+  const activate = f.$("#draft-personal-enable"), disable = f.$("#draft-personal-disable");
+  assert.equal(activate.hidden, false);
+  assert.equal(disable.hidden, true);
+  f.editor.controls.get("instructions").value = "本人修改中";
+  f.editor.oninput();
+  assert.equal(activate.disabled, true);
+  await activate.onclick();
+  assert.equal(sent.length, 0);
+  f.editor.controls.get("instructions").value = initial.bundle.resources["SKILL.md"];
+  f.editor.oninput();
+  await activate.onclick();
+  assert.deepEqual(sent[0], {action:"enable", draft_id:"draft", profile:"preview",
+    expected_revision:3, expected_event:null, request_key:sent[0].request_key});
+  assert.equal(disable.hidden, false);
+  assert.match(f.$("#personal-state").textContent, /已启用修订 3/);
+  await disable.onclick();
+  assert.equal(sent[1].expected_event, "changed");
+  assert.equal(sent[1].action, "disable");
+  assert.equal(disable.hidden, true);
+  assert.equal(f.trials.length, 0);
+  initial.personal_method.eligible = false;
+  const blocked = skillFixture({initial});
+  await blocked.forms.showSkillDraft("draft");
+  assert.equal(blocked.$("#draft-personal-enable").hidden, true);
+  assert.match(blocked.$("#personal-state").textContent, /正式发布审批/);
+});
+
+test("personal runner pins a tool-free receipt, rejects host drift, and clears material on exit", async () => {
+  const {$, document} = dom(), view = createLifecycle().scope();
+  const dialog = $("#personal-runner"), input = $("#personal-material"), output = $("#personal-output");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  $("#skill-search").value = "";
+  $("#skill-order").value = "all";
+  const state = {hostChoices:{default_instance_id:"office", revision:13,
+    items:[{instance_id:"office", selectable:true, display_name:"测试宿主"}]}};
+  const item = {name:"<b>测试</b>", description:"分组", draft_id:"draft", profile:"preview", revision:3, event_id:"e1"};
+  const sent = [], late = deferred();
+  const api = async (path, {body, csrf}) => {
+    assert.equal(path, "/api/personal-methods");
+    if (!body) return {items:[item]};
+    assert.equal(csrf, true);
+    sent.push(body);
+    return sent.length === 1 ? {...item, text:"<img>", execution:"tool_free_completion",
+      origin:{instance:"office", channel:"workspace"}} : late.promise;
+  };
+  const runner = createPersonalMethods({document, $, state, getScope:() => view, api, profileLabel:v=>v});
+  await runner.load();
+  const card = $("#personal-method-list").children[0];
+  assert.equal(card.children[0].textContent, item.name);
+  card.children.at(-1).onclick();
+  input.value = "材料";
+  const submit = () => $("#personal-form").onsubmit({preventDefault(){}});
+  await submit();
+  assert.deepEqual(sent[0], {action:"run", draft_id:"draft", expected_revision:3, expected_event:"e1",
+    message:"材料", instanceId:"office", expectedRevision:13, request_key:sent[0].request_key});
+  assert.equal(output.textContent, "<img>");
+  assert.equal(output.innerHTML, "");
+  state.hostChoices.revision++;
+  await submit();
+  assert.equal(sent.length, 1);
+  $("#personal-close").onclick();
+  assert.equal(input.value, "");
+  assert.equal(output.textContent, "");
+  card.children.at(-1).onclick();
+  input.value = "第二份";
+  const pending = submit();
+  await submit();
+  assert.equal(sent.length, 2);
+  view.dispose();
+  late.resolve({...item, text:"过期结果", execution:"tool_free_completion", origin:{instance:"office", channel:"workspace"}});
+  await pending;
+  assert.equal(dialog.open, false);
+  assert.equal(output.textContent, "");
+  assert.equal(input.value, "");
 });

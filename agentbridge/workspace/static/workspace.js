@@ -8,6 +8,7 @@ import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
 import { createChatStream } from "./workspace_stream.mjs";
 import { createComposer } from "./workspace_forms.mjs";
+import { createPersonalMethods } from "./workspace_personal_methods.mjs";
 import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.mjs";
 import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
 import { renderSkillTrialStatus } from "./workspace_skill_trial.mjs";
@@ -173,7 +174,9 @@ const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
 const { loadSkillDrafts, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
   document, state, $, api, startTrial, getScope: () => viewScope, showManager: () => skillLibrary.showManager(),
 });
+const personalMethods = createPersonalMethods({document, $, state, api, profileLabel, getScope: () => viewScope});
 const skillLibrary = createSkillLibrary({
+  personalMethods,
   document, $, state, api, getScope: () => viewScope, loadSkillDrafts, addSkillFeedback, selectSkill, emptyState,
 });
 const projectionOrder = createProjectionOrder({ onOverflow: () => scheduleChatRefresh(100, 1) });

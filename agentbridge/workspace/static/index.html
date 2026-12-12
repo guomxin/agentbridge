@@ -314,6 +314,23 @@
                 <option value="frequent">常用助手</option>
               </select>
             </div>
+            <section id="personal-methods" hidden>
+              <h3>我的个人方法</h3>
+              <p>仅本人在工作台使用，不能调用业务工具。更新或停用请前往「管理草稿」。</p>
+              <div id="personal-method-list"></div>
+            </section>
+            <dialog id="personal-runner" class="skill-leave-dialog" aria-labelledby="personal-title">
+              <h3 id="personal-title"></h3>
+              <p id="personal-host"></p>
+              <p>仅将下方文字交给当前模型处理，不读取对话，不调用业务工具，不保存为试用样例。关闭窗口将清空材料与结果。</p>
+              <form id="personal-form" class="draft-editor">
+                <label>输入材料<textarea id="personal-material" rows="6" required maxlength="16000" autocomplete="off"></textarea></label>
+                <div class="draft-actions"><button type="submit" id="personal-submit" class="primary">处理文字</button>
+                  <button type="button" id="personal-close" class="secondary">关闭并清空</button></div>
+              </form>
+              <p role="status" id="personal-status"></p>
+              <pre id="personal-output"></pre>
+            </dialog>
             <div id="skill-list"></div>
           </section>
           <div id="skill-authoring" hidden></div>

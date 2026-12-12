@@ -1,3 +1,4 @@
+import { personalCommand } from "./workspace_personal_methods.mjs";
 import { isCancellation } from "./workspace_lifecycle.mjs";
 import { createSkillLeaveGuard } from "./workspace_skill_leave.mjs";
 import { skillReportHtml, skillProgressHtml, skillOriginHtml, comparisonText, skillReviewSummary } from "./workspace_skill_report.mjs";
@@ -189,8 +190,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     root.innerHTML = '<p role="status">正在加载草稿。</p>';
     try {
       const data=await api("/api/skill-drafts?state=active");scope.assertCurrent();
-      root.innerHTML=`<section class="draft-library"><header class="draft-library-heading skill-create"><div><h3>创建私有草稿</h3><p>从需求或当前对话提炼方法，先试用，再提交管理控制台审批。草稿仅自己可见。</p></div>
-        <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">总结当前对话</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
+      root.innerHTML=`<section class="draft-library"><header class="draft-library-heading skill-create"><div><h3>创建私有草稿</h3><p>从需求或选定对话保存方法。草稿仅自己可见。纯文字方法可在工作台个人启用，调用业务工具或分享给他人须经审批。</p></div>
+        <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">从对话保存方法</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
         <label class="draft-auto skill-create"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
         <div id="skill-workbench-home"></div><p id="draft-error" role="status"></p><div id="skill-candidate-preview"></div>
         <div class="skill-manage"><h3>我的草稿</h3><div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
@@ -272,21 +273,33 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       root.innerHTML=`<form id="draft-editor" class="draft-editor"><h3>${escapeHtml(m.name)}</h3><p id="draft-revision-label">已保存：修订 ${d.revision} · 来源：${escapeHtml(d.provenance.kind)} · 仅保存方法，勿包含业务原文或凭据。</p>${d.provenance.conversation ? `<details><summary>来源对话 · ${escapeHtml(d.provenance.conversation.instance_id)} · ${d.provenance.conversation.turns.length} 轮</summary><ul>${d.provenance.conversation.turns.map(t=>`<li>${escapeHtml(new Date(t.created_at).toLocaleString())} · ${escapeHtml(t.dispatch_id)}</li>`).join('')}</ul></details>` : ''}<p id="draft-save-state" role="status"></p><fieldset id="draft-editor-fields"><legend>编辑草稿</legend>
         <label>名称<input name="name" required maxlength="120" value="${escapeHtml(m.name)}"></label>
         <label>简介<textarea name="description" required maxlength="500">${escapeHtml(m.description)}</textarea></label>
-        ${[["use_when","适用场景"],["not_for","不适用场景"],["output","输出结果"]].map(([k,t])=>`<label>${t}<textarea name="${k}" required maxlength="500">${escapeHtml(m.selection[k])}</textarea></label>`).join("")}
         <label>处理方法<textarea name="instructions" required maxlength="80000" rows="12">${escapeHtml(d.bundle.resources["SKILL.md"])}</textarea></label>
-        <details class="skill-config"><summary>模式、执行范围与参考资料</summary><div id="skill-configuration"></div></details>
-        <label>试用模式<select id="draft-test-profile">${Object.keys(m.profiles).map(p => `<option value="${escapeHtml(p)}">${escapeHtml(profileLabel(p))}（${escapeHtml(p)}）</option>`).join("")}</select></label>
+        <details class="skill-config"><summary>高级设置 · 适用场景、模式、执行范围与参考资料</summary>
+        ${[["use_when","适用场景"],["not_for","不适用场景"],["output","输出结果"]].map(([k,t])=>`<label>${t}<textarea name="${k}" required maxlength="500">${escapeHtml(m.selection[k])}</textarea></label>`).join("")}
+        <div id="skill-configuration"></div></details>
+        <label>试用或启用模式<select id="draft-test-profile">${Object.keys(m.profiles).map(p => `<option value="${escapeHtml(p)}">${escapeHtml(profileLabel(p))}（${escapeHtml(p)}）</option>`).join("")}</select></label>
         <div class="draft-actions"><button type="submit">保存新修订</button><button type="button" id="draft-test" class="secondary">试用已保存修订 ${d.revision}</button><button type="button" id="draft-export" class="secondary">导出</button><button type="button" id="draft-archive" class="secondary">归档</button></div></fieldset><p id="draft-detail-error" role="alert" aria-live="assertive"></p></form>
+        ${d.personal_method ? `<section class="draft-editor"><h4>个人方法 · 仅限本人</h4>
+          <p id="personal-state" role="status"></p>
+          <div class="draft-actions"><button type="button" id="draft-personal-enable" class="primary">启用个人方法</button>
+            <button type="button" id="draft-personal-disable" class="secondary">停用个人方法</button></div></section>` : ""}
         <div class="draft-actions"><label>历史修订<select id="draft-revision">${d.revisions.map(v=>`<option value="${v.revision}">修订 ${v.revision}</option>`).join("")}</select></label><button type="button" id="draft-restore" class="secondary">恢复为新草稿修订</button></div><p>恢复不影响已发布版本；重新试用并审批后才会生效。</p>
         <h4>样例试运行</h4><p>以下为模型样例，未经独立验证，需人工核对。</p>
         <div id="skill-sample-list">${d.tests.map(t=>`<details><summary>修订 ${t.revision} · ${escapeHtml(profileLabel(t.profile))}（${escapeHtml(t.profile)}） · ${escapeHtml({reported:'已保存，待复核',running:'试用中'}[t.status] || t.status)}</summary><pre>${escapeHtml(t.prompt)}\n${escapeHtml(t.output||"等待样例结果")}</pre>${t.status === 'reported' && t.test_id ? `<button type="button" class="secondary" data-sample-case="${escapeHtml(t.test_id)}">转成验收样例</button><form data-sample-feedback="${escapeHtml(t.test_id)}" class="draft-editor"><label>这个样例是否有帮助？<select name="rating"><option value="useful">有帮助</option><option value="incorrect">结果有误</option></select></label><label>一句话说明<textarea name="comment" required maxlength="1000" placeholder="例如：把计划误写成已完成。"></textarea></label><button type="submit" class="secondary">保存反馈</button><p role="status"></p></form>` : ''}</details>`).join("")||"暂无样例"}</div>
+        <details ${d.personal_method?.eligible ? "" : "open"}><summary>正式发布 · 评测、业务依赖与共享审批</summary>
         <div id="skill-quality-panel"></div><form id="draft-submit" class="draft-editor"><h4 id="draft-publication-title">申请发布已保存修订 ${d.revision}</h4><fieldset id="skill-publication-profiles"><legend>本次发布模式</legend><p>正在核对本修订样例。</p></fieldset><p id="skill-publication-state" role="status"></p><fieldset id="skill-recipients"><legend>使用范围（默认仅自己）</legend></fieldset><label>发布说明<textarea name="reason" required maxlength="1000"></textarea></label><button id="draft-submit-button" type="submit" disabled>提交审批</button></form>
-        <h4>发布申请</h4><div id="draft-requests"></div>`;
+        <h4>发布申请</h4><div id="draft-requests"></div></details>`;
       const error=e=>{if (scope.current() && !isCancellation(e)) {
         const notice=$("#draft-detail-error");notice.textContent=e.message;
         notice.scrollIntoView?.({block:"nearest",behavior:"smooth"});
       }};
       const editor = $("#draft-editor");
+      editor.addEventListener("invalid", event => {
+        const details = event.target.closest("details");
+        if (details) details.open = true;
+      }, true);
+      const modeSelect = $("#draft-test-profile");
+      if (d.personal_method?.enabled) modeSelect.value = d.personal_method.profile;
       const fields = ["name", "description", "instructions", "use_when", "not_for", "output"];
       const configuration = createSkillConfigurationEditor({document,root:$("#skill-configuration"),bundle:d.bundle,
         catalog:d.authoring_catalog || {},onChange:()=>refreshState()});
@@ -321,6 +334,22 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         $("#draft-test").textContent = dirty ? "保存后试用" : `试用已保存修订 ${d.revision}`;
         $("#draft-archive").disabled = blocked || d.state === "archived";
         $("#draft-restore").disabled = blocked;
+        if (d.personal_method) {
+          const method = d.personal_method;
+          const eligible = method.eligible && method.revision === d.revision;
+          const enable = $("#draft-personal-enable"), disable = $("#draft-personal-disable");
+          enable.hidden = !eligible || (method.enabled && method.profile === modeSelect.value);
+          disable.hidden = !eligible || !method.enabled;
+          enable.disabled = blocked || dirty || !eligible;
+          disable.disabled = blocked || !eligible || !method.enabled;
+          enable.textContent = method.enabled ? "更新个人模式" : "启用个人方法";
+          $("#personal-state").textContent = d.state === "archived" ? "已归档，个人方法已停用。" :
+            method.revision !== d.revision ? "修订已变更，需刷新后重新启用。" :
+            !eligible ? "含业务依赖或执行能力，不能直接启用。请完成下方正式发布审批。" :
+            (method.enabled ? "已启用修订 " + d.revision + " · " + profileLabel(method.profile) + "。可前往「使用助手」处理文字。"
+              : "可启用已保存的修订，在工作台单独处理文字。") +
+            "仅本人可用，不调用业务工具。保存新修订或归档即停用。共享与业务操作须另行审批。";
+        }
         const selected = [...$("#skill-publication-profiles").querySelectorAll('input[name="profiles"]:checked')].map(input => input.value);
         $("#draft-submit-button").disabled = dirty || blocked || !coverage || !selected.length || d.state === "archived";
         $("#skill-publication-state").textContent = dirty ? "有未保存修改，不能申请发布旧内容。" :
@@ -378,6 +407,16 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         finally { busy = false; refreshState(); }
       };
       editor.oninput = refreshState;
+      if (d.personal_method) {
+        modeSelect.onchange = refreshState;
+        $("#draft-personal-enable").onclick = () => perform(async () => {
+          if (isDirty() || d.personal_method.revision !== d.revision) throw new Error("请核对已保存修订后再启用。");
+          d.personal_method = await personalCommand(request, scope, d.personal_method, "enable", {profile:modeSelect.value});
+        });
+        $("#draft-personal-disable").onclick = () => perform(async () => {
+          d.personal_method = await personalCommand(request, scope, d.personal_method, "disable");
+        });
+      }
       $("#draft-submit").onchange = refreshState;
       editor.onsubmit = async e => {
         e.preventDefault();

@@ -2712,7 +2712,11 @@ td {
 .skill-card details { border-top: 1px solid var(--line); padding-top: 12px; }
 .skill-card details > label { margin-top: 10px; }
 .skill-card ul { padding-inline-start: 20px; }
-#skill-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; }
+#personal-runner { width: min(640px, calc(100vw - 32px)); max-width: 100%; overflow-wrap: anywhere; }
+#personal-output { white-space: pre-wrap; font: inherit; line-height: 1.65; }
+#personal-methods { margin-bottom: 20px; overflow-wrap: anywhere; }
+#personal-methods h4 { margin: 0; font-size: 17px; }
+#personal-method-list, #skill-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; }
 
 
 .skill-activity-card {
