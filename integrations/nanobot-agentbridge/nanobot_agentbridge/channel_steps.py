@@ -42,6 +42,9 @@ class ChannelSteps:
         self.pilot = pilot
         wake = getattr(pilot, "wake", None)
         self.executor = getattr(pilot, "control_executor", None) or ChannelExecutor(wake.set if wake else None)
+        # Only Pi's legacy image claim uses this executor. Its slow lane admits
+        # one probe at a time without occupying the shared card issuance slot.
+        self.image_claims = ChannelExecutor(wake.set if wake else None)
         self.pending = {}
 
     def submit(self, key, steps):
@@ -59,7 +62,10 @@ class ChannelSteps:
         except (RuntimeError, OSError, ValueError):
             steps.close()
             return
-        future = self.executor.submit(self.pilot.gateway._request, request.route, request.body,
+        executor = self.executor
+        if request.route == "telegram-workspace-media" and request.body.get("action") == "claim":
+            executor = self.image_claims
+        future = executor.submit(self.pilot.gateway._request, request.route, request.body,
             lane=request.lane, endpoint=request.body.get("binding", {}).get("endpoint_id"),
             **({"timeout": request.timeout} if request.timeout is not None else {}))
         self.pending[key] = steps, request, future
@@ -88,8 +94,10 @@ class ChannelSteps:
             diagnostics.record(delivery, request.body.get("attempt", 0), request.stage, future.channel_timing, reason)
 
     def close(self):
-        # Join admitted network calls, then abandon continuations without sends.
+        # Cancel queued probes before joining either pool. Never resume send continuations on shutdown.
+        self.image_claims.shutdown(wait=False)
         self.executor.shutdown()
+        self.image_claims.shutdown()
         for steps, _, _ in self.pending.values():
             steps.close()
         self.pending.clear()

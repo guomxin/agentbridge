@@ -109,3 +109,47 @@ def test_slow_media_read_leaves_text_progress_and_known_ack_never_resends(setup,
     finally:
         release.set()
         steps.close()
+
+
+@pytest.mark.parametrize("setup", ["pi"], indirect=True)
+def test_blocked_pi_image_claim_leaves_result_card_and_receipt_moving(setup):
+    pilot, terminal, gateway, binding = setup
+    pilot.control_executor = terminal.workspace_queries.executor
+    steps = ChannelSteps(pilot)
+    entered, release = threading.Event(), threading.Event()
+    original_request = gateway._request
+    probes = []
+
+    def network(route, body, **kwargs):
+        if route != "telegram-workspace-media":
+            return original_request(route, body, **kwargs)
+        assert body["action"] == "claim"
+        probes.append(body["binding"]["endpoint_id"])
+        if len(probes) == 1:
+            entered.set()
+            assert release.wait(5)
+            raise GatewayRequestError("GATEWAY_TIMEOUT", "Synthetic image claim timeout")
+        return {"available": False}
+
+    gateway._request = network
+    try:
+        assert steps.submit(("images", 501), poll_steps(pilot, 501, binding, "digest"))
+        assert entered.wait(1)
+        assert not steps.submit(("images", 501), poll_steps(pilot, 501, binding, "digest"))
+        other = {**binding, "endpoint_id": str(uuid4())}
+        assert steps.submit(("images", 502), poll_steps(pilot, 502, other, "other"))
+        terminal.workspace_queries.claim(501, binding, "digest", gateway.event)
+        drain(terminal)
+        assert [item["action"] for item in gateway.actions] == ["issue", "begin", "ack"]
+        assert len(pilot.sent) == 1 and pilot.sent[0]["reply_markup"]["inline_keyboard"]
+        assert gateway.actions[-1]["outcome"] == "sent" and gateway.actions[-1]["receipt"] == 7
+        assert not steps.pending[("images", 501)][2].done()
+        assert not steps.pending[("images", 502)][2].running()
+        assert probes == [binding["endpoint_id"]]
+        release.set()
+        progress(lambda: not steps.pending, steps.drain)
+        assert probes == [binding["endpoint_id"], other["endpoint_id"]]
+        assert len(pilot.sent) == 1
+    finally:
+        release.set()
+        steps.close()
