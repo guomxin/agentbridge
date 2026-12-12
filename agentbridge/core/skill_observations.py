@@ -1,0 +1,89 @@
+"""Minimal observations. A load, a page read and a terminal task are different events."""
+from datetime import date
+import json
+
+READS = {"database.logs.query", "database.logs.content_analyze", "database.comments.analyze"}
+HOSTS = {"openclaw", "nanobot", "pi"}
+
+
+def page_receipt(capability, arguments, result):
+    """Describe the last authoritative page only. Never join moving snapshots."""
+    if capability not in READS or not isinstance(result, dict) or result.get('coverage') != 'page':
+        return None
+    count, total = result.get('returned'), result.get('total_matching')
+    if (type(count) is not int or type(total) is not int or not 0 <= count <= total
+            or not isinstance(result.get('rows'), list) or len(result['rows']) != count):
+        return None
+    full = (count == total and result.get('has_more') is False and not result.get('truncated')
+            and not result.get('next_cursor') and not arguments.get('after') and not arguments.get('text_offset')
+            and result.get('content_complete') is True)
+    page = {'capability': capability, 'returned': count, 'matching': total,
+            'coverage': ('complete' if total else 'empty') if full else 'partial'}
+    for key in ('start_date', 'end_date_exclusive'):
+        try:
+            page[key] = date.fromisoformat(arguments[key]).isoformat()
+        except (ValueError, TypeError, KeyError):
+            pass
+    return page
+
+
+def record_page(store, owner, binding_id, capability, arguments, result):
+    page = page_receipt(capability, arguments, result)
+    if not page:
+        return
+    with store._connect() as db:
+        db.execute("""UPDATE skill_load_events SET payload_json=json_set(payload_json,
+                    '$.last_read',json(?)) WHERE user_subject=? AND dedupe_key=?
+                    AND json_extract(payload_json,'$.status')='succeeded'
+                    AND EXISTS (SELECT 1 FROM skill_bindings WHERE binding_id=dedupe_key
+                        AND user_subject=skill_load_events.user_subject AND revoked=0)""",
+                   (json.dumps(page), owner, binding_id))
+
+
+def observed_usage(db, owner, *, limit=1000):
+    """Bounded sample, no raw rejected skill labels, prompts or subject identifiers."""
+    scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())
+    rows = db.execute(f"""WITH recent AS (
+          SELECT e.rowid AS event,e.user_subject,e.dedupe_key,e.payload_json
+          FROM skill_load_events e {scope} ORDER BY e.rowid DESC LIMIT ?)
+        SELECT r.event,r.payload_json,b.skill_id,b.version,b.profile,t.task_id,
+          t.agent_host,t.status,c.client_type,
+          round((julianday(t.finished_at)-julianday(t.created_at))*86400000) AS elapsed
+        FROM recent r LEFT JOIN skill_bindings b ON b.binding_id=r.dedupe_key AND b.user_subject=r.user_subject
+        LEFT JOIN skill_task_bindings s ON s.binding_id=b.binding_id AND s.user_subject=b.user_subject
+        LEFT JOIN agent_tasks t ON t.task_id=s.task_id AND t.user_subject=s.user_subject
+        LEFT JOIN client_endpoints c ON c.endpoint_id=t.origin_endpoint_id AND c.user_subject=t.user_subject
+          AND c.agent_host=t.agent_host ORDER BY r.event DESC""", (*params, limit + 1))
+    events, groups = set(), {}
+    for row in rows:
+        events.add(row['event'])
+        if len(events) > limit:
+            break
+        payload = json.loads(row['payload_json'])
+        host = row['agent_host'] or payload.get('agent_host')
+        channel = {'web': 'workspace', 'webchat': 'workspace', 'telegram': 'telegram'}.get(row['client_type'], 'unknown')
+        key = (row['skill_id'] or 'unknown', row['version'] or 'unknown', row['profile'] or 'unknown',
+               host if host in HOSTS else 'unknown', channel)
+        group = groups.setdefault(key, dict(zip(('skill_id', 'version', 'profile', 'host', 'channel'), key),
+            loads=0, rejected=0, partial_reads=0, empty_reads=0, optional_reads=0, tasks=0,
+            waiting=0, succeeded=0, failed=0, other=0, elapsed_ms=0, timed_tasks=0, seen=set()))
+        if row['event'] not in group['seen']:
+            group['seen'].add(row['event'])
+            group['loads'] += 1
+            group['rejected'] += int(payload.get('status') == 'rejected')
+            coverage = (payload.get('last_read') or {}).get('coverage')
+            group['partial_reads'] += int(coverage == 'partial')
+            group['empty_reads'] += int(coverage == 'empty')
+            group['optional_reads'] += len(payload.get('optional_resources_read') or [])
+        if row['task_id']:
+            group['tasks'] += 1
+            outcome = {'waiting_user': 'waiting', 'succeeded': 'succeeded', 'failed': 'failed'}.get(row['status'], 'other')
+            group[outcome] += 1
+            if row['elapsed'] is not None and row['elapsed'] >= 0:
+                group['timed_tasks'] += 1
+                group['elapsed_ms'] += int(row['elapsed'])
+    for group in groups.values():
+        del group['seen']
+        elapsed = group.pop('elapsed_ms')
+        group['mean_elapsed_ms'] = round(elapsed / group['timed_tasks']) if group['timed_tasks'] else None
+    return {'loads': min(len(events), limit), 'truncated': len(events) > limit, 'groups': list(groups.values())}

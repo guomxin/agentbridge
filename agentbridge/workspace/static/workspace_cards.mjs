@@ -771,6 +771,17 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const time = document.createElement("small");
     time.textContent = formatTime(event.created_at);
     card.append(heading, status, description, time);
+    const note = document.createElement("p");
+    card.append(note);
+    card.updateLastRead = read => {
+      note.hidden = !read;
+      if (!read) { note.textContent = ""; return; }
+      const period = read.start_date && read.end_date_exclusive
+        ? `${read.start_date} 至 ${read.end_date_exclusive}（不含）` : "本次筛选";
+      const coverage = {empty:"未匹配到记录", complete:"本页已取全匹配记录", partial:"仅能核实部分内容"}[read.coverage];
+      note.textContent = `最近一次读取 · ${period} · 本页 ${read.returned} / 匹配 ${read.matching} 条。${coverage || "覆盖范围待核实"}。读取范围不代表分析结论已经核实。`;
+    };
+    card.updateLastRead(event.last_read);
     if (event.feedback && submitSkillFeedback) {
       const key = `skill-load:${event.event_id}`;
       const view = createFeedbackView(key, (_key, payload) => submitSkillFeedback(event.event_id, payload));

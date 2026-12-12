@@ -1,5 +1,23 @@
 import {empty, escapeHtml, fmtTime, table} from './admin_presentation.mjs';
 
+export function renderSkillUsage(usage) {
+  if (!usage?.loads) return '<p>暂无助手使用记录。</p>';
+  const label = value => value === 'unknown' ? '未核实' : escapeHtml(value);
+  const rows = usage.groups.map(row => {
+    const time = row.mean_elapsed_ms === null ? '—' : (row.mean_elapsed_ms / 1000).toFixed(1) + ' 秒';
+    const cells = [
+      [row.skill_id, row.version, row.profile].map(label).join(' · '),
+      [row.host, row.channel].map(label).join(' / '),
+      [row.loads, row.rejected].join(' / '), [row.partial_reads, row.empty_reads].join(' / '),
+      row.optional_reads, [row.waiting, row.succeeded, row.failed, row.other].join(' / '), time
+    ];
+    return '<tr>' + cells.map(value => '<td>' + value + '</td>').join('') + '</tr>';
+  });
+  return '<p>最近 ' + usage.loads + ' 条加载记录' + (usage.truncated ? '，已省略更早记录' : '') +
+    '。入口按关联任务统计，一次加载可关联多个任务。读取范围只统计每次加载的最后一页。任务结束不代表已送达。</p>' +
+    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','部分 / 空页','选读文件','等待 / 成功 / 失败 / 其他','平均任务时长'], rows);
+}
+
 export async function renderSkillReviewList({content, api, openReview, onError}) {
   const labels={submitted:'待审批',published:'已发布',changes_requested:'需修改',rejected:'已拒绝',withdrawn:'已撤回'};
   const tones={submitted:'info',published:'ok',changes_requested:'warn',rejected:'bad',withdrawn:'neutral'};
@@ -37,7 +55,7 @@ export async function renderSkillReviewList({content, api, openReview, onError})
       $('#review-list-status').textContent=`已显示 ${items.length} 项申请。`;
       if(result.metrics) {
         const ratings={useful:'有帮助',incorrect:'结果有误',not_applicable:'不适用'};
-        $('#review-metrics').innerHTML=`<details><summary>版本反馈与后台任务</summary><p>用户反馈不等于独立成功率，加载数量不作为质量证明。</p>${result.metrics.feedback.map(r=>`<p>${escapeHtml(r.skill_id)} · ${escapeHtml(r.version)} · ${escapeHtml(r.profile||'模式未记录')} · ${ratings[r.rating]} ${r.count} 次</p>`).join('')||'<p>暂无版本反馈。</p>'}${result.metrics.jobs.map(r=>`<p>${r.kind==='evaluation'?'评测':'生成'} · ${escapeHtml(r.state)} ${r.count} 项</p>`).join('')}</details>`;
+        $('#review-metrics').innerHTML=`<details><summary>版本反馈与后台任务</summary><p>用户反馈不等于独立成功率，加载数量不作为质量证明。</p>${renderSkillUsage(result.metrics.usage)}${result.metrics.feedback.map(r=>`<p>${escapeHtml(r.skill_id)} · ${escapeHtml(r.version)} · ${escapeHtml(r.profile||'模式未记录')} · ${ratings[r.rating]} ${r.count} 次</p>`).join('')||'<p>暂无版本反馈。</p>'}${result.metrics.jobs.map(r=>`<p>${r.kind==='evaluation'?'评测':'生成'} · ${escapeHtml(r.state)} ${r.count} 项</p>`).join('')}</details>`;
       }
     } catch(e) {
       if(e.name!=='AbortError')$('#review-list-status').textContent=e.message;

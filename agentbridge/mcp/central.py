@@ -1268,7 +1268,8 @@ def create_central_mcp_server(
             except SkillRejected as exc:
                 return {"status": "rejected", "error": {"code": exc.code, "message": str(exc)}}
         result = await asyncio.to_thread(load)
-        await asyncio.to_thread(service.skills.record_load, identity["user_subject"], skill_id, profile, "SKILL.md", result)
+        await asyncio.to_thread(service.skills.record_load, identity["user_subject"], skill_id, profile, "SKILL.md", result,
+                                agent_host=host["agentHost"])
         return result
 
     async def invoke(
@@ -4171,6 +4172,12 @@ def create_central_mcp_server(
             return rejection_result(exc)
         _request_identity(identity_store)
         await check_context(source_id)
+        from agentbridge.core.business_skills import META_KEY
+        from agentbridge.core.skill_observations import READS, record_page
+        meta = _request_meta(ctx).get(META_KEY)
+        if meta and capability in READS:
+            await asyncio.to_thread(record_page, service.skills, identity["user_subject"],
+                                    meta["bindingId"], capability, arguments, result)
         if capability == 'database.report.download':
             task_id = _request_task_id(ctx)
             if task_id:

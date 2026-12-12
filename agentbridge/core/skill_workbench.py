@@ -505,8 +505,17 @@ class SkillWorkbench:
         with closing(self.store.connect()) as db:
             for item in items:
                 item['feedback'] = {'available': False, 'receipt': None}
-                try: self._load_feedback_context(db, owner, item['event_id'])
+                page = item.pop("last_read", None)
+                try: context = self._load_feedback_context(db, owner, item['event_id'])
                 except KeyError: continue
+                if page:
+                    from .business_skills import SkillRejected, validate_binding
+                    try:
+                        binding = self.store.binding(owner, context["binding_id"])
+                        validate_binding(self.authoring.service, owner, binding, capability=page["capability"])
+                        item["last_read"] = page
+                    except (KeyError, SkillRejected, PermissionError):
+                        pass
                 fid = str(uuid5(NAMESPACE_URL, _json(['agentbridge.load-feedback.v1', owner, item['event_id']])))
                 row = db.execute('SELECT f.*,c.profile FROM skill_feedback f JOIN skill_feedback_context c USING(feedback_id) WHERE f.feedback_id=? AND f.owner_subject=?', (fid, owner)).fetchone()
                 item['feedback'] = {'available': row is None, 'receipt': self._task_receipt(row) if row else None}
@@ -622,7 +631,9 @@ class SkillWorkbench:
                 'FROM skill_feedback f LEFT JOIN skill_feedback_context c USING(feedback_id)' + where +
                 " GROUP BY f.skill_id,f.version,COALESCE(c.profile,'unknown'),f.rating", args)]
             jobs = [dict(r) for r in db.execute('SELECT kind,state,count(*) AS count FROM skill_jobs' + where + ' GROUP BY kind,state', args)]
-        return {'feedback': feedback, 'jobs': jobs, 'verification': 'user_feedback_not_independent_success_rate'}
+            from .skill_observations import observed_usage
+            usage = observed_usage(db, owner)
+        return {'feedback': feedback, 'jobs': jobs, 'usage': usage, 'verification': 'user_feedback_not_independent_success_rate'}
 
     def recipients(self, owner):
         # Expose display identities only, never token/account/login configuration.

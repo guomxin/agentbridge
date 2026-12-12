@@ -218,7 +218,7 @@ class SkillStore:
                 "SELECT p.skill_id,v.payload_json FROM skill_publications p JOIN skill_versions v ON v.skill_id=p.skill_id AND v.version=p.version")}
         return {**self.registry.items, **authored}
 
-    def record_load(self, subject, sid, profile, resource, result):
+    def record_load(self, subject, sid, profile, resource, result, *, agent_host=None):
         if result.get("status") == "succeeded" and resource != "SKILL.md":
             return  # Loading a reference does not trigger another assistant.
         item = self.all_items().get(sid) if sid in self.registry.items or sid in self.config("user:" + subject)["value"] else None
@@ -227,6 +227,8 @@ class SkillStore:
                    "version": result.get("version"), "error_code": (result.get("error") or {}).get("code"),
                    "loaded_resources": result.get("loaded_resources", []),
                    "message": (result.get("error") or {}).get("message")}
+        if agent_host in {"openclaw", "nanobot", "pi"}:
+            payload["agent_host"] = agent_host
         event_id = str(uuid4())
         dedupe = result.get("binding_id") or event_id
         with self._connect() as db:

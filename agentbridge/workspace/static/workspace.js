@@ -1569,6 +1569,7 @@ function addVisibleSkillCards() {
     ? parseTimestampMilliseconds(state.historyCursor?.createdAt) : -Infinity;
   let added = false;
   for (const event of state.recentSkillEvents) {
+    state.skillCards.get(event.event_id)?.updateLastRead?.(event.last_read);
     if (event.event_id && !state.skillCards.has(event.event_id) &&
         parseTimestampMilliseconds(event.created_at) >= since) {
       state.skillCards.set(event.event_id, renderSkillCard(event));

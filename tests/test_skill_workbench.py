@@ -648,6 +648,47 @@ class SkillWorkbenchTests(unittest.TestCase):
                            **skill_bundle(binding)})
         return binding_id, store.load_history('alice')[0]
 
+    def test_page_observations_have_no_material_or_unverified_success(self):
+        from agentbridge.core.skill_observations import record_page, page_receipt, observed_usage
+        from unittest.mock import patch
+        self._publish_resource_fixture()
+        binding, event = self._load_resource_fixture()
+        cap = 'database.logs.content_analyze'
+        args = {'start_date':'2026-09-03', 'end_date_exclusive':'2026-09-04', 'keyword':'private-text'}
+        result = {'coverage':'page', 'rows':[{'content': 'sensitive'}], 'returned':1, 'total_matching':1,
+                  'has_more':False, 'content_complete':True, 'truncated':False}
+        self.assertEqual(page_receipt(cap, args, result)['coverage'], 'complete')
+        empty = dict(result, rows=[], returned=0, total_matching=0)
+        self.assertEqual(page_receipt(cap, args, empty)['coverage'], 'empty')
+        for page in (dict(result, has_more=True), dict(result, content_complete=False), dict(result, total_matching=3)):
+            self.assertEqual(page_receipt(cap, args, page)['coverage'], 'partial')
+        self.assertEqual(page_receipt(cap, {**args, 'after': {'id': 1}}, result)['coverage'], 'partial')
+        record_page(self.s.skills, 'bob', binding, cap, args, result)
+        self.assertNotIn('last_read', self.s.skills.load_history('alice')[0])
+        record_page(self.s.skills, 'alice', binding, cap, args, page)
+        with patch('agentbridge.core.business_skills.validate_binding'):
+            item = self.w.load_feedback_history('alice')[0]
+            self.assertEqual(item['last_read']['coverage'], 'partial')
+            self.assertNotIn('private-text', str(item))
+            self.assertNotIn('sensitive', str(item))
+        with patch('agentbridge.core.business_skills.validate_binding', side_effect=PermissionError):
+            self.assertNotIn('last_read', self.w.load_feedback_history('alice')[0])
+        self.s.skills.record_load('bob','untrusted-id','private-text','SKILL.md', {'status':'rejected'}, agent_host='pi')
+        usage = self.w.metrics('alice')['usage']
+        self.assertEqual(usage['loads'], 1)
+        self.assertEqual(usage['groups'][0]['partial_reads'], 1)
+        self.assertIsNone(usage['groups'][0]['mean_elapsed_ms'])
+        self.assertEqual(usage['groups'][0]['tasks'], 0)
+        all_usage = self.w.metrics()['usage']
+        self.assertEqual(all_usage['loads'], 2)
+        self.assertNotIn('untrusted-id', str(all_usage))
+        self.assertNotIn('private-text', str(all_usage))
+        with closing(self.w.store.connect()) as db:
+            latest = observed_usage(db, None, limit=1)
+            self.assertTrue(latest['truncated'])
+            self.assertEqual(latest['groups'][0]['host'], 'pi')
+            self.assertEqual(latest['groups'][0]['rejected'], 1)
+
     def test_optional_reads_update_only_the_original_load_across_repeats_and_publications(self):
         proposal = self._publish_resource_fixture()
         original, event = self._load_resource_fixture()
