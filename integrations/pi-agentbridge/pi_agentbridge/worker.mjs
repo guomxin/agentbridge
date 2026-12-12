@@ -70,9 +70,10 @@ async function main() {
   };
   // The SDK can resume the same in-memory projection after an explicit
   // overload. Never restart the user turn or replay a dispatched tool.
-  let called = false, resumed = false, answerOnly = false, streamed = false;
+  const overloadBudget = 3;
+  let called = false, continuations = 0, answerOnly = false, streamed = false;
   const settingsManager = sdk.SettingsManager.inMemory({
-    retry: { enabled: false, maxRetries: 1, baseDelayMs: 1800 }, compaction: { enabled: false },
+    retry: { enabled: false, maxRetries: overloadBudget, baseDelayMs: 2500 + Math.floor(Math.random() * 1500) }, compaction: { enabled: false },
   });
   const tools = request.tools.map(definition => ({
     ...definition, label: definition.name,
@@ -127,10 +128,10 @@ async function main() {
         }
         const overloaded = m.stopReason === "error" && /\boverloaded\b/i.test(m.errorMessage ?? "");
         const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
-        settingsManager.setRetryEnabled(!resumed && !streamed && empty && overloaded);
+        settingsManager.setRetryEnabled(continuations < overloadBudget && !streamed && empty && overloaded);
         if (m.stopReason === "error") send("model_error", { reason: overloaded ? "overload" : "provider" });
       } else if (event.type === "auto_retry_start") {
-        resumed = true;
+        continuations++;
         answerOnly = called;
         if (answerOnly) session.setActiveToolsByName([]);
         settingsManager.setRetryEnabled(false);

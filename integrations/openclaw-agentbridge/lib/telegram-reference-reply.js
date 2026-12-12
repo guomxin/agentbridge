@@ -4,7 +4,7 @@ import { checkedReceipt, sendFailure, singleAttemptConfig } from './workspace-qu
 import { canonicalTelegramAccount, sameTelegramAccount, telegramBotRouteRef } from './telegram-identity.js';
 import { hostContextMeta, HOST_CONTEXT_META_KEY } from './host-contract.js';
 import { finalReadText, readDeliveryInstruction, unavailableRead } from './telegram-skill-reply.js';
-import { exactCatalog, selectionRequest, readyPrivateRead } from './business-skills.js';
+import { exactCatalog, selectionRequest, readyPrivateRead, originalWorkLogDraft } from './business-skills.js';
 import { publicTimelineText } from './timeline-projection.js';
 import { pendingDispatch, pendingMessage, pendingReply, plainDispatch, plainMessage } from './telegram-pending.js';
 import { unavailable as workLogUnavailable, workLogMessage, workLogReply } from './telegram-work-log.js';
@@ -164,10 +164,12 @@ export class TelegramReferenceReply {
     const turn = this.readTurns.get(sessionKey);
     if (!turn || !runId || !context.sessionId || !text || !this.store || turn.runId && turn.runId !== runId ||
         !this.validTurn(turn.source, turn.original, text) || this.reference.turn(sessionKey) !== turn.source.turn ||
-        this.coordinator.skillTrialForSession(sessionKey) || this.reference.blocked(turn.original) ||
-        !readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text)) return;
-    Object.assign(turn, {runId, sessionId:context.sessionId});
-    return readDeliveryInstruction;
+        this.coordinator.skillTrialForSession(sessionKey) || this.reference.blocked(turn.original)) return;
+    const preloaded = readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text);
+    // A work-log projection is only available after the authenticated plan
+    // completes. Remember its source, without admitting ordinary model text.
+    Object.assign(turn, {runId, sessionId:context.sessionId, projectionOnly:!preloaded});
+    return preloaded ? readDeliveryInstruction : undefined;
   }
   async finishRead(event, context) {
     const {sessionKey, runId} = context;
@@ -179,7 +181,8 @@ export class TelegramReferenceReply {
       !this.coordinator.skillTrialForSession(sessionKey) && !this.reference.blocked(turn.original) &&
       this.validTurn(turn.source, turn.original, text);
     if (!current() || turn.sessionId && context.sessionId && turn.sessionId !== context.sessionId) return;
-    const answer = finalReadText(event);
+    const answer = turn.projectionOnly ? originalWorkLogDraft(this.router, sessionKey, runId) : finalReadText(event);
+    if (turn.projectionOnly && (!answer || event.success !== true || event.error)) return;
     await this.reply({cleanedBody:text}, {...turn.original,
       privateFinal:{text:answer || unavailableRead, current, sessionId:turn.sessionId}});
     const saved = this.store.lookup(this.receiptKey(turn.source));

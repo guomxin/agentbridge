@@ -365,7 +365,13 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
                            replies[0].get("text") == "本次未能确认完整的只读答复，请在原会话核对任务状态。未自动重试。")
             if unconfirmed and stable >= 2:
                 raise RuntimeError("Private read outcome not confirmed")
-            finished = central_stop if stop else recovery or (replies and terminal) or native
+            # The pending-input notification is itself the visible final for
+            # message-only fills. observed_turn also verifies this exact URL
+            # against the current task, interaction and active presentation.
+            standalone = bool(case["id"] == "fill" and fixture._skill_reply_mode == "message_tool"
+                              and terminal and card and len(urls) == len(visible) == 1
+                              and not any(k in visible[0] for k in ("reply_parameters", "reply_to_message_id")))
+            finished = central_stop if stop else recovery or (replies and terminal) or native or standalone
             if finished and stable >= 2:
                 if case["id"] in {"similar", "similar-paraphrase", "pending-single", "pending-batch"}:
                     if len(visible) != 1 or len(replies) != 1 or card:
@@ -374,7 +380,7 @@ def telegram_turn(fixture, case, *, node, openclaw, timeout, continuous=False):
                     'replyMode': fixture._skill_reply_mode,
                     'transport': 'actual-openclaw-telegram-loopback', 'updateConsumed': True,
                     'outboundReceipts': [m['message_id'] for m in visible], 'realTelegram': False, '_card_urls': urls,
-                    'originalReplyConfirmed': bool(replies), 'nativeSendReceipt': native, 'replyReceipts': [m['message_id'] for m in replies],
+                    'originalReplyConfirmed': bool(replies), 'nativeSendReceipt': native, 'standaloneCard': standalone, 'replyReceipts': [m['message_id'] for m in replies],
                     'priorTurnDeliveries': late, 'modelTerminal': bool(terminal),
                     **({'stoppedBeforeModel': True} if central_stop else {}),
                     'model': (terminal or {}).get('model'), 'provider': (terminal or {}).get('provider')}

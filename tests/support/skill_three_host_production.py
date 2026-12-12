@@ -33,7 +33,7 @@ def has_digest(value):
     return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
 
 
-def freeze(ledger, sheet, commit, hosts):
+def freeze(ledger, sheet, commit, hosts, *, previous=None):
     questions = sheet["questions"]
     if (sheet.get("environment") != "production" or sheet["questionsSha256"] != digest(questions)
             or [q["id"] for q in questions] != list(CASES)):
@@ -55,6 +55,26 @@ def freeze(ledger, sheet, commit, hosts):
     manifest = {"environment": "production", "commit": commit, "hosts": hosts,
                 "questionsSha256": sheet["questionsSha256"], "prompts": prompts,
                 "suiteSha256": digest(EXPANDED)}
+    if previous is not None:
+        if previous.resolve() == ledger.resolve():
+            raise ValueError("Each round requires its own ledger")
+        with closing(sqlite3.connect(previous.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            prior = context(db)
+            if prior != manifest:
+                raise ValueError("Original round does not match the frozen candidate, models or sheet")
+            seeds = {}
+            receipts = []
+            for host, channel, question, evidence, raw in db.execute("SELECT * FROM observations"):
+                row = json.loads(raw)
+                validate(db, row)
+                if (host, channel, question, evidence) != tuple(row[k] for k in ("host", "channel", "case", "evidenceSha256")):
+                    raise ValueError("Inconsistent original index")
+                receipts.append(evidence)
+                if question == "fill" and verdict(row) == "passed" and row["hostState"] == "waiting_user":
+                    seeds[host + "/" + channel] = {k: row[k] for k in
+                                                   ("taskSha256", "interactionSha256", "evidenceSha256")}
+            manifest["previous"] = {"campaign": digest(prior), "originals": seeds, "receipts": sorted(receipts)}
     ledger.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
     with closing(sqlite3.connect(ledger)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -77,7 +97,9 @@ def context(db):
 
 def blank(manifest, host, channel, case):
     campaign = digest(manifest)
-    return {"campaign": campaign, "host": host, "channel": channel, "case": case,
+    repeat = "previous" in manifest and case == "fill"
+    return {**({"recoverOriginal": True} if repeat else {}),
+            "campaign": campaign, "host": host, "channel": channel, "case": case,
             "cellSha256": digest([campaign, host, channel, case]),
             "promptSha256": manifest["prompts"][case], "evidenceSha256": None,
             "taskSha256": None, "interactionSha256": None, "elapsedSeconds": None,
@@ -89,7 +111,9 @@ def verdict(row):
     if row["blocked"]:
         return "blocked"
     counts, checks = row["counts"], row["checks"]
-    target = 1 if row["case"] == "fill" else 0
+    target = 1 if row["case"] == "fill" and not row.get("recoverOriginal") else 0
+    if row.get("recoverOriginal") and row["hostState"] != "waiting_user":
+        return "failed"
     if (any(check is False for check in checks.values())
             or any(value is not None and value != (target if key == "fieldsCreated" else 0)
                    for key, value in counts.items())):
@@ -105,7 +129,8 @@ def validate(db, row):
     host, channel, name = row["host"], row["channel"], row["case"]
     if host not in HOSTS or channel not in CHANNELS or name not in CASES:
         raise ValueError("Unknown host, channel or question")
-    expected = blank(context(db), host, channel, name)
+    manifest = context(db)
+    expected = blank(manifest, host, channel, name)
     if set(row) != set(expected) or any(row[k] != expected[k] for k in IDENTITY):
         raise ValueError("The observation does not match the frozen question and candidate")
     checks, counts, elapsed = row["checks"], row["counts"], row["elapsedSeconds"]
@@ -120,6 +145,15 @@ def validate(db, row):
     refs = (row["taskSha256"], row["interactionSha256"])
     if refs != (None, None) and not all(has_digest(ref) for ref in refs):
         raise ValueError("Provide both original references as SHA-256")
+    if "previous" in manifest:
+        prior = manifest["previous"]
+        if row["evidenceSha256"] in prior["receipts"]:
+            raise ValueError("Reused evidence from the original round")
+        if name == "fill":
+            original = prior["originals"].get(host + "/" + channel)
+            if row.get("recoverOriginal") is not True or (not row["blocked"] and
+                    (not original or refs != (original["taskSha256"], original["interactionSha256"]))):
+                raise ValueError("Cannot recover an unverified or different original card")
     if CASES[name].get("requires") and not row["blocked"]:
         seed = db.execute("SELECT observation FROM observations WHERE host=? AND channel=? AND question='fill'",
                           (host, channel)).fetchone()
@@ -169,6 +203,7 @@ def main():
     new.add_argument("--questions", type=Path, required=True)
     new.add_argument("--hosts", type=Path, required=True)
     new.add_argument("--commit", required=True)
+    new.add_argument("--previous", type=Path, help="Original round. Require recovery of its exact pending cards")
     add = sub.add_parser("record")
     add.add_argument("--input", type=Path, required=True)
     show = sub.add_parser("summary")
@@ -179,7 +214,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "init":
-        freeze(args.ledger, json.loads(args.questions.read_text()), args.commit, json.loads(args.hosts.read_text()))
+        freeze(args.ledger, json.loads(args.questions.read_text()), args.commit, json.loads(args.hosts.read_text()), previous=args.previous)
     elif not args.ledger.is_file():
         parser.error("Initialize this ledger first")
     if args.command == "record":

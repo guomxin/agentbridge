@@ -4,7 +4,7 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {referenceFixture} from './support/reference-reply-fixture.mjs';
-import {businessSkillContext, boundSkillToolGuard} from '../lib/business-skills.js';
+import {businessSkillContext, boundSkillToolGuard, rememberSkillBinding, captureWorkLogDraft} from '../lib/business-skills.js';
 import {unavailableRead} from '../lib/telegram-skill-reply.js';
 
 function fixture(t) {
@@ -103,3 +103,25 @@ test('lost receipt cannot be reported as delivered or resent',async t=>{
   assert.equal(await h.fire(),false);await h.fire();
   assert.equal(h.sends.length,1);assert.equal(h.runs.length,1);assert.equal(h.projections.length,0);
 });
+
+for (const mode of ['preview','empty','waiting','unrelated']) {
+  test('private work-log delivery requires this run’s authoritative result: '+mode, async t => {
+    const h=fixture(t);
+    h.catalog.routing={schema:'agentbridge.skill-routing.v1',kind:'ordinary'};
+    assert.equal(await h.start(),undefined);
+    const identity=h.router.resolveToolContext();
+    const profile=mode==='preview'?'preview':'fill';
+    rememberSkillBinding(h.router,h.contextRead,identity,{status:'succeeded',binding_id:'original',skill_id:'oa-work-log',profile});
+    const plan={taskId:'t',planId:'p',state:mode==='waiting'?'waiting_user':'succeeded',
+      ...(mode==='empty'?{effectOutcome:'no_effect',terminalReason:'no_eligible_source_items',
+        emptyWorkLog:{profile,message:'没有可填报事项'}}:{resultProjection:{schemaVersion:'agentbridge.plan-result-projection.v1',
+        visibility:'user_private',kind:'private_draft',result:{draft:'核实过的草稿'}}})};
+    captureWorkLogDraft(h.router,h.contextRead,identity,mode==='unrelated'?'wrong':'t',{structuredContent:{plan}});
+    await h.end(); await h.end();
+    assert.equal(h.sends.length, ['preview','empty'].includes(mode)?1:0);
+    if(h.sends.length) {
+      assert.equal(h.sends[0].replyToId,'17');
+      assert.equal(h.sends[0].payload.text,mode==='preview'?'核实过的草稿':'没有可填报事项');
+    }
+  });
+}

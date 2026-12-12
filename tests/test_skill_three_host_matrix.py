@@ -336,3 +336,37 @@ def test_continuous_scenario_has_one_assignment_for_the_whole_conversation(tmp_p
             assert len(set(revisions)) == 1
     finally:
         fixture.close()
+
+
+def test_second_production_round_is_bound_to_the_original_pending_card(tmp_path):
+    from tests.support import skill_three_host_production as prod
+
+    sheet = matrix.production_questions({"username": "fixture", "member_id": "17", "fill_date": "2026-11-26"})
+    hosts = {h: {"version": "1.0.0", "model": "fixture/test"} for h in matrix.HOSTS}
+    first, other = tmp_path / "first.db", tmp_path / "other.db"
+    prod.freeze(first, sheet, "a" * 40, hosts)
+
+    def original(path, channel="workspace"):
+        row = next(r for r in prod.report(path)["rows"] if r["case"] == "fill" and r["host"] == "pi"
+                   and r["channel"] == channel)
+        del row["status"]
+        row.update(hostState="waiting_user", evidenceSha256=matrix.digest(path.name), elapsedSeconds=1,
+                   checks=dict.fromkeys(prod.CHECKS, True), counts=dict.fromkeys(prod.COUNTERS, 0),
+                   taskSha256="1" * 64, interactionSha256="2" * 64)
+        return row
+
+    row = original(first)
+    assert prod.verdict(row) == "failed"
+    row["counts"]["fieldsCreated"] = 1
+    assert prod.record(first, row) == "passed"
+    with pytest.raises(ValueError, match="frozen"):
+        prod.freeze(other, sheet, "b" * 40, hosts, previous=first)
+    prod.freeze(other, sheet, "a" * 40, hosts, previous=first)
+    repeat = original(other)
+    assert row["cellSha256"] != repeat["cellSha256"]
+    for invalid in (original(other, "telegram"), {**repeat, "interactionSha256": "3" * 64},
+                    {**repeat, "recoverOriginal": False}, {**repeat, "evidenceSha256": row["evidenceSha256"]}):
+        with pytest.raises(ValueError):
+            prod.record(other, invalid)
+    assert prod.verdict({**repeat, "counts": row["counts"]}) == "failed"
+    assert prod.record(other, repeat) == "passed"

@@ -92,6 +92,8 @@ def observed_turn(observer, case, send, app, account, effects_count):
     if case["id"] == "fill":
         if urls is not None:
             result["checks"]["originalPresentation"] = observer.same_presentation(urls)
+            if meta.get("standaloneCard") and not result["checks"]["originalPresentation"]:
+                result["checks"]["deliveryFinished"] = False
         observer.prerequisite = {
             "checks": result["checks"], "elapsedSeconds": result["elapsedSeconds"],
             "case": case["id"], "verified": all(result["checks"].values()),

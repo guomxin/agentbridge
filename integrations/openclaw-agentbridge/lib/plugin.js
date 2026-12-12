@@ -295,6 +295,10 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       const skillContext = { ...context,
         sessionKey: event.sessionKey || context.sessionKey,
         runId: (scopeRun && scopeRun !== event.toolCallId ? scopeRun : null) || event.runId || context.runId };
+      if (["message", "openclawmessage"].includes(event.toolName) &&
+          originalWorkLogDraft(identityRouter, skillContext.sessionKey, skillContext.runId)) {
+        return {block:true, blockReason:"原任务的工作日志结果由宿主在本人原私聊投递。不要改写或转发。"};
+      }
       const sampleBlocked = draftSampleGuard(identityRouter, skillContext, identity, toolName, event.params, { startSample: false });
       if (sampleBlocked) return { block: true, blockReason: sampleBlocked.error.message };
       const scopeBlocked = boundSkillToolGuard(identityRouter, skillContext, identity, toolName, event.params,

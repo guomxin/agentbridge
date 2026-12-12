@@ -143,3 +143,13 @@ def test_private_message_tool_requires_actual_matching_bot_receipt(tmp_path, mis
     (folder / "test.jsonl").write_text("\n".join(map(json.dumps, records)))
     wire = {**sent(11, "answer", 3 if mismatch == "other" else None), "chat": {"id": 501}}
     assert tg.native_send_receipt(fixture, "query", [wire], 2) == (None if mismatch else 11)
+
+
+def test_message_only_standalone_fill_requires_the_terminal_and_one_original_card(monkeypatch):
+    card = sent(11, "待填写", card=True)
+    done = transcript("current")
+    _, seen, meta = observe(monkeypatch, {"id": "fill", "output": "field"}, [([card], done)] * 3)
+    assert seen and meta["standaloneCard"] and not meta["originalReplyConfirmed"]
+    with pytest.raises(TimeoutError):
+        observe(monkeypatch, {"id": "fill", "output": "field"},
+                [([card, sent(12, "dup", card=True)], done)] * 12)
