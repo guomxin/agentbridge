@@ -128,10 +128,15 @@ class CentralStorageTests(unittest.TestCase):
                     ['index', 'workspace_dispatch_request'],
                     ['table', 'pi_workspace_image_deliveries'],
                     ['index', 'pi_workspace_images_destination'],
+                    ['table', 'taihua_log_reminders'],
+                    ['table', 'taihua_log_checks'],
+                    ['index', 'idx_taihua_log_reminders_due'],
                 ]
                 self.assertEqual([[r[0], r[1]] for r in schema],
                                  sorted(baseline['schemaObjects'] + additions))
                 index_sql = {row[1]: ' '.join(row[3].split()) for row in schema if row[0] == 'index'}
+                self.assertEqual(index_sql['idx_taihua_log_reminders_due'],
+                                 'CREATE INDEX idx_taihua_log_reminders_due ON taihua_log_reminders(next_run_at, user_subject) WHERE next_run_at IS NOT NULL')
                 self.assertEqual(index_sql['agent_tasks_subject_created'],
                                  'CREATE INDEX agent_tasks_subject_created ON agent_tasks (user_subject, created_at, task_id)')
                 self.assertEqual(index_sql['user_timeline_subject_type_created'],
