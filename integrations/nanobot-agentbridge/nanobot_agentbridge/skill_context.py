@@ -33,7 +33,12 @@ def selection_request(message):
 
 async def skill_context(session, host_meta=None, *, request=None, skill_run=None, prompt="",
                         available=None, tracker=None, verify=None, emit=None):
-    query = request or prompt.strip()[:20000]
+    current = prompt.strip()
+    query = request or current[:20000]
+    # A picker prefix pins the identity. The following user request supplies this turn's
+    # scope only when the entire message fits the authenticated catalog contract.
+    if request and PICK.match(request) and current.startswith(request + "，请求：") and len(current) <= 20000:
+        query = current
     try:
         result = await session.call_tool("agentbridge_skill_catalog", {"selection_request": query} if query else {}, meta=host_meta)
         catalog = None if result.isError else result.structuredContent
@@ -94,7 +99,7 @@ async def skill_context(session, host_meta=None, *, request=None, skill_run=None
         skill_run.exclusive_version = precheck["expected_version"]
         skill_run.exclusive_profile = precheck["profile"]
         skill_run.pending_check = True
-    if authenticated_route and skill_run is not None and available is not None:
+    if authenticated_route and skill_run is not None and available is not None and len(current) <= 20000:
         from .skill_turn import prepare_turn
         return await prepare_turn(skill_run, catalog["items"], route, available, tracker, verify=verify, emit=emit)
     return route["context"]

@@ -28,20 +28,15 @@ def log_arguments(scope):
 
 
 def page_rows(page, scope, capability):
-    check(page.get("source_id") == scope["source_id"] and page.get("capability", capability) == capability)
+    check(page.get("source_id") == scope["source_id"] and page.get("capability") == capability
+          and page.get("coverage") == "page")
     rows = page.get("rows")
     check(isinstance(rows, list))
     for row in rows:
         check(str(row.get("user_id")) == scope["owner_id"] and row.get("log_date") == scope["start_date"])
-        check(re.fullmatch("[1-9][0-9]*", str(row.get("id", row.get("log_id")))))
-    if "total_matching" not in page:
-        # The legacy one-shot reader returns row_count and never a cursor or partial text.
-        check(page.get("row_count") == len(rows) and page.get("truncated") is False
-              and not any(k in page for k in ("next_cursor", "has_more", "coverage", "returned", "content_complete"))
-              and all(isinstance(r.get("content"), str) for r in rows))
-        return rows, len(rows), None
+        check(re.fullmatch("[1-9][0-9]*", str(row.get("id"))))
     total = page["total_matching"]
-    check(type(total) is int and total >= len(rows) and page.get("returned") == len(rows))
+    check(type(total) is int and total >= len(rows) and type(page.get("returned")) is int and page["returned"] == len(rows))
     cursor = page.get("next_cursor")
     check((cursor is None or isinstance(cursor, dict) and cursor and rows)
           and page.get("has_more") is bool(cursor) and page.get("truncated") is bool(cursor))
@@ -87,7 +82,7 @@ async def read_logs(scope, arguments, capability, execute):
             expected = total
         check(total == expected)
         for row in rows:
-            identity = str(row.get("id", row.get("log_id")))
+            identity = str(row["id"])
             check(identity not in logs and not row.get("text_offset"))
             pieces = []
             add_text(row, pieces)
@@ -116,6 +111,6 @@ async def read_logs(scope, arguments, capability, execute):
               and str(cursor.get("id")) == identity and cursor != params.get("after"))
         params = {**arguments, "after": cursor}
     material = json.dumps({"source_id": scope["source_id"], "date": scope["start_date"], "count": len(logs),
-                           "logs": list(logs.values())}, ensure_ascii=False)
+                           "user_id": scope["owner_id"], "logs": list(logs.values())}, ensure_ascii=False)
     check(len(material) <= MAX_CHARS)
     return material

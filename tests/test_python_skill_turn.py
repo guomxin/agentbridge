@@ -50,7 +50,7 @@ class Central:
         self.decision = {"status": "ordinary"}
         self.calls = []
         self.pages = [page()]
-        self.observe = Mock()
+        self.observe = Mock(host_meta={"registered": "host"})
         self.verify = AsyncMock()
 
     async def call_tool(self, name, args, *, meta=None):
@@ -92,10 +92,12 @@ def test_repeated_question_pins_a_fresh_load_and_read_per_turn_then_direct_has_n
             run, context = await session.turn("只使用技能 ID：reader，请求：按本人当日记录复核")
             assert "主说明及本轮必读依据" in context and "references/notes.md" in context
             assert run.exclusive_id == "reader" and phrase in run.turn_material
+            assert json.loads(run.turn_material)["user_id"] == SCOPE["owner_id"]
             if number:
                 assert "本轮原文" not in run.turn_material
             assert not run.permits(GET) and not run.permits(READ)
             assert (await run.call(GET, PIN)).isError
+            assert "按本人当日记录复核" in session.calls[-3][1]["selection_request"]
             _, load, identity = session.calls[-2]
             assert load == {**PIN, "source_id": SOURCE} and identity == META
             _, request, meta = session.calls[-1]
@@ -135,6 +137,7 @@ def test_only_permission_check_never_queries_logs():
     session.route.update(kind="direct", permission_check={"source_id": SOURCE})
     run, _ = asyncio.run(session.turn())
     assert session.names == [CATALOG, CHECK] and LOG in run.turn_material and not run.permits(READ)
+    assert session.calls[-1][2] == session.observe.host_meta
 
 
 @pytest.mark.parametrize("bad", ["unassigned", "disabled", "source", "owner", "date", "mode", "version",
@@ -190,7 +193,7 @@ def test_log_pages_and_fragments_preserve_ownership_and_revision():
 
 
 @pytest.mark.parametrize("issue", ["another_owner", "another_day", "another_source", "repeated_page", "changed_count",
-                                   "truncated", "incomplete", "other_revision", "oversize", "denied", "timeout"])
+                                   "truncated", "incomplete", "other_revision", "oversize", "denied", "timeout", "no_total"])
 def test_incomplete_or_conflicting_pages_cannot_supply_context(issue):
     c = Central()
     first = page(total=2, more=True)
@@ -216,6 +219,8 @@ def test_incomplete_or_conflicting_pages_cannot_supply_context(issue):
                         source_revision_hash="b"*64)]
     elif issue == "oversize":
         tail["rows"][0]["passages"][0]["text"] = "过长" * 33000
+    elif issue == "no_total":
+        del tail["total_matching"]
     elif issue == "denied":
         c.pages = [{"status": "rejected"}]
     elif issue == "timeout":
