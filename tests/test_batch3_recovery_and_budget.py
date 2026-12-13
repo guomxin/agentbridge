@@ -339,3 +339,34 @@ def test_plan_details_respects_custom_max_concurrent_two():
         assert peak == 2
 
     asyncio.run(exercise())
+
+
+def test_oa_work_log_skill_version_upgrades_cleanly_over_existing_1_1_3_db(tmp_path):
+    import sqlite3
+    from agentbridge.core.business_skills import SkillRegistry, SkillStore
+
+    db_path = tmp_path / "agentbridge.db"
+    registry = SkillRegistry()
+    current = registry.get("oa-work-log")
+    assert current["manifest"]["version"] == "1.1.4"
+    assert "requiresSectionedDetail=true" in current["resources"]["SKILL.md"]
+    assert "section=input/output/planning" in current["resources"]["SKILL.md"]
+
+    # Seed an existing DB with the pre-upgrade 1.1.3 content hash as present on production.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE skill_versions (
+                skill_id TEXT NOT NULL, version TEXT NOT NULL, content_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL, PRIMARY KEY(skill_id, version))"""
+        )
+        conn.execute(
+            "INSERT INTO skill_versions VALUES (?, ?, ?, ?)",
+            ("oa-work-log", "1.1.3", "6bc8db6d28660000000000000000000000000000000000000000000000000000", "{}"),
+        )
+
+    store = SkillStore(db_path, registry=registry)
+    assert store.current("oa-work-log")["manifest"]["version"] == "1.1.4"
+    with sqlite3.connect(db_path) as conn:
+        rows = dict(conn.execute("SELECT version, content_hash FROM skill_versions WHERE skill_id='oa-work-log'").fetchall())
+    assert "1.1.3" in rows
+    assert rows["1.1.4"] == current["content_hash"]

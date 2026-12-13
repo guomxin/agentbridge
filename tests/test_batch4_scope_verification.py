@@ -184,7 +184,7 @@ def test_work_log_routing_prepends_fresh_skill_load_guard_without_preloading():
                 "id": "oa-work-log",
                 "name": "OA 事项生成工作日志",
                 "description": "将 OA 已办和已发事项按来源合并、转换为工作日志草稿",
-                "version": "1.1.3",
+                "version": "1.1.4",
                 "status": "enabled",
                 "assigned": True,
                 "selection": {"use_when": "生成工作日志草稿或填报工作日志"},
