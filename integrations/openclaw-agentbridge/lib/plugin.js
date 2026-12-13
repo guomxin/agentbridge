@@ -1,7 +1,7 @@
 import { resolvePluginConfig } from "./config.js";
 import { CrossEndpointReference } from "./cross-endpoint-reference.js";
 import { TelegramReferenceReply } from "./telegram-reference-reply.js";
-import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft, selectionRequest, exactCatalog } from "./business-skills.js";
+import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft, unverifiedScopedReadStop, unverifiedWorkLogPreviewStop, selectionRequest, exactCatalog } from "./business-skills.js";
 import { registerSkillCompletion } from "./skill-completion.js";
 import {
   createInteractionSharedState,
@@ -155,6 +155,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
   coordinator.timelinePublisher = timelinePublisher;
   const telegramReferenceReply = new TelegramReferenceReply({ api, router: identityRouter, coordinator,
     reference: crossEndpointReference, sharedState, store: dependencies.telegramReferenceReplyStore,
+    diagnosticsStore: dependencies.telegramTurnDiagnosticsStore,
     loadSessionSdk: dependencies.referenceSessionSdk, now: dependencies.now });
   coordinator.telegramReferenceReply = telegramReferenceReply;
   const mediaPublisher = config.syncTimeline && identityRouter.enabled
@@ -299,6 +300,10 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
           originalWorkLogDraft(identityRouter, skillContext.sessionKey, skillContext.runId)) {
         return {block:true, blockReason:"原任务的工作日志结果由宿主在本人原私聊投递。不要改写或转发。"};
       }
+      const dmMessageBlock = telegramReferenceReply.guardMessageTool(
+        skillContext, event.toolName, event.toolCallId || context.toolCallId,
+      );
+      if (dmMessageBlock) return dmMessageBlock;
       const sampleBlocked = draftSampleGuard(identityRouter, skillContext, identity, toolName, event.params, { startSample: false });
       if (sampleBlocked) return { block: true, blockReason: sampleBlocked.error.message };
       const scopeBlocked = boundSkillToolGuard(identityRouter, skillContext, identity, toolName, event.params,
@@ -425,6 +430,14 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       accountId: context.accountId,
     });
     if (!sessionKey || coordinator.isDirectDeliveryActive(sessionKey)) return;
+    if (context.channelId === "telegram") {
+      telegramReferenceReply.noteExternalMessage(sessionKey, {
+        runId: event.runId || context.runId || null,
+        replyToId: event.replyToId || context.replyToId || null,
+        sent: true,
+        receipt: event.messageId || context.messageId || null,
+      });
+    }
     const sourceSession = event.sessionKey || context.sessionKey;
     void timelinePublisher?.capture({
       sessionKey,
@@ -448,6 +461,13 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         accountId: context.accountId,
       });
     performanceRecorder?.record("host.reply_sending", {}, { ...context, sessionKey });
+    if (routeChannel === "telegram" && sessionKey && !coordinator.isDirectDeliveryActive(sessionKey)) {
+      telegramReferenceReply.noteExternalMessage(sessionKey, {
+        runId: event.runId || context.runId || null,
+        replyToId: event.replyToId || context.replyToId || null,
+        sent: false,
+      });
+    }
     const channel =
       coordinator.deliveryChannelForSession(sessionKey) ||
       routeChannel ||
@@ -489,6 +509,13 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         accountId: context.accountId,
       });
     performanceRecorder?.record("host.reply_sending", {}, { ...context, sessionKey });
+    if (event.kind === "final" && routeChannel === "telegram" && sessionKey && !coordinator.isDirectDeliveryActive(sessionKey)) {
+      telegramReferenceReply.noteExternalMessage(sessionKey, {
+        runId: event.runId || context.runId || null,
+        replyToId: event.replyToId || context.replyToId || null,
+        sent: false,
+      });
+    }
     if (coordinator.isDirectDeliveryActive(sessionKey)) {
       return undefined;
     }
@@ -497,6 +524,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       routeChannel ||
       channelFromPrivateSessionKey(sessionKey);
     let draft = null;
+    const isWorkspace = isWorkspaceSessionKey(sessionKey);
     if (identityRouter.enabled && routeChannel === "telegram" && (event.sessionKey || context.sessionKey)
         && (!event.sessionKey || !context.sessionKey || context.sessionKey === event.sessionKey)
         && (!event.runId || !context.runId || event.runId === context.runId)
@@ -507,6 +535,26 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         draft = originalWorkLogDraft(identityRouter, sessionKey, event.runId || context.runId);
         if (draft && event.kind === "block") return { cancel: true };
         if (draft) event = { ...event, payload: { ...event.payload, text: draft } };
+      }
+    } else if (identityRouter.enabled && isWorkspace && (event.sessionKey || context.sessionKey)
+        && (!event.sessionKey || !context.sessionKey || context.sessionKey === event.sessionKey)
+        && (!event.runId || !context.runId || event.runId === context.runId)) {
+      const wsRunId = event.runId || context.runId;
+      const wsIdentity = identityRouter.resolveToolContext({ sessionKey });
+      if (wsIdentity?.bound && wsRunId) {
+        draft = originalWorkLogDraft(identityRouter, sessionKey, wsRunId);
+        if (draft && event.kind === "block") return { cancel: true };
+        if (draft) {
+          event = { ...event, payload: { ...event.payload, text: draft } };
+        } else if (event.kind === "final" && coordinator.pendingForSession(sessionKey).length === 0) {
+          const guardedStop =
+            unverifiedScopedReadStop(identityRouter, { sessionKey, runId: wsRunId }, wsIdentity) ||
+            unverifiedWorkLogPreviewStop(identityRouter, sessionKey, wsRunId);
+          if (guardedStop) {
+            draft = guardedStop;
+            event = { ...event, payload: { ...event.payload, text: guardedStop } };
+          }
+        }
       }
     }
     if (!["telegram", "openclaw-weixin"].includes(channel)) {

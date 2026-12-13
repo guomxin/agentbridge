@@ -8,7 +8,7 @@ import re
 
 
 class TaskContext:
-    def __init__(self, session, request, host_meta, *, host_type="nanobot", verify_telegram=None, repair_source=None):
+    def __init__(self, session, request, host_meta, *, host_type="nanobot", verify_telegram=None, repair_source=None, on_trace=None):
         self.session = session
         self.request = request
         self.host_meta = host_meta
@@ -16,6 +16,8 @@ class TaskContext:
             raise ValueError("Unsupported private coordinator implementation")
         self.host_type, self.verify_telegram = host_type, verify_telegram
         self.repair_source = repair_source
+        self.on_trace = on_trace
+        self.task_id = None
         self.task_table = "planning_repairs" if repair_source else "tasks"
         self.meta = None
         self.read_outcome = None
@@ -99,6 +101,9 @@ class TaskContext:
             if not row or row[0] != task_id:
                 raise PermissionError("Conflicting task binding")
         task_id, version = row
+        self.task_id = task_id
+        if self.on_trace is not None:
+            self.on_trace("task", task_id=task_id)
         result = await self.session.call_tool(
             "agentbridge_host_coordinator_lease_acquire",
             {
@@ -116,6 +121,8 @@ class TaskContext:
             or int(lease.get("version", 0)) != version
         ):
             raise PermissionError("Original coordinator lease is unavailable")
+        if self.on_trace is not None:
+            self.on_trace("lease", task_id=task_id)
         self.meta = {
             **self.host_meta,
             "io.agentbridge/task": {
@@ -237,6 +244,8 @@ class TaskContext:
             raise
         if result.isError:
             raise PermissionError("Central completion of the read could not be confirmed")
+        if self.on_trace is not None:
+            self.on_trace("finish", task_id=task["taskId"])
 
     async def _confirmed_closed_read(self, task):
         import asyncio

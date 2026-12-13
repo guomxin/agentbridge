@@ -6,8 +6,16 @@ import { pathToFileURL } from "node:url";
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
 let runId;
+let currentStage = "startup";
+let lastModelError = null;
 function send(kind, values = {}) {
   process.stdout.write(JSON.stringify({ runId, kind, ...values }) + "\n");
+}
+function failWith(category) {
+  const err = new Error("Pi worker failure");
+  err.bridgeCategory = category;
+  err.bridgeStage = currentStage;
+  return err;
 }
 
 async function main() {
@@ -39,12 +47,13 @@ async function main() {
     return;
   }
   if (request.mode === "completion") {
+    currentStage = "model";
     const result = await runtime.completeSimple(model, {
       systemPrompt: request.system, messages: [{ role: "user", content: request.message, timestamp: Date.now() }], tools: [],
     }, { maxTokens: 6000, signal: AbortSignal.timeout(90000) });
-    if (result.stopReason !== "stop" || result.content.some(item => item.type === "toolCall")) throw new Error("Incomplete evaluation");
+    if (result.stopReason !== "stop" || result.content.some(item => item.type === "toolCall")) throw failWith("model_incomplete");
     const text = result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
-    if (!text.trim() || text.length > 48000) throw new Error("Incomplete evaluation");
+    if (!text.trim() || text.length > 48000) throw failWith("model_incomplete");
     const usage = {};
     for (const k of ["input", "output", "totalTokens", "cacheRead", "cacheWrite"]) {
       if (Number.isSafeInteger(result.usage?.[k]) && result.usage[k] >= 0) usage[k] = result.usage[k];
@@ -78,19 +87,22 @@ async function main() {
   const tools = request.tools.map(definition => ({
     ...definition, label: definition.name,
     async execute(callId, args) {
-      if (answerOnly) throw new Error("Model continuation cannot dispatch tools");
+      if (answerOnly) throw failWith("invalid_tool_result");
       called = true;
+      currentStage = "tool_wait";
       send("tool", { callId, name: definition.name, arguments: args });
       const next = await input.next();
-      if (next.done) throw new Error("Tool connection closed");
+      if (next.done) throw failWith("tool_closed");
       const reply = JSON.parse(next.value);
       if (reply.runId !== runId || reply.callId !== callId || reply.kind !== "result" || typeof reply.text !== "string") {
-        throw new Error("Invalid tool result");
+        throw failWith("invalid_tool_result");
       }
       if (!Array.isArray(reply.visibleTools) || reply.visibleTools.some(name => !names.includes(name))) {
-        throw new Error("Invalid visible tool set");
+        throw failWith("invalid_tool_result");
       }
       session.setActiveToolsByName(reply.visibleTools);
+      currentStage = "model_after_tool";
+      send("stage", { stage: "tool_result_sent" });
       return { content: [{ type: "text", text: reply.text }], details: {} };
     },
   }));
@@ -129,7 +141,10 @@ async function main() {
         const overloaded = m.stopReason === "error" && /\boverloaded\b/i.test(m.errorMessage ?? "");
         const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
         settingsManager.setRetryEnabled(continuations < overloadBudget && !streamed && empty && overloaded);
-        if (m.stopReason === "error") send("model_error", { reason: overloaded ? "overload" : "provider" });
+        if (m.stopReason === "error") {
+          lastModelError = overloaded ? "model_overload" : "model_provider";
+          send("model_error", { reason: overloaded ? "overload" : "provider" });
+        }
       } else if (event.type === "auto_retry_start") {
         continuations++;
         answerOnly = called;
@@ -139,13 +154,18 @@ async function main() {
         settled = !event.aborted;
       }
     });
-    if (request.images.length && !model.input.includes("image")) throw new Error("Model has no image input");
+    if (request.images.length && !model.input.includes("image")) throw failWith("invalid_data");
+    currentStage = "model";
     await session.prompt(request.message, { expandPromptTemplates: false, images: request.images, source: "rpc" });
     await session.waitForIdle();
+    currentStage = "finalizing";
     const last = session.messages.at(-1);
     const text = session.getLastAssistantText();
     if (!settled || last?.role !== "assistant" || last.stopReason !== "stop" || !text?.trim()) {
-      throw new Error("Incomplete Pi response");
+      const reason = !settled ? "model_aborted"
+        : last?.stopReason === "error" ? (lastModelError || "model_provider")
+        : "model_incomplete";
+      throw failWith(reason);
     }
     send("final", { text, usage: last.usage });
   } finally {
@@ -155,9 +175,22 @@ async function main() {
 
 try {
   await main();
-} catch {
+} catch (err) {
   // SDK, tools, and provider exceptions may contain private input.
-  send("failed");
+  const allowedCategories = new Set([
+    "timeout", "transport", "model_overload", "model_provider", "model_incomplete",
+    "model_aborted", "tool_closed", "invalid_tool_result", "invalid_data", "runtime", "other",
+  ]);
+  const allowedStages = new Set(["startup", "model", "tool_wait", "model_after_tool", "finalizing"]);
+  let category = allowedCategories.has(err?.bridgeCategory) ? err.bridgeCategory : null;
+  if (!category) {
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") category = "timeout";
+    else if (lastModelError && allowedCategories.has(lastModelError)) category = lastModelError;
+    else category = currentStage === "startup" ? "runtime" : "other";
+  }
+  const stage = allowedStages.has(err?.bridgeStage) ? err.bridgeStage
+    : allowedStages.has(currentStage) ? currentStage : "worker";
+  send("failed", { stage, category });
   process.exitCode = 1;
 } finally {
   process.stdin.destroy();

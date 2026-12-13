@@ -57,16 +57,24 @@ class CheckedProvider:
             if self.turn_material:
                 # Do not checkpoint the injected source body into future model turns.
                 response = replace(response, provider_state=None, provider_compaction_state=None)
-        except Exception:
+        except Exception as exc:
+            from .turn_transport import WorkerFailure, classify_model_error
             self.failed = True
-            raise RuntimeError("Model provider unavailable") from None
+            self.failure_category = classify_model_error(exc)
+            raise WorkerFailure(self.failure_category, "model") from None
         if response.finish_reason == "error":
+            from .turn_transport import WorkerFailure, classify_model_error
             self.failed = True
+            self.failure_category = classify_model_error(text=getattr(response, "content", None))
             # The upstream runner otherwise uses response.content as its assistant reply.
-            raise RuntimeError("Model provider unavailable")
+            raise WorkerFailure(self.failure_category, "model")
         return response
 
     def result(self, run_result):
         if self.failed or run_result.error or run_result.stop_reason=="error":
-            raise RuntimeError("Model provider unavailable")
+            from .turn_transport import WorkerFailure, classify_model_error
+            reason = getattr(self, "failure_category", None) or classify_model_error(
+                text=getattr(run_result, "error", None)
+            )
+            raise WorkerFailure(reason, "model")
         return run_result.content

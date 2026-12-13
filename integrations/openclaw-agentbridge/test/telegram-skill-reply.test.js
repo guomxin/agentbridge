@@ -4,12 +4,17 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {referenceFixture} from './support/reference-reply-fixture.mjs';
-import {businessSkillContext, boundSkillToolGuard, rememberSkillBinding, captureWorkLogDraft} from '../lib/business-skills.js';
+import {TimelineLocalStore} from '../lib/timeline-storage.js';
+import {businessSkillContext, boundSkillToolGuard, rememberSkillBinding, captureWorkLogDraft, releaseSkillRun} from '../lib/business-skills.js';
 import {unavailableRead} from '../lib/telegram-skill-reply.js';
 
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'private-skill-'));
   const h = referenceFixture(home);
+  const diagStore = new TimelineLocalStore(join(home, 'turn-diagnostics'));
+  h.stores.push(diagStore);
+  h.diagStore = diagStore;
+  h.reference.diagnosticsStore = diagStore;
   t.after(() => { h.close(); rmSync(home, {recursive:true, force:true}); });
   const prompt = '请查询本人的合成日志。';
   const ctx = { SessionKey:h.sessionKey, MessageSid:'17', BodyForCommands:prompt, RawBody:prompt,
@@ -60,14 +65,15 @@ test('finalization cannot consume the wrong turn or a prior model answer',async 
   await h.end();
   assert.equal(h.sends[0].text,unavailableRead);
 });
-test('automatic and ordinary requests stay in the original dispatcher',async t=>{
+test('automatic mode stays in the original dispatcher while unverified routes never dump model text',async t=>{
   const h=fixture(t);
   h.event.sourceReplyDeliveryMode='automatic';
   assert.equal(await h.fire(),undefined);
   assert.equal(h.sends.length,0);
   h.contextRead.runId='fresh';
   h.event.sourceReplyDeliveryMode='message_tool_only';
-  h.catalog.routing={schema:'agentbridge.skill-routing.v1',kind:'ordinary'};
+  // Legacy/unverified catalog without agentbridge.skill-routing.v1 must not emit arbitrary model text.
+  h.catalog={items:[]};
   assert.equal(await h.fire(),undefined);
   assert.equal(h.runs.length,0); assert.equal(h.sends.length,0);
 });
@@ -108,7 +114,7 @@ for (const mode of ['preview','empty','waiting','unrelated']) {
   test('private work-log delivery requires this run’s authoritative result: '+mode, async t => {
     const h=fixture(t);
     h.catalog.routing={schema:'agentbridge.skill-routing.v1',kind:'ordinary'};
-    assert.equal(await h.start(),undefined);
+    assert.equal(await h.start(),true);
     const identity=h.router.resolveToolContext();
     const profile=mode==='preview'?'preview':'fill';
     rememberSkillBinding(h.router,h.contextRead,identity,{status:'succeeded',binding_id:'original',skill_id:'oa-work-log',profile});
@@ -156,4 +162,156 @@ for (const effect of ['read','write']) test('text composition delivery requires 
   assert.equal(h.sends.length, effect==='read'?1:0);
   for(const name of ['message','openclawmessage'])
     assert.ok(boundSkillToolGuard(h.router,h.contextRead,h.router.resolveToolContext(),name,{}));
+});
+
+for (const kind of ['ordinary', 'direct', 'disabled']) {
+  test('message-only DM declares host as unique sender for verified ' + kind + ' turns (Q1/Q3/Q4/Q10/Q14)', async t => {
+    const h = fixture(t);
+    h.catalog = { items: [], routing: { schema: 'agentbridge.skill-routing.v1', kind, context: '合成路由' } };
+    assert.equal(await h.start(), true);
+    const block = h.hooks.before_tool_call(
+      { toolName: 'message', toolCallId: 'blocked-call-1', sessionKey: h.sessionKey, runId: h.contextRead.runId, params: { action: 'send' } },
+      { sessionKey: h.sessionKey, runId: h.contextRead.runId, toolCallId: 'blocked-call-1' },
+    );
+    assert.equal(block?.block, true);
+    // Even if a blocked toolCall appeared in transcript, no real platform call occurred.
+    h.resolveReply = () => [
+      { role: 'user', content: '请原样复制这句话' },
+      { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'blocked-call-1', name: 'message' }] },
+      { role: 'toolResult', toolName: 'message', toolCallId: 'blocked-call-1', isError: true, content: [{ type: 'text', text: 'blocked' }] },
+      { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '联调已完成，测试还没补。' }] },
+    ];
+    assert.equal(await h.end(), true);
+    assert.equal(await h.end(), undefined);
+    // Duplicate reply_dispatch for the same MessageSid never starts a second model turn or send.
+    const dup = await h.hooks.reply_dispatch(h.event, { abortSignal: h.signal });
+    assert.equal(dup?.handled, true);
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.sends[0].replyToId, '17');
+    assert.equal(h.sends[0].text, '联调已完成，测试还没补。');
+    const diag = h.reference.diagnostic(h.sessionKey, '17');
+    assert.equal(diag?.deliveryOwner, 'host_direct_dm');
+    assert.equal(diag?.deliveryState, 'sent');
+    assert.equal(diag?.deliveryReceipt, 501);
+    assert.equal(diag?.recoveryAllowed, 'none');
+    assert.doesNotMatch(JSON.stringify(diag), /联调已完成/);
+  });
+}
+
+test('existing unblocked message attempt or external send suppresses host fallback (unknown send never resends)', async t => {
+  for (const mode of ['tool_error_unknown', 'tool_success', 'message_sending_unknown', 'message_sent_current']) {
+    const h = fixture(t);
+    h.catalog = { items: [], routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct', context: '直查' } };
+    assert.equal(await h.start(), true);
+    if (mode === 'message_sending_unknown') {
+      h.hooks.message_sending({ runId: h.contextRead.runId, to: '1001', content: 'external' },
+        { sessionKey: h.sessionKey, channelId: 'telegram', conversationId: '1001', accountId: 'default' });
+    } else if (mode === 'message_sent_current') {
+      h.hooks.message_sent({ runId: h.contextRead.runId, success: true, messageId: '777', to: '1001', content: 'sent' },
+        { sessionKey: h.sessionKey, channelId: 'telegram', conversationId: '1001', accountId: 'default' });
+    } else {
+      h.resolveReply = () => [
+        { role: 'user', content: '查来源' },
+        { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'unblocked-msg', name: 'message' }] },
+        { role: 'toolResult', toolName: 'message', toolCallId: 'unblocked-msg', isError: mode === 'tool_error_unknown',
+          content: [{ type: 'text', text: mode === 'tool_error_unknown' ? 'network lost' : '{"ok":true,"messageId":"777"}' }] },
+        { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '不应该补发' }] },
+      ];
+    }
+    await h.end();
+    assert.equal(h.sends.length, 0, mode + ' must suppress host send');
+    const diag = h.reference.diagnostic(h.sessionKey, '17');
+    assert.equal(diag?.recoveryAllowed, 'none');
+    assert.ok(['suppressed_message_attempt', 'sent_external'].includes(diag?.deliveryState), mode);
+  }
+});
+
+test('late receipts from earlier turns never suppress the current DM delivery', async t => {
+  const h = fixture(t);
+  h.catalog = { items: [], routing: { schema: 'agentbridge.skill-routing.v1', kind: 'ordinary', context: '普通' } };
+  assert.equal(await h.start(), true);
+  // 1. Late message_sent with prior runId
+  h.hooks.message_sent({ runId: 'prior-run', success: true, messageId: '888', to: '1001', content: 'late' },
+    { sessionKey: h.sessionKey, channelId: 'telegram', conversationId: '1001', accountId: 'default' });
+  // 2. Late message_sent with prior replyToId
+  h.hooks.message_sent({ replyToId: '16', success: true, messageId: '889', to: '1001', content: 'late' },
+    { sessionKey: h.sessionKey, channelId: 'telegram', conversationId: '1001', accountId: 'default' });
+  // 3. Unattributed late message_sent with no message_sending in this host-owned turn
+  h.hooks.message_sent({ success: true, messageId: '890', to: '1001', content: 'late' },
+    { sessionKey: h.sessionKey, channelId: 'telegram', conversationId: '1001', accountId: 'default' });
+  assert.equal(await h.end(), true);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].replyToId, '17');
+});
+
+test('native card delivery or failed model run in direct DM never emits arbitrary model text', async t => {
+  const h1 = fixture(t);
+  h1.catalog = { items: [], routing: { schema: 'agentbridge.skill-routing.v1', kind: 'ordinary', context: '普通' } };
+  assert.equal(await h1.start(), true);
+  h1.reference.noteNativeDelivery(h1.sessionKey, { taskId: 'task-card-1' });
+  await h1.end();
+  assert.equal(h1.sends.length, 0);
+  assert.equal(h1.reference.diagnostic(h1.sessionKey, '17')?.deliveryState, 'suppressed_native_card');
+
+  const h2 = fixture(t);
+  h2.catalog = { items: [], routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct', context: '直查' } };
+  assert.equal(await h2.start(), true);
+  await h2.reference.finishRead({ success: false, error: 'timeout', messages: [] }, h2.contextRead);
+  assert.equal(h2.sends.length, 0);
+  assert.equal(h2.reference.diagnostic(h2.sessionKey, '17')?.failureCategory, 'model_provider');
+});
+
+test('read preload failure delivers authoritative stop once instead of deadlocking (R5 Q17)', async t => {
+  const h = fixture(t);
+  const args = { skill_id: 'similar-cases', expected_version: '1.0.0', profile: 'search' };
+  h.catalog = {
+    items: [{ id: args.skill_id, assigned: true, version: '1.0.0', profiles: { search: { available: true } } }],
+    routing: { schema: 'agentbridge.skill-routing.v1', kind: 'ordinary', preload: args },
+  };
+  const baseCatalog = h.extraTool;
+  h.extraTool = async (name, input) => name === 'agentbridge_skill_get'
+    ? Promise.reject(new Error('transient central error'))
+    : baseCatalog(name, input);
+  h.resolveReply = () => [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '模型自由发挥' }] }];
+  assert.equal(await h.fire(), true);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].replyToId, '17');
+  assert.match(h.sends[0].text, /本轮助手加载或必需资料未能核实/);
+  assert.doesNotMatch(h.sends[0].text, /模型自由发挥/);
+});
+
+test('alternating preloaded skills and ordinary/direct DMs in a long session deliver each reply once to its exact message', async t => {
+  const h = fixture(t);
+  const turns = [
+    { id: '101', text: '只列已办标题', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct', context: 'OA直查' }, reply: '已办1' },
+    { id: '102', text: '合成日志原文', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct',
+      log_request: { source_id: 'sample', start_date: '2026-10-01', end_date_exclusive: '2026-10-02', owner_id: '7' }, context: '日志' }, reply: '原文1' },
+    { id: '103', text: '请原样复制：联调已完成', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'ordinary', context: '普通' }, reply: '联调已完成' },
+    { id: '104', text: '核对未配置日志库', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct', context: '核对来源' }, reply: '未配置来源，已停止' },
+    { id: '105', text: '再次查日志', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct',
+      log_request: { source_id: 'sample', start_date: '2026-10-01', end_date_exclusive: '2026-10-02', owner_id: '7' }, context: '日志' }, reply: '原文2' },
+    { id: '106', text: '列出待办标题', routing: { schema: 'agentbridge.skill-routing.v1', kind: 'direct', context: '待办' }, reply: '待办列表' },
+  ];
+  for (let i = 0; i < 18; i++) {
+    const spec = turns[i % turns.length];
+    const mid = String(200 + i);
+    const runId = 'long-run-' + i;
+    const text = spec.text + ' #' + i;
+    h.catalog = { items: [], routing: spec.routing };
+    h.extraTool = async (name, args) => name === 'agentbridge_skill_catalog' && args.selection_request === text ? h.catalog : undefined;
+    h.receive(mid, text);
+    h.event = { ...h.event, runId: 'disp-' + i, ctx: { ...h.event.ctx, MessageSid: mid, BodyForCommands: text, RawBody: text } };
+    h.contextRead = { ...h.context(), runId };
+    h.resolveReply = () => [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: spec.reply + ' #' + i }] }];
+    assert.equal(await h.hooks.reply_dispatch(h.event, { abortSignal: h.signal }), undefined, 'dispatch ' + i);
+    await businessSkillContext(h.router.resolveToolContext(), text, { router: h.router, context: h.contextRead });
+    assert.ok(h.reference.bindRead(h.contextRead, text), 'bind ' + i);
+    assert.equal(await h.end(), true, 'end ' + i);
+    releaseSkillRun(h.router, h.contextRead);
+  }
+  assert.equal(h.sends.length, 18);
+  for (let i = 0; i < 18; i++) {
+    assert.equal(h.sends[i].replyToId, String(200 + i));
+    assert.match(h.sends[i].text, new RegExp('#' + i + '$'));
+  }
 });

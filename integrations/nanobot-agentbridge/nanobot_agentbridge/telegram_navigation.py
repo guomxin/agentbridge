@@ -112,11 +112,25 @@ class TelegramNavigation:
         pilot = self.pilot
 
         def send(text, *, target=None, formatted=None, native_source=None):
-            active, proof = pilot._binding(chat)
+            from .telegram_errors import TelegramUnavailable
+            try:
+                active, proof = pilot._binding(chat)
+            except TelegramUnavailable:
+                pilot._state(chat, message, "binding_unavailable")
+                if hasattr(pilot, "_trace"):
+                    pilot._trace(chat, message, failure_stage="binding", failure_category="transport",
+                                 terminal_state="binding_unavailable", delivery_state="not_sent",
+                                 recovery_allowed="pre_admission_retry")
+                return
             if active != binding or proof != digest:
                 pilot._state(chat, message, "binding_changed")
+                if hasattr(pilot, "_trace"):
+                    pilot._trace(chat, message, failure_stage="binding", failure_category="binding_or_permission",
+                                 terminal_state="binding_changed", delivery_state="not_sent", recovery_allowed="none")
                 return
             pilot._state(chat, message, "sending")
+            if hasattr(pilot, "_trace"):
+                pilot._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
             params = formatted or {}
             key = "interaction:" + str((native_source or {}).get("interactionId"))
             claim_row = False
@@ -145,8 +159,19 @@ class TelegramNavigation:
                 self.remember(chat, receipt, digest, target)
                 pilot.db.execute("UPDATE messages SET state=?, receipt=? WHERE bot=? AND chat=? AND message=?",
                                  ("delivered" if receipt else "delivery_unknown", receipt, pilot.bot_id, chat, message))
+            if hasattr(pilot, "_trace"):
+                if receipt:
+                    pilot._trace(chat, message, task_id=(target or {}).get("id") if (target or {}).get("kind") == "task" else None,
+                                 last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
+                                 delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
+                else:
+                    pilot._trace(chat, message, task_id=(target or {}).get("id") if (target or {}).get("kind") == "task" else None,
+                                 failure_stage="delivery_sending", failure_category="delivery_unknown",
+                                 terminal_state="delivery_unknown", delivery_state="delivery_unknown", recovery_allowed="none")
 
         if work_log:
+            if hasattr(pilot, "_trace"):
+                pilot._trace(chat, message, last_confirmed_stage="work_log_recovery")
             try:
                 result = pilot.gateway._request("telegram-task", {"binding": binding, "operation": "work_log",
                                                                    "text": work_log})
@@ -156,7 +181,8 @@ class TelegramNavigation:
             if state == "new":
                 return False
             if result.get("lookupOnly") is True and state == "waiting_user":
-                send("原工作日志填写卡仍在等待本人填写，本次没有新建或提交。")
+                task_target = {"kind": "task", "id": result["taskId"]} if result.get("taskId") else None
+                send("原工作日志填写卡仍在等待本人填写，本次没有新建或提交。", target=task_target)
                 return True
             original = result.get("interaction")
             if original and state == "waiting_user" and original.get("type") == "business_input":

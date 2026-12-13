@@ -56,7 +56,7 @@ def _discovery_error(code: str, message: str, **extra: Any) -> dict[str, Any]:
             "error": {"code": code, "message": message}, **extra}
 
 
-def _summary_entry(kind: str, entry: dict[str, Any]) -> dict[str, Any]:
+def _summary_entry(kind: str, entry: dict[str, Any], *, common: dict[str, Any] | None = None) -> dict[str, Any]:
     fields = ("name", "version", "system", "effect", "planningRoles",
               "mayRequireTrustedInteraction", "resultProjection", "requiredBoundInputs",
               "maximumInputItems", "maximumOutputChars", "haltsOnEmpty", "haltsOnIncomplete",
@@ -65,6 +65,19 @@ def _summary_entry(kind: str, entry: dict[str, Any]) -> dict[str, Any]:
     description = str(entry.get("description") or "")
     summary["description"] = description[:160]
     summary["descriptionComplete"] = len(description) <= 160
+    if common is not None:
+        probe = {
+            **common,
+            "view": "detail",
+            "kind": kind,
+            "name": entry["name"],
+            "section": "all",
+            "contractRevision": "sha256:" + "0" * 64,
+            "completeSections": list(_DETAIL_SECTIONS),
+            "contract": entry,
+        }
+        if planning_catalog_response_chars(probe) > PLANNING_DISCOVERY_MAX_CHARS:
+            summary["requiresSectionedDetail"] = True
     return summary
 
 
@@ -161,7 +174,7 @@ def discover_planning_catalog(
               "instructions": "摘要不含完整参数。选定名称后用 view=detail、kind、name 读取合同；大合同按 input/output/planning 分节，expected_revision 使用 catalogRevision。按 nextCursor 保持相同 system/kind 续取目录。system 仅筛选能力，通用转换仍保留。"}
     for index in range(start, len(entries)):
         entry_kind, entry = entries[index]
-        result["entries"].append(_summary_entry(entry_kind, entry))
+        result["entries"].append(_summary_entry(entry_kind, entry, common=common))
         result.update(returnedCount=len(result["entries"]), hasMore=index + 1 < len(entries),
                       nextCursor=_summary_cursor(revision=revision, system=system, kind=kind, after=keys[index])
                       if index + 1 < len(entries) else None)

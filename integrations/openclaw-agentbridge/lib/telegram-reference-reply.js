@@ -3,8 +3,8 @@ import { compactCompletedEntries, openProjectionLocalStore } from './timeline-st
 import { checkedReceipt, sendFailure, singleAttemptConfig } from './workspace-query-delivery.js';
 import { canonicalTelegramAccount, sameTelegramAccount, telegramBotRouteRef } from './telegram-identity.js';
 import { hostContextMeta, HOST_CONTEXT_META_KEY } from './host-contract.js';
-import { finalReadText, readDeliveryInstruction, unavailableRead } from './telegram-skill-reply.js';
-import { exactCatalog, selectionRequest, readyPrivateRead, originalWorkLogDraft } from './business-skills.js';
+import { directDmDeliveryInstruction, finalReadText, messageToolAttempted, readDeliveryInstruction, unavailableRead } from './telegram-skill-reply.js';
+import { exactCatalog, selectionRequest, originalWorkLogDraft, unverifiedScopedReadStop, privateDmDeliveryPlan, skillBindingOutcomeForRun } from './business-skills.js';
 import { publicTimelineText } from './timeline-projection.js';
 import { pendingDispatch, pendingMessage, pendingReply, plainDispatch, plainMessage } from './telegram-pending.js';
 import { unavailable as workLogUnavailable, workLogMessage, workLogReply } from './telegram-work-log.js';
@@ -19,12 +19,75 @@ const handled = Object.freeze({ handled: true, reason: 'agentbridge.read-only-re
 // private Telegram message and sends its checked public summary or skill denial. The SDK
 // gets no reply payload, so its normal dispatcher cannot send it a second time.
 export class TelegramReferenceReply {
-  constructor({ api, router, coordinator, reference, sharedState, store, loadSessionSdk, now = Date.now }) {
+  constructor({ api, router, coordinator, reference, sharedState, store, diagnosticsStore, loadSessionSdk, now = Date.now }) {
     this.api = api; this.router = router; this.coordinator = coordinator; this.reference = reference; this.now = now;
     this.store = store === undefined ? openProjectionLocalStore(api, 'telegram-reference-replies-v1') : store;
+    this.diagnosticsStore = diagnosticsStore === undefined
+      ? (store === undefined ? openProjectionLocalStore(api, 'telegram-turn-diagnostics-v1') : null)
+      : diagnosticsStore;
     this.readTurns = sharedState.telegramReadTurns ||= new Map();
     this.loadSessionSdk = loadSessionSdk || (() => import('openclaw/plugin-sdk/session-store-runtime'));
     this.sources = sharedState.telegramReferenceSources ||= new Map();
+  }
+  diagnosticKey(source) { return 'diag:' + hash(JSON.stringify([source.sessionKey, source.botRouteRef, source.sourceId])); }
+  recordDiagnostic(source, fields) {
+    if (!this.diagnosticsStore || !source) return;
+    try {
+      const key = this.diagnosticKey(source);
+      const now = this.now();
+      this.diagnosticsStore.update(key, prev => {
+        const lastConfirmedStage = fields.lastConfirmedStage ?? prev?.lastConfirmedStage ?? 'intake';
+        const failureStage = Object.hasOwn(fields, 'failureStage') ? fields.failureStage : (prev?.failureStage ?? null);
+        const terminalState = fields.terminalState ?? prev?.terminalState ?? 'active';
+        const deliveryState = fields.deliveryState ?? prev?.deliveryState ?? 'pending';
+        const deliveryReceipt = Object.hasOwn(fields, 'deliveryReceipt') ? fields.deliveryReceipt : (prev?.deliveryReceipt ?? null);
+        const runId = fields.runId ?? prev?.runId ?? null;
+        const taskId = fields.taskId ?? prev?.taskId ?? null;
+        const lifecycleState = deliveryState === 'sent' && positive(deliveryReceipt)
+          ? 'confirmed'
+          : deliveryState === 'delivery_unknown'
+            ? 'delivery_unknown'
+            : deliveryState === 'sending' || lastConfirmedStage === 'delivery_sending'
+              ? 'sent'
+              : deliveryState === 'suppressed_native_card'
+                ? 'confirmed'
+                : deliveryState === 'suppressed_external_attempt'
+                  ? 'sent'
+                  : lastConfirmedStage === 'agent_end' && terminalState === 'completed'
+                    ? 'answer_generated'
+                    : taskId
+                      ? 'tool_executed'
+                      : !runId
+                        ? 'unadmitted'
+                        : terminalState === 'error'
+                          ? 'failed'
+                          : 'admitted';
+        return {
+          schema: 'agentbridge.openclaw-dm-diagnostic.v1',
+          sourceIdSha256: hash(String(source.sourceId)),
+          sessionKeySha256: hash(String(source.sessionKey)),
+          botRouteRef: source.botRouteRef,
+          runId,
+          taskId,
+          deliveryOwner: fields.deliveryOwner ?? prev?.deliveryOwner ?? null,
+          lifecycleState,
+          lastConfirmedStage,
+          failureStage,
+          failureCategory: Object.hasOwn(fields, 'failureCategory') ? fields.failureCategory : (prev?.failureCategory ?? null),
+          terminalState,
+          deliveryState,
+          deliveryReceipt,
+          recoveryAllowed: fields.recoveryAllowed ?? prev?.recoveryAllowed ?? 'none',
+          updatedAt: now,
+          ...(fields.completedAt ? { completedAt: fields.completedAt } : prev?.completedAt ? { completedAt: prev.completedAt } : {}),
+        };
+      });
+    } catch { /* Diagnostics never alter delivery or replay decisions. */ }
+  }
+  diagnostic(sessionKey, sourceId) {
+    const source = this.sources.get(this.sourceKey(sessionKey, sourceId));
+    if (!source || !this.diagnosticsStore) return null;
+    return this.diagnosticsStore.lookup(this.diagnosticKey(source)) ?? null;
   }
   scope(sessionKey) {
     const to = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/.exec(sessionKey || '')?.[1];
@@ -136,9 +199,11 @@ export class TelegramReferenceReply {
         senderId: input.SenderId, channelContext: input.ChannelContext };
       if (privateRead && !source.workLog && this.validTurn(source, original, text) && this.reference.turn(sessionKey) === source.turn) {
         const key = this.receiptKey(source);
-        if (this.store?.lookup(key)?.kind === 'telegram-skill-read-v1' ||
-            this.readTurns.get(sessionKey)?.source === source && this.readTurns.get(sessionKey).runId)
-          return {handled:true, queuedFinal:false, counts:{tool:0,block:0,final:0}};
+        const existingReceipt = this.store?.lookup(key);
+        if (existingReceipt || this.readTurns.get(sessionKey)?.source === source && this.readTurns.get(sessionKey).runId) {
+          const confirmed = Boolean(existingReceipt?.state === 'sent' && positive(existingReceipt.receipt));
+          return {handled:true, queuedFinal:confirmed, counts:{tool:0,block:0,final:confirmed?1:0}};
+        }
         // Let the host run its own authorized resolver exactly once. Starting
         // a second resolver here queues a follow-up behind this same turn.
         this.readTurns.set(sessionKey, {source, original});
@@ -174,30 +239,200 @@ export class TelegramReferenceReply {
     if (!turn || !runId || !context.sessionId || !text || !this.store || turn.runId && turn.runId !== runId ||
         !this.validTurn(turn.source, turn.original, text) || this.reference.turn(sessionKey) !== turn.source.turn ||
         this.coordinator.skillTrialForSession(sessionKey) || this.reference.blocked(turn.original)) return;
-    const preloaded = !turn.source.workLog && readyPrivateRead(this.router, context, this.reference.identity(sessionKey), text);
-    // A work-log projection is only available after the authenticated plan
-    // completes. Remember its source, without admitting ordinary model text.
-    Object.assign(turn, {runId, sessionId:context.sessionId, projectionOnly:!preloaded});
-    return preloaded ? readDeliveryInstruction : undefined;
+    const baseState = {
+      runId,
+      sessionId: context.sessionId,
+      blockedMessageCallIds: turn.blockedMessageCallIds instanceof Set ? turn.blockedMessageCallIds : new Set(),
+      messageAttempted: Boolean(turn.messageAttempted),
+      messageSent: Boolean(turn.messageSent),
+      externalReceipt: turn.externalReceipt ?? null,
+      nativeArtifactDelivered: Boolean(turn.nativeArtifactDelivered),
+      taskId: turn.taskId ?? null,
+    };
+    if (turn.source.workLog) {
+      Object.assign(turn, baseState, { owner: 'work_log_projection', projectionOnly: true });
+      this.recordDiagnostic(turn.source, { runId, deliveryOwner: 'work_log_projection', lastConfirmedStage: 'bound' });
+      return undefined;
+    }
+    const plan = privateDmDeliveryPlan(this.router, context, this.reference.identity(sessionKey), text);
+    if (plan?.owner === 'host_preload_read') {
+      Object.assign(turn, baseState, { owner: 'host_preload_read', projectionOnly: false });
+      this.recordDiagnostic(turn.source, { runId, deliveryOwner: 'host_preload_read', lastConfirmedStage: 'bound' });
+      return readDeliveryInstruction;
+    }
+    if (plan?.owner === 'host_preload_stop') {
+      Object.assign(turn, baseState, { owner: 'host_preload_stop', stopText: plan.stopText, projectionOnly: false });
+      this.recordDiagnostic(turn.source, { runId, deliveryOwner: 'host_preload_stop', lastConfirmedStage: 'preload_stop' });
+      return readDeliveryInstruction;
+    }
+    if (plan?.owner === 'host_direct_dm') {
+      Object.assign(turn, baseState, { owner: 'host_direct_dm', routeKind: plan.routeKind, projectionOnly: false });
+      this.recordDiagnostic(turn.source, { runId, deliveryOwner: 'host_direct_dm', lastConfirmedStage: 'bound' });
+      return directDmDeliveryInstruction;
+    }
+    // Unverified/fallback route: keep only authenticated work-log projections, never arbitrary model text.
+    Object.assign(turn, baseState, { owner: 'work_log_projection', projectionOnly: true });
+    this.recordDiagnostic(turn.source, { runId, deliveryOwner: 'work_log_projection', lastConfirmedStage: 'bound' });
+    return undefined;
+  }
+  guardMessageTool(context, toolName, toolCallId = null) {
+    if (!['message', 'openclawmessage'].includes(toolName)) return null;
+    const sessionKey = context?.sessionKey;
+    const turn = sessionKey && this.readTurns.get(sessionKey);
+    if (!turn?.runId || (context.runId && turn.runId !== context.runId)) return null;
+    if (['host_preload_read', 'host_preload_stop', 'host_direct_dm'].includes(turn.owner)) {
+      if (typeof toolCallId === 'string' && toolCallId) turn.blockedMessageCallIds?.add(toolCallId);
+      return {
+        block: true,
+        blockReason: '当前私聊由宿主核对原私聊并投递本轮最终正文，不得调用 message 工具。请直接输出普通最终正文。',
+      };
+    }
+    turn.messageAttempted = true;
+    return null;
+  }
+  noteExternalMessage(sessionKey, { runId = null, replyToId = null, sent = false, receipt = null } = {}) {
+    const turn = sessionKey && this.readTurns.get(sessionKey);
+    if (!turn) return;
+    if (runId && turn.runId && runId !== turn.runId) return;
+    if (replyToId != null && String(replyToId) !== String(turn.source.sourceId)) return;
+    if (sent) {
+      if (positive(receipt) && this.store?.entries().some(row =>
+          row.value?.botRouteRef === turn.source.botRouteRef && row.value?.receipt === Number(receipt) &&
+          String(row.value?.sourceId) !== String(turn.source.sourceId))) {
+        return; // Late receipt belonging to a previously recorded turn.
+      }
+      if (turn.runId && !runId && replyToId == null && !turn.messageAttempted &&
+          ['host_preload_read', 'host_preload_stop', 'host_direct_dm'].includes(turn.owner)) {
+        return; // Unattributed late send receipt with no send attempt in this turn.
+      }
+      turn.messageAttempted = true;
+      turn.messageSent = true;
+      if (positive(receipt)) turn.externalReceipt = Number(receipt);
+      return;
+    }
+    turn.messageAttempted = true;
+  }
+  noteNativeDelivery(sessionKey, { taskId = null } = {}) {
+    const turn = sessionKey && this.readTurns.get(sessionKey);
+    if (!turn) return;
+    turn.nativeArtifactDelivered = true;
+    if (typeof taskId === 'string' && taskId) turn.taskId = taskId;
   }
   async finishRead(event, context) {
     const {sessionKey, runId} = context;
     const turn = this.readTurns.get(sessionKey);
     if (!turn?.runId || turn.runId !== runId || event.runId && event.runId !== runId) return;
     this.readTurns.delete(sessionKey);
+    // Capture synchronous run-scoped bindings before plugin.js calls releaseSkillRun.
+    const identity = this.reference.identity(sessionKey);
+    const draft = originalWorkLogDraft(this.router, sessionKey, runId);
+    const skillInfo = skillBindingOutcomeForRun(this.router, context, identity);
+    const taskId = turn.taskId || this.coordinator.activeOriginTaskForSession(sessionKey) || null;
     const text = this.coordinator.currentUserMessageForSession(sessionKey);
     const current = () => text && this.reference.turn(sessionKey) === turn.source.turn &&
       !this.coordinator.skillTrialForSession(sessionKey) && !this.reference.blocked(turn.original) &&
       this.validTurn(turn.source, turn.original, text);
-    if (!current() || turn.sessionId && context.sessionId && turn.sessionId !== context.sessionId) return;
-    const answer = turn.projectionOnly ? originalWorkLogDraft(this.router, sessionKey, runId) : finalReadText(event);
-    if (turn.projectionOnly && (!answer || event.success !== true || event.error)) return;
+    if (!current() || turn.sessionId && context.sessionId && turn.sessionId !== context.sessionId) {
+      this.recordDiagnostic(turn.source, {
+        runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+        failureStage: 'scope_recheck', failureCategory: 'binding_or_permission',
+        terminalState: event.success === true ? 'completed' : 'error',
+        deliveryState: 'suppressed_scope_changed', recoveryAllowed: 'none', completedAt: this.now(),
+      });
+      return;
+    }
+    if (turn.messageAttempted || turn.messageSent || messageToolAttempted(event, turn.blockedMessageCallIds)) {
+      this.recordDiagnostic(turn.source, {
+        runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+        failureStage: turn.messageSent ? null : 'external_message_attempt',
+        failureCategory: turn.messageSent ? null : 'delivery_unknown',
+        terminalState: event.success === true ? 'completed' : 'error',
+        deliveryState: turn.messageSent ? 'sent_external' : 'suppressed_message_attempt',
+        deliveryReceipt: turn.externalReceipt ?? null,
+        recoveryAllowed: 'none', completedAt: this.now(),
+      });
+      return;
+    }
+    let answer = null;
+    let deliveryKind = 'telegram-skill-read-v1';
+    if (draft) {
+      if (event.success !== true || event.error) {
+        this.recordDiagnostic(turn.source, {
+          runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+          failureStage: 'model', failureCategory: 'model_provider',
+          terminalState: 'error', deliveryState: 'not_sent', recoveryAllowed: 'reconcile_only', completedAt: this.now(),
+        });
+        return;
+      }
+      answer = draft;
+    } else if (turn.owner === 'host_preload_stop') {
+      answer = turn.stopText;
+      deliveryKind = 'telegram-preload-stop-v1';
+    } else if (turn.owner === 'work_log_projection' || turn.projectionOnly) {
+      this.recordDiagnostic(turn.source, {
+        runId, taskId, deliveryOwner: turn.owner || 'work_log_projection', lastConfirmedStage: 'agent_end',
+        terminalState: event.success === true ? 'completed' : 'error',
+        deliveryState: turn.nativeArtifactDelivered ? 'suppressed_native_card' : 'not_sent',
+        recoveryAllowed: 'none', completedAt: this.now(),
+      });
+      return;
+    } else if (turn.owner === 'host_preload_read') {
+      if (turn.nativeArtifactDelivered) {
+        this.recordDiagnostic(turn.source, {
+          runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+          terminalState: event.success === true ? 'completed' : 'error',
+          deliveryState: 'suppressed_native_card', recoveryAllowed: 'none', completedAt: this.now(),
+        });
+        return;
+      }
+      answer = unverifiedScopedReadStop(this.router, context, identity) || finalReadText(event) || unavailableRead;
+    } else if (turn.owner === 'host_direct_dm') {
+      deliveryKind = 'telegram-direct-dm-v1';
+      if (skillInfo.isWorkLog || skillInfo.hasNonReadEffect || skillInfo.pendingOrUnknown || skillInfo.writeRejected) {
+        this.recordDiagnostic(turn.source, {
+          runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+          terminalState: event.success === true ? 'completed' : 'error',
+          deliveryState: 'suppressed_governed_skill', recoveryAllowed: 'none', completedAt: this.now(),
+        });
+        return;
+      }
+      if (turn.nativeArtifactDelivered) {
+        this.recordDiagnostic(turn.source, {
+          runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+          terminalState: event.success === true ? 'completed' : 'error',
+          deliveryState: 'suppressed_native_card', recoveryAllowed: 'none', completedAt: this.now(),
+        });
+        return;
+      }
+      if (event.success !== true || event.error) {
+        this.recordDiagnostic(turn.source, {
+          runId, taskId, deliveryOwner: turn.owner, lastConfirmedStage: 'agent_end',
+          failureStage: 'model', failureCategory: 'model_provider',
+          terminalState: 'error', deliveryState: 'not_sent', recoveryAllowed: 'reconcile_only', completedAt: this.now(),
+        });
+        return;
+      }
+      answer = finalReadText(event) || unavailableRead;
+    } else {
+      return;
+    }
+    const answerProduced = answer !== unavailableRead;
     await this.reply({cleanedBody:text}, {...turn.original,
-      privateFinal:{text:answer || unavailableRead, current, sessionId:turn.sessionId}});
+      privateFinal:{text:answer, current, sessionId:turn.sessionId, kind:deliveryKind, taskId}});
     const saved = this.store.lookup(this.receiptKey(turn.source));
     const confirmed = saved?.state === 'sent' && positive(saved.receipt);
-    this.api.logger.info?.('AgentBridge private read mode=message_tool_only final=' +
-      (answer ? 'text' : 'unconfirmed') + ' delivery=' + (confirmed ? 'confirmed' : 'unknown'));
+    this.recordDiagnostic(turn.source, {
+      runId, taskId, deliveryOwner: turn.owner,
+      lastConfirmedStage: confirmed ? 'delivery_confirmed' : 'delivery_sending',
+      failureStage: confirmed ? null : 'delivery_sending',
+      failureCategory: confirmed ? null : 'delivery_unknown',
+      terminalState: event.success === true ? 'completed' : 'error',
+      deliveryState: confirmed ? 'sent' : (saved?.state || 'delivery_unknown'),
+      deliveryReceipt: confirmed ? saved.receipt : null,
+      recoveryAllowed: 'none', completedAt: this.now(),
+    });
+    this.api.logger.info?.('AgentBridge private read mode=message_tool_only owner=' + turn.owner + ' final=' +
+      (answerProduced ? 'text' : 'unconfirmed') + ' delivery=' + (confirmed ? 'confirmed' : 'unknown'));
     return confirmed;
   }
   receiptKey(source) { return 'reply:' + hash(JSON.stringify([source.sessionKey, source.botRouteRef, source.sourceId])); }
@@ -297,7 +532,10 @@ export class TelegramReferenceReply {
         record.kind = 'telegram-work-log-recovery-v1';
         record.taskId = workLog.taskId ?? null;
       }
-      if (read) record.kind = 'telegram-skill-read-v1';
+      if (read) {
+        record.kind = read.kind || 'telegram-skill-read-v1';
+        if (read.taskId) record.taskId = read.taskId;
+      }
       if (pending) {
         this.store.update(key, value => {
           if (value?.state !== 'reading' || value.identityRef !== source.identityRef) throw Error('PENDING_QUERY_OWNER_CHANGED');
@@ -366,6 +604,12 @@ export class TelegramReferenceReply {
         await this.project(key, value);
       }
       compactCompletedEntries(this.store, completed, { now: this.now() });
+      if (this.diagnosticsStore) {
+        const diagCompleted = this.diagnosticsStore.entries()
+          .filter(row => row.value?.completedAt)
+          .map(row => ({ key: row.key, order: row.value.completedAt, completedAt: row.value.completedAt }));
+        compactCompletedEntries(this.diagnosticsStore, diagCompleted, { now: this.now() });
+      }
     } catch { this.api.logger.debug?.('AgentBridge reference projection retained for recovery'); }
   }
 }

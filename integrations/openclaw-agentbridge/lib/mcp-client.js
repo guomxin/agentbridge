@@ -14,6 +14,7 @@ export class McpCallError extends Error {
       transportCode = null,
       retryable = false,
       attempts = 1,
+      capacityScope = null,
     } = {},
   ) {
     super(message, cause ? { cause } : undefined);
@@ -22,7 +23,55 @@ export class McpCallError extends Error {
     this.transportCode = transportCode;
     this.retryable = retryable;
     this.attempts = attempts;
+    if (capacityScope === "subject" || capacityScope === "global") {
+      this.capacityScope = capacityScope;
+    }
   }
+}
+
+const PLAN_CATALOG_MAX_CONCURRENT = 2;
+
+function createBoundedGate(limit) {
+  let active = 0;
+  const waiters = [];
+  const release = () => {
+    while (waiters.length > 0) {
+      const next = waiters.shift();
+      next.cleanup?.();
+      next.resolve();
+      return;
+    }
+    active = Math.max(0, active - 1);
+  };
+  return {
+    async run(signal, fn) {
+      if (signal?.aborted) {
+        throw new McpCallError("MCP_TIMEOUT", "AgentBridge MCP request timed out", { cause: signal.reason });
+      }
+      if (active < limit) {
+        active += 1;
+      } else {
+        await new Promise((resolve, reject) => {
+          const entry = { resolve, reject, cleanup: null };
+          if (signal) {
+            const onAbort = () => {
+              const idx = waiters.indexOf(entry);
+              if (idx >= 0) waiters.splice(idx, 1);
+              reject(new McpCallError("MCP_TIMEOUT", "AgentBridge MCP request timed out", { cause: signal.reason }));
+            };
+            entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          waiters.push(entry);
+        });
+      }
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    },
+  };
 }
 
 export function createAgentBridgeMcpClient({
@@ -43,30 +92,49 @@ export function createAgentBridgeMcpClient({
   if (!connection || typeof fetchImpl !== "function") {
     return null;
   }
+  const planCatalogGate = createBoundedGate(PLAN_CATALOG_MAX_CONCURRENT);
 
   return Object.freeze({
     async listTools({ signal } = {}) {
       const result = await request("tools/list", {}, { signal });
       return Array.isArray(result?.tools) ? result.tools : [];
     },
-    async callToolResult(name, arguments_, { signal, meta, retry } = {}) {
+    async callToolResult(name, arguments_, { signal, meta, retry, beforeSend } = {}) {
       return request(
         "tools/call",
         toolCallParams(name, arguments_, meta),
-        { signal, retry },
+        { signal, retry, beforeSend },
       );
     },
-    async callTool(name, arguments_, { signal, meta, retry } = {}) {
+    async callTool(name, arguments_, { signal, meta, retry, beforeSend } = {}) {
       const result = await request(
         "tools/call",
         toolCallParams(name, arguments_, meta),
-        { signal, retry },
+        { signal, retry, beforeSend },
       );
       return extractToolPayload(result);
     },
   });
 
-  async function request(method, params, { signal, retry } = {}) {
+  async function request(method, params, { signal, retry, beforeSend } = {}) {
+    const isPlanCatalog = method === "tools/call" && params.name === "agentbridge_task_plan_catalog";
+    if (isPlanCatalog) {
+      return planCatalogGate.run(signal, async () => {
+        if (typeof beforeSend === "function") {
+          const veto = await beforeSend();
+          if (veto !== undefined) return veto;
+        }
+        return requestUngated(method, params, { signal, retry });
+      });
+    }
+    if (typeof beforeSend === "function") {
+      const veto = await beforeSend();
+      if (veto !== undefined) return veto;
+    }
+    return requestUngated(method, params, { signal, retry });
+  }
+
+  async function requestUngated(method, params, { signal, retry } = {}) {
     const startedAt = performance.now();
     let outcome = "completed";
     const catalog = retry === undefined && (method === "tools/list" || method === "tools/call" &&
@@ -170,9 +238,19 @@ export function createAgentBridgeMcpClient({
       );
     }
     if (!response.ok) {
+      let capacityScope = null;
+      if (response.status === 429) {
+        try {
+          const parsed = JSON.parse(await response.text());
+          if (parsed?.scope === "subject" || parsed?.scope === "global") {
+            capacityScope = parsed.scope;
+          }
+        } catch { /* Never fail on non-JSON 429 bodies. */ }
+      }
       throw new McpCallError(`MCP_HTTP_${response.status}`, undefined, {
         transportCode: `HTTP_${response.status}`,
         retryable: [502, 503, 504].includes(response.status),
+        capacityScope,
       });
     }
     let rawResponse;

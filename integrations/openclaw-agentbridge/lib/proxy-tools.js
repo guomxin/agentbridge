@@ -3,7 +3,7 @@ import {
   AGENTBRIDGE_USER_TURN_SOURCE_TOOLS,
 } from "./tool-catalog.js";
 import { extractToolPayload } from "./mcp-client.js";
-import { skillBindingMeta, reserveSkillLoad, draftSampleGuard, workspaceSkillTrialGuard, boundSkillToolGuard, captureWorkLogDraft } from "./business-skills.js";
+import { skillBindingMeta, reserveSkillLoad, draftSampleGuard, workspaceSkillTrialGuard, boundSkillToolGuard, captureWorkLogDraft, noteScopedReadAttempt } from "./business-skills.js";
 import { staticToolScope } from "./tool-scopes.js";
 import { skillRunMeta } from "./skill-preload.js";
 import { skillEvaluationOriginMeta } from "./skill-evaluation-origin.js";
@@ -322,7 +322,12 @@ function createProxyTool({
           message: "当前工具缺少精确的身份、会话和独立回合关联，不能复用其他调用的上下文。" } });
       }
       const scopeBlocked = boundSkillToolGuard(identityRouter, skillContext, identity, descriptor.name, normalizedParams, {proxy:true});
-      if (scopeBlocked) return jsonToolResult(scopeBlocked);
+      if (scopeBlocked) {
+        if (descriptor.name === "database_execute" || descriptor.name === "oa_workflow_pending_list") {
+          noteScopedReadAttempt(identityRouter, skillContext, identity, descriptor.name, { rejected: true });
+        }
+        return jsonToolResult(scopeBlocked);
+      }
       const sampleBlocked = draftSampleGuard(identityRouter, skillContext, identity, descriptor.name, normalizedParams);
       if (sampleBlocked) return jsonToolResult(sampleBlocked);
       if (descriptor.name === "agentbridge_skill_get") {
@@ -473,6 +478,16 @@ function createProxyTool({
           callParams,
           {
             signal,
+            ...(descriptor.name === "agentbridge_task_plan_catalog"
+              ? {
+                  beforeSend: () => {
+                    const lateBlocked = boundSkillToolGuard(
+                      identityRouter, skillContext, identity, descriptor.name, callParams, { proxy: true },
+                    );
+                    return lateBlocked ? { __agentbridgeBlocked: lateBlocked } : undefined;
+                  },
+                }
+              : {}),
             meta: {
               ...hostContextMeta(),
               ...skillEvaluationOriginMeta(identityRouter, skillContext, identity, descriptor.name, callParams),
@@ -499,6 +514,9 @@ function createProxyTool({
             ...(retry ? { retry } : {}),
           },
         );
+        if (result?.__agentbridgeBlocked) {
+          return jsonToolResult(result.__agentbridgeBlocked);
+        }
       } catch (error) {
         if (skillLoad) {
           const stale = skillLoad.check();
@@ -529,6 +547,13 @@ function createProxyTool({
       }
       if (descriptor.name === "agentbridge_task_plan_prepare" || descriptor.name === "agentbridge_task_plan_get") {
         captureWorkLogDraft(identityRouter, skillContext, identity, taskId, result);
+      }
+      if (descriptor.name === "database_execute" || descriptor.name === "oa_workflow_pending_list") {
+        noteScopedReadAttempt(identityRouter, skillContext, identity, descriptor.name, {
+          rejected: Boolean(result?.isError),
+          taskId,
+          payload: extractToolPayload(result),
+        });
       }
       if (trial) skillTrialResultHandler?.(context.sessionKey, trial, normalizedParams, extractToolPayload(result));
       if (["agentbridge_task_cancel", "agentbridge_task_plan_cancel"].includes(descriptor.name)) {

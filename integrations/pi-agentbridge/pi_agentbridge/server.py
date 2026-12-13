@@ -34,6 +34,12 @@ PAIRED_DELIVERY_ACTIONS = {"telegram-notifications", "telegram-notification-rece
 DELIVERY_ACTIONS = PAIRED_DELIVERY_ACTIONS | {"telegram-task", "telegram-timeline", "artifact-reissue"}
 
 
+class PreAdmissionUnavailable(HTTPException):
+    def __init__(self, stage: str):
+        super().__init__(503)
+        self.stage = stage
+
+
 def text_field(value, maximum):
     if not isinstance(value, str) or not value.strip() or len(value) > maximum:
         raise ValueError("Missing or invalid field")
@@ -140,14 +146,14 @@ class Host:
             yield central.session, central.meta, central.level
 
     @asynccontextmanager
-    async def bound_session(self, record, *, catalog=True):
+    async def bound_session(self, record, *, catalog=True, on_trace=None):
         web = self.telegram.web if record["endpoint_key"].startswith("telegram:") else record
         key = binding_key(web)
         async with AsyncExitStack() as stack:
             try:
                 if catalog:
                     central = await stack.enter_async_context(connect(
-                        self.spec, record, bearer(record["tokenFile"]), catalog=True))
+                        self.spec, record, bearer(record["tokenFile"]), catalog=True, on_trace=on_trace))
                 else:
                     central = await stack.enter_async_context(
                         self.control_sessions.borrow(record, lane="bound"))
@@ -181,9 +187,15 @@ class Host:
     async def execute(self, record, run, history, emit, message, images, *, today=None, trial=None, request_key=None, documents=""):
         if today is None:
             today = log_count.beijing_day()
+        recorder = getattr(getattr(self, "ledger", None), "record_step", None)
+        def trace(stage, *, tool=None, task_id=None, reason=None):
+            if recorder is not None:
+                recorder(run, stage, tool=tool, task_id=task_id, reason=reason)
+
         if record["endpoint_key"].startswith("telegram:") and not await self.telegram.verified(binding_key(record)):
             raise PermissionError("Telegram pairing is no longer active")
-        async with self.bound_session(record) as central:
+        session_kwargs = {"on_trace": trace} if getattr(self.bound_session, "__func__", None) is Host.bound_session else {}
+        async with self.bound_session(record, **session_kwargs) as central:
             if record["endpoint_key"].startswith("telegram:"):
                 async def original_pair():
                     fresh = await self.telegram.current(central.session, central.meta)
@@ -235,7 +247,7 @@ class Host:
                 from nanobot_agentbridge.telegram_identity import verify_telegram_binding
                 from nanobot_agentbridge.skill_scope import SkillRun
                 central.task_context = TaskContext(central.session, self.worker_payload(record, run), central.meta,
-                    host_type="pi", verify_telegram=partial(verify_telegram_binding, host_type="pi"))
+                    host_type="pi", verify_telegram=partial(verify_telegram_binding, host_type="pi"), on_trace=trace)
                 central.workspace_oa = channel == "workspace"
                 central.skill = SkillRun(central.session, central.task_context.get)
                 central.handle_prepare = lambda tool, args, pin: self.coordinator.dispatch(central, record, run, tool, args, skill_pin=pin)
@@ -313,7 +325,7 @@ class Host:
             if skill_instructions:
                 instructions += "\n\n" + skill_instructions
             event = await self.invoke_model("chat", run=run, subject=record["user_subject"], history=history,
-                                            emit=emit, central=central, system=instructions,
+                                            emit=emit, trace=trace, central=central, system=instructions,
                                             message=model_message, images=images)
             if central.task_context:
                 await central.task_context.finish_confirmed_read()
@@ -458,21 +470,42 @@ class Host:
         request_key = text_field(body.get("requestKey"), 512)
         binding = json.dumps(key, ensure_ascii=False)
         if action == "accept":
+            record_admit = getattr(self.ledger, "record_admission_failure", None)
             if key[2].startswith("telegram:"):
                 from aiohttp import web
                 from nanobot_agentbridge.telegram_reception import validate
+                from nanobot_agentbridge.turn_transport import category as failure_category
                 from .channel_delivery import Delivery
                 try:
                     await validate(Delivery(self,record,action),record,request_key)
                 except web.HTTPException as exc:
+                    if record_admit:
+                        record_admit(request_key, key[1], stage="reception",
+                                     failure_category="binding_or_permission", recovery_allowed="none")
                     raise HTTPException(exc.status) from None
+                except Exception as exc:
+                    cat = failure_category(exc)
+                    if record_admit:
+                        record_admit(request_key, key[1], stage="reception", failure_category=cat)
+                    raise PreAdmissionUnavailable("reception") from None
             if not self.runtime.ready:
-                raise HTTPException(503)
+                if record_admit:
+                    record_admit(request_key, key[1], stage="admission_bind",
+                                 failure_category="admission_unavailable", recovery_allowed="pre_admission_retry")
+                raise PreAdmissionUnavailable("admission_bind")
             try:
                 async with self.bound_session(record, catalog=False):
                     pass
-            except Exception:
-                raise HTTPException(403) from None
+            except Exception as exc:
+                from nanobot_agentbridge.turn_transport import category as failure_category
+                cat = failure_category(exc)
+                denied = cat == "binding_or_permission"
+                if record_admit:
+                    record_admit(request_key, key[1], stage="admission_bind", failure_category=cat,
+                                 recovery_allowed="none" if denied else None)
+                if denied:
+                    raise HTTPException(403) from None
+                raise PreAdmissionUnavailable("admission_bind") from None
             message = text_field(body.get("message"), 100_000)
             trial = body.get("trial")
             if trial is not None:
@@ -515,6 +548,18 @@ class Host:
             if row["state"] == "completed" and self.coordinator and key[2].startswith("telegram:"):
                 from nanobot_agentbridge.telegram_pending_read import lookup_answer
                 flags.update(lookup_answer(self.user_directory(record), row["id"], key[1], row["answer"]))
+            diag_fn = getattr(self.ledger, "diagnostic", None)
+            diag = diag_fn(row["id"]) if callable(diag_fn) else None
+            if diag:
+                flags["diagnostic"] = {
+                    "taskId": diag["taskId"],
+                    "lifecycleState": diag.get("lifecycleState"),
+                    "lastConfirmedStage": diag["lastConfirmedStage"],
+                    "lastTool": diag["lastTool"],
+                    "failureStage": diag["failureStage"],
+                    "failureCategory": diag["failureCategory"],
+                    "recoveryAllowed": diag["recoveryAllowed"],
+                }
             return {"runId": row["id"], "state": row["state"], "answer": row["answer"], **flags}
         if row is None or row["id"] != body.get("runId"):
             raise HTTPException(403)
@@ -576,6 +621,16 @@ class Host:
             raise HTTPException(409) from None
         except (KeyError, TypeError, ValueError, UnicodeError):
             raise HTTPException(400) from None
+        except PreAdmissionUnavailable as exc:
+            return JSONResponse(
+                {
+                    "error": "admission_unavailable",
+                    "stage": exc.stage,
+                    "recoveryAllowed": "pre_admission_retry",
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
         except HTTPException:
             raise
         except Exception:

@@ -111,6 +111,17 @@ function originalRunKey(context, identity, router) {
 
 // Native delivery can follow agent_end. Keep only the exact original recipient's
 // completed private projection until dispatch, bounded independently of ongoing tools.
+function isWorkLogChannel(identity, sessionKey) {
+  return identity?.binding?.channel === "telegram" ||
+    /^agent:[^:]+:agentbridge-workspace:direct:/iu.test(String(sessionKey || "").trim());
+}
+function runGuardReceipts(router) {
+  const state = runState(router);
+  const receipts = state.runGuards ??= new Map();
+  const now = router.skillRunNow?.() ?? Date.now();
+  for (const [key, row] of receipts) if (row.at + RUN_STATE_TTL_MS < now) receipts.delete(key);
+  return receipts;
+}
 function draftReceipts(router) {
   const state = runState(router);
   const receipts = state.workLogDrafts ??= new Map();
@@ -119,7 +130,7 @@ function draftReceipts(router) {
   return receipts;
 }
 export function captureWorkLogDraft(router, context, identity, taskId, result) {
-  if (result?.isError || result?._meta || result?.meta || identity.binding?.channel !== "telegram") return;
+  if (result?.isError || result?._meta || result?.meta || !isWorkLogChannel(identity, context?.sessionKey)) return;
   const key = skillRunKey(context, identity, router);
   const binding = key && runState(router).bindings.get(key);
   if (binding?.skillId !== "oa-work-log" || !["preview", "fill"].includes(binding.profile)) return;
@@ -151,9 +162,58 @@ export function captureWorkLogDraft(router, context, identity, taskId, result) {
 export function originalWorkLogDraft(router, sessionKey, runId) {
   if (!runId || !sessionKey || !router.enabled) return null;
   const identity = router.resolveToolContext({ sessionKey });
-  if (!identity?.bound || identity.binding.channel !== "telegram") return null;
+  if (!identity?.bound || !isWorkLogChannel(identity, sessionKey)) return null;
   const key = originalRunKey({ sessionKey, runId }, identity, router);
   return key ? draftReceipts(router).get(key)?.text ?? null : null;
+}
+export function noteScopedReadAttempt(router, context, identity, toolName, { rejected = false, taskId = null, payload = null } = {}) {
+  const key = skillRunKey(context, identity, router);
+  const entry = key && runState(router).exclusive?.get(key);
+  if (!entry?.preparation || !entry.ready) return;
+  if (entry.intent?.logs && toolName === "database_execute") {
+    entry.logReadAttempted = true;
+    if (!rejected && taskId && payload?.status === "succeeded" &&
+        payload.source_id === entry.intent.logs.source_id && payload.capability === "database.logs.query") {
+      entry.logReadCompleted = Boolean(payload.has_more === false && payload.content_complete !== false && !payload.truncated);
+    }
+  } else if (entry.intent?.check && toolName === "oa_workflow_pending_list") {
+    entry.pendingReadAttempted = true;
+    if (!rejected && payload?.status === "succeeded" && !payload.interaction) {
+      entry.pendingReadCompleted = true;
+    }
+  }
+}
+function scopedReadStopFromEntry(entry) {
+  if (entry?.intent?.logs && entry.logReadAttempted && !entry.logReadCompleted) {
+    return "本轮未能核实指定人员、来源和日期下的完整日志读取回执，无法据此给出结论。请核对范围并重新发起查询。";
+  }
+  if (entry?.intent?.check && entry.pendingReadAttempted && !entry.pendingReadCompleted) {
+    return "本轮未能核实最新待办列表回执，无法确认匹配结果，未办理或生成审批卡。";
+  }
+  return null;
+}
+export function unverifiedScopedReadStop(router, context, identity) {
+  if (!router || !context?.sessionKey || !context?.runId) return null;
+  const resolved = identity?.bound ? identity : router.resolveToolContext?.({ sessionKey: context.sessionKey });
+  if (!resolved?.bound) return null;
+  const key = originalRunKey(context, resolved, router);
+  if (!key) return null;
+  const active = runState(router).exclusive?.get(key);
+  const activeStop = scopedReadStopFromEntry(active);
+  if (activeStop) return activeStop;
+  return runGuardReceipts(router).get(key)?.scopedReadStop ?? null;
+}
+export function unverifiedWorkLogPreviewStop(router, sessionKey, runId) {
+  if (!runId || !sessionKey || !router?.enabled) return null;
+  const identity = router.resolveToolContext({ sessionKey });
+  if (!identity?.bound || !isWorkLogChannel(identity, sessionKey)) return null;
+  const key = originalRunKey({ sessionKey, runId }, identity, router);
+  if (!key || draftReceipts(router).has(key)) return null;
+  const binding = runState(router).bindings.get(key);
+  if (binding?.skillId === "oa-work-log" && binding.profile === "preview") {
+    return "尚未取得原任务的工作日志草稿。请核对日期、OA 来源和原任务进度。";
+  }
+  return runGuardReceipts(router).get(key)?.workLogPreviewStop ?? null;
 }
 export function skillBindingMeta(router, context, identity) {
   const key = skillRunKey(context, identity, router);
@@ -250,6 +310,51 @@ export function readyPrivateRead(router, context, identity, prompt) {
   // precheck. This includes text-only skills without a log source.
   return Boolean(entry?.ready && (entry.intent?.logs || entry.intent?.permission || entry.intent?.args) &&
     entry.promptHash === createHash("sha256").update(prompt).digest("hex"));
+}
+
+export function privateDmDeliveryPlan(router, context, identity, prompt) {
+  if (!identity?.bound || typeof prompt !== "string" || !prompt) return null;
+  const key = skillRunKey(context, identity, router);
+  if (!key) return null;
+  const state = runState(router);
+  const promptHash = createHash("sha256").update(prompt).digest("hex");
+  if (readyPrivateRead(router, context, identity, prompt)) {
+    return { owner: "host_preload_read" };
+  }
+  const exclusive = state.exclusive?.get(key);
+  if (exclusive?.preparation && exclusive?.stop && exclusive.promptHash === promptHash) {
+    if (exclusive.writeRejected) return null;
+    return { owner: "host_preload_stop", stopText: exclusive.stop };
+  }
+  const dmRoute = state.dmRoutes?.get(key);
+  if (dmRoute && dmRoute.promptHash === promptHash && !dmRoute.preload && !dmRoute.precheck &&
+      ["direct", "disabled", "ordinary"].includes(dmRoute.kind)) {
+    return { owner: "host_direct_dm", routeKind: dmRoute.kind };
+  }
+  return null;
+}
+
+export function skillBindingOutcomeForRun(router, context, identity) {
+  const empty = { bound: false, skillId: null, profile: null, isWorkLog: false, hasNonReadEffect: false,
+    pendingOrUnknown: false, preloadStop: null, writeRejected: false };
+  if (!identity?.bound) return empty;
+  const key = originalRunKey(context, identity, router);
+  if (!key) return empty;
+  const state = runState(router);
+  const binding = state.bindings.get(key);
+  const exclusive = state.exclusive?.get(key);
+  const effects = binding?.execution?.effects;
+  const hasNonReadEffect = Boolean(Array.isArray(effects) && !(effects.length === 1 && effects[0] === "read"));
+  return {
+    bound: Boolean(binding && !binding.pending && (typeof binding === "string" || binding.bindingId)),
+    skillId: binding?.skillId ?? null,
+    profile: binding?.profile ?? null,
+    isWorkLog: binding?.skillId === "oa-work-log",
+    hasNonReadEffect,
+    pendingOrUnknown: Boolean(binding?.pending || binding?.unknown),
+    preloadStop: exclusive?.preparation && exclusive?.stop && !exclusive?.writeRejected ? exclusive.stop : null,
+    writeRejected: Boolean(exclusive?.writeRejected),
+  };
 }
 
 export function boundSkillToolGuard(router, context, identity, toolName, params, { proxy = false } = {}) {
@@ -379,8 +484,9 @@ async function prepareRead(identity, catalog, route, selection, router, context,
       if (!current()) throw new Error("stale turn");
       entry.ready = true;
       return contextText;
-    } catch {
+    } catch (error) {
       if (runs.get(key) === entry && reservation?.createsBinding) state.bindings.delete(key);
+      if (error?.writeEffect) entry.writeRejected = true;
       entry.stop = route.permission_check ? PERMISSION_STOP : LOAD_STOP;
       return entry.stop;
     } finally {
@@ -397,6 +503,17 @@ export async function businessSkillContext(identity, prompt = "", options = {}) 
   const resolved = requested ? await exactCatalog(identity, requested) : null;
   const catalog = resolved ? resolved.catalog : await skillCatalog(identity, { ...options, query: queryText(prompt) });
   const route = catalog?.routing?.schema === ROUTING_SCHEMA ? catalog.routing : null;
+  if (route && originalKey && options.router) {
+    const dmRoutes = runState(options.router).dmRoutes ??= new Map();
+    if (!dmRoutes.has(originalKey) && dmRoutes.size < MAX_RUN_STATES) {
+      dmRoutes.set(originalKey, {
+        kind: route.kind,
+        promptHash: createHash("sha256").update(prompt).digest("hex"),
+        precheck: Boolean(route.kind === "ordinary" && route.pending_check),
+        preload: Boolean(route.preload || route.log_request || route.permission_check || route.optional_resource),
+      });
+    }
+  }
   if (route && (route.preload || route.log_request || route.permission_check || route.optional_resource)) {
     return prepareRead(identity, catalog, route, resolved?.selection, options.router, run, originalKey, prompt);
   }
@@ -487,9 +604,29 @@ export async function skillCatalog(identity, { router = null, now = () => Date.n
 export function releaseSkillRun(router, context) {
   if (!context.runId || !context.sessionKey) return;
   const state = runState(router);
-  state.ended.set(JSON.stringify([context.sessionKey, context.runId]), router.skillRunNow?.() ?? Date.now());
+  const now = router.skillRunNow?.() ?? Date.now();
+  const guards = runGuardReceipts(router);
+  const drafts = draftReceipts(router);
+  for (const [key, entry] of state.exclusive?.entries() ?? []) {
+    const [, session, run] = JSON.parse(key);
+    if (session !== context.sessionKey || run !== context.runId) continue;
+    const stop = scopedReadStopFromEntry(entry);
+    if (stop) {
+      if (guards.size >= 128 && !guards.has(key)) guards.delete(guards.keys().next().value);
+      guards.set(key, { ...(guards.get(key) || {}), scopedReadStop: stop, at: now });
+    }
+  }
+  for (const [key, binding] of state.bindings.entries()) {
+    const [, session, run] = JSON.parse(key);
+    if (session !== context.sessionKey || run !== context.runId) continue;
+    if (binding?.skillId === "oa-work-log" && binding.profile === "preview" && !drafts.has(key)) {
+      if (guards.size >= 128 && !guards.has(key)) guards.delete(guards.keys().next().value);
+      guards.set(key, { ...(guards.get(key) || {}), workLogPreviewStop: "尚未取得原任务的工作日志草稿。请核对日期、OA 来源和原任务进度。", at: now });
+    }
+  }
+  state.ended.set(JSON.stringify([context.sessionKey, context.runId]), now);
   while (state.ended.size > MAX_RUN_STATES) state.ended.delete(state.ended.keys().next().value);
-  for (const entries of [state.bindings, state.samples, state.exclusive].filter(Boolean)) {
+  for (const entries of [state.bindings, state.samples, state.exclusive, state.dmRoutes].filter(Boolean)) {
     for (const key of entries.keys()) {
       const [, session, run] = JSON.parse(key);
       if (session === context.sessionKey && run === context.runId) entries.delete(key);
@@ -501,7 +638,10 @@ export function releaseSkillSession(router, sessionKey) {
   for (const key of state.workLogDrafts?.keys() ?? []) {
     if (JSON.parse(key)[1] === sessionKey) state.workLogDrafts.delete(key);
   }
-  for (const entries of [state.bindings, state.samples, state.exclusive].filter(Boolean)) {
+  for (const key of state.runGuards?.keys() ?? []) {
+    if (JSON.parse(key)[1] === sessionKey) state.runGuards.delete(key);
+  }
+  for (const entries of [state.bindings, state.samples, state.exclusive, state.dmRoutes].filter(Boolean)) {
     for (const key of entries.keys()) {
       const [, session, runId] = JSON.parse(key);
       if (session === sessionKey) {

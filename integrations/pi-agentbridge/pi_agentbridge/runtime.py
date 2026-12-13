@@ -56,7 +56,7 @@ class PiRuntime:
         self.ready = False
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
-                     message="", images=(), system=None):
+                     trace=None, message="", images=(), system=None):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -74,11 +74,14 @@ class PiRuntime:
         proc = await asyncio.create_subprocess_exec(str(self.node), str(worker), str(self.sdk),
                 cwd=directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=2_097_152)
+        last_stage = "model" if mode != "ready" else "startup"
         try:
             async with asyncio.timeout(100 if mode == "completion" else 10 if mode == "ready" else 240):
                 async def write(value):
                     proc.stdin.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
                     await proc.stdin.drain()
+                if trace is not None and mode != "ready":
+                    trace("model")
                 await write(payload)
                 final, total, tool_ids = None, 0, set()
                 async for line in proc.stdout:
@@ -89,9 +92,19 @@ class PiRuntime:
                     if kind == "ready" and mode == "ready":
                         final = event
                     elif kind == "final" and mode != "ready" and isinstance(event.get("text"), str) and len(event["text"]) <= 200_000:
+                        last_stage = "answer_generated"
+                        if trace is not None:
+                            trace("answer_generated")
                         final = event
+                    elif kind == "stage" and mode == "chat" and isinstance(event.get("stage"), str):
+                        if event["stage"] in ("tool_result_sent", "model_after_tool"):
+                            last_stage = event["stage"]
+                            if trace is not None:
+                                trace(event["stage"])
                     elif kind == "model_error" and mode == "chat" and event.get("reason") in ("overload", "provider"):
                         logging.getLogger(__name__).warning("Pi model run=%s category=%s", run, event["reason"])
+                        if trace is not None:
+                            trace("model_error", reason="model_overload" if event["reason"] == "overload" else "model_provider")
                     elif kind == "delta" and mode == "chat" and isinstance(event.get("text"), str):
                         total += len(event["text"])
                         if total > 200_000:
@@ -105,22 +118,35 @@ class PiRuntime:
                             raise RuntimeError("Invalid Pi tool event")
                         tool_ids.add(call_id)
                         if name in central.definitions:
+                            last_stage = "tool_started"
                             emit("tool_started", name)
+                            if trace is not None:
+                                trace("tool_started", tool=name, task_id=getattr(central.task_context, "task_id", None))
                         text = await central.call(name, event["arguments"])
                         await central.require_binding()
                         if name in central.definitions:
+                            last_stage = "tool_finished"
                             emit("tool_finished", name)
+                            if trace is not None:
+                                trace("tool_finished", tool=name, task_id=getattr(central.task_context, "task_id", None))
                         if central.governed_result and central.governed_result[0] == "waiting":
                             # The server emits the authoritative waiting text. A further
                             # model turn cannot complete or authorize the user's card.
                             return {"text": ""}
                         await write({"runId": run, "kind": "result", "callId": call_id, "text": text,
                                      "visibleTools": central.visible_tools()})
+                    elif kind == "failed":
+                        from nanobot_agentbridge.turn_transport import WorkerFailure
+                        raise WorkerFailure(event.get("category") or "runtime", event.get("stage") or last_stage, last_stage=last_stage)
                     else:
                         raise RuntimeError("Pi worker failed")
                 if await proc.wait() or final is None:
-                    raise RuntimeError("Pi worker did not return a final result")
+                    from nanobot_agentbridge.turn_transport import WorkerFailure
+                    raise WorkerFailure("process_exit", last_stage)
                 return final
+        except TimeoutError:
+            from nanobot_agentbridge.turn_transport import WorkerFailure
+            raise WorkerFailure("timeout", last_stage) from None
         finally:
             if proc.returncode is None:
                 proc.kill()

@@ -77,18 +77,24 @@ async def verify_subject(session, request) -> tuple[dict,str]:
 async def authenticated_session(request):
     token = private_text(Path(request["tokenFile"])).strip()
     tls = ssl.create_default_context(cafile=request.get("caFile"))
+    on_trace = request.get("_on_trace")
     async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token},trust_env=False,
                                  transport=transport(tls), follow_redirects=False,
                                  timeout=httpx.Timeout(30, connect=8)) as http:
-        async with streamable_http_client(request["mcpUrl"],http_client=http) as (read,write,_):
-            # The Telegram notification claim can long-poll for 15 seconds. Business workers
-            # have their own longer deadlines for interactive operations.
-            deadline = timedelta(seconds=30) if request.get("pooledSession") else None
-            async with ClientSession(read, write, read_timeout_seconds=deadline) as session:
-                await session.initialize()
-                session = TracedSession(session, "NanoBot")
-                meta,level = await verify_subject(session,request)
-                yield session,meta,level
+        try:
+            async with streamable_http_client(request["mcpUrl"],http_client=http) as (read,write,_):
+                # The Telegram notification claim can long-poll for 15 seconds. Business workers
+                # have their own longer deadlines for interactive operations.
+                deadline = timedelta(seconds=30) if request.get("pooledSession") else None
+                async with ClientSession(read, write, read_timeout_seconds=deadline) as raw_session:
+                    session = TracedSession(raw_session, "NanoBot", on_trace=on_trace)
+                    await session.initialize()
+                    meta,level = await verify_subject(session,request)
+                    yield session,meta,level
+        except BaseException as exc:
+            if not getattr(exc, "_bridge_phase", None):
+                exc._bridge_phase = "mcp_connect"
+            raise
 
 
 _ORIGINAL_AUTHENTICATED_SESSION = authenticated_session
@@ -114,11 +120,28 @@ async def run(request: dict) -> None:
     channel = channel_for(request["endpointKey"])
 
     context = None
+    def trace(stage: str, *, tool: str | None = None, task_id: str | None = None, reason: str | None = None) -> None:
+        from nanobot_agentbridge.turn_transport import sanitize_category, sanitize_stage, sanitize_task_id, sanitize_tool_name
+        frame = {"kind": "trace", "stage": sanitize_stage(stage)}
+        safe_tool = sanitize_tool_name(tool)
+        safe_task = sanitize_task_id(task_id)
+        if safe_tool:
+            frame["tool"] = safe_tool
+        if safe_task:
+            frame["taskId"] = safe_task
+        if reason is not None:
+            frame["category"] = sanitize_category(reason)
+        print(json.dumps(frame, ensure_ascii=False), flush=True)
+
     async def emit(delta: str) -> None:
         if getattr(context, "input_monitor", None):
             return
         print(json.dumps({"kind":"delta","text":delta},ensure_ascii=False),flush=True)
-    async with authenticated_session(request) as (session,meta,level):
+    session_request = {**request, "_on_trace": trace}
+    async with authenticated_session(session_request) as (session,meta,level):
+        for copied in ("controlledPrepares", "allowedToolNames", "telegramIdentityVerified"):
+            if copied in session_request:
+                request[copied] = session_request[copied]
         if channel=="telegram":
             if "telegramIdentityVerified" in request:
                 verified = request["telegramIdentityVerified"] is True
@@ -165,7 +188,7 @@ async def run(request: dict) -> None:
         skill_args = {}
         if level=="L3" and request.get("coordinatorProgram") and (channel=="workspace" or request.get("workspaceEndpointId")):
             from .task_context import TaskContext
-            context = TaskContext(session,request,meta)
+            context = TaskContext(session,request,meta,on_trace=trace)
             skill_args["business_context"] = context.get
             coordinator_tool = (request,context)
             if request.get("enableSkills") and (channel=="workspace" or request.get("workspaceEndpointId")):
@@ -183,7 +206,7 @@ async def run(request: dict) -> None:
                 return
         answer = await run_readonly(config,session,binding,message,emit,user_request=request["message"],
                     channel=channel,media=media,credential_login=can_present,coordinator_tool=coordinator_tool,deliver_private=deliver if can_present else None,
-                    trusted_origins=frozenset(request.get("trustedCardOrigins",[])),allowed_tools=request.get("allowedToolNames"),**skill_args)
+                    trusted_origins=frozenset(request.get("trustedCardOrigins",[])),allowed_tools=request.get("allowedToolNames"),on_trace=trace,**skill_args)
     if getattr(context, "input_monitor", None):
         # The SDK session is now closed. Keep only its original, already
         # admitted coordinator alive, without holding the subject's chat lock.
@@ -191,6 +214,7 @@ async def run(request: dict) -> None:
         print(json.dumps({"kind": "pending_input", "proof": proof}), flush=True)
         await asyncio.gather(job, return_exceptions=True)
         return
+    trace("answer_generated", task_id=getattr(context, "task_id", None))
     print(json.dumps({"kind":"final","text":answer},ensure_ascii=False),flush=True)
 
 

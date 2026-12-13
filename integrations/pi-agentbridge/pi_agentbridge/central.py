@@ -217,7 +217,7 @@ def declared_profile(spec):
 
 
 @asynccontextmanager
-async def registered_session(spec, token):
+async def registered_session(spec, token, *, on_trace=None):
     tls = ssl.create_default_context(cafile=spec.get("caFile"))
     def client_factory(headers=None, timeout=None, auth=None):
         from nanobot_agentbridge.turn_transport import transport
@@ -227,16 +227,21 @@ async def registered_session(spec, token):
     context = {"version": "1", "agentHost": "pi", "hostInstanceId": instance, "hostVersion": VERSION}
     meta = {"io.agentbridge/host-context": context}
     profile = declared_profile(spec)
-    async with streamablehttp_client(spec["mcpUrl"], headers={"Authorization": "Bearer " + token},
-                                     httpx_client_factory=client_factory) as (read, write, _):
-        async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as session:
-            await session.initialize()
-            from nanobot_agentbridge.turn_transport import TracedSession
-            session = TracedSession(session, "Pi")
-            registered = await session.call_tool("agentbridge_host_register", {}, meta={**meta, "io.agentbridge/host-profile": profile})
-            if registered.isError:
-                raise PermissionError("Pi registration failed")
-            yield session, meta
+    try:
+        async with streamablehttp_client(spec["mcpUrl"], headers={"Authorization": "Bearer " + token},
+                                         httpx_client_factory=client_factory) as (read, write, _):
+            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as raw_session:
+                from nanobot_agentbridge.turn_transport import TracedSession
+                session = TracedSession(raw_session, "Pi", on_trace=on_trace)
+                await session.initialize()
+                registered = await session.call_tool("agentbridge_host_register", {}, meta={**meta, "io.agentbridge/host-profile": profile})
+                if registered.isError:
+                    raise PermissionError("Pi registration failed")
+                yield session, meta
+    except BaseException as exc:
+        if not getattr(exc, "_bridge_phase", None):
+            exc._bridge_phase = "mcp_connect"
+        raise
 
 
 async def checked_identity(session, meta, spec, subject):
@@ -305,8 +310,8 @@ class ControlSessions:
 
 
 @asynccontextmanager
-async def connect(spec, record, token, *, catalog=True):
-    async with registered_session(spec, token) as (session, meta):
+async def connect(spec, record, token, *, catalog=True, on_trace=None):
+    async with registered_session(spec, token, on_trace=on_trace) as (session, meta):
         payload = await checked_identity(session, meta, spec, record["user_subject"])
         host = payload["host"]
         allowed = payload["agentToolAccess"]["allowedToolNames"]

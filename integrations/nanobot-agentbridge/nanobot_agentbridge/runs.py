@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import time
 from uuid import uuid4
 
 
@@ -49,12 +50,73 @@ class RunCoordinator:
                     kind TEXT NOT NULL, text TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS run_event_order ON run_events(run_id, sequence);
+                CREATE TABLE IF NOT EXISTS run_diagnostics (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    request_key_sha256 TEXT NOT NULL,
+                    task_id TEXT,
+                    last_confirmed_stage TEXT NOT NULL,
+                    last_tool TEXT,
+                    failure_stage TEXT,
+                    failure_category TEXT,
+                    terminal_state TEXT NOT NULL,
+                    recovery_allowed TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS run_steps (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    stage TEXT NOT NULL,
+                    tool TEXT,
+                    category TEXT,
+                    task_id TEXT,
+                    recorded_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS run_steps_order ON run_steps(run_id, sequence);
+                CREATE TABLE IF NOT EXISTS admission_diagnostics (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_key_sha256 TEXT NOT NULL,
+                    endpoint_sha256 TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    recovery_allowed TEXT NOT NULL,
+                    recorded_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS admission_diag_lookup ON admission_diagnostics(request_key_sha256, endpoint_sha256, sequence);
             """)
             # The prior owner might have crossed a business side-effect boundary.
+            now = time.time()
             with self._db:
+                abandoned = self._db.execute("SELECT run_id, request_key FROM runs WHERE state='accepted'").fetchall()
                 self._db.execute("""INSERT INTO run_events(run_id, kind, text)
                     SELECT run_id, 'unknown', '' FROM runs WHERE state='accepted'""")
                 self._db.execute("UPDATE runs SET state='unknown' WHERE state='accepted'")
+                for row in abandoned:
+                    existing = self._db.execute(
+                        "SELECT last_confirmed_stage, task_id, last_tool FROM run_diagnostics WHERE run_id=?",
+                        (row["run_id"],),
+                    ).fetchone()
+                    last_stage = existing["last_confirmed_stage"] if existing else "accepted"
+                    self._db.execute(
+                        """INSERT INTO run_diagnostics
+                           (run_id, request_key_sha256, task_id, last_confirmed_stage, last_tool,
+                            failure_stage, failure_category, terminal_state, recovery_allowed, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, 'process_restart', 'unknown', 'reconcile_only', ?)
+                           ON CONFLICT(run_id) DO UPDATE SET
+                             failure_stage=excluded.failure_stage,
+                             failure_category='process_restart',
+                             terminal_state='unknown',
+                             recovery_allowed='reconcile_only',
+                             updated_at=excluded.updated_at""",
+                        (
+                            row["run_id"],
+                            hashlib.sha256(row["request_key"].encode()).hexdigest(),
+                            existing["task_id"] if existing else None,
+                            last_stage,
+                            existing["last_tool"] if existing else None,
+                            last_stage,
+                            now,
+                        ),
+                    )
         except BaseException:
             self._lock.close()
             raise
@@ -85,6 +147,13 @@ class RunCoordinator:
                 (run_id,subject,endpoint,conversation,request_key,payload_digest,state)
                 VALUES (?,?,?,?,?,?,'accepted')""",
                 (run_id, subject, endpoint, conversation, request_key, payload_digest))
+            self._db.execute(
+                """INSERT INTO run_diagnostics
+                   (run_id, request_key_sha256, task_id, last_confirmed_stage, last_tool,
+                    failure_stage, failure_category, terminal_state, recovery_allowed, updated_at)
+                   VALUES (?, ?, NULL, 'accepted', NULL, NULL, NULL, 'accepted', 'none', ?)""",
+                (run_id, hashlib.sha256(request_key.encode()).hexdigest(), time.time()),
+            )
             if public_prompt is not None:
                 if not isinstance(public_prompt,str) or not public_prompt.strip():
                     raise ValueError("Invalid original public prompt")
@@ -108,15 +177,16 @@ class RunCoordinator:
             if not isinstance(answer, str):
                 raise TypeError("Invalid NanoBot answer")
         except asyncio.CancelledError:
-            self._finish(run_id, "unknown")
+            self._finish(run_id, "unknown", failure_stage="host", failure_category="cancelled")
             raise
         except Exception as exc:
-            from .turn_transport import WorkerFailure, category
+            from .turn_transport import WorkerFailure, category, phase
             import logging
-            self._finish(run_id, "unknown")
+            f_stage = exc.stage if isinstance(exc, WorkerFailure) else phase(exc)
+            f_cat = exc.category if isinstance(exc, WorkerFailure) else category(exc)
+            self._finish(run_id, "unknown", failure_stage=f_stage, failure_category=f_cat)
             logging.getLogger(__name__).warning("NanoBot result unknown run=%s stage=%s category=%s",
-                run_id, exc.stage if isinstance(exc, WorkerFailure) else "host",
-                exc.category if isinstance(exc, WorkerFailure) else category(exc))
+                run_id, f_stage, f_cat)
         else:
             self._finish(run_id, "completed", answer)
 
@@ -124,13 +194,159 @@ class RunCoordinator:
         self._db.execute("INSERT INTO run_events(run_id,kind,text) VALUES (?,?,?)",
                          (run_id, kind, text))
 
-    def _finish(self, run_id: str, state: str, answer: str | None = None) -> None:
+    def record_step(self, run_id: str, stage: str, *, tool: str | None = None,
+                    task_id: str | None = None, reason: str | None = None) -> None:
+        from .turn_transport import sanitize_category, sanitize_stage, sanitize_task_id, sanitize_tool_name
+        safe_stage = sanitize_stage(stage, "worker")
+        safe_tool = sanitize_tool_name(tool)
+        safe_task = sanitize_task_id(task_id)
+        safe_cat = sanitize_category(reason) if reason is not None else None
+        now = time.time()
+        with self._db:
+            row = self._db.execute(
+                "SELECT last_confirmed_stage FROM run_diagnostics WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return
+            count = self._db.execute(
+                "SELECT COUNT(*) FROM run_steps WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            if count < 64:
+                self._db.execute(
+                    "INSERT INTO run_steps(run_id, stage, tool, category, task_id, recorded_at) VALUES(?,?,?,?,?,?)",
+                    (run_id, safe_stage, safe_tool, safe_cat, safe_task, now),
+                )
+            confirmed_stage = row["last_confirmed_stage"] if safe_stage in {"tool_error", "model_error"} else safe_stage
+            self._db.execute(
+                """UPDATE run_diagnostics
+                   SET last_confirmed_stage=?,
+                       last_tool=COALESCE(?, last_tool),
+                       task_id=COALESCE(?, task_id),
+                       updated_at=?
+                   WHERE run_id=?""",
+                (confirmed_stage, safe_tool, safe_task, now, run_id),
+            )
+
+    def record_admission_failure(self, request_key: str, endpoint: str, *, stage: str,
+                                 failure_category: str, recovery_allowed: str | None = None) -> None:
+        from .turn_transport import RECOVERY_MODES, recovery_policy, sanitize_category, sanitize_stage
+        safe_stage = sanitize_stage(stage, "admission_bind")
+        safe_cat = sanitize_category(failure_category, "other")
+        safe_recovery = (
+            recovery_allowed if recovery_allowed in RECOVERY_MODES
+            else recovery_policy(
+                last_confirmed_stage="intake",
+                failure_stage=safe_stage,
+                failure_category=safe_cat,
+                terminal_state="admission_unknown",
+                has_run=False,
+            )
+        )
+        req_hash = hashlib.sha256(str(request_key).encode()).hexdigest()
+        ep_hash = hashlib.sha256(str(endpoint).encode()).hexdigest()
+        with self._db:
+            self._db.execute(
+                """INSERT INTO admission_diagnostics
+                   (request_key_sha256, endpoint_sha256, stage, category, recovery_allowed, recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (req_hash, ep_hash, safe_stage, safe_cat, safe_recovery, time.time()),
+            )
+
+    def admission_diagnostic(self, request_key: str, *, endpoint: str) -> dict | None:
+        req_hash = hashlib.sha256(str(request_key).encode()).hexdigest()
+        ep_hash = hashlib.sha256(str(endpoint).encode()).hexdigest()
+        row = self._db.execute(
+            """SELECT stage, category, recovery_allowed, recorded_at FROM admission_diagnostics
+               WHERE request_key_sha256=? AND endpoint_sha256=?
+               ORDER BY sequence DESC LIMIT 1""",
+            (req_hash, ep_hash),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "stage": row["stage"],
+            "category": row["category"],
+            "recoveryAllowed": row["recovery_allowed"],
+            "recordedAt": row["recorded_at"],
+        }
+
+    def diagnostic(self, run_id: str, *, subject: str, endpoint: str, conversation: str) -> dict | None:
+        self.snapshot(run_id, subject=subject, endpoint=endpoint, conversation=conversation)
+        row = self._db.execute(
+            """SELECT request_key_sha256, task_id, last_confirmed_stage, last_tool,
+                      failure_stage, failure_category, terminal_state, recovery_allowed, updated_at
+               FROM run_diagnostics WHERE run_id=?""",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        steps = [
+            {k: step[k] for k in ("sequence", "stage", "tool", "category", "task_id") if step[k] is not None}
+            for step in self._db.execute(
+                "SELECT sequence, stage, tool, category, task_id FROM run_steps WHERE run_id=? ORDER BY sequence",
+                (run_id,),
+            ).fetchall()
+        ]
+        from .turn_transport import lifecycle_state
+        return {
+            "runId": run_id,
+            "requestKeySha256": row["request_key_sha256"],
+            "taskId": row["task_id"],
+            "lifecycleState": lifecycle_state(
+                last_confirmed_stage=row["last_confirmed_stage"],
+                failure_stage=row["failure_stage"],
+                terminal_state=row["terminal_state"],
+                has_run=True,
+            ),
+            "lastConfirmedStage": row["last_confirmed_stage"],
+            "lastTool": row["last_tool"],
+            "failureStage": row["failure_stage"],
+            "failureCategory": row["failure_category"],
+            "terminalState": row["terminal_state"],
+            "recoveryAllowed": row["recovery_allowed"],
+            "updatedAt": row["updated_at"],
+            "steps": steps,
+        }
+
+    def _finish(self, run_id: str, state: str, answer: str | None = None, *,
+                failure_stage: str | None = None, failure_category: str | None = None) -> None:
+        from .turn_transport import recovery_policy, sanitize_category, sanitize_stage
+        now = time.time()
         with self._db:
             updated = self._db.execute(
                 "UPDATE runs SET state=?, answer=? WHERE run_id=? AND state='accepted'",
                 (state, answer, run_id))
             if updated.rowcount:
                 self._event(run_id, state)
+                diag = self._db.execute(
+                    "SELECT last_confirmed_stage, task_id FROM run_diagnostics WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                last_stage = diag["last_confirmed_stage"] if diag else "accepted"
+                has_task = bool(diag and diag["task_id"])
+                if state == "completed":
+                    f_stage, f_cat, final_stage, rec = None, None, "completed", "none"
+                elif state == "stopped":
+                    f_stage, f_cat, final_stage, rec = None, None, "stopped", "none"
+                else:
+                    f_stage = sanitize_stage(failure_stage, last_stage) if failure_stage else last_stage
+                    f_cat = sanitize_category(failure_category, "other") if failure_category else "other"
+                    final_stage = last_stage
+                    rec = recovery_policy(
+                        last_confirmed_stage=last_stage,
+                        failure_stage=f_stage,
+                        failure_category=f_cat,
+                        terminal_state=state,
+                        has_run=True,
+                        has_task=has_task,
+                    )
+                self._db.execute(
+                    """UPDATE run_diagnostics
+                       SET last_confirmed_stage=?, failure_stage=?, failure_category=?,
+                           terminal_state=?, recovery_allowed=?, updated_at=?
+                       WHERE run_id=?""",
+                    (final_stage, f_stage, f_cat, state, rec, now, run_id),
+                )
 
     def reconcile_verified(self, run_id: str, *, subject: str, endpoint: str, conversation: str,
                            task_id: str, operation: dict | None=None, expected_capability: str="oa.leave.save_draft",
@@ -148,6 +364,16 @@ class RunCoordinator:
                     (answer,run_id,subject,endpoint,conversation))
                 if updated.rowcount:
                     self._event(run_id, "completed")
+                    self._db.execute(
+                        """UPDATE run_diagnostics
+                           SET task_id=COALESCE(?, task_id),
+                               last_confirmed_stage='reconciled',
+                               terminal_state='completed',
+                               recovery_allowed='none',
+                               updated_at=?
+                           WHERE run_id=?""",
+                        (task_id, time.time(), run_id),
+                    )
         return self.snapshot(run_id, **binding)
 
     @staticmethod
@@ -198,7 +424,7 @@ class RunCoordinator:
         self._closed = True
         pending = list(self._tasks.items())
         for run_id, task in pending:
-            self._finish(run_id, "unknown")
+            self._finish(run_id, "unknown", failure_stage="host", failure_category="process_restart")
             task.cancel()
         await asyncio.gather(*(task for _, task in pending), return_exceptions=True)
         self._db.close()

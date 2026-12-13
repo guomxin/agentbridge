@@ -236,7 +236,13 @@ def runtime_selection(catalog, query, decision, *, methods=None):
         arguments = {"skill_id": match["id"], "profile": profile, "expected_version": match["version"]}
         rules = ("本轮已表达办理意图，先核对匹配范围。必须先调用 agentbridge_skill_get " +
                  json.dumps(arguments, ensure_ascii=False) +
-                 "，再按本次只查的限制查询待办。只做核对，禁止生成审批卡、授权或提交。未匹配就停止，只报告匹配数和范围，不列出无关标题。\n" + rules)
+                 "，再按本次只查的限制重新查询最新待办（禁止复用对话历史）。只做核对，禁止生成审批卡、授权或提交。未匹配就停止，只报告匹配数和范围，不列出无关标题。\n" + rules)
+    elif (status == "ordinary" and items and items[0].get("id") == "oa-work-log"
+          and _available(items[0]) and re.search(r"工作日志|日志草稿|日志填写卡", text)
+          and re.search(r"已办|已发|OA", text, re.I)):
+        rules = ("本轮工作日志生成或填报是独立新任务，严禁复用历史对话中已加载的 oa-work-log 说明、计划目录或草稿。"
+                 "在调用 agentbridge_task_plan_catalog 或 agentbridge_task_plan_prepare 之前，必须先对本轮调用 agentbridge_skill_get 加载 oa-work-log 对应模式（仅要草稿用 preview，要填写卡用 fill），"
+                 "随后必须按本轮目录提交持久计划，禁止未提交计划直接答复草稿、无记录结论或填写卡状态。\n" + rules)
     if status == "selected":
         rules += "本轮只准使用点名的助手，指定版本、模式及来源必须严格匹配；未加载成功时停止。"
         rules += json.dumps({k: v for k, v in decision.items() if k != "status"}, ensure_ascii=False)

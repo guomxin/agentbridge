@@ -189,6 +189,26 @@ class NanoBotGatewayClient:
                 limit = 9 * 1024 * 1024
             data = response.read(limit + 1)
             if response.status >= 500 or len(data) > limit:
+                if response.status == 503 and len(data) <= limit:
+                    try:
+                        parsed = json.loads(data)
+                    except (ValueError, UnicodeError):
+                        parsed = None
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("error") == "admission_unavailable"
+                        and parsed.get("recoveryAllowed") == "pre_admission_retry"
+                        and parsed.get("stage") in {"reception", "admission_bind"}
+                    ):
+                        raise GatewayRequestError(
+                            "GATEWAY_ADMISSION_UNAVAILABLE",
+                            "宿主暂时无法受理此请求。",
+                            {
+                                "stage": parsed["stage"],
+                                "status": 503,
+                                "recoveryAllowed": "pre_admission_retry",
+                            },
+                        ) from None
                 raise GatewayRequestError(
                     "GATEWAY_RESPONSE_INVALID",
                     "无法核对宿主收据。",
@@ -432,6 +452,14 @@ class NanoBotGatewayClient:
             dispatch["idempotency_key"],
         ):
             return {"prompt_observed": False}
+        diagnostic = None
+        raw_diag = result.get("diagnostic")
+        if isinstance(raw_diag, dict):
+            diagnostic = {
+                k: raw_diag.get(k)
+                for k in ("taskId", "lastConfirmedStage", "lastTool", "failureStage", "failureCategory", "recoveryAllowed")
+                if raw_diag.get(k) is None or isinstance(raw_diag.get(k), str) and len(raw_diag.get(k)) <= 128
+            }
         return {
             "prompt_observed": True,
             "observed_run_id": result["runId"],
@@ -439,6 +467,7 @@ class NanoBotGatewayClient:
             "has_private_card": bool(result.get("hasPrivateCard")),
             "card_revision": result.get("cardRevision", 0),
             "has_result_view": bool(result.get("hasResultView")),
+            **({"diagnostic": diagnostic} if diagnostic else {}),
             **({"pending_read": result["pendingRead"]} if result["state"] == "completed"
                and isinstance(result.get("pendingRead"), dict) else {}),
             "final_text": result.get("answer")

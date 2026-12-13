@@ -227,6 +227,23 @@ class TelegramPilot:
                 delivery TEXT, state TEXT NOT NULL, receipt INTEGER,
                 PRIMARY KEY(bot,chat,dedupe_key));
             UPDATE telegram_card_deliveries SET state='delivery_unknown' WHERE state='sending';
+            CREATE TABLE IF NOT EXISTS telegram_run_traces(
+                bot INTEGER NOT NULL,
+                chat INTEGER NOT NULL,
+                message INTEGER NOT NULL,
+                message_key_sha256 TEXT NOT NULL,
+                request_key_sha256 TEXT NOT NULL,
+                run_id TEXT,
+                task_id TEXT,
+                last_confirmed_stage TEXT NOT NULL,
+                failure_stage TEXT,
+                failure_category TEXT,
+                terminal_state TEXT NOT NULL,
+                delivery_state TEXT NOT NULL,
+                delivery_receipt INTEGER,
+                recovery_allowed TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY(bot,chat,message));
         """)
 
         from .channel_work import ChannelDiagnostics, ChannelExecutor
@@ -398,6 +415,87 @@ class TelegramPilot:
             (self.bot_id, chat, message),
         ).fetchone()
 
+    def _trace(self, chat, message, *, run_id=None, task_id=None, last_confirmed_stage=None,
+               failure_stage=None, failure_category=None, terminal_state=None,
+               delivery_state=None, delivery_receipt=None, recovery_allowed=None, clear_failure=False):
+        from .turn_transport import RECOVERY_MODES, sanitize_category, sanitize_stage, sanitize_task_id
+        msg_hash = hashlib.sha256(f"{self.bot_id}:{chat}:{message}".encode()).hexdigest()
+        req_hash = hashlib.sha256(self._key(chat, message).encode()).hexdigest()
+        now = time.time()
+        safe_stage = sanitize_stage(last_confirmed_stage, "intake") if last_confirmed_stage is not None else None
+        safe_f_stage = sanitize_stage(failure_stage, "host") if failure_stage is not None else None
+        safe_f_cat = sanitize_category(failure_category, "other") if failure_category is not None else None
+        safe_task = sanitize_task_id(task_id)
+        safe_rec = recovery_allowed if recovery_allowed in RECOVERY_MODES else None
+        with self.db:
+            existing = self.db.execute(
+                "SELECT * FROM telegram_run_traces WHERE bot=? AND chat=? AND message=?",
+                (self.bot_id, chat, message),
+            ).fetchone()
+            if existing is None:
+                self.db.execute(
+                    """INSERT INTO telegram_run_traces
+                       (bot, chat, message, message_key_sha256, request_key_sha256,
+                        run_id, task_id, last_confirmed_stage, failure_stage, failure_category,
+                        terminal_state, delivery_state, delivery_receipt, recovery_allowed, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        self.bot_id, chat, message, msg_hash, req_hash,
+                        run_id, safe_task, safe_stage or "intake",
+                        None if clear_failure else safe_f_stage,
+                        None if clear_failure else safe_f_cat,
+                        terminal_state or "accepting",
+                        delivery_state or "pending",
+                        delivery_receipt,
+                        safe_rec or "none",
+                        now,
+                    ),
+                )
+            else:
+                next_f_stage = None if clear_failure else (safe_f_stage if safe_f_stage is not None else existing["failure_stage"])
+                next_f_cat = None if clear_failure else (safe_f_cat if safe_f_cat is not None else existing["failure_category"])
+                self.db.execute(
+                    """UPDATE telegram_run_traces
+                       SET run_id=COALESCE(?, run_id),
+                           task_id=COALESCE(?, task_id),
+                           last_confirmed_stage=COALESCE(?, last_confirmed_stage),
+                           failure_stage=?,
+                           failure_category=?,
+                           terminal_state=COALESCE(?, terminal_state),
+                           delivery_state=COALESCE(?, delivery_state),
+                           delivery_receipt=COALESCE(?, delivery_receipt),
+                           recovery_allowed=COALESCE(?, recovery_allowed),
+                           updated_at=?
+                       WHERE bot=? AND chat=? AND message=?""",
+                    (
+                        run_id, safe_task, safe_stage,
+                        next_f_stage, next_f_cat,
+                        terminal_state, delivery_state, delivery_receipt, safe_rec,
+                        now, self.bot_id, chat, message,
+                    ),
+                )
+
+    def trace(self, chat, message):
+        from .turn_transport import lifecycle_state
+        row = self.db.execute(
+            """SELECT message_key_sha256, request_key_sha256, run_id, task_id,
+                      last_confirmed_stage, failure_stage, failure_category,
+                      terminal_state, delivery_state, delivery_receipt, recovery_allowed, updated_at
+               FROM telegram_run_traces WHERE bot=? AND chat=? AND message=?""",
+            (self.bot_id, chat, message),
+        ).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        data["lifecycle_state"] = lifecycle_state(
+            last_confirmed_stage=data["last_confirmed_stage"],
+            failure_stage=data["failure_stage"],
+            terminal_state=data["terminal_state"],
+            delivery_state=data["delivery_state"],
+            has_run=bool(data["run_id"]),
+        )
+        return data
+
     def ingest(self, update):
         from .channel_work import started
         intake_timing = started()
@@ -476,6 +574,7 @@ class TelegramPilot:
                 self.timeline.queue(chat_id, message_id, "user", text, projection_mode="telegram_received_v2")
         if not inserted:
             return
+        self._trace(chat_id, message_id, last_confirmed_stage="intake", terminal_state="accepting", delivery_state="pending")
         self.diagnostics.record(self.diagnostics.message_key(self.bot_id, chat_id, message_id),
             1, "intake", intake_timing)
         if ordinary:
@@ -521,23 +620,63 @@ class TelegramPilot:
         self._dispatch_ordinary(chat_id, message_id, binding, text, [])
 
     def _dispatch_ordinary(self, chat_id, message_id, binding, text, attachments):
+        from .turn_transport import recovery_policy
         key = self._key(chat_id, message_id)
-        try:
-            # The same accepted run continues in the host after this observer closes.
-            generator = self.gateway.send_dispatch(
-                {"idempotency_key": key}, binding, text, attachments, None
-            )
+        for attempt in (1, 2):
             try:
-                accepted = next(generator)
-            finally:
-                generator.close()
-            if accepted.get("type") != "accepted" or not accepted.get("runId"):
+                # The same accepted run continues in the host after this observer closes.
+                generator = self.gateway.send_dispatch(
+                    {"idempotency_key": key}, binding, text, attachments, None
+                )
+                try:
+                    accepted = next(generator)
+                finally:
+                    generator.close()
+                if accepted.get("type") != "accepted" or not accepted.get("runId"):
+                    self._trace(chat_id, message_id, failure_stage="admission_request",
+                                failure_category="invalid_data", recovery_allowed="reconcile_only")
+                    return
+                self._state(chat_id, message_id, "working", run=accepted["runId"])
+                self._trace(chat_id, message_id, run_id=accepted["runId"], last_confirmed_stage="accepted",
+                            terminal_state="working", clear_failure=True, recovery_allowed="none")
+                self._typing(chat_id)
                 return
-            self._state(chat_id, message_id, "working", run=accepted["runId"])
-            self._typing(chat_id)
-        except RuntimeError:
-            # On failure after admission, lookup is the only permitted next step.
-            return
+            except GatewayRequestError as exc:
+                details = exc.details or {}
+                raw_stage = details.get("stage")
+                if raw_stage == "connect":
+                    f_stage, f_cat = "admission_connect", "transport"
+                elif raw_stage in {"admission_bind", "reception"} and details.get("recoveryAllowed") == "pre_admission_retry":
+                    f_stage, f_cat = raw_stage, "admission_unavailable"
+                elif raw_stage == "bind":
+                    f_stage = "admission_bind"
+                    f_cat = "binding_or_permission" if exc.code.endswith("BINDING_UNAVAILABLE") else "admission_rejected"
+                else:
+                    f_stage = "admission_request"
+                    f_cat = "transport" if exc.code == "GATEWAY_CONNECTION_CLOSED" else "upstream_http_5xx"
+                rec = recovery_policy(last_confirmed_stage="intake", failure_stage=f_stage,
+                                      failure_category=f_cat, terminal_state="admission_unknown", has_run=False)
+                self._trace(chat_id, message_id, failure_stage=f_stage, failure_category=f_cat, recovery_allowed=rec)
+                if attempt == 1 and rec == "pre_admission_retry":
+                    # Only retry when proven unadmitted before run creation, after re-verifying active binding.
+                    try:
+                        current_binding, _ = self._binding(chat_id)
+                    except TelegramUnavailable:
+                        return
+                    if current_binding != binding:
+                        self._state(chat_id, message_id, "binding_changed")
+                        self._trace(chat_id, message_id, failure_stage="binding",
+                                    failure_category="binding_or_permission",
+                                    terminal_state="binding_changed", recovery_allowed="none")
+                        return
+                    time.sleep(0.25)
+                    continue
+                return
+            except RuntimeError:
+                # On failure after admission, lookup is the only permitted next step.
+                self._trace(chat_id, message_id, failure_stage="admission_request",
+                            failure_category="runtime", recovery_allowed="reconcile_only")
+                return
 
     def _pair(self,chat,message,code):
         # No business dispatch is created. A lost acknowledgement cannot replay
@@ -606,8 +745,16 @@ class TelegramPilot:
 
     def _send(self, chat, message, answer):
         self._state(chat, message, "sending")
+        self._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
         receipt = self._confirmed_send(chat, message, answer)
-        self._state(chat, message, "delivered" if receipt else "delivery_unknown", receipt=receipt)
+        if receipt:
+            self._state(chat, message, "delivered", receipt=receipt)
+            self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
+                        delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
+        else:
+            self._state(chat, message, "delivery_unknown", receipt=None)
+            self._trace(chat, message, failure_stage="delivery_sending", failure_category="delivery_unknown",
+                        terminal_state="delivery_unknown", delivery_state="delivery_unknown", recovery_allowed="none")
 
     def _deliver_card_once(self, chat, message, binding, binding_digest, dedupe_key, params, *, result_deadline=None, native_source=None):
         # Authority checks must not consume a send reservation.
@@ -689,16 +836,22 @@ class TelegramPilot:
                     return
             formatted = format_ordinary_telegram_message(text)
             self._state(chat, message, "sending")
+            self._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
             receipt = self._confirmed_send(
                 chat, message, formatted["text"], parse_mode=formatted.get("parse_mode")
             )
             if not receipt or self.db.execute("SELECT 1 FROM telegram_reply_parts WHERE bot=? AND chat=? AND receipt=?",
                                               (self.bot_id, chat, receipt)).fetchone():
                 self._state(chat, message, "delivery_unknown")
+                self._trace(chat, message, failure_stage="delivery_sending", failure_category="delivery_unknown",
+                            terminal_state="delivery_unknown", delivery_state="delivery_unknown", recovery_allowed="none")
                 return
             final = index == len(parts) - 1
             self._state(chat, message, "delivered" if final else "working", receipt=receipt if final else None,
                         confirmed_part=(index, content_digest, receipt), public_answer=answer if final else None)
+            if final:
+                self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
+                            delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
 
     def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
         self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)
@@ -734,10 +887,18 @@ class TelegramPilot:
         # Only the single owning consumer calls this. A surviving sending row
         # is from a prior process and may already have reached Telegram.
         with self.db:
+            interrupted_sends = self.db.execute(
+                "SELECT chat, message FROM messages WHERE bot=? AND state='sending'",
+                (self.bot_id,),
+            ).fetchall()
             self.db.execute(
                 "UPDATE messages SET state='delivery_unknown' WHERE bot=? AND state='sending'",
                 (self.bot_id,),
             )
+        for item in interrupted_sends:
+            self._trace(item["chat"], item["message"], failure_stage="delivery_sending",
+                        failure_category="process_restart", terminal_state="delivery_unknown",
+                        delivery_state="delivery_unknown", recovery_allowed="none")
         rows = self.db.execute(
             "SELECT * FROM messages WHERE bot=? AND state IN ('accepting','working') ORDER BY rowid",
             (self.bot_id,),
@@ -750,6 +911,8 @@ class TelegramPilot:
                 continue
             if digest != row["binding_hash"] or binding is None:
                 self._state(chat, message, "binding_changed")
+                self._trace(chat, message, failure_stage="binding", failure_category="binding_or_permission",
+                            terminal_state="binding_changed", delivery_state="not_sent", recovery_allowed="none")
                 continue
             key = self._key(chat, message)
             try:
@@ -760,12 +923,29 @@ class TelegramPilot:
                 continue
             if not evidence.get("prompt_observed"):
                 self._state(chat, message, "admission_unknown")
+                prior = self.trace(chat, message) or {}
+                f_stage = prior.get("failure_stage") or "admission_unknown"
+                f_cat = prior.get("failure_category") or "process_restart"
+                rec = prior.get("recovery_allowed") if prior.get("failure_stage") else "reconcile_only"
+                self._trace(chat, message, failure_stage=f_stage, failure_category=f_cat,
+                            terminal_state="admission_unknown", delivery_state="not_sent", recovery_allowed=rec)
                 continue
             run_id = evidence["observed_run_id"]
             if row["run_id"] and row["run_id"] != run_id:
                 self._state(chat, message, "admission_unknown")
+                self._trace(chat, message, failure_stage="admission_unknown", failure_category="invalid_data",
+                            terminal_state="admission_unknown", delivery_state="not_sent", recovery_allowed="none")
                 continue
             self._state(chat, message, "working", run=run_id)
+            diag = evidence.get("diagnostic") if isinstance(evidence.get("diagnostic"), dict) else {}
+            self._trace(
+                chat, message, run_id=run_id, task_id=diag.get("taskId"),
+                last_confirmed_stage=diag.get("lastConfirmedStage") or "accepted",
+                failure_stage=diag.get("failureStage"),
+                failure_category=diag.get("failureCategory"),
+                terminal_state=evidence["state"] if evidence["state"] in {"completed", "stopped", "unknown"} else "working",
+                recovery_allowed=diag.get("recoveryAllowed"),
+            )
             has_view = evidence.get("has_result_view")
             if self.result_cards and has_view and evidence["state"] in {"accepted", "completed"}:
                 self.result_cards.remember(chat, message, run_id, digest)

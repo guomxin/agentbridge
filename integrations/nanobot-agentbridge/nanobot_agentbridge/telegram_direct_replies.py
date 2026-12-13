@@ -29,8 +29,17 @@ class DirectReplies:
                     bot INTEGER NOT NULL,chat INTEGER NOT NULL,message INTEGER NOT NULL,
                     task_id TEXT NOT NULL,operation TEXT NOT NULL,digest TEXT NOT NULL,requires_card INTEGER NOT NULL,
                     PRIMARY KEY(bot,chat,message));
-                UPDATE telegram_direct_reply_attempts SET state='delivery_unknown' WHERE state='sending';
             """)
+            interrupted = self.db.execute(
+                "SELECT DISTINCT chat, message FROM telegram_direct_reply_attempts WHERE bot=? AND state='sending'",
+                (self.pilot.bot_id,),
+            ).fetchall()
+            self.db.execute("UPDATE telegram_direct_reply_attempts SET state='delivery_unknown' WHERE state='sending'")
+        if hasattr(self.pilot, "_trace"):
+            for row in interrupted:
+                self.pilot._trace(row["chat"], row["message"], failure_stage="delivery_sending",
+                                  failure_category="process_restart", terminal_state="delivery_unknown",
+                                  delivery_state="delivery_unknown", recovery_allowed="none")
 
     def admit(self, chat, message, binding_hash):
         # Same transaction as new inbound admission. Existing messages never
@@ -56,6 +65,17 @@ class DirectReplies:
                             (state, reason, *key))
         target = "binding_changed" if state == "revoked" else state
         self.pilot._state(key[1], key[2], target)
+        if hasattr(self.pilot, "_trace"):
+            f_stage = "delivery_sending" if state == "delivery_unknown" else ("binding" if state == "revoked" else "delivery_sending")
+            f_cat = "delivery_unknown" if state == "delivery_unknown" else ("binding_or_permission" if state == "revoked" else "other")
+            self.pilot._trace(
+                key[1], key[2],
+                failure_stage=f_stage,
+                failure_category=f_cat,
+                terminal_state=target,
+                delivery_state="delivery_unknown" if state == "delivery_unknown" else "not_sent",
+                recovery_allowed="none",
+            )
 
     def send(self, chat, message, answer, binding_hash):
         from agentbridge.core.chat_mirror import PUBLIC_TEXT_MAX_CHARACTERS, public_mirror_text, split_public_text
@@ -118,6 +138,8 @@ class DirectReplies:
             if not changed:
                 self._finish(key, "rejected", "send_attempt_budget_exhausted")
                 return True
+            if hasattr(self.pilot, "_trace"):
+                self.pilot._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
             try:
                 receipt = self.pilot._confirmed_send(chat, message, formatted["text"],
                     parse_mode=formatted.get("parse_mode"), preserve_rejections=True)
@@ -149,4 +171,7 @@ class DirectReplies:
         with self.db:
             self.db.execute("UPDATE telegram_direct_replies SET state='delivered',reason=NULL WHERE bot=? AND chat=? AND message=?", key)
             self.pilot._state(chat, message, "delivered", receipt=receipt)
+        if hasattr(self.pilot, "_trace"):
+            self.pilot._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
+                              delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
         return True

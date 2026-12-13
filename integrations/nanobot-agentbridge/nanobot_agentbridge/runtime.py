@@ -154,7 +154,7 @@ class CentralReadTool(Tool):
         self.deliver_private = deliver_private
         self.trusted_origins = trusted_origins
         self.registry = registry
-        self.details = PlanDetails() if self.read_only else None
+        self.details = PlanDetails(max_concurrent=2) if self.read_only else None
 
     @property
     def read_only(self):
@@ -226,7 +226,10 @@ class CentralReadTool(Tool):
 
     async def execute(self, **kwargs) -> str:
         tracker = self.registry.read_task
+        on_trace = getattr(self.registry, "on_trace", None)
         receipt = None
+        if on_trace is not None:
+            on_trace("tool_started", tool=self.definition.name, task_id=getattr(tracker, "task_id", None))
         try:
             skill = self.registry.skill_run
             name = self.definition.name
@@ -278,12 +281,17 @@ class CentralReadTool(Tool):
                               if name.startswith("mcp_ab_") and (self.registry.skill_run is None or self.registry.skill_run.permits(name.removeprefix("mcp_ab_")))}
             return await project_result(result, self.binding, self.deliver_private,
                                         self.trusted_origins, public_tool_names=accessible)
-        except Exception:
+        except Exception as exc:
             # The SDK records tool errors in model history. Transport details
             # and presenter exceptions can include private data.
             receipt = None
+            if on_trace is not None:
+                from .turn_transport import category
+                on_trace("tool_error", tool=self.definition.name, task_id=getattr(tracker, "task_id", None), reason=category(exc))
             return ToolResult.error("无法确认此次查询的结果。请在原任务中核对。")
         finally:
+            if receipt is not None and on_trace is not None:
+                on_trace("tool_finished", tool=self.definition.name, task_id=getattr(tracker, "task_id", None))
             if tracker is not None:
                 tracker.observe_read(self.definition.name, receipt)
 
@@ -291,7 +299,7 @@ class CentralReadTool(Tool):
 class CentralTools(ToolRegistry):
     """NanoBot also attempts to register built-in file, shell and agent tools."""
 
-    def __init__(self, skill_run=None, business_context=None, read_task=None, task_files=None):
+    def __init__(self, skill_run=None, business_context=None, read_task=None, task_files=None, on_trace=None):
         super().__init__()
         self.skill_run=skill_run
         self.workspace_oa = False
@@ -300,6 +308,7 @@ class CentralTools(ToolRegistry):
         self.business_context = business_context
         self.read_task = read_task
         self.task_files = task_files
+        self.on_trace = on_trace
 
     def prepare_call(self, name, params):
         if getattr(self.read_task, "input_monitor", None):
@@ -342,6 +351,7 @@ async def run_readonly(
     observe: Callable[[str], Awaitable[None]] | None = None,
     allowed_tools: list[str] | None = None,
     user_request: str | None = None,
+    on_trace: Callable[..., None] | None = None,
 ) -> str:
     """The worker owns both its NanoBot state directory and the user's MCP session."""
     session_key = binding.session_key
@@ -369,7 +379,7 @@ async def run_readonly(
         candidates = candidates | FILE_TOOLS
     projected = candidates.intersection(allowed) | {"agentbridge_server_profile"}
     read_task = coordinator_tool[1] if coordinator_tool else None
-    tools = CentralTools(skill_run, business_context, read_task, task_files)
+    tools = CentralTools(skill_run, business_context, read_task, task_files, on_trace=on_trace)
     tools.workspace_oa = bool(channel == "workspace" and read_task and credential_login and deliver_private)
     governed = {}
     if coordinator_tool is not None:
@@ -424,8 +434,9 @@ async def run_readonly(
     instructions = ""
     if can_select:
         available = {name.removeprefix("mcp_ab_") for name in tools.tool_names}
+        trace_emit = (lambda kind, tool: on_trace(kind, tool=tool, task_id=getattr(read_task, "task_id", None))) if on_trace else None
         instructions = await skill_context(session, getattr(read_task, "host_meta", None), request=requested,
-                                           skill_run=skill_run, prompt=prompt, available=available, tracker=read_task)
+                                           skill_run=skill_run, prompt=prompt, available=available, tracker=read_task, emit=trace_emit)
         if skill_run.exclusive_stop:
             await emit(skill_run.exclusive_stop)
             return skill_run.exclusive_stop
@@ -433,6 +444,8 @@ async def run_readonly(
     provider.skill_context = instructions
     provider.turn_material = skill_run.turn_material if skill_run else None
     provider.read_task = read_task
+    if on_trace is not None:
+        on_trace("model", task_id=getattr(read_task, "task_id", None))
     loop = AgentLoop.from_config(config, tool_registry=tools,provider=provider)
     async with Nanobot(loop, config=config) as bot:
         run = await bot.run_streamed(

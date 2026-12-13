@@ -10,8 +10,10 @@ CATALOG = "agentbridge_task_plan_catalog"
 class PlanDetails:
     """One SDK tool instance per turn. Only overlapping details can share a live lease check."""
 
-    def __init__(self):
-        self.slots = asyncio.Semaphore(3)
+    def __init__(self, *, max_concurrent: int = 3):
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            raise ValueError("max_concurrent must be a positive integer")
+        self.slots = asyncio.Semaphore(max_concurrent)
         self.checks = {}
         self.waiters = {}
 

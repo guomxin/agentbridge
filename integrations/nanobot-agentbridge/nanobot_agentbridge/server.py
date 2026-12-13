@@ -231,6 +231,7 @@ class Host:
                 limit=1_048_576,
             )
             final = None
+            last_stage = "accepted"
             try:
                 async with asyncio.timeout(300):
                     process.stdin.write(json.dumps(payload).encode())
@@ -238,9 +239,19 @@ class Host:
                     process.stdin.close()
                     async for line in process.stdout:
                         event = json.loads(line)
+                        if event.get("kind") == "trace" and final is None:
+                            stage = event.get("stage")
+                            if isinstance(stage, str):
+                                if stage not in {"tool_error", "model_error"}:
+                                    last_stage = stage
+                                self.runs.record_step(
+                                    run_id, stage, tool=event.get("tool"),
+                                    task_id=event.get("taskId"), reason=event.get("category"),
+                                )
+                            continue
                         if event.get("kind") == "failed" and final is None:
                             from .turn_transport import WorkerFailure
-                            raise WorkerFailure(event.get("category"), event.get("stage"))
+                            raise WorkerFailure(event.get("category"), event.get("stage"), last_stage=last_stage)
                         if event.get("kind") == "pending_input" and final is None and payload["privateInputHandoff"]:
                             item = await asyncio.to_thread(original_input, payload)
                             if not item or event.get("proof") != input_proof(payload, item):
@@ -262,8 +273,12 @@ class Host:
                             final = text
                     status = await process.wait()
                 if status or final is None:
-                    raise RuntimeError("SDK outcome unavailable")
+                    from .turn_transport import WorkerFailure
+                    raise WorkerFailure("process_exit", last_stage)
                 return final
+            except TimeoutError:
+                from .turn_transport import WorkerFailure
+                raise WorkerFailure("timeout", last_stage) from None
             finally:
                 if run_id not in self.input_monitors:
                     if process.returncode is None:
@@ -400,7 +415,22 @@ class Host:
             channel = channel_for(record["endpoint_key"])
             if channel == "telegram":
                 from .telegram_reception import validate
-                await validate(self,record,request_key)
+                from .turn_transport import category as failure_category
+                try:
+                    await validate(self,record,request_key)
+                except web.HTTPException:
+                    self.runs.record_admission_failure(
+                        request_key, record["endpoint_id"],
+                        stage="reception", failure_category="binding_or_permission", recovery_allowed="none",
+                    )
+                    raise
+                except Exception as exc:
+                    cat = failure_category(exc)
+                    self.runs.record_admission_failure(
+                        request_key, record["endpoint_id"],
+                        stage="reception", failure_category=cat,
+                    )
+                    raise
             images = validate_attachments(body.get("attachments"), telegram=channel == "telegram")
             if (
                 not isinstance(message, str)
@@ -448,6 +478,7 @@ class Host:
             if entry is None:
                 return {"runId": None}
             from .telegram_pending_read import lookup_answer
+            diag = self.runs.diagnostic(entry["run_id"], **binding)
             return {
                 "runId": entry["run_id"],
                 "state": entry["state"],
@@ -455,6 +486,15 @@ class Host:
                 "hasPrivateCard": bool(waiting or task_card),
                 "cardRevision": card_revision,
                 "hasResultView": bool(pending_query),
+                **({"diagnostic": {
+                    "taskId": diag["taskId"],
+                    "lifecycleState": diag["lifecycleState"],
+                    "lastConfirmedStage": diag["lastConfirmedStage"],
+                    "lastTool": diag["lastTool"],
+                    "failureStage": diag["failureStage"],
+                    "failureCategory": diag["failureCategory"],
+                    "recoveryAllowed": diag["recoveryAllowed"],
+                }} if diag else {}),
                 **(lookup_answer(work["userDir"], entry["run_id"], key[1], entry["answer"])
                    if work and entry["state"] == "completed" else {}),
             }

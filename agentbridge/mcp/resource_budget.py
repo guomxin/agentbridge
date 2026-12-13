@@ -118,9 +118,15 @@ class McpIdentityBudget:
         except (PermissionError, KeyError):
             return await JSONResponse({"error": "invalid_token"}, status_code=401)(scope, receive, send)
         subject = identity["user_subject"]
-        if self.subjects.get(subject, 0) >= self.per_subject or self.active >= self.total:
+        subject_exceeded = self.subjects.get(subject, 0) >= self.per_subject
+        global_exceeded = self.active >= self.total
+        if subject_exceeded or global_exceeded:
             return await JSONResponse(
-                {"error": "MCP_CAPACITY_EXCEEDED", "message": "Too many active requests"},
+                {
+                    "error": "MCP_CAPACITY_EXCEEDED",
+                    "scope": "subject" if subject_exceeded else "global",
+                    "message": "Too many active requests",
+                },
                 status_code=429, headers={"Retry-After": "1"},
             )(scope, receive, send)
         # No await between checking and admission: one ASGI event loop owns these counters.

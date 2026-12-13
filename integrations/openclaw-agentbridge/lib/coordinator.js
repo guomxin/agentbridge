@@ -564,6 +564,9 @@ export class InteractionCoordinator {
           channel: route?.channel || "unknown",
           endpointMode,
         });
+        if (route?.channel === "telegram" && receipts.some(r => r?.delivered || r?.attempted)) {
+          this.telegramReferenceReply?.noteNativeDelivery(sessionKey, { kind: "document", taskId });
+        }
         await this.reportPreparedDocumentDelivery({
           sessionKey,
           taskId,
@@ -2873,6 +2876,7 @@ export class InteractionCoordinator {
       if (outcome !== "unclaimed" && record?.sessionKey === sessionKey) {
         const original = this.nativeCards.original(sessionKey, interaction.interactionId);
         record.delivered = Boolean(original && !original.unreadable);
+        this.telegramReferenceReply?.noteNativeDelivery(sessionKey, { kind: "card", taskId: record?.taskId });
       }
       results.push(outcome);
     }

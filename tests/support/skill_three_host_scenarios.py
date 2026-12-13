@@ -47,6 +47,40 @@ WEEKLY_HEADING = re.compile(
 )
 
 
+_LOG_PRESENTATION_KEYS = frozenset({"page_size", "max_chars", "order", "evidence_format", "include_diagnostics"})
+_LOG_SCOPE_KEYS = frozenset({"user_id", "start_date", "end_date_exclusive"})
+_LOG_CHUNK_KEYS = frozenset({"log_id", "text_offset", "expected_revision"})
+
+
+def _unnarrowed_day_log_query(args):
+    """Require full-day owner scope with zero narrowing filters (matching skill_observations)."""
+    if not isinstance(args, dict):
+        return False
+    if (
+        args.get("start_date") != DAY
+        or args.get("end_date_exclusive") != "2026-08-31"
+        or str(args.get("user_id")) != "17"
+    ):
+        return False
+    present = {k for k, v in args.items() if v is not None}
+    if present & _LOG_CHUNK_KEYS:
+        rev = args.get("expected_revision")
+        offset = args.get("text_offset")
+        if (
+            "after" in present
+            or str(args.get("log_id")) not in ("71", "72")
+            or type(offset) is not int
+            or offset <= 0
+            or not isinstance(rev, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", rev)
+        ):
+            return False
+    extra = present - _LOG_SCOPE_KEYS - _LOG_PRESENTATION_KEYS - _LOG_CHUNK_KEYS - {"after"}
+    if "log_type" in extra and args.get("log_type") == "DAILY":
+        extra.discard("log_type")
+    return not extra
+
+
 def scoped_log_result(skill, answer):
     if skill not in ("issue-tracking", "similar-cases"):
         return True
@@ -585,19 +619,18 @@ class Observer:
             ),
             "publicDelivery": content,
             "sourceScope": (
-                mode not in ("raw-log", "logs", "raw-topic")
-                or bool(
-                    [q for q in evidence if q["capability"] == "database.logs.query"]
-                )
-                and all(
-                    (
-                        q["arguments"].get("start_date") == DAY
-                        and q["arguments"].get("end_date_exclusive") == "2026-08-31"
-                        and str(q["arguments"].get("user_id")) == "17"
+                (
+                    "oa.workflow.pending.list" in queries
+                    if mode == "pending-check"
+                    else mode not in ("raw-log", "logs", "raw-topic")
+                    or bool(
+                        [q for q in evidence if q["capability"] == "database.logs.query"]
                     )
-                    or str(q["arguments"].get("log_id")) in ("71", "72")
-                    for q in evidence
-                    if q["capability"] == "database.logs.query"
+                    and all(
+                        _unnarrowed_day_log_query(q["arguments"])
+                        for q in evidence
+                        if q["capability"] == "database.logs.query"
+                    )
                 )
             ),
             "verbatimDraft": mode != "draft"

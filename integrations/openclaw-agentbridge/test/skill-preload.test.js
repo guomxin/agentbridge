@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boundSkillToolGuard, businessSkillContext, releaseSkillRun, releaseSkillSession,
-  skillBindingMeta } from "../lib/business-skills.js";
+import { boundSkillToolGuard, businessSkillContext, captureWorkLogDraft, noteScopedReadAttempt, originalWorkLogDraft, releaseSkillRun, releaseSkillSession,
+  rememberSkillBinding, skillBindingMeta, unverifiedScopedReadStop, unverifiedWorkLogPreviewStop } from "../lib/business-skills.js";
 
 const version = "2.1.0";
 const scope = {source_id:"source", start_date:"2026-12-01", end_date_exclusive:"2026-12-02", owner_id:"904"};
@@ -174,9 +174,100 @@ for(const profile of ["single","batch"]) test("preliminary "+profile+" uses its 
   const f=fixture({preload:args,pending_check:args},null,result=>{
     result.execution={effects:["read","controlled_write"],capabilities:["oa.workflow.pending.list","oa.leave.approval.prepare"]};
   });
-  assert.match(await f.build("只核对匹配项"),/本轮必读/);
+  const text = await f.build("只核对匹配项");
+  assert.match(text,/本轮必读/);
+  assert.match(text,/必须重新调用 oa_workflow_pending_list/);
+  assert.match(text,/禁止复用对话历史/);
   assert.equal(f.count("agentbridge_skill_get"),1);
   assert.equal(f.guard("oa_workflow_pending_list",{}),null);
   assert.ok(f.guard("oa_leave_approval_prepare",{}));
   assert.ok(f.guard("agentbridge_task_plan_prepare",{}));
+});
+
+test("readGuard rejects narrowing filters while allowing presentation keys and verified long-log chunk continuation", async () => {
+  const preload = {skill_id:"similar-cases", profile:"search", expected_version:version};
+  const f = fixture({preload, log_request:scope});
+  const text = await f.build("找其他类似案例");
+  assert.match(text, /禁止传入 keyword、keywords/);
+  // Presentation keys and DAILY log_type are allowed
+  assert.equal(f.guard("database_execute", {...query, arguments:{...query.arguments, page_size:20, max_chars:12000, order:"asc", evidence_format:"passages", include_diagnostics:false, log_type:"DAILY"}}), null);
+  // Valid long-log continuation chunk is allowed
+  const rev = "a".repeat(64);
+  assert.equal(f.guard("database_execute", {...query, arguments:{...query.arguments, log_id:71, text_offset:1000, expected_revision:rev}}), null);
+  // All narrowing filters are rejected with SKILL_LOG_SCOPE_NARROWED
+  for (const patch of [
+    {keyword:"离线"},
+    {keywords:["离线","掉线"]},
+    {keyword_mode:"any"},
+    {project:"暮云"},
+    {dept_id:12},
+    {log_type:"WEEKLY"},
+    {limit:5},
+  ]) {
+    const res = f.guard("database_execute", {...query, arguments:{...query.arguments, ...patch}});
+    assert.equal(res?.status, "rejected", JSON.stringify(patch));
+    assert.equal(res?.error?.code, "SKILL_LOG_SCOPE_NARROWED", JSON.stringify(patch));
+  }
+  // Standalone log_id or incomplete chunk params remain rejected
+  for (const badChunk of [
+    {log_id:71},
+    {log_id:71, text_offset:0, expected_revision:rev},
+    {log_id:71, text_offset:10, expected_revision:"not-hex"},
+    {log_id:71, text_offset:10, expected_revision:rev, after:{id:1}},
+  ]) {
+    const res = f.guard("database_execute", {...query, arguments:{...query.arguments, ...badChunk}});
+    assert.equal(res?.status, "rejected", JSON.stringify(badChunk));
+  }
+});
+
+test("scoped read verification tracks attempted-but-incomplete reads and workspace work-log previews across releaseSkillRun", async () => {
+  const f = fixture({preload:read, log_request:scope}, selected);
+  await f.build();
+  assert.equal(unverifiedScopedReadStop(f.router, context, f.identity), null);
+  // Rejected read attempt without follow-up complete page triggers fail-closed stop
+  noteScopedReadAttempt(f.router, context, f.identity, "database_execute", {rejected:true});
+  assert.match(unverifiedScopedReadStop(f.router, context, f.identity) || "", /完整日志读取回执/);
+  // Partial page still leaves stop active
+  noteScopedReadAttempt(f.router, context, f.identity, "database_execute", {
+    rejected:false, taskId:"t1",
+    payload:{status:"succeeded", source_id:scope.source_id, capability:"database.logs.query", has_more:true, content_complete:true},
+  });
+  assert.match(unverifiedScopedReadStop(f.router, context, f.identity) || "", /完整日志读取回执/);
+  // Complete final page clears stop
+  noteScopedReadAttempt(f.router, context, f.identity, "database_execute", {
+    rejected:false, taskId:"t1",
+    payload:{status:"succeeded", source_id:scope.source_id, capability:"database.logs.query", has_more:false, content_complete:true, truncated:false},
+  });
+  assert.equal(unverifiedScopedReadStop(f.router, context, f.identity), null);
+
+  // Unverified read stop survives releaseSkillRun until session release
+  const wsContext = {sessionKey:"agent:main:agentbridge-workspace:direct:u1", runId:"ws-r1"};
+  const wsIdentity = {bound:true, binding:{key:"ws-a", channel:"agentbridge-workspace"}};
+  const wsRouter = {enabled:true, resolveToolContext:()=>wsIdentity, catalogCacheKeyForBinding:()=>"ws-cred", endpointKeyForSession:()=>"workspace:u1", catalogCache:new Map()};
+  const wsFixture = fixture({preload:read, log_request:scope}, selected);
+  wsFixture.identity.binding = wsIdentity.binding;
+  wsFixture.router.enabled = true;
+  await wsFixture.build(pin, wsContext);
+  noteScopedReadAttempt(wsFixture.router, wsContext, wsFixture.identity, "database_execute", {rejected:true});
+  releaseSkillRun(wsFixture.router, wsContext);
+  assert.match(unverifiedScopedReadStop(wsFixture.router, wsContext, wsFixture.identity) || "", /完整日志读取回执/);
+  releaseSkillSession(wsFixture.router, wsContext.sessionKey);
+  assert.equal(unverifiedScopedReadStop(wsFixture.router, wsContext, wsFixture.identity), null);
+
+  // Workspace oa-work-log preview captures verified draft and stops uncompleted preview after releaseSkillRun
+  const wsPreviewCtx = {sessionKey:"agent:main:agentbridge-workspace:direct:u2", runId:"ws-p1"};
+  rememberSkillBinding(wsRouter, wsPreviewCtx, wsIdentity, {status:"succeeded", binding_id:"b1", skill_id:"oa-work-log", profile:"preview"});
+  releaseSkillRun(wsRouter, wsPreviewCtx);
+  assert.equal(originalWorkLogDraft(wsRouter, wsPreviewCtx.sessionKey, wsPreviewCtx.runId), null);
+  assert.match(unverifiedWorkLogPreviewStop(wsRouter, wsPreviewCtx.sessionKey, wsPreviewCtx.runId) || "", /尚未取得原任务的工作日志草稿/);
+
+  const wsPreviewOk = {sessionKey:"agent:main:agentbridge-workspace:direct:u2", runId:"ws-p2"};
+  rememberSkillBinding(wsRouter, wsPreviewOk, wsIdentity, {status:"succeeded", binding_id:"b2", skill_id:"oa-work-log", profile:"preview"});
+  captureWorkLogDraft(wsRouter, wsPreviewOk, wsIdentity, "task-ws", {structuredContent:{plan:{
+    taskId:"task-ws", planId:"plan-ws", state:"succeeded",
+    resultProjection:{schemaVersion:"agentbridge.plan-result-projection.v1", visibility:"user_private", kind:"private_draft", result:{draft:"工作台核实草稿"}},
+  }}});
+  releaseSkillRun(wsRouter, wsPreviewOk);
+  assert.equal(originalWorkLogDraft(wsRouter, wsPreviewOk.sessionKey, wsPreviewOk.runId), "工作台核实草稿");
+  assert.equal(unverifiedWorkLogPreviewStop(wsRouter, wsPreviewOk.sessionKey, wsPreviewOk.runId), null);
 });

@@ -131,11 +131,23 @@ def telegram_original(service, *, text, subject, token, host, host_instance, reg
                       endpoint_key, pairing_protocol):
     """Resolve one original form. This read never issues a presentation or a new task."""
     from agentbridge.core.native_telegram_card_state import read_state
+    from agentbridge.core.tasks import TaskNotFound
 
     target = request(text)
     if not target:
         return {"status": "ordinary"}
-    endpoint = service.tasks.endpoint_for_key(user_subject=subject, agent_host=host, endpoint_key=endpoint_key)
+    try:
+        endpoint = service.tasks.endpoint_for_key(user_subject=subject, agent_host=host, endpoint_key=endpoint_key)
+    except TaskNotFound:
+        with service.tasks._connect() as db:
+            known = db.execute(
+                """SELECT 1 FROM client_endpoints
+                   WHERE user_subject=? AND agent_host=? AND endpoint_key=? LIMIT 1""",
+                (subject, host, endpoint_key),
+            ).fetchone()
+        if known is not None:
+            raise PermissionError("需要原私聊的有效绑定。") from None
+        return {"status": "new" if target[1] is not None else "not_found"}
     if (endpoint["client_type"] != "telegram" or endpoint["state"] != "active"
             or endpoint["token_id"] != token):
         raise PermissionError("需要原私聊的有效绑定。")

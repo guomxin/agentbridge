@@ -306,3 +306,97 @@ test("catalog retries one refused connection but never ambiguous outcomes or tas
     assert.equal(attempts,count);
   }
 });
+
+test("bounds concurrent agentbridge_task_plan_catalog calls, supports abort while queued, and enforces beforeSend veto", async () => {
+  let active = 0;
+  let peak = 0;
+  const started = [];
+  const releases = [];
+  const client = createAgentBridgeMcpClient({
+    endpoint: { url: "http://127.0.0.1:9001/mcp", timeoutSeconds: 5 },
+    tokenEnv: "TOKEN",
+    env: { TOKEN: "secret-token" },
+    fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      const itemName = body.params?.arguments?.name;
+      started.push(itemName);
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((resolve) => releases.push(resolve));
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { structuredContent: { name: itemName } },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      } finally {
+        active -= 1;
+      }
+    },
+  });
+
+  const abortController = new AbortController();
+  let revoked = false;
+  const calls = [];
+  for (let i = 0; i < 6; i += 1) {
+    calls.push(
+      client.callToolResult(
+        "agentbridge_task_plan_catalog",
+        { view: "detail", name: `cap_${i}` },
+        {
+          signal: i === 2 ? abortController.signal : undefined,
+          beforeSend: i === 3 ? () => (revoked ? { __agentbridgeBlocked: { status: "rejected" } } : undefined) : undefined,
+        },
+      ),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(peak, 2);
+  assert.deepEqual(started, ["cap_0", "cap_1"]);
+
+  // Abort queued call 2 and revoke queued call 3 before releasing the first batch.
+  abortController.abort(new Error("cancelled"));
+  revoked = true;
+  await assert.rejects(calls[2], (err) => err instanceof McpCallError && err.code === "MCP_TIMEOUT");
+
+  while (releases.length > 0 || active > 0) {
+    const release = releases.shift();
+    if (release) release();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  const settled = await Promise.all([calls[0], calls[1], calls[3], calls[4], calls[5]]);
+  assert.equal(peak, 2);
+  assert.equal(started.includes("cap_2"), false);
+  assert.equal(started.includes("cap_3"), false);
+  assert.deepEqual(settled[2], { __agentbridgeBlocked: { status: "rejected" } });
+  assert.deepEqual(
+    [settled[0], settled[1], settled[3], settled[4]].map((r) => r.structuredContent.name),
+    ["cap_0", "cap_1", "cap_4", "cap_5"],
+  );
+});
+
+test("preserves sanitized capacityScope on HTTP 429 without retrying", async () => {
+  let attempts = 0;
+  const client = createAgentBridgeMcpClient({
+    endpoint: { url: "http://127.0.0.1:9001/mcp", timeoutSeconds: 5 },
+    tokenEnv: "TOKEN",
+    env: { TOKEN: "secret-token" },
+    fetchImpl: async () => {
+      attempts += 1;
+      return new Response(
+        JSON.stringify({ error: "MCP_CAPACITY_EXCEEDED", scope: "subject", message: "Too many active requests" }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+      );
+    },
+  });
+  await assert.rejects(
+    client.callTool("agentbridge_task_plan_catalog", { view: "summary" }),
+    (error) => error instanceof McpCallError && error.code === "MCP_HTTP_429"
+      && error.retryable === false && error.capacityScope === "subject",
+  );
+  assert.equal(attempts, 1);
+});
