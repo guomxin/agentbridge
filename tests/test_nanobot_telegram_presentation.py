@@ -102,7 +102,7 @@ def test_business_views_match_closed_schema_and_ignore_arbitrary_payload_labels(
         schema["properties"]["display"]["properties"]["businessView"]["properties"]["profileId"]["enum"]
     )
     assert set(BUSINESS_VIEWS.keys()) == set(bview_def)
-    assert len(BUSINESS_VIEWS) == 29
+    assert len(BUSINESS_VIEWS) == 30
 
     for profile_id, (view_kind, expected_label) in BUSINESS_VIEWS.items():
         card = _interaction(

@@ -118,6 +118,7 @@ class BusinessDraftCardTests(unittest.TestCase):
         for identity, source_effect, expected in (
             ("oa.business_settlement.approval", "当前结算审批，不执行付款", "当前结算审批，不执行付款"),
             ("oa.business_settlement.approval", "", "不登记或执行付款"),
+            ("oa.annual_leave_quota.approval", "", "不修改处理方式或年假天数"),
             ("oa.intellectual_property_reward.acknowledgement", "仅记录本人的阅办知会", "仅记录本人的阅办知会"),
             ("smartlight.alarm.remark.update", "", "留空会清除原备注"),
         ):

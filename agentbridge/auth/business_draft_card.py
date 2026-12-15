@@ -12,7 +12,11 @@ from agentbridge.auth.field_card import _document, _render_control, _render_revi
 from agentbridge.auth.reading_content import project_draft_state
 from agentbridge.adapters.taihua import TAIHUA_WORK_LOG_FIELD_CARD_SCHEMA
 from agentbridge.adapters.seeyon_meeting_room_application import MEETING_ROOM_APPLICATION_FIELD_CARD_SCHEMA
-from agentbridge.adapters.seeyon_pending_actions import BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA, LEAVE_APPROVAL_FIELD_CARD_SCHEMA
+from agentbridge.adapters.seeyon_pending_actions import (
+    ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA,
+    BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA,
+    LEAVE_APPROVAL_FIELD_CARD_SCHEMA,
+)
 from agentbridge.core.business_draft_profiles import PROFILES, profile_for_source
 
 
@@ -264,6 +268,8 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     default_effect = str(ui.get("effect") or registered.effect or legacy.get("schema", {}).get("effect") or "执行已核对的本次操作")
     if registered.review_kind == "business_settlement":
         default_effect = BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA["effect"]
+    elif registered.review_kind == "annual_leave_quota":
+        default_effect = ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA["effect"]
     # Keep the bound effect verbatim. Some previews describe the resulting
     # state only, so retain the additional action scope alongside that effect.
     effect_scope = {

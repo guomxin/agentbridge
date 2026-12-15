@@ -34,6 +34,7 @@ export const AGENTBRIDGE_GOVERNED_ENTRY_TOOL_NAMES = Object.freeze([
   "oa_intellectual_property_reward_acknowledgement_prepare",
   "oa_overtime_approval_prepare",
   "oa_leave_approval_prepare",
+  "oa_annual_leave_quota_approval_prepare",
   "oa_resignation_approval_prepare",
   "oa_work_handover_approval_prepare",
   "oa_flight_application_approval_prepare",

@@ -780,7 +780,7 @@ test('weekly report and handover layouts retain full source material and distinc
 });
 
 test('all registered review layouts expose their existing key facts without editable decisions', () => {
-  assert.equal(Object.keys(REVIEW_DESIGNS).length, 24);
+  assert.equal(Object.keys(REVIEW_DESIGNS).length, 25);
   for (const [kind, design] of Object.entries(REVIEW_DESIGNS)) {
     const document = createDocument(), target = document.createElement('div');
     target.querySelectorAll = () => [];

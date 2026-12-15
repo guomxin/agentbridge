@@ -18,9 +18,11 @@ from agentbridge.core.host_contract import HostLeaseConflict
 from tests.authorization_fixtures import grant_permissions
 from tests.support.latency_acceptance import LatencyAcceptanceFixture, LatencyContract, OWNER
 from tests.test_seeyon_pending_actions import ALL_PENDING_PROFILES
-from tests.support.telegram_result_acceptance import add_quarterly_affair, add_reward_affair, add_settlement_affair
+from tests.support.telegram_result_acceptance import (
+    add_annual_leave_quota_affair, add_quarterly_affair, add_reward_affair, add_settlement_affair,
+)
 
-CURRENT_PROFILES = (*ALL_PENDING_PROFILES, "quarterly_performance", "intellectual_property_reward", "business_settlement")
+CURRENT_PROFILES = (*ALL_PENDING_PROFILES, "quarterly_performance", "intellectual_property_reward", "business_settlement", "annual_leave_quota")
 
 
 class TelegramResultViewTests(unittest.TestCase):
@@ -45,6 +47,7 @@ class TelegramResultViewTests(unittest.TestCase):
         add_quarterly_affair(self.fixture)
         add_reward_affair(self.fixture)
         add_settlement_affair(self.fixture)
+        add_annual_leave_quota_affair(self.fixture)
         self.source = self.query()
         self.views = ResultViewService(self.service)
 

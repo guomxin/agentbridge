@@ -904,6 +904,8 @@ class CentralCapabilityServiceTests(unittest.TestCase):
             "oa.intellectual_property_reward.acknowledge",
             "oa.overtime.approval.prepare",
             "oa.overtime.approve",
+            "oa.annual_leave_quota.approval.prepare",
+            "oa.annual_leave_quota.approve",
             "oa.resignation.approval.prepare",
             "oa.work_handover.approval.prepare",
             "oa.resignation.approve",

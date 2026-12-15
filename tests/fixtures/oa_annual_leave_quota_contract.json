@@ -1,0 +1,111 @@
+{
+  "capabilities": [
+    {
+      "name": "oa.annual_leave_quota.approval.prepare",
+      "version": "0.2.0",
+      "description": "Collect a trusted opinion, validate one exact pending annual leave quota item, and create separate approval confirmation.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "affair_id": {
+            "type": "string"
+          },
+          "opinion": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "input_submission_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "affair_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "effect": "controlled_write",
+      "adapter": "seeyon-central",
+      "workflow": "annual-leave-quota-prepare-v1",
+      "system": "oa"
+    },
+    {
+      "name": "oa.annual_leave_quota.approve",
+      "version": "0.2.0",
+      "description": "Consume one trusted authorization, process the frozen annual leave quota item, and verify complete pending absence and the exact done identity.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "authorization_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "effect": "controlled_write",
+      "adapter": "seeyon-central",
+      "workflow": "annual-leave-quota-commit-v1",
+      "system": "oa"
+    }
+  ],
+  "definition": {
+    "commit_capability": "oa.annual_leave_quota.approve",
+    "field_schema": {
+      "schema_version": "agentbridge.oa_annual_leave_quota_approval_fields.v1",
+      "title": "填写年假剩余额度审批意见",
+      "system": "致远 OA",
+      "effect": "审批通过一条年假剩余额度处理审批单的审核节点，不修改处理方式或年假天数",
+      "submit_label": "提交审批意见",
+      "notice": "提交意见后还需在独立授权卡中核对精确事项；授权前不会处理待办。",
+      "fields": [
+        {
+          "name": "opinion",
+          "label": "处理意见",
+          "control": "textarea",
+          "required": true,
+          "max_length": 1000,
+          "rows": 4
+        }
+      ]
+    },
+    "context_fields": [
+      "affair_id"
+    ],
+    "prepare_function": "prepare_annual_leave_quota_approval",
+    "commit_function": "approve_annual_leave_quota",
+    "contract_error": "agentbridge.adapters.seeyon_pending_actions.PendingActionContractMismatch",
+    "outcome_error": "agentbridge.adapters.seeyon_pending_actions.PendingActionOutcomeUnknown",
+    "field_message": "The annual-leave-quota approval opinion must be entered in the trusted field card.",
+    "authorization_message": "The annual-leave-quota approval requires trusted confirmation.",
+    "preflight_function": "preflight_pending_action",
+    "preflight_profile": "annual_leave_quota"
+  },
+  "permission": {
+    "id": "oa.annual_leave_quota.approve",
+    "label": "年假剩余额度处理审批",
+    "capabilities": [
+      "oa.annual_leave_quota.approval.prepare",
+      "oa.annual_leave_quota.approve"
+    ],
+    "tools": [
+      "oa_annual_leave_quota_approval_prepare"
+    ],
+    "legacy_scopes": [
+      "oa:write:approval"
+    ],
+    "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+    "resource": "绑定下游账号实际可见范围"
+  },
+  "planning": {
+    "oa.annual_leave_quota.approval.prepare": null,
+    "oa.annual_leave_quota.approve": null
+  }
+}

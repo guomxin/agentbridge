@@ -39,6 +39,8 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
                 "oa.addressbook.person.search",
                 "oa.addressbook.private_contact.get",
                 "oa.addressbook.private_contact.search",
+                "oa.annual_leave_quota.approval.prepare",
+                "oa.annual_leave_quota.approve",
                 "oa.attendance_confirmation.confirm",
                 "oa.attendance_confirmation.prepare",
                 "oa.business_settlement.approval.prepare",

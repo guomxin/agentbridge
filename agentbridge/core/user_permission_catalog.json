@@ -459,6 +459,22 @@
       "resource": "绑定下游账号实际可见范围"
     },
     {
+      "id": "oa.annual_leave_quota.approve",
+      "label": "年假剩余额度处理审批",
+      "capabilities": [
+        "oa.annual_leave_quota.approval.prepare",
+        "oa.annual_leave_quota.approve"
+      ],
+      "tools": [
+        "oa_annual_leave_quota_approval_prepare"
+      ],
+      "legacy_scopes": [
+        "oa:write:approval"
+      ],
+      "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+      "resource": "绑定下游账号实际可见范围"
+    },
+    {
       "id": "oa.resignation.approve",
       "label": "离职审批",
       "capabilities": [

@@ -27,11 +27,12 @@ from tests.test_seeyon_work_handover import HandoverFrame, snapshot as handover_
 from tests.test_seeyon_flight_application import FlightFrame, snapshot as flight_snapshot
 from tests.test_seeyon_missed_punch import FakeAdapter as MissedAdapter, FakeApprovalPage
 from tests.test_seeyon_business_settlement import SettlementFrame, snapshot as settlement_snapshot
+from tests.test_seeyon_annual_leave_quota import AnnualLeaveQuotaFrame, snapshot as annual_leave_quota_snapshot
 from tests.test_seeyon_quarterly_performance import PerformanceFrame, snapshot as performance_snapshot
 from tests.test_seeyon_intellectual_property_reward import RewardFrame, snapshot as reward_snapshot
 
 # Preserve ALL_PENDING_PROFILES as the historical 14-type benchmark contract.
-FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "quarterly_performance",
+FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "annual_leave_quota", "quarterly_performance",
                         "intellectual_property_reward")
 
 
@@ -66,13 +67,16 @@ def _preview_pdf():
 
 
 def oa_case(profile, affair_id):
-    if profile in {"business_settlement", "quarterly_performance", "intellectual_property_reward"}:
+    if profile in {"business_settlement", "annual_leave_quota", "quarterly_performance", "intellectual_property_reward"}:
         from agentbridge.adapters import seeyon_business_settlement as settlement
+        from agentbridge.adapters import seeyon_annual_leave_quota as annual_leave_quota
         from agentbridge.adapters import seeyon_quarterly_performance as performance
         from agentbridge.adapters import seeyon_intellectual_property_reward as reward
         module, snapshot, title = {
             "business_settlement": (settlement, settlement_snapshot,
                 "【报销】业务结算单-合成申请人-2026-10-22-报销并付款-155.00-个人账户-合成收款人"),
+            "annual_leave_quota": (annual_leave_quota, annual_leave_quota_snapshot,
+                "(自动发起)【HR】年假剩余额度处理审批单(合成员工 2026-12-11 16:28)"),
             "quarterly_performance": (performance, performance_snapshot, "【绩效】部门季度绩效考核汇总-合成部门"),
             "intellectual_property_reward": (reward, reward_snapshot, "【知识产权】知识产权奖励审批单-合成申请"),
         }[profile]
@@ -81,14 +85,20 @@ def oa_case(profile, affair_id):
         fixture["source"]["title"] = title
         fixture["detail"]["fields"] = [{"name": module.FIELD_LABELS[field["id"]], "value": field["value"]}
             for field in fixture["row_snapshot"]["fields"]]
-        if profile == "quarterly_performance":
+        if profile == "annual_leave_quota":
+            fixture["detail"]["fields"].extend([
+                {"name": "您好！您在本年度可休年假共", "value": "10.00 天，已休年假 6.16 天，截止目前剩余年假 3.84 天。"},
+                {"name": "请选择剩余年休假处理方式", "value": "本年12月31日之前休完 本年度剩余年休假顺延至次年3月31日休完"},
+            ])
+        elif profile == "quarterly_performance":
             fixture["detail"]["fields"].extend([{"name": "等级名称", "value": "原始季度绩效等级规则"},
                 {"name": "姓名", "value": "合成员工明细"}])
         elif profile == "intellectual_property_reward":
             fixture["detail"]["fields"].append({"name": "姓名", "value": "合成申请人"})
-        fixture["signals"].update(node_policy="报销审批" if profile == "business_settlement" else "inform",
-            node_policy_name="报销审批" if profile == "business_settlement" else "知会",
-            attitude_codes=["agree", "disagree"] if profile == "business_settlement" else [])
+        node_policy = "报销审批" if profile == "business_settlement" else "审核" if profile == "annual_leave_quota" else "inform"
+        node_policy_name = node_policy if profile in {"business_settlement", "annual_leave_quota"} else "知会"
+        attitudes = ["agree", "disagree"] if profile in {"business_settlement", "annual_leave_quota"} else []
+        fixture["signals"].update(node_policy=node_policy, node_policy_name=node_policy_name, attitude_codes=attitudes)
         fixture["signals"]["identity"].update(template_id=module.TEMPLATE_ID, form_app_id=module.FORM_APP_ID, body_type="20")
     elif profile == "missed_punch":
         source, detail = MissedAdapter().resolve_workflow_detail(None, collection="pending", affair_id="affair-1")
@@ -137,8 +147,8 @@ class FullOaPage(SyntheticOaPage):
                 return [HandoverFrame(fixture["row_snapshot"])]
             if fixture["profile"] == "flight_application":
                 return [FlightFrame(fixture["row_snapshot"])]
-            frame = {"business_settlement": SettlementFrame, "quarterly_performance": PerformanceFrame,
-                     "intellectual_property_reward": RewardFrame}.get(fixture["profile"])
+            frame = {"business_settlement": SettlementFrame, "annual_leave_quota": AnnualLeaveQuotaFrame,
+                     "quarterly_performance": PerformanceFrame, "intellectual_property_reward": RewardFrame}.get(fixture["profile"])
             if frame:
                 return [frame(fixture["row_snapshot"])]
         return super().frames

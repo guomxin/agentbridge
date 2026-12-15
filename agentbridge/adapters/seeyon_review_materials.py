@@ -87,6 +87,11 @@ def review_materials(profile, detail, business_snapshot=None):
     if profile == "flight_application" and snapshot:
         from agentbridge.adapters.seeyon_flight_application import FIELD_LABELS, LEG_FIELDS
         sections.append(_table("flight-legs", "航段明细", snapshot, FIELD_LABELS, LEG_FIELDS))
+    if profile == "annual_leave_quota" and snapshot:
+        from agentbridge.adapters.seeyon_annual_leave_quota import FIELD_LABELS, MASTER_FIELDS
+        sections.append({"id": "annual-leave-quota-information", "title": "年假剩余额度处理信息（只读）", "kind": "facts",
+                         "fields": [{"label": FIELD_LABELS[field["id"]], "value": field["value"]}
+                                    for field in snapshot.get("fields") or [] if field["id"] in MASTER_FIELDS]})
     if fields:
         sections.append({"id": "original-fields", "title": "原始表单字段", "kind": "facts", "fields": fields})
     if material["text"]:

@@ -146,6 +146,31 @@ CONTRACT["permissions"][SC] = SETTLEMENT["permission"]
 CONTRACT["capability_permissions"].update({SP: SC, SC: SC})
 CONTRACT["planning"].update(SETTLEMENT["planning"])
 
+# Annual-leave-quota approval retains an independent form, permission, and review contract.
+ANNUAL_LEAVE = json.loads((Path(__file__).parent / "fixtures/oa_annual_leave_quota_contract.json").read_text())
+AP, AC = "oa.annual_leave_quota.approval.prepare", "oa.annual_leave_quota.approve"
+for key, values in (("registry_order", [AP, AC]), ("catalog_order", [AP]), ("scope_order", [AP, AC])):
+    index = CONTRACT[key].index("oa.resignation.approval.prepare")
+    CONTRACT[key][index:index] = values
+for key, anchor, values in (
+    ("commits", "oa.resignation.approve", [[AC, AP]]),
+    ("scopes", "oa.resignation.approval.prepare", [[AP, ["oa:write:approval"]], [AC, ["oa:write:approval"]]]),
+):
+    index = next(i for i, item in enumerate(CONTRACT[key]) if item[0] == anchor)
+    CONTRACT[key][index:index] = values
+index = next(i for i, spec in enumerate(CONTRACT["capabilities"]) if spec["name"] == "oa.resignation.approval.prepare")
+CONTRACT["capabilities"][index:index] = ANNUAL_LEAVE["capabilities"]
+for spec in CONTRACT["capabilities"]:
+    if spec["name"] == "oa.workflow.pending.batch.prepare":
+        enum = spec["input_schema"]["properties"]["workflow_types"]["items"]["enum"]
+        enum.insert(enum.index("resignation"), "annual_leave_quota")
+index = next(i for i, item in enumerate(CONTRACT["definitions"]) if item[0] == "oa.resignation.approval.prepare")
+CONTRACT["definitions"].insert(index, [AP, ANNUAL_LEAVE["definition"]])
+CONTRACT["function_names"].extend(["prepare_annual_leave_quota_approval", "approve_annual_leave_quota"])
+CONTRACT["permissions"][AC] = ANNUAL_LEAVE["permission"]
+CONTRACT["capability_permissions"].update({AP: AC, AC: AC})
+CONTRACT["planning"].update(ANNUAL_LEAVE["planning"])
+
 DEFINITIONS = deepcopy(dict(CONTRACT["definitions"]))
 # The immutable migration fixture predates initial missed-punch material review.
 # The only declaration delta is a read-only preflight inherited by both aliases.
@@ -210,11 +235,11 @@ def test_oa_write_fixture_remains_the_frozen_5020bf6_contract():
     assert hashlib.sha256(CONTRACT_BYTES).hexdigest() == (
         "5815e56c49564f20a8b67a0acb588a84c0937b6a8a958f53d7725ccd69606d3e"
     )
-    assert len(SPECS) == 56
-    assert len(DEFINITIONS) == 29
-    assert len(CONTRACT["commits"]) == 27
-    assert sum("preflight_function" in definition for _, definition in CONTRACT["definitions"]) == 17
-    assert len(PREFLIGHT_PREPARES) == 17
+    assert len(SPECS) == 58
+    assert len(DEFINITIONS) == 30
+    assert len(CONTRACT["commits"]) == 28
+    assert sum("preflight_function" in definition for _, definition in CONTRACT["definitions"]) == 18
+    assert len(PREFLIGHT_PREPARES) == 18
 
 
 def test_full_registry_catalog_and_scope_insertion_orders_are_unchanged():
@@ -351,14 +376,14 @@ def test_new_declarations_project_the_frozen_pair_or_alias_contract(prepare_name
 
 def test_unified_declarations_cover_exactly_twenty_three_pairs_and_two_prepare_aliases():
     assert list(OA_WRITE_DECLARATIONS) == NEW_PREPARES
-    assert len(PAIR_PREPARES) == 23
+    assert len(PAIR_PREPARES) == 24
     specs = oa_write_capability_specs_by_name()
     expected_names = {
         name for prepare in NEW_PREPARES
         for name in (prepare, DEFINITIONS[prepare]["commit_capability"])
     }
     assert set(specs) == expected_names
-    assert len(specs) == 48
+    assert len(specs) == 50
     for name, spec in specs.items():
         assert spec.to_dict() == SPECS[name]
         _change_schema(spec)
@@ -549,7 +574,7 @@ def test_prepare_alias_constructor_preserves_arguments_and_lazy_dynamic_builder(
 
 def test_pending_verification_revision_is_limited_to_fourteen_versioned_pairs():
     assert len(PENDING_REVISION) == 28
-    expected_prepares = (set(PREFLIGHT_PREPARES) - {QP, RP, SP}) | {CANONICAL_PREPARE}
+    expected_prepares = (set(PREFLIGHT_PREPARES) - {QP, RP, SP, AP}) | {CANONICAL_PREPARE}
     expected_commits = {DEFINITIONS[name]["commit_capability"] for name in expected_prepares}
     assert set(PENDING_REVISION) == expected_prepares | expected_commits
     for name, change in PENDING_REVISION.items():

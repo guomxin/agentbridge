@@ -1,7 +1,7 @@
 {
   "schemaVersion": "agentbridge.skills.v1",
   "id": "oa-pending",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "name": "OA 待办办理",
   "description": "对已支持的 OA 待办核对处理依据，通过可信卡完成单项或逐项办理，并核验处理结果。",
   "executionMode": "controlled_action",
@@ -16,6 +16,7 @@
       "any": [
         "oa.missed_punch.approve",
         "oa.leave.approve",
+        "oa.annual_leave_quota.approve",
         "oa.business_trip.approve",
         "oa.business_settlement.approve",
         "oa.flight_application.approve",
@@ -41,6 +42,7 @@
         ],
         "allow_batch": false,
         "capabilities": [
+          "oa.annual_leave_quota.approval.prepare",
           "oa.attendance_confirmation.prepare",
           "oa.business_settlement.approval.prepare",
           "oa.business_trip.approval.prepare",
@@ -75,6 +77,7 @@
       "any": [
         "oa.missed_punch.approve",
         "oa.leave.approve",
+        "oa.annual_leave_quota.approve",
         "oa.business_trip.approve",
         "oa.business_settlement.approve",
         "oa.flight_application.approve",
@@ -100,6 +103,7 @@
         ],
         "allow_batch": true,
         "capabilities": [
+          "oa.annual_leave_quota.approval.prepare",
           "oa.attendance_confirmation.prepare",
           "oa.business_settlement.approval.prepare",
           "oa.business_trip.approval.prepare",

@@ -476,6 +476,7 @@ export const REVIEW_DESIGNS = {
   intellectual_property_reward: {title: "知识产权奖励知会材料", family: "ownership", keys: ["申请人", "工号", "所属部门", "申请日期", "奖项名称", "奖励金额", "奖励事由", "团队负责人", "团队负责人部门"]},
   overtime: {title: "加班申请", family: "time", keys: ["姓名", "申请开始时间", "实际开始时间", "加班事由"]},
   leave: {title: "请假申请", family: "time", keys: ["申请人", "请假类型", "开始时间", "结束时间", "请假天数", "请假小时", "事由"]},
+  annual_leave_quota: {title: "年假剩余额度处理材料", family: "time", keys: ["姓名", "年假总天数（天）", "已休年假（天）", "剩余年假（天）", "剩余年休假处理方式", "审批意见"]},
   resignation: {title: "离职申请材料", family: "personnel", keys: ["员工", "所属部门", "岗位", "入职时间", "申请离职时间", "离职原因"]},
   work_handover: {title: "工作与财务交接", family: "handover", keys: ["移交人", "移交人部门", "交接日期", "交接类别", "监交人"]},
   flight_application: {title: "乘机申请与航段", family: "journey", keys: ["申请人", "部门", "申请日期"]},
@@ -504,6 +505,7 @@ export const REVIEW_FOCUS = {
   intellectual_property_reward: [["原奖项与金额", ["奖项名称", "奖励金额", "奖励事由"]], ["人员与部门", ["申请人", "所属部门", "团队负责人", "团队负责人部门"]]],
   overtime: [["申请与实际时段", ["申请开始时间", "申请结束时间", "实际开始时间", "实际结束时间"]], ["申请事由", ["姓名", "加班事由"]]],
   leave: [["假别与时段", ["请假类型", "开始时间", "结束时间"]], ["天数与小时口径", ["请假天数", "请假小时"]], ["请假事由", ["申请人", "事由"]]],
+  annual_leave_quota: [["员工与处理方式", ["姓名", "剩余年休假处理方式"]], ["年假额度统计", ["年假总天数（天）", "已休年假（天）", "剩余年假（天）"]]],
   missed_punch: [["补签时段", ["开始时间", "结束时间"]], ["补签说明", ["申请人", "补签原因", "事由说明"]]],
   resignation: [["人员与日期", ["员工", "所属部门", "岗位", "入职时间", "申请离职时间"]], ["原申请说明", ["离职原因"]]],
   work_handover: [["交接责任", ["移交人", "移交人部门", "监交人"]], ["交接安排", ["交接日期", "交接类别"]]],
@@ -560,7 +562,7 @@ function flatReviewLabel(kind, header, anchor, label) {
 // never to an arbitrary row with the same value. Ambiguous matches stay separate.
 export function reviewSourceAliases(review, kind = review?.kind || '') {
   const original = new Map(), structured = new Map(), aliases = new Map();
-  const factSections = {business_settlement:['settlement-information'], intellectual_property_reward:['reward-information'], meeting_reply:['meeting'],
+  const factSections = {business_settlement:['settlement-information'], intellectual_property_reward:['reward-information'], annual_leave_quota:['annual-leave-quota-information'], meeting_reply:['meeting'],
     weekly_report:['current-week','next-week']};
   const originalFacts = new Map(), structuredFacts = new Map();
   const uniqueFact = (map, field, anchor) => map.set(field.label, map.has(field.label) ? null : {field, anchor});

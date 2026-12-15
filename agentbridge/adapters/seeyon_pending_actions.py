@@ -13,6 +13,12 @@ from agentbridge.adapters.seeyon_review_materials import (
     require_reviewable_materials, review_materials,
 )
 
+from agentbridge.adapters.seeyon_annual_leave_quota import (
+    TEMPLATE_ID as ANNUAL_LEAVE_QUOTA_TEMPLATE_ID,
+    FORM_APP_ID as ANNUAL_LEAVE_QUOTA_FORM_APP_ID,
+    annual_leave_quota_business_snapshot,
+    annual_leave_quota_summary_fields,
+)
 from agentbridge.adapters.seeyon_business_trip import (
     BUSINESS_TRIP_FORM_APP_ID,
     BUSINESS_TRIP_TEMPLATE_ID,
@@ -64,6 +70,8 @@ OVERTIME_APPROVAL_PREPARE_CAPABILITY = "oa.overtime.approval.prepare"
 OVERTIME_APPROVE_CAPABILITY = "oa.overtime.approve"
 LEAVE_APPROVAL_PREPARE_CAPABILITY = "oa.leave.approval.prepare"
 LEAVE_APPROVE_CAPABILITY = "oa.leave.approve"
+ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY = "oa.annual_leave_quota.approval.prepare"
+ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY = "oa.annual_leave_quota.approve"
 RESIGNATION_APPROVAL_PREPARE_CAPABILITY = "oa.resignation.approval.prepare"
 RESIGNATION_APPROVE_CAPABILITY = "oa.resignation.approve"
 WORK_HANDOVER_APPROVAL_PREPARE_CAPABILITY = "oa.work_handover.approval.prepare"
@@ -180,6 +188,12 @@ LEAVE_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
     schema_version="agentbridge.oa_leave_approval_fields.v1",
     title="填写请假申请审批意见",
     effect="审批通过一条请假申请单",
+    submit_label="提交审批意见",
+)
+ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
+    schema_version="agentbridge.oa_annual_leave_quota_approval_fields.v1",
+    title="填写年假剩余额度审批意见",
+    effect="审批通过一条年假剩余额度处理审批单的审核节点，不修改处理方式或年假天数",
     submit_label="提交审批意见",
 )
 RESIGNATION_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
@@ -468,6 +482,34 @@ _PROFILES = {
         "summary_effect": "审批通过后该请假申请将离开待办列表",
         "authorize_label": "授权审批通过",
         "business_snapshot_policy": "leave_approval_v1",
+    },
+    "annual_leave_quota": {
+        "prepare_capability": ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY,
+        "commit_capability": ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY,
+        "contract_version": "seeyon-annual-leave-quota-approval-v1",
+        "plan_schema": "agentbridge.oa_annual_leave_quota_approval_plan.v1",
+        "result_schema": "agentbridge.oa_annual_leave_quota_approval_result.v1",
+        "business_intent": "approve_annual_leave_quota",
+        "title_rule": {
+            "kind": "optional_auto_prefix",
+            "value": "【HR】年假剩余额度处理审批单",
+        },
+        "required_fields": {
+            "您好！您在本年度可休年假共",
+            "请选择剩余年休假处理方式",
+        },
+        "allowed_fields": None,
+        "template_id": ANNUAL_LEAVE_QUOTA_TEMPLATE_ID,
+        "form_app_id": ANNUAL_LEAVE_QUOTA_FORM_APP_ID,
+        "node_policies": {"审核"},
+        "node_policy_names": {"审核"},
+        "action_kind": "approval",
+        "attitude_code": "agree",
+        "action_display": "审批通过年假剩余额度处理单",
+        "summary_title": "审批年假剩余额度处理审批单",
+        "summary_effect": "审批通过当前年假剩余额度处理审批单的审核节点；不修改处理方式或年假天数",
+        "authorize_label": "授权审批通过",
+        "business_snapshot_policy": "annual_leave_quota_v1",
     },
     "resignation": {
         "prepare_capability": RESIGNATION_APPROVAL_PREPARE_CAPABILITY,
@@ -855,6 +897,28 @@ def approve_leave_request(
         plan,
         profile_key="leave",
         enter_commit_boundary=enter_commit_boundary,
+    )
+
+
+def prepare_annual_leave_quota_approval(adapter, worker, arguments: dict) -> dict:
+    return _prepare_pending_action(adapter, worker, arguments, "annual_leave_quota")
+
+
+def approve_annual_leave_quota(
+    adapter,
+    worker,
+    plan: dict,
+    *,
+    enter_commit_boundary: Callable[[], None],
+    timeout_seconds=60,
+) -> dict:
+    return _commit_pending_action(
+        adapter,
+        worker,
+        plan,
+        profile_key="annual_leave_quota",
+        enter_commit_boundary=enter_commit_boundary,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -1299,6 +1363,16 @@ def _validate_target(
     elif profile.get("business_snapshot_policy") == "leave_approval_v1":
         signals = dict(signals)
         signals["business_snapshot"] = _leave_business_snapshot(page)
+    elif profile.get("business_snapshot_policy") == "annual_leave_quota_v1":
+        if node_policy != "审核" or node_policy_name != "审核" or attitudes != {"agree", "disagree"}:
+            raise PendingActionContractMismatch("The annual-leave-quota review node identity is inconsistent.")
+        if str(identity.get("body_type") or "").upper() not in {"20", "FORM"} or not str(identity.get("form_record_id") or ""):
+            raise PendingActionContractMismatch("The annual-leave-quota form record identity is unavailable.")
+        try:
+            signals = dict(signals)
+            signals["business_snapshot"] = annual_leave_quota_business_snapshot(page)
+        except ValueError as exc:
+            raise PendingActionContractMismatch(str(exc)) from exc
     elif profile.get("business_snapshot_policy") == "business_trip_approval_v1":
         signals = dict(signals)
         signals["business_snapshot"] = _business_trip_business_snapshot(page)
@@ -2079,6 +2153,8 @@ def _summary(
                 fields.append({"label": label, "value": snapshot[name]})
     elif profile_key == "business_settlement":
         fields.extend(business_settlement_summary_fields(target["business_snapshot"]))
+    elif profile_key == "annual_leave_quota":
+        fields.extend(annual_leave_quota_summary_fields(target["business_snapshot"]))
     elif profile_key == "intellectual_property_reward":
         fields.extend(intellectual_property_reward_summary_fields(target["business_snapshot"]))
     elif profile_key == "quarterly_performance":

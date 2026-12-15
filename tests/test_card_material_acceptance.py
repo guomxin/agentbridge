@@ -44,7 +44,7 @@ def test_all_29_field_profiles_plus_3_fieldless_and_18_type_mixed_batch_over_rea
     try:
         actual = {case["capability"] for case in fixture.meta["material_cases"]}
         assert actual == {profile.prepare for profile in PROFILES} | set(FIELDLESS)
-        assert len(actual) == 32 and len(PROFILES) == 29
+        assert len(actual) == 33 and len(PROFILES) == 30
         assert set(FULL_REVIEW_PROFILES) == {profile.review_kind for profile in PROFILES if profile.view_kind == "approval"}
         assert len(ALL_PENDING_PROFILES) == 14  # Historical benchmark remains fixed.
         with serving(fixture):
@@ -68,13 +68,13 @@ def test_all_29_field_profiles_plus_3_fieldless_and_18_type_mixed_batch_over_rea
                 if index == 0:
                     case = {**case, "input_id": result["nextAction"]["inputSubmissionId"],
                         "input_interaction": result["interaction"]["interactionId"]}
-        assert len(rows) == 52
+        assert len(rows) == 54
         assert {row["capability"] for row in rows} == {profile.commit for profile in PROFILES} | {
             "smartlight.alarm.work_area.submit", "smartlight.alarm.work_area.revoke", "smartlight.alarm.dispose"}
         assert sum("synthetic OA prepare/commit boundary" in row["evidenceBoundary"] for row in rows) == len(SYNTHETIC_BINDINGS) == 8
         audit = fixture.audit()
-        assert audit["decisions"] == 49 and audit["authorizations"] == {"consumed": 52}
-        assert audit["syntheticWrites"] == 52 and audit["coordinatorErrors"] == []
+        assert audit["decisions"] == 51 and audit["authorizations"] == {"consumed": 54}
+        assert audit["syntheticWrites"] == 54 and audit["coordinatorErrors"] == []
         assert audit["modelDispatches"] == 0
         (tmp_path / "coverage-report.json").write_text(json.dumps({"rows": rows, "audit": audit}, ensure_ascii=False, indent=2))
     finally:

@@ -7,7 +7,7 @@ import { interactionActionLabel as workspaceLabel, displayTaskTitle } from "../.
 test("all registered business entry labels match Workspace and never borrow a final action label", () => {
   const schema = JSON.parse(readFileSync(new URL('../../../schemas/agent-host/v1/interaction-presentation.schema.json',import.meta.url)));
   const profiles = schema.properties.display.properties.businessView.properties.profileId.enum;
-  assert.equal(profiles.length,29);
+  assert.equal(profiles.length,30);
   for (const profileId of profiles) {
     let recognized=0;
     for (const viewKind of ['work_log','meeting_room','approval','form','future']) {
@@ -82,4 +82,15 @@ test("business settlement review keeps the same closed entry and title in both c
       profileId: "oa.business_settlement.acknowledgement"}}), "填写信息");
   }
   assert.equal(displayTaskTitle("Prepare OA Business-Settlement Approval"), "OA 业务结算单审批");
+});
+
+test("annual leave quota review keeps the same closed entry and title in both clients", () => {
+  const businessView = {schemaVersion: "agentbridge.business-view.v1", profileVersion: "1",
+    profileId: "oa.annual_leave_quota.approval", viewKind: "approval", entryLabel: "修改处理方式"};
+  for (const label of [interactionActionLabel, workspaceLabel]) {
+    assert.equal(label("business_input", {businessView}), "核对年假剩余额度处理");
+    assert.equal(label("business_input", {businessView: {...businessView,
+      profileId: "oa.annual_leave_quota.acknowledgement"}}), "填写信息");
+  }
+  assert.equal(displayTaskTitle("Prepare OA Annual-Leave-Quota Approval"), "OA 年假剩余额度处理审批");
 });

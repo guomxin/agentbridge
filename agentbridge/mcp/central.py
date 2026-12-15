@@ -92,6 +92,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     LABOR_CONTRACT_RENEWAL_APPROVE_CAPABILITY,
     LEAVE_APPROVAL_PREPARE_CAPABILITY,
     LEAVE_APPROVE_CAPABILITY,
+    ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY,
+    ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY,
     OVERTIME_APPROVAL_PREPARE_CAPABILITY,
     OVERTIME_APPROVE_CAPABILITY,
     RESIGNATION_APPROVAL_PREPARE_CAPABILITY,
@@ -282,6 +284,7 @@ AGENT_FACING_TOOL_SCOPE_REQUIREMENTS: Mapping[str, frozenset[str]] = {
     ),
     "oa_overtime_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_leave_approval_prepare": frozenset({"oa:write:approval"}),
+    "oa_annual_leave_quota_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_resignation_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_work_handover_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_flight_application_approval_prepare": frozenset({"oa:write:approval"}),
@@ -1604,6 +1607,24 @@ def create_central_mcp_server(
                 "leave request leaves the pending collection."
             ),
             "commit_capability": LEAVE_APPROVE_CAPABILITY,
+        },
+        {
+            "prepare_tool_name": "oa_annual_leave_quota_approval_prepare",
+            "prepare_title": "Prepare OA Annual-Leave-Quota Approval",
+            "prepare_description": (
+                "Bind one exact pending annual-leave-quota approval. AgentBridge freezes "
+                "the read-only employee, total/used/remaining leave days, and selected "
+                "treatment option, and verifies the exact form and review node; pass any "
+                "opinion already supplied by the user."
+            ),
+            "prepare_capability": ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY,
+            "commit_tool_name": "oa_annual_leave_quota_approve",
+            "commit_title": "Approve Authorized OA Annual-Leave-Quota Request",
+            "commit_description": (
+                "Consume one approved authorization, approve the exact frozen "
+                "annual-leave-quota item, and verify complete pending absence and exact done identity."
+            ),
+            "commit_capability": ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY,
         },
         {
             "prepare_tool_name": "oa_work_handover_approval_prepare",
@@ -3293,7 +3314,7 @@ def create_central_mcp_server(
         workflow_types: list[Literal[
             "missed_punch", "efficiency_data", "travel_expense", "business_trip",
             "business_settlement", "labor_contract_renewal", "intellectual_property_declaration", "intellectual_property_reward", "overtime",
-            "leave", "resignation", "work_handover", "flight_application", "attendance_confirmation",
+            "leave", "annual_leave_quota", "resignation", "work_handover", "flight_application", "attendance_confirmation",
             "weekly_report", "quarterly_performance", "standard_collaboration",
         ]] | None = None,
         keyword: Annotated[str | None, Field(max_length=200)] = None,

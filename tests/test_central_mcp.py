@@ -386,6 +386,8 @@ class CentralMcpTests(unittest.TestCase):
             "oa_overtime_approve",
             "oa_leave_approval_prepare",
             "oa_leave_approve",
+            "oa_annual_leave_quota_approval_prepare",
+            "oa_annual_leave_quota_approve",
             "oa_resignation_approval_prepare",
             "oa_work_handover_approval_prepare",
             "oa_resignation_approve",

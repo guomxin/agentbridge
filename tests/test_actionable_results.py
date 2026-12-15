@@ -328,6 +328,29 @@ class ActionableResultsTests(unittest.TestCase):
             self.queue({**body, "requestKey": uuid4().hex})
         self.assertEqual(len(self.fixture.oa.writes), 0)
 
+    def test_annual_leave_quota_selection_requires_its_independent_approval_permission(self):
+        self.mutate_source(lambda result: result["items"].append({
+            "affair_id": "synthetic-annual-leave-quota",
+            "title": "(自动发起)【HR】年假剩余额度处理审批单(合成员工 2026-12-11 16:28)",
+        }))
+        group = self.groups()[0]
+        target = group["targets"][-1]
+        self.assertEqual(target["workflowType"], "annual_leave_quota")
+        self.assertEqual(target["workflowLabel"], "年假剩余额度处理")
+        self.assertTrue(target["enabled"])
+        body = {"operationId": group["operationId"], "targetKeys": [target["targetKey"]], "requestKey": uuid4().hex}
+        queued = self.queue(body)
+        self.assertEqual(self.command(queued)["capabilityName"], "oa.annual_leave_quota.approval.prepare")
+        self.assertEqual(self.command(queued)["affairIds"], ["synthetic-annual-leave-quota"])
+        grant_permissions(self.service.user_grants, OWNER,
+                          ["oa.workflow.read", "oa.leave.approve", "oa.standard_collaboration.approve"])
+        disabled = self.groups()[0]["targets"][-1]
+        self.assertFalse(disabled["enabled"])
+        self.assertIn("权限", disabled["disabledReason"])
+        with self.assertRaises(PermissionError):
+            self.queue({**body, "requestKey": uuid4().hex})
+        self.assertEqual(len(self.fixture.oa.writes), 0)
+
     def test_business_settlement_selection_requires_its_independent_approval_permission(self):
         self.mutate_source(lambda result: result["items"].append({
             "affair_id": "synthetic-settlement", "title": "【报销】业务结算单-合成申请人",
@@ -343,6 +366,29 @@ class ActionableResultsTests(unittest.TestCase):
         self.assertEqual(self.command(queued)["affairIds"], ["synthetic-settlement"])
         grant_permissions(self.service.user_grants, OWNER,
                           ["oa.workflow.read", "oa.travel_expense.approve", "oa.standard_collaboration.approve"])
+        disabled = self.groups()[0]["targets"][-1]
+        self.assertFalse(disabled["enabled"])
+        self.assertIn("权限", disabled["disabledReason"])
+        with self.assertRaises(PermissionError):
+            self.queue({**body, "requestKey": uuid4().hex})
+        self.assertEqual(len(self.fixture.oa.writes), 0)
+
+    def test_annual_leave_quota_selection_requires_its_independent_approval_permission(self):
+        self.mutate_source(lambda result: result["items"].append({
+            "affair_id": "synthetic-annual-leave-quota",
+            "title": "(自动发起)【HR】年假剩余额度处理审批单(合成员工 2026-12-11 16:28)",
+        }))
+        group = self.groups()[0]
+        target = group["targets"][-1]
+        self.assertEqual(target["workflowType"], "annual_leave_quota")
+        self.assertEqual(target["workflowLabel"], "年假剩余额度处理")
+        self.assertTrue(target["enabled"])
+        body = {"operationId": group["operationId"], "targetKeys": [target["targetKey"]], "requestKey": uuid4().hex}
+        queued = self.queue(body)
+        self.assertEqual(self.command(queued)["capabilityName"], "oa.annual_leave_quota.approval.prepare")
+        self.assertEqual(self.command(queued)["affairIds"], ["synthetic-annual-leave-quota"])
+        grant_permissions(self.service.user_grants, OWNER,
+                          ["oa.workflow.read", "oa.leave.approve", "oa.standard_collaboration.approve"])
         disabled = self.groups()[0]["targets"][-1]
         self.assertFalse(disabled["enabled"])
         self.assertIn("权限", disabled["disabledReason"])

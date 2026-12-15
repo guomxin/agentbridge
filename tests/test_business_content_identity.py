@@ -55,7 +55,7 @@ class PrivateContentIdentityTests(unittest.TestCase):
 
     def test_creation_profiles_cannot_reuse_template_as_business_instance(self):
         creations = [p for p in PROFILES if p.action_kind in {"create", "save_draft", "submit"}]
-        self.assertEqual(len(PROFILES), 29)
+        self.assertEqual(len(PROFILES), 30)
         self.assertEqual(len(creations), 8)
         for profile in creations:
             with self.subTest(profile=profile.profile_id):
