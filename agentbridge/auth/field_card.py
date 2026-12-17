@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 
 from agentbridge.auth.card import AuthCardResponse, MAX_AUTH_BODY_BYTES
 from agentbridge.auth.embedded import EMBEDDED_SAFE_AREA_CSS, render_embedded_web_app_bridge
+from agentbridge.auth.theme import AUTH_BASE_CHROME_CSS, AUTH_THEME_TOKENS_CSS
 from agentbridge.auth.reading_content import project_review, render_reading
 from agentbridge.core.field_values import _field_definitions, _normalize_submission
 from agentbridge.core.field_submissions import (
@@ -540,95 +541,77 @@ def _document(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>{escape(title)} · AgentBridge</title>
   <style nonce="{nonce}">
-    :root {{ color-scheme:light; --paper:#f3f5f2; --surface:#fff; --ink:#17201d;
-      --muted:#62706a; --line:#d5dbd7; --teal:#087d72; --teal-dark:#075f58;
-      --amber:#9b6517; --red:#b23a3a; --button-ink:#fff; --button-hover:#075f58;
-      --field-bg:#fff; --field-ink:#17201d; --field-label:#35423d; --field-border:#899b91;
-      --subtle-bg:#f1f5f1; --subtle-ink:#17201d; --subtle-muted:#62706a; --table-bg:#edf3ef;
-      --selected-bg:#e5f4f1; --selected-ink:#075f58; --selected-border:#087d72;
-      --warning-bg:#fff8ea; --warning-ink:#684a19; --warning-border:#b08038;
-      --error-bg:#fff0ef; --error-ink:#7f2828; --disabled-bg:#e8ede9; --disabled-ink:#56655d;
-      --secondary-bg:#edf1ee; --secondary-ink:#17201d; --focus-ring:#087d72; }}
-    * {{ box-sizing:border-box; }} html,body {{ min-height:100%; }}
-    body {{ margin:0; background:var(--paper); color:var(--ink);
-      font-family:"Microsoft YaHei UI","Noto Sans CJK SC",sans-serif; letter-spacing:0; }}
-    body::before {{ content:""; position:fixed; inset:0 0 auto; height:6px;
-      background:linear-gradient(90deg,var(--teal) 0 68%,var(--amber) 68% 100%); }}
-    .shell {{ min-height:100vh; display:flex; align-items:center; justify-content:center;
-      padding:32px 18px; }}
-    .card {{ width:660px; max-width:100%; background:var(--surface); border:1px solid var(--line);
-      border-radius:8px; box-shadow:0 18px 45px rgba(23,32,29,.10); padding:30px; }}
-    .card-header {{ display:flex; align-items:center; gap:16px; margin-bottom:24px; }}
-    .brand-mark {{ width:46px; height:46px; border:2px solid var(--teal); display:grid;
-      place-items:center; flex:0 0 auto; }}
-    .brand-mark span {{ width:17px; height:17px; border:4px solid var(--teal); transform:rotate(45deg); }}
-    .eyebrow {{ margin:0 0 5px; color:var(--teal-dark); font-size:11px; font-weight:700; }}
-    h1 {{ margin:0; font-size:24px; line-height:1.3; }}
+    {AUTH_THEME_TOKENS_CSS}
+    {AUTH_BASE_CHROME_CSS}
+    .card {{ width:680px; }}
     .system-name {{ margin:5px 0 0; color:var(--muted); font-size:12px; }}
-    .review {{ margin:0 0 24px; padding:18px; border:1px solid var(--line);
-      border-radius:6px; background:var(--subtle-bg);color:var(--subtle-ink);--ink:var(--subtle-ink);--muted:var(--subtle-muted); }}
-    .review-kicker {{ margin:0 0 5px; color:var(--teal-dark); font-size:11px; font-weight:700; }}
-    .review h2 {{ margin:0; font-size:18px; line-height:1.45; }}
+    .review {{ margin:0 0 22px; padding:18px; border:1px solid var(--line);
+      border-radius:12px; background:var(--subtle-bg); color:var(--subtle-ink); --ink:var(--subtle-ink); --muted:var(--subtle-muted); }}
+    .review-kicker {{ margin:0 0 5px; color:var(--cyan); font:650 11px/1.3 var(--mono); letter-spacing:0.08em; text-transform:uppercase; }}
+    .review h2 {{ margin:0; color:var(--ink-strong); font-size:18px; line-height:1.45; }}
     .review-effect {{ margin:7px 0 0; color:var(--muted); font-size:13px; line-height:1.55; }}
     .review dl {{ display:grid; grid-template-columns:1fr 1fr; gap:0 18px; margin:16px 0 0; }}
     .review-row {{ min-width:0; padding:10px 0; border-top:1px solid var(--line); }}
-    .review dt {{ margin:0 0 4px; color:var(--muted); font-size:11px; font-weight:700; }}
+    .review dt {{ margin:0 0 4px; color:var(--muted); font-size:11px; font-weight:650; }}
     .review dd {{ margin:0; color:var(--ink); font-size:14px; line-height:1.55;
       overflow-wrap:anywhere; white-space:pre-wrap; }}
     .review-group {{ margin-top:14px; border-top:1px solid var(--line); padding-top:12px; }}
-    .review-group summary {{ cursor:pointer; font-size:13px; font-weight:700; line-height:1.5; }}
+    .review-group summary {{ cursor:pointer; font-size:13px; font-weight:650; line-height:1.5; }}
     .review-group summary span {{ color:var(--muted); font-weight:400; }}
     .review-group dl {{ grid-template-columns:1fr; margin-top:6px; }}
     .review-group .review-row {{ border-top:0; }}
     .material-reading {{white-space:normal;line-height:1.7;overflow-wrap:anywhere;min-width:0;margin-top:8px}}
     .material-reading p {{margin:8px 0}} .material-reading ul,.material-reading ol {{padding-left:24px;margin:8px 0}}
-    .material-reading blockquote {{margin:10px 0;padding-left:12px;border-left:3px solid var(--line);color:var(--muted)}}
+    .material-reading blockquote {{margin:10px 0;padding-left:12px;border-left:3px solid var(--line-strong);color:var(--muted)}}
     .material-reading pre {{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0;line-height:1.7}}
-    .reading-table {{overflow-x:auto;max-width:100%;margin:10px 0}}
+    .reading-table {{overflow-x:auto;max-width:100%;margin:10px 0;border:1px solid var(--line);border-radius:10px}}
     .reading-table table {{border-collapse:collapse;width:100%;font-size:13px}}
-    .reading-table th,.reading-table td {{border:1px solid var(--line);padding:8px;vertical-align:top;text-align:left;min-width:80px;white-space:pre-wrap}}
-    .reading-table th {{background:var(--table-bg);color:var(--subtle-ink)}} .reading-notice {{color:var(--muted);font-size:12px;line-height:1.6;margin:8px 0}}
+    .reading-table th,.reading-table td {{border-bottom:1px solid var(--line);padding:9px 10px;vertical-align:top;text-align:left;min-width:80px;white-space:pre-wrap}}
+    .reading-table tr:last-child td {{border-bottom:0}}
+    .reading-table th {{background:var(--table-bg);color:var(--subtle-ink);font-weight:650}} .reading-notice {{color:var(--muted);font-size:12px;line-height:1.6;margin:8px 0}}
     .form-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:17px 16px; }}
     .field {{ min-width:0; }} .field.wide {{ grid-column:1 / -1; }}
-    label,legend {{ display:block; margin:0 0 7px; color:var(--field-label); font-size:13px; font-weight:700; }}
+    label,legend {{ display:block; margin:0 0 7px; color:var(--field-label); font-size:13px; font-weight:650; }}
     input,select,textarea {{ width:100%; min-height:44px; border:1px solid var(--field-border);
-      border-radius:5px; background:var(--field-bg); color:var(--field-ink); padding:9px 11px; font:inherit; font-size:14px; }}
+      border-radius:10px; background:var(--field-bg); color:var(--field-ink); padding:9px 12px; font:inherit; font-size:14px;
+      transition:border-color .16s ease-out,box-shadow .16s ease-out; }}
     textarea {{ min-height:96px; resize:vertical; line-height:1.55; }}
-    input:focus,select:focus,textarea:focus {{ outline:3px solid var(--focus-ring); border-color:var(--teal); }}
+    input:focus,select:focus,textarea:focus {{ outline:none; border-color:var(--teal); box-shadow:0 0 0 3px var(--cyan-soft); }}
+    input:focus-visible,select:focus-visible,textarea:focus-visible {{ outline:2px solid var(--focus-ring); outline-offset:1px; }}
     fieldset {{ margin:0; padding:0; border:0; }}
-    .segments {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0; }}
+    .segments {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px; padding:4px;
+      border-radius:12px; background:var(--subtle-bg); border:1px solid var(--line); }}
     .segments label {{ margin:0; cursor:pointer; }}
     .segments input {{ position:absolute; width:1px; height:1px; min-height:0; margin:0;
       opacity:0; pointer-events:none; }}
-    .segments span {{ display:grid; place-items:center; min-height:44px; border:1px solid var(--field-border);
-      background:var(--field-bg);color:var(--field-ink); font-size:14px; }}
-    .segments label:first-child span {{ border-radius:5px 0 0 5px; }}
-    .segments label:last-child span {{ border-radius:0 5px 5px 0; border-left:0; }}
+    .segments span {{ display:grid; place-items:center; min-height:40px; border:1px solid transparent;
+      border-radius:8px; background:transparent; color:var(--field-ink); font-size:14px; font-weight:600;
+      transition:background-color .16s ease-out,border-color .16s ease-out,color .16s ease-out; }}
     .segments input:checked + span {{ background:var(--selected-bg); border-color:var(--selected-border); color:var(--selected-ink); }}
     .segments input:disabled + span {{background:var(--disabled-bg);color:var(--disabled-ink);cursor:not-allowed}}
-    .segments input:focus-visible + span {{ outline:3px solid var(--focus-ring); outline-offset:2px; }}
-    .notice {{ margin:20px 0 16px; padding:12px; border-left:4px solid var(--amber); background:var(--warning-bg);
-      color:var(--warning-ink); font-size:13px; line-height:1.6; }}
-    .form-error {{ margin:0 0 18px; padding:11px 12px; border-left:4px solid var(--red);
-      background:var(--error-bg); color:var(--error-ink); font-size:13px; }}
-    button {{ width:100%; min-height:48px; border:0; border-radius:5px; padding:10px 16px;
-      background:var(--teal); color:var(--button-ink); font:inherit; font-weight:700; cursor:pointer; }}
-    button:hover:not(:disabled) {{ background:var(--button-hover); }}
-    button:disabled,input:disabled,select:disabled,textarea:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);cursor:not-allowed;opacity:1}}
-    button.secondary {{background:var(--secondary-bg);color:var(--secondary-ink);border:1px solid var(--line)}}
-    button.secondary:disabled {{background:var(--disabled-bg);color:var(--disabled-ink)}}
-    button.secondary:hover:not(:disabled) {{background:var(--selected-bg);color:var(--selected-ink)}}
-    a {{color:var(--teal-dark)}}
-    footer {{ margin-top:18px; color:var(--muted); font-size:11px; text-align:center; }}
-    .status-card {{ text-align:center; padding-block:44px; }}
-    .status-mark {{ width:24px; height:24px; margin:0 auto 20px; border:5px solid var(--teal); transform:rotate(45deg); }}
-    .status-card.error .status-mark {{ border-color:var(--red); }}
-    .status-copy {{ margin:16px auto 0; max-width:380px; color:var(--muted); line-height:1.7; font-size:14px; }}
-    @media (max-width:620px) {{ .shell {{ align-items:flex-start; padding:20px 10px; }}
-      .card {{ padding:24px 18px; box-shadow:none; }} h1 {{ font-size:21px; }}
+    .segments input:focus-visible + span {{ outline:2px solid var(--focus-ring); outline-offset:2px; }}
+    .notice {{ margin:20px 0 16px; padding:13px 14px; border:1px solid var(--warning-border); border-left:4px solid var(--amber);
+      border-radius:10px; background:var(--warning-bg); color:var(--warning-ink); font-size:13px; line-height:1.6; }}
+    .form-error {{ margin:0 0 18px; padding:11px 13px; border:1px solid var(--error-border); border-left:4px solid var(--red);
+      border-radius:10px; background:var(--error-bg); color:var(--error-ink); font-size:13px; line-height:1.55; }}
+    button {{ width:100%; min-height:46px; border:1px solid var(--primary-btn-border); border-radius:10px; padding:10px 16px;
+      background:var(--primary-btn-bg); color:var(--button-ink); font:inherit; font-size:14px; font-weight:650; cursor:pointer;
+      box-shadow:var(--primary-btn-shadow);
+      transition:background .16s ease-out,border-color .16s ease-out,box-shadow .16s ease-out,transform .14s ease-out,color .16s ease-out; }}
+    button:hover:not(:disabled) {{ background:var(--primary-btn-hover-bg); box-shadow:var(--primary-btn-hover-shadow); }}
+    button:active:not(:disabled) {{ transform:scale(.985); }}
+    button:focus-visible {{ outline:2px solid var(--focus-ring); outline-offset:2px; }}
+    button:disabled,input:disabled,select:disabled,textarea:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);border-color:var(--line);box-shadow:none;cursor:not-allowed;opacity:1}}
+    button.secondary {{background:var(--secondary-bg);color:var(--secondary-ink);border:1px solid var(--line-strong);box-shadow:none}}
+    button.secondary:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);border-color:var(--line)}}
+    button.secondary:hover:not(:disabled) {{background:var(--selected-bg);border-color:var(--selected-border);color:var(--selected-ink);box-shadow:none}}
+    a {{color:var(--teal-dark);text-underline-offset:3px}}
+    .muted {{color:var(--muted)}}
+    @media (max-width:620px) {{ .shell {{ align-items:flex-start; padding:18px 10px; }}
+      .card {{ padding:22px 16px; }} h1 {{ font-size:20px; }}
       .form-grid,.review dl {{ grid-template-columns:1fr; }} .field.wide {{ grid-column:auto; }}
       input:not([type="radio"]):not([type="checkbox"]),select,textarea {{ font-size:16px; }}
       .review-group summary {{ min-height:44px; padding-block:10px; }} }}

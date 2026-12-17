@@ -9,6 +9,7 @@ import secrets
 from urllib.parse import parse_qs
 
 from agentbridge.auth.embedded import EMBEDDED_SAFE_AREA_CSS, render_embedded_web_app_bridge
+from agentbridge.auth.theme import AUTH_BASE_CHROME_CSS, AUTH_THEME_TOKENS_CSS
 from agentbridge.core.auth_challenges import (
     AuthChallengeStore,
     ChallengeAccessDenied,
@@ -329,109 +330,93 @@ def _document(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>{escape(title)} · AgentBridge</title>
   <style nonce="{nonce}">
-    :root {{
-      color-scheme: light;
-      --paper: #f4f5f2;
-      --surface: #ffffff;
-      --ink: #17201d;
-      --muted: #64706b;
-      --line: #d6dbd7;
-      --teal: #087d72;
-      --teal-dark: #075f58;
-      --amber: #c47b17;
-      --red: #b23a3a;
-    }}
-    * {{ box-sizing: border-box; }}
-    html, body {{ min-height: 100%; }}
-    body {{
-      margin: 0;
-      background: var(--paper);
-      color: var(--ink);
-      font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
-      letter-spacing: 0;
-    }}
-    body::before {{
-      content: "";
-      position: fixed;
-      inset: 0 0 auto;
-      height: 6px;
-      background: linear-gradient(90deg, var(--teal) 0 68%, var(--amber) 68% 100%);
-    }}
-    .auth-shell {{
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 32px 18px;
-    }}
-    .auth-card {{
-      width: 440px;
-      max-width: 100%;
-      background: var(--surface);
+    {AUTH_THEME_TOKENS_CSS}
+    {AUTH_BASE_CHROME_CSS}
+    .auth-card {{ width: 452px; }}
+    .identity-strip {{
+      margin: 0 0 22px;
+      padding: 4px 14px;
       border: 1px solid var(--line);
-      border-radius: 8px;
-      box-shadow: 0 18px 45px rgba(23, 32, 29, 0.10);
-      padding: 30px;
+      border-radius: 12px;
+      background: var(--subtle-bg);
     }}
-    .card-header {{ display: flex; align-items: center; gap: 16px; margin-bottom: 24px; }}
-    .brand-mark {{
-      width: 46px;
-      height: 46px;
-      border: 2px solid var(--teal);
-      display: grid;
-      place-items: center;
-      flex: 0 0 auto;
-    }}
-    .brand-mark span {{ width: 15px; height: 20px; border: 2px solid var(--teal); border-top-width: 7px; }}
-    .eyebrow {{ margin: 0 0 5px; color: var(--teal-dark); font-size: 11px; font-weight: 700; text-transform: uppercase; }}
-    h1 {{ margin: 0; font-size: 24px; line-height: 1.25; font-weight: 700; }}
-    .identity-strip {{ margin: 0 0 24px; border-block: 1px solid var(--line); }}
-    .identity-strip div {{ display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 12px; padding: 11px 0; }}
+    .identity-strip div {{ display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 12px; padding: 10px 0; }}
     .identity-strip div + div {{ border-top: 1px solid var(--line); }}
     dt {{ color: var(--muted); font-size: 13px; }}
-    dd {{ margin: 0; font-size: 13px; overflow-wrap: anywhere; }}
-    form {{ display: grid; gap: 17px; }}
-    .field {{ display: grid; gap: 7px; font-size: 13px; font-weight: 700; }}
+    dd {{ margin: 0; color: var(--ink-strong); font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }}
+    form {{ display: grid; gap: 16px; }}
+    .field {{ display: grid; gap: 7px; color: var(--field-label); font-size: 13px; font-weight: 650; }}
     input {{
       width: 100%;
       min-height: 46px;
-      border: 1px solid #aeb8b3;
-      border-radius: 5px;
-      padding: 10px 12px;
-      color: var(--ink);
-      background: #fff;
+      border: 1px solid var(--field-border);
+      border-radius: 10px;
+      padding: 10px 13px;
+      color: var(--field-ink);
+      background: var(--field-bg);
       font: inherit;
+      font-weight: 400;
       outline: none;
+      transition: border-color .16s ease-out, box-shadow .16s ease-out;
     }}
-    input:focus {{ border-color: var(--teal); box-shadow: 0 0 0 3px rgba(8, 125, 114, 0.14); }}
+    input:focus {{ border-color: var(--teal); box-shadow: 0 0 0 3px var(--cyan-soft); }}
     .captcha-image {{ display: flex; align-items: center; gap: 12px; font-weight: 400; color: var(--muted); }}
-    .captcha-image img {{ width: 94px; height: 46px; border: 1px solid var(--line); object-fit: contain; background: #fff; }}
-    button {{
-      min-height: 47px;
-      border: 0;
-      border-radius: 5px;
-      background: var(--teal);
-      color: #fff;
-      font: inherit;
-      font-weight: 700;
-      cursor: pointer;
+    .captcha-image img {{
+      width: 94px;
+      height: 46px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      object-fit: contain;
+      background: #ffffff;
     }}
-    button:hover {{ background: var(--teal-dark); }}
-    button:disabled {{ cursor: wait; background: #789590; }}
-    footer {{ margin-top: 20px; color: var(--muted); font-size: 11px; text-align: center; }}
-    .status-card {{ text-align: center; padding-block: 44px; }}
-    .status-mark {{ width: 24px; height: 24px; margin: 0 auto 20px; border: 5px solid var(--teal); transform: rotate(45deg); }}
-    .status-card.error .status-mark {{ border-color: var(--red); }}
-    .status-card.processing .status-mark {{ border-color: var(--amber); border-radius: 50%; }}
-    .status-copy {{ margin: 16px auto 0; max-width: 320px; color: var(--muted); line-height: 1.7; font-size: 14px; }}
+    .form-error {{
+      margin: 0;
+      padding: 11px 13px;
+      border: 1px solid var(--error-border);
+      border-left: 4px solid var(--red);
+      border-radius: 10px;
+      background: var(--error-bg);
+      color: var(--error-ink);
+      font-size: 13px;
+      line-height: 1.55;
+    }}
+    .form-error[hidden] {{ display: none; }}
+    button {{
+      min-height: 46px;
+      border: 1px solid var(--primary-btn-border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      background: var(--primary-btn-bg);
+      color: var(--button-ink);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 650;
+      cursor: pointer;
+      box-shadow: var(--primary-btn-shadow);
+      transition: background .16s ease-out, border-color .16s ease-out, box-shadow .16s ease-out, transform .14s ease-out;
+    }}
+    button:hover:not(:disabled) {{
+      background: var(--primary-btn-hover-bg);
+      box-shadow: var(--primary-btn-hover-shadow);
+    }}
+    button:active:not(:disabled) {{ transform: scale(.985); }}
+    button:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
+    button:disabled {{
+      cursor: wait;
+      background: var(--disabled-bg);
+      border-color: var(--line);
+      color: var(--disabled-ink);
+      box-shadow: none;
+    }}
     @media (max-width: 520px) {{
-      .auth-shell {{ align-items: flex-start; padding: 22px 12px; }}
-      .auth-card {{ padding: 24px 20px; box-shadow: none; }}
-      h1 {{ font-size: 21px; }}
+      .auth-shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .auth-card {{ padding: 22px 18px; }}
+      h1 {{ font-size: 20px; }}
       .identity-strip div {{ grid-template-columns: 72px minmax(0, 1fr); }}
+      input {{ font-size: 16px; }}
     }}
     {EMBEDDED_SAFE_AREA_CSS}
   </style>

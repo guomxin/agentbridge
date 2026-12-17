@@ -313,10 +313,15 @@ class TrustedFlowApplication:
         )
         body = rf"""
 <style nonce="{escape(nonce)}">
-  #flow-continue {{display:inline-block;margin-top:12px;padding:12px 20px;border-radius:5px;background:var(--teal);color:#fff;font-size:14px;text-decoration:none}}
+  #flow-continue {{display:inline-flex;align-items:center;justify-content:center;min-height:44px;margin-top:16px;padding:10px 22px;border:1px solid var(--primary-btn-border);border-radius:10px;background:var(--primary-btn-bg);color:var(--button-ink);font-size:14px;font-weight:650;text-decoration:none;box-shadow:var(--primary-btn-shadow);transition:background .16s ease-out,box-shadow .16s ease-out,transform .14s ease-out}}
+  #flow-continue:hover {{background:var(--primary-btn-hover-bg);box-shadow:var(--primary-btn-hover-shadow)}}
+  #flow-continue:active {{transform:scale(.985)}}
+  #flow-continue:focus-visible {{outline:2px solid var(--focus-ring);outline-offset:2px}}
   #flow-continue[hidden] {{display:none}}
+  .business-batch-list {{margin:16px auto 0;max-width:420px;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle-bg);text-align:left}}
+  .business-batch-items {{margin:8px 0 0;padding-left:20px;line-height:1.75;font-size:13px}}
 </style>
-<main class="shell"><section class="card status-card" aria-labelledby="flow-title">
+<main class="shell"><section class="card status-card processing" aria-labelledby="flow-title">
   <div class="status-mark" aria-hidden="true"></div>
   <p class="eyebrow">AGENTBRIDGE · 连续办理</p>
   <h1 id="flow-title">正在读取办理状态</h1>

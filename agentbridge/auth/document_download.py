@@ -8,6 +8,7 @@ from typing import Callable
 from urllib.parse import parse_qs, quote
 
 from agentbridge.auth.card import MAX_AUTH_BODY_BYTES, AuthCardResponse
+from agentbridge.auth.theme import AUTH_BASE_CHROME_CSS, AUTH_THEME_TOKENS_CSS
 from agentbridge.core.document_downloads import (
     DocumentDownloadAccessDenied,
     DocumentDownloadIntegrityError,
@@ -356,31 +357,88 @@ def _document(*, title: str, nonce: str, body: str) -> str:
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{escape(title)}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>{escape(title)} · AgentBridge</title>
   <style nonce="{nonce}">
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      padding: 24px; background: #f1f4f2; color: #17211d;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    {AUTH_THEME_TOKENS_CSS}
+    {AUTH_BASE_CHROME_CSS}
+    .card {{ width: min(560px, 100%); text-align: center; padding: 34px 30px; }}
+    .eyebrow {{ justify-content: center; margin-bottom: 8px; }}
+    .mark {{
+      position: relative;
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 18px;
+      border-radius: 14px;
+      background: linear-gradient(145deg, #60a5fa, #2563eb 62%, #1d4ed8);
+      box-shadow:
+        inset 0 1px 1px rgb(255 255 255 / 45%),
+        0 0 0 1px rgb(96 165 250 / 45%),
+        0 6px 18px -6px rgb(37 99 235 / 55%);
     }}
-    .shell {{ width: min(620px, 100%); }}
-    .card {{
-      background: #fff; border: 1px solid #cfd8d3; border-radius: 8px;
-      padding: 34px; box-shadow: 0 20px 48px rgba(27, 48, 39, .12);
+    .mark::before, .mark::after {{ content: ""; position: absolute; inset: 16%; }}
+    .mark::before {{ background: #ffffff; clip-path: polygon(0 82%, 35% 18%, 60% 18%, 25% 82%); }}
+    .mark::after {{
+      background: #67e8f9;
+      clip-path: polygon(48% 39%, 70% 39%, 100% 82%, 72% 82%);
+      filter: drop-shadow(0 0 4px rgb(56 232 225 / 55%));
     }}
-    .mark {{ width: 22px; height: 22px; border: 5px solid #bf4141;
-      transform: rotate(45deg); margin: 0 auto 18px; }}
-    .eyebrow {{ margin: 0 0 8px; color: #006b5f; text-align: center;
-      font-size: 12px; font-weight: 800; }}
-    h1 {{ margin: 0 0 20px; text-align: center; font-size: 25px; }}
-    .filename {{ margin: 0 0 12px; line-height: 1.65; overflow-wrap: anywhere; }}
-    .meta, .hint {{ color: #52635c; font-size: 14px; line-height: 1.6; }}
+    .status.error .mark {{
+      background: var(--error-bg);
+      border: 1px solid var(--error-border);
+      box-shadow: none;
+      display: grid;
+      place-items: center;
+    }}
+    .status.error .mark::before {{
+      position: static;
+      inset: auto;
+      width: 16px;
+      height: 16px;
+      background: transparent;
+      clip-path: none;
+      border: 3px solid var(--red);
+      border-radius: 4px;
+      transform: rotate(45deg);
+    }}
+    .status.error .mark::after {{ display: none; }}
+    h1 {{ margin: 0 0 16px; font-size: 23px; }}
+    .filename {{
+      margin: 0 0 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--subtle-bg);
+      color: var(--ink-strong);
+      font-size: 14px;
+      line-height: 1.65;
+      overflow-wrap: anywhere;
+    }}
+    .meta, .hint {{ color: var(--muted); font-size: 13px; line-height: 1.6; }}
     button {{
-      width: 100%; min-height: 48px; margin-top: 18px; border: 0;
-      border-radius: 6px; background: #006b5f; color: #fff;
-      font-size: 16px; font-weight: 700; cursor: pointer;
+      width: 100%;
+      min-height: 46px;
+      margin-top: 16px;
+      border: 1px solid var(--primary-btn-border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      background: var(--primary-btn-bg);
+      color: var(--button-ink);
+      font: inherit;
+      font-size: 15px;
+      font-weight: 650;
+      cursor: pointer;
+      box-shadow: var(--primary-btn-shadow);
+      transition: background .16s ease-out, box-shadow .16s ease-out, transform .14s ease-out;
+    }}
+    button:hover {{ background: var(--primary-btn-hover-bg); box-shadow: var(--primary-btn-hover-shadow); }}
+    button:active {{ transform: scale(.985); }}
+    button:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
+    @media (max-width: 560px) {{
+      .shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .card {{ padding: 24px 18px; }}
+      h1 {{ font-size: 20px; }}
     }}
   </style>
 </head>

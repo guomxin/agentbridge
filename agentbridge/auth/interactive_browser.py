@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 
 from agentbridge.auth.card import AuthCardResponse, MAX_AUTH_BODY_BYTES
 from agentbridge.auth.embedded import EMBEDDED_SAFE_AREA_CSS, render_embedded_web_app_bridge
+from agentbridge.auth.theme import AUTH_BASE_CHROME_CSS, AUTH_THEME_TOKENS_CSS
 from agentbridge.broker.remote_browser import (
     RemoteBrowserAccessDenied,
     RemoteBrowserUnavailable,
@@ -154,116 +155,119 @@ def _render_interactive_card(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>{system_name}安全登录 · AgentBridge</title>
   <style nonce="{nonce}">
-    :root {{
-      color-scheme: light;
-      --paper: #f2f4f1;
-      --surface: #fff;
-      --ink: #17201d;
-      --muted: #65716c;
-      --line: #cbd3ce;
-      --teal: #087d72;
-      --teal-dark: #075f58;
-      --amber: #a96313;
-    }}
-    * {{ box-sizing: border-box; }}
-    html, body {{ min-height: 100%; }}
-    body {{
-      margin: 0;
-      padding: 16px;
-      background: var(--paper);
-      color: var(--ink);
-      font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
-      letter-spacing: 0;
-    }}
-    .shell {{ width: min(100%, 760px); margin: 0 auto; }}
-    header {{ margin-bottom: 12px; }}
-    .eyebrow {{
-      margin: 0 0 5px;
-      color: var(--teal-dark);
-      font-size: 11px;
-      font-weight: 700;
-    }}
-    h1 {{ margin: 0; font-size: 21px; line-height: 1.3; }}
+    {AUTH_THEME_TOKENS_CSS}
+    {AUTH_BASE_CHROME_CSS}
+    .shell {{ align-items: flex-start; padding: 24px 16px; }}
+    .card {{ width: min(100%, 780px); padding: 24px 26px; }}
+    .card-header {{ margin-bottom: 16px; }}
     .identity {{ margin: 6px 0 0; color: var(--muted); font-size: 13px; }}
     .notice {{
-      margin: 0 0 12px;
-      padding: 10px 12px;
-      border-left: 3px solid var(--amber);
-      background: #fffaf1;
+      margin: 0 0 16px;
+      padding: 12px 14px;
+      border: 1px solid var(--warning-border);
+      border-left: 4px solid var(--amber);
+      border-radius: 10px;
+      background: var(--warning-bg);
+      color: var(--warning-ink);
       font-size: 13px;
       line-height: 1.55;
     }}
     button, a.command {{
       min-height: 44px;
-      border: 0;
-      border-radius: 5px;
+      border-radius: 10px;
       font: inherit;
-      font-weight: 700;
+      font-size: 14px;
+      font-weight: 650;
       cursor: pointer;
+      transition: background .16s ease-out, border-color .16s ease-out, box-shadow .16s ease-out, transform .14s ease-out, color .16s ease-out;
     }}
     button {{
       width: 100%;
-      padding: 0 15px;
-      background: var(--teal);
-      color: #fff;
+      padding: 0 16px;
+      border: 1px solid var(--primary-btn-border);
+      background: var(--primary-btn-bg);
+      color: var(--button-ink);
+      box-shadow: var(--primary-btn-shadow);
     }}
-    button:disabled {{ opacity: .58; cursor: wait; }}
-    #workspace {{ display: none; }}
+    button:hover:not(:disabled) {{
+      background: var(--primary-btn-hover-bg);
+      box-shadow: var(--primary-btn-hover-shadow);
+    }}
+    button:active:not(:disabled) {{ transform: scale(.985); }}
+    button:focus-visible, a.command:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
+    button:disabled {{ opacity: .6; cursor: wait; box-shadow: none; }}
+    #workspace {{ display: none; margin-top: 14px; }}
     .viewer {{
       overflow: hidden;
       width: 100%;
       height: clamp(470px, 72vh, 880px);
-      border: 1px solid var(--line);
-      background: #dfe5e1;
+      border: 1px solid var(--line-strong);
+      border-radius: 12px;
+      background: var(--subtle-bg);
     }}
     iframe {{ display: block; width: 100%; height: 100%; border: 0; }}
     .actions {{
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
+      gap: 10px;
       align-items: center;
-      margin-top: 9px;
+      margin-top: 12px;
     }}
     a.command {{
       display: inline-grid;
       place-items: center;
-      padding: 0 14px;
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--teal-dark);
+      padding: 0 16px;
+      border: 1px solid var(--line-strong);
+      background: var(--secondary-bg);
+      color: var(--secondary-ink);
       text-decoration: none;
+    }}
+    a.command:hover {{
+      background: var(--selected-bg);
+      border-color: var(--selected-border);
+      color: var(--selected-ink);
     }}
     #status {{
       min-height: 22px;
-      margin: 9px 0 0;
+      margin: 0;
       color: var(--muted);
       font-size: 13px;
       line-height: 1.5;
+    }}
+    @media (max-width: 560px) {{
+      .shell {{ padding: 16px 10px; }}
+      .card {{ padding: 18px 16px; }}
+      .actions {{ grid-template-columns: 1fr; }}
     }}
     {EMBEDDED_SAFE_AREA_CSS}
   </style>
 </head>
 <body>
   <main class="shell">
-    <header>
-      <p class="eyebrow">AGENTBRIDGE TRUSTED REMOTE AUTH</p>
-      <h1>{system_name}</h1>
-      <p class="identity">认证身份：{principal}</p>
-    </header>
-    <p class="notice">滑块、短信验证码和密码只在下方受控浏览器中处理。画面与输入不会进入智能体上下文，登录结果会由 AgentBridge 自动核验。</p>
-    <button id="start" type="button">启动安全登录</button>
-    <section id="workspace" aria-label="受控远程浏览器">
-      <div class="viewer">
-        <iframe id="remote" title="受控远程登录页面"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>
-      </div>
-      <div class="actions">
-        <p id="status" role="status">正在启动隔离浏览器。</p>
-        <a id="external" class="command" target="_blank" rel="noopener noreferrer">浏览器打开</a>
-      </div>
+    <section class="card" aria-labelledby="card-title">
+      <header class="card-header">
+        <div class="brand-mark" aria-hidden="true"><span></span></div>
+        <div>
+          <p class="eyebrow">AGENTBRIDGE TRUSTED REMOTE AUTH</p>
+          <h1 id="card-title">{system_name}</h1>
+          <p class="identity">认证身份：{principal}</p>
+        </div>
+      </header>
+      <p class="notice">滑块、短信验证码和密码只在下方受控浏览器中处理。画面与输入不会进入智能体上下文，登录结果会由 AgentBridge 自动核验。</p>
+      <button id="start" type="button">启动安全登录</button>
+      <section id="workspace" aria-label="受控远程浏览器">
+        <div class="viewer">
+          <iframe id="remote" title="受控远程登录页面"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>
+        </div>
+        <div class="actions">
+          <p id="status" role="status">正在启动隔离浏览器。</p>
+          <a id="external" class="command" target="_blank" rel="noopener noreferrer">浏览器打开</a>
+        </div>
+      </section>
     </section>
   </main>
   <script nonce="{nonce}">
@@ -361,24 +365,28 @@ def _message_response(
     close_when_complete: bool = False,
 ) -> AuthCardResponse:
     nonce = secrets.token_urlsafe(18)
-    color = (
-        "#087d72"
+    status_class = (
+        "success"
         if tone == "success"
-        else "#b23a3a"
+        else "error"
         if tone == "error"
-        else "#b86c13"
+        else "processing"
     )
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <title>{escape(title)} · AgentBridge</title>
 <style nonce="{nonce}">
-body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#f2f4f1;color:#17201d;font-family:"Microsoft YaHei UI",sans-serif;letter-spacing:0}}
-main{{width:min(100%,440px);padding:30px;background:#fff;border:1px solid #d4dad6;border-radius:8px;box-shadow:0 18px 45px rgba(23,32,29,.1);text-align:center}}
-.mark{{width:22px;height:22px;margin:0 auto 18px;border:4px solid {color};transform:rotate(45deg)}}
-p{{color:#65716c;line-height:1.7}} {EMBEDDED_SAFE_AREA_CSS}
-</style></head><body><main><div class="mark"></div><h1>{escape(title)}</h1>
-<p>{escape(message)}</p></main>
+{AUTH_THEME_TOKENS_CSS}
+{AUTH_BASE_CHROME_CSS}
+.card {{ width: min(100%, 452px); }}
+{EMBEDDED_SAFE_AREA_CSS}
+</style></head><body><main class="shell"><section class="card status-card {status_class}">
+<div class="status-mark" aria-hidden="true"></div>
+<p class="eyebrow">AGENTBRIDGE TRUSTED REMOTE AUTH</p>
+<h1>{escape(title)}</h1>
+<p class="status-copy">{escape(message)}</p></section></main>
 {render_embedded_web_app_bridge(nonce=nonce, close_when_complete=close_when_complete)}
 </body></html>"""
     return AuthCardResponse(status, _security_headers(nonce), html.encode("utf-8"))

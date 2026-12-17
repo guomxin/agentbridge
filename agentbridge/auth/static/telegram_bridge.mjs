@@ -54,29 +54,31 @@ export function installTelegramBridge({window, document, closeWhenComplete = fal
       const score = foreground => Math.min(...backgrounds.map(background => contrast(foreground, background)));
       return score(preferred) >= 4.5 ? preferred : score('#ffffff') > score('#000000') ? '#ffffff' : '#000000';
     };
-    const paper = color('bg_color', '#f3f5f2'), dark = luminance(paper) < .25;
-    let surface = color('section_bg_color', color('secondary_bg_color', dark ? '#202b35' : '#ffffff'));
+    const paper = color('bg_color', '#f3f6fb'), dark = luminance(paper) < .25;
+    let surface = color('section_bg_color', color('secondary_bg_color', dark ? '#0d1628' : '#ffffff'));
     // Some custom themes provide opposite background families. A shared text
     // foreground cannot serve both; normalize that pair before applying it.
     if (Math.max(...['#ffffff','#000000'].map(ink => Math.min(contrast(ink, paper), contrast(ink, surface)))) < 4.5) surface = paper;
-    const ink = readable(color('text_color', dark ? '#edf2f5' : '#17201d'), [paper, surface]);
-    const muted = readable(color('hint_color', dark ? '#adbcc7' : '#62706a'), [paper, surface]);
-    const accent = color('button_color', dark ? '#4dbea8' : '#087d72');
+    const ink = readable(color('text_color', dark ? '#f1f5f9' : '#0f1b2d'), [paper, surface]);
+    const muted = readable(color('hint_color', dark ? '#94a8c7' : '#586a84'), [paper, surface]);
+    const accent = color('button_color', '#2563eb');
     const buttonInk = readable(color('button_text_color', '#ffffff'), [accent]);
-    const link = readable(color('link_color', dark ? '#88d9c9' : '#075f58'), [paper, surface]);
-    const subtle = dark ? '#283540' : '#f1f5f1', selected = dark ? '#214c45' : '#e5f4f1';
-    const warning = dark ? '#44351d' : '#fff8ea', error = dark ? '#492a2d' : '#fff0ef';
-    const disabled = dark ? '#303b44' : '#e8ede9';
-    const variables = {paper, surface, ink, muted, line: color('section_separator_color', dark ? '#52606b' : '#d5dbd7'),
-      teal: accent, 'teal-dark': link, 'button-ink': buttonInk, 'button-hover': accent,
-      'field-bg': surface, 'field-ink': ink, 'field-border': dark ? '#7f919e' : '#899b91', 'field-label': ink,
+    const link = readable(color('link_color', dark ? '#60a5fa' : '#1d4ed8'), [paper, surface]);
+    const cyan = readable(dark ? '#38e8e1' : '#0e7490', [paper, surface]);
+    const subtle = dark ? '#162238' : '#f4f7fc', selected = dark ? '#152b52' : '#e8f0fe';
+    const warning = dark ? '#291e0c' : '#fff8eb', error = dark ? '#2c121b' : '#fff1f2';
+    const disabled = dark ? '#1b2840' : '#e7eef7';
+    const variables = {paper, surface, ink, 'ink-strong': ink, muted, line: color('section_separator_color', dark ? '#334563' : '#d7e0ee'),
+      'line-strong': color('section_separator_color', dark ? '#475c80' : '#bfd0e6'),
+      teal: accent, 'teal-dark': link, cyan, 'button-ink': buttonInk, 'button-hover': accent,
+      'field-bg': surface, 'field-ink': ink, 'field-border': dark ? '#475c80' : '#bfd0e6', 'field-label': ink,
       'subtle-bg': subtle, 'subtle-ink': readable(ink, [subtle]), 'subtle-muted': readable(muted, [subtle]), 'table-bg': subtle,
       'selected-bg': selected, 'selected-ink': readable(ink, [selected]), 'selected-border': link,
-      'warning-bg': warning, 'warning-ink': dark ? '#ffdb9b' : '#684a19', 'warning-border': dark ? '#d6ab67' : '#b08038',
-      'error-bg': error, 'error-ink': dark ? '#ffc4c5' : '#7f2828',
-      red: readable(color('destructive_text_color', dark ? '#ffb1b4' : '#b23a3a'), [paper, surface]),
-      amber: dark ? '#e7bf75' : '#9b6517', 'disabled-bg': disabled, 'disabled-ink': readable(muted, [disabled]),
-      'secondary-bg': subtle, 'secondary-ink': readable(ink, [subtle]), 'focus-ring': link};
+      'warning-bg': warning, 'warning-ink': dark ? '#fde68a' : '#854d0e', 'warning-border': dark ? '#d97706' : '#d97706',
+      'error-bg': error, 'error-ink': dark ? '#fecdd3' : '#9f1239', 'error-border': dark ? '#fb7185' : '#e11d48',
+      red: readable(color('destructive_text_color', dark ? '#fda4af' : '#be123c'), [paper, surface]),
+      amber: dark ? '#fbbf24' : '#b45309', 'disabled-bg': disabled, 'disabled-ink': readable(muted, [disabled]),
+      'secondary-bg': subtle, 'secondary-ink': readable(ink, [subtle]), 'focus-ring': cyan};
     for (const [key, value] of Object.entries(variables)) root.style.setProperty(`--${key}`, value);
     root.style.setProperty('color-scheme', dark ? 'dark' : 'light');
   }

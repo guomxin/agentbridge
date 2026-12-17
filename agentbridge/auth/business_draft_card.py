@@ -322,82 +322,85 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     </section>''' if kind == "work_log" else "")
     body = f"""
 <style nonce="{nonce}">
-  [hidden] {{display:none!important}} .draft-card {{width:760px}} .draft-lead {{color:var(--muted);font-size:14px;line-height:1.6}}
+  [hidden] {{display:none!important}} .draft-card {{width:760px}} .draft-lead {{color:var(--muted);font-size:14px;line-height:1.65;margin:0 0 10px}}
   .draft-card button:disabled,.draft-card input:disabled,.draft-card select:disabled,.draft-card textarea:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);opacity:1;cursor:not-allowed}}
-  .draft-card .field:has(#project) {{grid-column:1/-1}} .draft-status {{margin:18px 0 10px;color:var(--teal-dark);font-size:13px;line-height:1.6}}
-  .draft-fields {{margin:24px 0}} .draft-fields h2 {{font-size:16px;margin:0 0 14px}} .draft-fields .form-grid {{margin-top:0}}
-  .draft-outcome,.draft-batch {{padding:12px 14px;background:var(--subtle-bg);color:var(--subtle-ink);border-left:3px solid var(--teal);font-size:13px;line-height:1.6}}
-  .draft-outcome {{margin:12px 0}} .draft-outcome strong {{margin-right:6px}} #review-effect-scope {{display:block}} .material-excerpt {{font-size:13px;color:var(--muted);line-height:1.7;white-space:pre-wrap}}
-  .draft-review {{margin:20px 0;background:var(--subtle-bg);color:var(--subtle-ink);--ink:var(--subtle-ink);--muted:var(--subtle-muted);border:1px solid var(--line);border-radius:6px;padding:18px}}
-  .draft-review h2,.draft-conflict h2 {{font-size:17px;margin:0 0 12px}} .draft-review dl {{margin:0;display:grid;grid-template-columns:110px 1fr;gap:10px}}
+  .draft-card .field:has(#project) {{grid-column:1/-1}} .draft-status {{margin:18px 0 10px;color:var(--teal-dark);font-size:13px;font-weight:600;line-height:1.6}}
+  .draft-fields {{margin:22px 0}} .draft-fields h2 {{font-size:16px;color:var(--ink-strong);margin:0 0 14px}} .draft-fields .form-grid {{margin-top:0}}
+  .draft-outcome,.draft-batch {{padding:13px 15px;background:var(--subtle-bg);color:var(--subtle-ink);border:1px solid var(--line);border-left:4px solid var(--teal);border-radius:10px;font-size:13px;line-height:1.65}}
+  .draft-outcome {{margin:14px 0}} .draft-outcome strong {{margin-right:6px;color:var(--ink-strong)}} #review-effect-scope {{display:block}} .material-excerpt {{font-size:13px;color:var(--muted);line-height:1.7;white-space:pre-wrap}}
+  .draft-review {{margin:20px 0;background:var(--subtle-bg);color:var(--subtle-ink);--ink:var(--subtle-ink);--muted:var(--subtle-muted);border:1px solid var(--line);border-radius:12px;padding:18px}}
+  .draft-review h2,.draft-conflict h2 {{font-size:16px;color:var(--ink-strong);margin:0 0 12px}} .draft-review dl {{margin:0;display:grid;grid-template-columns:110px 1fr;gap:10px}}
   .draft-review dt {{color:var(--muted);font-size:13px}} .draft-review dd {{margin:0;overflow-wrap:anywhere;font-size:14px;line-height:1.6;white-space:pre-wrap}}
   .draft-review details {{margin-top:12px;font-size:13px}} .draft-review pre,.draft-difference pre {{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.6;margin:6px 0 0}}
-  .draft-conflict {{padding:18px;margin:18px 0;border:1px solid var(--warning-border);background:var(--warning-bg);color:var(--warning-ink);border-radius:6px}}
+  .draft-conflict {{padding:18px;margin:18px 0;border:1px solid var(--warning-border);border-left:4px solid var(--amber);background:var(--warning-bg);color:var(--warning-ink);border-radius:12px}}
   .draft-conflict>p {{font-size:13px;line-height:1.6}} .draft-difference {{display:grid;grid-template-columns:1fr 1fr;gap:12px;border-top:1px solid var(--warning-border);padding:12px 0}}
   .draft-difference h3 {{grid-column:1/-1;margin:0;font-size:13px}} .draft-difference p {{color:var(--muted);margin:0;font-size:12px}}
   .draft-difference pre {{max-height:160px;overflow:auto;font-size:13px}} .draft-actions {{display:flex;gap:10px;flex-wrap:wrap}}
-  .draft-actions button {{width:auto;flex:1;font-size:13px}} .draft-card button.secondary {{background:var(--secondary-bg);color:var(--secondary-ink);border:1px solid var(--line)}}
-  .draft-card button.secondary:disabled {{background:var(--disabled-bg);color:var(--disabled-ink)}}
-  .field-error {{margin:5px 0 0;color:var(--red);font-size:12px}} #draft-retry {{margin-top:10px}}
+  .draft-actions button {{width:auto;flex:1;font-size:13px}} .draft-card button.secondary {{background:var(--secondary-bg);color:var(--secondary-ink);border:1px solid var(--line-strong);box-shadow:none}}
+  .draft-card button.secondary:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);border-color:var(--line)}}
+  .field-error {{margin:5px 0 0;color:var(--red);font-size:12px;font-weight:600}} #draft-retry {{margin-top:10px}}
   .room-field {{grid-column:1/-1}} .room-status,.room-selected {{font-size:13px;line-height:1.6;margin:8px 0;color:var(--muted)}}
   .room-selected {{color:var(--warning-ink)}} .room-options {{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}}
-  .room-option {{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:6px;padding:14px;cursor:pointer;background:var(--field-bg);color:var(--field-ink)}}
-  .room-option:has(input:checked) {{border-color:var(--selected-border);background:var(--selected-bg);color:var(--selected-ink)}} .room-option:has(input:focus-visible) {{outline:2px solid var(--teal);outline-offset:2px}}
+  .room-option {{display:flex;align-items:center;gap:10px;border:1px solid var(--line-strong);border-radius:10px;padding:13px 14px;cursor:pointer;background:var(--field-bg);color:var(--field-ink);transition:border-color .16s ease-out,background-color .16s ease-out}}
+  .room-option:hover {{border-color:var(--selected-border)}}
+  .room-option:has(input:checked) {{border-color:var(--selected-border);background:var(--selected-bg);color:var(--selected-ink)}} .room-option:has(input:focus-visible) {{outline:2px solid var(--focus-ring);outline-offset:2px}}
   .room-option:has(input:disabled) {{background:var(--disabled-bg);color:var(--disabled-ink);opacity:1;cursor:not-allowed}} .room-option input {{width:auto;margin:0;accent-color:var(--teal)}}
   .room-option strong {{display:block;font-size:14px}} .room-option small {{display:block;color:var(--muted);font-size:12px;margin-top:5px}}
-  .draft-material-change {{margin:0 0 18px;border:1px solid var(--warning-border);border-radius:6px;padding:16px;background:var(--warning-bg);color:var(--warning-ink);font-size:14px;line-height:1.6}}
-  .draft-material-change strong {{display:block;margin-bottom:4px}} .draft-evidence {{margin-top:20px}}
+  .draft-material-change {{margin:0 0 18px;border:1px solid var(--warning-border);border-left:4px solid var(--amber);border-radius:10px;padding:15px 16px;background:var(--warning-bg);color:var(--warning-ink);font-size:14px;line-height:1.6}}
+  .draft-material-change strong {{display:block;margin-bottom:4px}} .draft-evidence {{margin-top:18px}}
   .material-body {{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7;margin:14px 0 0;max-height:480px;overflow:auto}}
   .material-primary-grid {{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}}
-  .material-table {{overflow-x:auto;margin-top:14px}} .material-table table {{border-collapse:collapse;width:100%;font-size:13px}}
-  .material-table th,.material-table td {{padding:10px;text-align:left;vertical-align:top;border:1px solid var(--line);white-space:pre-wrap;min-width:100px}}
-  .material-table th {{background:var(--subtle-bg);color:var(--subtle-ink);font-weight:600}} .material-attachments {{margin:18px 0}}
-  .material-attachments h3 {{font-size:14px}} .material-attachments li {{overflow-wrap:anywhere;line-height:1.7}}
+  .material-table {{overflow-x:auto;margin-top:14px;border:1px solid var(--line);border-radius:10px}} .material-table table {{border-collapse:collapse;width:100%;font-size:13px}}
+  .material-table th,.material-table td {{padding:10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);white-space:pre-wrap;min-width:100px}}
+  .material-table tr:last-child td {{border-bottom:0}}
+  .material-table th {{background:var(--table-bg);color:var(--subtle-ink);font-weight:650}} .material-attachments {{margin:18px 0}}
+  .material-attachments h3 {{font-size:14px;color:var(--ink-strong)}} .material-attachments li {{overflow-wrap:anywhere;line-height:1.7}}
   .review-focus {{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;margin:16px 0}}
-  .review-focus>div {{min-width:0;padding:12px;background:var(--subtle-bg);color:var(--subtle-ink);border-radius:6px}}
-  .review-focus h3,.material-directory h3 {{font-size:14px;margin:0 0 8px}}
+  .review-focus>div {{min-width:0;padding:13px 14px;background:var(--subtle-bg);color:var(--subtle-ink);border:1px solid var(--line);border-radius:10px}}
+  .review-focus h3,.material-directory h3 {{font-size:14px;color:var(--ink-strong);margin:0 0 8px}}
   .review-focus p {{font-size:13px;line-height:1.7;margin:6px 0;overflow-wrap:anywhere;white-space:pre-wrap}}
-  .review-focus a.review-amount {{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums}}
+  .review-focus a.review-amount {{font-size:20px;font-weight:700;font-family:var(--mono);font-variant-numeric:tabular-nums}}
   .review-missing {{color:var(--muted)}} .review-focus a,.material-directory a,.review-row a {{color:var(--teal-dark);text-underline-offset:3px}}
-  .material-directory {{border:1px solid var(--line);padding:12px;margin:16px 0;border-radius:6px}}
+  .material-directory {{border:1px solid var(--line);background:var(--subtle-bg);padding:13px 14px;margin:16px 0;border-radius:10px}}
   .material-directory>div {{display:flex;gap:8px 16px;flex-wrap:wrap}} .material-directory a {{font-size:13px;line-height:1.8;overflow-wrap:anywhere}}
   .material-row-index {{margin-top:12px;font-size:13px}} .material-row-index>div {{display:flex;flex-direction:column;gap:8px;max-height:240px;overflow:auto;padding:10px 0}}
-  .material-row-index a {{color:var(--teal-dark);overflow-wrap:anywhere}} .material-table tr:focus {{outline:2px solid var(--teal);outline-offset:-2px}}
+  .material-row-index a {{color:var(--teal-dark);overflow-wrap:anywhere}} .material-table tr:focus {{outline:2px solid var(--focus-ring);outline-offset:-2px}}
   [id^="review-section-"],[id^="review-field-"],[id^="review-group-"],[id^="material-preview-"] {{scroll-margin-top:var(--draft-nav-clearance,100px)}}
   .draft-material-layout>* {{min-width:0}}
   @media(min-width:1100px) {{.draft-card:has(.material-side-by-side #draft-material-previews:not([hidden])) {{width:1120px;max-width:100%}}
     .material-side-by-side:has(#draft-material-previews:not([hidden])) {{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;align-items:start}}
     .material-side-by-side #draft-material-previews {{position:sticky;top:var(--draft-nav-clearance,100px);max-height:calc(100vh - var(--draft-nav-clearance,100px) - 20px);overflow:auto;padding-right:4px;scroll-padding-top:10px}}}}
   .material-attachments p,.material-completeness {{font-size:12px;line-height:1.6;color:var(--muted)}}
-  .review-expense .review-key-facts,.review-attendance .review-key-facts {{background:var(--subtle-bg);color:var(--subtle-ink);padding:14px;border-radius:6px}}
-  .draft-nav {{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0;position:sticky;top:0;z-index:2;background:var(--paper,#fff);padding:10px 0;border-bottom:1px solid var(--line)}}
-  .draft-nav a {{padding:9px 13px;border-radius:5px;background:var(--selected-bg);color:var(--selected-ink);font-size:13px;text-decoration:none}}
+  .review-expense .review-key-facts,.review-attendance .review-key-facts {{background:var(--subtle-bg);color:var(--subtle-ink);border:1px solid var(--line);padding:14px;border-radius:10px}}
+  .draft-nav {{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0;position:sticky;top:0;z-index:2;background:var(--surface);padding:10px 0;border-bottom:1px solid var(--line)}}
+  .draft-nav a {{padding:8px 13px;border-radius:8px;border:1px solid var(--line);background:var(--subtle-bg);color:var(--ink);font-size:13px;font-weight:600;text-decoration:none;transition:background-color .16s ease-out,border-color .16s ease-out,color .16s ease-out}}
+  .draft-nav a:hover {{background:var(--selected-bg);border-color:var(--selected-border);color:var(--selected-ink)}}
   #draft-form,#draft-evidence,#card-title {{scroll-margin-top:var(--draft-nav-clearance,100px)}}
   .draft-expiry,.field-count,#draft-submit-hint {{font-size:12px;color:var(--muted);line-height:1.6}}
-  .draft-expiry.urgent {{color:var(--warning-ink);background:var(--warning-bg);padding:10px}}
-  .draft-content {{margin:16px 0;padding:14px;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:12px}}
+  .draft-expiry.urgent {{color:var(--warning-ink);background:var(--warning-bg);border:1px solid var(--warning-border);border-radius:8px;padding:10px 12px}}
+  .draft-content {{margin:16px 0;padding:15px;background:var(--subtle-bg);color:var(--ink);border:1px solid var(--line);border-radius:12px}}
   .draft-content p {{font-size:13px;line-height:1.7;overflow-wrap:anywhere}}
   .draft-content .draft-actions {{display:flex;flex-wrap:wrap;gap:10px}}
-  .business-batch-list {{margin:14px 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink)}}
-  .business-batch-items {{padding-left:22px;line-height:1.8}} .business-batch-items [aria-current="step"] {{font-weight:700}}
+  .business-batch-list {{margin:14px 0;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle-bg);color:var(--ink)}}
+  .business-batch-items {{padding-left:22px;line-height:1.8}} .business-batch-items [aria-current="step"] {{font-weight:700;color:var(--teal-dark)}}
   .material-pdf-search {{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}}
   .material-pdf-search input {{min-width:0;flex:1 1 14em}} .material-pdf-search p,.material-pdf-search>div {{width:100%;font-size:13px;line-height:1.6}}
   .material-pdf-search-result {{width:100%!important;text-align:left;white-space:normal;overflow-wrap:anywhere}}
-  .material-pdf-text {{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:8px}}
+  .material-pdf-text {{margin-top:12px;padding:13px;border:1px solid var(--line);border-radius:10px;background:var(--subtle-bg)}}
   .material-pdf-text-body {{max-height:60vh;overflow:auto;line-height:1.75;user-select:text;font-size:14px}}
-  .material-pdf-display {{background:#fff;color:#17201d;border:1px solid var(--line)}}
-  .draft-content-confirmation {{margin-top:14px;padding:14px;border:2px solid var(--teal);border-radius:10px;background:var(--paper);color:var(--ink)}}
-  .draft-submit-bar {{position:sticky;bottom:0;background:var(--paper,#fff);border-top:1px solid var(--line);padding:12px 0 max(12px,env(safe-area-inset-bottom));z-index:3}}
+  .material-pdf-display {{background:#ffffff;color:#0f1b2d;border:1px solid var(--line-strong);border-radius:10px}}
+  .draft-content-confirmation {{margin-top:14px;padding:14px;border:1px solid var(--selected-border);border-radius:10px;background:var(--selected-bg);color:var(--selected-ink)}}
+  .draft-submit-bar {{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding:12px 0 max(12px,env(safe-area-inset-bottom));z-index:3}}
   #draft-submit-hint {{display:block;margin-bottom:8px}} .draft-submit-bar button {{margin:0}}
-  .draft-field-summary {{padding:12px;border:1px solid var(--warning-border);background:var(--warning-bg);color:var(--warning-ink);border-radius:6px;font-size:13px;line-height:1.8}}
+  .draft-field-summary {{padding:13px 14px;border:1px solid var(--warning-border);border-left:4px solid var(--amber);background:var(--warning-bg);color:var(--warning-ink);border-radius:10px;font-size:13px;line-height:1.8}}
   .draft-field-summary a {{color:var(--teal-dark)}} .material-reading-toggle {{width:auto!important;font-size:12px!important;margin:10px 0!important;padding:8px 12px!important}}
   .material-body.expanded {{max-height:none}} #draft-material-diff {{font-size:13px}} #draft-material-diff pre {{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}}
-  .material-preview-item {{border:1px solid var(--line);border-radius:8px;padding:14px;margin:14px 0}} .material-preview-item h3 {{font-size:15px;margin:0 0 8px;overflow-wrap:anywhere}}
+  .material-preview-item {{border:1px solid var(--line);border-radius:12px;background:var(--subtle-bg);padding:15px;margin:14px 0}} .material-preview-item h3 {{font-size:15px;color:var(--ink-strong);margin:0 0 8px;overflow-wrap:anywhere}}
   .material-preview-actions {{display:flex;flex-wrap:wrap;gap:8px}} .material-preview-actions button,.material-preview-archive-item button {{width:auto!important;margin:4px 0!important;padding:9px 12px!important;font-size:13px!important}}
   .material-preview-status,.material-preview-note {{font-size:12px;line-height:1.7;color:var(--muted)}} .material-preview-content {{overflow-wrap:anywhere}}
-  .material-preview-image-frame {{max-height:70vh;overflow:auto}} .material-preview-image {{display:block;max-width:100%;height:auto;transform-origin:top left}}
-  .material-preview-pdf {{width:100%;min-height:520px;border:1px solid var(--line)}} .material-preview-archive-item {{padding:12px 0;border-top:1px solid var(--line)}}
-  .oa-query-history {{padding:12px;border:1px solid var(--line)}}
+  .material-preview-image-frame {{max-height:70vh;overflow:auto;border-radius:8px}} .material-preview-image {{display:block;max-width:100%;height:auto;transform-origin:top left}}
+  .material-preview-pdf {{width:100%;min-height:520px;border:1px solid var(--line);border-radius:10px}} .material-preview-archive-item {{padding:12px 0;border-top:1px solid var(--line)}}
+  .oa-query-history {{padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:var(--subtle-bg)}}
   @media(max-width:620px) {{.draft-review dl {{grid-template-columns:85px 1fr}} .draft-difference,.material-primary-grid {{grid-template-columns:1fr}}}}
 </style>
 <main class="shell"><section class="card draft-card" aria-labelledby="card-title">

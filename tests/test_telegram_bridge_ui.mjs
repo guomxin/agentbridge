@@ -70,7 +70,7 @@ test('theme safe-area and viewport accept bounded geometry and strict hex colors
     button_color:'url(https://untrusted.test)',hint_color:'red;display:none',unknown:'#ffffff'}});
   assert.equal(h.properties['--paper'],'#111111');assert.equal(h.properties['--surface'],'#222222');
   assert.equal(h.properties['--ink'],'#eeeeee');assert.equal(h.properties['color-scheme'],'dark');
-  assert.equal(h.properties['--teal'],'#4dbea8');assert.equal(h.properties['--muted'],'#adbcc7');
+  assert.equal(h.properties['--teal'],'#2563eb');assert.equal(h.properties['--muted'],'#94a8c7');
   h.receive('safe_area_changed',{top:28,right:0,bottom:34,left:12});
   h.receive('content_safe_area_changed',{top:56,bottom:14,left:-1,right:Infinity});
   assert.equal(h.properties['--agent-safe-bottom'],'34px');assert.equal(h.properties['--agent-content-safe-top'],'56px');

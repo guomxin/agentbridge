@@ -74,8 +74,9 @@ class TrustedResultViewApplication:
                 + ("; Secure" if secure_cookie else "")
             )
             body = '''<main class="shell"><section class="card">
-<p class="eyebrow">Telegram · 原查询结果</p><h1 id="result-title">选择待办并核对办理</h1>
-<p>选择只会准备办理材料，不会授权或提交业务。请在后续专门界面逐项核对并确认。</p>
+<header class="card-header"><div class="brand-mark" aria-hidden="true"><span></span></div><div>
+<p class="eyebrow">Telegram · 原查询结果</p><h1 id="result-title">选择待办并核对办理</h1></div></header>
+<p class="result-lead">选择只会准备办理材料，不会授权或提交业务。请在后续专门界面逐项核对并确认。</p>
 <p id="result-status" role="status" aria-live="polite"></p>
 <div class="result-query-actions"><button id="result-refresh" type="button">查询最新待办</button>
 <button id="result-query-recover" type="button" hidden>恢复原查询</button></div>
@@ -93,29 +94,35 @@ class TrustedResultViewApplication:
             script = _BATCH_SCRIPT.read_text() + _SCRIPT.read_text().replace("import {renderBatchChecklist} from './batch_view.mjs';", "")
             body += f'<script nonce="{nonce}" type="module">{script}</script>'
             body += f'''<style nonce="{nonce}">
-              .result-choice {{ display:flex; align-items:center; gap:12px; min-height:48px; padding:10px 0; cursor:pointer; }}
-              .result-choice input[type=checkbox] {{ width:24px; height:24px; min-height:24px; flex:0 0 24px; margin:0; }}
-              .result-choice span {{ overflow-wrap:anywhere; font-size:16px; }}
-              #result-groups section {{ border-top:1px solid var(--line); margin-top:18px; }}
+              .result-lead {{ margin:0 0 14px; color:var(--muted); font-size:14px; line-height:1.65; }}
+              #result-status {{ margin:0 0 12px; color:var(--teal-dark); font-size:13px; font-weight:600; line-height:1.6; }}
+              .result-choice {{ display:flex; align-items:center; gap:12px; min-height:48px; padding:10px 12px; margin:6px 0; border:1px solid var(--line); border-radius:10px; background:var(--field-bg); cursor:pointer; transition:background-color .16s ease-out,border-color .16s ease-out; }}
+              .result-choice:hover {{ border-color:var(--selected-border); }}
+              .result-choice input[type=checkbox] {{ width:22px; height:22px; min-height:22px; flex:0 0 22px; margin:0; accent-color:var(--teal); }}
+              .result-choice span {{ overflow-wrap:anywhere; font-size:15px; line-height:1.5; }}
+              #result-groups section {{ border-top:1px solid var(--line); margin-top:18px; padding-top:14px; }}
+              #result-groups h2 {{ margin:0 0 10px; font-size:16px; color:var(--ink-strong); }}
               #result-groups p {{ font-size:14px; overflow-wrap:anywhere; }}
               #result-resume {{ display:grid; gap:12px; margin-top:16px; }}
-              .result-filters {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0; }}
-              .result-filters label {{ display:grid; gap:6px; font-size:14px; min-width:0; }}
+              .result-filters {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--subtle-bg); }}
+              .result-filters label {{ display:grid; gap:6px; font-size:13px; font-weight:650; min-width:0; margin:0; }}
               .result-filters input,.result-filters select {{ width:100%; min-width:0; }}
-              .result-filters .result-selected-filter {{ display:flex; align-items:center; gap:8px; }}
-              .result-selected-filter input[type=checkbox] {{ width:22px; height:22px; min-height:22px; margin:0; }}
-              .result-query-actions {{ display:flex; flex-wrap:wrap; gap:10px; }}
-              .result-select-current {{ font-size:14px; }}
+              .result-filters .result-selected-filter {{ display:flex; align-items:center; gap:8px; font-weight:600; }}
+              .result-selected-filter input[type=checkbox] {{ width:20px; height:20px; min-height:20px; margin:0; accent-color:var(--teal); }}
+              .result-query-actions {{ display:flex; flex-wrap:wrap; gap:10px; margin-bottom:12px; }}
+              .result-query-actions button {{ width:auto; flex:1 1 180px; }}
+              .actions {{ display:grid; gap:10px; margin-top:16px; }}
+              .result-select-current {{ font-size:13px; width:auto; min-height:38px; padding:7px 14px; margin-bottom:10px; }}
               .result-choice[hidden],#result-groups p[hidden] {{ display:none; }}
-              .result-choice:has(input:checked) {{ background:var(--selected-bg);color:var(--selected-ink);border-radius:5px; }}
-              .result-choice:has(input:disabled) {{ color:var(--muted);cursor:default; }}
-              .result-recovery {{ padding:16px;border:1px solid var(--line);border-radius:6px;background:var(--subtle-bg);color:var(--subtle-ink); }}
-              .result-recovery h3 {{ margin:0 0 10px;font-size:17px; }}
-              .result-recovery p {{ line-height:1.65;overflow-wrap:anywhere; }}
+              .result-choice:has(input:checked) {{ background:var(--selected-bg); border-color:var(--selected-border); color:var(--selected-ink); }}
+              .result-choice:has(input:disabled) {{ color:var(--muted); background:var(--disabled-bg); cursor:default; }}
+              .result-recovery {{ padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--subtle-bg); color:var(--subtle-ink); }}
+              .result-recovery h3 {{ margin:0 0 10px; font-size:16px; color:var(--ink-strong); }}
+              .result-recovery p {{ line-height:1.65; overflow-wrap:anywhere; }}
               .result-recovery button {{ margin-top:10px; }}
               .result-recovery [hidden] {{ display:none!important; }}
-              .result-risk {{ display:flex;align-items:flex-start;gap:10px;margin-top:16px;padding:12px;background:var(--warning-bg);color:var(--warning-ink);line-height:1.65; }}
-              .result-risk input {{ width:22px;height:22px;min-height:22px;flex:0 0 22px;margin-top:2px; }}
+              .result-risk {{ display:flex; align-items:flex-start; gap:10px; margin-top:16px; padding:13px 14px; border:1px solid var(--warning-border); border-left:4px solid var(--amber); border-radius:10px; background:var(--warning-bg); color:var(--warning-ink); line-height:1.65; }}
+              .result-risk input {{ width:20px; height:20px; min-height:20px; flex:0 0 20px; margin-top:2px; accent-color:var(--teal); }}
               @media(max-width:480px) {{ .result-filters {{ grid-template-columns:1fr; }} }}
             </style>'''
             return AuthCardResponse(200, headers, _document(title="选择待办并核对办理", body=body, nonce=nonce).encode())

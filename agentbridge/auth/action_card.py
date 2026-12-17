@@ -8,6 +8,7 @@ from urllib.parse import parse_qs
 
 from agentbridge.auth.card import AuthCardResponse, MAX_AUTH_BODY_BYTES
 from agentbridge.auth.embedded import EMBEDDED_SAFE_AREA_CSS, render_embedded_web_app_bridge
+from agentbridge.auth.theme import AUTH_BASE_CHROME_CSS, AUTH_THEME_TOKENS_CSS
 from agentbridge.core.write_authorizations import (
     WriteAuthorizationAccessDenied,
     WriteAuthorizationNotFound,
@@ -342,52 +343,85 @@ def _document(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>{escape(title)} · AgentBridge</title>
   <style nonce="{nonce}">
-    .notice.irreversible {{border-color:#cb795e;background:#fff2ec;color:#713820}}
-    .plan-details {{font-size:12px;color:#62706a;margin:18px 0}} .plan-details summary {{cursor:pointer}}
-    :root {{ color-scheme: light; --paper:#f4f5f2; --surface:#fff; --ink:#17201d;
-      --muted:#64706b; --line:#d6dbd7; --teal:#087d72; --teal-dark:#075f58;
-      --amber:#a8640d; --red:#b23a3a; }}
-    * {{ box-sizing:border-box; }} html,body {{ min-height:100%; }}
-    body {{ margin:0; background:var(--paper); color:var(--ink);
-      font-family:"Microsoft YaHei UI","Noto Sans CJK SC",sans-serif; letter-spacing:0; }}
-    body::before {{ content:""; position:fixed; inset:0 0 auto; height:6px;
-      background:linear-gradient(90deg,var(--teal) 0 68%,var(--amber) 68% 100%); }}
-    .shell {{ min-height:100vh; display:flex; align-items:center; justify-content:center;
-      padding:32px 18px; }}
-    .card {{ width:520px; max-width:100%; background:var(--surface); border:1px solid var(--line);
-      border-radius:8px; box-shadow:0 18px 45px rgba(23,32,29,.10); padding:30px; }}
-    .card-header {{ display:flex; align-items:center; gap:16px; margin-bottom:24px; }}
-    .brand-mark {{ width:46px; height:46px; border:2px solid var(--teal); display:grid;
-      place-items:center; flex:0 0 auto; }}
-    .brand-mark span {{ width:15px; height:20px; border:2px solid var(--teal); border-top-width:7px; }}
-    .eyebrow {{ margin:0 0 5px; color:var(--teal-dark); font-size:11px; font-weight:700; }}
-    h1 {{ margin:0; font-size:24px; line-height:1.3; }}
-    .detail-list {{ margin:0; border-block:1px solid var(--line); }}
-    .detail-list div {{ display:grid; grid-template-columns:92px minmax(0,1fr); gap:12px; padding:11px 0; }}
-    .detail-list div + div {{ border-top:1px solid var(--line); }}
-    dt {{ color:var(--muted); font-size:13px; }} dd {{ margin:0; font-size:13px; overflow-wrap:anywhere; }}
-    .hash {{ color:var(--muted); font-family:Consolas,monospace; font-size:11px; }}
-    .notice {{ margin:18px 0; padding:12px; border-left:4px solid var(--amber); background:#fff8ea;
-      color:#6d490f; font-size:13px; line-height:1.6; }}
-    .actions {{ display:grid; grid-template-columns:1fr 1.3fr; gap:12px; }}
-    button {{ min-height:47px; border-radius:5px; padding:9px 14px; font:inherit; font-weight:700; cursor:pointer; }}
-    button.primary {{ border:0; background:var(--teal); color:#fff; }}
-    button.primary:hover {{ background:var(--teal-dark); }}
-    button.secondary {{ border:1px solid #aeb8b3; background:#fff; color:var(--ink); }}
-    button:disabled {{ cursor:wait; opacity:.62; }}
-    footer {{ margin-top:20px; color:var(--muted); font-size:11px; text-align:center; }}
-    .status-card {{ text-align:center; padding-block:44px; }}
-    .status-mark {{ width:24px; height:24px; margin:0 auto 20px; border:5px solid var(--teal); transform:rotate(45deg); }}
-    .status-card.error .status-mark {{ border-color:var(--red); }}
-    .status-card.neutral .status-mark {{ border-color:var(--muted); }}
-    .status-copy {{ margin:16px auto 0; max-width:360px; color:var(--muted); line-height:1.7; font-size:14px; }}
-    @media (max-width:560px) {{ .shell {{ align-items:flex-start; padding:22px 12px; }}
-      .card {{ padding:24px 20px; box-shadow:none; }} h1 {{ font-size:21px; }}
-      .detail-list div {{ grid-template-columns:76px minmax(0,1fr); }}
-      .actions {{ grid-template-columns:1fr; }} }}
+    {AUTH_THEME_TOKENS_CSS}
+    {AUTH_BASE_CHROME_CSS}
+    .card {{ width: 540px; }}
+    .detail-list {{
+      margin: 0;
+      padding: 4px 16px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--subtle-bg);
+    }}
+    .detail-list div {{ display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 11px 0; }}
+    .detail-list div + div {{ border-top: 1px solid var(--line); }}
+    dt {{ color: var(--muted); font-size: 13px; }}
+    dd {{ margin: 0; color: var(--ink-strong); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }}
+    .hash {{ color: var(--muted); font-family: var(--mono); font-size: 11px; }}
+    .notice {{
+      margin: 18px 0;
+      padding: 13px 14px;
+      border: 1px solid var(--warning-border);
+      border-left: 4px solid var(--amber);
+      border-radius: 10px;
+      background: var(--warning-bg);
+      color: var(--warning-ink);
+      font-size: 13px;
+      line-height: 1.6;
+    }}
+    .notice.irreversible {{
+      border-color: var(--error-border);
+      border-left-color: var(--red);
+      background: var(--error-bg);
+      color: var(--error-ink);
+    }}
+    .plan-details {{ font-size: 12px; color: var(--muted); margin: 16px 0 18px; }}
+    .plan-details summary {{ cursor: pointer; font-weight: 600; color: var(--muted); padding: 4px 0; }}
+    .plan-details .detail-list {{ margin-top: 8px; }}
+    .actions {{ display: grid; grid-template-columns: 1fr 1.35fr; gap: 12px; }}
+    button {{
+      min-height: 46px;
+      border-radius: 10px;
+      padding: 9px 15px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 650;
+      cursor: pointer;
+      transition: background .16s ease-out, border-color .16s ease-out, box-shadow .16s ease-out, transform .14s ease-out, color .16s ease-out;
+    }}
+    button.primary {{
+      border: 1px solid var(--primary-btn-border);
+      background: var(--primary-btn-bg);
+      color: var(--button-ink);
+      box-shadow: var(--primary-btn-shadow);
+    }}
+    button.primary:hover:not(:disabled) {{
+      background: var(--primary-btn-hover-bg);
+      box-shadow: var(--primary-btn-hover-shadow);
+    }}
+    button.secondary {{
+      border: 1px solid var(--line-strong);
+      background: var(--secondary-bg);
+      color: var(--secondary-ink);
+    }}
+    button.secondary:hover:not(:disabled) {{
+      background: var(--selected-bg);
+      border-color: var(--selected-border);
+      color: var(--selected-ink);
+    }}
+    button:active:not(:disabled) {{ transform: scale(.985); }}
+    button:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
+    button:disabled {{ cursor: wait; opacity: .62; box-shadow: none; }}
+    @media (max-width: 560px) {{
+      .shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .card {{ padding: 22px 18px; }}
+      h1 {{ font-size: 20px; }}
+      .detail-list div {{ grid-template-columns: 78px minmax(0, 1fr); }}
+      .actions {{ grid-template-columns: 1fr; }}
+    }}
     {EMBEDDED_SAFE_AREA_CSS}
   </style>
 </head>
