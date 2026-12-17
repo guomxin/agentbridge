@@ -6,9 +6,51 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from .plan_submission import empty_work_log_message
 from .session_pool import open_host_session
+
+TERMINAL_NON_RECONCILABLE_PHASES = frozenset({"expired", "canceled", "failed", "closed"})
+
+
+class ReconcileBackoff:
+    """Bound repeated reconciliation of unresolved non-waiting runs without hiding state changes."""
+
+    def __init__(self, *, base_seconds=16.0, max_seconds=600.0, clock=time.monotonic):
+        self.base_seconds = base_seconds
+        self.max_seconds = max_seconds
+        self.clock = clock
+        self._state = {}
+
+    def is_due(self, run, phase):
+        if phase in TERMINAL_NON_RECONCILABLE_PHASES:
+            self._state.pop(run, None)
+            return False
+        if phase == "waiting":
+            self._state.pop(run, None)
+            return True
+        entry = self._state.get(run)
+        if not entry or entry["phase"] != phase:
+            return True
+        return self.clock() >= entry["next_at"]
+
+    def record_attempt(self, run, phase):
+        if phase in TERMINAL_NON_RECONCILABLE_PHASES or phase == "waiting":
+            self._state.pop(run, None)
+            return
+        entry = self._state.get(run)
+        attempts = entry["attempts"] + 1 if entry and entry["phase"] == phase else 1
+        delay = min(self.max_seconds, self.base_seconds * (2 ** min(attempts - 1, 10)))
+        self._state[run] = {"phase": phase, "attempts": attempts, "next_at": self.clock() + delay}
+
+    def clear(self, run):
+        self._state.pop(run, None)
+
+    def prune(self, active_runs):
+        for run in list(self._state):
+            if run not in active_runs:
+                self._state.pop(run, None)
 
 
 def verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id, empty_plan=None, expected_plan_id=None):
@@ -239,8 +281,10 @@ async def reconcile(host, record, run, task, phase):
 
 async def recover(host):
     jobs = {}
+    backoff = ReconcileBackoff()
     try:
         while True:
+            seen_runs = set()
             for record in (
                 *host.bindings.values(),
                 *host.telegram_routes.known.values(),
@@ -248,14 +292,19 @@ async def recover(host):
                 host.commands.recover_queries(record)
                 directory = Path(host.worker_payload(record, None)["userDir"])
                 for run, task, phase in recovery_rows(directory, record["endpoint_id"]):
+                    seen_runs.add(run)
                     if run in getattr(host, "input_monitors", {}):
                         continue  # The original private worker still owns this wait.
                     existing = jobs.get(run)
-                    if existing and not existing.done():
+                    if existing and not existing[0].done():
                         continue
                     if existing:
-                        jobs.pop(run)
-                        await asyncio.gather(existing, return_exceptions=True)
+                        job, ran_phase = jobs.pop(run)
+                        await asyncio.gather(job, return_exceptions=True)
+                        backoff.record_attempt(run, ran_phase)
+                    if phase in TERMINAL_NON_RECONCILABLE_PHASES:
+                        backoff.clear(run)
+                        continue
                     try:
                         original = host.runs.snapshot(
                             run,
@@ -265,15 +314,28 @@ async def recover(host):
                         )
                     except KeyError:
                         # Source-bound preparation commands use their own receipt and lifecycle.
+                        backoff.clear(run)
                         continue
                     if original["state"] == "unknown" or (
                         original["state"] == "completed" and phase == "waiting"
                     ):
-                        jobs[run] = asyncio.create_task(
-                            reconcile(host, record, run, task, phase)
+                        if not backoff.is_due(run, phase):
+                            continue
+                        jobs[run] = (
+                            asyncio.create_task(
+                                reconcile(host, record, run, task, phase)
+                            ),
+                            phase,
                         )
+                    else:
+                        backoff.clear(run)
+            for run in list(jobs):
+                if run not in seen_runs and jobs[run][0].done():
+                    job, _ = jobs.pop(run)
+                    await asyncio.gather(job, return_exceptions=True)
+            backoff.prune(seen_runs)
             await asyncio.sleep(8)
     finally:
-        for job in jobs.values():
+        for job, _ in jobs.values():
             job.cancel()
-        await asyncio.gather(*jobs.values(), return_exceptions=True)
+        await asyncio.gather(*(job for job, _ in jobs.values()), return_exceptions=True)

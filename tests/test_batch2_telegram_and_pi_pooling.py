@@ -243,3 +243,243 @@ def test_pi_bound_session_catalog_false_reuses_control_sessions_pool():
         assert len(host.verified_bindings) == 1
 
     asyncio.run(exercise())
+
+
+def test_pi_private_session_uses_pooled_catalog_false_and_preserves_governed_prepares(tmp_path):
+    from pi_agentbridge.central import ControlSessions
+    from pi_agentbridge.server import Host, binding_key
+
+    token_file = tmp_path / "web.token"
+    token_file.write_text("tok-secret-123")
+    token_file.chmod(0o600)
+    record = {
+        "user_subject": "u1",
+        "endpoint_id": "ep-web",
+        "endpoint_key": "workspace:pi-office:u1",
+        "session_key": "sess-1",
+        "credential_ref": "cred-1",
+        "tokenFile": str(token_file),
+    }
+    list_tools_calls = []
+
+    class FakeSession:
+        async def call_tool(self, name, args, meta=None):
+            assert name == "agentbridge_host_identity_profile"
+            return SimpleNamespace(
+                isError=False,
+                structuredContent={
+                    "identity": {"userSubject": "u1"},
+                    "host": {
+                        "hostInstanceId": "pi-office",
+                        "hostVersion": __import__("pi_agentbridge").VERSION,
+                        "acceptedLevel": "L3",
+                    },
+                    "agentToolAccess": {"allowedToolNames": ["taihua_work_log_create_prepare"]},
+                    "controlledPrepares": {
+                        "taihua_work_log_create_prepare": {
+                            "prepareCapability": "taihua.work_log.create.prepare",
+                            "commitCapability": "taihua.work_log.create.commit",
+                        },
+                        "unallowed_prepare": {
+                            "prepareCapability": "oa.leave.prepare",
+                            "commitCapability": "oa.leave.commit",
+                        },
+                    },
+                },
+            )
+
+        async def list_tools(self, cursor=None):
+            list_tools_calls.append(cursor)
+            raise AssertionError("private_session must not call list_tools")
+
+    spec = {
+        "instanceId": "pi-office",
+        "mcpUrl": "https://bridge.example/mcp",
+        "requiredLevel": "L3",
+        "coordinatorProgram": "/unused",
+        "trustedCardOrigins": ["https://bridge.example"],
+    }
+    control = ControlSessions(spec, lambda p: open(p, encoding="utf-8").read().strip())
+    lanes_seen = []
+
+    @asynccontextmanager
+    async def fake_registered_session(_spec, _token, *, on_trace=None):
+        yield FakeSession(), {"io.agentbridge/host-context": {"agentHost": "pi", "hostInstanceId": "pi-office"}}
+
+    orig_borrow = control.borrow
+
+    @asynccontextmanager
+    async def spy_borrow(rec, *, lane="control"):
+        lanes_seen.append(lane)
+        async with orig_borrow(rec, lane=lane) as central:
+            yield central
+
+    control.borrow = spy_borrow
+
+    host = Host.__new__(Host)
+    host.level = "L3"
+    host.verified_bindings = set()
+    host.bindings = {binding_key(record): record}
+    host.telegram = SimpleNamespace(web=record)
+    host.control_sessions = control
+
+    req = {
+        "subject": "u1",
+        "tokenFile": str(token_file),
+        "endpointKey": record["endpoint_key"],
+        "endpoint": record["endpoint_id"],
+        "conversation": record["session_key"],
+    }
+
+    async def exercise():
+        try:
+            with (
+                patch("pi_agentbridge.central.registered_session", fake_registered_session),
+                patch("pi_agentbridge.server.connect", side_effect=AssertionError("must not call unpooled connect")),
+            ):
+                async with host.private_session(req) as (session, meta, level):
+                    assert level == "L3"
+                    assert isinstance(session, FakeSession)
+                async with host.private_session(req, lane="result-view") as (_, _, level):
+                    assert level == "L3"
+            assert req["controlledPrepares"] == {
+                "taihua_work_log_create_prepare": {
+                    "prepareCapability": "taihua.work_log.create.prepare",
+                    "commitCapability": "taihua.work_log.create.commit",
+                }
+            }
+            assert lanes_seen == ["private-session", "result-view"]
+            assert list_tools_calls == []
+        finally:
+            await control.close()
+
+    asyncio.run(exercise())
+
+
+def test_workspace_queries_ack_backoff_on_unrecorded_and_transport_error_without_marking_acked(tmp_path):
+    from concurrent.futures import Future
+    import sqlite3
+    from agentbridge.workspace.gateway import GatewayRequestError
+    from nanobot_agentbridge.workspace_query_delivery import Claim, WorkspaceQueries
+
+    db = sqlite3.connect(tmp_path / "tg.sqlite3")
+    db.execute(
+        """CREATE TABLE telegram_card_deliveries(
+            bot INTEGER NOT NULL, chat INTEGER NOT NULL, dedupe_key TEXT NOT NULL,
+            delivery TEXT NOT NULL, state TEXT NOT NULL, receipt INTEGER,
+            PRIMARY KEY(bot,chat,dedupe_key))"""
+    )
+
+    class StubExecutor:
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, fn, *args, **kwargs):
+            fut = Future()
+            fut.channel_timing = {}
+            self.submitted.append((fn, args, kwargs, fut))
+            return fut
+
+    exec_stub = StubExecutor()
+    pilot = SimpleNamespace(
+        db=db,
+        bot_id=101,
+        control_executor=exec_stub,
+        gateway=SimpleNamespace(_request=lambda *a, **kw: None),
+        diagnostics=SimpleNamespace(record=lambda *a, **kw: None, flush=lambda: None),
+    )
+    queries = WorkspaceQueries(SimpleNamespace(pilot=pilot, idle=None))
+    claim = Claim(
+        chat=501,
+        binding={"endpoint_id": "ep-tg", "endpoint_key": "telegram:101:501", "user_subject": "u1"},
+        digest="d1",
+        delivery="deliv-expired-1",
+        attempt=5,
+        task="task-1",
+        pairing="a" * 64,
+    )
+    with db:
+        db.execute(
+            "INSERT INTO telegram_card_deliveries VALUES(?,?,?,?,'delivery_unknown',NULL)",
+            (101, 501, claim.dedupe_key, claim.delivery),
+        )
+        db.execute(
+            """INSERT INTO telegram_workspace_query_attempts
+            (bot,chat,delivery,attempt,retry_seconds,not_before,claim_json,acknowledged,next_ack)
+            VALUES(?,?,?,?,NULL,NULL,'{}',0,0)""",
+            (101, 501, claim.delivery, claim.attempt),
+        )
+
+    def read_row():
+        return db.execute(
+            "SELECT acknowledged, next_ack FROM telegram_workspace_query_attempts WHERE delivery=?",
+            (claim.delivery,),
+        ).fetchone()
+
+    base = 10000.0
+    with patch("nanobot_agentbridge.workspace_query_delivery.time.time", return_value=base):
+        # 1st failure: recorded=False -> 5s backoff, acknowledged stays 0
+        f1 = Future()
+        f1.channel_timing = {}
+        f1.set_result({"recorded": False})
+        queries._complete(claim, "ack", f1)
+        assert read_row() == (0, base + 5)
+
+        # 2nd failure: recorded=False -> 10s backoff
+        f2 = Future()
+        f2.channel_timing = {}
+        f2.set_result({"recorded": False})
+        queries._complete(claim, "ack", f2)
+        assert read_row() == (0, base + 10)
+
+        # 3rd failure: transport error -> 20s backoff
+        f3 = Future()
+        f3.channel_timing = {}
+        f3.set_exception(GatewayRequestError("UNAVAILABLE", "down"))
+        queries._complete(claim, "ack", f3)
+        assert read_row() == (0, base + 20)
+
+        # Repeated failures cap at 1800s (30 minutes)
+        for _ in range(10):
+            fx = Future()
+            fx.channel_timing = {}
+            fx.set_result({"recorded": False})
+            queries._complete(claim, "ack", fx)
+        assert read_row() == (0, base + 1800)
+
+        # Successful ack marks acknowledged=1 and clears backoff state
+        ok = Future()
+        ok.channel_timing = {}
+        ok.set_result({"recorded": True})
+        queries._complete(claim, "ack", ok)
+        assert read_row()[0] == 1
+        assert queries._ack_failures == {}
+    db.close()
+
+
+def test_telegram_idle_long_poll_uses_six_second_wait(tmp_path):
+    from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
+    from nanobot_agentbridge.telegram import TelegramPilot
+
+    pilot = object.__new__(TelegramPilot)
+    pilot.bot_id = 101
+    pilot.host_type = "nanobot"
+    pilot.next_notifications = 0.0
+    pilot.next_workspace_images = 1e18
+    pilot._mirror_peers_cache = set()
+    pilot._discover_mirror_peers = lambda: [501]
+    pilot.gateway = object.__new__(NanoBotGatewayClient)
+    pilot.db = __import__("sqlite3").connect(":memory:")
+    pilot.db.row_factory = __import__("sqlite3").Row
+    pilot.db.execute("CREATE TABLE messages(bot INTEGER, chat INTEGER, state TEXT, run_id TEXT)")
+    scheduled = []
+    pilot.terminal = SimpleNamespace(
+        drain_polls=lambda: None,
+        idle=None,
+        pending_polls={},
+        schedule_poll=lambda chat, route, digest, wait_seconds=0: scheduled.append((chat, wait_seconds)),
+    )
+    pilot._binding = lambda chat: ({"endpoint_id": "ep-1"}, "digest-1")
+    pilot._poll_notifications()
+    assert scheduled == [(501, 6)]
+    pilot.db.close()

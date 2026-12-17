@@ -1070,7 +1070,7 @@ class TelegramPilot:
                 if not route:
                     continue
                 try:
-                    self.terminal.schedule_poll(chat, route, digest, wait_seconds=1 if use_long_poll else 0)
+                    self.terminal.schedule_poll(chat, route, digest, wait_seconds=6 if use_long_poll else 0)
                 except (TelegramUnavailable, GatewayRequestError):
                     pass
                 if self.host_type == "pi" and time.monotonic() >= self.next_workspace_images:

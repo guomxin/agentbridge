@@ -352,3 +352,73 @@ def test_pi_timeline_media_idle_claim_executes_zero_writes(pi, paired, monkeypat
         media_idle = pi_timeline_media.delivery(pi.service, **paired, action="claim")
     assert counts["begin_immediate"] == 0
     assert media_idle == {"available": False}
+
+
+def test_workspace_host_instances_choices_readonly_fastpath_and_lazy_init_escalation(tmp_path, monkeypatch):
+    from agentbridge.core.tasks import TaskHubStore
+    from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID, WorkspaceHostInstances
+    from agentbridge.workspace.stores import WorkspaceStore
+
+    db_path = tmp_path / "workspace-hosts.sqlite3"
+    store = WorkspaceStore(db_path)
+    tasks = TaskHubStore(db_path, maintain_on_startup=False)
+    account_id = "acc-alice"
+    with store._connect() as db:
+        db.execute(
+            """INSERT INTO workspace_accounts
+            (account_id, username, password_hash, user_subject, endpoint_key, openclaw_session_key,
+             state, created_at, updated_at) VALUES (?, ?, 'unused', ?, ?, ?, 'active', 't', 't')""",
+            (account_id, "alice", "u-alice", "webchat:oc-alice", "oc-sess-alice"),
+        )
+    endpoint, _ = tasks.ensure_endpoint(
+        user_subject="u-alice",
+        token_id="tok-alice",
+        agent_host="openclaw",
+        client_type="web",
+        endpoint_key="webchat:oc-alice",
+        conversation_ref="oc-sess-alice",
+        account_id=account_id,
+        external_subject=account_id,
+    )
+    store.attach_endpoint(account_id=account_id, endpoint_id=endpoint["endpoint_id"])
+
+    instances = WorkspaceHostInstances(db_path)
+    tx_counts = {"write": 0, "read": 0}
+    orig_tx = instances._transaction
+    orig_read = instances._read_transaction
+
+    @contextmanager
+    def spy_tx():
+        tx_counts["write"] += 1
+        with orig_tx() as db:
+            yield db
+
+    @contextmanager
+    def spy_read():
+        tx_counts["read"] += 1
+        with orig_read() as db:
+            yield db
+
+    monkeypatch.setattr(instances, "_transaction", spy_tx)
+    monkeypatch.setattr(instances, "_read_transaction", spy_read)
+
+    # Existing preference: choices() uses only the read transaction (0 BEGIN IMMEDIATE).
+    result = instances.choices(account_id)
+    assert result["default_instance_id"] == LEGACY_INSTANCE_ID
+    assert result["revision"] == 1
+    assert tx_counts == {"write": 0, "read": 1}
+
+    # Missing preference with exactly one eligible host: escalates once to lazily initialize.
+    with sqlite_connection(db_path) as db:
+        db.execute("DELETE FROM workspace_host_preferences WHERE account_id=?", (account_id,))
+    tx_counts.update(write=0, read=0)
+    lazily_initialized = instances.choices(account_id)
+    assert lazily_initialized["default_instance_id"] == LEGACY_INSTANCE_ID
+    assert lazily_initialized["revision"] == 1
+    assert tx_counts == {"write": 1, "read": 1}
+
+    # Subsequent read is back on the zero-write fast path.
+    tx_counts.update(write=0, read=0)
+    after = instances.choices(account_id)
+    assert after["default_instance_id"] == LEGACY_INSTANCE_ID
+    assert tx_counts == {"write": 0, "read": 1}

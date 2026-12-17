@@ -373,12 +373,31 @@ class WorkspaceQueries:
         self.executor = getattr(self.pilot, "control_executor", None) or ChannelExecutor(wake.set if wake is not None else None)
         self.diagnostics = getattr(self.pilot, "diagnostics", None) or ChannelDiagnostics(self.pilot.db)
         self.pending, self.issued, self.binding_checks = {}, {}, {}
+        self._ack_failures = {}
         with self.pilot.db:
             self.pilot.db.execute("""CREATE TABLE IF NOT EXISTS telegram_workspace_query_attempts(
                 bot INTEGER NOT NULL, chat INTEGER NOT NULL, delivery TEXT NOT NULL, attempt INTEGER NOT NULL,
                 retry_seconds INTEGER, not_before REAL, claim_json TEXT NOT NULL,
                 acknowledged INTEGER NOT NULL DEFAULT 0, next_ack REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(bot,chat,delivery))""")
+
+    def _record_ack_failure(self, claim):
+        key = (claim.chat, claim.delivery, claim.attempt)
+        failures = self._ack_failures.get(key, 0) + 1
+        if len(self._ack_failures) >= 512 and key not in self._ack_failures:
+            self._ack_failures.pop(next(iter(self._ack_failures)))
+        self._ack_failures[key] = failures
+        delay = min(1800, 5 * (2 ** min(failures - 1, 9)))
+        with self.pilot.db:
+            self.pilot.db.execute(
+                """UPDATE telegram_workspace_query_attempts SET next_ack=?
+                WHERE bot=? AND chat=? AND delivery=? AND attempt=? AND acknowledged=0""",
+                (time.time() + delay, self.pilot.bot_id, claim.chat, claim.delivery, claim.attempt),
+            )
+
+    def _clear_ack_failures(self, chat, delivery):
+        for key in [k for k in self._ack_failures if k[0] == chat and k[1] == delivery]:
+            self._ack_failures.pop(key, None)
 
     def _request(self, claim, action, **fields):
         if action == "ack":
@@ -483,6 +502,7 @@ class WorkspaceQueries:
                         SET attempt=?,claim_json=?,retry_seconds=NULL,not_before=NULL,acknowledged=0,next_ack=0
                         WHERE bot=? AND chat=? AND delivery=? AND attempt<?""",
                         (claim.attempt, json.dumps(asdict(claim)), self.pilot.bot_id, chat, delivery, claim.attempt))
+                self._clear_ack_failures(chat, delivery)
                 row = None
         if row:
             if row[0] == delivery:
@@ -491,6 +511,7 @@ class WorkspaceQueries:
                         SET attempt=?,claim_json=?,acknowledged=0,next_ack=0
                         WHERE bot=? AND chat=? AND delivery=? AND attempt<?""",
                         (claim.attempt, json.dumps(asdict(claim)), self.pilot.bot_id, chat, delivery, claim.attempt))
+                self._clear_ack_failures(chat, delivery)
             self._ack_known(claim, row)
         else:
             self._request(claim, "issue")
@@ -572,6 +593,7 @@ class WorkspaceQueries:
                     (bot,chat,delivery,attempt,retry_seconds,not_before,claim_json,acknowledged,next_ack)
                     VALUES(?,?,?,?,NULL,NULL,?,0,0)""",
                     (self.pilot.bot_id, claim.chat, claim.delivery, claim.attempt, json.dumps(asdict(claim))))
+                self._clear_ack_failures(claim.chat, claim.delivery)
         return bool(inserted)
 
     def _send(self, claim, issued):
@@ -681,6 +703,8 @@ class WorkspaceQueries:
             if action == "begin":
                 self._state(claim, "delivery_unknown")
                 self._ack_known(claim, self._receipt(claim))
+            elif action == "ack":
+                self._record_ack_failure(claim)
             return
         if action == "reserve_check":
             issued = self.issued.pop(delivery, None)
@@ -705,10 +729,13 @@ class WorkspaceQueries:
             else "unavailable" if isinstance(value, dict) else "invalid_response")
         if action == "ack":
             if isinstance(value, dict) and value.get("recorded") is True:
+                self._clear_ack_failures(claim.chat, delivery)
                 with self.pilot.db:
                     self.pilot.db.execute("""UPDATE telegram_workspace_query_attempts SET acknowledged=1
                         WHERE bot=? AND chat=? AND delivery=? AND attempt=?""",
                         (self.pilot.bot_id, claim.chat, delivery, claim.attempt))
+            else:
+                self._record_ack_failure(claim)
             return
         if action == "begin":
             issued = self.issued.pop(delivery, None)

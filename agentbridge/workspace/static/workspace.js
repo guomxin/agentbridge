@@ -96,7 +96,11 @@ let viewScope = sessionScope.child();
 let readingScroll = null;
 let initialReading = null;
 let viewStorage; try { viewStorage = window.sessionStorage; } catch {}
-const viewState = createWorkspaceViewState({storage:viewStorage,getAccountId:() => state.account?.accountId});
+const viewState = createWorkspaceViewState({
+  storage: viewStorage,
+  getAccountId: () => state.account?.accountId,
+  getHostId: () => state.hostChoices?.default_instance_id || null,
+});
 const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope,
   read:(taskId,scope) => scopedApi(scope)(`/api/tasks/${encodeURIComponent(taskId)}`),
   navigate:url => { if (readingScroll) viewState.saveReading(readingScroll.snapshot()); window.location.assign(url); },
@@ -605,7 +609,7 @@ async function enterWorkspace(account) {
   resetWorkspaceState();
   state.account = account;
   taskSearch.restore();
-  initialReading = viewState.reading();
+  initialReading = null;
   readingScroll?.dispose();
   readingScroll = createReadingScroll({container:$('#chat-messages'),notice:$('#chat-new-content'),save:value => viewState.saveReading(value)});
   historyAutoload = createHistoryAutoload({container:$('#chat-messages'), scope:accountScope,
@@ -618,6 +622,7 @@ async function enterWorkspace(account) {
   void inbox.start(accountScope);
   await loadHostChoices(accountScope);
   if (!accountScope.current()) return;
+  initialReading = viewState.reading();
   if (await switchView("chat") === false || !accountScope.current()) return;
   loadTasks();
   loadChat().finally(() => {

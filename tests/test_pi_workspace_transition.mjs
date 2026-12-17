@@ -48,3 +48,52 @@ test('reloading history preserves edits made after the old view was cleared', as
   input.value='新编辑草稿'; ready.resolve(); assert.ok(await switching);
   assert.equal(input.value,'新编辑草稿'); assert.deepEqual(state.composerAttachments,[{id:'two'}]);
 });
+
+test('enterWorkspace reads saved scroll anchor only after loadHostChoices resolves the target host', async () => {
+  const {createWorkspaceViewState} = await import('../agentbridge/workspace/static/workspace_navigation.mjs');
+  const data = new Map();
+  const storage = {getItem:k => data.get(k), setItem:(k,v) => data.set(k,v), removeItem:k => data.delete(k)};
+  const state = {account:{accountId:'acc-1', username:'alice'}, hostChoices:{default_instance_id:'openclaw-default'}, hostChanging:null};
+  const viewState = createWorkspaceViewState({storage, getAccountId:() => state.account?.accountId, getHostId:() => state.hostChoices?.default_instance_id || null});
+  // Save a scrolled-up position on OpenClaw before switching to NanoBot.
+  viewState.saveReading({top:320, atBottom:false, anchor:'oc-old-msg', offset:10});
+
+  const order = [];
+  let capturedReading = 'UNSET';
+  const scope = {current:() => true, dispose() {}, child() { return this; }};
+  const elements = {
+    '#chat-messages': {addEventListener() {}, removeEventListener() {}},
+    '#chat-new-content': {addEventListener() {}, removeEventListener() {}},
+    '#auth-view': {hidden:false},
+    '#app-view': {hidden:true},
+    '#account-name': {textContent:''},
+  };
+  const start = source.indexOf('async function enterWorkspace(');
+  const end = source.indexOf('async function logout(', start + 1);
+  assert.ok(start >= 0 && end > start);
+  const wrapped = new Function(
+    'state', 'stopWorkspaceObservers', 'sessionScope', 'lifecycle', 'viewScope', 'resetWorkspaceState',
+    'taskSearch', 'viewState', 'readingScroll', 'createReadingScroll', 'historyAutoload', 'createHistoryAutoload',
+    'loadMoreHistory', 'historyPresentation', '$', 'inbox', 'loadHostChoices', 'switchView', 'loadTasks',
+    'openTimelineStream', 'startWorkspaceObservers', 'loadGatewayStatus', 'onLoadChat',
+    `let initialReading = "UNSET";
+     function loadChat() { onLoadChat(initialReading); return Promise.resolve(); }
+     ${source.slice(start, end)}
+     return enterWorkspace;`
+  )(
+    state, () => {}, scope, {scope:() => scope}, scope, () => { state.hostChoices = null; },
+    {restore() {}}, viewState, null, () => ({dispose() {}}), null, () => ({}),
+    () => {}, () => ({pending:false}), id => elements[id], {start() {}},
+    async () => { order.push('loadHostChoices'); state.hostChoices = {default_instance_id:'nanobot-office'}; },
+    async () => { order.push('switchView'); return true; },
+    () => { order.push('loadTasks'); },
+    () => {}, () => {}, () => {},
+    reading => { order.push('loadChat'); capturedReading = reading; },
+  );
+  await wrapped(state.account);
+  assert.deepEqual(order, ['loadHostChoices', 'switchView', 'loadTasks', 'loadChat']);
+  assert.equal(capturedReading, null);
+  // OpenClaw's saved reading anchor must still be intact.
+  state.hostChoices = {default_instance_id:'openclaw-default'};
+  assert.equal(viewState.reading().anchor, 'oc-old-msg');
+});

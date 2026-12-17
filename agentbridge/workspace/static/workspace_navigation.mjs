@@ -1,8 +1,13 @@
 import { taskPrimaryAction, TERMINAL_TASK_STATES } from './workspace_results.mjs';
 
 // Browser storage is a reading preference, never a source of action authority.
-export function createWorkspaceViewState({storage, getAccountId, now = Date.now}) {
+export function createWorkspaceViewState({storage, getAccountId, getHostId, now = Date.now}) {
   const key = () => getAccountId() ? `agentbridge-workspace-view:v1:${getAccountId()}` : null;
+  const hasHostScope = typeof getHostId === 'function';
+  const hostKey = () => {
+    const hostId = hasHostScope ? getHostId() : null;
+    return typeof hostId === 'string' && hostId ? hostId.slice(0, 120) : null;
+  };
   const read = () => {
     try {
       const value = JSON.parse(storage?.getItem(key()) || 'null');
@@ -11,6 +16,13 @@ export function createWorkspaceViewState({storage, getAccountId, now = Date.now}
     } catch { return {version:1, sources:{}}; }
   };
   const write = value => { try { if (key()) storage?.setItem(key(), JSON.stringify({...value, savedAt:now()})); } catch {} };
+  const normalizeReading = value => ({
+    top: Math.max(0, Number(value.top) || 0),
+    atBottom: value.atBottom === true,
+    anchor: typeof value.anchor === 'string' ? value.anchor.slice(0, 300) : '',
+    offset: Number(value.offset) || 0,
+  });
+  const validReading = value => value && Number.isFinite(value.top) && value.top >= 0 ? value : null;
   const source = value => ({search:String(value?.search || '').slice(0,160), type:String(value?.type || '').slice(0,120),
     onlySelected:value?.onlySelected === true,
     selected:Array.isArray(value?.selected) ? value.selected.filter(item => typeof item === 'string' && item.length <= 256).slice(0,100) : []});
@@ -28,10 +40,25 @@ export function createWorkspaceViewState({storage, getAccountId, now = Date.now}
       const record = read(), entries = Object.entries(record.sources || {}).filter(([name]) => name !== id).slice(-63);
       record.sources = Object.fromEntries([...entries,[id,source(value)]]); write(record);
     },
-    reading() { const value = read().reading; return value && Number.isFinite(value.top) && value.top >= 0 ? value : null; },
+    reading() {
+      const record = read();
+      if (!hasHostScope) return validReading(record.reading);
+      const id = hostKey();
+      return id ? validReading(record.readings?.[id]) : null;
+    },
     saveReading(value) {
-      const record = read(); record.reading = {top:Math.max(0,Number(value.top) || 0), atBottom:value.atBottom === true,
-        anchor:typeof value.anchor === 'string' ? value.anchor.slice(0,300) : '',offset:Number(value.offset) || 0}; write(record);
+      if (!hasHostScope) {
+        const record = read();
+        record.reading = normalizeReading(value);
+        write(record);
+        return;
+      }
+      const id = hostKey();
+      if (!id) return;
+      const record = read();
+      const entries = Object.entries(record.readings || {}).filter(([name]) => name !== id).slice(-15);
+      record.readings = Object.fromEntries([...entries, [id, normalizeReading(value)]]);
+      write(record);
     },
     clear() { try { if (key()) storage?.removeItem(key()); } catch {} },
   };

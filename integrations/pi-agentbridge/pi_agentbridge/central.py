@@ -261,6 +261,20 @@ async def checked_identity(session, meta, spec, subject):
     return payload
 
 
+def _governed_prepares(payload, level):
+    if level != "L3":
+        return {}
+    allowed = set((payload.get("agentToolAccess") or {}).get("allowedToolNames") or ())
+    contracts = payload.get("controlledPrepares") or {}
+    if not isinstance(contracts, dict):
+        return {}
+    return {
+        k: v
+        for k, v in contracts.items()
+        if k in allowed and isinstance(v, dict) and v.get("prepareCapability") and v.get("commitCapability")
+    }
+
+
 class ControlSessions:
     """Reuse Pi MCP transports while checking the current identity on every checkout."""
 
@@ -296,7 +310,10 @@ class ControlSessions:
                 if transport_hash != hashlib.sha256(token.encode()).hexdigest():
                     raise PermissionError("Pi credential changed while waiting for its session")
                 current = await checked_identity(session, meta, spec, record["user_subject"])
-                return CentralTools(session, meta, {}, current["host"]["acceptedLevel"], record["user_subject"])
+                level = current["host"]["acceptedLevel"]
+                return CentralTools(
+                    session, meta, {}, level, record["user_subject"], _governed_prepares(current, level)
+                )
 
             yield check_identity
 
@@ -316,18 +333,16 @@ async def connect(spec, record, token, *, catalog=True, on_trace=None):
         host = payload["host"]
         allowed = payload["agentToolAccess"]["allowedToolNames"]
         level = host["acceptedLevel"]
+        governed = _governed_prepares(payload, level)
         if not catalog:
-            yield CentralTools(session, meta, {}, level, record["user_subject"])
+            yield CentralTools(session, meta, {}, level, record["user_subject"], governed)
             return
         candidates = L1_READS if level == "L1" else L1_READS | L2_BUSINESS_READS | LOGINS | {s + "_session_status" for s in SYSTEMS}
-        contextual_reads, governed, private_names, file_tools = set(), {}, set(), set()
+        contextual_reads, private_names, file_tools = set(), set(), set()
         if level == "L3":
             from nanobot_agentbridge.business_reads import BUSINESS_READS, CONTEXT_FREE_READS
             from nanobot_agentbridge.watch_actions import WATCH_MUTATIONS
             contextual_reads = BUSINESS_READS - CONTEXT_FREE_READS
-            contracts = payload.get("controlledPrepares") or {}
-            governed = {k: v for k, v in contracts.items() if k in allowed and isinstance(v, dict)
-                        and v.get("prepareCapability") and v.get("commitCapability")}
             candidates = candidates.union(BUSINESS_READS, governed, {PLAN, PLAN_CATALOG, "agentbridge_skill_catalog", "agentbridge_skill_get"})
             private_names = set(WATCH_MUTATIONS) | {"agentbridge_skill_authoring"}
             if record["endpoint_key"].startswith("telegram:"):

@@ -19,6 +19,37 @@ test('view preferences isolate accounts and sources, expire, and never persist a
   views.setSource('source',{search:'x'});views.clear();assert.equal(data.size,0);
 });
 
+test('view preferences isolate reading position per host when getHostId is provided',() => {
+  const data = new Map(), storage = {getItem:key=>data.get(key),setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};
+  let host = 'openclaw-default';
+  const time = 100;
+  // Seed a legacy host-agnostic reading entry to confirm host-scoped mode never restores it.
+  storage.setItem('agentbridge-workspace-view:v1:a', JSON.stringify({
+    version:1, savedAt:time, sources:{}, reading:{top:999, atBottom:false, anchor:'legacy-anchor', offset:12},
+  }));
+  const views = createWorkspaceViewState({storage, getAccountId:()=>'a', getHostId:()=>host, now:()=>time});
+  assert.equal(views.reading(), null);
+
+  views.saveReading({top:220, atBottom:false, anchor:'oc-msg-1', offset:15});
+  assert.equal(views.reading().anchor, 'oc-msg-1');
+
+  // Switching to another host must not inherit OpenClaw's reading anchor.
+  host = 'nanobot-office';
+  assert.equal(views.reading(), null);
+  views.saveReading({top:40, atBottom:true, anchor:'nb-msg-9', offset:0});
+  assert.equal(views.reading().anchor, 'nb-msg-9');
+
+  // Unloaded host (null) must return null and ignore writes without clobbering either host.
+  host = null;
+  assert.equal(views.reading(), null);
+  views.saveReading({top:0, atBottom:false, anchor:'transient', offset:0});
+
+  host = 'openclaw-default';
+  assert.equal(views.reading().anchor, 'oc-msg-1');
+  host = 'nanobot-office';
+  assert.equal(views.reading().anchor, 'nb-msg-9');
+});
+
 test('incoming updates preserve reading position and show a hint; own send or hint click follows latest',() => {
   const document=createDocument(),container=document.createElement('div'),notice=document.createElement('button');
   Object.assign(container,{scrollTop:600,scrollHeight:1000,clientHeight:400});

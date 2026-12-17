@@ -130,12 +130,17 @@ class Host:
         return {"HOME": str(directory), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
 
     @asynccontextmanager
-    async def private_session(self, request):
+    async def private_session(self, request, *, lane="private-session"):
         web = next((r for r in self.bindings.values() if r["user_subject"] == request["subject"]
                     and r["tokenFile"] == request["tokenFile"]), None)
         if not web:
             raise HTTPException(403)
-        async with self.bound_session(web) as central:
+        session_kwargs = (
+            {"catalog": False, "lane": lane}
+            if getattr(self.bound_session, "__func__", None) is Host.bound_session
+            else {}
+        )
+        async with self.bound_session(web, **session_kwargs) as central:
             record = await self.telegram.current(central.session, central.meta) if request["endpointKey"].startswith("telegram:") else web
             if not record or (record["endpoint_key"], record["endpoint_id"], record["session_key"]) != (
                     request["endpointKey"], request["endpoint"], request["conversation"]):
@@ -146,7 +151,7 @@ class Host:
             yield central.session, central.meta, central.level
 
     @asynccontextmanager
-    async def bound_session(self, record, *, catalog=True, on_trace=None):
+    async def bound_session(self, record, *, catalog=True, lane="bound", on_trace=None):
         web = self.telegram.web if record["endpoint_key"].startswith("telegram:") else record
         key = binding_key(web)
         async with AsyncExitStack() as stack:
@@ -156,7 +161,7 @@ class Host:
                         self.spec, record, bearer(record["tokenFile"]), catalog=True, on_trace=on_trace))
                 else:
                     central = await stack.enter_async_context(
-                        self.control_sessions.borrow(record, lane="bound"))
+                        self.control_sessions.borrow(record, lane=lane))
                 if central.level != self.level:
                     raise PermissionError("Central has not approved the required Pi level")
             except Exception:
@@ -585,7 +590,12 @@ class Host:
                         return {**card, "cardRevision": waiting["revision"], **({"nativeCardSource": source} if source else {})}
         if action == "result-view" and pending:
             from nanobot_agentbridge.telegram_presentation import normalize_result_view
-            async with self.private_session(self.worker_payload(record, row["id"])) as (mcp, meta, level):
+            private_kwargs = (
+                {"lane": "result-view"}
+                if getattr(self.private_session, "__func__", None) is Host.private_session
+                else {}
+            )
+            async with self.private_session(self.worker_payload(record, row["id"]), **private_kwargs) as (mcp, meta, level):
                 if level != "L3":
                     return {"available": False}
                 issued = await mcp.call_tool("agentbridge_result_view", {"operation":"issue","task_id":pending["taskId"]},

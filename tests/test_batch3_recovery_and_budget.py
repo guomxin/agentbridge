@@ -370,3 +370,134 @@ def test_oa_work_log_skill_version_upgrades_cleanly_over_existing_1_1_3_db(tmp_p
         rows = dict(conn.execute("SELECT version, content_hash FROM skill_versions WHERE skill_id='oa-work-log'").fetchall())
     assert "1.1.3" in rows
     assert rows["1.1.4"] == current["content_hash"]
+
+
+def test_reconcile_backoff_skips_terminal_phases_backs_off_unknown_and_keeps_waiting(tmp_path, monkeypatch):
+    import sqlite3
+    from nanobot_agentbridge import recovery
+
+    now = [100.0]
+    backoff = recovery.ReconcileBackoff(base_seconds=16.0, max_seconds=600.0, clock=lambda: now[0])
+
+    # Terminal non-reconcilable phases are always skipped immediately.
+    for phase in ("expired", "canceled", "failed", "closed"):
+        assert backoff.is_due("run-term", phase) is False
+
+    # Waiting phase is never backed off.
+    assert backoff.is_due("run-wait", "waiting") is True
+    backoff.record_attempt("run-wait", "waiting")
+    assert backoff.is_due("run-wait", "waiting") is True
+
+    # Unresolved non-waiting phases back off exponentially 16 -> 32 -> ... -> 600.
+    assert backoff.is_due("run-unk", "starting") is True
+    backoff.record_attempt("run-unk", "starting")
+    assert backoff.is_due("run-unk", "starting") is False
+    now[0] += 15.9
+    assert backoff.is_due("run-unk", "starting") is False
+    now[0] += 0.2
+    assert backoff.is_due("run-unk", "starting") is True
+
+    backoff.record_attempt("run-unk", "starting")
+    now[0] += 31.0
+    assert backoff.is_due("run-unk", "starting") is False
+    now[0] += 2.0
+    assert backoff.is_due("run-unk", "starting") is True
+
+    # Phase transition immediately resets backoff (e.g. starting -> verified).
+    backoff.record_attempt("run-unk", "starting")
+    assert backoff.is_due("run-unk", "starting") is False
+    assert backoff.is_due("run-unk", "verified") is True
+
+    # Pruning removes runs no longer present.
+    backoff.record_attempt("run-stale", "unknown")
+    backoff.prune({"run-unk"})
+    assert "run-stale" not in backoff._state
+
+    # End-to-end recover() loop check with SQLite coordinated table.
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    with sqlite3.connect(user_dir / "coordinated-private.sqlite3") as db:
+        db.execute("CREATE TABLE coordinated(run TEXT, endpoint TEXT, central_task TEXT, phase TEXT)")
+        db.executemany(
+            "INSERT INTO coordinated VALUES(?,?,?,?)",
+            [
+                ("run-exp", "ep-1", "task-exp", "expired"),
+                ("run-unk", "ep-1", "task-unk", "starting"),
+                ("run-wait", "ep-1", "task-wait", "waiting"),
+            ],
+        )
+
+    record = {
+        "user_subject": "u1",
+        "endpoint_id": "ep-1",
+        "endpoint_key": "workspace:nb:u1",
+        "session_key": "s1",
+    }
+    reconciled = []
+
+    async def fake_reconcile(host, rec, run, task, phase):
+        reconciled.append((run, phase))
+
+    sleeps = 0
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_seconds):
+        nonlocal sleeps
+        sleeps += 1
+        await real_sleep(0)
+        if sleeps >= 2:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(recovery, "reconcile", fake_reconcile)
+    monkeypatch.setattr(recovery.asyncio, "sleep", fake_sleep)
+
+    host = SimpleNamespace(
+        bindings={"k": record},
+        telegram_routes=SimpleNamespace(known={}),
+        commands=SimpleNamespace(recover_queries=lambda _r: None),
+        worker_payload=lambda _r, _run: {"userDir": str(user_dir)},
+        runs=SimpleNamespace(snapshot=lambda run, **kw: {"state": "unknown"}),
+    )
+
+    try:
+        asyncio.run(recovery.recover(host))
+    except asyncio.CancelledError:
+        pass
+
+    # Iteration 1 spawns run-unk and run-wait (never run-exp); iteration 2 backs off run-unk while keeping run-wait.
+    assert reconciled.count(("run-exp", "expired")) == 0
+    assert reconciled.count(("run-unk", "starting")) == 1
+    assert reconciled.count(("run-wait", "waiting")) == 2
+
+    # Verify Pi Coordinator.recover() enforces the same skip + backoff rules.
+    from pi_agentbridge.coordinator import Coordinator
+
+    reconciled.clear()
+    sleeps = 0
+    pi_db = sqlite3.connect(":memory:")
+    binding_json = __import__("json").dumps(["u1", "ep-1", "workspace:pi:u1", "s1"])
+    pi_db.execute("CREATE TABLE runs(id TEXT, binding TEXT, state TEXT)")
+    pi_db.execute("INSERT INTO runs VALUES('run-exp', ?, 'unknown')", (binding_json,))
+    pi_host = SimpleNamespace(
+        ledger=SimpleNamespace(
+            db=pi_db,
+            snapshot=lambda run, **kw: {"binding": binding_json, "state": "unknown"},
+        ),
+        bindings={("u1", "ep-1", "workspace:pi:u1", "s1"): record},
+        telegram=SimpleNamespace(),
+        commands=SimpleNamespace(recover_queries=lambda _r: None),
+        user_directory=lambda _r: user_dir,
+    )
+    coord = object.__new__(Coordinator)
+    coord.host = pi_host
+    coord.monitors = {}
+    try:
+        asyncio.run(coord.recover())
+    except asyncio.CancelledError:
+        pass
+    finally:
+        pi_db.close()
+
+    assert reconciled.count(("run-exp", "expired")) == 0
+    assert reconciled.count(("run-unk", "starting")) == 1
+    assert reconciled.count(("run-wait", "waiting")) == 2

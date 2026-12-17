@@ -48,10 +48,17 @@ class Coordinator:
                 WHERE c.run=? AND c.endpoint=? AND c.phase='waiting'""", (run, record["endpoint_id"])).fetchone()
 
     async def recover(self):
-        from nanobot_agentbridge.recovery import reconcile, recovery_rows
+        from nanobot_agentbridge.recovery import (
+            TERMINAL_NON_RECONCILABLE_PHASES,
+            ReconcileBackoff,
+            reconcile,
+            recovery_rows,
+        )
         jobs = {}
+        backoff = ReconcileBackoff()
         try:
             while True:
+                seen_runs = set()
                 rows = self.host.ledger.db.execute("SELECT DISTINCT binding FROM runs WHERE state IN ('completed','unknown')").fetchall()
                 for row in rows:
                     key = tuple(json.loads(row[0]))
@@ -65,23 +72,43 @@ class Coordinator:
                         continue
                     self.host.commands.recover_queries(record)
                     for run, task, phase in recovery_rows(self.host.user_directory(record), key[1]):
+                        seen_runs.add(run)
                         if run in self.monitors:
                             continue
-                        if run in jobs and not jobs[run].done():
+                        existing = jobs.get(run)
+                        if existing and not existing[0].done():
                             continue
-                        if run in jobs:
-                            await asyncio.gather(jobs.pop(run), return_exceptions=True)
+                        if existing:
+                            job, ran_phase = jobs.pop(run)
+                            await asyncio.gather(job, return_exceptions=True)
+                            backoff.record_attempt(run, ran_phase)
+                        if phase in TERMINAL_NON_RECONCILABLE_PHASES:
+                            backoff.clear(run)
+                            continue
                         try:
                             item = self.host.ledger.snapshot(run, subject=key[0], endpoint=key[1], conversation=key[3])
                         except KeyError:
+                            backoff.clear(run)
                             continue
                         if item["binding"] == row[0] and (item["state"] == "unknown" or item["state"] == "completed" and phase == "waiting"):
-                            jobs[run] = asyncio.create_task(reconcile(self.host, record, run, task, phase))
+                            if not backoff.is_due(run, phase):
+                                continue
+                            jobs[run] = (
+                                asyncio.create_task(reconcile(self.host, record, run, task, phase)),
+                                phase,
+                            )
+                        else:
+                            backoff.clear(run)
+                for run in list(jobs):
+                    if run not in seen_runs and jobs[run][0].done():
+                        job, _ = jobs.pop(run)
+                        await asyncio.gather(job, return_exceptions=True)
+                backoff.prune(seen_runs)
                 await asyncio.sleep(8)
         finally:
-            for job in jobs.values():
+            for job, _ in jobs.values():
                 job.cancel()
-            await asyncio.gather(*jobs.values(), return_exceptions=True)
+            await asyncio.gather(*(job for job, _ in jobs.values()), return_exceptions=True)
 
     async def dispatch(self, central, record, run, tool, arguments, *, plan=False, skill_pin=None):
         if central.level != "L3" or tool not in central.governed or PROTECTED.intersection(arguments):

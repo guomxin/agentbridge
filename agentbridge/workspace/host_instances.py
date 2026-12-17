@@ -88,6 +88,14 @@ class WorkspaceHostInstances:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    @contextmanager
+    def _read_transaction(self):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        with sqlite_connection(self.db_path, timeout=30) as db:
+            db.execute("BEGIN")
+            yield db
+
     def save_instance(
         self,
         instance_id,
@@ -339,7 +347,7 @@ class WorkspaceHostInstances:
             except sqlite3.IntegrityError as error:
                 raise ValueError("该端点或会话已有绑定。") from error
 
-    def _choices(self, db, account):
+    def _choices(self, db, account, *, allow_write=True):
         items = []
         visible_current = set()
         for instance in self._visible(db, account):
@@ -366,6 +374,8 @@ class WorkspaceHostInstances:
         ).fetchone()
         eligible = [item["instance_id"] for item in items if item["selectable"]]
         if preference is None and len(eligible) == 1:
+            if not allow_write:
+                return None
             db.execute(
                 "INSERT INTO workspace_host_preferences VALUES (?, ?, 1)",
                 (account_id, eligible[0]),
@@ -384,8 +394,12 @@ class WorkspaceHostInstances:
 
     def choices(self, account_id):
         """Public directory projection and optimistic preference version for this account."""
+        with self._read_transaction() as db:
+            result = self._choices(db, self._account(db, account_id), allow_write=False)
+        if result is not None:
+            return result
         with self._transaction() as db:
-            return self._choices(db, self._account(db, account_id))
+            return self._choices(db, self._account(db, account_id), allow_write=True)
 
     def set_default(self, account_id, instance_id, *, expected_revision):
         with self._transaction() as db:
