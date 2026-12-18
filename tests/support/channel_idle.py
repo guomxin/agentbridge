@@ -11,7 +11,6 @@ def settle(channel, *, reconcile=True, timeout=5):
         if reconcile:
             channel.reconcile()
         else:
-            channel.timeline.advance()
             channel.result_cards.advance()
         channel.legacy_steps.drain()
         channel.native_cards.drain()
@@ -19,6 +18,9 @@ def settle(channel, *, reconcile=True, timeout=5):
         if channel.terminal:
             channel.terminal.drain_polls()
             channel.terminal.flush_deferred()
+        # A completed channel step can enqueue the confirmed reply after
+        # reconcile's last timeline pass. Submit it before checking for idle.
+        channel.timeline.advance()
         pending = [item[2] for item in channel.timeline.pending.values()]
         pending.extend(item[-1] for item in channel.legacy_steps.pending.values())
         pending.extend(item[-1] for item in channel.native_cards.pending.values())
