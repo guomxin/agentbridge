@@ -289,19 +289,22 @@ class TaihuaCentralAdapter:
             raise TaihuaSessionCheckUnavailable("个人日志接口未返回列表。")
         limit = _bounded_int(arguments.get("limit"), default=100, minimum=1, maximum=500)
         offset = _bounded_int(arguments.get("offset"), default=0, minimum=0, maximum=100000)
+        # The single-day comparison projects valid rows, coalesces exact
+        # duplicates and reports conflicts as partial. Keep its evidence intact.
+        multi_day = start_date != end_date
         seen = set()
         for row in payload:
             if not isinstance(row, dict) or not str(row.get("id") or "").strip():
                 raise TaihuaSessionCheckUnavailable("个人日志响应行缺少有效标识。")
             identity = str(row["id"]).strip()
-            if identity in seen:
+            if multi_day and identity in seen:
                 raise TaihuaSessionCheckUnavailable("个人日志响应含重复标识，无法核实条数。")
             seen.add(identity)
             try:
                 log_date = _normalize_date(row.get("logDate"), "logDate")
             except (ValueError, TypeError):
                 raise TaihuaSessionCheckUnavailable("个人日志响应行日期无效。") from None
-            if not start_date <= log_date <= end_date:
+            if multi_day and not start_date <= log_date <= end_date:
                 raise TaihuaSessionCheckUnavailable("个人日志响应超出请求日期范围。")
         items = [_normalize_work_log(item) for item in payload[offset:offset + limit]]
         has_more = offset + len(items) < len(payload)
