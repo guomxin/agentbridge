@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { rankSkillCandidates } from "./skill-ranking.js";
-import { loadInstructions, permissionInstructions, readGuard, readInstructions, readIntent } from "./skill-preload.js";
+import { isMultiDay, loadInstructions, permissionInstructions, readGuard, readInstructions, readIntent, verifyLogPage } from "./skill-preload.js";
 import { boundToolScope, staticToolScope } from "./tool-scopes.js";
 
 const LIMIT_CUE = /^(?:请(?:你)?\s*)?(?:(?:这次|本次|本轮)\s*)?(?:(?:只(?:能|准|允许)?|仅(?:限|能|允许)?|务必只)(?:使用|调用|选用|启用|用)|(?:用|使用|选用|启用|调用)(?=[\s\S]*?(?:没|无|未|不)[^。！？\n]{0,24}(?:停|别用其他|不要继续)))|^(?:please\s+)?(?:only\s+use|use\s+only)\s+/iu;
@@ -145,6 +145,9 @@ export function captureWorkLogDraft(router, context, identity, taskId, result) {
     binding.workPlan = {id:plan.planId, task:taskId};
   } else return;
   if (plan.state !== "succeeded") return;
+  // Even if the projection has not arrived yet, only plan_get may
+  // complete this preview. Re-preparing would create a second task.
+  if (binding.profile === "preview") binding.workPlan.succeeded = true;
   let text;
   if (plan.effectOutcome === "no_effect" && plan.terminalReason === "no_eligible_source_items" &&
       plan.emptyWorkLog?.profile === binding.profile && typeof plan.emptyWorkLog.message === "string" &&
@@ -166,15 +169,17 @@ export function originalWorkLogDraft(router, sessionKey, runId) {
   const key = originalRunKey({ sessionKey, runId }, identity, router);
   return key ? draftReceipts(router).get(key)?.text ?? null : null;
 }
-export function noteScopedReadAttempt(router, context, identity, toolName, { rejected = false, taskId = null, payload = null } = {}) {
+export function noteScopedReadAttempt(router, context, identity, toolName, { rejected = false, taskId = null, payload = null, args = null } = {}) {
   const key = skillRunKey(context, identity, router);
   const entry = key && runState(router).exclusive?.get(key);
   if (!entry?.preparation || !entry.ready) return;
   if (entry.intent?.logs && toolName === "database_execute") {
     entry.logReadAttempted = true;
+    entry.logReadCompleted = false;
     if (!rejected && taskId && payload?.status === "succeeded" &&
         payload.source_id === entry.intent.logs.source_id && payload.capability === "database.logs.query") {
-      entry.logReadCompleted = Boolean(payload.has_more === false && payload.content_complete !== false && !payload.truncated);
+      entry.logReadCompleted = isMultiDay(entry.intent.logs) ? verifyLogPage(entry, payload, args)
+        : Boolean(payload.has_more === false && payload.content_complete !== false && !payload.truncated);
     }
   } else if (entry.intent?.check && toolName === "oa_workflow_pending_list") {
     entry.pendingReadAttempted = true;
@@ -184,7 +189,7 @@ export function noteScopedReadAttempt(router, context, identity, toolName, { rej
   }
 }
 function scopedReadStopFromEntry(entry) {
-  if (entry?.intent?.logs && entry.logReadAttempted && !entry.logReadCompleted) {
+  if (entry?.intent?.logs && (entry.logReadAttempted || isMultiDay(entry.intent.logs)) && !entry.logReadCompleted) {
     return "本轮未能核实指定人员、来源和日期下的完整日志读取回执，无法据此给出结论。请核对范围并重新发起查询。";
   }
   if (entry?.intent?.check && entry.pendingReadAttempted && !entry.pendingReadCompleted) {
@@ -362,6 +367,14 @@ export function boundSkillToolGuard(router, context, identity, toolName, params,
   const restrictions = runState(router).exclusive;
   const key = skillRunKey(context, identity, router);
   const selection = restrictions?.get(key);
+  if (key && toolName === "agentbridge_task_plan_prepare") {
+    const binding = runState(router).bindings.get(key);
+    if (binding?.skillId === "oa-work-log" && binding.profile === "preview" &&
+        (binding.workPlan?.succeeded || draftReceipts(router).has(key))) {
+      return {status: "rejected", error: {code: "WORK_LOG_PREVIEW_ALREADY_COMPLETED",
+        message: "本轮工作日志预览已成功，请使用原计划结果。缺少正文时仅用 agentbridge_task_plan_get 核对原计划，禁止再次创建。"}};
+    }
+  }
   if (restrictions && unresolvedRestriction(router, context, identity, restrictions)) {
     return { status: "rejected", error: { code: "SKILL_EXCLUSIVE_SELECTION",
       message: "缺少本轮助手选择上下文，请核对原任务。" } };
@@ -502,7 +515,9 @@ export async function businessSkillContext(identity, prompt = "", options = {}) 
   const requested = selectionRequest(prompt);
   const resolved = requested ? await exactCatalog(identity, requested) : null;
   const catalog = resolved ? resolved.catalog : await skillCatalog(identity, { ...options, query: queryText(prompt) });
-  const route = catalog?.routing?.schema === ROUTING_SCHEMA ? catalog.routing : null;
+  const routing = catalog?.routing?.schema === ROUTING_SCHEMA ? catalog.routing : null;
+  const route = typeof routing?.calendar === "string" && typeof routing.context === "string"
+    ? {...routing, context: routing.calendar + "\n" + routing.context} : routing;
   if (route && originalKey && options.router) {
     const dmRoutes = runState(options.router).dmRoutes ??= new Map();
     if (!dmRoutes.has(originalKey) && dmRoutes.size < MAX_RUN_STATES) {
@@ -584,7 +599,7 @@ export async function skillCatalog(identity, { router = null, now = () => Date.n
         continue;
       }
       const valid = /^(?:sha256:)?[a-f0-9]{64}$/u.test(catalog?.catalogVersion || "") && /^(?:sha256:)?[a-f0-9]{64}$/u.test(catalog?.permissionVersion || "");
-      if (valid && !catalog.routing?.log_request && !catalog.routing?.permission_check && !catalog.routing?.preload) {
+      if (valid && !catalog.routing?.calendar && !catalog.routing?.log_request && !catalog.routing?.permission_check && !catalog.routing?.preload) {
         router.rememberCatalogVersions?.(identity.binding, catalog);
         const copy = structuredClone(catalog);
         if (JSON.stringify(copy).length <= 1_000_000) {

@@ -124,3 +124,24 @@ def test_each_turn_can_supply_the_required_source_without_changing_assignments(t
             assert "log_request" not in route(data, text)
     finally:
         fixture.close()
+
+
+def test_whole_week_is_resolved_only_for_an_explicit_source_and_owner(configured, monkeypatch):
+    from datetime import datetime
+    from agentbridge.core import skill_selection
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return datetime.fromisoformat("2026-12-31T16:01:00Z").astimezone(tz)
+    monkeypatch.setattr(skill_selection, "datetime", Clock)
+    question = "总结泰华日志库中人员编号27本周的全部工作日志"
+    current = route(configured, question)
+    assert "本周为2026-12-28至2027-01-01" in current["calendar"]
+    assert current["log_request"] == dict(source_id=SOURCE, owner_id="27", start_date="2026-12-28",
+                                          end_date_exclusive="2027-01-02")
+    previous = route(configured, question.replace("本周", "上周"))["log_request"]
+    assert (previous["start_date"], previous["end_date_exclusive"]) == ("2026-12-21", "2026-12-28")
+    for patch in ("上周五", "昨天和本周", "本周工作日", "本周和上周", "最近一周"):
+        assert "log_request" not in route(configured, question.replace("本周", patch))
+    assert "log_request" not in route(configured, question + "，只看标题带甲的")
+    assert "log_request" not in route(configured, question.replace("人员编号27", ""))

@@ -552,6 +552,7 @@ function createProxyTool({
       if (descriptor.name === "database_execute" || descriptor.name === "oa_workflow_pending_list") {
         noteScopedReadAttempt(identityRouter, skillContext, identity, descriptor.name, {
           rejected: Boolean(result?.isError),
+          args: normalizedParams?.arguments,
           taskId,
           payload: extractToolPayload(result),
         });

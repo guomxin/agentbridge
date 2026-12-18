@@ -289,27 +289,33 @@ def test_telegram_pilot_correlates_admission_interruption_work_log_binding_and_l
 
         # 3. Work-log recovery hitting transient _binding error is NOT misclassified as admission_unknown.
         orig_request = pilot.gateway._request
-        fail_next_binding = {"armed": False}
+        fail_next_binding = {"remaining": 0, "lookups": 0}
         def intercept_request(action, body, **kw):
             if action == "telegram-task":
-                fail_next_binding["armed"] = True
+                fail_next_binding["lookups"] += 1
+                fail_next_binding["remaining"] = fail_next_binding["lookups"]
                 return {"state": "not_found"}
             return orig_request(action, body, **kw)
 
         monkeypatch.setattr(pilot.gateway, "_request", intercept_request)
         orig_binding = pilot._binding
         def flaky_binding(chat):
-            if fail_next_binding["armed"]:
-                fail_next_binding["armed"] = False
+            if fail_next_binding["remaining"]:
+                fail_next_binding["remaining"] -= 1
                 raise TelegramUnavailable("transient-verify-error")
             return orig_binding(chat)
 
         monkeypatch.setattr(pilot, "_binding", flaky_binding)
         pilot.ingest(telegram_update(3, 501, message=28, text="请找回我的 2026 年 12 月 2 日工作日志填写卡。"))
+        assert pilot._record(501, 28)["state"] == "delivered"
+        assert pilot.trace(501, 28)["last_confirmed_stage"] == "delivery_confirmed"
+        assert fail_next_binding == {"remaining": 0, "lookups": 1}
+        pilot.ingest(telegram_update(4, 501, message=29, text="请找回我的 2026 年 12 月 3 日工作日志填写卡。"))
+        assert fail_next_binding == {"remaining": 0, "lookups": 2}
         monkeypatch.setattr(pilot, "_binding", orig_binding)
         pilot.reconcile()
-        assert pilot._record(501, 28)["state"] == "binding_unavailable"
-        tr_wl = pilot.trace(501, 28)
+        assert pilot._record(501, 29)["state"] == "binding_unavailable"
+        tr_wl = pilot.trace(501, 29)
         assert tr_wl["last_confirmed_stage"] == "work_log_recovery"
         assert tr_wl["failure_stage"] == "binding"
         assert tr_wl["failure_category"] == "transport"
@@ -408,3 +414,26 @@ def test_pi_runtime_translates_worker_failed_stage_and_category(tmp_path):
         assert ("model_error", {"reason": "model_overload"}) in traces
 
     asyncio.run(exercise())
+
+
+def test_recovery_binding_retry_never_resends_or_switches_recipient(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from nanobot_agentbridge.telegram_navigation import TelegramNavigation
+    from nanobot_agentbridge.telegram_errors import TelegramUnavailable
+
+    with telegram_fixture(tmp_path) as (_, _, create):
+        pilot = create()
+        lookup = Mock(return_value={"state": "waiting_user", "lookupOnly": True, "taskId": "existing-card"})
+        send = Mock(return_value=None)
+        monkeypatch.setattr(pilot.gateway, "_request", lookup)
+        monkeypatch.setattr(pilot, "_confirmed_send", send)
+        navigation = TelegramNavigation(pilot)
+        for n, proof in enumerate(("changed", "original"), 1):
+            check = Mock(side_effect=[TelegramUnavailable("offline"), ({"owner": 1}, proof)])
+            monkeypatch.setattr(pilot, "_binding", check)
+            assert navigation.handle(501, n, {"owner": 1}, "original", None, "continue", None, work_log="找回原卡")
+            assert check.call_count == 2 and lookup.call_count == n
+            assert send.call_count == n - 1
+            expected = "binding_changed" if n == 1 else "delivery_unknown"
+            assert pilot.trace(501, n)["terminal_state"] == expected
+        pilot.db.close()

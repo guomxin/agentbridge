@@ -978,3 +978,18 @@ def _field_value(name):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_personal_log_range_checks_even_rows_outside_returned_page(monkeypatch):
+    import pytest
+    adapter = TaihuaCentralAdapter(base_url="https://example.invalid")
+    rows = [{"id": "1", "logDate": "2026-12-28"}, {"id": "2", "logDate": "2027-01-01"}]
+    monkeypatch.setattr(adapter, "_authorized_json", lambda *args: rows)
+    args = {"start_date": "2026-12-28", "end_date": "2027-01-01", "limit": 1}
+    assert not adapter.list_my_logs(None, args)["coverage"]["complete"]
+    rows[1]["id"] = "1"
+    with pytest.raises(TaihuaSessionCheckUnavailable, match="重复"):
+        adapter.list_my_logs(None, args)
+    rows[1].update(id="2", logDate="2027-01-02")
+    with pytest.raises(TaihuaSessionCheckUnavailable, match="超出"):
+        adapter.list_my_logs(None, args)

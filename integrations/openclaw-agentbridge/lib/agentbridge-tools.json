@@ -3637,9 +3637,11 @@
                   "since",
                   "until",
                   "all",
+                  "current_day",
                   "previous_day",
                   "day_before_yesterday",
                   "previous_calendar_week",
+                  "current_calendar_week",
                   "previous_calendar_month",
                   "current_calendar_month",
                   "rolling_days"
@@ -4435,9 +4437,11 @@
                   "since",
                   "until",
                   "all",
+                  "current_day",
                   "previous_day",
                   "day_before_yesterday",
                   "previous_calendar_week",
+                  "current_calendar_week",
                   "previous_calendar_month",
                   "current_calendar_month",
                   "rolling_days"

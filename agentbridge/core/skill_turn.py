@@ -8,6 +8,7 @@ import re
 import unicodedata
 
 from agentbridge.core.skill_ranking import _mentions
+from agentbridge.core.oa_query_temporal import calendar_week
 
 _DAY = re.compile(r"(?<![0-9])(?:[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])")
 _OWNER = re.compile(r"(?:人员编号|员工编号|用户编号|用户ID)[:=]?([0-9]{1,19})(?![0-9A-Za-z_.-])", re.I)
@@ -16,7 +17,7 @@ _NEGATIVE = re.compile(r"(?:无需|不用|不必|不要|禁止|不准|不|别|�
 _LOGS = {"log-review": "review", "issue-tracking": "track", "similar-cases": "search"}
 _NO_FETCH = re.compile(r"(?:不要|不必|不准|禁止|无需|不用|别|勿|不)(?:再|去|另行|重新|实际|从库中)?(?:查|读|检索|访问|调用|加载|使用|联网|执行|取数)"
                        r"|仅(?:解释|举例|讨论)|假如|假设|示例|(?:原样|照抄|翻译|转述|复述|复制)(?:这|下|以|引|如)")
-_RANGE = re.compile(r"昨天|前天|今天|本周|上周|最近|过去|至今|起至|截[至止]|以来|所有人|多人|其他人|全体|全员|部门|同事"
+_RANGE = re.compile(r"昨天|前天|今天|本周|这周|上周|最近|过去|至今|起至|截[至止]|以来|所有人|多人|其他人|全体|全员|部门|同事"
                     r"|(?:日|[0-9])(?:起|至|到|到现在|之前|之后|以前|以后)|(?:至|到|和|及|、)[0-9]+(?:月|日)")
 
 
@@ -47,6 +48,22 @@ def _source(catalog, text):
     if re.search(r"另一个|其他库|其它库|日志库|数据库|换库|跨库", rest):
         return None
     return sid
+
+
+def _week_scope(text, source_id, source_name, today):
+    # Keep automatic multi-day reads closed to one explicitly named source,
+    # one owner, and an unqualified week. Never widen a weekday or filter.
+    if not (today and source_id and source_name):
+        return
+    match = re.fullmatch(
+        r"(?:请)?(?:帮我)?(?:总结|汇总|归纳|查看|查询|列出)" + re.escape(_normalize(source_name)) +
+        r"(?:中|里)?[,]?(?:人员编号|员工编号|用户编号|用户ID)[:=]?([1-9][0-9]{0,18})"
+        r"(?:的)?(本周|这周|上周)(?:的)?(?:全部|所有)?(?:工作)?日志[。!?]?", text)
+    if not match or int(match[1]) >= 2**63:
+        return
+    start, last = calendar_week(today, previous=match[2] == "上周")
+    return dict(source_id=source_id, owner_id=match[1], start_date=start.isoformat(),
+                end_date_exclusive=(last + timedelta(days=1)).isoformat())
 
 
 def _scope(text, source_id):
@@ -105,7 +122,7 @@ def _weekly(text, methods, items):
     return result
 
 
-def turn_hints(catalog, message, decision, methods, *, raw=False):
+def turn_hints(catalog, message, decision, methods, *, raw=False, today=None):
     """Derive bounded parameters only from this turn and the full, assigned catalog."""
     if decision.get("status") not in {"ordinary", "selected"} or catalog.get("has_more"):
         return {}
@@ -134,7 +151,7 @@ def turn_hints(catalog, message, decision, methods, *, raw=False):
         return {}
     if pick and (decision["id"] != target or decision.get("source_id") not in (None, sid)):
         return {}
-    scope = _scope(text, sid)
+    scope = _week_scope(text, sid, (catalog.get("source_names") or {}).get(sid), today) or _scope(text, sid)
     candidates = []
     for item in items:
         profile = _LOGS.get(item["id"])

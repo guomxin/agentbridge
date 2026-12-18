@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 from agentbridge.adapters.base import (
     AdapterAuthenticationRejected,
@@ -270,7 +271,7 @@ class TaihuaCentralAdapter:
         raise KeyError(f"unsupported Taihua capability: {capability_name}")
 
     def list_my_logs(self, worker, arguments: dict) -> dict:
-        today = date.today().isoformat()
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
         start_date = _normalize_date(arguments.get("start_date") or today, "start_date")
         end_date = _normalize_date(arguments.get("end_date") or start_date, "end_date")
         if end_date < start_date:
@@ -288,13 +289,20 @@ class TaihuaCentralAdapter:
             raise TaihuaSessionCheckUnavailable("个人日志接口未返回列表。")
         limit = _bounded_int(arguments.get("limit"), default=100, minimum=1, maximum=500)
         offset = _bounded_int(arguments.get("offset"), default=0, minimum=0, maximum=100000)
+        seen = set()
         for row in payload:
             if not isinstance(row, dict) or not str(row.get("id") or "").strip():
                 raise TaihuaSessionCheckUnavailable("个人日志响应行缺少有效标识。")
+            identity = str(row["id"]).strip()
+            if identity in seen:
+                raise TaihuaSessionCheckUnavailable("个人日志响应含重复标识，无法核实条数。")
+            seen.add(identity)
             try:
-                _normalize_date(row.get("logDate"), "logDate")
+                log_date = _normalize_date(row.get("logDate"), "logDate")
             except (ValueError, TypeError):
                 raise TaihuaSessionCheckUnavailable("个人日志响应行日期无效。") from None
+            if not start_date <= log_date <= end_date:
+                raise TaihuaSessionCheckUnavailable("个人日志响应超出请求日期范围。")
         items = [_normalize_work_log(item) for item in payload[offset:offset + limit]]
         has_more = offset + len(items) < len(payload)
         return {

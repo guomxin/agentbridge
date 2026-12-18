@@ -22,7 +22,10 @@ def log_arguments(scope):
     owner = scope["owner_id"]
     check(re.fullmatch("[1-9][0-9]{0,18}", owner))
     start, end = scope["start_date"], scope["end_date_exclusive"]
-    check((date.fromisoformat(end) - date.fromisoformat(start)).days == 1)
+    first, stop = date.fromisoformat(start), date.fromisoformat(end)
+    check(first.isoformat() == start and stop.isoformat() == end)
+    days = (stop - first).days
+    check(days == 1 or first.weekday() == 0 and 2 <= days <= 7)
     return {"user_id": int(owner) if int(owner) < 2**53 else owner, "start_date": start,
             "end_date_exclusive": end, "max_chars": 14_000}
 
@@ -33,7 +36,10 @@ def page_rows(page, scope, capability):
     rows = page.get("rows")
     check(isinstance(rows, list))
     for row in rows:
-        check(str(row.get("user_id")) == scope["owner_id"] and row.get("log_date") == scope["start_date"])
+        stamp = row.get("log_date")
+        check(str(row.get("user_id")) == scope["owner_id"] and isinstance(stamp, str)
+              and scope["start_date"] <= stamp < scope["end_date_exclusive"]
+              and date.fromisoformat(stamp).isoformat() == stamp)
         check(re.fullmatch("[1-9][0-9]*", str(row.get("id"))))
     total = page["total_matching"]
     check(type(total) is int and total >= len(rows) and type(page.get("returned")) is int and page["returned"] == len(rows))
@@ -97,7 +103,7 @@ async def read_logs(scope, arguments, capability, execute):
                                                  "expected_revision": revision})
                 check(count == len(parts) == 1 and more is None)
                 part = parts[0]
-                check(part["id"] == row["id"] and part.get("text_offset") == offset
+                check(part["id"] == row["id"] and part["log_date"] == row["log_date"] and part.get("text_offset") == offset
                       and part.get("source_revision_hash") == revision and part.get("total_text_chars") == row["total_text_chars"]
                       and "next_text_offset" in part)
                 add_text(part, pieces)
@@ -110,7 +116,10 @@ async def read_logs(scope, arguments, capability, execute):
         check(len(logs) < expected and cursor.get("date") == rows[-1]["log_date"]
               and str(cursor.get("id")) == identity and cursor != params.get("after"))
         params = {**arguments, "after": cursor}
-    material = json.dumps({"source_id": scope["source_id"], "date": scope["start_date"], "count": len(logs),
+    start, end = scope["start_date"], scope["end_date_exclusive"]
+    span = ({"date": start} if (date.fromisoformat(end) - date.fromisoformat(start)).days == 1
+            else {"start_date": start, "end_date_exclusive": end})
+    material = json.dumps({"source_id": scope["source_id"], **span, "count": len(logs),
                            "user_id": scope["owner_id"], "logs": list(logs.values())}, ensure_ascii=False)
     check(len(material) <= MAX_CHARS)
     return material

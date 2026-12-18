@@ -97,3 +97,24 @@ def test_duplicate_ids_and_absent_proof():
     data["result"]["items"][1]["id"] = "0"
     for value in [json.dumps(data), "未确认", "null", "{}", "[]"]:
         assert log_count.verified_count(value, DAY, "task", "owner") is None
+
+
+def test_calendar_week_count_requires_matching_unique_rows_and_complete_receipt():
+    friday = date(2027, 1, 1)
+    assert log_count.count_range("我本周有几条工作日志？", friday) == (date(2026, 12, 28), friday)
+    assert log_count.count_range("我上周有几条工作日志？", friday) == (date(2026, 12, 21), date(2026, 12, 27))
+    for text in ("我上周五有几条工作日志", "我上周和本周有几条工作日志", "我本周有几条工作日志，按项目汇总"):
+        assert log_count.count_range(text, friday) is None
+    data = receipt(2)
+    page = data["result"]
+    page.update(startDate="2026-12-28", endDate="2027-01-01")
+    def count():
+        return log_count.verified_count(json.dumps(data), "2026-12-28", "task", "owner", end="2027-01-01")
+    page["items"][0]["logDate"] = "2026-12-28"
+    for stamp in ("2026-12-27", "2026-12-32", "2027-01-02", None):
+        page["items"][1]["logDate"] = stamp
+        assert count() is None
+    page["items"][1]["logDate"] = "2027-01-01"
+    assert count() == 2
+    page["coverage"]["complete"] = False
+    assert count() is None

@@ -209,3 +209,13 @@ class OAPlanTemporalCompilationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_week_rollover_follows_original_beijing_day():
+    for instant, today, start in [
+        ("2027-01-03T15:59:59Z", "2027-01-03", "2026-12-28"),
+        ("2027-01-03T16:00:00Z", "2027-01-04", "2027-01-04"),
+    ]:
+        for kind in ("current_day", "current_calendar_week"):
+            context = normalize_oa_query_temporal({"kind": kind}, accepted_at=instant)
+            assert context["absoluteRange"] == {"start": today if kind == "current_day" else start, "end": today}

@@ -113,15 +113,22 @@ class TelegramNavigation:
 
         def send(text, *, target=None, formatted=None, native_source=None):
             from .telegram_errors import TelegramUnavailable
-            try:
-                active, proof = pilot._binding(chat)
-            except TelegramUnavailable:
-                pilot._state(chat, message, "binding_unavailable")
-                if hasattr(pilot, "_trace"):
-                    pilot._trace(chat, message, failure_stage="binding", failure_category="transport",
-                                 terminal_state="binding_unavailable", delivery_state="not_sent",
-                                 recovery_allowed="pre_admission_retry")
-                return
+            # Only retry the read-only identity check. No navigation, claim,
+            # dispatch or Telegram send may be repeated by this loop.
+            for attempt in range(2):
+                try:
+                    active, proof = pilot._binding(chat)
+                    break
+                except TelegramUnavailable:
+                    if work_log and attempt == 0:
+                        time.sleep(0.25)
+                        continue
+                    pilot._state(chat, message, "binding_unavailable")
+                    if hasattr(pilot, "_trace"):
+                        pilot._trace(chat, message, failure_stage="binding", failure_category="transport",
+                                     terminal_state="binding_unavailable", delivery_state="not_sent",
+                                     recovery_allowed="pre_admission_retry")
+                    return
             if active != binding or proof != digest:
                 pilot._state(chat, message, "binding_changed")
                 if hasattr(pilot, "_trace"):

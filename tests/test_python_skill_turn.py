@@ -259,3 +259,19 @@ def test_scoped_delivery_guidance_keeps_the_full_evidence_for_internal_matching(
             assert (rule in instructions) == (skill_id == "similar-cases")
         assert ("措辞不同" in instructions) == bool(skill_id)
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stamp,ok", [("2025-06-30", True), ("2025-07-06", True),
+                                       ("2025-07-07", False), ("2025-06-31", False)])
+def test_week_pages_keep_exclusive_end_and_validate_every_row(stamp, ok):
+    c = Central()
+    c.route["log_request"].update(start_date="2025-06-30", end_date_exclusive="2025-07-07")
+    c.pages = [page(total=2, more=True), page(identity=45, total=2)]
+    c.pages[-1]["rows"][0]["log_date"] = stamp
+    run, _ = asyncio.run(c.turn())
+    if ok:
+        proof = json.loads(run.turn_material)
+        assert proof["count"] == 2 and proof["end_date_exclusive"] == "2025-07-07"
+        assert "date" not in proof
+    else:
+        assert run.exclusive_stop and not run.turn_material

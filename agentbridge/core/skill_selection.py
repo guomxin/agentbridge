@@ -2,7 +2,10 @@
 import json
 import re
 import unicodedata
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+from agentbridge.core.oa_query_temporal import calendar_context
 from agentbridge.core.skill_turn import turn_hints
 from agentbridge.core.skill_ranking import _mentions, rank_skill_candidates
 
@@ -172,6 +175,16 @@ def _preliminary_pending(text, items):
 
 def runtime_selection(catalog, query, decision, *, methods=None):
     """One bounded projection for interactive hosts. Never truncate before ranking."""
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    route = _runtime_selection(catalog, query, decision, methods=methods, today=today)
+    if (route["kind"] in {"direct", "ordinary", "selected"}
+            and re.search(r"今天|今日|昨天|昨日|前天|本周|这周|上周", query)
+            and re.search(r"日志|OA|已办|已发|待办", query, re.I)):
+        route["calendar"] = calendar_context(today)
+    return route
+
+
+def _runtime_selection(catalog, query, decision, *, methods, today):
     status = decision["status"]
     if status in {"disabled", "directory", "stop"}:
         return {"schema": _RUNTIME, "kind": status, "context": _DIRECT if status == "disabled" else ""}
@@ -196,7 +209,7 @@ def runtime_selection(catalog, query, decision, *, methods=None):
         elif "日志" in text:
             hint = "核对原数据源可用权限后，用 database_execute 的 database.logs.query 读取日志原文。"
         return {"schema": _RUNTIME, "kind": "direct", "context": _DIRECT + hint,
-                **turn_hints(catalog, text, decision, methods or {}, raw=True)}
+                **turn_hints(catalog, text, decision, methods or {}, raw=True, today=today)}
     items = [item for item in catalog["items"] if item.get("assigned", True)]
     if status == "selected":
         items = [row for row in items if row["id"] == decision["id"] and row["version"] == decision["version"]]
@@ -250,5 +263,5 @@ def runtime_selection(catalog, query, decision, *, methods=None):
         rules += "本轮只列候选，未匹配或缺少模式时先用 agentbridge_skill_catalog 空参数查完整目录，不能据此判定助手不存在。"
     return {"schema": _RUNTIME, "kind": status, "has_more": more, "total": len(items),
             **({"pending_check": arguments, "preload": arguments.copy()} if preliminary else
-               turn_hints(catalog, text, decision, methods or {})),
+               turn_hints(catalog, text, decision, methods or {}, today=today)),
             "context": rules + "\n[" + ",".join(lines) + "]"}

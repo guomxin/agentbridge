@@ -295,9 +295,9 @@ class Host:
                         SimpleNamespace(inputSchema=central.definitions[PLAN]["parameters"]), central.skill,
                         central.contextual_reads.intersection(central.definitions), central.governed, host_type="pi", govern=govern)
                     central.repair = PlanningRepair(central)
-            day = log_count.count_day(message, today) if not images and not documents else None
-            if day is not None and central.level == "L3":
-                answer = await log_count.answer_count(central, day, emit)
+            period = log_count.count_range(message, today) if not images and not documents else None
+            if period is not None and central.level == "L3":
+                answer = await log_count.answer_count(central, period, emit)
                 emit("delta", answer)
                 return answer
             pending_tool = "oa_workflow_pending_list"
@@ -319,7 +319,8 @@ class Host:
             if central.skill and {"agentbridge_skill_catalog", "agentbridge_skill_get"} <= central.definitions.keys():
                 skill_instructions = await skill_context(
                     central.session, central.meta, request=requested, skill_run=central.skill, prompt=message,
-                    available=central.definitions, tracker=central.task_context, verify=central.require_binding, emit=emit)
+                    available=central.definitions, tracker=central.task_context, verify=central.require_binding, emit=emit,
+                    calendar_pinned=True)
                 if central.skill.exclusive_stop:
                     emit("delta", central.skill.exclusive_stop)
                     return central.skill.exclusive_stop

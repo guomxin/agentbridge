@@ -32,7 +32,7 @@ def selection_request(message):
 
 
 async def skill_context(session, host_meta=None, *, request=None, skill_run=None, prompt="",
-                        available=None, tracker=None, verify=None, emit=None):
+                        available=None, tracker=None, verify=None, emit=None, calendar_pinned=False):
     current = prompt.strip()
     query = request or current[:20000]
     # A picker prefix pins the identity. The following user request supplies this turn's
@@ -99,6 +99,8 @@ async def skill_context(session, host_meta=None, *, request=None, skill_run=None
         skill_run.exclusive_version = precheck["expected_version"]
         skill_run.exclusive_profile = precheck["profile"]
         skill_run.pending_check = True
+    if not calendar_pinned and isinstance(route.get("calendar"), str):
+        route = {**route, "context": route["calendar"] + "\n" + route["context"]}
     if authenticated_route and skill_run is not None and available is not None and len(current) <= 20000:
         from .skill_turn import prepare_turn
         return await prepare_turn(skill_run, catalog["items"], route, available, tracker, verify=verify, emit=emit)

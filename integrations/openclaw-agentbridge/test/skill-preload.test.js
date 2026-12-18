@@ -271,3 +271,46 @@ test("scoped read verification tracks attempted-but-incomplete reads and workspa
   assert.equal(originalWorkLogDraft(wsRouter, wsPreviewOk.sessionKey, wsPreviewOk.runId), "工作台核实草稿");
   assert.equal(unverifiedWorkLogPreviewStop(wsRouter, wsPreviewOk.sessionKey, wsPreviewOk.runId), null);
 });
+
+test("a weekly read needs complete in-range evidence, not the last page alone", async () => {
+  const week = {...scope, start_date:"2026-11-30", end_date_exclusive:"2026-12-07"};
+  const f = fixture({preload:read,log_request:week},selected);
+  await f.build();
+  const stopped = () => unverifiedScopedReadStop(f.router, context, f.identity);
+  const page = (id, stamp, more, after, owner=904) => {
+    noteScopedReadAttempt(f.router, context, f.identity, "database_execute", {
+      taskId:"task", args:{after}, payload:{status:"succeeded",source_id:"source",capability:"database.logs.query",
+        total_matching:2, returned:1, rows:[{id,log_date:stamp,user_id:owner}], coverage:"page",
+        has_more:more, truncated:more, content_complete:true},
+    });
+  };
+  assert.ok(stopped());
+  page(2,"2026-12-06",false,{id:1});
+  assert.ok(stopped());
+  for (const [id, stamp, owner] of [[2,"2026-12-07",904],[2,"2026-12-06",905],[1,"2026-12-06",904]]) {
+    page(1,"2026-11-30",true);
+    page(id,stamp,false,{id:1},owner);
+    assert.ok(stopped());
+  }
+  page(1,"2026-11-30",true);
+  page(2,"2026-12-06",false,{id:1});
+  assert.equal(stopped(), null);
+});
+
+test("a completed work-log preview blocks same-turn prepare, preserving get and other turns", () => {
+  const ws = {sessionKey:"agent:main:agentbridge-workspace:direct:u1",runId:"run"};
+  const identity = {bound:true,binding:{key:"a",channel:"agentbridge-workspace"}};
+  const router = {enabled:true,resolveToolContext:()=>identity};
+  const guard = (name, ctx=ws) => boundSkillToolGuard(router,ctx,identity,"agentbridge_task_plan_"+name,{},{proxy:true});
+  rememberSkillBinding(router,ws,identity,{status:"succeeded",binding_id:"b",skill_id:"oa-work-log",profile:"preview"});
+  const plan = {taskId:"t",planId:"p",state:"running"};
+  captureWorkLogDraft(router,ws,identity,"t",{structuredContent:{plan}});
+  assert.equal(guard("prepare"),null);
+  plan.state = "succeeded";
+  captureWorkLogDraft(router,ws,identity,null,{structuredContent:{plan:{...plan,planId:"foreign"}}});
+  assert.equal(guard("prepare"),null);
+  captureWorkLogDraft(router,ws,identity,null,{structuredContent:{plan}});
+  assert.equal(guard("prepare").error.code,"WORK_LOG_PREVIEW_ALREADY_COMPLETED");
+  assert.equal(guard("get"),null);
+  assert.equal(guard("prepare",{...ws,runId:"new"}),null);
+});

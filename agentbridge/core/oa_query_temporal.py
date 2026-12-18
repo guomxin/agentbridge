@@ -14,8 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 OAQueryTemporalKind = Literal[
-    "absolute_range", "between", "since", "until", "all", "previous_day",
-    "day_before_yesterday", "previous_calendar_week", "previous_calendar_month",
+    "absolute_range", "between", "since", "until", "all", "current_day", "previous_day",
+    "day_before_yesterday", "previous_calendar_week", "current_calendar_week", "previous_calendar_month",
     "current_calendar_month", "rolling_days",
 ]
 OAQueryDateBasis = Literal["processed_at", "initiated_at"]
@@ -23,6 +23,26 @@ TEMPORAL_KINDS = get_args(OAQueryTemporalKind)
 DATE_BASES = get_args(OAQueryDateBasis)
 MAX_ROLLING_DAYS = 3660
 _TEMPORAL_FIELDS = {"kind", "start", "end", "days", "date_basis"}
+
+
+def calendar_week(local_day: date, *, previous: bool) -> tuple[date, date]:
+    """Inclusive Monday to request day, or the preceding complete Monday–Sunday."""
+    monday = local_day - timedelta(days=local_day.weekday())
+    if previous:
+        return monday - timedelta(days=7), monday - timedelta(days=1)
+    return monday, local_day
+
+
+def calendar_context(today: date) -> str:
+    days = "，".join(f"{label}是{today - timedelta(days=i)}" for i, label in enumerate(("今天", "昨天", "前天")))
+    start, end = calendar_week(today, previous=False)
+    prior, sunday = calendar_week(today, previous=True)
+    return (f"本轮按北京时间（Asia/Shanghai）计算，{days}。本周为{start}至{end}，上周为{prior}至{sunday}，均含首尾。"
+            "明确指定的日期以本轮要求为准。历史对话中的日期和查询结果不能代替本轮查询。"
+            "OA 已办、已发用 oa_workflow_history_query，今天、昨天、前天、本周、上周依次用 current_day、"
+            "previous_day、day_before_yesterday、current_calendar_week、previous_calendar_week。待办只代表当前状态。"
+            "泰华本人日志用 taihua_work_log_my_list，end_date 含当天。指定日志库查询的 end_date_exclusive 为末日次日。"
+            "核对本次实际查询日期、来源、人员、筛选和分页完整性，未确认时说明原因，不得声称已查全。")
 
 
 def oa_query_temporal_schema() -> dict[str, Any]:
@@ -102,13 +122,14 @@ def normalize_oa_query_temporal(
         start, end = _date(constraint["start"], "start"), local_day
     elif kind == "until":
         end = _date(constraint["end"], "end")
+    elif kind == "current_day":
+        start = end = local_day
     elif kind == "previous_day":
         start = end = local_day - timedelta(days=1)
     elif kind == "day_before_yesterday":
         start = end = local_day - timedelta(days=2)
-    elif kind == "previous_calendar_week":
-        monday = local_day - timedelta(days=local_day.weekday())
-        start, end = monday - timedelta(days=7), monday - timedelta(days=1)
+    elif kind in {"current_calendar_week", "previous_calendar_week"}:
+        start, end = calendar_week(local_day, previous=kind == "previous_calendar_week")
     elif kind == "previous_calendar_month":
         end = local_day.replace(day=1) - timedelta(days=1)
         start = end.replace(day=1)
