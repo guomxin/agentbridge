@@ -78,14 +78,20 @@ async def receive(host,record,body):
     return {'accepted':True,'generationScoped':True,**result}
 
 
-async def validate(host,record,key):
+async def validate(host,record,key,*,opened=None):
     """Called by accept/history before admitting a new role or model execution."""
     from aiohttp import web
     matched=re.fullmatch(r'tg:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)',str(key))
     if not matched or record['endpoint_key']!='telegram:'+matched[1]+':'+matched[2]:
         raise web.HTTPForbidden()
-    from .session_pool import open_host_session
-    async with open_host_session(host,host.worker_payload(record,None),lane='telegram-reception') as (session,meta,level):
+    if opened is None:
+        from .session_pool import open_host_session
+        async with open_host_session(host,host.worker_payload(record,None),lane='telegram-reception') as (session,meta,level):
+            current=await scope(session,meta,record)
+    else:
+        # Pi serializes a delivery on one lane. Re-check the endpoint on the
+        # caller's authenticated session instead of waiting for our own lease.
+        session,meta,level=opened
         current=await scope(session,meta,record)
     if not current['generationScoped']:
         return None

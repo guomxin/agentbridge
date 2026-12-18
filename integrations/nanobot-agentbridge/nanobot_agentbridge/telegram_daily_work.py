@@ -107,7 +107,7 @@ def verified_reply(host, record, key, text):
     return bool(row and tuple(row) == (*_scope(record, key), sha256(text.encode()).hexdigest()))
 
 
-async def read(host, record, body, endpoint, session, meta):
+async def read(host, record, body, endpoint, session, meta, level):
     from aiohttp import web
     from .telegram_reception import validate
 
@@ -117,7 +117,7 @@ async def read(host, record, body, endpoint, session, meta):
             or not intent or not numeric(message)):
         raise web.HTTPBadRequest()
     key = f"tg:{record['endpoint_key'].removeprefix('telegram:')}:{message}"
-    await validate(host, record, key)
+    await validate(host, record, key, opened=(session, meta, level))
     if (host.runs.lookup(key, subject=record["user_subject"], endpoint=record["endpoint_id"],
                          conversation=record["session_key"]) or not record_received(host, record, key, text)):
         raise web.HTTPForbidden()

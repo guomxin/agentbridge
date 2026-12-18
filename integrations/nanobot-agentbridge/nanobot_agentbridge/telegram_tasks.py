@@ -95,7 +95,7 @@ async def navigate(host, record, body):
         if operation in {"work_log", "daily_work"}:
             if operation == "daily_work":
                 from . import telegram_daily_work
-                original = await telegram_daily_work.read(host, record, body, endpoint, session, meta)
+                original = await telegram_daily_work.read(host, record, body, endpoint, session, meta, level)
                 if original.get("state") != "waiting":
                     return original
             else:

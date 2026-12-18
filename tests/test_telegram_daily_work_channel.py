@@ -1,6 +1,7 @@
 """Private daily-work controls in the shared NanoBot/Pi poller and L3 gateway."""
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -189,3 +190,67 @@ def test_host_binds_daily_result_and_preview_to_authenticated_endpoint(kind, tmp
     with pytest.raises(web.HTTPBadRequest):
         send(24, "今天工作汇总并提交")
     db.close()
+
+
+def test_pi_daily_dispatch_validates_original_message_without_recursive_lease(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/pi-agentbridge"))
+    from pi_agentbridge.channel_delivery import dispatch
+    from starlette.exceptions import HTTPException
+
+    pairing = "a" * 64
+    token = tmp_path / "fixture"
+    token.write_text(uuid4().hex)
+    token.chmod(0o600)
+    record = dict(user_subject="alpha", endpoint_key="telegram:8001:501", endpoint_id=str(uuid4()),
+                  session_key="session", credential_ref="tg-" + pairing,
+                  workspaceEndpointId=str(uuid4()), workspaceEndpointKey="workspace:tested:alpha", tokenFile=str(token))
+    request = dict(instance="tested", endpointKey=record["endpoint_key"], subject="alpha",
+                   conversation="session", endpoint=record["endpoint_id"], userDir=str(tmp_path))
+    meta = {"io.agentbridge/host-context": {"agentHost": "pi", "hostInstanceId": "tested"}}
+    locks, queries = {}, []
+
+    async def call_tool(name, args, **options):
+        if name == "agentbridge_host_identity_profile":
+            result = {"identity": {"userSubject": "alpha"}, "host": {"hostInstanceId": "tested"},
+                      "telegramIdentityVerified": True}
+        elif name == "agentbridge_host_telegram_endpoint":
+            result = {"endpointId": record["endpoint_id"], "endpointKey": record["endpoint_key"],
+                      "conversationRef": "session", "pairingRef": pairing, "generationScoped": True, "receptionFloor": 1}
+        elif name == "agentbridge_host_telegram_media_source":
+            result = {"recorded": True, "pairingRef": pairing, "sourceEndpointId": record["endpoint_id"],
+                      "receivedAt": args["received_at"]}
+        else:
+            assert name == "agentbridge_host_daily_work" and args["agent_host"] == "pi"
+            queries.append(args["daily_work_request"])
+            result = ANSWER
+        return SimpleNamespace(isError=False, structuredContent=result)
+
+    @asynccontextmanager
+    async def borrow(binding, *, lane):
+        assert binding is record
+        lock = locks.setdefault(lane, asyncio.Lock())
+        # Fail immediately on self-deadlock instead of waiting for the channel timeout.
+        assert not lock.locked(), f"recursive Pi session lease: {lane}"
+        async with lock:
+            yield SimpleNamespace(session=SimpleNamespace(call_tool=call_tool), meta=meta, level="L3")
+
+    db = sqlite3.connect(":memory:")
+    host = SimpleNamespace(instance="tested", coordinator=True, commands=None, cards=SimpleNamespace(origins=[]),
+                           ledger=SimpleNamespace(db=db, lookup=lambda *_: None), worker_payload=lambda *_: request,
+                           control_sessions=SimpleNamespace(borrow=borrow))
+
+    async def exercise():
+        for message, text in enumerate((ASK, DRAFT), 20):
+            body = {"operation": "daily_work", "messageId": message, "text": text}
+            with pytest.raises(HTTPException) as error:
+                await dispatch(host, record, "telegram-task", body)
+            assert error.value.status_code == 403
+            source = {"messageId": message, "receivedAt": "2025-01-01T12:00:00+00:00"}
+            assert (await dispatch(host, record, "telegram-received-source", source))["accepted"]
+            assert await dispatch(host, record, "telegram-task", body) == ANSWER
+        assert queries == [ASK, DRAFT]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        db.close()
