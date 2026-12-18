@@ -31,7 +31,7 @@ export function dayIntent(text) {
 
 const pendingMessages = {
   empty:"还没有查询记录，可查询 OA 待办。", running:"正在查询 OA 待办…",
-  unconfirmed:"最近一次待办查询未确认成功，请检查原任务。", unavailable:"待办暂不可用，请核对 OA 登录和权限。",
+  unconfirmed:"最近一次待办查询未确认成功，请检查原任务。", unavailable:"暂无可用的待办快照。需要办理时请重新查询 OA 待办。",
   limited:"最近一次仅查询了指定事项，请重新查询全部待办。", expired:"待办快照已过期，请重新查询。",
   partial:"待办未取全，仅展示已读部分。", complete:"已获取待办快照",
 };
@@ -50,6 +50,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
   const summary = $("#today-status"), groups = $("#today-groups"), sources = $("#compare-sources");
   const results = $("#compare-results"), status = $("#compare-status");
   let scope, comparing = false, querying = false, today, pendingRequest, autoTimer, followToday = true;
+  let loadingBoard = false, showingWork = false;
 
   function renderBoard(data) {
     const {waiting, pending:oa, changes, review} = data;
@@ -131,6 +132,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
     if (!scope?.current() || comparing) return;
     const read = scope.replace("comparison"), day = date.value, choice = selection();
     const daily = mode === "work", fresh = daily || mode === "compare";
+    showingWork = daily;
     clearReport();
     if (!day || day > today) { status.textContent = "请选择今天或更早的日期。"; controls(); return; }
     comparing = fresh; controls();
@@ -155,13 +157,15 @@ export function createToday({document, $, getScope, selection, request, queryPen
       }
     } finally { if (read.current()) { comparing = false; controls(); } }
   }
-  async function load({intent, automatic = false} = {}) {
-    if (!scope?.current()) return;
+  async function load({intent, automatic = false, resuming = false} = {}) {
+    if (!scope?.current() || (resuming && loadingBoard)) return;
     const read = scope.replace("board");
-    if (!automatic) summary.textContent = "正在读取工作清单…";
+    loadingBoard = true;
+    if (!automatic && !resuming) summary.textContent = "正在读取工作清单…";
     try {
       const data = await request("/api/today", read, {timeoutMs:15000});
       read.assertCurrent();
+      loadingBoard = false;
       const previous = today;
       today = date.max = data.today;
       if (previous && previous !== today) {
@@ -180,11 +184,14 @@ export function createToday({document, $, getScope, selection, request, queryPen
       renderBoard(data); controls();
       scope.replace("expiry").timeout(() => load({automatic:true}), Math.max(1000, Math.min(60000,
         Date.parse(data.pending.expiresAt) - Date.parse(data.observedAt) + 500 || 60000)));
-      if (!automatic || previous !== today) await compare(intent?.work ? "work" : intent);
+      // A focus event can arrive while a work query or preview is in flight.
+      // Refresh the board without replacing the user's same-day selection.
+      if (previous !== today || (!automatic && !(resuming && showingWork)))
+        await compare(intent?.work ? "work" : intent);
     } catch (err) {
       if (read.current() && !isCancellation(err)) {
         groups.replaceChildren(); clearReport(); scope.replace("comparison").dispose();
-        today = null; comparing = false; controls();
+        today = null; comparing = loadingBoard = showingWork = false; controls();
         summary.textContent = "清单暂不可用，请检查登录和权限后刷新。";
       }
     }
@@ -194,7 +201,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
     autoTimer = scope.timeout(() => { autoTimer = null; return load({automatic:true}); }, 650);
   }
   function deactivate() {
-    scope?.dispose(); scope = null; autoTimer = null; comparing = querying = false;
+    scope?.dispose(); scope = null; autoTimer = null; comparing = querying = loadingBoard = showingWork = false;
     reminder.deactivate();
     today = null; groups.replaceChildren(); clearReport(); controls();
   }
@@ -226,7 +233,9 @@ export function createToday({document, $, getScope, selection, request, queryPen
   $("#compare-today").addEventListener("click", () => { followToday = true; date.value = today; return compare(); });
   live.addEventListener("click", () => compare("compare"));
   work.addEventListener("click", () => compare("work"));
-  return {ready:() => Boolean(today && scope?.current()), activate, deactivate, schedule, refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
+  return {ready:() => Boolean(today && scope?.current()), activate, deactivate, schedule,
+    resume:() => Promise.all([load({resuming:true}), reminder.refresh()]),
+    refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
     deactivate(); date.value = ""; pendingRequest = null; followToday = true;
   }};
 }

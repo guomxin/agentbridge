@@ -10,7 +10,7 @@ const data = {today:"2026-12-12",observedAt:"2026-12-12T00:00:00Z", waiting:{ite
   pending:{status:"partial",items:[]},changes:{available:true,items:[{watchId:"watch",title:"变化记录"}]},review:{items:[]}};
 const report = {date:data.today,readOnly:true, status:"partial",sources:[{status:"partial",label:"OA",count:1}],
   counts:{linked:0,candidate:0,unmatched:1},items:[{state:"unmatched",oa:[{collection:"done",title:"<img>"}],logs:[]}]};
-function setup(handler, choice={revision:4,default_instance_id:"pi"}) {
+function setup(handler, choice={revision:4,default_instance_id:"pi"}, board=()=>data) {
   const document=createDocument(), root=createLifecycle().scope(), nodes=new Map(), opened=[], requests=[];
   const $=id=>{if(!nodes.has(id)) nodes.set(id,document.createElement("div"));return nodes.get(id);};
   const controller=createToday({document,$,getScope:()=>root,selection:()=>choice,
@@ -18,7 +18,7 @@ function setup(handler, choice={revision:4,default_instance_id:"pi"}) {
       requests.push({path, ...opt});
       if(path==="/api/taihua-log-reminder") return {enabled:false,backgroundAllowed:false,canConfigure:true,
         workspace:true,time:"17:30",telegramEndpointId:null,telegramAvailable:false,telegramOptions:[],version:0};
-      return path==="/api/today"?data:handler(opt,path);
+      return path==="/api/today"?board():handler(opt,path);
     },
     openTask:id=>opened.push(id),openWatch:id=>opened.push(id)});
   const matching=tag=>descendants($("#compare-results")).filter(n=>n.tag===tag);
@@ -94,6 +94,38 @@ test("daily report follows Beijing dates and does not call downstream on ordinar
   assert.equal(h.requests.at(-1).body.date,"2026-12-11");
   await h.controller.activate(dayIntent("今日工作日志草稿"));
   assert.equal(h.requests.at(-1).body.date,data.today);
+});
+test("focus refresh preserves the opening intent, current read and selected draft without another downstream query",async t=>{
+  let release, finish;
+  const initial=new Promise(resolve=>{release=resolve;});
+  let board=initial;
+  const h=setup((opt,path)=>path!=="/api/daily-work"?report:opt.body.refs?preview:
+    new Promise(resolve=>{finish=resolve;}),undefined,()=>board);
+  t.after(()=>h.root.dispose());
+  const opening=h.controller.activate(dayIntent("今日工作汇总"));
+  const focus=h.controller.resume();
+  board={...data,pending:{status:"unavailable",items:[]}};
+  release(data);
+  await focus;
+  await h.controller.resume();
+  assert.match(h.$("#compare-status").textContent,/正在读取 OA/);
+  finish(sample());
+  await opening;
+  select(h,1);
+  await h.action("生成日志草稿").events.click();
+  const area=h.matching("textarea")[0];
+  await h.controller.resume();
+  assert.match(h.$("#today-groups").textContent,/待办快照/);
+  assert.equal(h.matching("input")[1].checked,true);
+  assert.equal(h.matching("textarea")[0],area);
+  assert.equal(area.value,preview.draft);
+  assert.equal(h.requests.filter(r=>r.method==="POST").length,2);
+  assert.ok(!h.requests.some(r=>r.path.startsWith("/api/daily-comparison")));
+  board={...data,today:"2026-12-13"};
+  await h.controller.resume();
+  assert.equal(h.matching("textarea").length,0);
+  assert.equal(h.$("#compare-date").value,board.today);
+  assert.equal(h.requests.filter(r=>r.method==="POST").length,2);
 });
 test("only selected references reach the server, preparation is a separate explicit action",async t=>{
   const h=setup((opt,path)=>path.endsWith("/prepare")?{taskId:"new-card"}:opt.body.refs?preview:sample());

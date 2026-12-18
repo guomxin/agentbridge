@@ -1912,7 +1912,7 @@ function refreshWorkspaceState() {
   checkClientVersion();
   loadGatewayStatus();
   if (state.activeView === 'tasks' && state.taskPanel === 'watches') dailyDigestSettings.refresh();
-  if (state.activeView === 'tasks' && state.taskPanel === 'today') todayPanel.refresh();
+  if (state.activeView === 'tasks' && state.taskPanel === 'today') todayPanel.resume();
   if (!state.eventSource) openTimelineStream();
 }
 
