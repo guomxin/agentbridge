@@ -330,7 +330,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const intent = openToday && !attachments.length && dayIntent(message);
     if (intent) {
       textarea.value = "";
-      await openToday(intent === "compare");
+      await openToday(intent);
       return;
     }
     if (queryOaPending && !attachments.length && isCurrentOwnOaPendingQuery(message)

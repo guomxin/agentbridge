@@ -37,6 +37,7 @@ PHASES = {
     "agentbridge_host_task_snapshot": "snapshot",
     "agentbridge_host_timeline_append": "timeline",
     "agentbridge_host_task_continuation_resolve": "continuation",
+    "agentbridge_host_daily_work": "daily_work",
 }
 
 STAGES = frozenset({

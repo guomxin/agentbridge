@@ -41,7 +41,7 @@ async def recover_route(host, body, *, host_type):
     from .workspace_query_delivery import ensure_web_owners
     binding = body.get('binding')
     if (not isinstance(binding, dict) or set(binding) != set(BINDING_FIELDS)
-            or body.get('projectionMode') not in {'telegram_received_v2', 'host_result_v2'}
+            or body.get('projectionMode') not in {'telegram_received_v2', 'host_result_v2', 'daily_work_v1'}
             or body.get('role') not in {'user', 'assistant'} or not isinstance(body.get('text'), str)):
         raise web.HTTPForbidden()
     for owner in await ensure_web_owners(host, binding['user_subject']):

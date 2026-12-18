@@ -80,7 +80,7 @@ async def authenticated_session(request):
     on_trace = request.get("_on_trace")
     async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token},trust_env=False,
                                  transport=transport(tls), follow_redirects=False,
-                                 timeout=httpx.Timeout(30, connect=8)) as http:
+                                 timeout=httpx.Timeout(30, connect=8, read=105 if request.get("dailyWorkSession") else 30)) as http:
         try:
             async with streamable_http_client(request["mcpUrl"],http_client=http) as (read,write,_):
                 # The Telegram notification claim can long-poll for 15 seconds. Business workers

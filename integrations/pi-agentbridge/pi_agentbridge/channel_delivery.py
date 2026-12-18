@@ -92,6 +92,8 @@ async def dispatch(host, record, action, body):
     from nanobot_agentbridge import artifacts, notifications, telegram_tasks, telegram_timeline
 
     delivery = Delivery(host, record, action)
+    if action == "telegram-task" and body.get("operation") == "daily_work":
+        delivery.lane = "daily-work"
     if action == "telegram-task" and body.get("operation") == "card_state":
         delivery.lane = "native-card-state"
     if action == "telegram-artifact-file":

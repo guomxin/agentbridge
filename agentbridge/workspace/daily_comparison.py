@@ -72,7 +72,7 @@ def _receipt(service, account, host, day, capability, session, run_id, operation
     args = dict(subject=subject, capability=capability, day=day, endpoint=host["endpoint_id"],
                 instance=host["instance_id"], host=host["host_type"], conversation=host["session_key"],
                 since=(actions._now() - timedelta(hours=24)).isoformat(), session=session.session_id,
-                run=run_id, operation=operation_id, version=service.registry.get(capability).version)
+                trace_host=host.get("trace_host", "workspace"), run=run_id, operation=operation_id, version=service.registry.get(capability).version)
     with service.tasks._connect() as db:
         row = db.execute("""
             SELECT o.operation_id, t.task_id, r.status AS trace_status, r.host_type, r.host_run_id,
@@ -93,7 +93,7 @@ def _receipt(service, account, host, day, capability, session, run_id, operation
               AND COALESCE(json_extract(o.input_summary_json,'$.keyword'),'')=''
               AND COALESCE(json_extract(o.input_summary_json,'$.offset'),0)=0
               AND r.request_kind='read' AND r.capability_name=o.capability_name
-              AND ((r.task_id IS NULL AND x.task_id IS NULL AND r.host_type='workspace'
+              AND ((r.task_id IS NULL AND x.task_id IS NULL AND r.host_type=:trace_host
                     AND r.origin_endpoint_id=:endpoint AND r.host_instance_id=:instance AND r.host_run_id=:run)
                 OR (t.task_id=r.task_id AND t.origin_endpoint_id=:endpoint AND t.agent_host=:host
                     AND t.active_conversation_ref=:conversation
@@ -181,7 +181,10 @@ def _item(key, day, row, principal):
         title = public_mirror_text(row.get("title"), maximum=2000)
         if not title or _local_day(row["date"]) != day:
             return None
-        return {"id": raw_id, "title": title, "time": row["date"], "collection": key}
+        category = public_mirror_text(row.get("category"), maximum=255)
+        if row.get("category") and not category:
+            return None
+        return {"id": raw_id, "title": title, "time": row["date"], "collection": key, "category": category or ""}
     content = public_mirror_text(row.get("content"), maximum=8000)
     hours = row.get("hours")
     owner = row.get("fullname") or row.get("username")
@@ -221,7 +224,8 @@ def _unavailable(message):
     return {"status": "unavailable", "message": message, "observedAt": None, "count": None}, []
 
 
-def _read_source(service, account, host, day, key, session, revision, refresh):
+def _read_source(service, account, host, day, key, session, revision, refresh, *,
+                 verify=None, receipts=None, replay=False):
     _, system, capability, limit = _SOURCES[key]
     subject = host["user_subject"]
     arguments = {"start_date": day, "end_date": day, "limit": limit}
@@ -234,13 +238,15 @@ def _read_source(service, account, host, day, key, session, revision, refresh):
     if service.registry.get(capability).effect != "read":
         return _unavailable("读取能力当前不可用。")
     run = "comparison:" + _hash([host, day, session[:3], revision])
-    operation_id = None
+    operation_id = receipts.get(key) if replay else None
+    if replay and not operation_id:
+        return _unavailable("原查询未完成，请重新汇总。")
     if refresh:
-        if _binding(service, account, True) != host:
+        if (verify() if verify else _binding(service, account, True)) != host:
             raise PermissionError("宿主绑定已变化，请重新加载。")
         try:
             response = service.invoke(user_subject=subject, capability_name=capability, arguments=arguments,
-                host_type="workspace", host_instance_id=host["instance_id"], host_run_id=run,
+                host_type=host.get("trace_host", "workspace"), host_instance_id=host["instance_id"], host_run_id=run,
                 origin_endpoint_id=host["endpoint_id"])
         except (PermissionError, RuntimeError, KeyError, ValueError, OSError):
             return _unavailable("本次查询未完成，请检查连接并刷新。")
@@ -251,7 +257,10 @@ def _read_source(service, account, host, day, key, session, revision, refresh):
         operation = _receipt(service, account, host, day, capability, session, run, operation_id)
         if not operation:
             return _unavailable("近 24 小时没有可核验的同日查询，请刷新。")
-        return _project(key, day, operation, session.principal)
+        projection = _project(key, day, operation, session.principal)
+        if receipts is not None and not replay:
+            receipts[key] = operation["operation_id"]
+        return projection
     except (PermissionError, RuntimeError, KeyError, TypeError, ValueError, AttributeError):
         return _unavailable("无法核验原查询的权限、日期或范围，请刷新。")
 
@@ -357,21 +366,27 @@ def _groups(oa, logs):
 
 def compare_day(service, account, day, *, refresh=False):
     """Read an authenticated Workspace day. Only an explicit refresh invokes downstream reads."""
+    return read_day(service, account, day, refresh=refresh, verify=lambda: _binding(service, account, refresh))
+
+
+def read_day(service, account, day, *, refresh, verify, receipts=None, telegram=False):
+    """Issue reads or re-verify the exact retained operation IDs without a fresh downstream request."""
     if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) or type(refresh) is not bool:
         raise ValueError("请选择有效的北京日期。")
     if date.fromisoformat(day) > actions._now().astimezone(_ZONE).date():
         raise ValueError("请选择北京时间今天或更早的日期。")
-    host = _binding(service, account, refresh)
+    host = verify()
     subject = host["user_subject"]
     grants = service.user_grants.get(subject)
     sessions = {system: _session(service, subject, system) for system in ("oa", "taihua")}
     observations = {}
     for key, (_, system, _, _) in _SOURCES.items():
         observations[key] = _read_source(service, account, host, day, key, sessions[system],
-                                         (grants or {}).get("revision"), refresh)
-    original = _original_task(service, account, host, day) if all(sessions.values()) else None
+                                         (grants or {}).get("revision"), refresh, verify=verify,
+                                         receipts=receipts, replay=receipts is not None and not refresh)
+    original = _original_task(service, account, host, day) if not telegram and all(sessions.values()) else None
     # Recheck after all reads, including when the second system was slow.
-    if _binding(service, account, refresh) != host or service.user_grants.get(subject) != grants:
+    if verify() != host or service.user_grants.get(subject) != grants:
         raise PermissionError("工作台绑定或权限已变化，请重新加载。")
     for system, before in sessions.items():
         if before != _session(service, subject, system):

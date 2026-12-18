@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
 import json
+import re
 from typing import Any, Callable
 
 from agentbridge.core.query_contracts import HISTORY_QUERY_EVIDENCE_SCHEMA
@@ -578,7 +579,16 @@ def _merged_work_items_output_schema() -> dict[str, Any]:
 def _work_items_to_log_draft_v2_input_schema() -> dict[str, Any]:
     return {
         "type": "object",
-        "properties": {"bundle": _merged_work_items_output_schema()},
+        "properties": {
+            "bundle": _merged_work_items_output_schema(),
+            "confirmedSelection": {
+                "type": "object", "additionalProperties": False,
+                "description": "仅供中央工作汇总使用。宿主提案不得提供此字段。",
+                "required": ["ids", "draftHash"],
+                "properties": {"ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                               "draftHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+            },
+        },
         "required": ["bundle"],
         "additionalProperties": False,
     }
@@ -715,7 +725,59 @@ def _merge_work_items(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _selected_log_result(bundle, ids):
+    from agentbridge.core.chat_mirror import public_mirror_text
+
+    def reject():
+        raise TransformRejected("LOG_SELECTION_CHANGED", "所选事项不完整或与预览不符，请重新汇总。")
+
+    if not 1 <= len(ids) <= 20 or len(set(ids)) != len(ids) or bundle["coverage"]["status"] != "complete":
+        reject()
+    indexed = {}
+    for item in bundle["items"]:
+        ident = item["source_affair_id"]
+        key = item["source_collection"] + ":" + ident
+        if key in ids:
+            if key in indexed or not re.fullmatch(r"(?:done|sent):[A-Za-z0-9_-]{1,128}", key):
+                reject()
+            indexed[key] = item
+    if len(indexed) != len(ids) or len({r["source_affair_id"] for r in indexed.values()}) != len(ids):
+        reject()
+    descriptions = {r["source_affair_id"]: (r["title"], r["category"]) for r in indexed.values()}
+    if any(r["source_affair_id"] in descriptions and
+           (r["title"], r["category"]) != descriptions[r["source_affair_id"]] for r in bundle["items"]):
+        reject()
+    result = _work_items_to_log_draft_v2({"bundle": {**bundle, "items": [indexed[key] for key in ids]}})
+    lines = result["draft"].splitlines()
+    if len(lines) != len(ids) or result["included_count"] != len(ids):
+        reject()
+    draft = "\n".join(f"{line}〔OA 事项编号：{indexed[key]['source_affair_id']}〕" for line, key in zip(lines, ids))
+    if len(draft.encode("utf-16-le")) > 5600 or public_mirror_text(draft) != draft:
+        raise TransformRejected("LOG_SELECTION_TOO_LARGE", "草稿过长或含不可展示的内容，请减少选择。")
+    return {**result, "draft": draft, "source_count": len(bundle["items"]),
+            "excluded_count": len(bundle["items"]) - len(ids)}
+
+
+def selected_work_log_draft(rows):
+    """Project confirmed comparison rows with the same renderer used by the durable plan."""
+    items = []
+    for row in rows:
+        if len(" ".join(row["title"].split())) > 240 or len(" ".join((row.get("category") or "").split())) > 120:
+            raise ValueError("所选事项过长，不能完整生成草稿。")
+        items.append({"source_collection": row["collection"], "source_affair_id": row["id"],
+                      "date": _clean_text(row["time"], maximum=40), "title": _clean_text(row["title"], maximum=240),
+                      "category": _clean_text(row.get("category"), maximum=120)})
+    bundle = {"items": items, "coverage": {"status": "complete"}, "source_summaries": []}
+    return _selected_log_result(bundle, [r["collection"] + ":" + r["id"] for r in rows])["draft"]
+
+
 def _work_items_to_log_draft_v2(arguments: dict[str, Any]) -> dict[str, Any]:
+    if "confirmedSelection" in arguments:
+        selection = arguments["confirmedSelection"]
+        result = _selected_log_result(arguments["bundle"], selection["ids"])
+        if hashlib.sha256(result["draft"].encode()).hexdigest() != selection["draftHash"]:
+            raise TransformRejected("LOG_SELECTION_CHANGED", "事项已变化，请重新汇总并确认。")
+        return result
     bundle = arguments["bundle"]
     source_items = bundle["items"]
     included: list[dict[str, str]] = []

@@ -283,6 +283,8 @@ class CentralCapabilityService:
             transforms=self.transforms,
         )
         self._task_plan_authority_resolver = None
+        from agentbridge.workspace.daily_work import DailyWork
+        self.daily_work = DailyWork()
         from agentbridge.core.business_watch_service import BusinessWatchService
         from agentbridge.core.oa_digest_settings import OADigestSettings
         from agentbridge.core.taihua_log_reminder import TaihuaLogReminder
@@ -469,6 +471,11 @@ class CentralCapabilityService:
             granted_scopes=granted_scopes,
             temporal_context=temporal_context,
         )
+        if proposal_source != "central_planner" and any(
+            "confirmedSelection" in (step.get("arguments") or {}) or "confirmedSelection" in (step.get("bindings") or {})
+            for step in compiled["steps"]
+        ):
+            raise PlanValidationError("PLAN_PROVENANCE_REQUIRED", "选取工作事项需要本人在工作汇总中确认。")
         if compiled["proposalSchemaVersion"].endswith(".v2") or authority_identity is not None:
             if not isinstance(authority_identity, dict):
                 raise PlanValidationError(

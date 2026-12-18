@@ -108,7 +108,7 @@ class TelegramNavigation:
                 return {"kind": "legacy_history"}
         return None
 
-    def handle(self, chat, message, binding, digest, reply, verb, ordinal, *, work_log=None):
+    def handle(self, chat, message, binding, digest, reply, verb, ordinal, *, work_log=None, daily_card=None):
         pilot = self.pilot
 
         def send(text, *, target=None, formatted=None, native_source=None):
@@ -148,6 +148,9 @@ class TelegramNavigation:
                     if inserted:
                         claim_row = True
                         pilot.native_card_closures.arm(chat, digest, key, native_source)
+                    elif daily_card is not None:
+                        # Already reserved, delivered or unknown. Never re-issue the card.
+                        text, params, target = "原工作日志填写卡已有投递记录，请先核对原任务。尚未提交。", {}, None
                     else:
                         reclaimed = pilot.db.execute(
                             """UPDATE telegram_card_deliveries SET state='sending', receipt=NULL
@@ -176,14 +179,17 @@ class TelegramNavigation:
                                  failure_stage="delivery_sending", failure_category="delivery_unknown",
                                  terminal_state="delivery_unknown", delivery_state="delivery_unknown", recovery_allowed="none")
 
-        if work_log:
-            if hasattr(pilot, "_trace"):
-                pilot._trace(chat, message, last_confirmed_stage="work_log_recovery")
-            try:
-                result = pilot.gateway._request("telegram-task", {"binding": binding, "operation": "work_log",
-                                                                   "text": work_log})
-            except GatewayRequestError:
-                result = {}
+        if work_log or daily_card is not None:
+            if daily_card is not None:
+                result = daily_card
+            else:
+                if hasattr(pilot, "_trace"):
+                    pilot._trace(chat, message, last_confirmed_stage="work_log_recovery")
+                try:
+                    result = pilot.gateway._request("telegram-task", {"binding": binding, "operation": "work_log",
+                                                                       "text": work_log})
+                except GatewayRequestError:
+                    result = {}
             state = result.get("state")
             if state == "new":
                 return False
@@ -195,6 +201,14 @@ class TelegramNavigation:
             if original and state == "waiting_user" and original.get("type") == "business_input":
                 parsed = urlsplit(str((original.get("presentation") or {}).get("url", "")))
                 params = render_interaction_message(original, frozenset({f"https://{parsed.netloc}"}))
+                if daily_card is not None:
+                    source = result.get("nativeCardSource") or {}
+                    if (not params or not identifier(result.get("taskId")) or source.get("taskId") != result["taskId"]
+                            or source.get("interactionId") != original.get("interactionId")
+                            or source.get("type") != "business_input"):
+                        send("暂时无法核实工作日志填写卡，请先查看原任务。尚未提交。")
+                        return True
+                    params["text"] = "请核对工作日志填写卡，尚未提交。"
                 if params and params.get("reply_markup"):
                     send(params["text"], target={"kind": "task", "id": result["taskId"]}, formatted=params,
                          native_source=result.get("nativeCardSource"))

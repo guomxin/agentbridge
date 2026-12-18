@@ -1,5 +1,6 @@
 import {isCancellation} from './workspace_lifecycle.mjs';
 import {createLogReminder} from './workspace_log_reminder.mjs';
+import {renderDailyWork} from './workspace_daily_work.mjs';
 
 const clock = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"});
 const stamp = value => {
@@ -14,6 +15,15 @@ export function dayIntent(text) {
   if (typeof text !== "string" || text.length > 80) return null;
   const q = text.normalize("NFKC").replace(/[ \t]/g, "").replace(/[。.!?]$/, "");
   if (/^(?:请)?(?:查看|打开|显示)?(?:我的)?今日(?:工作)?清单$/.test(q)) return "today";
+  // Match daily_work_intent.py. Resolve relative dates against the server's Beijing day.
+  const work = q.match(/^(?:请)?(?:帮我)?(?:查看|生成|打开)?(?:我的)?(今天|今日|昨天|昨日|\d{4}-\d\d-\d\d)的?(?:工作汇总|工作总结|工作日志草稿)$/)
+    || q.match(/^(?:请)?(?:帮我)?(?:总结|汇总)(?:我)?(今天|今日|昨天|昨日|\d{4}-\d\d-\d\d)的?工作(?:,看看还有哪些没写进(?:工作)?日志)?$/);
+  if (work) {
+    const day = work[1];
+    if (day.includes("-") && (!Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0,10) !== day))
+      return null;
+    return {work:day};
+  }
   if (/^(?:请)?(?:帮我)?(?:对照|核对)(?:我)?(?:的)?今天的?(?:OA与泰华|OA和泰华)?工作日志$/i.test(q)
     || /^(?:请)?(?:帮我)?看看今天做了哪些工作,还有哪些没写进工作日志$/.test(q)) return "compare";
   return null;
@@ -36,7 +46,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
   const button = (label, cls, action) => {
     const b = el("button", cls, label); b.type = "button"; b.addEventListener("click", action); return b;
   };
-  const date = $("#compare-date"), live = $("#compare-live"), pending = $("#today-oa");
+  const date = $("#compare-date"), live = $("#compare-live"), work = $("#daily-work"), pending = $("#today-oa");
   const summary = $("#today-status"), groups = $("#today-groups"), sources = $("#compare-sources");
   const results = $("#compare-results"), status = $("#compare-status");
   let scope, comparing = false, querying = false, today, pendingRequest, autoTimer, followToday = true;
@@ -73,9 +83,8 @@ export function createToday({document, $, getScope, selection, request, queryPen
     section("结果待核对", "review", review.items, "结果未知时先核对原任务，避免重复提交。", review.hasMore, "没有待核对的任务");
   }
 
-  function renderReport(r, fresh) {
-    const counts = r.counts;
-    status.textContent = [fresh ? "实时查询" : "已有记录", r.status === "complete" ? "三个来源均已取全" :
+  function renderSources(r, mode) {
+    status.textContent = [mode, r.status === "complete" ? "三个来源均已取全" :
       "来源不完整，无法判断是否漏填", "未匹配不表示漏填"].join(" · ");
     for (const src of r.sources) {
       const item = el("div", "day-source " + (src.status === "complete" ? "ready" : "incomplete"));
@@ -83,6 +92,10 @@ export function createToday({document, $, getScope, selection, request, queryPen
         (sourceStatus[src.status] || "待核对")), el("p","",[stamp(src.observedAt), src.message].filter(Boolean).join(" · ")));
       sources.append(item);
     }
+  }
+  function renderReport(r, fresh) {
+    const counts = r.counts;
+    renderSources(r, fresh ? "实时查询" : "已有记录");
     if (r.originalTaskId) results.append(button("查看原日志填写卡", "secondary", () => openTask(r.originalTaskId)));
     if (!r.items.length) {
       results.append(el("p", "today-empty", r.status === "complete" ? "当日没有查到记录。" :
@@ -108,26 +121,31 @@ export function createToday({document, $, getScope, selection, request, queryPen
   }
 
   const controls = () => {
-    live.disabled = comparing || !today || !date.value || date.value > today;
+    work.disabled = live.disabled = comparing || !today || !date.value || date.value > today;
     pending.disabled = querying || !today;
     date.disabled = comparing || !today;
     $("#compare-today").disabled = date.disabled;
   };
   function clearReport() { sources.replaceChildren(); results.replaceChildren(); status.textContent = ""; }
-  async function compare(fresh = false) {
+  async function compare(mode) {
     if (!scope?.current() || comparing) return;
     const read = scope.replace("comparison"), day = date.value, choice = selection();
+    const daily = mode === "work", fresh = daily || mode === "compare";
     clearReport();
     if (!day || day > today) { status.textContent = "请选择今天或更早的日期。"; controls(); return; }
     comparing = fresh; controls();
     status.textContent = fresh ? "正在读取 OA 已办、已发和泰华日志…" : "正在读取已有记录…";
     try {
-      const report = fresh ? await request("/api/daily-comparison", read, {method:"POST", csrf:true, timeoutMs:120000,
-        body:{date:day, instanceId:choice.default_instance_id, expectedRevision:choice.revision}})
+      const body = {date:day, instanceId:choice.default_instance_id, expectedRevision:choice.revision};
+      const report = fresh ? await request(daily ? "/api/daily-work" : "/api/daily-comparison", read, {method:"POST", csrf:true, timeoutMs:120000, body})
         : await request("/api/daily-comparison?date=" + encodeURIComponent(day), read, {timeoutMs:15000});
       read.assertCurrent();
       if (report.date !== day || report.readOnly !== true) throw new Error();
-      renderReport(report, fresh);
+      if (daily) {
+        renderSources(report, day + " 工作汇总");
+        renderDailyWork({report, body, selection, date, read, results, request, el, button, openTask,
+          invalidate:message => { clearReport(); status.textContent = message; comparing = false; controls(); }});
+      } else renderReport(report, fresh);
     } catch (err) {
       if (read.current() && !isCancellation(err)) {
         clearReport();
@@ -137,7 +155,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
       }
     } finally { if (read.current()) { comparing = false; controls(); } }
   }
-  async function load({showComparison = false, automatic = false} = {}) {
+  async function load({intent, automatic = false} = {}) {
     if (!scope?.current()) return;
     const read = scope.replace("board");
     if (!automatic) summary.textContent = "正在读取工作清单…";
@@ -146,12 +164,23 @@ export function createToday({document, $, getScope, selection, request, queryPen
       read.assertCurrent();
       const previous = today;
       today = date.max = data.today;
-      if (showComparison) followToday = true;
-      if (!date.value || followToday) date.value = today;
+      if (previous && previous !== today) {
+        scope.replace("comparison").dispose();
+        comparing = false;
+      }
+      if (intent?.work) {
+        const day = intent.work;
+        date.value = day.startsWith("今") ? today : day.startsWith("昨")
+          ? new Date(Date.parse(today) - 86400000).toISOString().slice(0,10) : day;
+        followToday = date.value === today;
+      } else {
+        if (intent === "compare") followToday = true;
+        if (!date.value || followToday) date.value = today;
+      }
       renderBoard(data); controls();
       scope.replace("expiry").timeout(() => load({automatic:true}), Math.max(1000, Math.min(60000,
         Date.parse(data.pending.expiresAt) - Date.parse(data.observedAt) + 500 || 60000)));
-      if (!automatic || previous !== today) await compare(showComparison);
+      if (!automatic || previous !== today) await compare(intent?.work ? "work" : intent);
     } catch (err) {
       if (read.current() && !isCancellation(err)) {
         groups.replaceChildren(); clearReport(); scope.replace("comparison").dispose();
@@ -169,12 +198,12 @@ export function createToday({document, $, getScope, selection, request, queryPen
     reminder.deactivate();
     today = null; groups.replaceChildren(); clearReport(); controls();
   }
-  async function activate(showComparison = false) {
+  async function activate(intent) {
     deactivate();
     scope = getScope().replace("today");
     // The board and explicit comparison do not depend on reminder availability.
     void reminder.activate(scope);
-    await load({showComparison});
+    await load({intent});
   }
   pending.addEventListener("click", async () => {
     if (querying || !scope?.current()) return;
@@ -195,7 +224,8 @@ export function createToday({document, $, getScope, selection, request, queryPen
   });
   date.addEventListener("change", () => { followToday = date.value === today; return compare(); });
   $("#compare-today").addEventListener("click", () => { followToday = true; date.value = today; return compare(); });
-  live.addEventListener("click", () => compare(true));
+  live.addEventListener("click", () => compare("compare"));
+  work.addEventListener("click", () => compare("work"));
   return {ready:() => Boolean(today && scope?.current()), activate, deactivate, schedule, refresh:() => Promise.all([load(), reminder.refresh()]), reset:() => {
     deactivate(); date.value = ""; pendingRequest = null; followToday = true;
   }};

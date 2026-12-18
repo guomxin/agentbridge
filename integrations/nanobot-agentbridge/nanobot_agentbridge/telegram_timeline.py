@@ -63,7 +63,7 @@ async def publish_timeline(host, record, body):
     bot, sender = route.groups()
     message, role = body.get("messageId"), body.get("role")
     mode = body.get("projectionMode")
-    if mode not in {None, "telegram_received_v2", "host_result_v2"}:
+    if mode not in {None, "telegram_received_v2", "host_result_v2", "daily_work_v1"}:
         raise web.HTTPBadRequest()
     text = public_mirror_text(body.get("text"), maximum=PUBLIC_TEXT_MAX_CHARACTERS if mode else 50_000)
     if (type(message) is not int or not 0 < message < 2**53 or role not in ("user", "assistant") or not text
@@ -76,7 +76,13 @@ async def publish_timeline(host, record, body):
     received = mode == "telegram_received_v2"
     if received and (role != "user" or body.get("deliveredMessageIds") != [] or body.get("sourceState") is not None):
         raise web.HTTPForbidden()
-    if not received and (not entry or entry["run_id"] != body.get("runId")):
+    daily = mode == "daily_work_v1"
+    if daily:
+        from .telegram_daily_work import verified_reply
+        if (role != "assistant" or entry or body.get("runId") is not None or body.get("sourceState") is not None
+                or not verified_reply(host, record, key, text)):
+            raise web.HTTPForbidden()
+    elif not received and (not entry or entry["run_id"] != body.get("runId")):
         raise web.HTTPForbidden()
     if role == "user":
         if mode == "host_result_v2" or (not received and (
@@ -93,9 +99,9 @@ async def publish_timeline(host, record, body):
             expected = telegram_answer(entry["answer"]) if state == "completed" else terminal_answer(state)
             if expected != text:
                 raise web.HTTPForbidden()
-        elif entry["state"] != "completed" or telegram_answer(entry["answer"]) != text:
+        elif not daily and (entry["state"] != "completed" or telegram_answer(entry["answer"]) != text):
             raise web.HTTPForbidden()
-        if (not isinstance(receipts, list)
+        if (not isinstance(receipts, list) or (daily and len(receipts) != 1)
                 or (mode is None and len(receipts) != sum(1 for _ in split_telegram_text(text)))
                 or any(type(item) is not int or not 0 < item < 2**53 for item in receipts)
                 or len(set(receipts)) != len(receipts)):
@@ -269,7 +275,7 @@ class TelegramTimeline:
             FROM telegram_chat_projection q JOIN messages m USING(bot,chat,message)
             LEFT JOIN telegram_inbound_sources s USING(bot,chat,message)
             WHERE q.bot=? AND q.next_attempt<=?
-            AND (m.run_id IS NOT NULL OR q.projection_mode='telegram_received_v2'
+            AND (m.run_id IS NOT NULL OR q.projection_mode IN ('telegram_received_v2','daily_work_v1')
                  OR m.state IN ('binding_changed','admission_unknown'))
             AND NOT EXISTS(SELECT 1 FROM telegram_chat_projection earlier WHERE earlier.bot=q.bot
                 AND earlier.chat=q.chat AND earlier.rowid<q.rowid
@@ -340,7 +346,7 @@ class TelegramTimeline:
         for _ in range(2):
             rows = db.execute("""SELECT q.rowid AS id,q.*,m.binding_hash,m.run_id FROM telegram_chat_projection q
                 JOIN messages m USING(bot,chat,message) WHERE q.bot=? AND q.next_attempt<=?
-                AND (m.run_id IS NOT NULL OR q.projection_mode='telegram_received_v2')
+                AND (m.run_id IS NOT NULL OR q.projection_mode IN ('telegram_received_v2','daily_work_v1'))
                 AND NOT EXISTS (SELECT 1 FROM telegram_chat_projection earlier WHERE earlier.bot=q.bot
                     AND earlier.chat=q.chat AND earlier.rowid<q.rowid
                     AND (q.projection_mode IS NULL OR earlier.message=q.message))

@@ -8,6 +8,7 @@ import { exactCatalog, selectionRequest, originalWorkLogDraft, unverifiedScopedR
 import { publicTimelineText } from './timeline-projection.js';
 import { pendingDispatch, pendingMessage, pendingReply, plainDispatch, plainMessage } from './telegram-pending.js';
 import { unavailable as workLogUnavailable, workLogMessage, workLogReply } from './telegram-work-log.js';
+import { dailyUnavailable, dailyWorkMessage, dailyWorkReply } from './telegram-daily-work.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const positive = value => /^[1-9][0-9]*$/.test(String(value)) && Number.isSafeInteger(Number(value));
@@ -115,9 +116,10 @@ export class TelegramReferenceReply {
     const exclusive = !selection && Boolean(selectionRequest(text));
     const pending = !selection && !exclusive && pendingMessage(text, event, context);
     const workLog = !selection && !exclusive && workLogMessage(text) && plainMessage(event, context);
-    const candidate = !selection && !pending && !workLog && plainMessage(event, context) &&
+    const dailyWork = !selection && !exclusive && dailyWorkMessage(text) && plainMessage(event, context);
+    const candidate = !selection && !pending && !workLog && !dailyWork && plainMessage(event, context) &&
       typeof text === 'string' && text.trim().length > 0 && text.length <= 20000 && !/^[!/]/u.test(text.trim());
-    if (!selection && !exclusive && !pending && !workLog && !candidate) return;
+    if (!selection && !exclusive && !pending && !workLog && !dailyWork && !candidate) return;
     const scope = this.scope(sessionKey), sourceId = event.messageId, turn = this.reference.turn(sessionKey);
     if (!scope || !turn || !positive(sourceId) || typeof text !== 'string' || !text.isWellFormed() ||
         context.channelId !== 'telegram' || peer(event.senderId) !== scope.route.to || peer(event.from) !== scope.route.to ||
@@ -131,7 +133,8 @@ export class TelegramReferenceReply {
         event.isGroup === true || context.isGroup === true || event.metadata?.isGroup === true ||
         context.messageId != null && String(context.messageId) !== String(sourceId)) return;
     this.sources.set(sourceKey, { ...scope, sourceId: String(sourceId), turn, selection: structuredClone(selection), ...(exclusive ? { exclusive: true } : {}),
-      ...(candidate ? { candidate: true } : {}), ...(pending ? { pending: true } : {}), ...(workLog ? { workLog: true } : {}), sourceTextSha256: hash(text.trim()) });
+      ...(dailyWork ? { dailyWork: true } : {}), ...(candidate ? { candidate: true } : {}), ...(pending ? { pending: true } : {}),
+      ...(workLog ? { workLog: true } : {}), sourceTextSha256: hash(text.trim()) });
     // Only volatile received-event snapshots, never persisted sends, are bounded.
     if (this.sources.size > 500) this.sources.delete(this.sources.keys().next().value);
   }
@@ -179,7 +182,10 @@ export class TelegramReferenceReply {
       typeof text === 'string' && hash(text.trim()) === source.sourceTextSha256;
     const referenceContext = { sessionKey, runId: event.runId, referenceTurn: source?.turn };
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') || typeof text !== 'string' ||
-        !(privateRead || source?.pending || source?.workLog || source?.exclusive || source?.selection || this.reference.select(text, referenceContext))) return undefined;
+        !(privateRead || source?.pending || source?.dailyWork || source?.workLog || source?.exclusive || source?.selection || this.reference.select(text, referenceContext))) return undefined;
+    if (source?.dailyWork && (event.inboundAudio || event.images?.length || input.InboundEventKind === 'room_event' ||
+        input.ExplicitDeliverRoute || input.CommandSource === 'native' || !dailyWorkMessage(text) ||
+        !plainDispatch(input, sourceId, text) || hash(text.trim()) !== source.sourceTextSha256)) return undefined;
     if (source?.pending && (!pendingDispatch(input, sourceId, text) || hash(text.trim()) !== source.sourceTextSha256)) return undefined;
     if (source?.workLog && (!plainDispatch(input, sourceId, text) || hash(text.trim()) !== source.sourceTextSha256)) return undefined;
     if (source?.selection || !source) this.reference.lock(referenceContext);
@@ -228,7 +234,8 @@ export class TelegramReferenceReply {
       confirmed = Boolean(record?.state === 'sent' && positive(record.receipt) && this.current(record) &&
         record.sourceTextSha256 === hash(text.trim()));
     } catch {} // A failed receipt read cannot invent a delivered final reply.
-    const replyKind = source?.workLog ? 'agentbridge_work_log_recovery' : source?.pending ? 'agentbridge_pending_query' : source?.exclusive ? 'agentbridge_skill_stop' : 'agentbridge_reference';
+    const replyKind = source?.dailyWork ? 'agentbridge_daily_work' : source?.workLog ? 'agentbridge_work_log_recovery' :
+      source?.pending ? 'agentbridge_pending_query' : source?.exclusive ? 'agentbridge_skill_stop' : 'agentbridge_reference';
     context.recordProcessed?.('completed', { reason: replyKind + (confirmed ? '_sent' : '_unconfirmed') });
     context.markIdle?.('message_completed');
     return { handled: true, queuedFinal: confirmed, counts: { tool: 0, block: 0, final: confirmed ? 1 : 0 } };
@@ -441,7 +448,7 @@ export class TelegramReferenceReply {
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(sessionKey || '') ||
         typeof text !== 'string') return undefined;
     const source = this.sources.get(this.sourceKey(sessionKey, context.sourceId));
-    if (!context.privateFinal && !source?.exclusive && !source?.pending && !source?.workLog) this.reference.lock(context);
+    if (!context.privateFinal && !source?.exclusive && !source?.pending && !source?.dailyWork && !source?.workLog) this.reference.lock(context);
     try {
       if (!this.store || !this.validTurn(source, context, text)) return handled;
       const sdk = await this.loadSessionSdk();
@@ -472,18 +479,23 @@ export class TelegramReferenceReply {
         if (!current()) return handled;
         if (!workLog) return undefined; // Central explicitly selected a new or ordinary request.
         message = workLog.text;
-      } else if (source.pending) {
+      } else if (source.pending || source.dailyWork) {
         const { selection, ...scope } = source;
-        if (!current() || !this.store.registerIfAbsent(key, { ...scope, kind: 'telegram-pending-query-v1',
+        const kind = source.dailyWork ? 'telegram-daily-work-v1' : 'telegram-pending-query-v1';
+        if (!current() || !this.store.registerIfAbsent(key, { ...scope, kind,
           createdAt: this.now(), state: 'reading' })) return handled;
         try {
-          pending = await pendingReply({ router: this.router, coordinator: this.coordinator, source,
-            callId: 'telegram-pending:' + hash(key), signal: context.signal, current });
+          pending = source.dailyWork
+            ? await dailyWorkReply({ client: this.reference.identity(sessionKey).client, source, text,
+              coordinator: this.coordinator, current, signal: context.signal })
+            : await pendingReply({ router: this.router, coordinator: this.coordinator, source,
+              callId: 'telegram-pending:' + hash(key), signal: context.signal, current });
         } catch {
           // Unknown result: never retry the read or fall back to the model.
-          pending = { text: '本次未能确认 OA 待办结果，请在原任务查看登录或查询状态。' };
+          pending = { text: source.dailyWork ? dailyUnavailable : '本次未能确认 OA 待办结果，请在原任务查看登录或查询状态。' };
         }
         if (!pending || !current() || pending.current && !pending.current()) return handled;
+        if (source.dailyWork && pending.presentation) workLog = pending;
         message = pending.text;
       } else if (source.exclusive) {
         const result = await exactCatalog(this.reference.identity(sessionKey), selectionRequest(text));
@@ -517,12 +529,12 @@ export class TelegramReferenceReply {
             (!workLog || workLog.validButtons(rendered))) {
           payload = { ...rendered, text: wireText };
         } else if (workLog) {
-          replyText = wireText = workLogUnavailable;
+          replyText = wireText = source.dailyWork ? dailyUnavailable : workLogUnavailable;
           payload = { text: wireText };
         }
       }
       if (read && !read.current()) return handled;
-      if (workLog && !current()) return handled;
+      if ((workLog || source.dailyWork) && !current()) return handled;
       if (!this.validTurn(source, context, text) || !this.canSend(sdk, context) ||
           pending?.current && !pending.current()) return handled;
       const { selection, ...sourceReceipt } = source;

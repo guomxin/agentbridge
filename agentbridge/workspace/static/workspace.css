@@ -2921,6 +2921,39 @@ td {
 .day-record small { display:block; }
 .day-record small:not(:first-child) { margin-top:9px; }
 .day-verdict strong { font-size:13px; color:var(--ink-soft); }
+.work-group { border-top:1px solid var(--line); }
+.work-group summary { padding:13px 4px; font-size:14px; font-weight:600; color:var(--ink-strong); }
+.work-group summary span {
+  margin-left:8px; border-radius:6px; padding:2px 7px; font:600 12px var(--mono);
+  color:var(--accent); background:var(--accent-soft);
+}
+.work-group[open] { padding-bottom:10px; }
+.work-entry {
+  display:flex; gap:11px; align-items:flex-start; border-radius:9px; padding:12px;
+  font-size:14px; line-height:1.55; font-weight:400; color:var(--ink-soft);
+}
+.work-entry:nth-child(even) { background:var(--soft); }
+label.work-entry { cursor:pointer; }
+label.work-entry:hover, label.work-entry:focus-within { box-shadow:inset 0 0 0 1px var(--accent-border); }
+label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:inset 3px 0 var(--accent); }
+.work-entry input[type="checkbox"] { flex:0 0 17px; width:17px; height:17px; margin:2px 0 0; accent-color:var(--accent); }
+.work-entry-text { display:grid; min-width:0; gap:3px; white-space:pre-wrap; }
+.work-entry-text strong { color:var(--ink-strong); font-weight:600; }
+.work-actions {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;
+  position:sticky; bottom:0; background:var(--surface); border-top:1px solid var(--line-strong);
+  padding:12px 0;
+}
+.work-actions p { flex:1 1 200px; }
+.work-entry input { scroll-margin-block:120px; }
+.work-preview:not(:empty) {
+  margin-top:16px; border-radius:12px; padding:16px; background:var(--accent-soft);
+  display:grid; grid-template-columns:minmax(0,1fr); gap:10px;
+}
+.work-preview textarea {
+  min-height:9rem; max-height:50vh; height:14rem; line-height:1.65; font-size:14px; resize:vertical;
+}
+.work-preview .day-controls { justify-content:flex-end; }
 @media (max-width: 1020px) {
   #today-groups { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .today-box.needs { grid-column:1/-1; }

@@ -56,12 +56,15 @@ async def navigate(host, record, body):
     if operation == "card_state":
         from .native_card_state import read
         return await read(host, record, body)
-    if operation not in {"list", "history", "continue", "stop", "public_reference", "work_log"}:
+    if operation not in {"list", "history", "continue", "stop", "public_reference", "work_log", "daily_work"}:
         raise web.HTTPBadRequest()
     request = host.worker_payload(record, None)
     if not host.coordinator or not request["endpointKey"].startswith("telegram:"):
         raise web.HTTPForbidden()
-    async with open_host_session(host, request, lane="control") as (session, meta, level):
+    lane = "daily-work" if operation == "daily_work" else "control"
+    if operation == "daily_work":
+        request = {**request, "dailyWorkSession": True}
+    async with open_host_session(host, request, lane=lane) as (session, meta, level):
         if level != "L3" or not await verify_telegram_binding(
             session, host.instance, request["subject"], meta, request["endpointKey"], host_type=request.get("hostType", "nanobot")
         ):
@@ -89,11 +92,17 @@ async def navigate(host, record, body):
 
         target = body.get("target") or {}
         original = None
-        if operation == "work_log":
-            text = body.get("text")
-            if not isinstance(text, str) or not 0 < len(text) <= 160 or target:
-                raise web.HTTPBadRequest()
-            original = await read("agentbridge_host_task_continuation_resolve", {**endpoint, "work_log_request": text})
+        if operation in {"work_log", "daily_work"}:
+            if operation == "daily_work":
+                from . import telegram_daily_work
+                original = await telegram_daily_work.read(host, record, body, endpoint, session, meta)
+                if original.get("state") != "waiting":
+                    return original
+            else:
+                text = body.get("text")
+                if not isinstance(text, str) or not 0 < len(text) <= 160 or target:
+                    raise web.HTTPBadRequest()
+                original = await read("agentbridge_host_task_continuation_resolve", {**endpoint, "work_log_request": text})
             if original.get("status") != "waiting":
                 return {"state": original.get("status", "unavailable")}
             if (original.get("endpointId") != request["endpoint"] or not identifier(original.get("taskId"))
@@ -215,6 +224,15 @@ async def navigate(host, record, body):
         if original and (card.get("interactionId") != original["interactionId"]
                          or card.get("type") != "business_input" or card.get("state") != "pending"):
             return {"state": "unavailable"}
+        if operation == "daily_work":
+            from urllib.parse import urlsplit
+            presentation = card.get("presentation") or {}
+            parsed = urlsplit(presentation.get("url") or "")
+            path = re.fullmatch(r"/(?:flow/)?input/[A-Za-z0-9_-]+/present/([A-Za-z0-9_-]+)", parsed.path)
+            if (not path or parsed.query or parsed.fragment or path[1] != presentation.get("presentationId")
+                    or presentation.get("individualized") is not True
+                    or presentation.get("endpointId") != request["endpoint"]):
+                return {"state": "unavailable"}
         if (state == "waiting_user" and card.get("interactionId") == task.get("currentInteractionId")
                 and card.get("taskId") == task_id and _valid_until(card.get("expiresAt"))):
             normalized = normalize_interaction(card, frozenset(host.card_origins))

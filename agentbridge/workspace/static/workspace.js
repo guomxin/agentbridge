@@ -186,12 +186,12 @@ const inbox = createNotifications({document, $, toast,
     anchor.scrollIntoView({block:'start'});
     return true;
   }});
-async function openToday(compare) {
+async function openToday(intent) {
   const current = sessionScope;
   if (await switchView("tasks", undefined, {skipPanel:true}) === false || !current.current()) return;
   selectTaskPanel("today", {load:false});
-  await todayPanel.activate(compare);
-  if (compare && current.current() && state.taskPanel === "today") $("#compare-title").scrollIntoView({block:"start"});
+  await todayPanel.activate(intent);
+  if (intent !== "today" && current.current() && state.taskPanel === "today") $("#compare-title").scrollIntoView({block:"start"});
 }
 const skillPicker = createSkillPicker({ document, $, state, api, getScope: () => sessionScope, toast });
 const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,

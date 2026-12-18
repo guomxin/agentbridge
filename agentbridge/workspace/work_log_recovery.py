@@ -113,7 +113,8 @@ def _current_form(service, db, subject, row):
                 or json.loads(draft["binding_json"]) != authority or datetime.fromisoformat(draft["expires_at"]) <= now):
             return "changed"
         values = json.loads(draft["values_json"])
-    if values.get("log_date") != original["log_date"] or float(values["hours"]) != float(original["hours"]):
+    if values.get("log_date") != original["log_date"] or (original.get("hours") is not None and
+            (values.get("hours") is None or float(values["hours"]) != float(original["hours"]))):
         return "changed"
     return "waiting"
 

@@ -658,6 +658,14 @@ def create_workspace_http_server(
                         return
                     self._json(200, result)
                     return
+                if route.path in {"/api/daily-work", "/api/daily-work/prepare"}:
+                    from agentbridge.workspace.daily_work import workspace_daily_work
+                    result = workspace_daily_work(application, account, body, prepare=route.path.endswith("/prepare"))
+                    if not self._stream_session_matches(account, self._cookie(SESSION_COOKIE)):
+                        self._json(401, {"error": {"code": "AUTHENTICATION_REQUIRED"}})
+                        return
+                    self._json(200, result)
+                    return
                 if route.path == "/api/daily-comparison":
                     if not isinstance(body, dict) or not isinstance(body.get("date"), str):
                         raise ValueError("请选择一个对照日期。")

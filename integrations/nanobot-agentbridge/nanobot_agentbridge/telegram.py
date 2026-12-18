@@ -262,6 +262,8 @@ class TelegramPilot:
         self.navigation = TelegramNavigation(self)
         self.timeline = TelegramTimeline(self)
         self.direct_replies = DirectReplies(self)
+        from .telegram_daily_work import mark_interrupted
+        mark_interrupted(self)
         from .telegram_media_projection import MediaProjection
         self.media_projection = MediaProjection(self)
         # Only legacy reading rows have no independent source proof to retain.
@@ -564,13 +566,16 @@ class TelegramPilot:
         navigation = navigation_command(text, msg.get("reply_to_message"))
         plain = not navigation and not text.startswith("/") and "reply_to_message" not in msg
         ordinary = plain and public_mirror_text(text) is not None
+        from . import telegram_daily_work
+        daily = ordinary and telegram_daily_work.matches(msg)
         with self.db:
             inserted = self.db.execute(
                 "INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,'accepting',NULL,NULL)",
                 (self.bot_id, chat_id, message_id, binding["user_subject"], digest),
             ).rowcount
             if inserted and ordinary:
-                self.direct_replies.admit(chat_id, message_id, digest)
+                if not daily:
+                    self.direct_replies.admit(chat_id, message_id, digest)
                 self.timeline.queue(chat_id, message_id, "user", text, projection_mode="telegram_received_v2")
         if not inserted:
             return
@@ -580,6 +585,9 @@ class TelegramPilot:
         if ordinary:
             # Publish the durable intake independently of model admission.
             self.timeline.advance()
+            if daily:
+                telegram_daily_work.start(self, chat_id, message_id, binding, digest, text)
+                return
             if "工作日志" in text:
                 from agentbridge.workspace.work_log_recovery import request
                 if request(text) and self.navigation.handle(
@@ -743,12 +751,21 @@ class TelegramPilot:
             return None
         return result["message_id"]
 
-    def _send(self, chat, message, answer):
+    def _send(self, chat, message, answer, *, projection_mode=None):
         self._state(chat, message, "sending")
         self._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
         receipt = self._confirmed_send(chat, message, answer)
+        if receipt and projection_mode and self.db.execute(
+                "SELECT 1 FROM telegram_reply_parts WHERE bot=? AND chat=? AND receipt=?",
+                (self.bot_id, chat, receipt)).fetchone():
+            receipt = None
         if receipt:
-            self._state(chat, message, "delivered", receipt=receipt)
+            with self.db:
+                if projection_mode:
+                    self.db.execute("INSERT INTO telegram_reply_parts VALUES(?,?,?,?,?,?)",
+                                    (self.bot_id, chat, message, 0, hashlib.sha256(answer.encode()).hexdigest(), receipt))
+                    self.timeline.queue(chat, message, "assistant", answer, projection_mode=projection_mode)
+                self._state(chat, message, "delivered", receipt=receipt)
             self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
                         delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
         else:

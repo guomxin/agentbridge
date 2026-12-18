@@ -407,6 +407,7 @@ HOST_COORDINATION_TOOL_NAMES = (
     "agentbridge_host_task_recovery_list",
     "agentbridge_host_task_list",
     "agentbridge_host_task_snapshot",
+    "agentbridge_host_daily_work",
     "agentbridge_host_task_continuation_resolve",
     "agentbridge_host_cross_endpoint_context",
     "agentbridge_host_notification_claim",
@@ -6647,6 +6648,28 @@ def create_central_mcp_server(
             event_limit=event_limit,
             artifact_limit=artifact_limit,
         )
+
+    @mcp.tool(
+        name="agentbridge_host_daily_work",
+        title="Review daily work in a paired private Telegram chat",
+        description="Host-private daily summary and selected preview. Only a separate explicit request may prepare a trusted form. Never commits.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+        structured_output=True,
+    )
+    async def agentbridge_host_daily_work(
+        ctx: Context,
+        agent_host: Annotated[str, Field(min_length=1, max_length=80)],
+        endpoint_key: Annotated[str, Field(min_length=1, max_length=768)],
+        daily_work_request: Annotated[str, Field(min_length=1, max_length=160)],
+    ) -> dict[str, Any]:
+        from agentbridge.workspace.daily_telegram import telegram_daily_work
+        identity = _request_identity(identity_store)
+        host, registration = await _require_registered_host_call(
+            ctx, service=service, identity=identity, agent_host=agent_host)
+        return await asyncio.to_thread(
+            telegram_daily_work, service, text=daily_work_request, identity=identity, host=agent_host,
+            host_instance=host["hostInstanceId"], registration=registration, endpoint_key=endpoint_key,
+            pairing_protocol=_request_meta(ctx).get(PROTOCOL_META))
 
     @mcp.tool(
         name="agentbridge_host_task_continuation_resolve",

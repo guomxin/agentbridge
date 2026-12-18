@@ -36,6 +36,13 @@ export async function workLogReply({ source, text, client, coordinator, current,
   if (lookupOnly !== false || /只查|状态|是否还在等我填写/u.test(text.normalize('NFKC').replaceAll(' ', ''))) {
     return { text: unavailable };
   }
+  return verifiedWorkLogCard({ source, decision, client, coordinator, current, scope, options });
+}
+
+export async function verifiedWorkLogCard({ source, decision, client, coordinator, current, scope, options }) {
+  const { taskId, endpointId, interactionId } = decision;
+  if (![taskId, endpointId, interactionId].every(id =>
+    typeof id === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(id))) return { text: unavailable };
   const snapshot = await client.callTool('agentbridge_host_task_snapshot',
     { ...scope, task_id: taskId, event_limit: 1, artifact_limit: 1 }, options);
   const task = snapshot?.task, raw = snapshot?.interaction;

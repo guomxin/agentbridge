@@ -6,9 +6,8 @@ from .endpoint_instances import endpoint_instances, instance_key
 from .interactions import project_interaction_state
 
 
-def read_state(service, *, subject, token, registration, host_instance, host, endpoint_key, interaction_id, pairing_protocol=None):
+def private_origin(service, *, subject, token, registration, host_instance, host, endpoint_key, pairing_protocol=None):
     from agentbridge.workspace.telegram_pair_migration import grant_generation, private_telegram_allowed
-    from .actionable_results import _date
 
     endpoint = service.tasks.endpoint_for_key(user_subject=subject, agent_host=host, endpoint_key=endpoint_key)
     if (host not in {"openclaw", "nanobot", "pi"} or endpoint["client_type"] != "telegram"
@@ -30,6 +29,14 @@ def read_state(service, *, subject, token, registration, host_instance, host, en
         if host == "nanobot":
             grant = grant_generation(db, subject, host_instance, endpoint["account_id"], endpoint["external_subject"])
 
+    return endpoint, grant
+
+
+def read_state(service, *, subject, token, registration, host_instance, host, endpoint_key, interaction_id, pairing_protocol=None):
+    from .actionable_results import _date
+
+    endpoint, grant = private_origin(service, subject=subject, token=token, registration=registration,
+        host_instance=host_instance, host=host, endpoint_key=endpoint_key, pairing_protocol=pairing_protocol)
     record = service.interactions.get(interaction_id, user_subject=subject)
     kind = record["interaction_type"]
     task_id = service.tasks.task_id_for_interaction(interaction_id, user_subject=subject)
