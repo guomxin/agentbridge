@@ -39,6 +39,43 @@ def run(users, bots, models, labels, *, cross=False):
             answer = bots[host].send(text, reply_to=quote)
         return answer
 
+    def memory(operation="list", **params):
+        current = view(user)
+        body = {
+            "action": "memory",
+            "operation": operation,
+            "expectedRevision": current["revision"],
+            "conversationId": current["activeId"],
+        }
+        if operation != "list":
+            body.update(memoryRevision=memory()["revision"], requestId=secrets.token_hex(16), data=params)
+        return user.post("/api/conversations", json=body).raise_for_status().json()
+
+    start("可用偏好")
+    assert not memory()["reading"]
+    # Asking for the setting itself is an exact owner lookup, including a
+    # missing or unavailable value. Never ask a model to infer a default.
+    memory("settings", reading=True, writing=True)
+    saved = memory("save", scope="conversation", field="length", value="short", audience="web", days=1)
+    (pref,) = saved["items"]
+    question = "只依本次设置中的对话详略，给出偏好选项。没有就说“未设置”。"
+    baseline = {name: len(model.calls) for name, model in models.items()}
+    evidence["settingLookup"] = []
+    for label in labels:
+        expected = "对话详略 · 简短" if label.endswith("-web") else "未设置"
+        answer = send(label, question)
+        print("Checked scoped setting", label, answer == expected)
+        assert answer == expected
+        evidence["settingLookup"].append(label)
+    memory("delete", id=pref["id"])
+    assert "对话详略 · 简短" not in str(view(user)["messages"])
+    for label in labels:
+        answer = send(label, "我的对话详略偏好是什么？")
+        assert answer == "对话详略 · 未设置或本轮不可用。", label
+    assert baseline == {name: len(model.calls) for name, model in models.items()}
+    print("Checked exact preference lookup, audience and deletion", len(labels))
+    memory("settings", reading=False, writing=False)
+
     start("引用回执")
     evidence["quotes"] = []
     for index, route in enumerate(labels):
@@ -119,18 +156,6 @@ def run(users, bots, models, labels, *, cross=False):
         assert usage["inputBytes"] <= usage["budgetBytes"]
         evidence["summaries"].append(label)
         print("Verified summary", label)
-
-    def memory(operation="list", **params):
-        current = view(user)
-        body = {
-            "action": "memory",
-            "operation": operation,
-            "expectedRevision": current["revision"],
-            "conversationId": current["activeId"],
-        }
-        if operation != "list":
-            body.update(memoryRevision=memory()["revision"], requestId=secrets.token_hex(16), data=params)
-        return user.post("/api/conversations", json=body).raise_for_status().json()
 
     start("项目背景")
     assert not memory()["reading"]

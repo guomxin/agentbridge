@@ -407,6 +407,77 @@ def _parse(text):
     return None
 
 
+# Queries about a saved setting need an exact answer, even when this audience
+# has no eligible value. Never let conversation text supply a missing default.
+_FIELD_LABELS = {label: key for key, (label, _) in FIELDS.items()}
+_FIELD_LABELS.update({"回复详略": "length", "回复长度": "length", "项目统计口径": "period"})
+_SETTING_QUESTION = re.compile(
+    r"(?:请|请帮我|帮我)?(?P<verb>告诉我|查看|查询|查一下|说出|显示|核对|给出)?"
+    r"(?P<scope>(?:我(?:已|曾经)?(?:设置|确认|保存|记录)的|我的|当前|本轮|现在|已确认的|已保存的)?)"
+    r"(?P<field>" + "|".join(map(re.escape, _FIELD_LABELS)) + r")"
+    r"(?P<kind>设置|偏好|选项|记忆)?(?:是(?:什么|哪个|哪一项|怎样的|多少)|怎么设置的|是什么设置|呢)?"
+)
+_SETTING_SOURCE = re.compile(
+    r"(?:请)?(?:只|仅)?(?:按|依|依照|依据|根据|按照)(?:本次|这次|本轮|当前|我的)?"
+    r"(?:提供的|保存的|给出的)?(?:已确认的?)?(?:项目记忆|长期记忆|个人偏好|设置|偏好|记忆)"
+    r"(?:中的|里的|的|回答|说明|给出|说出)?"
+)
+_SETTING_FORMAT = re.compile(
+    r"(?:请)?(?:只|仅)?(?:回答|说出|给出|回复|列出|告诉我)(?:给出的|已保存的)?(?:偏好|设置)?(?:选项|内容|值)?"
+)
+_SETTING_EMPTY = re.compile(
+    r"(?:若|如|如果)?(?:没有|未提供|未设置|未给出)(?:就|则)?(?:只|仅)?(?:说|回答|回复|答)[“\"「]?未设置[”\"」]?"
+)
+
+
+def _setting_query(db, row, text):
+    # Only accept a single named field and an optional output instruction.
+    # A report, draft, quote or an ordinary question about the project still
+    # needs its original context, not a status lookup.
+    context = row.get("context") or {}
+    # A different audience can legitimately hide the preceding turn. A
+    # setting lookup uses no previous message, even in that case.
+    if len(text) > 180 or context.get("selection") in ("reply", "unavailable"):
+        return None
+    parts = [s for s in re.split(r"[,。?!；;、]+", re.sub(r"\s+", "", text)) if s]
+    if parts and SKIP.fullmatch(parts[0]):
+        parts.pop(0)
+    if not parts:
+        return None
+    first = parts.pop(0)
+    source = _SETTING_SOURCE.match(first)
+    if source:
+        first = first[source.end():]
+    question = _SETTING_QUESTION.fullmatch(first)
+    if not question:
+        return None
+    if not (source or question["kind"] or question["scope"].endswith("的")
+            or question["verb"] in ("查看", "查询", "查一下")):
+        return None
+    if parts and _SETTING_FORMAT.fullmatch(parts[0]):
+        parts.pop(0)
+    missing_only = bool(parts and _SETTING_EMPTY.fullmatch(parts[0]))
+    if parts and not (len(parts) == 1 and missing_only):
+        return None
+
+    field = _FIELD_LABELS[question["field"]]
+    label, values = FIELDS[field]
+    cache = scope(row)
+    item = select(db, row, {field}, cache).get(field)
+    usage = {}
+    if cache.get("skipMemory"):
+        usage["memorySkipped"] = True
+    if item:
+        record(db, row["id"], [item])
+        usage["memoryFields"] = [label]
+    if usage:
+        db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
+                   (json.dumps(usage), row["id"]))
+    if not item:
+        return "未设置" if missing_only else label + " · 未设置或本轮不可用。"
+    return label + " · " + values[item["value"]]
+
+
 def command(db, claim):
     row = claim.row
     message = unicodedata.normalize("NFKC", claim.message).strip()
@@ -426,6 +497,9 @@ def command(db, claim):
         )
     if len(message) < 120 and SKIP.fullmatch(message.rstrip("。！!")):
         return "本轮已跳过记忆。请在问题前加上「本轮不用记忆」，或到网页「记忆与偏好」暂停后续读取。"
+    answer = _setting_query(db, row, message)
+    if answer:
+        return answer
     if NO_WRITE.search(message):
         return None
     match = REMEMBER.fullmatch(message)

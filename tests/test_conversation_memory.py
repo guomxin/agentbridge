@@ -233,3 +233,81 @@ def test_revoke_before_retry_or_delivery_never_replays(chat, projection, stage):
     assert not chat.call("finish", 10, **pin, answer="历史").get("allowed")
     assert not chat.call("deliver", 10, answerHash=sha256("历史".encode()).hexdigest()).get("allowed")
     assert not visible(chat)
+
+
+def test_web_only_preference_has_no_guessed_default_in_private_chat(chat, projection):
+    enable(chat)
+    save(chat, "length", "short", "conversation", "web")
+    save(chat, "report", "first")
+    send(chat, 10, "给我一个示例", "假设用户偏好详细回答")
+    question = "只依本次设置中的对话详略，给出偏好选项。没有就说“未设置”。"
+    result = send(chat, 20, question, host="nanobot")
+    assert result["directReply"] == "未设置"
+    assert not result["history"] and "skillSystem" not in result
+    assert "简短" not in str(result) and "先写结论" not in str(result)
+    assert "对话详略" not in str(visible(chat)[-1].get("contextUsage"))
+    assert send(chat, 30, "我设置的周报结构是什么？")["directReply"] == "周报结构 · 先写结论"
+    later = send(chat, 40, "起草周报，用项目顺序来写", "草稿")
+    assert "directReply" not in later and "先写结论" in later["skillSystem"]
+
+
+def test_preference_lookup_uses_current_scope_and_revocation(chat, projection):
+    enable(chat)
+    save(chat, "length", "detailed")
+    save(chat, "length", "short", "conversation", "both")
+    local = next(i for i in manage(chat)["items"] if i["scope"] == "conversation")
+    ask = "我的对话详略偏好是什么？"
+    reply = send(chat, 10, ask, host="nanobot")
+    assert reply["directReply"] == "对话详略 · 简短"
+    assert visible(chat)[-1]["contextUsage"]["memoryFields"] == ["对话详略"]
+    assert "未设置" in send(chat, 20, "本轮不用记忆，" + ask)["directReply"]
+    assert visible(chat)[-1]["contextUsage"]["memorySkipped"]
+    manage(chat, "delete", id=local["id"])
+    assert "对话详略 · 简短" not in str(visible(chat))
+    assert send(chat, 30, ask)["directReply"] == "对话详略 · 详细"
+    enable(chat, reading=False)
+    assert "未设置" in send(chat, 40, ask)["directReply"]
+    enable(chat)
+    assert send(chat, 50, "查看对话详略设置")["directReply"] == "对话详略 · 详细"
+
+
+def test_project_setting_query_never_uses_unconfirmed_or_unlinked_item(chat, projection):
+    enable(chat)
+    pid = manage(chat, "createProject", label="演示")["currentProject"]
+    send(chat, 10, "请记住这个项目采用自然周统计")
+    ask = "我保存的项目统计周期是什么？"
+    assert "未设置" in send(chat, 20, ask)["directReply"]
+    entry = manage(chat)["items"][0]
+    manage(chat, "confirm", id=entry["id"], value="week", days=1, audience="both")
+    assert send(chat, 30, ask)["directReply"] == "项目统计周期 · 自然周"
+    another(chat)
+    assert "未设置" in send(chat, 40, ask)["directReply"]
+    manage(chat, "attach", id=pid)
+    assert "自然周" in send(chat, 50, ask)["directReply"]
+    manage(chat, "detach")
+    assert "自然周" not in str(visible(chat))
+
+
+@pytest.mark.parametrize("stage", ["intake", "open", "delivery"])
+def test_setting_reply_is_pinned_and_revalidated(chat, projection, stage):
+    enable(chat)
+    item = save(chat)
+    prompt = "查看我的对话详略设置"
+    accepted = chat.call("receive", 10, inputHash=sha256(prompt.encode()).hexdigest())
+    assert accepted["mode"] == "shared"
+    if stage == "intake":
+        manage(chat, "delete", id=item["id"])
+        save(chat, "length", "detailed")
+        result = chat.call("open", 10, message=prompt, skillProtocol=1)
+        assert "未设置" in result["directReply"] and "详细" not in str(result)
+        return
+    result = chat.call("open", 10, message=prompt, skillProtocol=1)
+    answer = result["directReply"]
+    assert answer == "对话详略 · 简短"
+    pin = {k: result[k] for k in ("turnId", "snapshotId")}
+    if stage == "delivery":
+        assert chat.call("finish", 10, answer=answer, **pin)["allowed"]
+    manage(chat, "delete", id=item["id"])
+    assert not chat.call("finish", 10, answer=answer, **pin).get("allowed")
+    assert not chat.call("deliver", 10, answerHash=sha256(answer.encode()).hexdigest()).get("allowed")
+    assert not visible(chat)
