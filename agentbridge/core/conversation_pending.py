@@ -205,7 +205,7 @@ def _previous(db, row):
     return previous
 
 
-def _chosen(db, claim, authority):
+def _chosen(db, claim, authority, *, fresh=True):
     selected = selection(claim.message)
     if not selected:
         raise PendingError(_CLARIFY)
@@ -241,7 +241,7 @@ def _chosen(db, claim, authority):
     source = sources[0]
     if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
         raise PendingError(_CHANGED)
-    items = _rows(db, source, fresh=True)
+    items = _rows(db, source, fresh=fresh)
     visible = _visible(source, items)
     if previous:
         if previous["id"] == source["turn"]:
@@ -258,6 +258,57 @@ def _chosen(db, claim, authority):
     if set(numbers) - visible:
         raise PendingError("只能选择这份清单中已显示标题的待办编号。")
     return source, items, numbers
+
+
+def previous_item(service, claim, question):
+    """Recover one existing task by its original, authenticated list ordinal."""
+    from dataclasses import replace
+    from . import conversation_followups as follow
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", question).strip().removesuffix("。")
+    prefix = re.match(r"^(?:请)?(?:帮我)?(?:回到|切回|切换到|回到刚才的?)", text)
+    if not prefix:
+        return None
+    text = text[prefix.end():].strip()
+    if match := re.fullmatch(r"(?:原)?任务(?:编号)? *([A-Fa-f0-9]{8})", text):
+        return follow.Followup("查看", match[1].upper())
+    match = re.fullmatch(
+        r"(?:(?:刚才|之前)的?)?((?:清单 *[A-Fa-f0-9]{8} *的?)?第[一二两三四五六七八九十0-9]+[条项])"
+        r"(?:待办|审批)?(?:[ ,]*(.*))?", text)
+    if not match:
+        if re.search(r"清单|第.+[条项]|任务编号|待办", text):
+            raise PendingError("请指定原清单中的一个序号或原任务编号。")
+        return None
+    query = "查看" + match[1] + "详情"
+    command = (match[2] or "").strip()
+    next_action = follow.parse(command) if command else follow.Followup("查看")
+    if not next_action or next_action.action not in ("查看", "材料", "拟写", "改写") or next_action.code:
+        raise PendingError("请先切回一个事项，再单独发送查看或拟写意见的指令。")
+    row = claim.row
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        authority = _authority(service, db, row["subject"])
+        source, items, numbers = _chosen(db, replace(claim, message=query), authority, fresh=False)
+        if len(numbers) != 1:
+            raise PendingError(_CLARIFY)
+        target = items[numbers[0] - 1]["affair_id"]
+        candidates = []
+        for r in db.execute(
+            """SELECT b.code,b.task_id,p.command FROM conversation_business_tasks b
+               JOIN conversation_pending p ON p.task=b.task_id AND p.subject=b.subject
+               WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND b.kind='single'
+               AND p.authority=? AND p.profile='single'""",
+            (row["subject"], row["conversation"], row["epoch"], authority),
+        ):
+            _, original = actions._load_command(db, row["subject"], r["task_id"], r["command"])
+            if original["sourceTaskId"] == source["task"] and original["affairIds"] == [target]:
+                candidates.append(r["code"])
+    if not candidates:
+        raise PendingError("这项尚未准备核对卡，未发起新办理。请查看原清单。")
+    if len(candidates) != 1:
+        raise PendingError("这项有多笔办理记录，请选择原任务编号。")
+    return replace(next_action, code=candidates[0], family="oa", contextual=False)
 
 
 def _targets(db, claim, authority):

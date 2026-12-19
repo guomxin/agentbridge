@@ -49,7 +49,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const sendError = $("#conversation-error");
   const chat = $("#chat-messages");
   const path = "/api/conversations";
-  const turn = createTurnContext({state, document, $, getScope, api, toast});
+  const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
   const nodes = new Map();
   let inputs = [];
   let saving = false;
@@ -232,7 +232,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";

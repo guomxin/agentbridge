@@ -129,3 +129,21 @@ def test_unknown_web_view_cannot_infer_original_task(editor, lab):
     text, origin = run(lab, queued(lab, "帮我拟一个审批意见", context=None))
     assert not origin and OPINION_SAVED not in text
     assert app.open(sid)["state"]["values"] == {"opinion": ""}
+def test_ordinal_return_finds_original_without_creating_or_editing_other_task(editor, shared_oa, lab):
+    app, a, sid = editor
+    shared_oa("帮我拟一个审批意见")
+    saved = app.open(sid)["state"]
+    _, other = shared_oa("办理第一条")
+    sid_b = current(lab.service, other)[2]
+    before = len(lab.service.tasks.list_tasks(user_subject=OWNER))
+    missing, tid = shared_oa("回到第二条")
+    assert not tid and "未发起新办理" in missing
+    answer, origin = shared_oa("回到刚才第三条，把审批意见改短一点")
+    assert origin == a["task_id"] and answer.startswith(OPINION_SAVED)
+    assert len(app.open(sid)["state"]["values"]["opinion"]) < len(saved["values"]["opinion"])
+    assert app.open(sid_b)["state"]["values"] == {"opinion": ""}
+    assert len(lab.service.tasks.list_tasks(user_subject=OWNER)) == before
+    assert not shared_oa("回到第三条，并授权提交")[1]
+    shared_oa(cases.cases.QUERY)
+    ambiguous, tid = shared_oa("回到第三条")
+    assert not tid and "多份" in ambiguous

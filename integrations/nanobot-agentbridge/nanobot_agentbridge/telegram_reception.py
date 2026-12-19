@@ -135,9 +135,18 @@ async def validate(host,record,key,*,opened=None):
     return body
 
 
-def _intent(msg):
+def _intent(msg, bot=None):
     from agentbridge.core.chat_mirror import public_mirror_text
     text=(msg.get("text") or "").strip()
+    if "reply_to_message" in msg and not text.startswith("/") and public_mirror_text(text, maximum=20000):
+        ref = msg["reply_to_message"]
+        if (isinstance(ref, dict) and type(ref.get("message_id")) is int and 0 < ref["message_id"] < msg["message_id"]
+                and isinstance(ref.get("from"), dict) and ref["from"].get("id") == bot and ref["from"].get("is_bot") is True
+                and isinstance(ref.get("chat"), dict) and ref["chat"].get("type") == "private"
+                and ref["chat"].get("id") == msg["chat"]["id"]
+                and not any(k in ref for k in ("forward_origin", "via_bot", "sender_chat", "business_connection_id"))):
+            return {"kind":"text", "inputHash":hashlib.sha256(text.encode()).hexdigest(),
+                    "replyTo":ref["message_id"]}
     if "reply_to_message" not in msg and public_mirror_text(text, maximum=20000):
         if re.fullmatch(r"/(?:threads|private|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
             return {"kind":"command","command":text}
@@ -160,7 +169,7 @@ def preflight(pilot,msg,chat,message,binding,digest):
     while True:
         try:
             value=pilot.gateway._request('telegram-received-source',{
-                'binding':binding,'messageId':message,'receivedAt':stamp,'conversation':_intent(msg)})
+                'binding':binding,'messageId':message,'receivedAt':stamp,'conversation':_intent(msg,pilot.bot_id)})
             if value.get('accepted') is not True or type(value.get('generationScoped')) is not bool:
                 raise TelegramUnavailable('Original intake acknowledgement unavailable')
             if value['generationScoped']:

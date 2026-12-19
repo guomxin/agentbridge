@@ -148,7 +148,7 @@ class NativeTelegram:
         self.changed.notify_all()
         return result
 
-    def send(self, text):
+    def send(self, text, *, reply_to=None):
         with self.changed:
             self.sequence += 1
             message_id = self.sequence
@@ -163,6 +163,7 @@ class NativeTelegram:
                         "chat": self.chat,
                         "from": {"id": self.chat["id"], "first_name": "Lab", "is_bot": False},
                         "text": text,
+                        **({"reply_to_message":self.replies[reply_to]} if reply_to else {}),
                     },
                 }
             )
@@ -182,6 +183,7 @@ class NativeTelegram:
             replies = responses()
             assert not self.failures and update_id in self.observed and len(replies) == 1
             reply = replies[0]
+            self.last_receipt = reply["message_id"]
             assert reply["reply_to_message"]["message_id"] == message_id
             return reply["text"]
 

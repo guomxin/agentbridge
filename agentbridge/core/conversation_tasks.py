@@ -406,6 +406,8 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
 def original_command(question, *, service, claim, disabled):
     try:
         follow = followups.parse(question)
+        if question.strip().startswith(("回到第", "回到刚才", "切回第", "切回任务", "切回原任务")):
+            return True
         if disabled and follow and follow.contextual:
             if not claim:
                 return False
@@ -455,7 +457,7 @@ def route(
                 still_active,
                 day=target[0],
             )
-        follow = followups.parse(question)
+        follow = pending.previous_item(service, claim, question) or followups.parse(question)
         if follow and (follow.detail or follow.hours and not follow.code or follow.action in ("材料", "拟写", "改写")):
             with service.tasks._connect() as db:
                 db.execute("BEGIN")
@@ -483,6 +485,9 @@ def route(
         request = None if kind else worklog.parse(question, decision.get("profile"), today=today)
         if not kind and not request:
             return {"reply": "请明确要办理的待办序号，或工作日志的日期和 OA 来源。"} if sid else None
+        ctx = claim.row.get("context") or {}
+        if ctx.get("selected") and (not kind or kind == "query"):
+            return {"reply": "新建业务与本次引用不能合并，请先取消引用或退出事项。"}
         expected = "oa-pending" if kind else "oa-work-log"
         _require(not sid or sid == expected)
         profile = kind or request["profile"]

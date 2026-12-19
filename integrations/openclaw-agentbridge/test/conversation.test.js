@@ -326,3 +326,18 @@ test("missing or misrouted Telegram receipts never authorize a second transport"
     assert.deepEqual(turn.sent,[]);
   }
 });
+test("shared native quote passes only a consistent same-chat message number, never quoted content", async () => {
+  for (const [extra, expected] of [
+    [{}, "text"], [{ReplyToIsExternal:true}, "unsupported"], [{ForwardedFrom:"other"}, "unsupported"],
+    [{ReplyToIdFull:"77"}, "unsupported"], [{ReplyToId:"124"}, "unsupported"],
+  ]) {
+    const f = runtimeTelegram();
+    const turn = intake(f.plugin);
+    Object.assign(turn.event.ctx, {ReplyToId:"110", ReplyToBody:"untrusted quote"}, extra);
+    await turn.dispatch();
+    const receipt = f.calls[0].data;
+    assert.equal(receipt.kind, expected);
+    assert.equal(receipt.replyTo, expected === "text" ? 110 : undefined);
+    assert.ok(!JSON.stringify(f.calls).includes("untrusted quote"));
+  }
+});

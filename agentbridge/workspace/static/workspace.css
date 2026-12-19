@@ -3115,3 +3115,8 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 }
 .shared-message-context button { background: transparent; border-color: transparent; }
 .shared-message-context button:hover { text-decoration: underline; }
+.shared-message-context details { flex: 1 1 210px; min-width: 0; }
+.shared-message-context summary { cursor: pointer; padding: 4px; }
+.shared-versions { max-height: 14rem; overflow: auto; }
+.shared-versions > div { display: flex; align-items: center; gap: 6px; padding: 5px; flex-wrap: wrap; }
+.shared-versions span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }

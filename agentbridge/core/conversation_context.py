@@ -121,6 +121,8 @@ def presented(db, subject, routes, body):
 
 
 def completed(db, row, answer):
+    from . import conversation_documents
+    conversation_documents.completed(db, row, answer)
     current = dict(row, answer=answer)
     version = _version(db, current, _link(db, row["id"]))
     db.execute(

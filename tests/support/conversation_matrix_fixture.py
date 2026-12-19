@@ -81,7 +81,7 @@ class Bot:
                     result = True
                 elif method == "sendMessage":
                     assert body["chat_id"] == self.peer
-                    receipt = 4000 + len(self.sent)
+                    receipt = max(4000, max(self.sent,default=0)+1, self.updates[-1]["message"]["message_id"]+1)
                     self.sent[receipt] = body
                     result = {
                         "message_id": receipt,
@@ -117,9 +117,13 @@ class Bot:
         stack.callback(close, self.pilot)
         self.pilot.verify()
 
-    def send(self, message, *, when_working=None):
-        number = 101 + len(self.updates)
-        self.updates.append(update(number, self.peer, number, text=message))
+    def send(self, message, *, when_working=None, reply_to=None):
+        number = max(101 + len(self.updates), max(self.sent,default=0)+1)
+        extra = {}
+        if reply_to is not None:
+            extra["reply_to_message"] = {"message_id": reply_to, "chat":{"type":"private","id":self.peer},
+                    "from":{"id":self.pilot.bot_id,"is_bot":True},"text":self.sent[reply_to]["text"]}
+        self.updates.append(update(number, self.peer, number, text=message, **extra))
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             self.pilot.poll_once()
@@ -131,6 +135,7 @@ class Bot:
                 break
             time.sleep(0.08)
         assert number in self.polled and state and state["state"] == "delivered", state and state["state"]
+        self.last_receipt = state["receipt"]
         reply = self.sent[state["receipt"]]
         assert reply["reply_parameters"]["message_id"] == number and reply["chat_id"] == self.peer
         return reply["text"]

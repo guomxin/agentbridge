@@ -701,3 +701,17 @@ test("a tab freezes its signed view on input, keeps drafts separate per task and
   f.ui.reset();
   assert.equal(f.ui.turn.selection(), undefined);
 });
+test("current document quotes the correct version and sends only the signed reference", async () => {
+  const item = {...active.messages[1], document:{id:"BBBBAAAA",version:2,state:"current"}};
+  const f = await fixture({...active, messages:[item], context:{seen:[[1,"signed"]],viewId:"view"}});
+  f.ui.render();
+  const all = () => descendants(f.$("#chat-messages"));
+  const menu = all().find(e => e.tag === "details");
+  menu.open = true;
+  menu.events.toggle();
+  all().find(e => e.tag === "button" && e.textContent === "引用此版").events.click();
+  assert.deepEqual(f.ui.turn.selection(), {seen:[[1,"signed"]],viewId:"view",reply:1});
+  assert.equal(f.sends.length,0);
+  f.ui.turn.sent();
+  assert.equal(f.ui.turn.selection().reply, undefined);
+});

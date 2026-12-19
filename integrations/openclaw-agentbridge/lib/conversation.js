@@ -17,6 +17,21 @@ const text = value => typeof value === "string" ? value :
   Array.isArray(value) ? value.map(item => item.text || "").join("") : "";
 const routed = key => TG.test(key) || WEB.test(key);
 
+// The native channel supplies the private reply target. Only its numeric id
+// reaches Central, where the exact outbound receipt and pairing are verified.
+function quotedReply(input, event, context, id, raw) {
+  const refs = [input.ReplyToId, input.ReplyToIdFull, event.replyToId, event.replyToIdFull,
+    event.metadata?.replyToId, context.replyToId].filter(value => value != null && value !== "");
+  const target = Number(input.ReplyToId || input.ReplyToIdFull);
+  if (!Number.isSafeInteger(target) || target <= 0 || target >= Number(id) || !refs.length ||
+      refs.some(value => String(value) !== String(target)) || input.ReplyToIsExternal ||
+      input.ReplyToForwardedFrom || input.ExternalReply) return null;
+  const clean = obj => ({...obj,replyToId:null,replyToIdFull:null,replyToBody:null});
+  if (!plainMessage({...clean(event),metadata:clean(event.metadata)},clean(context)) ||
+      !plainDispatch({...input,ReplyToId:null,ReplyToIdFull:null,ReplyToBody:null},id,raw)) return null;
+  return target;
+}
+
 function configured(config, modelId) {
   const provider = config.models?.providers?.[PROVIDER];
   const selected = model => (typeof model === "string" ? model : model?.primary) === PROVIDER + "/" + modelId &&
@@ -178,10 +193,13 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const message = typeof raw === "string" ? raw.trim() : "";
       const stamp = receivedMessage.timestamp ?? input.Timestamp;
       const receivedAt = Number.isSafeInteger(stamp) ? Math.floor(stamp > 1e12 ? stamp/1000 : stamp) : 0;
-      const plain = !event.inboundAudio && !event.images?.length && plainMessage(receivedMessage,source.context) &&
-        plainDispatch(input,id,raw) && receivedMessage.content?.trim() === message && message && message.length <= 20000;
-      const intent = plain && COMMAND.test(message) ? {kind:"command",command:message} :
-        plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message)} : {kind:"unsupported"};
+      const replyTo = quotedReply(input, receivedMessage, source.context, id, raw);
+      const plain = !event.inboundAudio && !event.images?.length && (replyTo ||
+        plainMessage(receivedMessage,source.context) && plainDispatch(input,id,raw)) &&
+        receivedMessage.content?.trim() === message && message && message.length <= 20000;
+      const intent = plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
+        plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
+        {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
       if (runtimeModel) {
         senderForTurn = await telegramReferenceReply.sharedSender(event, context,

@@ -1,5 +1,5 @@
 // Tab-local draft ownership. The server validates the signed projection again.
-export function createTurnContext({state, document, $, getScope, api, toast}) {
+export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage}) {
   const input = $("#chat-form textarea[name='message']");
   const bar = $("#composer-context");
   const drafts = new Map();
@@ -95,12 +95,51 @@ export function createTurnContext({state, document, $, getScope, api, toast}) {
         .catch(() => { if (scope.current() && lastView === view.viewId) lastView = null; });
     }
   }
+  async function documentCommand(text, source) {
+    if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
+    const context = latest()?.context;
+    if (!context || !latest().messages.some(m => m.seq === source.seq && m.text === source.text)) {
+      return toast("原文已变化，请刷新后再选择。", true);
+    }
+    await executeChatMessage(text, undefined, [], undefined, undefined, undefined, undefined, undefined,
+      {...context, reply:ticket(source)});
+  }
+  function versionMenu(message) {
+    const version = message.document;
+    const menu = document.createElement("details");
+    const summary = document.createElement("summary");
+    const labels = {current:"当前", previous:"历史", alternative:"待选择"};
+    summary.textContent = "文稿 " + version.id + " · 第 " + version.version + " 版 · " +
+      labels[version.state] + " · 查看版本";
+    menu.append(summary);
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      const entries = latest().messages.filter(m => m.document?.id === version.id);
+      const list = document.createElement("div");
+      list.className = "shared-versions";
+      for (const item of entries.reverse()) {
+        const row = document.createElement("div");
+        const v = item.document;
+        const label = document.createElement("span");
+        label.textContent = "第 " + v.version + " 版 · " + labels[v.state] + "　" + item.text.slice(0,60);
+        row.append(label, button("引用此版", () => { menu.open=false; reply(item); }));
+        if (v.state !== "current") row.append(button("设为当前", () =>
+          documentCommand("切回文稿 " + v.id + " 第 " + v.version + " 版", item)));
+        list.append(row);
+      }
+      menu.replaceChildren(summary, list);
+    });
+    return menu;
+  }
   function actions(node, message) {
     if (!latest()?.context || message.role !== "assistant") return;
     const group = document.createElement("div");
     group.className = "shared-message-context";
     group.append(button("引用这条", () => reply(message)));
     if (isTask(message)) group.append(button("切回此事项", () => change(message)));
+    if (message.document) group.append(versionMenu(message));
+    else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
+      documentCommand("保留为文稿", message)));
     node.append(group);
   }
   function bind() {

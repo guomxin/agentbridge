@@ -11,7 +11,7 @@ import json
 import time
 from zoneinfo import ZoneInfo
 
-from . import conversations as conv, conversation_tasks, conversation_context
+from . import conversations as conv, conversation_tasks, conversation_context, conversation_documents
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
@@ -27,6 +27,7 @@ GUARD = (
 
 def initialize(db):
     conversation_tasks.initialize(db)
+    conversation_documents.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_preferences(
             conversation TEXT PRIMARY KEY, choice TEXT NOT NULL);
@@ -54,6 +55,7 @@ def set_preference(db, subject, cid, choice):
 
 
 def erase(db, cid):
+    conversation_documents.erase(db, cid)
     conversation_context.erase(db, cid)
     conversation_tasks.erase(db, cid)
     for table in ("conversation_provenance", "conversation_decisions"):
@@ -67,6 +69,8 @@ def permitted(db, service, row, cache=None):
     """A paraphrase remains dependent on all the material the model could read."""
     if cache is None:
         cache = {}
+    if not conversation_documents.valid(db, row):
+        return False
     if service or row["snapshot"]:
         try:
             conversation_tasks.describe(db, service, row, cache)
@@ -144,6 +148,11 @@ def _prepare(db, service, claim, decision):
     tid = row["id"]
     system = reply = proof = None
     payload = {}
+    reference = None
+    if not decision:
+        notice, reference = conversation_documents.plan(db, service, claim)
+        if notice:
+            decision = {"reply":notice}
     if decision.get("reply"):
         if "opinion" in decision:
             # The verified card edit and its private revision receipt must land
@@ -194,11 +203,13 @@ def _prepare(db, service, claim, decision):
         db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
     history = []
     cache = {}
-    if not reply and not decision.get("clearHistory"):
-        for turn in conv.recent(db, row["conversation"], row["epoch"]):
-            if turn["reply_hash"] or not permitted(db, service, turn, cache):
+    if reference is not None or not reply and not decision.get("clearHistory"):
+        inputs = [reference] if reference is not None else conv.recent(db, row["conversation"], row["epoch"])
+        for turn in inputs:
+            if reference is None and (turn["reply_hash"] or not permitted(db, service, turn, cache)):
                 continue
-            history.append(dict(prompt=turn["prompt"], answer=turn["answer"]))
+            if not reply:
+                history.append(dict(prompt=turn["prompt"], answer=turn["answer"]))
             db.execute(
                 """INSERT OR IGNORE INTO conversation_provenance(turn,source)
                            SELECT ?,source FROM conversation_provenance WHERE turn=?""",

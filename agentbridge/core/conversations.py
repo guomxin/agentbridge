@@ -329,18 +329,21 @@ def view(db, subject, routes, *, service=None):
             )
         )
         if valid and cid == status["active"]:
-            from . import conversation_context
+            from . import conversation_context, conversation_documents
             visible = []
             for turn in recent(db, cid, row["epoch"], limit=100, budget=250000):
                 if not decisions.permitted(db, service, turn, cache):
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
+                document = conversation_documents.describe(db, turn)
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
                         dict(
                             role=role,
+                            **({"document":document} if document and idx else {}),
+                            **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"] else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=turn[column],
