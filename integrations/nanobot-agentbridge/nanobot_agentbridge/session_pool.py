@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
+from importlib import import_module
 from pathlib import Path
 import time
 from weakref import WeakValueDictionary
@@ -216,7 +217,9 @@ async def open_host_session(host: Any, request: dict[str, Any], *, lane: str = "
         async with host.private_session(request) as opened:
             yield opened
         return
-    from . import worker
+    # Use the active module, including when a test supplies a scoped worker
+    # after another host route has already imported the package.
+    worker = import_module(".worker", __package__)
 
     pool = getattr(host, "mcp_pool", None)
     original = getattr(worker, "_ORIGINAL_AUTHENTICATED_SESSION", None)
