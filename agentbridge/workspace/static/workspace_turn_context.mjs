@@ -3,6 +3,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const input = $("#chat-form textarea[name='message']");
   const bar = $("#composer-context");
   const drafts = new Map();
+  const skip = $("#skip-memory");
   const history = $("#conversation-history");
   const page = $("#history-page");
   let focus, quote, pinned, lastView, revision, detached = false;
@@ -26,6 +27,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function reset() {
     drafts.clear();
+    skip.checked=false;
+    $("#memory-skip").hidden=true;
     if (history.open) history.close();
     page.replaceChildren();
     detached = false;
@@ -47,7 +50,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       return toast("请先移除本轮助手或附件，再切换事项。", true);
     }
     const from = scopeKey();
-    if (input.value) drafts.set(from, {value:input.value, pinned, quote});
+    if (input.value) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked});
     else drafts.delete(from);
     focus = next;
     detached = exit;
@@ -55,6 +58,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     input.value = saved?.value || "";
     pinned = saved?.pinned;
     quote = saved?.quote;
+    skip.checked=Boolean(saved?.skip);
     render();
     input.focus?.();
   }
@@ -75,6 +79,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     if (revision && revision !== conversation.revision) reset();
     revision = conversation.revision;
+    $("#memory-skip").hidden=!conversation.memoryReading && !skip.checked;
     const view = conversation.context;
     const active = pinned?.focus || pinned?.reply || (!pinned?.detached && pinned?.seen.at(-1)?.[0]);
     const selected = pinned ? conversation.messages.find(m => m.seq === active * 2) : current();
@@ -180,7 +185,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (message.document) group.append(versionMenu(message));
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));
-    const sources = message.contextUsage?.summarySources;
+    const usage=message.contextUsage;
+    if (usage?.memorySkipped || usage?.memoryFields?.length) {
+      const note=document.createElement("span");
+      note.textContent=usage.memorySkipped?"本轮未使用记忆":"已使用 · "+usage.memoryFields.join("、");
+      group.append(note);
+    }
+    const sources = usage?.summarySources;
     if (sources?.length) {
       const details = document.createElement("details");
       const label=document.createElement("summary");
@@ -203,8 +214,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function sent() {
     drafts.delete(scopeKey());
+    skip.checked=false;
     pinned = quote = null;
     render();
   }
-  return {reset, render, actions, bind, sent, previous, selection:() => pinned || snapshot()};
+  function selection() {
+    const context=pinned || snapshot();
+    return context && skip.checked ? {...context,skipMemory:true} : context;
+  }
+  return {reset, render, actions, bind, sent, previous, selection};
 }

@@ -1,6 +1,7 @@
 """Exercise all six real SDK entrances in a loopback-only synthetic environment."""
 
 import json
+import secrets
 import time
 from pathlib import Path
 
@@ -108,6 +109,54 @@ def run(users, bots, models, labels):
         evidence["summaries"].append(label)
         print("Verified summary", label)
 
+    def memory(operation="list", **params):
+        current = view(user)
+        body = {
+            "action": "memory",
+            "operation": operation,
+            "expectedRevision": current["revision"],
+            "conversationId": current["activeId"],
+        }
+        if operation != "list":
+            body.update(memoryRevision=memory()["revision"], requestId=secrets.token_hex(16), data=params)
+        return user.post("/api/conversations", json=body).raise_for_status().json()
+
+    start("项目背景")
+    assert not memory()["reading"]
+    memory("settings", reading=True, writing=True)
+    pid = memory("createProject", label="演示")["currentProject"]
+    assert "待确认建议" in send("pi-telegram", "记住这个项目按自然周统计")
+    item = memory()["items"][0]
+    assert item["state"] == "proposed"
+    memory("confirm", id=item["id"], value="week", days=7, audience="both")
+    start("切换会话")
+    assert send(labels[0], "项目的统计口径 INPUT_A0") == "ANSWER_A0"
+    assert "自然周" not in str(models["pi"].calls[-1])
+    memory("attach", id=pid)
+    evidence["memory"] = []
+    for i, label in enumerate(labels):
+        code = f"H{i}"
+        assert send(label, "项目统计口径 INPUT_" + code) == "ANSWER_" + code
+        actual = json.dumps(models[label.split("-")[0]].calls[-1], ensure_ascii=False)
+        assert actual.count("自然周") == 1 and "记住这个项目" not in actual
+        assert view(user)["messages"][-1]["contextUsage"]["memoryFields"] == ["项目统计周期"]
+        evidence["memory"].append(label)
+        print("Owner opt-in", label)
+    for i, label in enumerate(labels):
+        code = f"P{i}"
+        assert send(label, "本轮不用记忆，项目统计口径 INPUT_" + code) == "ANSWER_" + code
+        actual = json.dumps(models[label.split("-")[0]].calls[-1], ensure_ascii=False)
+        assert "自然周" not in actual and "ANSWER_H" not in actual
+        assert view(user)["messages"][-1]["contextUsage"]["memorySkipped"]
+    memory("settings", reading=False, writing=False)
+    assert "ANSWER_H" not in str(view(user)["messages"])
+    memory("delete", id=item["id"])
+    memory("settings", reading=True, writing=False)
+    assert not memory()["items"]
+    assert send("openclaw-telegram", "项目统计口径 INPUT_Z0") == "ANSWER_Z0"
+    assert "自然周" not in str(models["openclaw"].calls[-1])
+    evidence["deleted"] = True
+    print("Skip, pause, delete OK")
     report = Path("output/context-isolation-lab/conversation-matrix-layers/results.json")
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(evidence, indent=2) + "\n")

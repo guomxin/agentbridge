@@ -236,7 +236,10 @@ def _private(db, row, data, route):
 def capture(db, turn, route, context=None, *, incoming=None):
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
     selection = selected = None
-    options = {}
+    from . import conversation_memory as memory
+    options = {"memory":memory.intake(db,row)}
+    if memory.settings(db,row["subject"])["writing"]:
+        options.update(mayPropose=True,project=memory.project(db,row["subject"],row["conversation"]))
     if incoming is not None:
         seen, selected, selection = _private(db, row, incoming, route)
     elif context is None:
@@ -244,7 +247,7 @@ def capture(db, turn, route, context=None, *, incoming=None):
         # which previous item an implicit business action refers to.
         seen, selection = [], "unavailable_view"
     else:
-        if not isinstance(context, dict) or set(context) - {"seen", "viewId", "focus", "reply", "detached"}:
+        if not isinstance(context, dict) or set(context) - {"seen", "viewId", "focus", "reply", "detached","skipMemory"}:
             conv.changed()
         seen = _validate(
             db, row["subject"], row["conversation"], row["epoch"], row["cursor_revision"], context
@@ -256,6 +259,10 @@ def capture(db, turn, route, context=None, *, incoming=None):
             if type(n) is not int or n not in dict(seen) or (selected and selected != n):
                 conv.changed()
             selection, selected = key, n
+        if "skipMemory" in context:
+            if context["skipMemory"] is not True:
+                conv.changed()
+            options["skipMemory"]=True
         if "detached" in context:
             if context["detached"] is not True or selected:
                 conv.changed()

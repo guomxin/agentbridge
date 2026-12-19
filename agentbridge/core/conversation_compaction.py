@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from . import conversations as conv
+from . import conversation_memory, conversations as conv
 
 POLICY = 1
 # UTF-8 bytes bound the text tokens for approved byte-fallback encoders.
@@ -125,6 +125,7 @@ def index(db, row, answer):
 
 def inherit(db, turn, source, *, exact=False):
     """Preserve the original sources of every excerpt, including second-order restatements."""
+    conversation_memory.inherit(db,turn,source["id"])
     db.execute(
         """INSERT OR IGNORE INTO conversation_provenance(turn,source)
                   SELECT ?,source FROM conversation_provenance WHERE turn=?""",

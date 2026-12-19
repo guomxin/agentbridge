@@ -3,6 +3,7 @@ import { profileLabel } from "./workspace_skills.mjs";
 import { statusLabel } from "./workspace_results.mjs";
 import { hostName } from "./workspace_hosts.mjs";
 
+import { createMemory } from "./workspace_memory.mjs";
 import { createTurnContext } from "./workspace_turn_context.mjs";
 
 export function conversationSelection(conversation, context = conversation?.context) {
@@ -49,6 +50,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const sendError = $("#conversation-error");
   const chat = $("#chat-messages");
   const path = "/api/conversations";
+  const memory = createMemory({document,$,state,api,getScope,refresh});
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
   const nodes = new Map();
   let inputs = [];
@@ -90,6 +92,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function reset() {
+    memory.reset();
     turn.reset();
     if (panel.open) panel.close();
     panel.inert = false;
@@ -115,6 +118,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const member = active?.endpointIds.includes(web?.id);
     open.hidden = !state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web");
     open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
+    memory.sync();
     const heading = $("#chat-title");
     heading.textContent = active?.title || "与智能体协作";
     heading.title = active?.title || "";
@@ -137,6 +141,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function block(message) {
     if (panel.open) panel.close();
     state.conversationBlocked = true;
+    memory.reset();
     turn.reset();
     clearSendError();
     sync();
@@ -401,6 +406,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   function bind() {
     turn.bind();
+    memory.bind();
     open.addEventListener("click", async () => {
       if (state.activeStreams.size) return toast("请等待当前回复完成后再管理会话。", true);
       if (!await refresh()) return;

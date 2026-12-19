@@ -135,6 +135,15 @@
         <footer>已读仅影响通知中心，不会更改 OA 事项状态。</footer>
       </dialog>
 
+      <dialog id="memory-panel" class="context-dialog" aria-labelledby="memory-heading">
+        <header><h2 id="memory-heading">记忆与偏好</h2>
+          <button type="button" class="icon-command" id="memory-close" aria-label="关闭记忆设置" autofocus>×</button>
+        </header>
+        <p id="memory-status" role="status"></p>
+        <div id="memory-content"></div>
+        <section id="memory-confirm" aria-live="polite" hidden></section>
+      </dialog>
+
       <dialog id="conversation-history" class="context-dialog" aria-labelledby="conversation-history-title">
         <header><h2 id="conversation-history-title">共享会话原文</h2>
           <button type="button" class="icon-command" id="history-close" aria-label="关闭原文">×</button>
@@ -172,6 +181,7 @@
           </header>
           <div class="conversation-bar">
             <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>共享会话</button>
+            <button type="button" class="secondary" id="memory-open" aria-haspopup="dialog" aria-controls="memory-panel" hidden>记忆与偏好</button>
             <p id="conversation-notice" role="status" hidden></p>
           </div>
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
@@ -179,6 +189,7 @@
           <p id="conversation-error" role="alert" hidden></p>
           <form id="chat-form" class="composer">
             <div id="composer-drop-zone" class="composer-panel">
+              <label id="memory-skip" hidden><input type="checkbox" id="skip-memory"> 本轮不用记忆</label>
               <div id="composer-context" aria-live="polite" hidden></div>
               <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>
               <div id="composer-attachments" class="composer-attachments" aria-live="polite" hidden></div>

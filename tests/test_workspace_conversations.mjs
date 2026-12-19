@@ -715,3 +715,23 @@ test("current document quotes the correct version and sends only the signed refe
   f.ui.turn.sent();
   assert.equal(f.ui.turn.selection().reply, undefined);
 });
+test("skip memory applies to the pending text once and never mutates the signed view", async () => {
+  const context={seen:[[1,"old"]],viewId:"signed"};
+  const data={...active,memoryReading:true,context,messages:[{...active.messages[1],
+    contextUsage:{memoryFields:["项目统计周期"], summarySources:[2]}}]};
+  const f=await fixture(data);
+  f.ui.render();
+  assert.equal(f.$("#memory-skip").hidden,false);
+  assert.match(f.$("#chat-messages").textContent,/已使用 · 项目统计周期/);
+  assert.match(f.$("#chat-messages").textContent,/序号 1–2/);
+  f.input.value="今天的问题";
+  f.input.events.input();
+  f.$("#skip-memory").checked=true;
+  await f.ui.refresh({switchingHost:true});
+  assert.deepEqual(f.ui.turn.selection(),{...context,skipMemory:true});
+  assert.equal(context.skipMemory,undefined);
+  f.ui.turn.sent();
+  assert.equal(f.ui.turn.selection().skipMemory,undefined);
+  f.ui.reset();
+  assert.equal(f.$("#memory-skip").hidden,true);
+});

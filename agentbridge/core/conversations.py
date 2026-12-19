@@ -294,7 +294,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None):
 def view(db, subject, routes, *, service=None, before=None):
     from . import conversation_decisions as decisions
 
-    cache = {}
+    cache = {"audience":"web"}
     catalog = None
     status = cursor(db, subject)
     context = earlier = None
@@ -365,7 +365,12 @@ def view(db, subject, routes, *, service=None, before=None):
                         )
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible)
+    memory = decisions.memory.settings(db,subject)
+    pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
+              WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
     return dict(
+        **({"memoryReading":True} if memory["reading"] else {}),
+        **({"memoryPending":True} if pending else {}),
         **({"context": context} if context else {}),
         **({"earlier": earlier} if earlier else {}),
         revision=status["revision"],
@@ -423,6 +428,9 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body,dict) and body.get("action")=="memory":
+            from . import conversation_memory
+            return conversation_memory.manage(db,subject,routes,body)
         if isinstance(body, dict) and body.get("action") == "history":
             status = cursor(db, subject)
             before = body.get("before")

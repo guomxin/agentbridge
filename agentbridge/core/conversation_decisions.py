@@ -12,7 +12,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from . import conversations as conv, conversation_tasks, conversation_context, conversation_documents
-from . import conversation_compaction as compaction
+from . import conversation_compaction as compaction, conversation_memory as memory
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
@@ -30,6 +30,7 @@ def initialize(db):
     conversation_tasks.initialize(db)
     conversation_documents.initialize(db)
     compaction.initialize(db)
+    memory.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_preferences(
             conversation TEXT PRIMARY KEY, choice TEXT NOT NULL);
@@ -57,6 +58,7 @@ def set_preference(db, subject, cid, choice):
 
 
 def erase(db, cid):
+    memory.erase(db,cid)
     compaction.erase(db, cid)
     conversation_documents.erase(db, cid)
     conversation_context.erase(db, cid)
@@ -72,7 +74,8 @@ def permitted(db, service, row, cache=None):
     """A paraphrase remains dependent on all the material the model could read."""
     if cache is None:
         cache = {}
-    if not conversation_documents.valid(db, row) or not compaction.valid(db, row, cache):
+    if (not memory.valid(db,row,cache) or not conversation_documents.valid(db, row)
+            or not compaction.valid(db, row, cache)):
         return False
     if service or row["snapshot"]:
         try:
@@ -123,8 +126,11 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
         "UPDATE conversation_turns SET state='running',run=?,prompt=? WHERE id=?", (run, message, row["id"])
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
+    context = conversation_context.at_head(db, row)
+    if memory.SKIP.search(message):
+        context["options"]["skipMemory"] = True
     return Claim(
-        dict(row, context=conversation_context.at_head(db, row), input_budget=input_budget,context_protocol=context_protocol),
+        dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -190,11 +196,16 @@ def _prepare(db, service, claim, decision):
         ):
             raise ValueError("Inconsistent skill binding")
     history = []
-    cache = {}
+    cache = memory.scope(row)
     has_skill = bool(system)
     if not reply:
+        extra, items = ("", []) if decision or reference is not None else memory.projection(db,claim,cache)
         batch = compaction.assemble(db, service, claim, decision, reference,
-                                    payload.get("skillSystem", ""), permitted, cache)
+                                    payload.get("skillSystem", ""), permitted, cache,extra=extra)
+        if batch is None and items:
+            items = []
+            batch = compaction.assemble(db, service, claim, decision, reference,
+                                         payload.get("skillSystem",""),permitted,cache)
         if batch is None:
             # No generative call, clipped quotation or half-created version.
             db.execute("DELETE FROM conversation_documents WHERE turn=? AND state='pending'",(tid,))
@@ -204,6 +215,11 @@ def _prepare(db, service, claim, decision):
             decision,proof,system,has_skill = {"reply":payload["directReply"]},None,None,False
         else:
             history = batch.history
+            if items:
+                memory.record(db,tid,items)
+                batch.usage["memoryFields"]=[memory.FIELDS[m["field"]][0] for m in items]
+            if cache.get("skipMemory"):
+                batch.usage["memorySkipped"]=True
             if row.get("context_protocol"):
                 payload["inputBytes"] = batch.usage["inputBytes"]
             if batch.system:
@@ -254,6 +270,13 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim):
                     return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。"})
             return STOP
+        if not claim.choice:
+            with store_transaction(store) as db:
+                if not _live(db,claim):
+                    return STOP
+                notice=memory.command(db,claim)
+                if notice:
+                    return _prepare(db,service,claim,{"reply":notice})
         selection = skills.resolve(
             service,
             row["subject"],

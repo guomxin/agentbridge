@@ -9,6 +9,7 @@ import secrets
 import unicodedata
 
 from . import conversation_context as intake
+from . import conversation_memory as memory
 from . import conversations as conv
 
 _CREATE = re.compile(r"(?:起草|拟一份|拟写|草拟|写一[份封篇段]|生成一份|写个)(?!审批意见)")
@@ -57,7 +58,7 @@ def _text(db, service, row, ticket):
     from .conversation_decisions import permitted
 
     turn = intake.source(db, row, ticket)
-    if not turn or turn["task_id"] or not permitted(db, service, turn):
+    if not turn or turn["task_id"] or not permitted(db, service, turn, memory.scope(row)):
         return None
     if (
         not describe(db, turn)
@@ -81,6 +82,7 @@ def _versions(db, service, row, doc=None):
     from .conversation_decisions import permitted
 
     visible = []
+    cache = memory.scope(row)
     for r in db.execute(
         """SELECT t.*,v.document,v.ordinal,v.digest,v.state AS version_state,v.parent
         FROM conversation_documents v JOIN conversation_turns t ON t.id=v.turn
@@ -89,7 +91,7 @@ def _versions(db, service, row, doc=None):
         ORDER BY t.ticket DESC LIMIT 200""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], doc, doc),
     ):
-        if _digest(r) == r["digest"] and permitted(db, service, r):
+        if _digest(r) == r["digest"] and permitted(db, service, r,cache):
             visible.append(r)
     return visible
 
