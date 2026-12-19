@@ -6,12 +6,13 @@ from dataclasses import replace
 
 from . import conversation_followups as followups
 from . import conversation_worklog as worklog
+from . import skill_continuity
 from .business_skills import skill_bundle, validate_binding
 from .endpoint_instances import instance_key
 from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
-PROFILES = {"oa-pending": {"single", "batch"}, "oa-work-log": {"preview", "fill"}}
+PROFILES = skill_continuity.WRITE_PROFILES
 _STATUS = {
     "active": "处理中",
     "running": "处理中",
@@ -72,16 +73,15 @@ def _require(ok):
 
 
 def _binding(service, db, subject, tid, kind):
-    from .conversation_skills import _same_snapshot
-
     binding = service.skills.for_task(subject, tid, connection=db)
     if kind == "query":
         _require(binding is None)
         return None
     _require(binding and binding["profile"] == kind)
     sid = binding["skill_id"]
-    digest = binding["snapshot"]["content_hash"]
-    _require(reviewed(service, sid, kind, digest) and _same_snapshot(binding, digest))
+    current = service.skills.current(sid,db)
+    _require(reviewed(service, sid, kind, current["content_hash"]))
+    _require(skill_continuity.compatible(service.skills,db,binding,"resume"))
     validate_binding(service, subject, binding)
     return binding
 

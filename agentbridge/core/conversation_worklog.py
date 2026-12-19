@@ -220,16 +220,19 @@ def _authority(service, subject, task, token, lease_version, proposal):
 
 
 def _binding(service, subject, task_id):
-    from .conversation_skills import _same_snapshot
+    from . import skill_continuity
 
-    current = service.skills.for_task(subject, task_id)
-    _require(current and current["skill_id"] == "oa-work-log" and current["profile"] in {"preview", "fill"})
-    reviewed = service.skills.registry.get("oa-work-log")
-    _require(
-        reviewed["manifest"]["executionMode"] == "durable_plan"
-        and _same_snapshot(current, reviewed["content_hash"])
-    )
-    service.validate_skill_task(subject, task_id)
+    with service.skills._connect() as db:
+        db.execute("BEGIN")
+        current = service.skills.for_task(subject, task_id, db)
+        _require(current and current["skill_id"] == "oa-work-log" and current["profile"] in {"preview", "fill"})
+        reviewed = service.skills.registry.get("oa-work-log")
+        _require(
+            reviewed["manifest"]["executionMode"] == "durable_plan"
+            and reviewed==service.skills.current("oa-work-log",db)
+            and skill_continuity.compatible(service.skills,db,current,"resume")
+        )
+        service.validate_skill_task(subject, task_id, connection=db)
     return current
 
 

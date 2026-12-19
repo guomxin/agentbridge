@@ -880,7 +880,37 @@ initialize();
 
 
 async function renderSkillReviews() {
-  await renderSkillReviewList({content,api,openReview:openSkillReview,onError:e=>{if(e.name!=='AbortError')toast(e.message,true);}});
+  await renderSkillReviewList({content,api,openReview:openSkillReview,
+    openCompatibility:state.account.role==="admin"?openCompatibilityReview:null,onError:e=>{if(e.name!=='AbortError')toast(e.message,true);}});
+}
+async function openCompatibilityReview() {
+  const result = await beginModalRead()("/api/skill-compatibility");
+  const rows = [...result.pending, ...result.active];
+  const review = (item,index) => {
+    const purpose = item.purpose === "resume" ? "原任务使用原版续办" : "仅查看旧结果";
+    const title = (item.review?"撤销":"批准")+" · "+item.skill+" · "+item.profile+" · "+
+       item.from.version+" → "+item.to.version+" · "+purpose;
+    const details = {原版:item.from,现版:item.to,合同:item.contract};
+    return '<article><label class="check"><input type="radio" name="edge" value="'+index+'" required>'+
+      escapeHtml(title)+'</label><details><summary>核对原包、现包、资源及执行合同</summary>'+
+      '<pre class="skill-review-text">'+escapeHtml(JSON.stringify(details,null,2))+'</pre></details></article>';
+  };
+  openModal({title:"旧版接续审查",submit:rows.length?"提交所选决定":"关闭",
+    body:'<p>仅列出已有绑定且执行范围一致的版本组合。批准只在指定方向生效，原权限和材料仍需逐次核验。回滚后请单独审查。</p>'+
+      (rows.length ? rows.map(review).join("")+
+      '<label class="check"><input type="checkbox" name="checked" required>已对照两份已发布技能、资源摘要和评测记录，确认本次决定与使用范围</label>'+
+      reasonField("审查依据或撤销原因") : "<p>当前没有可审查或已生效的旧版接续。</p>"),
+    action:async form=>{
+      if(rows.length) {
+        const item=rows[Number(form.get("edge"))];
+        if(!item || form.get("checked")!=="on" || !form.has("edge")) throw new Error("请核对版本和范围");
+        const choice=item.review ? {decision:"withdraw",review:item.review} :
+          {decision:"approve",skill:item.skill,previous:item.from.version,profile:item.profile,fingerprint:item.fingerprint,checked:true};
+        await api("/api/skill-compatibility",{method:"POST",body:JSON.stringify({...choice,reason:form.get("reason")})});
+      }
+      closeModal();
+      await loadView("skillReviews");
+    }});
 }
 async function openSkillReview(id) {
   const read = beginModalRead();

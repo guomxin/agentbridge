@@ -88,10 +88,8 @@ def permitted(service, db, subject, task_id):
             actions._require_grants(service, subject, command["selectedItems"])
             actions._reviewed_current_skill(service, subject, source["profile"], db)
             binding = actions._binding(service, subject, task_id, command, db)
-            return (
-                binding["profile"] == source["profile"]
-                and command["skillHash"] == actions.REVIEWED_SKILL_HASH
-            )
+            return (binding["profile"] == source["profile"]
+                    and command["skillHash"] == binding["snapshot"]["content_hash"])
         return True
     except (ValueError, KeyError, TypeError, PermissionError):
         return False

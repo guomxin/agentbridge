@@ -18,7 +18,7 @@ export function renderSkillUsage(usage) {
     table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','部分 / 空页','选读文件','等待 / 成功 / 失败 / 其他','平均任务时长'], rows);
 }
 
-export async function renderSkillReviewList({content, api, openReview, onError}) {
+export async function renderSkillReviewList({content, api, openReview, onError, openCompatibility}) {
   const labels={submitted:'待审批',published:'已发布',changes_requested:'需修改',rejected:'已拒绝',withdrawn:'已撤回'};
   const tones={submitted:'info',published:'ok',changes_requested:'warn',rejected:'bad',withdrawn:'neutral'};
   let state='pending', cursor=null, items=[], loading=false;
@@ -26,9 +26,11 @@ export async function renderSkillReviewList({content, api, openReview, onError})
     <div class="segmented" role="group" aria-label="发布申请范围">
       <button id="review-pending" type="button">待审批</button><button id="review-history" type="button">历史申请</button>
     </div>
+    ${openCompatibility?'<button id="review-compatibility" class="button secondary" type="button">旧版接续审查</button>':""}
     <div id="review-rows"></div>
     <div class="review-footer"><p id="review-list-status" role="status"></p><button id="review-more" type="button" class="button secondary small" hidden>加载更多申请</button></div>
     <div id="review-metrics"></div>`;
+  if(openCompatibility) content.querySelector("#review-compatibility").onclick=()=>openCompatibility().catch(onError);
   // A canceled read can finish after navigation replaced content. Keep this
   // list's nodes so cleanup cannot touch a new view or mask AbortError.
   const nodes=new Map(['pending','history','more','rows','list-status','metrics']

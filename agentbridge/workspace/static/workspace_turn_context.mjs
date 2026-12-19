@@ -191,6 +191,11 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       note.textContent=usage.memorySkipped?"本轮未使用记忆":"已使用 · "+usage.memoryFields.join("、");
       group.append(note);
     }
+    if (usage?.rewriteSource || usage?.newLogRead) {
+      const note=document.createElement("span");
+      note.textContent=usage.newLogRead?"已按新日期重新查询":"仅改写第 "+usage.rewriteSource+" 条总结，未重新查询";
+      group.append(note);
+    }
     const sources = usage?.summarySources;
     if (sources?.length) {
       const details = document.createElement("details");

@@ -12,6 +12,7 @@ from agentbridge.database.independent import DatabaseRejected
 from agentbridge.workspace.skill_choice import normalize_choice
 
 from . import conversation_tasks, skill_selection, skill_turn
+from . import skill_continuity, conversation_log_followups as log_followups
 from .business_skills import (
     SkillRejected,
     skill_bundle,
@@ -224,11 +225,8 @@ def revalidate(service, subject, proof, *, db):
         binding = service.skills.binding(subject, proof["binding_id"], connection=db)
         if binding["version"] != proof["version"] or binding["profile"] != proof["profile"]:
             return False
-        current = service.skills.current(binding["skill_id"], connection=db)
-        if (
-            not _same_snapshot(binding, proof["content_hash"])
-            or current["content_hash"] != proof["content_hash"]
-        ):
+        if (binding["snapshot"]["content_hash"]!=proof["content_hash"] or
+                not skill_continuity.compatible(service.skills,db,binding,"history")):
             return False
         if binding["settings"]["source_id"] != proof["source_id"]:
             return False
@@ -314,7 +312,10 @@ def resolve(
         auto_disabled = (
             decision["status"] == "ordinary" and not choice and preference and preference.get("disabled")
         )
-        if claim and (original or not auto_disabled):
+        follow = None if auto_disabled else log_followups.resolve(service,claim,question,decision,catalog,today)
+        if follow and "restatement" in follow:
+            return follow
+        if not follow and claim and (original or not auto_disabled):
             routed = conversation_tasks.route(
                 service,
                 subject,
@@ -329,11 +330,11 @@ def resolve(
             )
             if routed is not None:
                 return routed
-        if decision["status"] == "ordinary" and preference:
+        if not follow and decision["status"] == "ordinary" and preference:
             decision = _decision(catalog, message, choice, preference)
             if decision["status"] == "disabled":
                 return {}
-        selected = _pick(catalog, methods, decision, message, today)
+        selected = follow["selected"] if follow else _pick(catalog, methods, decision, message, today)
         if not selected:
             return {}
         item, profile, scope, optional = selected
@@ -375,11 +376,15 @@ def resolve(
         def authorize():
             with service.skills._connect() as db:
                 valid = revalidate(service, subject, proof, db=db)
+                if follow:
+                    log_followups.check(db,service,claim,follow["prior"])
             return valid and _authorized(service, subject, token, host) and still_active()
 
         _require(public_mirror_text(instructions, maximum=48000))
         if scope:
             proof["source_revision"] = source_revision(service.home, subject, source)
+            if claim and item["id"]=="log-review":
+                proof["owner_anchor"]=follow["anchor"] if follow else log_followups.identify(claim,scope)
             evidence = read_logs(service, subject, binding, scope, authorize)
             instructions += (
                 "\n中央已在本轮完成只读查询 database.logs.query。只依据以下已核验范围和完整日志作答。"
@@ -404,6 +409,7 @@ def resolve(
             "instructions": instructions,
             "proof": proof,
             "clearHistory": bool(scope),
+            **({"logPrior":follow["prior"]} if follow else {}),
         }
     except SkillRejected as exc:
         return {

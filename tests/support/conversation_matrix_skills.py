@@ -4,6 +4,9 @@ Run via tests/support/conversation_matrix.sh --six --skills on macOS.
 """
 
 import json
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
@@ -181,9 +184,12 @@ class SkillSuite:
         previous = view(user)["messages"]
         calls, reads, loads = self.counters(models)
         print(case, endpoint)
+        # Cross-bot ordering needs a completed second before a relative edit.
+        if prompt == FOLLOW and channel == "telegram":
+            time.sleep(1.02 - time.time() % 1)
         original, reply = dispatch(user, bots, endpoint, prompt, choice, replay=replay)
         after_calls, after_reads, after_loads = self.counters(models)
-        assert after_calls == {key: n + int(key == host) for key, n in calls.items()}
+        assert after_calls == {key: n + int(key == host) for key, n in calls.items()}, (case,endpoint,reply[:100])
         assert not any(model.failures for model in models.values())
         assert after_reads == reads + int(sid in LOG_SKILLS)
         assert after_loads == loads + int(bool(sid))
@@ -194,7 +200,9 @@ class SkillSuite:
         assert all(word not in wire for word in ("FILE_SENTINEL_", "次日才开始回归", "雨桐采购"))
         messages = body["messages"]
         assert messages[0]["role"] == "system"
-        history = [] if sid in LOG_SKILLS else previous[-40:]
+        if case in ("follow","before-revoke-follow"):
+            assert "只改写上一条已公开的日志总结" in content(messages[0])
+        history = [] if sid in LOG_SKILLS else previous[-2:] if case == "follow" else previous[-40:]
         expected = [(row["role"], row["text"]) for row in history] + [("user", original)]
         assert [(row["role"], content(row)) for row in messages[1:]] == expected
         system = content(messages[0])
@@ -334,6 +342,43 @@ class SkillSuite:
         assert before == self.counters(models)
         print("Data grant and skill assignment revocation checks passed")
 
+    def log_continuations(self, user, bots, models):
+        receipts = []
+        for i, start in enumerate(ENDPOINTS):
+            _, answer = dispatch(user, bots, start, SUMMARY, self.selection(LOG))
+            assert "暮云接口" in answer
+            source = view(user)["messages"][-1]
+            second, third = ENDPOINTS[(i + 1) % 6], ENDPOINTS[(i + 2) % 6]
+            queries = len(self.observer.queries)
+            if second.endswith("telegram"):
+                time.sleep(1.02 - time.time() % 1)
+            _, rewrite = dispatch(user, bots, second, "把上面的总结改成三点")
+            assert rewrite and len(self.observer.queries) == queries
+            actual = models[second.split("-")[0]].calls[-1]["messages"]
+            assert len(actual) == 4 and content(actual[-2]) == answer
+            # The synthetic public summary quotes both records verbatim.
+            # Require exactly that answer; no copy of the raw query envelope.
+            assert not any(r["content"] in str(actual[:2]+actual[3:]) for r in RECORDS)
+            assert "database.logs.query" not in content(actual[0]) and "evidence" not in content(actual[0])
+            assert content(actual[-1])=="把上面的总结改成三点"
+            assert view(user)["messages"][-1]["contextUsage"]["rewriteSource"] == source["seq"]
+            if third.endswith("telegram"):
+                time.sleep(1.02 - time.time() % 1)
+            _, daily = dispatch(user, bots, third, "换成昨天的日志")
+            assert daily and len(self.observer.queries) == queries + 1
+            updated = view(user)["messages"][-1]
+            date = datetime.fromisoformat(updated["createdAt"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
+            query = self.observer.queries[-1]["arguments"]
+            assert query["user_id"] == 17 and query["start_date"] == (date - timedelta(days=1)).isoformat()
+            assert query["end_date_exclusive"] == date.isoformat()
+            assert updated["contextUsage"]["newLogRead"] and updated["skill"]["source_id"] == SOURCE
+            actual = models[third.split("-")[0]].calls[-1]["messages"]
+            assert len(actual) == 2 and "暮云接口" not in content(actual[0])
+            assert content(actual[-1]) == "换成昨天的日志"
+            receipts.append({"routes": [start, second, third], "rewriteQueries": 0, "changedDateQueries": 1})
+            print("Verified log scope", start, second, third)
+        return receipts
+
     def run(self, users, bots, models, labels):
         user = users["a"]
         initial = view(user)
@@ -365,6 +410,8 @@ class SkillSuite:
         self.check_commands(user, bots, models)
         create("会话助手偏好")
         self.check_preference(user, bots, models)
+        create("只改写与换日期")
+        followups = self.log_continuations(user, bots, models)
         create("来源及助手撤权")
         self.revoke_and_check(user, bots, models)
         assert not self.service.denied_business_attempts
@@ -382,6 +429,7 @@ class SkillSuite:
             "endpoints": list(ENDPOINTS),
             "cases": [case[0] for case in cases],
             "turns": self.records,
+            "logContinuations": followups,
             "logQueries": len(self.observer.queries),
             "skillLoads": len(self.service.skills.load_history(self.owner, limit=100)),
             "catalogAndVersionChecks": True,

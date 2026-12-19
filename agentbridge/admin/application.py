@@ -629,6 +629,17 @@ class AdminControlPlane:
              "default_status": item["manifest"].get("status", "trial")}
             for sid, item in self.service.skills.all_items().items()]}
 
+    def skill_compatibility(self, *, actor, request_ip=None, body=None):
+        from agentbridge.core import skill_continuity
+        _require_admin(actor)
+        if body is None:
+            return skill_continuity.overview(self.service.skills)
+        return skill_continuity.decide(self.service.skills,actor,body,
+            lambda connection, result: self.audit.append(
+                actor=actor, action="skills.compatibility."+body["decision"], target_type="skill_review",
+                target_id=result["review"], request_ip=request_ip, reason=body["reason"],
+                before={},after=result,result="succeeded",connection=connection))
+
     def decide_skill(self, *, actor, request_ip, body):
         _require_admin(actor)
         if set(body) - {"request_id", "decision", "reason", "reviewed_tests", "manual_quality_reason", "problem_resolutions"}:

@@ -1061,7 +1061,7 @@ def execute_preparation(service, subject, task_id, command_key, *, runtime_conte
         _record_queue_wait(service, subject, task_id, command, context, _now())
         try:
             with service.tasks._connect() as connection:
-                _binding(service, subject, task_id, command, connection)
+                pinned = _binding(service, subject, task_id, command, connection)
                 _require_grants(service, subject, command["selectedItems"])
                 existing = _existing_operation(service, subject, task_id, command)
                 if existing is None:
@@ -1078,9 +1078,11 @@ def execute_preparation(service, subject, task_id, command_key, *, runtime_conte
                         _fail("BATCH_REMAINING_SELECTION_INVALID", "原批次剩余范围已变化，未创建新的办理。")
                     if _hash(pending) != command["sourceHash"] or _select(service, pending, command["affairIds"]) != command["selectedItems"]:
                         _fail("ACTION_SOURCE_CHANGED", "原查询目标与冻结记录不一致，请重新查询。")
-                    binding = _reviewed_current_skill(service, subject,
+                    _reviewed_current_skill(service, subject,
                         "single" if len(command["selectedItems"]) == 1 else "batch", connection)
-                    if binding["content_hash"] != command["skillHash"] or service.registry.get(command["capabilityName"]).version != command["capabilityVersion"]:
+                    from . import skill_continuity
+                    if (not skill_continuity.compatible(service.skills,connection,pinned,"resume")
+                            or service.registry.get(command["capabilityName"]).version != command["capabilityVersion"]):
                         _fail("ACTION_SKILL_CHANGED", "办理说明或操作版本已更新，请重新查询后办理。")
             if existing is not None:
                 response = {**operation_response(existing), "reused": True}

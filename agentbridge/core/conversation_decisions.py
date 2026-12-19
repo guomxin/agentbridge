@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from . import conversations as conv, conversation_tasks, conversation_context, conversation_documents
 from . import conversation_compaction as compaction, conversation_memory as memory
+from . import conversation_log_followups as log_followups
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
@@ -162,6 +163,10 @@ def _prepare(db, service, claim, decision):
         notice, reference = conversation_documents.plan(db, service, claim)
         if notice:
             decision = {"reply":notice}
+    if "logPrior" in decision:
+        prior=log_followups.check(db,service,claim,decision["logPrior"])
+        conversation_documents._point(db,row,prior,"log-date")
+        compaction.inherit(db,tid,prior,exact=True)
     if decision.get("reply"):
         if "opinion" in decision:
             # The verified card edit and its private revision receipt must land
@@ -176,6 +181,10 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Unsafe reply")
         payload["directReply"] = reply
         reply = digest(reply)
+    elif decision.get("restatement"):
+        reference=log_followups.check(db,service,claim,decision["restatement"])
+        conversation_documents._point(db,row,reference,"log-summary")
+        payload["skillSystem"]=compaction.GUARD+log_followups.REWRITE_GUARD
     elif decision:
         instructions = decision["instructions"]
         if (
@@ -215,6 +224,10 @@ def _prepare(db, service, claim, decision):
             decision,proof,system,has_skill = {"reply":payload["directReply"]},None,None,False
         else:
             history = batch.history
+            if decision.get("restatement"):
+                batch.usage["rewriteSource"]=reference["ticket"]*2
+            if decision.get("logPrior"):
+                batch.usage["newLogRead"]=True
             if items:
                 memory.record(db,tid,items)
                 batch.usage["memoryFields"]=[memory.FIELDS[m["field"]][0] for m in items]

@@ -668,6 +668,11 @@ class CentralCapabilityService:
         ).fetchall()
         for row in rows:
             self.validate_skill_task(user_subject, row[0], connection=connection)
+            from . import skill_continuity
+            binding = self.skills.for_task(user_subject,row[0],connection)
+            if (binding and binding["skill_id"] in skill_continuity.WRITE_PROFILES
+                    and not skill_continuity.compatible(self.skills,connection,binding,"resume")):
+                raise SkillRejected("SKILL_REVIEW_CHANGED","原技能的兼容审查已失效，无法继续。")
         from agentbridge.core.business_drafts import BusinessDraftService
         BusinessDraftService(self).guard_consumption(connection, authorization_id, user_subject)
 

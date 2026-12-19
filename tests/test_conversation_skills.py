@@ -34,6 +34,7 @@ def lab(tmp_path):
     service.host_contract.negotiate(user_subject=OWNER, token_id=token, profile=profile)
     with scenario(service, OWNER) as lab:
         lab.select({})
+        lab.host,lab.token = host,token
         lab.ask = lambda question, choice=None, **extra: resolve(
             service, OWNER, token, host, question, choice, turn_id="turn", today=date(2026, 8, 31), **extra
         )

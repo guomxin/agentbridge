@@ -184,6 +184,8 @@ class SkillStore:
                 CREATE TABLE IF NOT EXISTS skill_task_bindings (
                     task_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, user_subject TEXT NOT NULL);
             """)
+            from . import skill_continuity
+            skill_continuity.initialize(db)
             for sid, item in self.registry.items.items():
                 version = item["manifest"]["version"]
                 old = db.execute("SELECT content_hash FROM skill_versions WHERE skill_id=? AND version=?", (sid, version)).fetchone()
@@ -324,7 +326,13 @@ class SkillStore:
             db.execute("INSERT INTO skill_config VALUES (?,?,?) ON CONFLICT(owner) DO UPDATE SET value_json=excluded.value_json, revision=excluded.revision", (owner, _json(normalized), after["revision"]))
             bindings = db.execute("SELECT * FROM skill_bindings WHERE revoked=0" + (" AND user_subject=?" if owner.startswith("user:") else ""), (owner[5:],) if owner.startswith("user:") else ()).fetchall()
             for binding in bindings:
-                if (owner == "global" and normalized.get(binding["skill_id"]) == "disabled") or (owner.startswith("user:") and binding["profile"] not in normalized.get(binding["skill_id"], {}).get("profiles", [])):
+                if (owner == "global" and normalized.get(binding["skill_id"]) == "disabled") or (
+                    owner.startswith("user:") and (
+                        binding["profile"] not in normalized.get(binding["skill_id"], {}).get("profiles", [])
+                        or before["value"].get(binding["skill_id"],{}).get("source_id","")
+                        != normalized.get(binding["skill_id"],{}).get("source_id","")
+                    )
+                ):
                     db.execute("UPDATE skill_bindings SET revoked=1 WHERE binding_id=?", (binding["binding_id"],))
             db.execute("INSERT INTO skill_events VALUES (?,?,?,?,?,?,?)", (str(uuid4()), owner, actor, reason.strip(), _json(before), _json(after), datetime.now(timezone.utc).isoformat()))
             if audit_callback:
