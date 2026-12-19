@@ -59,7 +59,7 @@ function pinnedDefault(config, pinned) {
     (config.agents?.list || []).every(agent => !agent.model || selected(agent.model));
 }
 
-export function registerConversations(api, {modelId, runtimeModel, router, sharedState}) {
+export function registerConversations(api, {modelId, runtimeModel, router, sharedState, telegramReferenceReply}) {
   if (!modelId && !runtimeModel) return null;
   const ready = () => runtimeModel ? !modelId &&
     pinnedDefault(api.runtime?.config?.current?.() || api.config, runtimeModel) : configured(api.config,modelId);
@@ -128,12 +128,25 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     const index = JSON.stringify([key,id]);
     const source = received.get(index);
     received.delete(index);
-    const dispatch = text => {
+    let senderForTurn;
+    const dispatch = async text => {
       let sent = false;
+      const route = routes.get(key);
       try {
-        sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
-          context.dispatcher.sendFinalReply({text,replyToId:id});
+        if (runtimeModel) {
+          sent = await senderForTurn?.(text, () => routes.get(key) === route &&
+            (route.mode === "stop" || active(route)));
+        } else {
+          sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
+            context.dispatcher.sendFinalReply({text,replyToId:id});
+        }
       } catch { /* A send with an unknown outcome must never be replayed. */ }
+      if (runtimeModel) {
+        if (sent) api.logger.info?.("AgentBridge shared Telegram delivery confirmed");
+        else api.logger.warn("AgentBridge shared Telegram delivery unconfirmed");
+      }
+      context.recordProcessed?.("completed", {reason:"agentbridge-shared"});
+      context.markIdle?.("message_completed");
       return {handled:true, queuedFinal:Boolean(sent),counts:{tool:0,block:0,final:sent ? 1 : 0}};
     };
     const reply = reason => {
@@ -165,6 +178,10 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const intent = plain && COMMAND.test(message) ? {kind:"command",command:message} :
         plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message)} : {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
+      if (runtimeModel) {
+        senderForTurn = await telegramReferenceReply.sharedSender(event, context,
+          {sessionKey:key,sourceId:id,routeRef,endpointKey});
+      }
       const decision = await conversationCall(identity.client,"receive",{...scope,receivedAt,...intent});
       if (decision?.mode === "legacy" && intent.kind !== "command") {
         // Native Telegram can rebuild a cross-session chat window from its

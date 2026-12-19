@@ -175,7 +175,8 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       })
     : null;
   coordinator.hostRuntimeReporter = hostRuntimeReporter;
-  const conversations = registerConversations(api, {modelId:config.conversationModel, runtimeModel:config.conversationRuntimeModel, router:identityRouter, sharedState});
+  const conversations = registerConversations(api, {modelId:config.conversationModel,
+    runtimeModel:config.conversationRuntimeModel, router:identityRouter, sharedState, telegramReferenceReply});
 
   function toolTimingContext(event = {}, context = {}, requireObservedCall = false) {
     const value = {};

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { TelegramReferenceReply } from "../lib/telegram-reference-reply.js";
 import { registerConversations } from "../lib/conversation.js";
 import { OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "../lib/host-contract.js";
 import { openConversation, digest, UNAVAILABLE } from "../lib/conversation-turn.js";
@@ -48,14 +49,32 @@ function fixture(options = {}) {
     api.registerProvider = assert.fail;
     delete api.config.plugins.slots.contextEngine;
   }
-  const plugin = registerConversations(api,{router, modelId:runtimeModel ? undefined : "test", runtimeModel, sharedState:state});
+  const native = [], entry = {sessionId:"original"};
+  const reference = {identity:router.resolvePinnedSession, fingerprint:()=>"original"};
+  const coordinator = {
+    sessionRoutes:new Map([[TG,{channel:"telegram",to:"501",accountId:"default"}]]),
+    withNativeDirectDelivery:async (_,send)=>send(),
+  };
+  const telegramReferenceReply = new TelegramReferenceReply({api,router,coordinator,reference,
+    sharedState:state,store:null,loadSessionSdk:async()=>({
+      resolveStorePath:()=>"store",getSessionEntry:()=>entry,resolveSendPolicy:()=>entry.policy || "allow",
+    })});
+  if (runtimeModel) api.runtime.channel = {outbound:{loadAdapter:async()=>{
+    options.beforeSend?.(entry);
+    return {async sendPayload(payload) {
+      native.push(payload);
+      if (options.send) return options.send(payload);
+      return {messageId:"456",chatId:"501"};
+    }};
+  }}};
+  const plugin = registerConversations(api,{router,telegramReferenceReply, modelId:runtimeModel ? undefined : "test", runtimeModel, sharedState:state});
   const bind = () => plugin.bind({client,binding,sessionKey:WEB,endpointKey:"workspace:user",turnRef:"shared:key",message:MESSAGE});
   const context = (key=WEB) => ({sessionKey:key,sessionId:"sid",runId:"shared:key",modelProviderId:GATEWAY,modelId:"test"});
   async function assemble(ctx) {
     await plugin.beforeReply({cleanedBody:MESSAGE},ctx,assert.fail);
     return (await hooks.engine.assemble({...ctx,messages:[{role:"user",content:"local-secret"}]})).messages;
   }
-  return {plugin,client,hooks,calls,bind,context,assemble,tickets:state.conversations.tickets};
+  return {plugin,client,hooks,calls,native,bind,context,assemble,tickets:state.conversations.tickets};
 }
 
 test("shared web turns require an approved gateway route, fresh credentials and no fallback", async () => {
@@ -251,17 +270,53 @@ test("private Telegram strips cached chat windows from both inbound representati
   assert.deepEqual(event.ctx.SupplementalContext,{untrustedContext:[],quote:{body:"explicit"}});
 });
 
-test("runtime Telegram dispatch owns one final reply with the bound run and source", async () => {
-  for (const reject of [null, "deliver"]) {
-    const f = fixture({complete:assert.fail,reject,open:{...SHARED,history:[],directReply:"pending"}});
-    const intakeEvent = intake(f.plugin);
-    intakeEvent.event.runId = "dispatch-1";
-    const result = await intakeEvent.dispatch();
-    assert.deepEqual(result,{handled:true,queuedFinal:true,counts:{tool:0,block:0,final:1}});
-    assert.deepEqual(intakeEvent.sent,[{text:reject ? UNAVAILABLE : "pending",replyToId:"123"}]);
+function runtimeTelegram(options = {}) {
+  return fixture({complete:assert.fail,open:{...SHARED,history:[],directReply:"<pending>&"},...options});
+}
+
+test("runtime Telegram uses one receipt-bound private reply in automatic and explicit modes", async () => {
+  for (const explicit of [true,false]) for (const reject of [null, "deliver"]) {
+    const f = runtimeTelegram({reject});
+    const turn = intake(f.plugin);
+    Object.assign(turn.event, {runId:"dispatch-1",suppressUserDelivery:explicit,
+      sourceReplyDeliveryMode:explicit ? "message_tool_only" : "auto"});
+    assert.deepEqual(await turn.dispatch(),{handled:true,queuedFinal:true,counts:{tool:0,block:0,final:1}});
+    assert.deepEqual(turn.sent,[]);
+    assert.equal(f.native.length,1);
+    const {text,payload,to,accountId,replyToId,cfg} = f.native[0];
+    assert.deepEqual([to,accountId,replyToId],["501","default","123"]);
+    assert.equal(cfg.channels.telegram.retry.attempts,1);
+    assert.equal(text,reject ? UNAVAILABLE : "&lt;pending&gt;&amp;");
+    assert.deepEqual(payload,{text});
     assert.deepEqual(f.calls.map(c => c.action),["receive","open","finish","deliver"]);
-    const final = await f.plugin.delivery({kind:"final",payload:intakeEvent.sent[0]},TG,"dispatch-1");
-    assert.deepEqual(final.payload,intakeEvent.sent[0]);
-    assert.equal(intakeEvent.resumed(),0);
+    assert.equal(turn.resumed(),0);
+    assert.equal((await turn.dispatch()).queuedFinal,false);
+    assert.equal(f.native.length,1);
+  }
+});
+
+test("explicit Telegram replies respect suppression, route, parent, reset and current send policy", async () => {
+  for (const change of [
+    {sendPolicy:"deny"},{isTailDispatch:true},{sourceReplyDeliveryMode:"auto"},
+    {originatingThreadId:12},{shouldRouteToOriginating:true,originatingChannel:"other"},
+    {parent:true},{beforeSend:e=>e.sessionId="reset"},{beforeSend:e=>e.policy="deny"},
+  ]) {
+    const f = runtimeTelegram(change);
+    const turn = intake(f.plugin);
+    Object.assign(turn.event,{suppressUserDelivery:true,sourceReplyDeliveryMode:"message_tool_only"},change);
+    if (change.parent) turn.event.ctx.ModelParentSessionKey="parent";
+    assert.equal((await turn.dispatch()).queuedFinal,false);
+    assert.deepEqual([f.native,turn.sent],[[],[]]);
+  }
+});
+
+test("missing or misrouted Telegram receipts never authorize a second transport", async () => {
+  for (const send of [()=>{throw Error("unknown");},()=>({chatId:"502",messageId:456}),
+      ()=>({chatId:"501",messageId:0}),()=>({chatId:"501",accountId:"other",messageId:456})]) {
+    const f = runtimeTelegram({send});
+    const turn = intake(f.plugin);
+    assert.equal((await turn.dispatch()).queuedFinal,false);
+    assert.equal(f.native.length,1);
+    assert.deepEqual(turn.sent,[]);
   }
 });

@@ -164,6 +164,51 @@ export class TelegramReferenceReply {
     return Boolean((entry?.sessionId ?? null) === context.sessionId && !entry?.spawnedBy && !entry?.parentSessionKey &&
       sdk.resolveSendPolicy({ cfg: this.api.config, entry, sessionKey: context.sessionKey, channel: 'telegram', chatType: 'direct' }) === 'allow');
   }
+  // Pin the SDK session before Central handles the turn. Shared replies must
+  // never enter the private reference store, transcript or timeline.
+  async sharedSender(event, context, { sessionKey, sourceId, routeRef, endpointKey }) {
+    const input = event.ctx, source = this.scope(sessionKey);
+    if (!source || source.botRouteRef !== routeRef || source.endpointKey !== endpointKey ||
+        event.isTailDispatch || event.sendPolicy !== 'allow' || context.abortSignal?.aborted ||
+        (event.suppressUserDelivery && event.sourceReplyDeliveryMode !== 'message_tool_only') ||
+        input.ParentSessionKey || input.ModelParentSessionKey || input.ChatType !== 'direct' ||
+        input.SessionKey !== sessionKey || peer(input.From) !== source.route.to ||
+        !sameTelegramAccount(input.AccountId, source.route.accountId) || !positive(sourceId) ||
+        [input.MessageThreadId, event.originatingThreadId].some(value => value != null && value !== '') ||
+        (event.shouldRouteToOriginating && (event.originatingChannel !== 'telegram' ||
+          peer(event.originatingTo) !== source.route.to ||
+          !sameTelegramAccount(event.originatingAccountId, source.route.accountId)))) return null;
+    const sdk = await this.loadSessionSdk();
+    const agentId = sessionKey.split(':')[1];
+    const storePath = sdk.resolveStorePath(this.api.config.session?.store, { agentId });
+    const entry = sdk.getSessionEntry({ sessionKey, agentId, storePath, readConsistency: 'latest' });
+    const pinned = { sessionKey, sessionId: entry?.sessionId ?? null };
+    const current = () => !context.abortSignal?.aborted && this.current(source) && this.canSend(sdk, pinned);
+    if (!current()) return null;
+    let used = false;
+    return async (answer, active) => {
+      if (used || !answer || !current() || !active()) return false;
+      used = true;
+      const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
+      if (!adapter?.sendPayload || !current() || !active()) return false;
+      const escaped = answer.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      const text = escaped.length <= 3500 ? escaped : '回复较长，请在网页端的原共享会话中查看完整内容。';
+      let receipt;
+      const capture = result => {
+        const id = checkedReceipt(result, source.route);
+        if (!id || receipt && receipt !== id) throw Error('SHARED_REPLY_UNCONFIRMED');
+        receipt = id;
+      };
+      try {
+        const result = await this.coordinator.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
+          cfg: singleAttemptConfig(this.api.config), ...source.route, replyToId: sourceId,
+          text, payload: { text }, formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
+        }));
+        if (!receipt) capture(result);
+      } catch { /* Unknown transport outcomes are never replayed. */ }
+      return Boolean(receipt);
+    };
+  }
   fallback(event, context) {
     if (!/^agent:[^:]+:telegram:(?:direct|dm):[1-9][0-9]*$/.test(context.sessionKey || '') ||
         !this.reference.select(event.cleanedBody, context)) return undefined;
