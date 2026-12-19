@@ -229,6 +229,7 @@ def test_single_consent_pins_an_actual_input_and_no_retry_or_memory(chat, projec
     proof = item["proof"]
     assert proof["page"] == 2 and proof["number"] == 1 and proof["model"] == "local/fixture"
     assert proof["promptHash"] == sha256(item["prompt"].encode()).hexdigest()
+    assert "非敏感标题、标签" in response["skillSystem"] and "验证码" in response["skillSystem"]
     assert (
         "OTHER PAGE" not in str(response)
         and "DO NOT EXPORT" not in str(response)

@@ -57,11 +57,20 @@ export async function describePage(api,pinned,ticket,active,load=()=>import("ope
       selected.input?.includes("image") && payload.model===model && !payload.tools?.length &&
       !payload.previous_response_id && !payload.conversation && payload.store!==true);
     const chat=selected.api==="openai-completions";
-    const responses=["openai-responses","openai-codex-responses"].includes(selected.api);
+    // The embedded SDK names its OAuth transport separately from the API-key
+    // transport. Accept that route only for the reviewed model and origin.
+    const oauth=selected.api==="openai-chatgpt-responses" && pinned==="openai/gpt-5.6-sol" &&
+      selected.baseUrl==="https://chatgpt.com/backend-api/codex";
+    const responses=oauth || ["openai-responses","openai-codex-responses"].includes(selected.api);
     requireValid(chat || responses);
     const input=chat ? payload.messages : payload.input;
-    requireValid(Array.isArray(input) && input.filter(x=>x.role==="user").length===1 &&
-      JSON.stringify(input).includes(url));
+    requireValid(Array.isArray(input));
+    const users=input.filter(x=>x.role==="user");
+    requireValid(users.length===1 && Array.isArray(users[0].content));
+    const images=users[0].content.filter(x=>x.type==="input_image" || x.type==="image_url");
+    requireValid(images.length===1 && (chat
+      ? images[0].type==="image_url" && images[0].image_url?.url===url
+      : images[0].type==="input_image" && images[0].image_url===url));
     const user={role:"user",content:chat
       ? [{type:"text",text:page.prompt},{type:"image_url",image_url:{url}}]
       : [{type:"input_text",text:page.prompt},{type:"input_image",image_url:url,detail:"auto"}]};

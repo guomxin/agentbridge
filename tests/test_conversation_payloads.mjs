@@ -64,3 +64,51 @@ test("OpenClaw standard media SDK verifies the selected model and transforms exa
   await assert.rejects(describePage(api,pinned,ticket,()=>false,()=>sdk));
   await assert.rejects(describePage(api,pinned,{...ticket,history:[{}]},()=>true,()=>sdk));
 });
+
+
+test("OpenClaw OAuth media uses the pinned ChatGPT Responses route with exactly the approved image", async () => {
+  const model = "gpt-5.6-sol";
+  const pinned = "openai/" + model;
+  const selection = {
+    provider: "openai", id: model, input: ["text", "image"],
+    api: "openai-chatgpt-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
+  };
+  const source = {type: "input_image", image_url: url, detail: "auto"};
+  const incoming = {
+    model, store: false, stream: true, instructions: "do not reuse",
+    input: [{role: "user", content: [source]}], metadata: {previous: "unrelated"},
+  };
+  let checked = 0;
+  const ticket = {
+    history: [], media: make(pinned, "gateway"), skillSystem: system,
+    check: async (attempt, digest) => {
+      assert.equal(attempt, 1);
+      assert.equal(digest, hash(system));
+      checked++;
+      return true;
+    },
+  };
+  const sdk = {
+    async describeImageWithModelPayloadTransform(options, transform) {
+      assert.equal(options.model, model);
+      assert.equal(options.provider, "openai");
+      for (const baseUrl of [undefined, "https://example.invalid", selection.baseUrl + "/other"]) {
+        await assert.rejects(transform(incoming, {...selection, baseUrl}));
+      }
+      for (const content of [
+        [{...source, image_url: url + "x"}], [source, source], [{type: "input_text", text: url}],
+      ]) {
+        await assert.rejects(transform({...incoming, input: [{role: "user", content}]}, selection));
+      }
+      assert.equal(checked, 0);
+      const request = await transform(incoming, selection);
+      assert.deepEqual(request, {
+        model, stream: true, store: false, instructions: system, input: [{role: "user", content: expected}],
+      });
+      await assert.rejects(transform(incoming, selection));
+      return {model, text: "指定单页"};
+    },
+  };
+  assert.equal(await describePage({config: {}}, pinned, ticket, () => true, () => sdk), "指定单页");
+  assert.equal(checked, 1);
+});
