@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -29,7 +30,7 @@ from tests.support.business_draft_acceptance import (
     NetworkFreeHttpWorker,
     SyntheticTaihuaTransport,
 )
-from tests.support.conversation_matrix import change, view
+from tests.support.conversation_matrix import change, select_host, view
 from tests.support.conversation_matrix_fixture import VERSIONS, serve
 from tests.support.conversation_matrix_gateway import ADAPTER, SDK
 from tests.support.conversation_matrix_skills import ENDPOINTS, catalog, dispatch
@@ -155,7 +156,12 @@ class WriteSuite:
         grant_permissions(
             service.user_grants,
             self.owner,
-            ["oa.workflow.read", "oa.attendance_confirmation.approve", "taihua.work_log.create"],
+            [
+                "oa.workflow.read",
+                "oa.attendance_confirmation.approve",
+                "oa.missed_punch.approve",
+                "taihua.work_log.create",
+            ],
         )
         key = "user:" + self.owner
         service.skills.save(
@@ -168,10 +174,10 @@ class WriteSuite:
         serve(stack, card_server(service, port))
         self.records = []
 
-    def add_pending(self, count=1):
+    def add_pending(self, count=1, *, profile="attendance_confirmation"):
         for _ in range(count):
             affair = str(8700001 + len(self.oa.data["affairs"]))
-            self.oa.add_affair(affair, profile="attendance_confirmation")
+            self.oa.add_affair(affair, profile=profile)
 
     def check_catalog(self, users, models):
         assert not catalog(users["b"])["items"]
@@ -239,7 +245,8 @@ class WriteSuite:
             assert messages[-1]["skill"]["content_hash"] == binding["snapshot"]["content_hash"]
         return task
 
-    def authorize(self, task, day, before):
+    @contextmanager
+    def draft(self, task):
         """Open only the owner-projected link and use the real HTTP draft endpoints."""
         route = "/api/tasks/" + task["taskId"]
         assert self.other.get(route).status_code in {403, 404}
@@ -257,7 +264,10 @@ class WriteSuite:
                 {"Origin": origin, "X-AgentBridge-Draft-Token": card.cookies["agentbridge_csrf"]}
             )
             state = card.get(url + "/draft/state").raise_for_status().json()
+            yield card, url, state
 
+    def authorize(self, task, day, before):
+        with self.draft(task) as (card, url, state):
             def submit(action, **fields):
                 response = card.post(
                     url + "/draft/" + action, json={"expectedRevision": state["revision"], **fields}
@@ -439,6 +449,55 @@ class WriteSuite:
         assert self.effects() == before
         assert not self.resumptions(task) and not self.resumptions(oa)
 
+    def opinion(self):
+        """Read the same trusted card from a different host after each chat edit."""
+        before = self.effects()
+        self.create("合成补签意见")
+        self.add_pending(profile="missed_punch")
+        query = self.check_turn("openclaw-web", "查询我的 OA 待办", "query")
+        assert query["status"] == "succeeded"
+        listing = view(self.user)["messages"][-1]["text"]
+        (number,) = re.findall(r"^第 (\d+) 项\s+.*补签申请单", listing, re.MULTILINE)
+        task = self.check_turn("nanobot-web", f"办理第{number}条", "single")
+        assert task["status"] == "waiting_user" and task["canCancel"]
+        self.check_turn("pi-web", "看一下具体内容", "single", original=task)
+        assert "补签" in view(self.user)["messages"][-1]["text"]
+
+        # Leave the initial card unopened until the original draft has been written.
+        versions = []
+        for endpoint, prompt, viewer in (
+            ("openclaw-telegram", "帮我拟一个审批意见", "pi"),
+            ("nanobot-telegram", "改得简短一点", "openclaw"),
+            ("pi-telegram", "继续刚才的办理", "nanobot"),
+        ):
+            result = self.check_turn(endpoint, prompt, "single", original=task)
+            assert result["hostType"] == "nanobot" and result["status"] == "waiting_user"
+            if endpoint != "pi-telegram":
+                assert view(self.user)["messages"][-1]["text"].startswith("审批意见草稿已带入原核对卡")
+            select_host(self.user, viewer)
+            with self.draft(task) as (_, _, state):
+                assert state["ui"]["reviewKind"] == "missed_punch"
+                assert state["state"] == "editing" and state["preview"] is state["receipt"] is None
+                opinion = state["values"]["opinion"]
+                assert all(t in opinion for t in ("2026-07-23 13:30", "17:30"))
+                versions.append((state["draftId"], state["revision"], opinion))
+            assert self.effects() == before and not self.resumptions(task)
+
+        initial, revised, resumed = versions
+        assert initial[0] == revised[0] and initial[1] + 1 == revised[1]
+        assert len(revised[2]) < len(initial[2]) and revised == resumed
+        shared = json.dumps(view(self.user)["messages"], ensure_ascii=False)
+        for private in ("合成原始正文", "2026-07-23", "忘记打卡", initial[2], revised[2]):
+            assert private not in shared
+        with self.service.tasks._connect() as db:
+            rows = db.execute(
+                """SELECT f.state, f.submitted_at, f.consumed_at FROM field_submissions f
+                   JOIN task_operations o ON f.create_operation_id=o.operation_id
+                   WHERE o.task_id=? AND f.user_subject=?""",
+                (task["taskId"], self.owner),
+            ).fetchall()
+            assert [tuple(row) for row in rows] == [("pending", None, None)]
+
     def create(self, title):
         change(self.user, view(self.user), "create", title=title, endpointIds=list(self.ends.values()))
 
@@ -454,6 +513,7 @@ class WriteSuite:
         self.exercise(1, "batch")
         self.exercise(2, "fill", unknown=True)
         self.natural()
+        self.opinion()
         assert self.effects() == (8, 7) and len(self.records) == 15
         assert not view(self.other)["messages"]
         assert calls == {name: len(model.calls) for name, model in models.items()}
@@ -476,6 +536,7 @@ class WriteSuite:
             "sharedModelCalls": 0,
             "previewOnly": True,
             "naturalReferencesAndCardRecovery": True,
+            "materialOpinionOnOriginalCard": True,
             "wrongConversationBlocked": True,
             "wrongAccountBlocked": True,
         }

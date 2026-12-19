@@ -49,6 +49,9 @@ def test_shared_directory_and_explicit_controls(lab):
     assert lab.ask("普通会话") == {}
     assert lab.ask("本轮不使用任何助手，请求：" + LOGS, preference=MODE) == {}
     assert lab.ask(LOGS, {"disabled": True}) == {}
+    for text in ("改得简短一点", "看一下具体内容"):
+        assert lab.ask(text, {"disabled": True}) == {}
+    assert "取消本轮禁用" in lab.ask("帮我拟一个审批意见", {"disabled": True})["reply"]
     assert lab.ask("请用周报整理助手写周报", MODE)["reply"]
     assert lab.ask("只使用技能 ID：oa-work-log，模式：fill，提交工作日志")["reply"]
     assert not lab.queries and not lab.service.skills.load_history(OWNER)

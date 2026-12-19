@@ -1,0 +1,192 @@
+"""Material-bound suggestions for one unsubmitted approval in a shared conversation.
+
+Only the short-lived trusted editor receives the suggestion. A direct turn stores
+a digest of the revision it edited, never the review, opinion or a card URL.
+"""
+
+import json
+from dataclasses import dataclass
+
+from . import business_draft_confirmation as confirmation
+from . import conversations
+from . import conversation_lifecycle as lifecycle
+from . import conversation_opinion_text as wording
+from .business_draft_profiles import profile_for_source
+from .business_drafts import BusinessDraftError, BusinessDraftService
+from .capability_runtime import CapabilityRejected
+from .conversation_followups import OPINION_SAVED
+from .conversation_resume import _original, _validate
+from .conversation_tasks import _reply, _require
+from .conversations import digest
+from .field_submissions import FieldSubmissionIntegrityError, FieldSubmissionStateError
+
+_UNVERIFIED = "无法核实原审批材料或核对卡状态，未修改意见。请在原任务核对。"
+_PROTECTED = "卡上已有个人修改或草稿版本已变化，未覆盖原意见。请在原核对卡调整。"
+_STYLES = {"standard": "标准", "short": "精简", "formal": "正式"}
+
+
+@dataclass(frozen=True, repr=False)
+class _Edit:
+    task: dict
+    submission: str
+    schema_hash: str
+    original: str
+    scopes: frozenset
+    before: str | None
+    opinion: str
+
+
+def _revision(draft):
+    if not draft:
+        return None
+    return digest(*(draft[k] for k in (
+        "draft_id", "source_submission_id", "source_interaction_id", "user_subject",
+        "task_id", "revision", "version", "state", "values_json", "preview_id",
+    )))
+
+
+def _receipt(turn, task, source, draft):
+    return {"opinion": digest(
+        turn, task["conversation"], task["epoch"], task["task_id"],
+        source["schema_hash"], _revision(draft),
+    )}
+
+
+def _generated(db, row, task, source, draft):
+    """A manual save, even to identical text, invalidates the previous receipt."""
+    prior = db.execute(
+        """SELECT t.id,t.prompt,t.input_hash,t.answer,d.reply_hash,d.proof
+        FROM conversation_task_turns l JOIN conversation_turns t ON t.id=l.turn
+        JOIN conversation_decisions d ON d.turn=t.id
+        WHERE l.task_id=? AND t.subject=? AND t.conversation=? AND t.epoch=?
+          AND t.ticket<? AND t.state='answered' AND d.proof IS NOT NULL
+          AND d.reply_hash IS NOT NULL ORDER BY t.ticket DESC LIMIT 1""",
+        (task["task_id"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+    ).fetchone()
+    if not prior:
+        return False
+    from .conversation_decisions import digest as text_hash
+
+    return (
+        prior["answer"].startswith(OPINION_SAVED)
+        and text_hash(prior["answer"]) == prior["reply_hash"]
+        and text_hash(prior["prompt"].strip()) == prior["input_hash"]
+        and json.loads(prior["proof"]) == _receipt(prior["id"], task, source, draft)
+    )
+
+
+def _editor(db, source, task):
+    draft = db.execute(
+        "SELECT * FROM business_drafts WHERE source_submission_id=?", (source["submission_id"],)
+    ).fetchone()
+    if draft:
+        _require(
+            draft["task_id"] == task["task_id"]
+            and draft["source_interaction_id"] == task["current_interaction_id"]
+            and draft["user_subject"] == task["subject"]
+        )
+        review = confirmation.latest(db, draft)
+        _require(review and review["fingerprint"] == source["form_schema"]["_agentbridge_review_fingerprint"])
+    return draft
+
+
+def _can_edit(db, row, task, source, action, draft):
+    initial = not draft or (
+        draft["revision"] == draft["version"] == 1
+        and json.loads(draft["values_json"]) == {"opinion": ""}
+    )
+    if draft and (draft["state"] != "editing" or draft["preview_id"]):
+        return _PROTECTED
+    if initial:
+        if action == "改写":
+            return "请先为这项办理拟写审批意见，原核对卡未修改。"
+    elif not _generated(db, row, task, source, draft):
+        return _PROTECTED
+    return None
+
+
+def prepare(service, token, claim, task, action, style, still_active):
+    """Check the exact pending task and read through the controlled OA session."""
+    subject, tid = task["subject"], task["task_id"]
+
+    def reply(message):
+        return _reply(service, claim, tid, message)
+
+    if task["kind"] != "single":
+        return reply("请打开单项审批的原核对卡。批量办理和其他事项不能在聊天中拟写意见。")
+    try:
+        with service.tasks._connect() as db:
+            db.execute("BEGIN")
+            card = lifecycle._card(db, task)
+        if not card or card[1]:
+            return reply("原任务没有有效的待填写核对卡，未修改意见。")
+        source = service.field_submissions.get(card[0]["submission_id"])
+        _require(source["state"] == "pending" and still_active())
+        profile, scopes, plan = lifecycle._authority(service, task, source)
+        if plan or profile.action_kind != "approval" or not confirmation.eligible(source):
+            return reply("当前事项不支持审批意见草稿，请打开原任务核对。")
+        _original(service, claim, task, token, scopes)
+        with service.tasks._connect() as db:
+            db.execute("BEGIN")
+            original = lifecycle._verify(db, service, task, source, profile, token, scopes, None)
+            draft = _editor(db, source, task)
+            if action != "材料":
+                reason = _can_edit(db, claim.row, task, source, action, draft)
+                if reason:
+                    return reply(reason)
+        fresh = lifecycle._oa_fields(service, source, profile, still_active)
+        _require(still_active())
+        if action == "材料":
+            return reply(wording.summary(profile, fresh["review"]))
+        _require(action in ("拟写", "改写") and style in _STYLES)
+        value = wording.compose(profile, fresh["review"], style)
+        _require(value and BusinessDraftService._schema_values(source, {"opinion": value}) == {"opinion": value})
+        result = reply(
+            f"{OPINION_SAVED}（{_STYLES[style]}版），尚未提交。"
+            "可说“改得简短一点”或“正式一点”。请重新打开原卡核对。"
+        )
+        result["opinion"] = _Edit(
+            dict(task), source["submission_id"], source["schema_hash"], original,
+            frozenset(scopes), _revision(draft), value,
+        )
+        return result
+    except (
+        BusinessDraftError, CapabilityRejected, FieldSubmissionIntegrityError, FieldSubmissionStateError,
+        PermissionError, ValueError, KeyError, TypeError,
+    ):
+        return reply(_UNVERIFIED)
+
+
+def apply(db, service, claim, edit):
+    """Apply in the live turn's transaction, with no public editor or submit capability."""
+    task = edit.task
+    row = claim.row
+    _validate(db, service, claim, task)
+    current = lifecycle._card(db, task)
+    if not current or current[1] or current[0]["submission_id"] != edit.submission:
+        return None
+    app = BusinessDraftService(service)
+    source, interaction, tid, _ = app._source(db, edit.submission, None)
+    _require(
+        source["state"] == "pending" and source["schema_hash"] == edit.schema_hash
+        and source["user_subject"] == task["subject"] == row["subject"]
+        and tid == task["task_id"] and interaction["interaction_id"] == task["current_interaction_id"]
+        and task["conversation"] == row["conversation"] and task["epoch"] == row["epoch"]
+        and db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=? AND task_id=?", (row["id"], tid)).fetchone()
+    )
+    profile = profile_for_source(source)
+    token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
+    _require(lifecycle._verify(db, service, task, source, profile, token, edit.scopes, None) == edit.original)
+    app._authority(db, source, interaction, tid)
+    draft = _editor(db, source, task)
+    if _revision(draft) != edit.before:
+        return None
+    if draft is None:
+        draft = app._ensure_draft(db, source, interaction, tid)
+        _require(json.loads(draft["values_json"]) == {"opinion": ""})
+        confirmation.ensure_initial(db, source, draft, app.store.clock())
+    # The suggested value belongs only to this card. Cross-card retention is
+    # reserved for the owner's authenticated, manual save on the trusted page.
+    if json.loads(draft["values_json"]) != {"opinion": edit.opinion}:
+        draft = app._replace_values(db, draft, {"opinion": edit.opinion})
+    return _receipt(row["id"], task, source, draft)

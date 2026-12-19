@@ -193,25 +193,31 @@ class BusinessDraftService:
             result["version"] = batch["version"]
         return result
 
+    def _ensure_draft(self, connection, source, interaction, task_id):
+        """Find or initialise the editable values without opening a browser session."""
+        source_submission_id = source["submission_id"]
+        draft = connection.execute("SELECT * FROM business_drafts WHERE source_submission_id=?", (source_submission_id,)).fetchone()
+        if draft is None:
+            if source["state"] != "pending":
+                raise BusinessDraftError("DRAFT_UNAVAILABLE", "该字段版本已提交，请查看原任务。", status=409)
+            binding = self._authority(connection, source, interaction, task_id)
+            values = {name: "" for name in profile_for_source(source).fields}
+            for field in source["form_schema"]["fields"]:
+                if field["name"] in values:
+                    value = field.get("value", field.get("default", ""))
+                    values[field["name"]] = str(value).lower() if isinstance(value, bool) else str(value)
+            now = self.store.clock().isoformat()
+            connection.execute("INSERT INTO business_drafts VALUES (?,?,?,?,?,1,1,'editing',?,NULL,?,?,?,?)",
+                (secrets.token_urlsafe(24), source_submission_id, interaction["interaction_id"], source["user_subject"],
+                 task_id, _json(values), _json(binding), now, now, source["expires_at"]))
+            draft = self._draft(connection, source_submission_id)
+        return draft
+
     def open(self, source_submission_id, *, presentation_id=None, csrf_cookie=""):
         self.store.cleanup()
         with store_transaction(self.store) as connection:
             source, interaction, task_id, endpoint = self._source(connection, source_submission_id, presentation_id)
-            draft = connection.execute("SELECT * FROM business_drafts WHERE source_submission_id=?", (source_submission_id,)).fetchone()
-            if draft is None:
-                if source["state"] != "pending":
-                    raise BusinessDraftError("DRAFT_UNAVAILABLE", "该字段版本已提交，请查看原任务。", status=409)
-                binding = self._authority(connection, source, interaction, task_id)
-                values = {name: "" for name in profile_for_source(source).fields}
-                for field in source["form_schema"]["fields"]:
-                    if field["name"] in values:
-                        value = field.get("value", field.get("default", ""))
-                        values[field["name"]] = str(value).lower() if isinstance(value, bool) else str(value)
-                now = self.store.clock().isoformat()
-                connection.execute("INSERT INTO business_drafts VALUES (?,?,?,?,?,1,1,'editing',?,NULL,?,?,?,?)",
-                    (secrets.token_urlsafe(24), source_submission_id, interaction["interaction_id"], source["user_subject"],
-                     task_id, _json(values), _json(binding), now, now, source["expires_at"]))
-                draft = self._draft(connection, source_submission_id)
+            draft = self._ensure_draft(connection, source, interaction, task_id)
             try:
                 self._authenticate(connection, source, presentation_id, endpoint, csrf_cookie, csrf_cookie)
                 token = csrf_cookie
@@ -233,6 +239,17 @@ class BusinessDraftService:
             source, interaction, task_id, endpoint, draft = self._checked(connection, source_submission_id, presentation_id, csrf_token, csrf_cookie)
             return self._view(connection, draft, presentation_id, endpoint)
 
+    def _replace_values(self, connection, draft, values):
+        """Only after verifying authority, the field contract and the expected version."""
+        old_values = json.loads(draft["values_json"])
+        if all(values.get(key) == old_values.get(key) for key in ("start_time", "end_time")):
+            connection.execute("UPDATE business_draft_options SET revision=? WHERE draft_id=? AND revision=?",
+                               (draft["revision"] + 1, draft["draft_id"], draft["revision"]))
+        connection.execute("UPDATE business_drafts SET revision=revision+1,version=version+1,state='editing', "
+            "values_json=?,preview_id=NULL,updated_at=? WHERE draft_id=?", (_json(values), self.store.clock().isoformat(), draft["draft_id"]))
+        connection.execute("DELETE FROM business_draft_previews WHERE draft_id=?", (draft["draft_id"],))
+        return self._draft(connection, draft["source_submission_id"])
+
     def save(self, source_submission_id, *, presentation_id=None, csrf_token, csrf_cookie, expected_revision, values):
         with store_transaction(self.store) as connection:
             source, interaction, task_id, endpoint, draft = self._checked(connection, source_submission_id, presentation_id, csrf_token, csrf_cookie)
@@ -241,15 +258,9 @@ class BusinessDraftService:
                 raise BusinessDraftError("DRAFT_VALUES_INVALID", "请提供完整且有效的文本字段。")
             self._editable(connection, draft, source, expected_revision, presentation_id, endpoint)
             self._authority(connection, source, interaction, task_id)
-            old_values = json.loads(draft["values_json"])
-            if all(values.get(key) == old_values.get(key) for key in ("start_time", "end_time")):
-                connection.execute("UPDATE business_draft_options SET revision=? WHERE draft_id=? AND revision=?",
-                                   (draft["revision"] + 1, draft["draft_id"], draft["revision"]))
-            connection.execute("UPDATE business_drafts SET revision=revision+1,version=version+1,state='editing', "
-                "values_json=?,preview_id=NULL,updated_at=? WHERE draft_id=?", (_json(values), self.store.clock().isoformat(), draft["draft_id"]))
-            connection.execute("DELETE FROM business_draft_previews WHERE draft_id=?", (draft["draft_id"],))
-            self.contents.save(connection, source, self._draft(connection, source_submission_id), values, now=self.store.clock())
-            return self._view(connection, self._draft(connection, source_submission_id), presentation_id, endpoint)
+            updated = self._replace_values(connection, draft, values)
+            self.contents.save(connection, source, updated, values, now=self.store.clock())
+            return self._view(connection, updated, presentation_id, endpoint)
 
     def _content_request(self, connection, source, draft, *, action, content_id, content_version, request_key, revision):
         if (not isinstance(content_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", content_id)

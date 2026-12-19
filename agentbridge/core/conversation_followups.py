@@ -6,7 +6,7 @@ Natural continuations can navigate to the original card, never approve it.
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from .task_state_rules import ACTIVE_TASK_STATUSES
@@ -20,6 +20,8 @@ class Followup:
     hours: float | None = None
     detail: bool = False
     explicit_resume: bool = False
+    style: str | None = None
+    contextual: bool = False
 
 
 class Clarify(ValueError):
@@ -47,6 +49,82 @@ _EDIT = re.compile(
 _INVALID = "请只指定一个原任务和一项操作。聊天不会代填、授权或提交。"
 _HOURS = "请明确要修改的日志，工时为 0.5 至 16 小时，按半小时递增。"
 
+# Only a direct Central receipt with this prefix can anchor a bare style edit.
+OPINION_SAVED = "审批意见草稿已带入原核对卡"
+_OA_REF = (
+    r"(?:(?:刚才|刚刚|当前|刚才那条|这条|这项|这份|这段|这个|该条|该项|那条)的?)?"
+    r"(?:(?:OA)?(?:原任务|任务|待办|事项|申请|流程|单据|(?:正在)?办理的事项)的?)?"
+)
+_MATERIAL = re.compile(
+    _HEAD + r"(?:查看|看看|看下|看一下|查一下|展示)" + _OA_REF
+    + r"(?P<what>具体内容|详细内容|审批材料|办理材料|申请材料|原始材料|材料详情|具体材料|材料)",
+    re.IGNORECASE,
+)
+_CURRENT = re.compile(
+    r"(?:我|我们)?(?:现在|当前)?(?:正在|在)办理(?:的)?(?:是)?(?:什么|哪一?[项条个])(?:事项|申请|待办|审批|任务)?[?吗]?"
+    r"|(?:这条|这项|当前|正在办理的)(?:审批|待办|事项|申请|任务)(?:是|的内容是)(?:什么|哪一项)[?]?"
+)
+_OPINION = r"(?:OA)?(?:审批|办理|处理|审核)意见(?:草稿)?"
+_STYLE = r"(?P<style>简短|精简|简洁|正式|书面|短)"
+_CARD_ONLY = r"(?:,?并?带入(?:原任务的?)?核对卡)?(?:,?(?:先不|不要|不)提交)?"
+_DRAFT = re.compile(
+    _HEAD + r"(?:(?:根据|结合|依据|基于)" + _OA_REF + r"(?:真实|实际)?(?:审批|申请|办理)?材料,?(?:帮我)?)?"
+    + r"(?:拟写|起草|拟|写)(?:一?[个份条段]|一下)?"
+    + _OA_REF + "(?:" + _STYLE + "(?:一点|点|些)?的?)?" + _OPINION + _CARD_ONLY,
+    re.IGNORECASE,
+)
+_REWRITE = re.compile(
+    _HEAD + r"(?:(?:把|将)?" + _OA_REF + "(?P<topic>" + _OPINION + r"))?"
+    + r"再?(?P<verb>改写得|改写成|改写|改得|改成|改为|改|调整为|写得|换成)?更?"
+    + _STYLE + r"(?P<suffix>一点|一些|一下|点|些|版|版本)?" + _CARD_ONLY,
+    re.IGNORECASE,
+)
+_TASK_CODE = re.compile(r"(?:(?:原)?任务(?:编号)?|编号)? *([A-Fa-f0-9]{8})$")
+_NAMED_TASK = re.compile(r"(?:原)?任务(?:编号)? *([A-Fa-f0-9]{8}) *(?=的)")
+_SELECT = "请先在本会话选择一项 OA 待办并准备核对卡，或在指令后附上原任务的八位编号。"
+_WRITE_FIRST = "请先为当前事项拟写审批意见，或在改写指令后附上已有草稿的八位任务编号。"
+
+
+def _approval(text):
+    """Keep the command language closed. No free-form opinion enters a card."""
+    if len(text) > 160:
+        return None
+    # Extract the code before normalizing spaces to reject two joined fragments.
+    code = None
+    if choice := _TASK_CODE.search(text):
+        code = choice[1].upper()
+        text = text[: choice.start()].rstrip().removesuffix(",")
+    elif choice := _NAMED_TASK.search(text):
+        code = choice[1].upper()
+        text = text[: choice.start()] + "原任务" + text[choice.end() :]
+    text = text.replace(" ", "")
+    if _CURRENT.fullmatch(text):
+        return Followup("材料", code, "oa", contextual=not code)
+    if match := _MATERIAL.fullmatch(text):
+        weak = match["what"] in ("具体内容", "详细内容", "材料")
+        return Followup("材料", code, "oa", contextual=weak and not code)
+    draft = _DRAFT.fullmatch(text)
+    if match := draft or _REWRITE.fullmatch(text):
+        if not draft and not (match["verb"] or match["suffix"] or match["topic"]):
+            return None
+        style = match["style"]
+        if style:
+            style = "formal" if style in ("正式", "书面") else "short"
+        return Followup(
+            "拟写" if draft else "改写",
+            code,
+            "oa",
+            style=style or "standard",
+            contextual=not draft and not code and not match["topic"],
+        )
+    # A request to draft and submit in the same turn cannot be downgraded
+    # silently to a partial edit, or turned into a request for a model to act.
+    if _DRAFT.match(text) or re.match(
+        _HEAD + "(?:把|将|修改|改写|编辑)" + _OA_REF + _OPINION, text
+    ) or (_MATERIAL.match(text) and re.search("授权|提交|同意|通过|批准", text)):
+        raise Clarify("请单独发送「帮我拟一个审批意见」或「改得简短一点」。不会授权或提交。")
+    return None
+
 
 def _duration(raw, half):
     digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
@@ -69,6 +147,8 @@ def parse(message):
     if selected and selected.numbers:
         return None
     text = unicodedata.normalize("NFKC", message).strip().removesuffix("。").removesuffix(".").strip()
+    if opinion := _approval(text):
+        return opinion
     if re.fullmatch(_HEAD + r"(?:查看|看看|看一下)详情", text):
         return Followup("查看", detail=True)
     if (
@@ -136,7 +216,27 @@ def last_reference(db, row):
 
 def focus(db, row, ref):
     """Only an adjacent, verified detail or explicit selection can narrow ambiguity."""
+    if ref.code:
+        return ref
     previous = last_reference(db, row)
+    if ref.action in ("材料", "拟写", "改写"):
+        if not previous or previous["kind"] not in ("single", "batch"):
+            if ref.contextual and (not previous or previous["kind"] != "query"):
+                return None
+            raise Clarify(_SELECT)
+        code = previous["code"]
+        if not re.search(r"\n任务编号 " + re.escape(code) + r"(?:。|\n|$)", previous["answer"]):
+            raise Clarify(_SELECT)
+        if ref.action == "改写" and ref.contextual:
+            prior = parse(previous["prompt"])
+            if not (
+                prior
+                and prior.action in ("拟写", "改写")
+                and (not prior.code or prior.code == code)
+                and previous["answer"].startswith(OPINION_SAVED)
+            ):
+                raise Clarify(_WRITE_FIRST)
+        return replace(ref, code=code)
     if ref.detail:
         if not previous:
             raise Clarify("请先选定本会话中的一项任务，或发送「查看第二条详情」并指定清单。")

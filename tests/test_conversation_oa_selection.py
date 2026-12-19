@@ -24,6 +24,7 @@ OWNER, QUERY = pending_cases.OWNER, pending_cases.QUERY
         ("办理第二条", "single", (2,)),
         ("请帮我处理第 ２ 项", "single", (2,)),
         ("查看第二条详情", "detail", (2,)),
+        ("看一下第二条的具体内容", "detail", (2,)),
         ("查看详情", "detail", ()),
         ("查看最近清单中的第十七项详情", "detail", (17,)),
         ("办理这条", "single", ()),
@@ -43,6 +44,7 @@ def test_exact_number_and_reference(text, kind, numbers):
         "办理这条并提交",
         "办理最近清单第1至2条",
         "办理第2项详情",
+        "办理第2项的具体内容",
         "办理第零条",
         "查看第二条详情，并提交",
         "办理刚才的全部",
@@ -153,7 +155,8 @@ def test_most_recent_list_cannot_fall_back_to_an_older_answer(lab, request_text)
     assert not lab.oa.writes
 
 
-def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab):
+@pytest.fixture
+def shared_oa(lab):
     service = lab.service
     endpoint = lab.account["endpoint_id"]
     with store_transaction(service.tasks) as db:
@@ -161,7 +164,7 @@ def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab):
         routes[endpoint].update(id=endpoint, instanceId="openclaw-default", hostType="openclaw")
         conversations.point(db, OWNER, endpoint, lab.cid)
 
-    def ask(text):
+    def ask(text, *, expect_stop=False):
         run = uuid4().hex
         with store_transaction(service.tasks) as db:
             tid = turns._enqueue(db, OWNER, lab.cid, routes, endpoint, run, turns._hash(text), text)
@@ -170,6 +173,9 @@ def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab):
         result = decisions.resolve_claim(
             service.workspace, service, lab.host, routes[endpoint]["credential"], claim
         )
+        if expect_stop:
+            assert result == turns.STOP
+            return
         assert result["mode"] == "shared" and result["history"] == [] and "skillSystem" not in result
         answer = result["directReply"]
         with store_transaction(service.tasks) as db:
@@ -180,6 +186,11 @@ def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab):
             task = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (tid,)).fetchone()
             return answer, task and task[0]
 
+    return ask
+
+
+def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab, shared_oa):
+    ask = shared_oa
     _, source = ask(QUERY)
     answer, task = ask("查看详情")
     assert not task and "哪一项" in answer

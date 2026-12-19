@@ -403,9 +403,15 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     return _reply(service, claim, tid)
 
 
-def original_command(question):
+def original_command(question, *, service, claim, disabled):
     try:
-        return followups.parse(question) is not None
+        follow = followups.parse(question)
+        if disabled and follow and follow.contextual:
+            if not claim:
+                return False
+            with service.tasks._connect() as db:
+                return followups.focus(db, claim.row, follow) is not None
+        return follow is not None
     except followups.Clarify:
         return True
 
@@ -450,8 +456,9 @@ def route(
                 day=target[0],
             )
         follow = followups.parse(question)
-        if follow and (follow.detail or follow.hours and not follow.code):
+        if follow and (follow.detail or follow.hours and not follow.code or follow.action in ("材料", "拟写", "改写")):
             with service.tasks._connect() as db:
+                db.execute("BEGIN")
                 follow = followups.focus(db, claim.row, follow)
         if follow:
             if decision["status"] != "ordinary" or claim.choice:
@@ -468,6 +475,7 @@ def route(
                 family=follow.family,
                 hours=follow.hours,
                 explicit_resume=follow.explicit_resume,
+                style=follow.style,
             )
         if sid and sid not in PROFILES:
             return None

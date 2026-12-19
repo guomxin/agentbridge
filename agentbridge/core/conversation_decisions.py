@@ -141,9 +141,17 @@ def _live(db, claim):
 def _prepare(db, service, claim, decision):
     row = claim.row
     tid = row["id"]
-    system = reply = None
+    system = reply = proof = None
     payload = {}
     if decision.get("reply"):
+        if "opinion" in decision:
+            # The verified card edit and its private revision receipt must land
+            # in the same transaction as the fixed, public chat reply.
+            from . import conversation_opinions
+
+            proof = conversation_opinions.apply(db, service, claim, decision["opinion"])
+            if not proof:
+                decision = {"reply": "原核对卡已变化，未覆盖修改。请重新打开原任务核对。"}
         reply = public_mirror_text(decision["reply"], maximum=12000)
         if not reply:
             raise ValueError("Unsafe reply")
@@ -176,7 +184,7 @@ def _prepare(db, service, claim, decision):
             (
                 tid,
                 json.dumps(decision["skill"]) if decision.get("skill") else None,
-                json.dumps(decision["proof"]) if system else None,
+                json.dumps(proof) if proof else None,
                 system,
                 reply,
             ),

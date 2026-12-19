@@ -303,8 +303,9 @@ def resolve(
         if decision["status"] in ("directory", "stop"):
             return {"reply": decision["message"]}
         question = _question(decision, message)
-        original = conversation_tasks.original_command(question)
-        if decision["status"] == "disabled":
+        disabled = decision["status"] == "disabled"
+        original = conversation_tasks.original_command(question, service=service, claim=claim, disabled=disabled)
+        if disabled:
             if original:
                 return {"reply": "请取消本轮禁用后，单独发送原任务指令。"}
             return {}

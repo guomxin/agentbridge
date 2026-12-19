@@ -109,6 +109,7 @@ def resume(
     family=None,
     hours=None,
     explicit_resume=False,
+    style=None,
 ):
     from . import conversation_followups, conversation_lifecycle
 
@@ -119,6 +120,12 @@ def resume(
         task = conversation_followups.choose(db, service, row, action, family=family, code=code, day=day)
         tid = task["task_id"]
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+    if action in ("材料", "拟写", "改写"):
+        from . import conversation_opinions
+
+        return conversation_opinions.prepare(
+            service, token, claim, task, action, style, still_active
+        )
     message = conversation_lifecycle.handle(
         service, subject, token, claim, task, action, still_active, hours=hours
     )

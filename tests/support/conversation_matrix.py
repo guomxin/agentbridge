@@ -518,6 +518,7 @@ def main():
             if args.serve:
                 if args.writes:
                     skills.add_pending(2)
+                    skills.add_pending(profile="missed_punch")
                 if args.six:
                     # Let the native plugin advertise its own credential and bot route.
                     bots["openclaw"].send("登记本机验收私聊")
