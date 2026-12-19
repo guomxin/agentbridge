@@ -110,6 +110,7 @@ def resume(
     hours=None,
     explicit_resume=False,
     style=None,
+    wording=None,
 ):
     from . import conversation_followups, conversation_lifecycle
 
@@ -124,7 +125,7 @@ def resume(
         from . import conversation_opinions
 
         return conversation_opinions.prepare(
-            service, token, claim, task, action, style, still_active
+            service, token, claim, task, action, style, still_active, request=wording
         )
     message = conversation_lifecycle.handle(
         service, subject, token, claim, task, action, still_active, hours=hours

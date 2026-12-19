@@ -1487,3 +1487,23 @@ test('user-expanded original page text stays expanded after a changed evidence p
  renderEvidence(document,target,{...review,title:'更新后的来源标题'},'efficiency_data');
  assert.equal(descendants(target).find(n=>n.className==='material-page-text').open,true);
 });
+
+test('approval facts link to the exact original and disappear after a manual edit on the same review', () => {
+  const document = createDocument(), target = document.createElement('div');
+  target.querySelectorAll = () => [];
+  const review = {kind:'missed_punch', fields:[{label:'开始时间',value:'08:00'}], sections:[
+    {id:'original-fields',kind:'facts',title:'原始字段',fields:[{label:'开始时间',value:'08:00'}]}
+  ]};
+  const basis = {revision:3,style:'正式',layout:'分点',personalized:true,
+    facts:[{label:'补签时段',value:'08:00',unit:'时间',rule:'核对日期和起止顺序',sources:[
+      {field:'开始时间',anchor:'review-section-0-field-0'}, {field:'不可信地址',anchor:'https://invalid.example'}
+    ]}],verify:['核对原始记录'],missing:['未读取附件正文']};
+  renderEvidence(document, target, review, review.kind, basis);
+  assert.match(target.textContent, /审批意见依据.*第 3 版.*正式.*分点.*采用个人偏好.*可核实事实.*需要本人核对.*缺少依据.*未读取附件正文/);
+  assert.doesNotMatch(target.textContent, /不可信地址/);
+  const link = descendants(target).find(n => n.tag === 'a' && n.textContent === '查看原字段 · 开始时间');
+  assert.equal(link.href, '#review-section-0-field-0');
+  assert.ok(descendants(target).some(n => n.id === link.href.slice(1)));
+  renderEvidence(document, target, review, review.kind);
+  assert.doesNotMatch(target.textContent, /审批意见依据|第 3 版/);
+});

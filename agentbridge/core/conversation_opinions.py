@@ -8,9 +8,11 @@ import json
 from dataclasses import dataclass
 
 from . import business_draft_confirmation as confirmation
-from . import conversations
 from . import conversation_lifecycle as lifecycle
+from . import conversation_memory as memory
+from . import conversation_opinion_facts as facts
 from . import conversation_opinion_text as wording
+from . import conversations
 from .business_draft_profiles import profile_for_source
 from .business_drafts import BusinessDraftError, BusinessDraftService
 from .capability_runtime import CapabilityRejected
@@ -22,7 +24,7 @@ from .field_submissions import FieldSubmissionIntegrityError, FieldSubmissionSta
 
 _UNVERIFIED = "无法核实原审批材料或核对卡状态，未修改意见。请在原任务核对。"
 _PROTECTED = "卡上已有个人修改或草稿版本已变化，未覆盖原意见。请在原核对卡调整。"
-_STYLES = {"standard": "标准", "short": "精简", "formal": "正式"}
+_STYLES = facts.STYLES
 
 
 @dataclass(frozen=True, repr=False)
@@ -34,22 +36,44 @@ class _Edit:
     scopes: frozenset
     before: str | None
     opinion: str
+    options: dict
+    sources: list
+    preferences: dict
 
 
 def _revision(draft):
     if not draft:
         return None
-    return digest(*(draft[k] for k in (
-        "draft_id", "source_submission_id", "source_interaction_id", "user_subject",
-        "task_id", "revision", "version", "state", "values_json", "preview_id",
-    )))
+    return digest(
+        *(
+            draft[k]
+            for k in (
+                "draft_id",
+                "source_submission_id",
+                "source_interaction_id",
+                "user_subject",
+                "task_id",
+                "revision",
+                "version",
+                "state",
+                "values_json",
+                "preview_id",
+            )
+        )
+    )
 
 
 def _receipt(turn, task, source, draft):
-    return {"opinion": digest(
-        turn, task["conversation"], task["epoch"], task["task_id"],
-        source["schema_hash"], _revision(draft),
-    )}
+    return {
+        "opinion": digest(
+            turn,
+            task["conversation"],
+            task["epoch"],
+            task["task_id"],
+            source["schema_hash"],
+            _revision(draft),
+        )
+    }
 
 
 def _generated(db, row, task, source, draft):
@@ -92,8 +116,7 @@ def _editor(db, source, task):
 
 def _can_edit(db, row, task, source, action, draft):
     initial = not draft or (
-        draft["revision"] == draft["version"] == 1
-        and json.loads(draft["values_json"]) == {"opinion": ""}
+        draft["revision"] == draft["version"] == 1 and json.loads(draft["values_json"]) == {"opinion": ""}
     )
     if draft and (draft["state"] != "editing" or draft["preview_id"]):
         return _PROTECTED
@@ -105,9 +128,34 @@ def _can_edit(db, row, task, source, action, draft):
     return None
 
 
-def prepare(service, token, claim, task, action, style, still_active):
+def _options(db, row, style, request, kind):
+    items = memory.select(db, row, memory.OPINION, memory.scope(row))
+    if kind not in facts.TIMED:
+        items.pop("checklist", None)
+    used = {}
+
+    def choose(key, current, default):
+        if current:
+            return current
+        if key in items:
+            used[items[key]["id"]] = items[key]["revision"]
+            return items[key]["value"]
+        return default
+
+    options = {
+        "style": choose("opinion", style if not request or request.explicit_style else None, "standard"),
+        "layout": choose("layout", request and request.layout, "paragraph"),
+        "reminder": choose("checklist", request and request.reminder, "normal"),
+        "keepTime": bool(request and request.keep_time),
+    }
+    if request and request.personal and not items:
+        raise facts.Conflict("当前没有可使用的审批偏好，请先设置或指定文风")
+    return {**options, "usesPreferences": bool(used)}, used
+
+
+def prepare(service, token, claim, task, action, style, still_active, *, request=None):
     """Check the exact pending task and read through the controlled OA session."""
-    subject, tid = task["subject"], task["task_id"]
+    tid = task["task_id"]
 
     def reply(message):
         return _reply(service, claim, tid, message)
@@ -132,7 +180,9 @@ def prepare(service, token, claim, task, action, style, still_active):
             draft = _editor(db, source, task)
             if action != "材料":
                 from .conversation_context import selected_task
+
                 selected_task(db, claim.row, task, action, record=False)
+                options, preferences = _options(db, claim.row, style, request, profile.review_kind)
                 reason = _can_edit(db, claim.row, task, source, action, draft)
                 if reason:
                     return reply(reason)
@@ -140,21 +190,48 @@ def prepare(service, token, claim, task, action, style, still_active):
         _require(still_active())
         if action == "材料":
             return reply(wording.summary(profile, fresh["review"]))
-        _require(action in ("拟写", "改写") and style in _STYLES)
-        value = wording.compose(profile, fresh["review"], style)
-        _require(value and BusinessDraftService._schema_values(source, {"opinion": value}) == {"opinion": value})
+        _require(action in ("拟写", "改写") and options["style"] in _STYLES)
+        style = options["style"]
+        basis = facts.evidence(profile, fresh["review"], options)
+        value = wording.compose(
+            profile,
+            fresh["review"],
+            style,
+            layout=options["layout"],
+            reminder=options["reminder"],
+            keep_time=options["keepTime"],
+        )
+        _require(
+            value and BusinessDraftService._schema_values(source, {"opinion": value}) == {"opinion": value}
+        )
         result = reply(
             f"{OPINION_SAVED}（{_STYLES[style]}版），尚未提交。"
             "可说“改得简短一点”或“正式一点”。请重新打开原卡核对。"
         )
         result["opinion"] = _Edit(
-            dict(task), source["submission_id"], source["schema_hash"], original,
-            frozenset(scopes), _revision(draft), value,
+            dict(task),
+            source["submission_id"],
+            source["schema_hash"],
+            original,
+            frozenset(scopes),
+            _revision(draft),
+            value,
+            options,
+            facts.references(basis),
+            preferences,
         )
         return result
+    except facts.Conflict as conflict:
+        return reply(f"{conflict}，未修改意见。请在原任务核对。")
     except (
-        BusinessDraftError, CapabilityRejected, FieldSubmissionIntegrityError, FieldSubmissionStateError,
-        PermissionError, ValueError, KeyError, TypeError,
+        BusinessDraftError,
+        CapabilityRejected,
+        FieldSubmissionIntegrityError,
+        FieldSubmissionStateError,
+        PermissionError,
+        ValueError,
+        KeyError,
+        TypeError,
     ):
         return reply(_UNVERIFIED)
 
@@ -167,14 +244,23 @@ def apply(db, service, claim, edit):
     current = lifecycle._card(db, task)
     if not current or current[1] or current[0]["submission_id"] != edit.submission:
         return None
+    if edit.preferences:
+        active = memory.intake(db, row)
+        if any(active.get(key) != revision for key, revision in edit.preferences.items()):
+            return None
     app = BusinessDraftService(service)
     source, interaction, tid, _ = app._source(db, edit.submission, None)
     _require(
-        source["state"] == "pending" and source["schema_hash"] == edit.schema_hash
+        source["state"] == "pending"
+        and source["schema_hash"] == edit.schema_hash
         and source["user_subject"] == task["subject"] == row["subject"]
-        and tid == task["task_id"] and interaction["interaction_id"] == task["current_interaction_id"]
-        and task["conversation"] == row["conversation"] and task["epoch"] == row["epoch"]
-        and db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=? AND task_id=?", (row["id"], tid)).fetchone()
+        and tid == task["task_id"]
+        and interaction["interaction_id"] == task["current_interaction_id"]
+        and task["conversation"] == row["conversation"]
+        and task["epoch"] == row["epoch"]
+        and db.execute(
+            "SELECT 1 FROM conversation_task_turns WHERE turn=? AND task_id=?", (row["id"], tid)
+        ).fetchone()
     )
     profile = profile_for_source(source)
     token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
@@ -189,6 +275,16 @@ def apply(db, service, claim, edit):
         confirmation.ensure_initial(db, source, draft, app.store.clock())
     # The suggested value belongs only to this card. Cross-card retention is
     # reserved for the owner's authenticated, manual save on the trusted page.
+    review = confirmation.latest(db, draft)
+    if not review or review["fingerprint"] != source["form_schema"]["_agentbridge_review_fingerprint"]:
+        return None
+    if (
+        facts.references(facts.evidence(profile, json.loads(review["review_json"]), edit.options))
+        != edit.sources
+    ):
+        return None
+    before = draft["revision"]
     if json.loads(draft["values_json"]) != {"opinion": edit.opinion}:
         draft = app._replace_values(db, draft, {"opinion": edit.opinion})
+    facts.save(db, row["id"], before, draft, _revision(draft), review, edit.options, edit.sources)
     return _receipt(row["id"], task, source, draft)

@@ -466,11 +466,22 @@ class WriteSuite:
         self.check_turn("pi-web", "看一下具体内容", "single", original=task)
         assert "补签" in view(self.user)["messages"][-1]["text"]
 
+        def memory(operation="list", **params):
+            current = view(self.user)
+            body = {"action":"memory", "operation":operation, "expectedRevision":current["revision"],
+                    "conversationId":current["activeId"]}
+            if operation != "list":
+                body.update(memoryRevision=memory()["revision"], requestId=secrets.token_hex(16), data=params)
+            return self.user.post("/api/conversations", json=body).raise_for_status().json()
+
+        memory("settings",reading=True,writing=True)
+        memory("save",scope="conversation",field="layout",value="points",days=1,audience="both")
         # Leave the initial card unopened until the original draft has been written.
         versions = []
         for endpoint, prompt, viewer in (
-            ("openclaw-telegram", "帮我拟一个审批意见", "pi"),
+            ("openclaw-telegram", "按我的习惯拟一版，提醒核对时间", "pi"),
             ("nanobot-telegram", "改得简短一点", "openclaw"),
+            ("nanobot-web", "保留时间，改得正式些", "pi"),
             ("pi-telegram", "继续刚才的办理", "nanobot"),
         ):
             result = self.check_turn(endpoint, prompt, "single", original=task)
@@ -483,14 +494,20 @@ class WriteSuite:
                 assert state["state"] == "editing" and state["preview"] is state["receipt"] is None
                 opinion = state["values"]["opinion"]
                 assert all(t in opinion for t in ("2026-07-23 13:30", "17:30"))
+                basis = state["ui"]["opinionBasis"]
+                assert basis["revision"] == state["revision"] and basis["layout"] == "分点" and basis["personalized"]
+                assert basis["style"] == ("标准", "精简", "正式", "正式")[len(versions)]
+                assert all(fact["value"] in opinion and fact["sources"] for fact in basis["facts"])
                 versions.append((state["draftId"], state["revision"], opinion))
             assert self.effects() == before and not self.resumptions(task)
 
-        initial, revised, resumed = versions
+        memory("settings", reading=False, writing=False)
+        initial, revised, formal, resumed = versions
+        assert formal[0] == revised[0] and formal[1] == revised[1] + 1 and "逐项复核" in formal[2]
         assert initial[0] == revised[0] and initial[1] + 1 == revised[1]
-        assert len(revised[2]) < len(initial[2]) and revised == resumed
+        assert len(revised[2]) < len(initial[2]) and formal == resumed
         shared = json.dumps(view(self.user)["messages"], ensure_ascii=False)
-        for private in ("合成原始正文", "2026-07-23", "忘记打卡", initial[2], revised[2]):
+        for private in ("合成原始正文", "2026-07-23", "忘记打卡", initial[2], revised[2], formal[2]):
             assert private not in shared
         with self.service.tasks._connect() as db:
             rows = db.execute(

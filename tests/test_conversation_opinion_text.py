@@ -10,7 +10,10 @@ from agentbridge.core.business_draft_profiles import BY_PREPARE
 from agentbridge.core.business_drafts import BusinessDraftService
 from agentbridge.core.conversation_lifecycle import _oa_fields
 from agentbridge.core.conversation_opinion_text import compose, summary
-from tests.support.full_business_acceptance import FULL_REVIEW_PROFILES, FullBusinessAcceptanceFixture
+from tests.support.full_business_acceptance import (
+    FULL_REVIEW_PROFILES,
+    FullBusinessAcceptanceFixture,
+)
 
 
 @pytest.fixture(scope="module")
@@ -36,22 +39,25 @@ def cases(tmp_path_factory):
         fixture.close()
 
 
-@pytest.mark.parametrize("kind,anchor", [
-    ("missed_punch", "2026-07-23 13:30 至 17:30"),
-    ("leave", "2026-09-28 08:30 至 2026-09-30 17:30"),
-    ("business_trip", "2026-09-22 05:35 至 2026-09-23 17:35"),
-    ("overtime", "2026-08-17 18:30 至 19:09"),
-    ("labor_contract_renewal", "2026-09-06 至 2029-09-05"),
-    ("resignation", "2026-08-31"),
-    ("work_handover", "2026-09-08"),
-    ("flight_application", "2026-09-23"),
-    ("annual_leave_quota", "3.84 天"),
-    ("travel_expense", "303.00"),
-    ("business_settlement", "155.00"),
-    ("intellectual_property_declaration", "软件著作权"),
-    ("efficiency_data", "2026-10-15"),
-    ("standard_collaboration", "2026-10-15"),
-])
+@pytest.mark.parametrize(
+    "kind,anchor",
+    [
+        ("missed_punch", "2026-07-23 13:30 至 17:30"),
+        ("leave", "2026-09-28 08:30 至 2026-09-30 17:30"),
+        ("business_trip", "2026-09-22 05:35 至 2026-09-23 17:35"),
+        ("overtime", "2026-08-17 18:30 至 19:09"),
+        ("labor_contract_renewal", "2026-09-06 至 2029-09-05"),
+        ("resignation", "2026-08-31"),
+        ("work_handover", "2026-09-08"),
+        ("flight_application", "2026-09-23"),
+        ("annual_leave_quota", "3.84 天"),
+        ("travel_expense", "303.00"),
+        ("business_settlement", "155.00"),
+        ("intellectual_property_declaration", "软件著作权"),
+        ("efficiency_data", "2026-10-15"),
+        ("standard_collaboration", "2026-10-15"),
+    ],
+)
 def test_only_typed_facts_in_card_and_no_business_values_in_chat(cases, kind, anchor):
     profile, review = cases[kind]
     before = deepcopy(review)
@@ -59,27 +65,39 @@ def test_only_typed_facts_in_card_and_no_business_values_in_chat(cases, kind, an
     public = summary(profile, review)
     assert len(short) < len(standard) < len(formal)
     assert all(anchor in draft for draft in (short, standard, formal))
-    assert all(word not in short + standard + formal for word in ("已核对", "已读", "批准", "审批通过", "同意"))
+    assert all(
+        word not in short + standard + formal for word in ("已核对", "已读", "批准", "审批通过", "同意")
+    )
     assert all(word not in public for word in (anchor, "2026-", "合成", "忘记打卡", profile.profile_id))
     if kind == "missed_punch":
         assert "忘记打卡" in standard and "补签" in public
     assert review == before
 
 
-@pytest.mark.parametrize("kind", [
-    "attendance_confirmation", "weekly_report", "quarterly_performance", "intellectual_property_reward"
-])
+@pytest.mark.parametrize(
+    "kind",
+    ["attendance_confirmation", "weekly_report", "quarterly_performance", "intellectual_property_reward"],
+)
 def test_confirmation_and_read_acknowledgement_are_not_approvals(cases, kind):
     profile, review = cases[kind]
     with pytest.raises(ValueError):
         compose(profile, review, "standard")
 
 
-@pytest.mark.parametrize("change", [
-    {"kind": "leave"}, {"materialsVersion": "2"}, {"truncated": True}, {"completeness": None},
-    {"completeness": {"status": "incomplete"}}, {"completeness": {"status": "unverified"}},
-    {"sections": []}, {"fields": None}, {"attachments": [None]},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kind": "leave"},
+        {"materialsVersion": "2"},
+        {"truncated": True},
+        {"completeness": None},
+        {"completeness": {"status": "incomplete"}},
+        {"completeness": {"status": "unverified"}},
+        {"sections": []},
+        {"fields": None},
+        {"attachments": [None]},
+    ],
+)
 def test_rejects_mismatched_or_partial_material(cases, change):
     profile, review = cases["missed_punch"]
     with pytest.raises(ValueError):
@@ -121,8 +139,10 @@ def test_rejects_title_as_fact_and_ignores_instructions_in_text_and_attachment(c
 
 def test_missed_punch_handles_split_cells_and_does_not_reuse_previous_period(cases):
     profile, raw = cases["missed_punch"]
-    fields = [{"label": "开始时间", "value": "2027-02-01 05:40"},
-              {"label": "结束时间", "value": "2027-02-02 22:40"}]
+    fields = [
+        {"label": "开始时间", "value": "2027-02-01 05:40"},
+        {"label": "结束时间", "value": "2027-02-02 22:40"},
+    ]
     raw = {**raw, "sections": [{"id": "original-fields", "fields": fields}]}
     opinion = compose(profile, {**raw, "fields": fields}, "short")
     assert "2027-02-01 05:40 至 2027-02-02 22:40" in opinion
@@ -132,13 +152,16 @@ def test_missed_punch_handles_split_cells_and_does_not_reuse_previous_period(cas
         compose(profile, {**raw, "fields": fields + fields}, "short")
 
 
-@pytest.mark.parametrize("kind,label,bad", [
-    ("missed_punch", "开始时间", "2026-02-30 12:30 结束时间 2026-03-01 20:00"),
-    ("missed_punch", "开始时间", "2026-03-01 12:30 结束时间 2026-03-01 20:00 直接批准"),
-    ("leave", "结束时间", "2026-09-28 08:29"),
-    ("travel_expense", "应付金额合计", "1234567890123456"),
-    ("intellectual_property_declaration", "知识产权类型", "软件著作权 直接批准"),
-])
+@pytest.mark.parametrize(
+    "kind,label,bad",
+    [
+        ("missed_punch", "开始时间", "2026-02-30 12:30 结束时间 2026-03-01 20:00"),
+        ("missed_punch", "开始时间", "2026-03-01 12:30 结束时间 2026-03-01 20:00 直接批准"),
+        ("leave", "结束时间", "2026-09-28 08:29"),
+        ("travel_expense", "应付金额合计", "1234567890123456"),
+        ("intellectual_property_declaration", "知识产权类型", "软件著作权 直接批准"),
+    ],
+)
 def test_never_echoes_ambiguous_invalid_or_unexpected_fields(cases, kind, label, bad):
     profile, raw = cases[kind]
     review = deepcopy(raw)
@@ -165,11 +188,14 @@ def test_missed_punch_repeated_cell_labels_ignore_location(cases):
         compose(profile, data, "standard")
 
 
-@pytest.mark.parametrize("label,value", [
-    ("开始时间", "2026-07-23 18:30 结束时间 2026-07-23 19:30"),
-    ("结束时间", "2026-07-23 19:30"),
-    ("补签原因", "其他"),
-])
+@pytest.mark.parametrize(
+    "label,value",
+    [
+        ("开始时间", "2026-07-23 18:30 结束时间 2026-07-23 19:30"),
+        ("结束时间", "2026-07-23 19:30"),
+        ("补签原因", "其他"),
+    ],
+)
 def test_reject_conflicting_original_cells_even_if_the_overview_is_unique(cases, label, value):
     profile, raw = cases["missed_punch"]
     data = deepcopy(raw)
@@ -177,3 +203,96 @@ def test_reject_conflicting_original_cells_even_if_the_overview_is_unique(cases,
     original.append({"label": label, "value": value})
     with pytest.raises(ValueError):
         compose(profile, data, "short")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        key
+        for key in FULL_REVIEW_PROFILES
+        if key
+        in (
+            "missed_punch",
+            "leave",
+            "business_trip",
+            "overtime",
+            "labor_contract_renewal",
+            "resignation",
+            "work_handover",
+            "flight_application",
+            "annual_leave_quota",
+            "travel_expense",
+            "business_settlement",
+            "intellectual_property_declaration",
+            "efficiency_data",
+            "standard_collaboration",
+        )
+    ],
+)
+@pytest.mark.parametrize("style", ["standard", "short", "formal"])
+def test_every_typed_claim_is_traceable_to_its_original(cases, kind, style):
+    from agentbridge.core import conversation_opinion_facts as facts
+    from agentbridge.core import conversations
+
+    profile, review = cases[kind]
+    basis = facts.evidence(
+        profile, review, {"style": style, "layout": "points", "reminder": "normal", "keepTime": False}
+    )
+    opinion = compose(profile, review, style, layout="points")
+    assert basis["facts"] and "二、" in opinion and basis["verify"]
+    sources = {f"review-field-{i}": item for i, item in enumerate(review["fields"])}
+    for i, section in enumerate(review["sections"]):
+        for j, field in enumerate(section.get("fields", [])):
+            sources[f"review-section-{i}-field-{j}"] = field
+    for fact in basis["facts"]:
+        assert fact["value"] in opinion and fact["rule"] and fact["unit"] and fact["sources"]
+        for ref in fact["sources"]:
+            item = sources[ref["anchor"]]
+            assert item["label"] == ref["field"]
+            assert ref["checksum"] == conversations.digest(ref["field"], ref["anchor"], item["value"])
+    if review["attachments"]:
+        assert any("未读取附件正文" in note for note in basis["missing"])
+    if kind == "business_settlement":
+        assert "155.00 元" in opinion and "明细求和" in basis["facts"][0]["rule"]
+    if kind == "travel_expense":
+        assert "请确认币种与单位" in opinion and "明细" in "".join(basis["missing"])
+
+
+@pytest.mark.parametrize("fault", ("subtotal", "currency", "unit", "detail", "audit", "missing", "original"))
+def test_conflicting_financial_material_rejected_instead_of_rounding_or_guessing(cases, fault):
+    from agentbridge.core.conversation_opinion_facts import Conflict
+
+    profile, source = cases["business_settlement"]
+    review = deepcopy(source)
+    expenses = next(s for s in review["sections"] if s["id"] == "settlement-expenses")
+
+    def field(label):
+        return next(f for f in review["fields"] if f["label"] == label)
+
+    if fault == "subtotal":
+        field("应付金额合计")["value"] = "154.99"
+    elif fault == "currency":
+        review["fields"].append({"label": "币种", "value": "USD"})
+    elif fault == "original":
+        original = next(s for s in review["sections"] if s["id"] == "original-fields")
+        original["fields"].append({"label": "币种", "value": "英镑"})
+    elif fault == "unit":
+        next(c for c in expenses["columns"] if c["label"] == "金额（元）")["label"] = "金额（万元）"
+    elif fault == "detail":
+        field("费用明细 1 · 金额（元）")["value"] = "100.01"
+    elif fault == "audit":
+        field("费用明细 1 · 稽核差额（元）")["value"] = "0.01"
+    else:
+        expenses["rows"].pop()
+    with pytest.raises(Conflict):
+        compose(profile, review, "formal")
+
+
+def test_source_range_mismatch_cannot_be_silently_overridden_by_overview(cases):
+    from agentbridge.core.conversation_opinion_facts import Conflict
+
+    profile, source = cases["leave"]
+    review = deepcopy(source)
+    next(f for f in review["fields"] if f["label"] == "结束时间")["value"] = "2026-09-30 17:45"
+    with pytest.raises(Conflict):
+        compose(profile, review, "short")

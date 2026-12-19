@@ -22,6 +22,11 @@ class Followup:
     explicit_resume: bool = False
     style: str | None = None
     contextual: bool = False
+    explicit_style: bool = False
+    layout: str | None = None
+    reminder: str | None = None
+    personal: bool = False
+    keep_time: bool = False
 
 
 class Clarify(ValueError):
@@ -56,7 +61,9 @@ _OA_REF = (
     r"(?:(?:OA)?(?:原任务|任务|待办|事项|申请|流程|单据|(?:正在)?办理的事项)的?)?"
 )
 _MATERIAL = re.compile(
-    _HEAD + r"(?:查看|看看|看下|看一下|查一下|展示)" + _OA_REF
+    _HEAD
+    + r"(?:查看|看看|看下|看一下|查一下|展示)"
+    + _OA_REF
     + r"(?P<what>具体内容|详细内容|审批材料|办理材料|申请材料|原始材料|材料详情|具体材料|材料)",
     re.IGNORECASE,
 )
@@ -65,18 +72,33 @@ _CURRENT = re.compile(
     r"|(?:这条|这项|当前|正在办理的)(?:审批|待办|事项|申请|任务)(?:是|的内容是)(?:什么|哪一项)[?]?"
 )
 _OPINION = r"(?:OA)?(?:审批|办理|处理|审核)意见(?:草稿)?"
-_STYLE = r"(?P<style>简短|精简|简洁|正式|书面|短)"
+_STYLE = r"(?P<style>简短|精简|简洁|正式|标准|书面|短)"
 _CARD_ONLY = r"(?:,?并?带入(?:原任务的?)?核对卡)?(?:,?(?:先不|不要|不)提交)?"
 _DRAFT = re.compile(
-    _HEAD + r"(?:(?:根据|结合|依据|基于)" + _OA_REF + r"(?:真实|实际)?(?:审批|申请|办理)?材料,?(?:帮我)?)?"
+    _HEAD
+    + r"(?:(?:根据|结合|依据|基于)"
+    + _OA_REF
+    + r"(?:真实|实际)?(?:审批|申请|办理)?材料,?(?:帮我)?)?"
     + r"(?:拟写|起草|拟|写)(?:一?[个份条段]|一下)?"
-    + _OA_REF + "(?:" + _STYLE + "(?:一点|点|些)?的?)?" + _OPINION + _CARD_ONLY,
+    + _OA_REF
+    + "(?:"
+    + _STYLE
+    + "(?:一点|点|些)?的?)?"
+    + _OPINION
+    + _CARD_ONLY,
     re.IGNORECASE,
 )
 _REWRITE = re.compile(
-    _HEAD + r"(?:(?:把|将)?" + _OA_REF + "(?P<topic>" + _OPINION + r"))?"
+    _HEAD
+    + r"(?:(?:把|将)?"
+    + _OA_REF
+    + "(?P<topic>"
+    + _OPINION
+    + r"))?"
     + r"再?(?P<verb>改写得|改写成|改写|改得|改成|改为|改|调整为|写得|换成)?更?"
-    + _STYLE + r"(?P<suffix>一点|一些|一下|点|些|版|版本)?" + _CARD_ONLY,
+    + _STYLE
+    + r"(?P<suffix>一点|一些|一下|点|些|版|版本)?"
+    + _CARD_ONLY,
     re.IGNORECASE,
 )
 _TASK_CODE = re.compile(r"(?:(?:原)?任务(?:编号)?|编号)? *([A-Fa-f0-9]{8})$")
@@ -103,25 +125,76 @@ def _approval(text):
     if match := _MATERIAL.fullmatch(text):
         weak = match["what"] in ("具体内容", "详细内容", "材料")
         return Followup("材料", code, "oa", contextual=weak and not code)
+    # These modifiers have no free-form slots or execution semantics.
+    request = text
+    text = re.sub(r"^(?:本轮|这次|本次)(?:不用|不要用|不使用)(?:长期)?(?:记忆|偏好),?", "", text)
+    personal = bool(re.match(r"^(?:请|请帮我|帮我)?按(?:照)?(?:我|本人)(?:的)?(?:习惯|偏好|常用格式)", text))
+    if personal:
+        text = re.sub(r"^(?:请|请帮我|帮我)?按(?:照)?(?:我|本人)(?:的)?(?:习惯|偏好|常用格式),?", "", text)
+    keep_time = False
+    layout = reminder = None
+    for _ in range(4):
+        prefix = re.match(
+            r"^(保留时间|保留起止时间|保留原时间|保留时段|提醒核对时间|分点|分条|按段落),?", text
+        )
+        suffix = re.search(
+            r",?(?:并|再)?(提醒核对时间|提醒我核对时间|加上时间核对提醒|核对提醒|分点|分条|分点写|改成分点|改成段落|按段落)$",
+            text,
+        )
+        token = prefix or suffix
+        if not token:
+            break
+        name = token[1]
+        text = text[token.end() :] if prefix else text[: token.start()]
+        if name.startswith("保留"):
+            keep_time = True
+        elif "提醒" in name:
+            reminder = "time" if "时间" in name else "normal"
+        else:
+            current = "paragraph" if "段落" in name else "points"
+            if layout and layout != current:
+                raise Clarify("请只选择一种格式，分点或段落。")
+            layout = current
+    if personal and re.fullmatch(r"(?:拟写|写|拟|起草)一[版份条]", text):
+        text = "拟写审批意见"
+    if not text and (layout or reminder):
+        return Followup(
+            "改写",
+            code,
+            "oa",
+            contextual=not code,
+            layout=layout,
+            reminder=reminder,
+            personal=personal,
+            keep_time=keep_time,
+        )
     draft = _DRAFT.fullmatch(text)
     if match := draft or _REWRITE.fullmatch(text):
         if not draft and not (match["verb"] or match["suffix"] or match["topic"]):
             return None
         style = match["style"]
         if style:
-            style = "formal" if style in ("正式", "书面") else "short"
+            style = "formal" if style in ("正式", "书面") else "standard" if style == "标准" else "short"
         return Followup(
             "拟写" if draft else "改写",
             code,
             "oa",
             style=style or "standard",
+            explicit_style=bool(style),
+            personal=personal,
+            layout=layout,
+            reminder=reminder,
+            keep_time=keep_time,
             contextual=not draft and not code and not match["topic"],
         )
     # A request to draft and submit in the same turn cannot be downgraded
     # silently to a partial edit, or turned into a request for a model to act.
-    if _DRAFT.match(text) or re.match(
-        _HEAD + "(?:把|将|修改|改写|编辑)" + _OA_REF + _OPINION, text
-    ) or (_MATERIAL.match(text) and re.search("授权|提交|同意|通过|批准", text)):
+    if (
+        (personal and re.search("拟|写|改|批准|授权|提交", request))
+        or _DRAFT.match(text)
+        or re.match(_HEAD + "(?:把|将|修改|改写|编辑)" + _OA_REF + _OPINION, text)
+        or (_MATERIAL.match(text) and re.search("授权|提交|同意|通过|批准", text))
+    ):
         raise Clarify("请单独发送「帮我拟一个审批意见」或「改得简短一点」。不会授权或提交。")
     return None
 
@@ -278,18 +351,24 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
               WHERE x.task_id=b.task_id AND p.subject=b.subject AND p.conversation=b.conversation
               AND p.epoch=b.epoch AND p.state='answered' AND d.reply_hash IS NOT NULL)"""
     from . import conversation_context
+
     ctx = row.get("context")
     if ctx:
         target = conversation_context.task_for_selection(db, row)
         if target:
             query += " AND b.task_id=?"
             params.append(target)
-        if not target and not (code or day) and ctx["selection"] in ("incomplete", "detached", "unavailable_view"):
+        if (
+            not target
+            and not (code or day)
+            and ctx["selection"] in ("incomplete", "detached", "unavailable_view")
+        ):
             raise Clarify("请在共享会话中选择原任务，或提供原任务的八位编号。")
         query += """ AND EXISTS (SELECT 1 FROM conversation_task_turns x JOIN conversation_turns p ON p.id=x.turn
                       WHERE x.task_id=b.task_id AND p.ticket IN (SELECT value FROM json_each(?))
                       AND p.state='answered' AND p.conversation=b.conversation AND p.epoch=b.epoch)"""
         import json
+
         params.append(json.dumps(list(ctx["seen"])))
     rows = db.execute(query + " ORDER BY t.rowid DESC", params)
     matches = []

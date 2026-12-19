@@ -20,6 +20,8 @@ from agentbridge.core.store_transactions import store_transaction
 
 
 def initialize(connection):
+    from . import conversation_opinion_facts
+    conversation_opinion_facts.initialize(connection)
     connection.executescript("""
         CREATE TABLE IF NOT EXISTS business_draft_material_reviews (
             review_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL,
@@ -79,6 +81,8 @@ def project(connection, source, draft, result, now):
     result['confirmation'] = {'reviewId': review['review_id'], 'expiresAt': review['expires_at']}
     if 'save' in result['allowedActions']:
         result['allowedActions'].append('confirm')
+    from . import conversation_opinion_facts
+    conversation_opinion_facts.project(connection,source,draft,review,result)
 
 
 def _review_summary(summary, *, changed=True):

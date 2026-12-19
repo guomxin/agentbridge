@@ -55,6 +55,8 @@ class CentralStorageTests(unittest.TestCase):
                 # New companion ledgers are additive; preserve every frozen
                 # pre-refactor object's SQL instead of regenerating the baseline.
                 additions = [
+                    ['table', 'conversation_opinion_evidence'],
+                    ['index', 'conversation_opinion_revision'],
                     ['table', 'skill_compatibility_reviews'],
                     ['index', 'skill_compatibility_edge'],
                     ['table', 'conversation_memory_settings'],

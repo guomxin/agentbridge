@@ -28,8 +28,9 @@ _STATUS = {
 
 
 def initialize(db):
-    from . import conversation_pending
+    from . import conversation_opinion_facts, conversation_pending
 
+    conversation_opinion_facts.initialize(db)
     conversation_pending.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_business_tasks(
@@ -48,7 +49,9 @@ def initialize(db):
 
 
 def erase(db, cid):
-    from . import conversation_pending
+    from . import conversation_opinion_facts, conversation_pending
+
+    conversation_opinion_facts.erase(db, cid)
 
     conversation_pending.erase(db, cid)
     db.execute(
@@ -478,6 +481,7 @@ def route(
                 hours=follow.hours,
                 explicit_resume=follow.explicit_resume,
                 style=follow.style,
+                wording=follow,
             )
         if sid and sid not in PROFILES:
             return None

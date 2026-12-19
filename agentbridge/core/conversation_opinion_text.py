@@ -1,12 +1,11 @@
 """Render revalidated OA evidence locally. Only summary() is suitable for chat."""
 
-from datetime import datetime
 import re
+from datetime import datetime
 
 from agentbridge.adapters.seeyon_missed_punch import MISSED_PUNCH_REASONS
 from agentbridge.adapters.seeyon_review_materials import MATERIALS_VERSION
 from agentbridge.core.business_draft_profiles import BY_PREPARE, BusinessDraftProfile
-
 
 # Closed vocabulary. No titles, body text, attachment names, previous opinions
 # or free-form reasons can become instructions or enter the drafted opinion.
@@ -68,8 +67,11 @@ def _punch_fields(fields, sections):
     _require(len(source) == 1 and isinstance(source[0], list))
     original = []
     for cell in source[0]:
-        _require(isinstance(cell, dict) and isinstance(cell.get("label"), str)
-                 and isinstance(cell.get("value"), str))
+        _require(
+            isinstance(cell, dict)
+            and isinstance(cell.get("label"), str)
+            and isinstance(cell.get("value"), str)
+        )
         if cell["value"].strip():
             original.append({"label": cell["label"].strip(), "value": cell["value"]})
     _require(_field(original, "开始时间") == _field(fields, "开始时间"))
@@ -169,22 +171,47 @@ def _validate(profile, review):
     return profile.review_kind
 
 
-def compose(profile, review, style):
-    """Trusted opinion field only. The caller binds the original task and rechecks the review."""
-    kind = _validate(profile, review)
+def reason(review):
+    if any(f["label"] == "补签原因" for f in review["fields"]):
+        value = _field(review["fields"], "补签原因").removeprefix("补签原因 ").strip()
+        if value in MISSED_PUNCH_REASONS and value != "其他":
+            return value
+
+
+def compose(profile, review, style, *, layout="paragraph", reminder="normal", keep_time=False):
+    """Trusted opinion field only. Use the same checked values as the evidence view."""
+    from . import conversation_opinion_facts as facts
+
+    _require(style in facts.STYLES and layout in ("paragraph", "points") and reminder in ("time", "normal"))
+    basis = facts.evidence(
+        profile, review, {"style": style, "layout": layout, "reminder": reminder, "keepTime": keep_time}
+    )
+    kind = profile.review_kind
     label, checks, action = _FOCUS[kind]
-    value = _anchor(kind, review)
-    if style == "short":
-        return f"请核对{label}（{value}）后{action}。"
+    main = basis["facts"][0]
+    value = main["value"]
+    if main["unit"] == "元" and not value.endswith("元"):
+        value += " 元"
+    if main["unit"] == "原单未注明":
+        value += "（请确认币种与单位）"
     fact = f"{label}为 {value}"
-    if kind == "missed_punch" and any(f["label"] == "补签原因" for f in review["fields"]):
-        reason = _field(review["fields"], "补签原因").removeprefix("补签原因 ").strip()
-        if reason in MISSED_PUNCH_REASONS and reason != "其他":
-            fact += f"，申请原因为{reason}"
-    if style == "formal":
-        return f"本次{fact}。请对{checks}逐项复核，确认符合相关要求后再{action}。"
-    _require(style == "standard")
-    return f"{fact}。请核对{checks}，无误后{action}。"
+    if len(basis["facts"]) > 1:
+        fact += "，申请原因为" + basis["facts"][1]["value"]
+    if reminder == "time":
+        checks = "起止时间、" + checks
+    if style == "short":
+        check = "的起止时间" if reminder == "time" else ""
+        if layout == "paragraph":
+            return f"请核对{label}（{value}）{check}后{action}。"
+        second = f"请核对{'起止时间' if reminder == 'time' else '原单'}后{action}。"
+    elif style == "formal":
+        fact = "本次" + fact
+        second = f"请对{checks}逐项复核，确认符合相关要求后再{action}。"
+    else:
+        second = f"请核对{checks}，无误后{action}。"
+    if layout == "points":
+        return f"一、{fact}。\n二、{second}"
+    return f"{fact}。{second}"
 
 
 def summary(profile, review):
@@ -192,7 +219,9 @@ def summary(profile, review):
     kind = _validate(profile, review)
     label, checks, _ = _FOCUS[kind]
     name = profile.entry_label.removeprefix("核对")
-    opinions = [section.get("rows") for section in review["sections"] if section.get("id") == "existing-opinions"]
+    opinions = [
+        section.get("rows") for section in review["sections"] if section.get("id") == "existing-opinions"
+    ]
     _require(not opinions or (len(opinions) == 1 and isinstance(opinions[0], list)))
     counts = []
     if review["attachments"]:

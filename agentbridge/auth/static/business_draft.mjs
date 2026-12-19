@@ -729,10 +729,50 @@ function appendReviewRows(document, target, fields, wrapped = true, register = (
   }
 }
 
-export function renderEvidence(document, target, review, kind = "") {
+function renderOpinionBasis(document, section, basis, linkTo) {
+  if (!basis?.facts?.length) return;
+  const heading = document.createElement("h3"), summary = document.createElement("p");
+  heading.textContent = "审批意见依据";
+  summary.textContent = `草稿第 ${basis.revision} 版 · ${basis.style} · ${basis.layout}${basis.personalized ? " · 已采用个人偏好" : ""}`;
+  const cards = document.createElement("section");
+  cards.className = "review-focus";
+  cards.setAttribute("aria-label", "审批意见依据");
+  const group = label => {
+    const box = document.createElement("div"), title = document.createElement("h3");
+    title.textContent = label;
+    box.append(title);
+    cards.append(box);
+    return box;
+  };
+  const facts = group("可核实事实");
+  for (const fact of basis.facts) {
+    const line = document.createElement("p"), rule = document.createElement("p");
+    line.textContent = `${fact.label} · ${fact.value}`;
+    rule.textContent = `${fact.rule} · ${fact.unit}`;
+    facts.append(line, rule);
+    for (const source of fact.sources || []) {
+      if (!/^review-(?:section-\d+-)?field-\d+$/.test(source.anchor)) continue;
+      const original = document.createElement("p");
+      original.append(linkTo(source.anchor, `查看原字段 · ${source.field}`));
+      facts.append(original);
+    }
+  }
+  for (const [label, items] of [["需要本人核对", basis.verify], ["缺少依据", basis.missing]]) {
+    if (!items?.length) continue;
+    const box = group(label);
+    for (const value of items) {
+      const item = document.createElement("p");
+      item.textContent = value;
+      box.append(item);
+    }
+  }
+  section.append(heading, summary, cards);
+}
+
+export function renderEvidence(document, target, review, kind = "", opinionBasis = null) {
   kind ||= review?.kind || "";
   const design = Object.hasOwn(REVIEW_DESIGNS, kind) ? REVIEW_DESIGNS[kind] : null;
-  const signature = JSON.stringify([review, kind]);
+  const signature = JSON.stringify([review, kind, opinionBasis]);
   if (target.dataset.signature === signature) return;
   const opened = new Map([...target.querySelectorAll("details")].map(item => [item.dataset.group, item.open]));
   const {overview, groups} = reviewSections(review, kind);
@@ -843,7 +883,9 @@ export function renderEvidence(document, target, review, kind = "") {
   }
   facts.hidden = !overviewFields.length;
   appendReviewRows(document, facts, overviewFields, true, register, linkTo);
-  section.append(kicker, heading, focus, facts, directory);
+  section.append(kicker, heading);
+  renderOpinionBasis(document, section, opinionBasis, linkTo);
+  section.append(focus, facts, directory);
   if (secondaryFacts.length) groups.unshift(['单据补充信息', secondaryFacts]);
   if (focusOriginals.length) groups.push(['核对字段原文', focusOriginals]);
   for (const [name, fields] of groups) {
@@ -1350,7 +1392,10 @@ export function mountBusinessDraft(config, document, window) {
       const hasSourceReview = Boolean(currentReview && (currentReview.title || currentReview.fields?.length || currentReview.groups?.length || currentReview.sections?.length));
       if (node('draft-evidence')) node('draft-evidence').hidden = !hasSourceReview;
       if (node('draft-evidence-link')) node('draft-evidence-link').hidden = !hasSourceReview;
-      if (hasSourceReview) renderEvidence(document, node("draft-evidence"), currentReview, view.current.ui?.reviewKind || "");
+      if (hasSourceReview) {
+        const basis = !view.dirty && !view.conflict && !preview ? view.current.ui?.opinionBasis : null;
+        renderEvidence(document, node("draft-evidence"), currentReview, view.current.ui?.reviewKind || "", basis);
+      }
       const outcome = node("review-effect");
       if (outcome) outcome.textContent = currentReview.effect || outcome.dataset.fallback || view.current.ui?.effect || "执行已核对的本次操作";
       const scope = node("review-effect-scope");
