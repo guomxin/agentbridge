@@ -50,6 +50,7 @@ CAPABILITY_SPECS: tuple[CapabilityMeta, ...] = (
         label='人员、部门与项目目录',
         description='人员、部门和项目检索（用于消歧及选择查询条件）',
         pack='taihua_logs',
+        exportable=True,
     ),
     CapabilityMeta(
         name='database.logs.query',
@@ -76,6 +77,7 @@ CAPABILITY_SPECS: tuple[CapabilityMeta, ...] = (
         label='日志评论分析',
         description='日志评论分析（评论及关联日志正文；反馈、问答与跟进证据）',
         pack='taihua_logs',
+        exportable=True,
     ),
     CapabilityMeta(
         name='database.free.read',

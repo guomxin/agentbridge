@@ -40,7 +40,13 @@ class DatabaseHardeningTests(unittest.TestCase):
         self.assertEqual(set(registry.CAPABILITIES), set(registry.CAPABILITY_LABELS))
         self.assertEqual(
             registry.EXPORTABLE_CAPABILITIES,
-            frozenset({'database.free.read', 'database.logs.query', 'database.logs.analyze'}),
+            frozenset({
+                'database.free.read',
+                'database.logs.query',
+                'database.logs.analyze',
+                'database.comments.analyze',
+                'database.directory',
+            }),
         )
         self.assertEqual(len(registry.capabilities_for_pack('generic')), 3)
         self.assertEqual(len(registry.capabilities_for_pack('taihua_logs')), 8)

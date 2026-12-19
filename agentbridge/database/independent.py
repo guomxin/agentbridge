@@ -401,19 +401,31 @@ class IndependentDatabase:
         capability = next((c for c in ('database.logs.query', 'database.logs.content_analyze') if c in granted), None)
         if capability is None:
             raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
-        result = self.execute(subject, capability, {'log_id': log_id}, source_id, original=True)
+        include_comments = 'database.comments.analyze' in granted
+        result = self.execute(subject, capability, {'log_id': log_id}, source_id, original=True, include_comments=include_comments)
         if not result['rows']:
             raise DatabaseRejected('DATABASE_LOG_NOT_FOUND')
         from agentbridge.database.content import plain_text
         from agentbridge.database.evidence import text_revision
         row = result['rows'][0]
+        comments = [
+            {
+                'id': str(c['id']),
+                'author': c.get('commenter') or c.get('commenter_username'),
+                'created_at': str(c['created_at']) if c.get('created_at') is not None else None,
+                'text': plain_text(c.get('content', '')),
+            }
+            for c in result.get('original_comments', [])
+        ]
         return {'source_id': source_id, 'source_name':result['source_name'], 'id': str(row['id']), 'author': row.get('fullname') or row.get('username'),
                 'log_date': row['log_date'], 'department': row.get('current_department'),
+                'project': row.get('project'), 'hours': row.get('hours'),
                 'log_type': row.get('type_code'), 'updated_at': row.get('updated_at'),
                 'queried_at': result['queried_at'], 'revision': text_revision(row['content']),
-                'paragraphs': [{'number': i, 'text': text} for i, text in enumerate(plain_text(row['content']).split('\n'), 1)]}
+                'paragraphs': [{'number': i, 'text': text} for i, text in enumerate(plain_text(row['content']).split('\n'), 1)],
+                'comments_visible': include_comments, 'comments': comments}
 
-    def execute(self, subject, capability, arguments, source_id=None, *, original=False, check_report_query=None, read_task_id=None):
+    def execute(self, subject, capability, arguments, source_id=None, *, original=False, include_comments=False, check_report_query=None, read_task_id=None):
         if source_id is None:
             source_id = self.resolve_omitted_source(subject)
         try:
@@ -434,7 +446,7 @@ class IndependentDatabase:
             if not acquired: raise DatabaseRejected('DATABASE_BUSY')
             if original:
                 if set(arguments) != {'log_id'}: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-                result=self._execute(subject,capability,arguments,grant,source_id,original=True)
+                result=self._execute(subject,capability,arguments,grant,source_id,original=True,include_comments=include_comments)
             else:
                 result=self._execute(subject,capability,arguments,grant,source_id)
             details = {'source_id':source_id, **{k:result[k] for k in ('query_id','sql_sha256','truncated')}}
@@ -450,7 +462,7 @@ class IndependentDatabase:
             if acquired: slot.release()
             _SLOTS.release()
 
-    def _execute(self, subject, capability, arguments, grant, source_id, *, export=False, original=False):
+    def _execute(self, subject, capability, arguments, grant, source_id, *, export=False, original=False, include_comments=False):
         import psycopg
         from agentbridge.database.sources import (
             _REAL_CONNECT,
@@ -466,6 +478,8 @@ class IndependentDatabase:
         config=record['active']
         plan=None
         directory_entity=None
+        directory_dept_root=None
+        directory_descendants=False
         if capability=='database.schema':
             if not isinstance(arguments, dict) or set(arguments) - {'include_freshness'}:
                 raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
@@ -488,25 +502,58 @@ class IndependentDatabase:
             except ValueError: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS') from None
             statement,params=plan.statement,plan.params
         elif capability=='database.directory':
-            if not isinstance(arguments,dict) or set(arguments)-{'entity','keyword','parent_id','after_id'} or arguments.get('entity') not in {'users','departments','projects'} or not isinstance(arguments.get('keyword',''),str) or len(arguments.get('keyword',''))>100:
+            allowed_dir_keys = {'entity','keyword','parent_id','dept_id','include_descendants','after_id'}
+            if not isinstance(arguments,dict) or set(arguments)-allowed_dir_keys or arguments.get('entity') not in {'users','departments','projects'} or not isinstance(arguments.get('keyword',''),str) or len(arguments.get('keyword',''))>100:
                 raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
             entity,keyword=arguments['entity'],arguments.get('keyword','')
             directory_entity=entity
+            directory_dept_root=None
+            directory_descendants=arguments.get('include_descendants', False)
+            if type(directory_descendants) is not bool:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
             if 'parent_id' in arguments and entity!='departments':
                 raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-            if entity=='users':
-                statement='SELECT id,username,fullname,dept_id,status FROM analysis.users WHERE strpos(fullname,%s)>0 OR strpos(username,%s)>0 ORDER BY id'
-                params=[keyword,keyword]
-            else:
-                statement=f'SELECT id,name,status FROM analysis.{entity} WHERE strpos(name,%s)>0 ORDER BY id'
-                params=[keyword]
+            if ('dept_id' in arguments or 'include_descendants' in arguments) and entity!='users':
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+            if directory_descendants and 'dept_id' not in arguments:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
             try:
-                for field in ('parent_id','after_id'):
-                    if field in arguments:
-                        value=positive_id(arguments[field])
-                        clause='parent_id = %s' if field=='parent_id' else 'id > %s'
-                        statement=statement.replace(' WHERE ', ' WHERE (', 1).replace(' ORDER BY id', ') AND '+clause+' ORDER BY id')
-                        params.append(value)
+                if 'dept_id' in arguments:
+                    directory_dept_root=positive_id(arguments['dept_id'])
+                if entity=='users':
+                    prefix_sql = department_scope_sql(True) if directory_descendants else ''
+                    params = ([ [directory_dept_root] ] if directory_descendants else []) + [keyword, keyword]
+                    clauses = ['(strpos(u.fullname,%s)>0 OR strpos(u.username,%s)>0)']
+                    if directory_descendants:
+                        clauses.append('u.dept_id IN (SELECT id FROM selected_departments)')
+                    elif directory_dept_root is not None:
+                        clauses.append('u.dept_id = %s')
+                        params.append(directory_dept_root)
+                    if 'after_id' in arguments:
+                        clauses.append('u.id > %s')
+                        params.append(positive_id(arguments['after_id']))
+                    statement = (
+                        f"{prefix_sql}SELECT u.id,u.username,u.fullname,u.dept_id,d.name AS department_name,u.status "
+                        f"FROM analysis.users u LEFT JOIN analysis.departments d ON d.id=u.dept_id "
+                        f"WHERE {' AND '.join(clauses)} ORDER BY u.id"
+                    )
+                elif entity=='departments':
+                    params=[keyword]
+                    clauses=['strpos(d.name,%s)>0']
+                    if 'parent_id' in arguments:
+                        clauses.append('d.parent_id = %s')
+                        params.append(positive_id(arguments['parent_id']))
+                    if 'after_id' in arguments:
+                        clauses.append('d.id > %s')
+                        params.append(positive_id(arguments['after_id']))
+                    statement=f"SELECT d.id,d.name,d.status FROM analysis.departments d WHERE {' AND '.join(clauses)} ORDER BY d.id"
+                else:
+                    params=[keyword]
+                    clauses=['strpos(name,%s)>0']
+                    if 'after_id' in arguments:
+                        clauses.append('id > %s')
+                        params.append(positive_id(arguments['after_id']))
+                    statement=f"SELECT id,name,status FROM analysis.projects WHERE {' AND '.join(clauses)} ORDER BY id"
             except ValueError:
                 raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS') from None
         elif capability=='database.free.read':
@@ -525,7 +572,7 @@ class IndependentDatabase:
                 check_role(conn)
                 if capability=='database.schema' and arguments.get('include_freshness') is True and config['template_pack']=='taihua_logs':
                     freshness=conn.execute('SELECT min(log_date) AS min_log_date, max(log_date) AS max_log_date, count(*) AS total_logs FROM analysis.work_logs').fetchone()
-                if directory_entity=='departments' or (plan and plan.include_descendants):
+                if directory_entity=='departments' or (directory_entity=='users' and directory_descendants) or (plan and plan.include_descendants):
                     use_cache = connect is _REAL_CONNECT
                     cached_hierarchy = get_cached_hierarchy(self.home, source_id, record['revision']) if use_cache else None
                     if cached_hierarchy is None:
@@ -537,22 +584,27 @@ class IndependentDatabase:
                     if not hierarchy_available and (arguments.get('include_descendants') or 'parent_id' in arguments):
                         raise DatabaseRejected('DATABASE_HIERARCHY_UNAVAILABLE')
                     if directory_entity=='departments' and hierarchy_available:
-                        statement=statement.replace('SELECT id,name,status', 'SELECT id,name,parent_id,status')
-                if plan and plan.department_roots:
-                    roots=list(plan.department_roots)
+                        statement=statement.replace(
+                            'SELECT d.id,d.name,d.status FROM analysis.departments d',
+                            'SELECT d.id,d.name,d.parent_id,pd.name AS parent_name,d.status FROM analysis.departments d LEFT JOIN analysis.departments pd ON pd.id=d.parent_id',
+                        )
+                scope_roots = list(plan.department_roots) if (plan and plan.department_roots) else ([directory_dept_root] if (directory_entity=='users' and directory_descendants and directory_dept_root is not None) else [])
+                scope_descendants = plan.include_descendants if plan else directory_descendants
+                if scope_roots:
+                    roots=scope_roots
                     found=conn.execute('SELECT id FROM analysis.departments WHERE id = ANY(%s)',[roots]).fetchall()
                     if {int(x['id']) for x in found}!=set(roots):
                         raise DatabaseRejected('DATABASE_DEPARTMENT_NOT_FOUND')
-                    scoped=conn.execute(department_scope_sql(plan.include_descendants)+
+                    scoped=conn.execute(department_scope_sql(scope_descendants)+
                         'SELECT d.id,d.name FROM analysis.departments d JOIN selected_departments s ON s.id=d.id ORDER BY d.id LIMIT 1001', [roots]).fetchall()
                     if len(scoped)>1000:
                         raise DatabaseRejected('DATABASE_SCOPE_TOO_LARGE')
                     resolved_scope={'root_ids':[str(x) for x in roots],
-                        'include_descendants':plan.include_descendants,'basis':'current_department_membership',
+                        'include_descendants':scope_descendants,'basis':'current_department_membership',
                         'verification':'database_same_transaction','status_filter':'none',
                         'departments':[{'id':str(x['id']),'name':x['name']} for x in scoped]}
                     # Bind cursors to the actual hierarchy as well as the requested filters.
-                    if plan.include_descendants:
+                    if plan and plan.include_descendants:
                         scope_fingerprint=hashlib.sha256(json.dumps(resolved_scope,sort_keys=True).encode()).hexdigest()
                         if 'after' in arguments and arguments['after']['department_scope']!=scope_fingerprint:
                             raise DatabaseRejected('DATABASE_SCOPE_CHANGED')
@@ -589,6 +641,17 @@ class IndependentDatabase:
                             # Keep a lookahead row; do not read a huge batch only to discard it later.
                             row_limit=min(row_limit,len(rows)-1)
                             break
+                original_comments=[]
+                if original and include_comments and rows:
+                    comment_grant,_=self.snapshot(subject,'database.comments.analyze',source_id)
+                    original_comments=conn.execute(
+                        'SELECT m.id,m.created_at,m.user_id AS commenter_id,cu.username AS commenter_username,'
+                        'cu.fullname AS commenter,m.content '
+                        'FROM analysis.work_log_comments m LEFT JOIN analysis.users cu ON cu.id=m.user_id '
+                        'WHERE m.work_log_id = %s ORDER BY m.created_at ASC,m.id ASC LIMIT 200',
+                        [positive_id(arguments['log_id'])],
+                    ).fetchall()
+                    self.unchanged(subject,'database.comments.analyze',source_id,comment_grant,record)
                 conn.rollback()
         except DatabaseRejected: raise
         except psycopg.Error as exc: raise DatabaseRejected(classify_pg_error(exc)) from None
@@ -606,6 +669,8 @@ class IndependentDatabase:
             result['semantic_catalog'] = TAIHUA_SEMANTIC_CATALOG
             if freshness is not None:
                 result['freshness'] = freshness
+        if original and include_comments:
+            result['original_comments'] = original_comments
         if resolved_scope is not None:
             result['resolved_department_scope']=resolved_scope
         # JSON/JavaScript cannot round-trip bigint IDs as numbers.
@@ -621,7 +686,7 @@ class IndependentDatabase:
             result['next_after_id']=result['rows'][-1]['id'] if result['truncated'] else None
             result['directory_semantics']={'match':'literal_substring','status_meaning':'unverified',
                 'hierarchy_available':hierarchy_available if directory_entity=='departments' else None,
-                'instructions':'空候选不等于实体不存在；可缩短关键词重查。同名须按父级/标识消歧，不混用其他系统 ID，不按未知 status 排除。after_id 翻页须保持 entity、keyword、parent_id。'}
+                'instructions':'空候选不等于实体不存在；可缩短关键词重查。同名须按父级/标识消歧，不混用其他系统 ID，不按未知 status 排除。users 支持 dept_id 与 include_descendants=true 筛选当前部门成员；after_id 翻页须保持 entity、keyword、parent_id、dept_id 与 include_descendants。'}
         if plan and plan.count_statement and not export and not original:
             add_evidence(result,plan,total_matching)
             if plan.include_descendants and result['next_cursor']:

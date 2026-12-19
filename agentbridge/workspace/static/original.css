@@ -266,6 +266,13 @@ dd { margin: 0; line-height: 1.6; font-size: 14px; font-variant-numeric: tabular
 }
 .paragraph:last-child { margin-bottom: 0; }
 .paragraph.highlight { background: var(--highlight-bg); border-color: var(--highlight-border); border-radius: 0 6px 6px 0; }
+.comments-section { border-top: 1px solid var(--line); }
+.comments-section h2 { font-size: 16px; margin-bottom: 14px; color: var(--ink-soft); }
+.comment-item { padding: 12px 14px; margin-bottom: 10px; border: 1px solid var(--line); border-left: 3px solid transparent; border-radius: 10px; background: var(--surface-head); scroll-margin-block: 24px; }
+.comment-item:last-child { margin-bottom: 0; }
+.comment-item.highlight { background: var(--highlight-bg); border-left-color: var(--highlight-border); }
+.comment-meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+.comment-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; color: var(--ink); font-size: 14px; }
 .footnote { padding: 16px 36px; color: var(--muted); border-top: 1px solid var(--line); font-size: 12px; line-height: 1.8; }
 
 .notice { background: var(--notice-bg); border: 1px solid var(--notice-border); color: var(--notice-color); border-radius: 10px; padding: 14px 18px; line-height: 1.7; }

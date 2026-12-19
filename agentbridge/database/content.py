@@ -84,6 +84,8 @@ INPUT_SCHEMAS = {
     'database.directory': object_schema({'entity': {'enum': ['users', 'departments', 'projects']},
                                           'keyword': {'type': 'string', 'maxLength': 100},
                                           'parent_id': ID_SCHEMA,
+                                          'dept_id': ID_SCHEMA,
+                                          'include_descendants': {'type': 'boolean', 'default': False},
                                           'after_id': ID_SCHEMA}, ('entity',)),
     'database.logs.query': object_schema({**FILTER_PROPERTIES, **PAGE_PROPERTIES,
         'page_size': {**PAGE_PROPERTIES['page_size'], 'default': 200},

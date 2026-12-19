@@ -94,7 +94,7 @@ class Reports:
         cap=args.get('query_capability'); query=args.get('query_arguments'); key=args.get('request_key')
         if cap not in EXPORTABLE_CAPABILITIES or not isinstance(query,dict) or not isinstance(key,str) or not 1<=len(key)<=128:
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-        if set(query)&{'after','page_size'}: raise DatabaseRejected('DATABASE_EXPORT_FILTERS_ONLY')
+        if set(query)&{'after','page_size','after_id','text_offset','expected_revision'}: raise DatabaseRejected('DATABASE_EXPORT_FILTERS_ONLY')
         grant,record=self.runtime.snapshot(owner,cap,sid)
         export_grant,_=self.runtime.snapshot(owner,'database.report.export',sid)
         fingerprint=hashlib.sha256(json.dumps(args,sort_keys=True,ensure_ascii=True).encode()).hexdigest()
