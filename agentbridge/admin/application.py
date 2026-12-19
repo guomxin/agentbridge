@@ -611,10 +611,11 @@ class AdminControlPlane:
     def database_grant_config(self, user_subject: str, source_id='taihua_primary') -> dict:
         if not isinstance(user_subject, str) or not any(user['user_subject'] == user_subject for user in self.users()):
             raise KeyError('中央账号不存在')
+        from agentbridge.database.registry import CAPABILITY_LABELS, is_advanced_capability
         from agentbridge.database.sources import Sources
         available = Sources(self.service.home).grantable_capabilities(source_id)
         return {'user_subject': user_subject, 'source_id':source_id, **self.database_grants.get(user_subject,source_id),
-                'available': [{'name':name,'description':description,'advanced':name == 'database.free.read'}
+                'available': [{'name':name,'label':CAPABILITY_LABELS.get(name, name),'description':description,'advanced':is_advanced_capability(name)}
                               for name,description in DATABASE_CAPABILITIES.items() if name in available],
                 'effective': 'next_call', 'token_reissue_required': False, 'gateway_restart_required': False}
 
