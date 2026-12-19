@@ -37,7 +37,8 @@ def source_id(value):
 def validate(value):
     keys = {'source_id','name','description','engine','host','port','dbname','username','sslmode',
             'allowed_relations','template_pack','statement_timeout_ms','export_rows','export_bytes'}
-    if not isinstance(value, dict) or set(value) != keys:
+    optional_keys = {'max_concurrency', 'semantic_notes'}
+    if not isinstance(value, dict) or not keys.issubset(value) or (set(value) - keys - optional_keys):
         raise ValueError('数据源配置字段无效')
     source_id(value['source_id'])
     for key in ('name','host','dbname','username'):
@@ -60,7 +61,20 @@ def validate(value):
         raise ValueError('请填写完整限定的开放表或视图（schema.table）')
     if value['template_pack']=='taihua_logs' and not set(TAIHUA_RELATIONS).issubset(relations):
         raise ValueError('日志系统能力包需要五个 analysis 视图')
-    return {**value, 'allowed_relations':sorted(set(relations))}
+    normalized = {**value, 'allowed_relations': sorted(set(relations))}
+    if 'max_concurrency' in value:
+        mc = value['max_concurrency']
+        if type(mc) is not int or not 1 <= mc <= 4:
+            raise ValueError('单源并发上限须为 1 至 4 的整数')
+        normalized['max_concurrency'] = mc
+    if 'semantic_notes' in value:
+        notes = value['semantic_notes']
+        if not isinstance(notes, list) or len(notes) > 10 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 300 for item in notes
+        ):
+            raise ValueError('语义说明须为最多 10 条、每条不超过 300 字的文本列表')
+        normalized['semantic_notes'] = [item.strip() for item in notes]
+    return normalized
 
 
 class Sources:
@@ -152,13 +166,15 @@ class Sources:
                 if not isinstance(password,str) or not password or len(password)>4096: raise ValueError('凭据无效')
                 ref=f'{sid}:{uuid4().hex}'
                 self.secrets.save(ref,{'password':password})
+                new['credential_updated_at']=datetime.now(timezone.utc).isoformat()
             if not ref: raise ValueError('请安全配置只读数据库密码')
             new.update(draft={**config,'credential_ref':ref},draft_revision=revision+1,preflight={'status':'pending'})
         elif action=='preflight':
             if not old: raise ValueError('请先保存草稿')
+            checked_at=datetime.now(timezone.utc).isoformat()
             try:
                 metadata=preflight(self,old['draft'])
-                new['preflight']={'status':'passed','revision':old['draft_revision'],'objects':metadata}
+                new['preflight']={'status':'passed','revision':old['draft_revision'],'checked_at':checked_at,'objects':metadata}
             except Exception as exc:
                 from agentbridge.database.independent import DatabaseRejected
                 import psycopg
@@ -168,7 +184,7 @@ class Sources:
                     code = classify_pg_error(exc)
                 else:
                     code = 'DATABASE_PREFLIGHT_FAILED'
-                new['preflight']={'status':'failed','revision':old['draft_revision'],'code':code}
+                new['preflight']={'status':'failed','revision':old['draft_revision'],'checked_at':checked_at,'code':code}
         elif action=='enable':
             if not old or old['preflight'].get('status')!='passed' or old['preflight'].get('revision')!=old['draft_revision']:
                 raise ValueError('当前草稿尚未通过只读预检')

@@ -29,6 +29,47 @@ _SOURCE_LOCK = threading.Lock()
 _SOURCE_SLOTS = {}
 
 
+def acquire_source_slot(source_id: str, limit: int = 2):
+    """Acquire a per-source slot respecting dynamic max_concurrency (1..4)."""
+    cap = max(1, min(4, int(limit or 2)))
+    with _SOURCE_LOCK:
+        entry = _SOURCE_SLOTS.get(source_id)
+        if not isinstance(entry, tuple) or entry[0] != cap:
+            entry = (cap, threading.BoundedSemaphore(cap))
+            _SOURCE_SLOTS[source_id] = entry
+        slot = entry[1]
+    return slot if slot.acquire(blocking=False) else None
+
+
+def _summarize_explain_plan(raw_json):
+    """Extract compact cost/node/relation summary from EXPLAIN (FORMAT JSON)."""
+    doc = raw_json[0] if isinstance(raw_json, list) and raw_json else {}
+    root = doc.get('Plan') if isinstance(doc, dict) else {}
+    if not isinstance(root, dict):
+        root = {}
+    relations = []
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        rel = node.get('Relation Name')
+        if rel:
+            schema = node.get('Schema')
+            full = f'{schema}.{rel}' if schema else str(rel)
+            if full not in relations:
+                relations.append(full)
+        for child in node.get('Plans') or []:
+            walk(child)
+    walk(root)
+    return {
+        'node_type': root.get('Node Type'),
+        'startup_cost': root.get('Startup Cost'),
+        'total_cost': root.get('Total Cost'),
+        'plan_rows': root.get('Plan Rows'),
+        'plan_width': root.get('Plan Width'),
+        'relations_scanned': relations,
+    }
+
+
 class DatabaseRejected(ValueError):
     def __init__(self, code, *, recovery=None):
         super().__init__(code)
@@ -358,9 +399,10 @@ class IndependentDatabase:
             names=[n for n in granted if n in sources.capabilities(config)]
             if not names: continue
             if 'database.report.export' in names: names.append('database.report.download')
+            notes = [*pack_notes(config['template_pack']), *config.get('semantic_notes', [])]
             items.append({'source_id':sid,'name':config['name'],'description':config['description'],
                 'capabilities':[{'name':n,'description':CAPABILITIES.get(n,'下载本人短期 CSV 文件'), 'input_schema':INPUT_SCHEMAS[n]} for n in names],
-                'notes':pack_notes(config['template_pack']),
+                'notes':notes,
                 'allowed_relations':config['allowed_relations'],'requires_business_session':False})
         if source_id is not None:
             if not items: raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
@@ -439,9 +481,10 @@ class IndependentDatabase:
             return reports.export(subject,source_id,arguments) if capability.endswith('export') else reports.download(subject,source_id,arguments)
         grant=self.grants.authorize(subject,capability,source_id)
         if not _SLOTS.acquire(blocking=False): raise DatabaseRejected('DATABASE_BUSY')
-        with _SOURCE_LOCK:
-            slot=_SOURCE_SLOTS.setdefault(source_id,threading.BoundedSemaphore(2))
-        acquired=slot.acquire(blocking=False)
+        record_for_limit = self._source_store().get(source_id, required=False) or {}
+        limit = ((record_for_limit.get('active') or {}).get('max_concurrency', 2))
+        slot = acquire_source_slot(source_id, limit)
+        acquired = slot is not None
         try:
             if not acquired: raise DatabaseRejected('DATABASE_BUSY')
             if original:
@@ -557,9 +600,49 @@ class IndependentDatabase:
             except ValueError:
                 raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS') from None
         elif capability=='database.free.read':
-            if not isinstance(arguments,dict) or set(arguments)!={'sql'}: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+            if not isinstance(arguments,dict) or set(arguments)-{'sql','dry_run'} or 'sql' not in arguments:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+            if type(arguments.get('dry_run', False)) is not bool:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
             statement,params=validate_sql(arguments['sql'],config['allowed_relations']),[]
         else: raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
+        dry_run = capability == 'database.free.read' and arguments.get('dry_run') is True
+        if dry_run:
+            explain_row = None
+            try:
+                with connect(sources, config) as conn:
+                    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+                    check_role(conn)
+                    explain_row = conn.execute('EXPLAIN (FORMAT JSON) ' + statement, params or None).fetchone()
+                    conn.rollback()
+            except DatabaseRejected:
+                raise
+            except psycopg.Error as exc:
+                raise DatabaseRejected(classify_pg_error(exc)) from None
+            self.unchanged(subject, capability, source_id, grant, record)
+            raw_plan = None
+            if isinstance(explain_row, dict):
+                raw_plan = explain_row.get('QUERY PLAN') or next(iter(explain_row.values()), None)
+            elif isinstance(explain_row, (list, tuple)) and explain_row:
+                raw_plan = explain_row[0]
+            result_notes = [*(NOTES if config['template_pack']=='taihua_logs' else []), *config.get('semantic_notes', [])]
+            return {
+                'query_id': uuid4().hex,
+                'capability': capability,
+                'source_id': source_id,
+                'source_name': config['name'],
+                'source_revision': record['revision'],
+                'queried_at': datetime.now(timezone.utc).isoformat(),
+                'dry_run': True,
+                'columns': [],
+                'rows': [],
+                'truncated': False,
+                'row_limit': 0,
+                'explain_summary': _summarize_explain_plan(raw_plan),
+                'notes': result_notes,
+                'sql_sha256': hashlib.sha256(statement.encode()).hexdigest(),
+                'executed_sql': statement,
+            }
         row_limit=config['export_rows'] if export else (plan.limit if plan else 200)
         total_matching=None
         resolved_scope=None
@@ -659,7 +742,8 @@ class IndependentDatabase:
         if export and len(rows)>row_limit: raise DatabaseRejected('DATABASE_EXPORT_LIMIT_EXCEEDED')
         result={'query_id':uuid4().hex,'capability':capability,'source_id':source_id,'source_name':config['name'],'source_revision':record['revision'],
             'queried_at':datetime.now(timezone.utc).isoformat(),'columns':columns,'rows':rows[:row_limit],
-            'truncated':len(rows)>row_limit,'row_limit':row_limit,'notes':NOTES if config['template_pack']=='taihua_logs' else [],
+            'truncated':len(rows)>row_limit,'row_limit':row_limit,
+            'notes':[*(NOTES if config['template_pack']=='taihua_logs' else []), *config.get('semantic_notes', [])],
             'sql_sha256':hashlib.sha256(statement.encode()).hexdigest(),'executed_sql':statement}
         if capability == 'database.logs.analyze' and arguments.get('group_by') == 'project_hours_top10':
             result['notes'] = [*result['notes'], '名次按筛选范围内全部关联项目的登记工时降序排列；同工时按项目 ID 升序取前十。未关联项目若有记录则在末行单列，名次为空。']

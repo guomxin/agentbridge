@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from agentbridge.core.data_source_secrets import ProtectedJsonStore
 from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
-from agentbridge.database.independent import DatabaseRejected, _SLOTS, _SOURCE_LOCK, _SOURCE_SLOTS
+from agentbridge.database.independent import DatabaseRejected, _SLOTS, acquire_source_slot
 from agentbridge.database.registry import EXPORTABLE_CAPABILITIES
 import threading
 import time
@@ -95,6 +95,8 @@ class Reports:
         if cap not in EXPORTABLE_CAPABILITIES or not isinstance(query,dict) or not isinstance(key,str) or not 1<=len(key)<=128:
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
         if set(query)&{'after','page_size','after_id','text_offset','expected_revision'}: raise DatabaseRejected('DATABASE_EXPORT_FILTERS_ONLY')
+        if cap == 'database.free.read' and query.get('dry_run') is True:
+            raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
         grant,record=self.runtime.snapshot(owner,cap,sid)
         export_grant,_=self.runtime.snapshot(owner,'database.report.export',sid)
         fingerprint=hashlib.sha256(json.dumps(args,sort_keys=True,ensure_ascii=True).encode()).hexdigest()
@@ -112,8 +114,8 @@ class Reports:
         try:
             global_slot=_SLOTS.acquire(blocking=False)
             if not global_slot: raise DatabaseRejected('DATABASE_BUSY')
-            with _SOURCE_LOCK: slot=_SOURCE_SLOTS.setdefault(sid,threading.BoundedSemaphore(2))
-            local_slot=slot.acquire(blocking=False)
+            slot = acquire_source_slot(sid, (record.get('active') or {}).get('max_concurrency', 2))
+            local_slot = slot is not None
             if not local_slot: raise DatabaseRejected('DATABASE_BUSY')
             result=self.runtime._execute(owner,cap,query,grant,sid,export=True)
             export_bytes=record['active']['export_bytes']

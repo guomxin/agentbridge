@@ -108,8 +108,12 @@ INPUT_SCHEMAS = {
         'commenter_id': ID_SCHEMA, 'mode': {'enum': list(COMMENT_MODES), 'default': 'feedback'},
         'date_basis': {'enum': ['comment_created_at', 'log_date'], 'default': 'comment_created_at'},
         'search_in': {'enum': ['comments', 'logs', 'both'], 'default': 'comments'}}, DATES),
-    'database.free.read': object_schema({'sql': {'type': 'string', 'minLength': 1, 'maxLength': 16000,
-        'description': '单条获准对象上的只读 SELECT/CTE；函数受白名单限制，不支持 strpos 或递归 CTE。文本可用 LIKE/ILIKE，但 % 和 _ 是通配符；字面关键词优先标准日志 keywords。检查 truncated；需要段落引用时按返回的日志 ID 调用现有日志查询，不能编造来源链接。'}}, ('sql',)),
+    'database.free.read': object_schema({
+        'sql': {'type': 'string', 'minLength': 1, 'maxLength': 16000,
+                'description': '单条获准对象上的只读 SELECT/CTE；函数受白名单限制，不支持 strpos 或递归 CTE。文本可用 LIKE/ILIKE，但 % 和 _ 是通配符；字面关键词优先标准日志 keywords。检查 truncated；需要段落引用时按返回的日志 ID 调用现有日志查询，不能编造来源链接。'},
+        'dry_run': {'type': 'boolean', 'default': False,
+                    'description': '为 true 时仅执行 EXPLAIN (FORMAT JSON) 返回预估代价摘要，不读取业务行（不执行 ANALYZE）。'},
+    }, ('sql',)),
 }
 for _cap in ('database.logs.query', 'database.logs.content_analyze'):
     INPUT_SCHEMAS[_cap]['required'] = []
