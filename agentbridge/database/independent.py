@@ -16,6 +16,7 @@ from agentbridge.database.registry import (
     CAPABILITIES,
     EXPORTABLE_CAPABILITIES,
     TAIHUA_NOTES as NOTES,
+    TAIHUA_SEMANTIC_CATALOG,
     pack_notes,
 )
 from agentbridge.database.sources import Sources, LEGACY, source_id as validate_source_id
@@ -158,6 +159,7 @@ def validate_sql(statement, allowed_relations=None):
         raise DatabaseRejected('DATABASE_SELECT_ONLY')
     functions = {'count', 'sum', 'avg', 'min', 'max', 'round', 'abs', 'ceil', 'ceiling', 'floor',
                  'lower', 'upper', 'length', 'char_length', 'btrim', 'ltrim', 'rtrim', 'substring',
+                 'to_char', 'concat', 'concat_ws', 'string_agg', 'replace', 'left', 'right', 'split_part', 'initcap',
                  'date_trunc', 'date_part', 'extract', 'row_number', 'rank', 'dense_rank', 'lag', 'lead'}
     types = {'date','timestamp','timestamptz','interval','text','varchar','numeric','int2','int4','int8','float4','float8','bool'}
     ctes = set()
@@ -389,8 +391,20 @@ class IndependentDatabase:
         plan=None
         directory_entity=None
         if capability=='database.schema':
-            if arguments!={}: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-            statement="SELECT table_schema,table_name,column_name,data_type FROM information_schema.columns WHERE (table_schema||'.'||table_name)=ANY(%s) ORDER BY table_schema,table_name,ordinal_position"
+            if not isinstance(arguments, dict) or set(arguments) - {'include_freshness'}:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+            if type(arguments.get('include_freshness', False)) is not bool:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+            statement=(
+                "SELECT c.table_schema,c.table_name,c.column_name,c.data_type,d.description AS column_comment "
+                "FROM information_schema.columns c "
+                "LEFT JOIN pg_catalog.pg_namespace n ON n.nspname=c.table_schema "
+                "LEFT JOIN pg_catalog.pg_class cl ON cl.relnamespace=n.oid AND cl.relname=c.table_name "
+                "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=cl.oid AND a.attname=c.column_name AND NOT a.attisdropped "
+                "LEFT JOIN pg_catalog.pg_description d ON d.objoid=cl.oid AND d.objsubid=a.attnum "
+                "WHERE (c.table_schema||'.'||c.table_name)=ANY(%s) "
+                "ORDER BY c.table_schema,c.table_name,c.ordinal_position"
+            )
             params=[config['allowed_relations']]
         elif capability in {'database.logs.query','database.logs.analyze','database.logs.content_analyze','database.comments.analyze'}:
             try:
@@ -427,11 +441,14 @@ class IndependentDatabase:
         total_matching=None
         resolved_scope=None
         hierarchy_available=None
+        freshness=None
         rows=[]
         try:
             with connect(sources,config) as conn:
                 conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
                 check_role(conn)
+                if capability=='database.schema' and arguments.get('include_freshness') is True and config['template_pack']=='taihua_logs':
+                    freshness=conn.execute('SELECT min(log_date) AS min_log_date, max(log_date) AS max_log_date, count(*) AS total_logs FROM analysis.work_logs').fetchone()
                 if directory_entity=='departments' or (plan and plan.include_descendants):
                     use_cache = connect is _REAL_CONNECT
                     cached_hierarchy = get_cached_hierarchy(self.home, source_id, record['revision']) if use_cache else None
@@ -507,6 +524,12 @@ class IndependentDatabase:
             'sql_sha256':hashlib.sha256(statement.encode()).hexdigest(),'executed_sql':statement}
         if capability == 'database.logs.analyze' and arguments.get('group_by') == 'project_hours_top10':
             result['notes'] = [*result['notes'], '名次按筛选范围内全部关联项目的登记工时降序排列；同工时按项目 ID 升序取前十。未关联项目若有记录则在末行单列，名次为空。']
+        if capability == 'database.logs.analyze' and arguments.get('group_by') == 'person_coverage':
+            result['notes'] = [*result['notes'], '已列出指定范围内全部人员（含未填报者），未按未知 status 字段自动排除历史/停用账号；请结合 user_status 与 last_log_date 核验。']
+        if capability == 'database.schema' and config['template_pack'] == 'taihua_logs':
+            result['semantic_catalog'] = TAIHUA_SEMANTIC_CATALOG
+            if freshness is not None:
+                result['freshness'] = freshness
         if resolved_scope is not None:
             result['resolved_department_scope']=resolved_scope
         # JSON/JavaScript cannot round-trip bigint IDs as numbers.

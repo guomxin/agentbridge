@@ -21,7 +21,8 @@ def source_reference(source_id, row, base_url=''):
     content = row.get('log_content', row.get('content', ''))
     revision = text_revision(content)
     path = f'/database/logs/{quote(source_id, safe="")}/{log_id}'
-    return {'source_url': base_url.rstrip('/') + path + '?revision=' + revision if base_url else None,
+    anchor = f"#comment-{row['id']}" if 'work_log_id' in row else ''
+    return {'source_url': base_url.rstrip('/') + path + '?revision=' + revision + anchor if base_url else None,
             'source_label': f"{row.get('fullname') or row.get('username') or '未署名'} · {row.get('log_date', '')} 日志",
             'source_revision_hash': revision}
 
@@ -110,7 +111,17 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         rows.pop()
         result['has_more'] = result['truncated'] = True
         metadata()
-    if rows and size() > plan.max_chars and not plan.comments:
+    if rows and size() > plan.max_chars and plan.comments:
+        context_text = rows[0].get('log_plain_text')
+        if isinstance(context_text, str) and context_text:
+            ctx_len = len(context_text) // 2
+            while ctx_len >= 0:
+                rows[0]['log_plain_text'] = context_text[:ctx_len] if ctx_len >= 200 else ''
+                rows[0]['log_context_truncated'] = True
+                if size() <= plan.max_chars or ctx_len < 200:
+                    break
+                ctx_len //= 2
+    if rows and size() > plan.max_chars:
         length = min(2000, len(texts[str(rows[0]['id'])]))
         while length > 0:
             fragment(rows[0], arguments.get('text_offset', 0), length)
