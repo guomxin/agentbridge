@@ -31,6 +31,7 @@ WORKSPACE_NODE = (
     "tests/test_workspace_history_integration.mjs",
     "tests/test_workspace_card_messages.mjs",
     "tests/test_workspace_business_cards.mjs",
+    "tests/test_workspace_conversations.mjs",
     "tests/test_workspace_progress.mjs",
     "tests/test_workspace_query_groups.mjs",
     "tests/test_workspace_request.mjs",
