@@ -512,7 +512,11 @@ def test_notifications_passes_clamped_wait_seconds_only_when_positive(tmp_path, 
         HTTPBadRequest=type("HTTPBadRequest", (Exception,), {}),
     )
     monkeypatch.setitem(sys.modules, "aiohttp", SimpleNamespace(web=fake_web))
-    monkeypatch.setitem(sys.modules, "nanobot_agentbridge.worker", SimpleNamespace(authenticated_session=fake_auth))
+    # A prior test can have imported worker already. Relative imports also
+    # resolve the cached package attribute, independently of sys.modules.
+    fake_worker = SimpleNamespace(authenticated_session=fake_auth)
+    monkeypatch.setitem(sys.modules, "nanobot_agentbridge.worker", fake_worker)
+    monkeypatch.setattr(sys.modules["nanobot_agentbridge"], "worker", fake_worker, raising=False)
     monkeypatch.setattr("nanobot_agentbridge.telegram_identity.verify_telegram_binding", fake_verify)
 
     host = SimpleNamespace(
