@@ -1,4 +1,5 @@
 // Private MCP calls. No turn ids, server responses or route metadata enter the model.
+import { validatePage } from "./conversation-page.js";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "./host-contract.js";
@@ -49,7 +50,7 @@ function validHistory(history) {
   return size <= 64000;
 }
 
-export async function openConversation({client, scope, message, active}) {
+export async function openConversation({client, scope, message, active, mediaCapability}) {
   let projection = {};
   let reserved = false, completed = false, refused = false, attempts = 0;
   const deadline = Date.now() + 120_000;
@@ -62,9 +63,10 @@ export async function openConversation({client, scope, message, active}) {
   }
   async function check(attempt, loadedHash) {
     if (projection.directReply || (projection.skillSystem && digest(projection.skillSystem) !== loadedHash)) return false;
-    if (!active() || completed || refused || attempt !== attempts + 1) return false;
+    if (!active() || completed || refused || attempt !== attempts + 1 || (projection.media && attempt !== 1)) return false;
     refused = true;
-    const decision = await call("check", {attempt, ...(loadedHash ? {loadedHash} : {})});
+    const decision = await call("check", {attempt, ...(loadedHash ? {loadedHash} : {}),
+      ...(projection.media ? {mediaProof:validatePage(projection.media,mediaCapability)} : {})});
     if (!active() || decision?.allowed !== true) return false;
     attempts = attempt;
     refused = false;
@@ -81,7 +83,7 @@ export async function openConversation({client, scope, message, active}) {
   }
   try {
     while (active() && Date.now() < deadline) {
-      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1}, Math.max(1, deadline - Date.now()));
+      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1, ...(mediaCapability?{mediaCapability}:{})}, Math.max(1, deadline - Date.now()));
       if (reply?.mode === "stop") return stopTicket(reply.reason);
       if (reply?.mode === "wait") {
         reserved = true;
@@ -100,10 +102,15 @@ export async function openConversation({client, scope, message, active}) {
         if (!valid(reply.skillSystem,98000) || [...reply.skillSystem].length > 49000) break;
         projection = {skillSystem:reply.skillSystem};
       }
+      if ("media" in reply) {
+        if (!mediaCapability || reply.history.length || projection.directReply || !projection.skillSystem) break;
+        validatePage(reply.media,mediaCapability);
+        projection.media=reply.media;
+      }
       if (!projection.directReply) {
         const charged = reply.history.reduce((size, p) =>
           size + 96 + Buffer.byteLength(p.prompt) + Buffer.byteLength(p.answer),
-          2048 + Buffer.byteLength(message) + Buffer.byteLength(projection.skillSystem || ""));
+          2048 + Buffer.byteLength(projection.media?.prompt ?? message) + Buffer.byteLength(projection.skillSystem || ""));
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
       return {mode:"shared", message, history:reply.history, ...projection, check, finish, stop,

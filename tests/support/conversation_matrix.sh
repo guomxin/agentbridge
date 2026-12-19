@@ -20,5 +20,4 @@ for option in "$@"; do
     fi
 done
 exec env -i AB_CONVERSATION_MATRIX=1 AB_MATRIX_OPENCLAW="$gateway" PATH="$(dirname "$node"):/usr/bin:/bin" LANG=en_US.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
-    /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))' \
-    "$PWD/.venv/bin/python" -B -u -m tests.support.conversation_matrix "$node" "$sdk" "$NANOBOT_PYTHON" "$@"
+    "$PWD/.venv/bin/python" -B -u -m tests.support.conversation_matrix_extractor "$node" "$sdk" "$NANOBOT_PYTHON" "$@"

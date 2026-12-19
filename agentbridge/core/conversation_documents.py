@@ -58,7 +58,8 @@ def _text(db, service, row, ticket):
     from .conversation_decisions import permitted
 
     turn = intake.source(db, row, ticket)
-    if not turn or turn["task_id"] or not permitted(db, service, turn, memory.scope(row)):
+    from . import conversation_media
+    if not turn or turn["task_id"] or conversation_media.restricted(db,turn["id"]) or not permitted(db, service, turn, memory.scope(row)):
         return None
     if (
         not describe(db, turn)

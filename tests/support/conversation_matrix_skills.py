@@ -130,11 +130,18 @@ class SkillSuite:
         count = sum(item["role"] == "assistant" for item in messages)
         return f"普通对话，当前可见 {count} 轮历史。"
 
+    def load_count(self):
+        # Owner history deliberately paginates at 100. Count actual events
+        # rather than saturating when all 36 directions are exercised.
+        with self.service.skills._connect() as db:
+            return db.execute("SELECT COUNT(*) FROM skill_load_events WHERE user_subject=?",
+                              (self.owner,)).fetchone()[0]
+
     def counters(self, models):
         return (
             {name: len(model.calls) for name, model in models.items()},
             len(self.observer.queries),
-            len(self.service.skills.load_history(self.owner, limit=100)),
+            self.load_count(),
         )
 
     def check_load(self, host, sid, optional, before, body, system):
@@ -342,13 +349,15 @@ class SkillSuite:
         assert before == self.counters(models)
         print("Data grant and skill assignment revocation checks passed")
 
-    def log_continuations(self, user, bots, models):
+    def log_continuations(self, user, bots, models, cross):
         receipts = []
-        for i, start in enumerate(ENDPOINTS):
+        for n in range(36 if cross else 6):
+            i, offset = n%6, n//6 if cross else 1
+            start = ENDPOINTS[i]
             _, answer = dispatch(user, bots, start, SUMMARY, self.selection(LOG))
             assert "暮云接口" in answer
             source = view(user)["messages"][-1]
-            second, third = ENDPOINTS[(i + 1) % 6], ENDPOINTS[(i + 2) % 6]
+            second, third = ENDPOINTS[(i + offset) % 6], ENDPOINTS[(i + 2*offset) % 6]
             queries = len(self.observer.queries)
             if second.endswith("telegram"):
                 time.sleep(1.02 - time.time() % 1)
@@ -376,10 +385,19 @@ class SkillSuite:
             assert len(actual) == 2 and "暮云接口" not in content(actual[0])
             assert content(actual[-1]) == "换成昨天的日志"
             receipts.append({"routes": [start, second, third], "rewriteQueries": 0, "changedDateQueries": 1})
+            if cross:
+                if second.endswith("telegram"):
+                    time.sleep(1.02-time.time()%1)
+                before=self.counters(models)
+                _,denied=dispatch(user,bots,second,"改查2026-02-30的日志")
+                assert denied and "暮云接口" not in denied and before == self.counters(models)
             print("Verified log scope", start, second, third)
+        if cross:
+            for index in (0,1):
+                assert len({tuple(r["routes"][index:index+2]) for r in receipts})==36
         return receipts
 
-    def run(self, users, bots, models, labels):
+    def run(self, users, bots, models, labels, *, cross=False):
         user = users["a"]
         initial = view(user)
         ends = {e["hostType"] + "-" + e["channel"]: e["id"] for e in initial["endpoints"]}
@@ -411,7 +429,7 @@ class SkillSuite:
         create("会话助手偏好")
         self.check_preference(user, bots, models)
         create("只改写与换日期")
-        followups = self.log_continuations(user, bots, models)
+        followups = self.log_continuations(user, bots, models, cross)
         create("来源及助手撤权")
         self.revoke_and_check(user, bots, models)
         assert not self.service.denied_business_attempts
@@ -431,7 +449,7 @@ class SkillSuite:
             "turns": self.records,
             "logContinuations": followups,
             "logQueries": len(self.observer.queries),
-            "skillLoads": len(self.service.skills.load_history(self.owner, limit=100)),
+            "skillLoads": self.load_count(),
             "catalogAndVersionChecks": True,
             "missingWorkLogSourceBlocked": True,
             "noPrivateReplay": True,

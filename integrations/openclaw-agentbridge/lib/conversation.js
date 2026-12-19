@@ -1,6 +1,8 @@
 // The provider, channel hooks and Context Engine can be registered by separate
 // plugin instances. Share the current, one-use route only in the Gateway process.
 import { randomUUID } from "node:crypto";
+import { capability } from "./conversation-page.js";
+import { sharedUpload, appendUpload } from "./conversation-media.js";
 import { registerConversationProvider, runtimeReply } from "./conversation-provider.js";
 import { authorizeConversation, conversationCall, conversationMeta, digest, openConversation, stopTicket, UNAVAILABLE } from "./conversation-turn.js";
 import { sameTelegramAccount, telegramBotRouteRef } from "./telegram-identity.js";
@@ -190,14 +192,15 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       if (!routeRef || routeRef !== telegramBotRouteRef(api.config,account,sender)) return reply();
       const requestKey = "tg:" + endpointKey.slice(9) + ":" + id;
       const raw = input.BodyForCommands || input.RawBody || input.Body;
-      const message = typeof raw === "string" ? raw.trim() : "";
+      const upload = runtimeModel && sharedUpload(receivedMessage,input,id);
+      const message = upload ? upload.message : typeof raw === "string" ? raw.trim() : "";
       const stamp = receivedMessage.timestamp ?? input.Timestamp;
       const receivedAt = Number.isSafeInteger(stamp) ? Math.floor(stamp > 1e12 ? stamp/1000 : stamp) : 0;
       const replyTo = quotedReply(input, receivedMessage, source.context, id, raw);
       const plain = !event.inboundAudio && !event.images?.length && (replyTo ||
         plainMessage(receivedMessage,source.context) && plainDispatch(input,id,raw)) &&
         receivedMessage.content?.trim() === message && message && message.length <= 20000;
-      const intent = plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
+      const intent = upload ? upload.intent : plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
         plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
         {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
@@ -223,7 +226,8 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         source.resume();
         return legacy();
       }
-      if (decision?.mode !== "shared" || intent.kind !== "text") return reply(decision?.reason);
+      if (decision?.mode !== "shared" || (intent.kind !== "text" && !upload)) return reply(decision?.reason);
+      if (upload) await appendUpload(api,identity.client,scope,upload.files);
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
         scope:{...scope,runId:randomUUID()}});
       if (!runtimeModel) return undefined;
@@ -255,7 +259,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   async function openReply(route) {
     const key = route.key;
     route.mode = "opening";
-    const result = await openConversation({...route, active:() => active(route)});
+    const result = await openConversation({...route, mediaCapability:capability(api,runtimeModel), active:() => active(route)});
     Object.assign(route,result);
     if (route.mode !== "shared") {
       api.logger.warn("AgentBridge conversation stopped at open");

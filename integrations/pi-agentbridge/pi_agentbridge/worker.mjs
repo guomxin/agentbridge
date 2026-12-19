@@ -1,10 +1,10 @@
 // One Pi SDK run per process. Only the parent owns MCP transport and business credentials.
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
 let runId;
 let currentStage = "startup";
 let lastModelError = null;
@@ -20,9 +20,9 @@ function failWith(category) {
 
 // Only transport fields and the central snapshot cross the provider boundary.
 // In particular, never forward Pi's native instructions, ids or cached transcript.
-function sharedPayload(request, model, candidate) {
+export function sharedPayload(request, model, candidate) {
   const responses = model.api === "openai-codex-responses";
-  if (candidate?.model !== model.id || candidate.stream !== true || candidate.store === true
+  if (!(["openai-completions","openai-codex-responses"].includes(model.api)) || candidate?.model !== model.id || candidate.stream !== true || candidate.store === true
       || "previous_response_id" in candidate || "conversation" in candidate
       || (candidate.tools !== undefined && (!Array.isArray(candidate.tools) || candidate.tools.length))
       || !Array.isArray(responses ? candidate.input : candidate.messages)) {
@@ -38,6 +38,32 @@ function sharedPayload(request, model, candidate) {
   if (messages.some(item => typeof item.content !== "string" || !item.content.trim())) {
     throw failWith("invalid_data");
   }
+  if (request.page) {
+    const {prompt, proof, content} = request.page;
+    const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+    if (messages.length !== 2 || proof.version !== 1 || !Number.isInteger(proof.number) || proof.number < 1 ||
+        !Number.isInteger(proof.page) || proof.page < 1 || proof.page > 60 ||
+        !Number.isInteger(proof.bytes) || proof.bytes < 1 || !prompt || Buffer.byteLength(prompt)>15000 ||
+        proof.model !== model.provider + "/" + model.id ||
+        proof.protocol !== (responses ? "responses" : "chat") || proof.promptHash !== hash(prompt) ||
+        proof.attempts !== 1) throw failWith("invalid_data");
+    if (proof.format === "image") {
+      const bytes=Buffer.from(content,"base64");
+      if (!model.input?.includes("image") || proof.order !== "text,image" ||
+          request.page.mime !== "image/jpeg" || bytes.length !== proof.bytes ||
+          proof.bytes > 700000 || bytes.toString("base64") !== content ||
+          bytes[0]!==255 || bytes[1]!==216 || bytes[2]!==255 || bytes.at(-2)!==255 || bytes.at(-1)!==217 ||
+          proof.sha256 !== hash(bytes)) throw failWith("invalid_data");
+      const url = "data:image/jpeg;base64," + content;
+      messages[1].content = responses
+        ? [{type:"input_text",text:prompt}, {type:"input_image",image_url:url,detail:"auto"}]
+        : [{type:"text",text:prompt}, {type:"image_url",image_url:{url}}];
+    } else {
+      if (proof.format !== "text" || proof.order !== "text" || content !== undefined || proof.bytes>12000 || proof.bytes>Buffer.byteLength(prompt) ||
+          hash(Buffer.from(prompt).subarray(-proof.bytes)) !== proof.sha256) throw failWith("invalid_data");
+      messages[1].content = prompt;
+    }
+  }
   if (responses) return { model: model.id, stream: true, store: false, input: messages };
   return { model: model.id, stream: true, messages,
     ...(candidate.store === false ? { store: false } : {}),
@@ -45,6 +71,7 @@ function sharedPayload(request, model, candidate) {
 }
 
 async function main() {
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
   const first = await input.next();
   if (first.done) throw new Error("Missing request");
   const request = JSON.parse(first.value);
@@ -172,7 +199,7 @@ async function main() {
           throw failWith("invalid_data");
         }
         const body = sharedPayload(request, model, payload);
-        send("conversation_check", { attempt: ++attempts });
+        send("conversation_check", { attempt: ++attempts, ...(request.page ? {proof:request.page.proof} : {}) });
         const next = await input.next();
         if (next.done) throw failWith("invalid_data");
         const reply = JSON.parse(next.value);
@@ -195,7 +222,7 @@ async function main() {
         }
         const overloaded = m.stopReason === "error" && /\boverloaded\b/i.test(m.errorMessage ?? "");
         const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
-        settingsManager.setRetryEnabled(continuations < overloadBudget && !streamed && empty && overloaded);
+        settingsManager.setRetryEnabled(!request.page && continuations < overloadBudget && !streamed && empty && overloaded);
         if (m.stopReason === "error") {
           lastModelError = overloaded ? "model_overload" : "model_provider";
           send("model_error", { reason: overloaded ? "overload" : "provider" });
@@ -228,7 +255,7 @@ async function main() {
   }
 }
 
-try {
+if (import.meta.main !== false) try {
   await main();
 } catch (err) {
   // SDK, tools, and provider exceptions may contain private input.

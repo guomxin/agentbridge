@@ -1502,6 +1502,10 @@ class CentralCapabilityService:
             raise ValueError("activity lease must be positive")
         checked_at = _as_utc(now or datetime.now(timezone.utc))
         active_sessions = self.sessions.list_active()
+        from . import conversation_media
+        from .store_transactions import store_transaction
+        with store_transaction(self.workspace) as db:
+            conversation_media.sweep(db, checked_at.timestamp())
         summary = {
             "checkedAt": checked_at.isoformat(),
             "activeSessions": len(active_sessions),

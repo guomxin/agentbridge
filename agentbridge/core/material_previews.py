@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from datetime import datetime
+from hashlib import sha256
 
 from agentbridge.adapters.seeyon_material_preview import (
     MaterialPreviewError, fetch_current_material, previews_for_review,
 )
 from agentbridge.core.business_drafts import BusinessDraftError
+from agentbridge.core.store_transactions import store_transaction
 
 
 class BusinessMaterialPreviewService:
@@ -21,8 +24,8 @@ class BusinessMaterialPreviewService:
         if not isinstance(material_id, str) or not re.fullmatch(r"[a-f0-9]{64}", material_id):
             raise BusinessDraftError("MATERIAL_NOT_FOUND", "材料入口无效。", status=404)
 
-        def checked():
-            with drafts.store._connect() as connection:
+        def checked(existing=None):
+            with (drafts.store._connect() if existing is None else nullcontext(existing)) as connection:
                 source, interaction, task_id, _, draft = drafts._checked(connection,
                     source_submission_id, presentation_id, csrf_token, csrf_cookie)
                 if source["system_id"] != "oa" or source["state"] != "pending" or draft["state"] in {"finalized", "expired"}:
@@ -51,19 +54,34 @@ class BusinessMaterialPreviewService:
         source, marker = checked()
         affair_id = source["form_schema"].get("_agentbridge_resume_arguments", {}).get("affair_id")
 
-        def validate():
-            _, current = checked()
+        def validate(existing=None):
+            _, current = checked(existing)
             if current != marker:
                 raise BusinessDraftError("MATERIAL_DRAFT_CHANGED", "办理内容或权限已变化，请刷新后重新查看材料。", status=409)
 
         def read(adapter, worker, _session):
             try:
-                return fetch_current_material(adapter, worker, affair_id=affair_id, expected=marker["material"])
+                return fetch_current_material(adapter, worker, affair_id=affair_id, expected=marker["material"], validate=validate)
             except MaterialPreviewError as exc:
                 raise BusinessDraftError(exc.code, exc.message, status=exc.status) from exc
 
         # Existing controlled reading owns queueing, encrypted session restore,
         # real downstream principal verification and capability scope.
         result = drafts._read_downstream(source, read, validate=validate)
-        validate()  # Never deliver bytes after revocation, expiry or submission.
+        # Pin the delivered content, not the OA URL. ZIP packaging metadata can
+        # change on every GET, so hash the entire visible manifest and members.
+        body = (result["body"] if "body" in result else
+                json.dumps(result["archive"], sort_keys=True, separators=(",", ":")).encode())
+        digest = sha256(body).hexdigest()
+        with store_transaction(drafts.store) as connection:
+            validate(connection)
+            key = source_submission_id, material_id
+            connection.execute("INSERT INTO business_material_digests VALUES (?,?,?,?) "
+                               "ON CONFLICT(submission_id,material_id) DO NOTHING",
+                               (*key, digest, source["expires_at"]))
+            pinned = connection.execute("SELECT digest FROM business_material_digests "
+                                        "WHERE submission_id=? AND material_id=?", key).fetchone()
+            if not pinned or pinned[0] != digest:
+                raise BusinessDraftError("MATERIAL_CONTENT_CHANGED",
+                    "原附件内容已变更，不能沿用本卡预览。请重新查询原事项。", status=409)
         return result

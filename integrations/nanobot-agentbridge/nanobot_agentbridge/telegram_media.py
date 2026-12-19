@@ -3,6 +3,7 @@
 import base64
 from datetime import datetime, timezone
 import http.client
+import hashlib
 import re
 import time
 from pathlib import PurePosixPath
@@ -169,6 +170,68 @@ def download(api, media):
                 time.sleep(delay)
 
 
+def shared_intake(msg):
+    """Pin only identity and caption at intake. Do not fetch before Central admits it."""
+    caption=msg.get("caption","")
+    if ("reply_to_message" in msg or not isinstance(caption,str) or (caption and
+         (not telegram_text_fits(caption) or caption.lstrip().startswith("/") or not public_mirror_text(caption)))):
+        return {"kind":"unsupported"},None
+    if sum(key in msg for key in MEDIA_FIELDS)!=1:
+        return {"kind":"unsupported"},None
+    try:
+        _,mime=_select(msg)
+    except MediaError:
+        return {"kind":"unsupported"},None
+    if mime not in ("image/png","image/jpeg","application/pdf"):
+        return {"kind":"unsupported"},None
+    text="上传共享附件"+("\n"+caption.strip() if caption.strip() else "")
+    intent={"kind":"media","count":1,"inputHash":hashlib.sha256(text.encode()).hexdigest()}
+    if "media_group_id" in msg:
+        album=msg["media_group_id"]
+        if not isinstance(album,str) or not re.fullmatch(r"[0-9]{1,64}",album):
+            return {"kind":"unsupported"},None
+        intent["album"]=hashlib.sha256(album.encode()).hexdigest()
+    return intent,text
+
+
+def _shared(pilot,msg,chat,message,binding,digest):
+    from agentbridge.workspace.gateway import GatewayRequestError
+    _,text=shared_intake(msg)
+    if not text:
+        pilot._state(chat,message,"unsupported")
+        return
+    try:
+        item,mime=_select(msg)
+        if time.time()>=msg["date"]+86400 or pilot._binding(chat)[1]!=digest:
+            raise MediaError(UNREADABLE)
+        data=download(pilot.api,item)
+        name=item.get("file_name") or "photo.jpg"
+        if not isinstance(name,str) or not 0<len(name.strip())<=120:
+            raise MediaError(UNREADABLE)
+        part=192*1024
+        size=len(data)
+        header={"kind":"mediaPart","ordinal":0,"fileName":name,"mimeType":mime,
+                "size":size,"sha256":hashlib.sha256(data).hexdigest(),"parts":(size+part-1)//part}
+        for start in range(0,size,part):
+            if pilot._binding(chat)[1]!=digest:
+                pilot._state(chat,message,"binding_changed")
+                return
+            result=pilot.gateway._request("telegram-received-source",{
+                "binding":binding,"messageId":message,"conversation":dict(header,part=start//part,
+                    content=base64.b64encode(data[start:start+part]).decode("ascii"))})
+            if result.get("allowed") is not True:
+                break
+    except (OSError,ValueError,GatewayRequestError,RuntimeError,http.client.HTTPException):
+        # Open the already pinned receipt even if a part failed. Central reports
+        # incomplete files, with no local fallback, model call or timeline post.
+        pass
+    if pilot._binding(chat)[1]!=digest:
+        pilot._state(chat,message,"binding_changed")
+        return
+    pilot._state(chat,message,"accepting")
+    pilot._dispatch_ordinary(chat,message,binding,text,[])
+
+
 def receive(pilot, msg, chat, message):
     binding, digest = pilot._binding(chat)
     if binding is None:
@@ -182,6 +245,8 @@ def receive(pilot, msg, chat, message):
             (pilot.bot_id, chat, message, binding["user_subject"], digest),
         ).rowcount:
             return
+    if pilot._shared(chat,message):
+        return _shared(pilot,msg,chat,message,binding,digest)
     caption = msg.get("caption", "")
     if ("reply_to_message" in msg or not isinstance(caption,str) or (caption and (
             not telegram_text_fits(caption) or caption.lstrip().startswith("/") or public_mirror_text(caption) is None))):

@@ -10,6 +10,7 @@ import time
 from hashlib import sha256
 from uuid import uuid4
 
+from .conversation_controls import enabled
 from .business_skills import (
     PROTOCOL,
     SkillRejected,
@@ -198,6 +199,8 @@ def compatible(store, db, binding, purpose):
             return False
         if current == previous:
             return purpose in ("resume", "history")
+        if not enabled("skill-upgrade"):
+            return False
         _verified(db, current)
         info = _edge(db, previous, current, profile, purpose, verified=True)
         row = db.execute(

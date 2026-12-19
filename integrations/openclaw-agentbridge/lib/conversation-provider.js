@@ -1,3 +1,4 @@
+import { describePage } from "./conversation-page.js";
 import { digest } from "./conversation-turn.js";
 
 // OpenClaw's embedded runner remains in charge of the run. Only the final
@@ -40,8 +41,12 @@ export async function runtimeReply(api, pinned, ticket, active) {
   try {
     requireValid(active());
     let answer = ticket.directReply;
-    if (answer === undefined) {
-      const {messages} = JSON.parse(requestBody(pinned, ticket));
+    if (ticket.media?.proof.format==="image") {
+      requireValid(answer===undefined);
+      answer=await describePage(api,pinned,ticket,active);
+      requireValid(validText(answer,40000));
+    } else if (answer === undefined) {
+      const {messages} = JSON.parse(requestBody(pinned, ticket.media ? {...ticket,message:ticket.media.prompt} : ticket));
       const loaded = ticket.skillSystem ? digest(messages[0].content) : undefined;
       requireValid(await ticket.check(1, loaded) === true && active());
       const signal = AbortSignal.timeout(90000);
@@ -63,6 +68,7 @@ export async function runtimeReply(api, pinned, ticket, active) {
     delete ticket.message;
     delete ticket.directReply;
     delete ticket.skillSystem;
+    delete ticket.media;
   }
 }
 

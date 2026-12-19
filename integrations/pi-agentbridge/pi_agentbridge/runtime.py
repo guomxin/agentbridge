@@ -56,7 +56,7 @@ class PiRuntime:
         self.ready = False
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
-                     trace=None, message="", images=(), system=None, conversation_check=None):
+                     trace=None, message="", images=(), system=None, conversation_check=None, page=None):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -64,6 +64,11 @@ class PiRuntime:
                "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
         payload = {"runId": run, "mode": mode, "model": self.model, "system": system, "message": message,
                    "history": history, "images": images, "tools": list(central.definitions.values()) if central else []}
+        if page is not None:
+            if (not conversation_check or history or page["proof"]["model"]!=self.model["provider"]+"/"+self.model["id"]
+                    or "content" in page and not self.images):
+                raise ValueError("Invalid shared media")
+            payload["page"]=page
         if conversation_check is not None:
             if mode != "chat" or central is not None or images or not system:
                 raise ValueError("Invalid shared text request")
@@ -98,7 +103,7 @@ class PiRuntime:
                         final = event
                     elif kind == "conversation_check" and conversation_check is not None:
                         attempts += 1
-                        if event.get("attempt") != attempts:
+                        if event.get("attempt") != attempts or page and (attempts!=1 or event.get("proof")!=page["proof"]):
                             raise RuntimeError("Invalid Pi conversation attempt")
                         await conversation_check()
                         await write({"runId": run, "kind": "conversation_allowed", "attempt": attempts})

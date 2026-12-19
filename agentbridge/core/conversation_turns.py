@@ -43,7 +43,7 @@ def _hash(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None):
+def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, files=None):
     routes = conv.endpoints(db, subject)
     eid = dispatch["origin_endpoint_id"]
     route = routes.get(eid)
@@ -62,6 +62,8 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None):
         message,
         dispatch["dispatch_id"], context=context,
     )
+    if files:
+        decisions.media.web_upload(db,turn,route,files)
     if choice:
         db.execute("INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)", (turn, json.dumps(choice)))
 
@@ -233,6 +235,12 @@ def _receive(db, subject, routes, route, data):
     kind = data.get("kind")
     stamp = data.get("receivedAt")
     signature = conv.digest(kind, data.get("inputHash"), data.get("command"), stamp)
+    if kind=="media":
+        if (type(data.get("count")) is not int or not 1<=data["count"]<=decisions.media.LIMIT or "replyTo" in data
+                or stamp is None or type(stamp) is not int or stamp+decisions.media.TTL<=time.time()
+                or (data.get("album") is not None and not re.fullmatch(r"[0-9a-f]{64}",str(data["album"])))):
+            return STOP if status["active"] else LEGACY
+        signature=conv.digest(signature,data["count"],data.get("album"))
     if "replyTo" in data:
         if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63:
             return STOP
@@ -261,12 +269,16 @@ def _receive(db, subject, routes, route, data):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
     elif not status["active"]:
         result = LEGACY
+    elif kind == "media" and not decisions.media.enabled("files"):
+        result = dict(mode="stop", reason="共享附件已暂停。")
     elif (
-        kind == "text"
+        kind in ("text","media")
         and re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
         and conv.available(db, status["active"], routes)
     ):
-        _enqueue(db, subject, status["active"], routes, eid, key, data["inputHash"], incoming=data)
+        turn=_enqueue(db, subject, status["active"], routes, eid, key, data["inputHash"], incoming=data)
+        if kind=="media":
+            decisions.media.telegram_receive(db,turn,route,data)
         result = dict(mode="shared")
     else:
         result = dict(
@@ -312,11 +324,12 @@ def _open(db, row, data, run, service):
         if type(budget) is not int or budget < 1 or type(protocol) is not int or protocol not in (0,1):
             db.execute("UPDATE conversation_turns SET state='stopped' WHERE id=? AND state='queued'",(row["id"],))
             return STOP
-        return decisions.claim(db, row, run, prompt, input_budget=budget, context_protocol=protocol)
+        return decisions.claim(db, row, run, prompt, input_budget=budget, context_protocol=protocol,
+                               media_capability=data.get("mediaCapability"))
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
         for r in conv.recent(db, row["conversation"], row["epoch"])
-        if not r["reply_hash"] and decisions.permitted(db, None, r)
+        if not r["reply_hash"] and not decisions.media.restricted(db,r["id"]) and decisions.permitted(db, None, r)
     ]
     snapshot = conv.digest(row["id"], run, row["epoch"], row["input_hash"], history)
     db.execute(
@@ -376,7 +389,7 @@ def _operate(db, row, action, data, service):
     ).fetchone()
     direct = decision["reply_hash"] if decision else None
     if action == "check" and (
-        direct or data.get("loadedHash") != (decision["system_hash"] if decision else None)
+        direct or not decisions.consent.check(db,row,data) or data.get("loadedHash") != (decision["system_hash"] if decision else None)
     ):
         return dict(allowed=False)
     if action == "check" and type(data.get("attempt")) is int and data["attempt"] == row["attempt"] + 1:
@@ -466,6 +479,15 @@ def host_call(store, subject, token, host, action, data, *, service=None):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):
                 db.execute("UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=?", (row["id"],))
             return STOP
+        if tg and action=="mediaPart":
+            db.execute("SAVEPOINT media_part")
+            try:
+                allowed=decisions.media.telegram_part(db,row,data,route)
+            except (ValueError,TypeError):
+                db.execute("ROLLBACK TO media_part")
+                allowed=False
+            db.execute("RELEASE media_part")
+            return {"allowed":allowed}
         result = _operate(db, row, action, data, service)
     if isinstance(result, decisions.Claim):
         return decisions.resolve_claim(store, service, host, token, result)

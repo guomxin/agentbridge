@@ -116,7 +116,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
         ...(skillTrial ? {skillTrial: skillTrialBinding(skillTrial)} : {}),
         ...(skillChoice ? {skillChoice: skillChoiceBinding(skillChoice)} : {}),
         attachments: attachments.map((item) => ({
-          type: "image",
+          type: item.mimeType === "application/pdf" ? "document" : "image",
           mimeType: item.mimeType,
           fileName: item.fileName,
           content: item.content,

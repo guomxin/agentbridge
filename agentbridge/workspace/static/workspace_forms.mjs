@@ -74,8 +74,13 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const input = $("#chat-form textarea[name='message']");
     input.maxLength = trial ? 3000 : 20000;
     input.placeholder = shared ? "发送文字到共享会话" : trial ? "输入简短的合成材料，例如：计划修复登录问题。" : "输入你的任务或问题";
-    $("#attach-image").hidden = shared;
-    $("#attach-image").disabled = $("#image-input").disabled = Boolean(shared || trial || input.disabled);
+    const attach = $("#attach-image"), picker = $("#image-input");
+    attach.hidden = false;
+    attach.title = shared ? "添加共享附件，仅保存到本会话" : "添加图片";
+    attach.setAttribute("aria-label", shared ? "添加共享附件" : "添加图片");
+    picker.accept = shared ? "image/jpeg,image/png,application/pdf" : "image/jpeg,image/png,image/webp";
+    attach.disabled = picker.disabled = Boolean(trial || input.disabled);
+    if (shared) attach.setAttribute("aria-disabled", String(attach.disabled));
     if (!trial) return;
     const title = document.createElement("strong");
     title.textContent = `正在试用：${skillTrialTitle(trial)}`;
@@ -114,7 +119,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   }
   async function handleComposerPaste(event) {
     const files = [...(event.clipboardData?.items || [])]
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .filter((item) => item.kind === "file" && (item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"))
       .map((item) => item.getAsFile())
       .filter(Boolean);
     if (files.length === 0) return;
@@ -124,7 +129,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
 
   function handleComposerDragOver(event) {
     if (![...(event.dataTransfer?.items || [])].some(
-      (item) => item.kind === "file" && item.type.startsWith("image/"),
+      (item) => item.kind === "file" && (item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"),
     )) {
       return;
     }
@@ -141,7 +146,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   async function handleComposerDrop(event) {
     event.currentTarget.classList.remove("drag-active");
     const files = [...(event.dataTransfer?.files || [])].filter((file) =>
-      file.type.startsWith("image/"),
+      file.type.startsWith("image/") || state.conversation?.activeId && file.type === "application/pdf",
     );
     if (files.length === 0) return;
     event.preventDefault();
@@ -149,8 +154,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   }
 
   async function addComposerFiles(fileList) {
-    if (state.conversation?.activeId) return toast("共享会话仅支持文字，请先退出共享再添加图片。", true);
-    if (state.hostCapabilities && !state.hostCapabilities.includes("attachments")) {
+    const shared = state.conversation?.activeId;
+    if (!shared && state.hostCapabilities && !state.hostCapabilities.includes("attachments")) {
       toast("当前宿主尚未开放图片输入。", true);
       return;
     }
@@ -162,12 +167,12 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const generation = attachmentGeneration;
     const available = MAX_COMPOSER_IMAGES - state.composerAttachments.length;
     if (available <= 0) {
-      toast("一次最多添加 4 张图片。", true, "image-limit");
+      toast(shared ? "一次最多添加 4 份附件。" : "一次最多添加 4 张图片。", true, "image-limit");
       return;
     }
     const files = [...(fileList || [])];
     if (files.length > available) {
-      toast("一次最多添加 4 张图片。", true, "image-limit");
+      toast(shared ? "一次最多添加 4 份附件。" : "一次最多添加 4 张图片。", true, "image-limit");
     }
     let totalBytes = state.composerAttachments.reduce(
       (total, attachment) => total + Number(attachment.size || 0),
@@ -175,20 +180,21 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     );
     for (const file of files.slice(0, available)) {
       const mimeType = normalizedImageType(file);
-      if (!SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
-        toast("仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
+      if (shared ? !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
+        toast(shared ? "共享附件只支持 PNG、JPEG 和 PDF。" : "仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
         continue;
       }
       if (!file.size || file.size > MAX_COMPOSER_IMAGE_BYTES) {
-        toast("单张图片不能超过 6 MB。", true, "image-size");
+        toast(shared ? "单份附件不能超过 6 MiB。" : "单张图片不能超过 6 MB。", true, "image-size");
         continue;
       }
       if (totalBytes + file.size > MAX_COMPOSER_IMAGES_TOTAL_BYTES) {
-        toast("图片总大小不能超过 12 MB。", true, "image-total-size");
+        toast(shared ? "附件总大小不能超过 12 MiB。" : "图片总大小不能超过 12 MB。", true, "image-total-size");
         continue;
       }
       try {
-        const attachment = await readComposerImage(file, mimeType, scope);
+        const attachment = await readComposerImage(file, mimeType, scope, shared);
+        if (shared !== state.conversation?.activeId) return;
         scope.assertCurrent();
         if (generation !== attachmentGeneration || state.composerSkillTrial) return;
         // Parallel paste/drop events share the same attachment budget.
@@ -200,7 +206,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       } catch (error) {
         if (isCancellation(error)) return;
         toast(error.code === "IMAGE_CONTENT_UNSUPPORTED"
-          ? "图片内容不是 JPEG、PNG 或 WebP，请重新导出后添加。"
+          ? shared ? "附件内容与文件类型不符，请核对后添加。" : "图片内容不是 JPEG、PNG 或 WebP，请重新导出后添加。"
           : "图片读取失败，请重新选择。", true, "image-read");
       }
     }
@@ -214,11 +220,12 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const name = String(file?.name || "").toLowerCase();
     if (/\.jpe?g$/.test(name)) return "image/jpeg";
     if (/\.png$/.test(name)) return "image/png";
+    if (/\.pdf$/.test(name)) return "application/pdf";
     if (/\.webp$/.test(name)) return "image/webp";
     return "";
   }
 
-  function readComposerImage(file, mimeType, scope = getScope()) {
+  function readComposerImage(file, mimeType, scope = getScope(), shared = state.conversation?.activeId) {
     scope.assertCurrent();
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -242,9 +249,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
           const header = atob(content.slice(0, 16));
           if (header.startsWith("\x89PNG\r\n\x1a\n")) actualType = "image/png";
           else if (header.startsWith("\xff\xd8\xff")) actualType = "image/jpeg";
+          else if (shared && header.startsWith("%PDF-")) actualType = "application/pdf";
           else if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") actualType = "image/webp";
         } catch { /* Invalid base64 is rejected like an unsupported signature. */ }
-        if (!actualType) {
+        if (!actualType || (shared && actualType !== mimeType)) {
           const error = new Error("unsupported image content");
           error.code = "IMAGE_CONTENT_UNSUPPORTED";
           reject(error);
@@ -252,6 +260,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         }
         resolve({
           id: crypto.randomUUID(),
+          ...(shared ? {sharedConversation: shared} : {}),
           fileName: String(file.name || "pasted-image").slice(0, 120),
           mimeType: actualType,
           content,
@@ -269,9 +278,16 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     state.composerAttachments.forEach((attachment) => {
       const preview = document.createElement("div");
       preview.className = "attachment-preview";
-      const image = document.createElement("img");
-      image.src = attachment.dataUrl;
-      image.alt = attachment.fileName;
+      const shared = Boolean(state.conversation?.activeId);
+      const image = document.createElement(shared ? "span" : "img");
+      if (shared) {
+        preview.className += " shared-file-chip";
+        image.textContent = attachment.fileName;
+        image.title = "仅保存到本会话，需另选页码才能提取或发给模型";
+      } else {
+        image.src = attachment.dataUrl;
+        image.alt = attachment.fileName;
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "attachment-remove";
@@ -288,6 +304,14 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       container.append(preview);
     });
     container.hidden = state.composerAttachments.length === 0;
+    const textarea = $("#chat-form textarea[name='message']");
+    textarea.required = container.hidden;
+    if (state.conversation?.activeId && !container.hidden) {
+      const note = document.createElement("span");
+      note.className = "shared-file-note";
+      note.textContent = "仅保存 24 小时。不会自动发送给模型或 Bot。";
+      container.append(note);
+    }
   }
 
   function clearComposerAttachments() {
@@ -305,11 +329,15 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const attachments = state.composerAttachments.map((item) => ({ ...item }));
     const message =
       textarea.value.trim() ||
-      (attachments.length > 0 ? "请处理附加图片中的内容。" : "");
+      (attachments.length > 0 ? state.conversation?.activeId ? "上传共享附件" : "请处理附加图片中的内容。" : "");
     if (!message) return;
     const shared = Boolean(state.conversation?.activeId);
-    if (shared && (trial || attachments.length)) {
-      toast("请先退出共享会话，再添加图片或试用助手草稿。", true);
+    if (attachments.some(item => (item.sharedConversation || null) !== (state.conversation?.activeId || null))) {
+      toast("附件所属会话已改变，请移除后重新选择。", true);
+      return;
+    }
+    if (shared && (trial || (attachments.length && state.composerSkillChoice))) {
+      toast("请单独添加共享附件，试用助手草稿请先退出共享会话。", true);
       return;
     }
     if (trial && (attachments.length || message.length > 3000)) {
@@ -336,12 +364,13 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       return;
     }
     if (shared) {
-      if (dayIntent(message)) {
+      if (!attachments.length && dayIntent(message)) {
         toast("请先退出共享会话，再使用今日清单。", true);
         return;
       }
       textarea.value = "";
-      await executeChatMessage(message, form, []);
+      clearComposerAttachments();
+      await executeChatMessage(message, form, attachments);
       return;
     }
     const intent = openToday && !attachments.length && dayIntent(message);

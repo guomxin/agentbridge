@@ -3164,3 +3164,14 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 @media (max-width: 640px) {
   #memory-panel > header { top: -14px; margin: -14px -14px 8px; padding: 10px 14px; }
 }
+.shared-file-chip { flex:0 0 132px; padding:8px 26px 4px 8px; overflow-wrap:anywhere; font-size:12px }
+.shared-file-note { flex:0 0 168px; align-self:center; color:var(--muted); font-size:12px }
+.shared-file {
+  display:grid; gap:6px; margin-top:10px; padding:12px;
+  border:1px solid var(--line-strong); border-radius:10px; background:var(--soft);
+  color:var(--ink); font-size:13px; overflow-wrap:anywhere;
+}
+.shared-file>div { display:flex; flex-wrap:wrap; gap:6px; align-items:center }
+.shared-file>span,.shared-file small { font-size:12px; color:var(--muted) }
+.shared-file button,.shared-file select { min-height:34px; padding:4px 9px; font-size:13px }
+.shared-file img { display:block; width:auto; max-width:100%; max-height:70vh; object-fit:contain }

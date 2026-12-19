@@ -274,14 +274,18 @@ def require(db, subject, cid, routes, eid):
     return row
 
 
-def recent(db, cid, epoch, *, limit=20, budget=64000, before=None):
+def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=False):
+    # Direct replies and file operations do not consume the recent text window.
+    # Filter before LIMIT, otherwise one confirmation disables early summaries.
+    filters = """AND d.reply_hash IS NULL
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)""" if ordinary else ""
     selected = []
     for row in db.execute(
         """SELECT t.*,d.skill,d.reply_hash,c.usage FROM conversation_turns t
         LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
-        WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<?
-        ORDER BY ticket DESC LIMIT ?""",
+        WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<? """ + filters + " ORDER BY ticket DESC LIMIT ?",
         (cid, epoch, before if before is not None else 2**63-1, limit),
     ):
         budget -= len(row["prompt"]) + len(row["answer"])
@@ -346,14 +350,16 @@ def view(db, subject, routes, *, service=None, before=None):
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
+                attachments=decisions.media.describe(db,turn)
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
                         dict(
                             role=role,
                             **({"contextUsage":usage} if usage and idx else {}),
+                            **({"sharedFiles":attachments} if attachments and not idx else {}),
                             **({"document":document} if document and idx else {}),
-                            **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"] else {}),
+                            **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"] and not decisions.media.restricted(db,turn["id"]) else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=turn[column],
@@ -418,6 +424,9 @@ def create(db, subject, title, routes, ids, source_message=None):
 
 
 def workspace(store, account, body=None, *, service=None):
+    from . import conversation_media
+    if isinstance(body,dict) and body.get("action")=="mediaPreview":
+        return conversation_media.preview(store,account,body)
     subject = account["user_subject"]
     hosts = store.hosts
     with store._connect() as db:
@@ -428,6 +437,8 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body,dict) and body.get("action")=="mediaDelete":
+            return conversation_media.delete(db,subject,routes,body)
         if isinstance(body,dict) and body.get("action")=="memory":
             from . import conversation_memory
             return conversation_memory.manage(db,subject,routes,body)

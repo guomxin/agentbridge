@@ -3,6 +3,7 @@ import { profileLabel } from "./workspace_skills.mjs";
 import { statusLabel } from "./workspace_results.mjs";
 import { hostName } from "./workspace_hosts.mjs";
 
+import { sharedFiles } from "./workspace_shared_files.mjs";
 import { createMemory } from "./workspace_memory.mjs";
 import { createTurnContext } from "./workspace_turn_context.mjs";
 
@@ -239,7 +240,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + (message.sharedFiles ? "files:" + message.sharedFiles.map(f=>f.id).join() : "") + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -249,6 +250,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
         if (task) appendTaskActions(node, task);
+        if (message.sharedFiles?.length) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);
         node.dataset.timelineKey = key;
         nodes.set(key, node);
@@ -258,7 +260,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const key of nodes.keys()) if (!keys.has(key)) nodes.delete(key);
     rows.push(...state.localMessages.values());
     for (const live of state.liveMessages.values()) rows.push(live.item);
-    if (!rows.length) rows.push(messageElement({role:"system", text:"发送第一条文字消息，开始共享会话。"}));
+    if (!rows.length) rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始共享会话。"}));
     reconcileChildren(chat, rows);
     turn.render();
   }

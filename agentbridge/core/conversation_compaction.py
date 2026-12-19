@@ -9,7 +9,9 @@ import json
 import re
 from dataclasses import dataclass
 
-from . import conversation_memory, conversations as conv
+from . import conversation_memory
+from . import conversations as conv
+from .conversation_controls import enabled
 
 POLICY = 1
 # UTF-8 bytes bound the text tokens for approved byte-fallback encoders.
@@ -47,6 +49,7 @@ def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_summaries(
             turn TEXT PRIMARY KEY, policy INTEGER NOT NULL, digest TEXT NOT NULL, spans TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_summary_reads(turn TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS conversation_dependencies(
             turn TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(turn,source));
@@ -56,7 +59,7 @@ def initialize(db):
 
 
 def erase(db, cid):
-    for table in ("conversation_summaries", "conversation_dependencies"):
+    for table in ("conversation_summaries", "conversation_dependencies", "conversation_summary_reads"):
         db.execute(
             f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)",
             (cid,),
@@ -104,6 +107,10 @@ def _positions(question, answer):
 
 
 def index(db, row, answer):
+    from . import conversation_media
+
+    if not enabled("summary-index") or conversation_media.restricted(db, row["id"]):
+        return
     if db.execute(
         """SELECT 1 FROM conversation_decisions WHERE turn=? AND (reply_hash IS NOT NULL OR skill IS NOT NULL)
                      UNION ALL SELECT 1 FROM conversation_documents WHERE turn=?
@@ -125,7 +132,12 @@ def index(db, row, answer):
 
 def inherit(db, turn, source, *, exact=False):
     """Preserve the original sources of every excerpt, including second-order restatements."""
-    conversation_memory.inherit(db,turn,source["id"])
+    conversation_memory.inherit(db, turn, source["id"])
+    db.execute(
+        """INSERT OR IGNORE INTO conversation_summary_reads
+                  SELECT ? FROM conversation_summary_reads WHERE turn=?""",
+        (turn, source["id"]),
+    )
     db.execute(
         """INSERT OR IGNORE INTO conversation_provenance(turn,source)
                   SELECT ?,source FROM conversation_provenance WHERE turn=?""",
@@ -144,6 +156,11 @@ def inherit(db, turn, source, *, exact=False):
 
 
 def valid(db, row, cache):
+    if (
+        not enabled("summary-read")
+        and db.execute("SELECT 1 FROM conversation_summary_reads WHERE turn=?", (row["id"],)).fetchone()
+    ):
+        return False
     for r in db.execute(
         """SELECT d.source,d.digest,t.id,t.epoch,t.prompt,t.answer FROM conversation_dependencies d
                            LEFT JOIN conversation_turns t ON t.id=d.source AND t.subject=? AND t.conversation=?
@@ -257,14 +274,22 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         else:
             incoming = [
                 r
-                for r in conv.recent(db, row["conversation"], row["epoch"], limit=PAIRS + 1, budget=10**7)
-                if not r["reply_hash"] and permitted(db, service, r, cache)
+                for r in conv.recent(
+                    db,
+                    row["conversation"],
+                    row["epoch"],
+                    before=row["ticket"],
+                    limit=PAIRS + 1,
+                    budget=10**7,
+                    ordinary=True,
+                )
+                if permitted(db, service, r, cache)
             ]
 
     def size(r):
         return cost(r["prompt"]) + cost(r["answer"]) + 96
 
-    if reference is None and not stripped:
+    if reference is None and not stripped and enabled("summary-read"):
         compact = (
             len(incoming) > PAIRS
             or sum(size(r) for r in incoming) + base >= limit * 4 // 5

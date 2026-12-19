@@ -41,6 +41,7 @@ class NativeTelegram:
         self.chat = {"id": int(owner), "type": "private", "first_name": "Lab"}
         self.token = str(self.bot["id"]) + ":" + secrets.token_urlsafe(24)
         self.sequence = 0
+        self.media_files={}
         self.offset = int(time.time())
         self.updates = []
         self.observed = set()
@@ -80,7 +81,19 @@ class NativeTelegram:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-            do_GET = do_POST
+            def do_GET(handler):
+                path=unquote(urlsplit(handler.path).path)
+                if not path.startswith("/file/bot"):
+                    return handler.do_POST()
+                name=path.rsplit("/",1)[-1]
+                if not path.startswith("/file/bot"+self.token+"/docs/") or name not in self.media_files:
+                    return handler.send_error(404)
+                body=self.media_files[name]
+                handler.send_response(200)
+                handler.send_header("Content-Length",str(len(body)))
+                handler.send_header("Content-Type","application/pdf" if name.endswith(".pdf") else "image/png")
+                handler.end_headers()
+                handler.wfile.write(body)
 
         port = serve(stack, ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         self.config = {
@@ -100,6 +113,10 @@ class NativeTelegram:
     def dispatch(self, method, data):
         if "chat_id" in data:
             assert int(data["chat_id"]) == self.chat["id"]
+        if method == "getFile":
+            key=data["file_id"]
+            name=next(name for name in self.media_files if name.split(".")[0]==key)
+            return {"file_id":key,"file_unique_id":key,"file_path":"docs/"+name,"file_size":len(self.media_files[name])}
         if method == "getMe":
             return self.bot
         if method == "getUpdates":
@@ -148,7 +165,7 @@ class NativeTelegram:
         self.changed.notify_all()
         return result
 
-    def send(self, text, *, reply_to=None):
+    def send(self, text, *, reply_to=None, document=None):
         with self.changed:
             self.sequence += 1
             message_id = self.sequence
@@ -167,6 +184,11 @@ class NativeTelegram:
                     },
                 }
             )
+            if document:
+                from tests.support.shared_media_samples import telegram_document
+                record=self.updates[-1]["message"]
+                record.pop("text")
+                record.update(caption=text,document=telegram_document(self,document))
             self.changed.notify_all()
 
             def responses():
@@ -207,7 +229,7 @@ def settings(port, secret, telegram, workspace, mcp, owner, model_port):
             {
                 "id": MODEL,
                 "name": MODEL,
-                "input": ["text"],
+                "input": ["text", "image"],
                 "reasoning": False,
                 "contextWindow": 128000,
                 "maxTokens": 4096,

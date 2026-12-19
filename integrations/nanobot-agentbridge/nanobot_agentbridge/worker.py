@@ -157,16 +157,24 @@ async def run(request: dict) -> None:
             if not verified:
                 raise PermissionError("Telegram identity has no active central binding")
 
-        async def generate(system, history, check):
+        capability=None
+        if session_request.get("conversationVersion")==1 and hasattr(config,"resolve_preset"):
+            chosen=config.resolve_preset().model
+            target=chosen if "/" in chosen else "custom/"+chosen
+            if target in {"openai-codex/gpt-5.6-sol", "custom/agentbridge-sdk-probe"}:
+                capability={"version":1,"model":target,"images":True,
+                            "protocol":"responses" if target.startswith("openai-codex/") else "chat"}
+
+        async def generate(system, history, check, page=None):
             from .provider import conversation_completion
             trace("model")
-            return await conversation_completion(config, system, history, request["message"], check)
+            return await conversation_completion(config, system, history, request["message"], check, **({"page":page} if page else {}))
 
         answer = await shared_turn(
             session, meta, level=level, version=session_request.get("conversationVersion"),
             endpoint=request["endpointKey"], key=request.get("requestKey"), run=request["runId"],
             message=request["message"], extras=bool(request.get("media")) or request.get("trial") is not None,
-            generate=generate, require_shared=request.get("requireShared", False),
+            generate=generate, require_shared=request.get("requireShared", False), media_capability=capability,
         )
         if answer is not None:
             await emit(answer)

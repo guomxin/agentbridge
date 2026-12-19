@@ -15,7 +15,7 @@ from tests.support.conversation_matrix import (
 )
 
 
-def run(users, bots, models, labels):
+def run(users, bots, models, labels, *, cross=False):
     user = users["a"]
     initial = view(user)
     ids = [r["id"] for r in initial["endpoints"]]
@@ -68,6 +68,11 @@ def run(users, bots, models, labels):
     for index, i in enumerate(steps):
         label = labels[i]
         verb = "起草一份周报" if not index else "把上一版改短"
+        if cross and index:
+            before = len(models[label.split("-")[0]].calls)
+            assert "请核对文稿" in send(label, f"取文稿 {version['id']} 第 9999 版润色")
+            assert len(models[label.split("-")[0]].calls) == before
+            print("Rejected non-existent version", labels[steps[index - 1]], label)
         text = verb + f" INPUT_D{index}"
         assert send(label, text) == f"ANSWER_D{index}", (index, label)
         sent = marks(models[label.split("-")[0]].calls[-1])
@@ -87,21 +92,27 @@ def run(users, bots, models, labels):
 
     start("早期约定")
     evidence["summaries"] = []
-    for i in range(1, 25):
+    for i in range(1, 35 if cross else 25):
         text = {
             1: "项目约定统计周期为自然周。",
             2: "更正项目周期为自然月。",
             3: "不要记住临时参数青鹭。",
         }.get(i, "")
+        if cross and 3 <= i <= 6:
+            text = f"项目约定位置为蓝桥区{i}。"
+        if cross and 7 <= i <= 12:
+            text = f"不要记住临时参数青鹭{i}。"
         code = f"S{i}"
         assert send(labels[i % 6], text + "INPUT_" + code) == "ANSWER_" + code
-    sources = [m["seq"] for m in view(user)["messages"][1:4:2]]
+    sources = [m["seq"] for m in view(user)["messages"][1 : (12 if cross else 4) : 2]]
     for i, label in enumerate(labels):
         code = f"C{i}"
         assert send(label, "项目原定与最终周期分别是什么？INPUT_" + code) == "ANSWER_" + code
         body = models[label.split("-")[0]].calls[-1]
         actual = json.dumps(body, ensure_ascii=False)
         assert actual.count("自然周") == actual.count("自然月") == 1 and "青鹭" not in actual
+        if cross:
+            assert all(actual.count(f"蓝桥区{n}") == 1 for n in range(3, 7))
         assert actual.count("INPUT_" + code) == 1 and "自动摘要" in actual
         usage = view(user)["messages"][-1]["contextUsage"]
         assert usage["summarySources"] == sources and usage["historyPairs"] == 20
@@ -155,6 +166,34 @@ def run(users, bots, models, labels):
     assert not memory()["items"]
     assert send("openclaw-telegram", "项目统计口径 INPUT_Z0") == "ANSWER_Z0"
     assert "自然周" not in str(models["openclaw"].calls[-1])
+    if cross:
+        memory("settings", reading=True, writing=True)
+        passed = []
+        for i, origin in enumerate(labels):
+            start("提出项目记忆" + str(i))
+            project = memory("createProject", label="复核" + str(i))["currentProject"]
+            assert "待确认建议" in send(origin, "记住这个项目按自然周统计")
+            proposal = memory()["items"][0]
+            memory("confirm", id=proposal["id"], value="week", days=1, audience="both")
+            start("使用项目记忆" + str(i))
+            memory("attach", id=project)
+            for j, target in enumerate(labels):
+                code = f"R{i}{j}"
+                assert send(target, "本项目统计口径 INPUT_" + code) == "ANSWER_" + code
+                assert "自然周" in str(models[target.split("-")[0]].calls[-1])
+                assert view(user)["messages"][-1]["contextUsage"]["memoryFields"] == ["项目统计周期"]
+            memory("delete", id=proposal["id"])
+            assert "ANSWER_R" not in str(view(user)["messages"])
+            for j, target in enumerate(labels):
+                code = f"F{i}{j}"
+                assert send(target, "本项目统计口径 INPUT_" + code) == "ANSWER_" + code
+                payload = str(models[target.split("-")[0]].calls[-1])
+                assert "自然周" not in payload and "ANSWER_R" not in payload
+                passed.append((origin, target))
+                print("Checked project memory before and after deletion", origin, target)
+        assert len(set(passed)) == 36
+        evidence["memoryPairs"] = passed
+        memory("settings", reading=False, writing=False)
     evidence["deleted"] = True
     print("Skip, pause, delete OK")
     report = Path("output/context-isolation-lab/conversation-matrix-layers/results.json")

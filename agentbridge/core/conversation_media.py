@@ -1,0 +1,808 @@
+"""Personal, expiring shared attachments. No timeline delivery or file URLs.
+
+A source is the original authenticated turn and its ordinal, never a filename.
+Keep bytes behind the conversation's admission checks. File content, replies
+and labels do not become ordinary history, skills, summaries or memory.
+"""
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+from . import conversation_context as intake
+from . import conversations as conv
+from .chat_mirror import public_mirror_text
+from .conversation_controls import enabled
+from .conversation_media_worker import (
+    FORMATS,
+    MAX_BYTES,
+    MAX_PAGES,
+    MAX_RENDER,
+    VERSION,
+)
+from .timeline_attachments import _prepared_attachment
+
+TTL = 24 * 3600
+LIMIT = 4
+MAX_TOTAL = 12 * 1024 * 1024
+OWNER_LIMIT = 64 * 1024 * 1024
+JOBS = threading.BoundedSemaphore(2)
+DEADLINE = 22
+PART = 192 * 1024
+UNAVAILABLE = "无法核验原附件或授权已失效。请回到原会话，查看附件清单后重新选择。"
+ERRORS = {
+    "type": "共享附件只支持 PNG、JPEG 或 PDF。",
+    "size": "每个文件最多 6 MiB，每次最多 4 份共 12 MiB。",
+    "invalid": "文件损坏或实际格式与声明不一致，未读取。",
+    "encrypted": "不能读取加密 PDF，请勿发送密码。",
+    "unavailable": "本地提取组件暂不可用，未发送给模型。",
+    "sandbox": "无法建立隔离环境，未处理文件。",
+    "pixels": "页面或图片尺寸过大，请先缩小后重试。",
+    "animated": "仅支持静态图片。",
+    "pages": "PDF 页数必须在 1 至 60 页之间。",
+    "page": "页码超出了原文件范围，请重新指定。",
+    "length": "本页文字或区域过多，请缩小范围后再试。未截取部分内容。",
+    "render_size": "本页图像超过传输限额，未发送给模型。",
+    "busy": "当前文件处理繁忙，请稍后再试。",
+    "empty": "本页没有可识别的文字，请核对原件。",
+    "unclear": "无法可靠识别本页，需本人查看原件。",
+    "timeout": "本页处理超时，未保留部分结果。",
+}
+
+
+class Refused(ValueError):
+    pass
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_media_origins(
+          turn TEXT PRIMARY KEY, generation TEXT NOT NULL, album TEXT, platform_message INTEGER,
+          received REAL NOT NULL, count INTEGER NOT NULL, expected TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_media_refs(
+          id TEXT PRIMARY KEY, subject TEXT NOT NULL, conversation TEXT NOT NULL, epoch INTEGER NOT NULL,
+          turn TEXT NOT NULL, ordinal INTEGER NOT NULL, slot INTEGER NOT NULL, name TEXT, mime TEXT NOT NULL,
+          size INTEGER NOT NULL, sha TEXT NOT NULL, pages INTEGER NOT NULL, state TEXT NOT NULL, expires REAL NOT NULL,
+          UNIQUE(turn,ordinal), UNIQUE(conversation,epoch,slot));
+        CREATE INDEX IF NOT EXISTS conversation_media_expiry ON conversation_media_refs(expires,state);
+        CREATE TABLE IF NOT EXISTS conversation_media_bytes(
+          ref TEXT PRIMARY KEY, body BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_media_parts(
+          turn TEXT NOT NULL, ordinal INTEGER NOT NULL, part INTEGER NOT NULL, body BLOB NOT NULL,
+          PRIMARY KEY(turn,ordinal,part));
+        CREATE TABLE IF NOT EXISTS conversation_media_uses(
+          turn TEXT NOT NULL, ref TEXT NOT NULL, source_sha TEXT NOT NULL, page INTEGER NOT NULL,
+          purpose TEXT NOT NULL, proof TEXT NOT NULL, PRIMARY KEY(turn,ref));
+        CREATE INDEX IF NOT EXISTS conversation_media_source ON conversation_media_uses(ref);
+        CREATE TABLE IF NOT EXISTS conversation_media_consents(
+          turn TEXT PRIMARY KEY, selector TEXT NOT NULL, destination TEXT NOT NULL,
+          purpose TEXT NOT NULL, expires REAL NOT NULL, consumed TEXT UNIQUE);
+    """)
+
+
+def erase(db, cid):
+    db.execute(
+        "DELETE FROM conversation_media_bytes WHERE ref IN (SELECT id FROM conversation_media_refs WHERE conversation=?)",
+        (cid,),
+    )
+    for table in ("origins", "parts", "uses", "consents"):
+        db.execute(
+            f"DELETE FROM conversation_media_{table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)",
+            (cid,),
+        )
+    db.execute("DELETE FROM conversation_media_refs WHERE conversation=?", (cid,))
+
+
+def _revoke(db, ref):
+    db.execute("DELETE FROM conversation_media_bytes WHERE ref=?", (ref,))
+    db.execute("UPDATE conversation_media_refs SET name=NULL,state='revoked' WHERE id=?", (ref,))
+    # Purge the text of derived turns, including pending confirmations. Never
+    # splice a replacement attachment into a pre-existing slot or answer.
+    db.execute(
+        """UPDATE conversation_turns SET prompt='',answer=NULL,state='stopped'
+                  WHERE id IN (SELECT turn FROM conversation_media_uses WHERE ref=?)""",
+        (ref,),
+    )
+
+
+def sweep(db, now=None):
+    now = time.time() if now is None else now
+    for (ref,) in db.execute(
+        """SELECT r.id FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
+            WHERE r.state!='revoked' AND (r.expires<=? OR t.state='stopped'
+            OR r.state='pending' AND (t.state='answered' OR t.deadline<=?)) LIMIT 128""",
+        (now, now),
+    ).fetchall():
+        _revoke(db, ref)
+    db.execute(
+        """DELETE FROM conversation_media_parts WHERE turn IN
+               (SELECT id FROM conversation_turns WHERE deadline<=? OR state IN ('stopped','answered'))""",
+        (now,),
+    )
+
+
+def _run(body, mime, page, op):
+    if (
+        not 0 < DEADLINE <= 30
+        or not 0 < len(body) <= MAX_BYTES
+        or not 0 < MAX_PAGES <= 60
+        or not 0 < MAX_RENDER <= 1024 * 1024
+        or not JOBS.acquire(blocking=False)
+    ):
+        raise Refused(ERRORS["busy"])
+    try:
+        worker = Path(__file__).with_name("conversation_media_worker.py").resolve()
+        command = [sys.executable, "-I", "-B", "-S", str(worker), op, mime, str(page)]
+        result = subprocess.run(
+            command,
+            cwd="/",
+            env={
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "VECLIB_MAXIMUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "LANG": "C.UTF-8",
+            },
+            input=body,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=DEADLINE,
+            check=True,
+            close_fds=True,
+        )
+        if len(result.stdout) > 2 * MAX_RENDER:
+            raise Refused(ERRORS["length"])
+        data = json.loads(result.stdout)
+        if data.get("version") != VERSION:
+            raise Refused(ERRORS.get(data.get("error"), ERRORS["unavailable"]))
+        return data
+    except subprocess.TimeoutExpired:
+        raise Refused(ERRORS["timeout"]) from None
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, AttributeError):
+        raise Refused(ERRORS["unavailable"]) from None
+    finally:
+        JOBS.release()
+
+
+def _name(value, mime):
+    if not isinstance(value, str) or mime not in FORMATS:
+        raise Refused(ERRORS["type"])
+    name = unicodedata.normalize("NFC", value.strip())
+    if (
+        not name
+        or len(name) > 120
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or any(unicodedata.category(c).startswith("C") for c in name)
+        or not public_mirror_text(name, maximum=120)
+    ):
+        raise Refused("文件名不适合共享，请使用不含敏感信息的简短名称。")
+    suffix = Path(name).suffix.lower()
+    if (
+        suffix
+        and suffix
+        not in {"image/png": {".png"}, "image/jpeg": {".jpg", ".jpeg"}, "application/pdf": {".pdf"}}[mime]
+    ):
+        raise Refused(ERRORS["invalid"])
+    return name
+
+
+def prepare(attachments):
+    if not enabled("files"):
+        raise Refused("共享附件已暂停。")
+    if not isinstance(attachments, list) or not 1 <= len(attachments) <= LIMIT:
+        raise Refused(ERRORS["size"])
+    prepared = []
+    for i, value in enumerate(attachments):
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("content"), str)
+            or len(value["content"]) > MAX_BYTES * 2
+        ):
+            raise Refused(ERRORS["size"])
+        name = _name(value.get("fileName"), value.get("mimeType"))
+        entry = _prepared_attachment(value, i, allow_documents=True)
+        body = entry["body"]
+        if len(body) > MAX_BYTES or sum(len(f["body"]) for f in prepared) + len(body) > MAX_TOTAL:
+            raise Refused(ERRORS["size"])
+        prepared.append(dict(entry, attachment_id="shared:" + str(i), filename=name))
+    return prepared
+
+
+def _hash(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+def _room(db, subject, size):
+    active = db.execute(
+        """SELECT coalesce(sum(size),0) FROM conversation_media_refs WHERE subject=?
+         AND expires>? AND state IN ('pending','ready')""",
+        (subject, time.time()),
+    ).fetchone()[0]
+    if active + size > OWNER_LIMIT:
+        raise Refused("当前共享附件已达到 64 MiB，请先移除不用的附件。")
+
+
+def _reserve(db, row, ordinal, mime, body, name):
+    _room(db, row["subject"], len(body))
+    digest = _hash(body)
+    existing = db.execute(
+        "SELECT * FROM conversation_media_refs WHERE turn=? AND ordinal=?", (row["id"], ordinal)
+    ).fetchone()
+    if existing:
+        if existing["sha"] != digest or existing["name"] != name or existing["mime"] != mime:
+            raise Refused(UNAVAILABLE)
+        return
+    now = db.execute("SELECT received FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()[
+        0
+    ]
+    # Reserve all ordinals at authenticated intake, before any byte transfer.
+    # Missing or rejected files leave a gap. Completing a later part first
+    # must never give it the first file's stable number.
+    slot = (
+        1
+        + ordinal
+        + db.execute(
+            """SELECT coalesce(sum(o.count),0) FROM conversation_media_origins o
+                    JOIN conversation_turns t ON t.id=o.turn
+                    WHERE t.conversation=? AND t.epoch=? AND t.ticket<?""",
+            (row["conversation"], row["epoch"], row["ticket"]),
+        ).fetchone()[0]
+    )
+    ref = secrets.token_hex(16)
+    db.execute(
+        "INSERT INTO conversation_media_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            ref,
+            row["subject"],
+            row["conversation"],
+            row["epoch"],
+            row["id"],
+            ordinal,
+            slot,
+            name,
+            mime,
+            len(body),
+            digest,
+            0,
+            "pending",
+            min(now, time.time()) + TTL,
+        ),
+    )
+    db.execute("INSERT INTO conversation_media_bytes VALUES(?,?)", (ref, body))
+
+
+def web_upload(db, turn, route, files):
+    if not files:
+        return
+    sweep(db)
+    row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+    db.execute(
+        "INSERT INTO conversation_media_origins VALUES(?,?,NULL,NULL,?,?,?)",
+        (
+            turn,
+            route["generation"],
+            row["created"],
+            len(files),
+            conv.digest(*[f["content_hash"] for f in files]),
+        ),
+    )
+    for i, item in enumerate(files):
+        _reserve(db, row, i, item["content_type"], item["body"], item["filename"])
+
+
+def telegram_receive(db, turn, route, data):
+    sweep(db)
+    count = data.get("count")
+    album = data.get("album")
+    if (
+        type(count) is not int
+        or not 1 <= count <= LIMIT
+        or album is not None
+        and (not isinstance(album, str) or not re.fullmatch(r"[0-9a-f]{64}", album))
+        or time.time() >= data["receivedAt"] + TTL
+    ):
+        raise Refused(UNAVAILABLE)
+    db.execute(
+        "INSERT INTO conversation_media_origins VALUES(?,?,?,?,?,?,?)",
+        (
+            turn,
+            route["generation"],
+            album,
+            int(data["requestKey"].rsplit(":", 1)[1]),
+            data["receivedAt"],
+            count,
+            data["inputHash"],
+        ),
+    )
+
+
+def telegram_part(db, row, data, route):
+    """Accept an immutable ordered chunk, tolerating retries and out-of-order arrival."""
+    if (
+        not enabled("files")
+        or row["state"] != "queued"
+        or row["channel"] != "telegram"
+        or row["deadline"] <= time.time()
+    ):
+        return False
+    origin = db.execute("SELECT * FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()
+    ordinal, number, total, size = (data.get(k) for k in ("ordinal", "part", "parts", "size"))
+    digest, mime, encoded = (data.get(k) for k in ("sha256", "mimeType", "content"))
+    if (
+        not origin
+        or origin["generation"] != route["generation"]
+        or origin["received"] + TTL <= time.time()
+        or any(type(i) is not int for i in (ordinal, number, total, size))
+        or not 0 <= ordinal < origin["count"]
+        or not 0 < size <= MAX_BYTES
+        or not 0 <= number < total
+        or total != (size + PART - 1) // PART
+        or not isinstance(encoded, str)
+        or len(encoded) > PART * 2
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        return False
+    name = _name(data.get("fileName"), mime)
+    part = base64.b64decode(encoded, validate=True)
+    if len(part) != min(PART, size - number * PART):
+        return False
+    ready = db.execute(
+        "SELECT * FROM conversation_media_refs WHERE turn=? AND ordinal=?", (row["id"], ordinal)
+    ).fetchone()
+    if ready:
+        if (ready["sha"], ready["name"], ready["mime"], ready["size"]) != (digest, name, mime, size):
+            return False
+        return _read(db, ready)[number * PART : number * PART + len(part)] == part
+    prior = db.execute(
+        "SELECT * FROM conversation_media_parts WHERE turn=? AND ordinal=? ORDER BY part",
+        (row["id"], ordinal),
+    ).fetchall()
+    header = conv.digest(name, mime, size, digest).encode("ascii")
+    if any(
+        p["body"][: len(header)] != header or p["part"] == number and p["body"] != header + part
+        for p in prior
+    ):
+        return False
+    reserved = db.execute(
+        """SELECT coalesce(sum(length(body)),0) FROM conversation_media_parts p
+                     JOIN conversation_turns t ON p.turn=t.id WHERE t.subject=?""",
+        (row["subject"],),
+    ).fetchone()[0]
+    _room(db, row["subject"], reserved + len(part))
+    db.execute(
+        "INSERT OR IGNORE INTO conversation_media_parts VALUES(?,?,?,?)",
+        (row["id"], ordinal, number, header + part),
+    )
+    pieces = db.execute(
+        "SELECT body FROM conversation_media_parts WHERE turn=? AND ordinal=? ORDER BY part",
+        (row["id"], ordinal),
+    ).fetchall()
+    if len(pieces) == total:
+        body = b"".join(item[0][len(header) :] for item in pieces)
+        used = db.execute(
+            "SELECT coalesce(sum(size),0) FROM conversation_media_refs WHERE turn=?", (row["id"],)
+        ).fetchone()[0]
+        if used + size > MAX_TOTAL or len(body) != size or _hash(body) != digest:
+            raise Refused(ERRORS["invalid"])
+        _reserve(db, row, ordinal, mime, body, name)
+        db.execute("DELETE FROM conversation_media_parts WHERE turn=? AND ordinal=?", (row["id"], ordinal))
+    return True
+
+
+def _source(db, row, *, slot=None, ref=None, pending=False):
+    source = db.execute(
+        """SELECT r.*,t.ticket,t.endpoint,t.state AS turn_state,t.host,t.channel,
+        o.generation,o.album,o.platform_message FROM conversation_media_refs r
+        JOIN conversation_media_origins o ON r.turn=o.turn JOIN conversation_turns t ON t.id=r.turn
+        JOIN conversation_members m ON t.conversation=m.conversation AND t.endpoint=m.endpoint
+        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND r.subject=t.subject AND r.conversation=t.conversation
+        AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND r.expires>?
+        AND r.state=? AND t.state=?""",
+        (
+            row["subject"],
+            row["conversation"],
+            row["epoch"],
+            ref,
+            slot,
+            time.time(),
+            "pending" if pending else "ready",
+            "running" if pending else "answered",
+        ),
+    ).fetchone()
+    if not source:
+        raise Refused(UNAVAILABLE)
+    return source
+
+
+def _read(db, source):
+    data = db.execute("SELECT body FROM conversation_media_bytes WHERE ref=?", (source["id"],)).fetchone()
+    if not data or len(data[0]) != source["size"] or _hash(data[0]) != source["sha"]:
+        raise Refused(UNAVAILABLE)
+    return data[0]
+
+
+def valid(db, row, cache=None):
+    # The cache lives only for this SQLite snapshot. Recheck ownership and
+    # expiry on each use, even if a list and three answers cite the same bytes.
+    if not enabled("files") and restricted(db, row["id"]):
+        return False
+    if cache is None:
+        cache = {}
+    try:
+        for use in db.execute("SELECT * FROM conversation_media_uses WHERE turn=?", (row["id"],)):
+            if use["purpose"] in ("model", "proposal"):
+                if not enabled("page-model", row=row):
+                    return False
+                if not enabled("extraction"):
+                    detail = json.loads(use["proof"])
+                    if detail.get("format", detail.get("sent", {}).get("format")) != "image":
+                        return False
+            if use["purpose"] == "local" and not enabled("extraction"):
+                return False
+            item = _source(db, row, ref=use["ref"])
+            if item["sha"] != use["source_sha"] or not 0 <= use["page"] <= item["pages"]:
+                return False
+            key = ("file-verified", item["id"], item["sha"], item["size"])
+            if key not in cache:
+                _read(db, item)
+                cache[key] = True
+    except Refused:
+        return False
+    return True
+
+
+def restricted(db, turn):
+    return bool(
+        db.execute(
+            """SELECT 1 FROM conversation_media_uses WHERE turn=?
+                              UNION ALL SELECT 1 FROM conversation_media_origins WHERE turn=?""",
+            (turn, turn),
+        ).fetchone()
+    )
+
+
+def _visible(db, row, item):
+    # Direct numbering remains stable. A displayed receipt for this exact file
+    # (including an explicitly requested list) proves what the user saw.
+    if intake.source(db, row, item["ticket"]):
+        return True
+    for link in db.execute(
+        """SELECT t.ticket FROM conversation_media_uses u
+            JOIN conversation_turns t ON u.turn=t.id WHERE u.ref=? AND u.source_sha=?
+            AND t.state='answered' AND t.ticket<? ORDER BY t.ticket DESC LIMIT 100""",
+        (item["id"], item["sha"], row["ticket"]),
+    ):
+        if intake.source(db, row, link["ticket"]):
+            return True
+    return False
+
+
+def _link(db, row, item, page, purpose, proof):
+    db.execute(
+        "INSERT INTO conversation_media_uses VALUES(?,?,?,?,?,?)",
+        (row["id"], item["id"], item["sha"], page, purpose, json.dumps(proof, separators=(",", ":"))),
+    )
+
+
+def _label(item):
+    return f"第 {item['slot']} 个文件" + (
+        "（图片）" if item["mime"] != "application/pdf" else f"（PDF，共 {item['pages']} 页）"
+    )
+
+
+def _set(db, row, turn):
+    return list(
+        db.execute(
+            """SELECT * FROM conversation_media_refs WHERE turn=? AND subject=?
+               AND conversation=? AND epoch=? AND state='pending' ORDER BY ordinal""",
+            (turn, row["subject"], row["conversation"], row["epoch"]),
+        )
+    )
+
+
+def _upload(db, row, origin):
+    pending = _set(db, row, row["id"])
+    if len(pending) != origin["count"] or any(i != f["ordinal"] for i, f in enumerate(pending)):
+        raise Refused("附件未完整收到，未提取或转发。请重新发送所需文件。")
+    return [(dict(f), _read(db, _source(db, row, ref=f["id"], pending=True))) for f in pending]
+
+
+def _commit_upload(db, row, files, ready):
+    for ref, raw in files:
+        current = _source(db, row, ref=ref["id"], pending=True)
+        if current["sha"] != _hash(raw) or _read(db, current) != raw:
+            raise Refused(UNAVAILABLE)
+    if not ready:
+        for ref, _ in files:
+            _revoke(db, ref["id"])
+        return
+    for ref, _ in files:
+        db.execute(
+            "UPDATE conversation_media_refs SET pages=?,state='ready' WHERE id=?", (ref["pages"], ref["id"])
+        )
+
+
+def _catalog(db, row):
+    result = []
+    for item in db.execute(
+        """SELECT r.id FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
+              WHERE r.subject=? AND r.conversation=? AND r.epoch=? AND r.expires>?
+              AND r.state='ready' AND t.state='answered' AND t.ticket<? ORDER BY r.slot DESC LIMIT 21""",
+        (row["subject"], row["conversation"], row["epoch"], time.time(), row["ticket"]),
+    ):
+        result.append(_source(db, row, ref=item["id"]))
+    return result
+
+
+def _list(db, row):
+    items = _catalog(db, row)
+    if not items:
+        return "本会话没有可用附件。"
+    lines = ["最近 20 份附件" if len(items) > 20 else "本会话的可用附件"]
+    for item in reversed(items[:20]):
+        _link(db, row, item, 0, "list", {})
+        lines.append(_label(item) + " · " + item["name"])
+    return "\n".join(lines) + "\n请指定编号和页码，例如“提取第 2 个文件第 3 页”。不会自动发给模型。"
+
+
+DIGITS = "一二三四五六七八九"
+NUMBER = rf"(?:[1-9]\d{{0,4}}|[{DIGITS}]?十[{DIGITS}]?|[{DIGITS}两])"
+PICK = re.compile(
+    rf"(?:请|帮我|请帮我)?(?P<op>查看|引用|看看|读取|识别|提取|提取文字|打开|分析|总结|解读|把|将|让模型查看|让模型分析)?(?:一下)?"
+    rf"第?(?P<slot>{NUMBER})(?:个|份|张)?(?:文件|附件|文档|图片|图|PDF)(?:的)?(?:第?(?P<page>{NUMBER})页)?"
+    rf"(?P<how>的文字|的内容|的文本|提取文字|提取文本|识别文字|发给模型|交给模型分析|发送给模型|让模型分析|的文字发给模型|文字发给模型|的文字交给模型总结)?",
+    re.IGNORECASE,
+)
+LIST = re.compile(
+    r"(?:请)?(?:列出|打开|查看|看看|显示)?(?:本次|当前|本会话的?)?(?:已上传)?(?:文件|附件|图片)(?:列表|清单|有哪些)?[?]?"
+)
+MORE = re.compile(
+    r"(?:再|请|帮我)?(?:读取|看看|提取|查看|分析|换成|那)?(?:上一页|下一页|前一页|后一页|这页|那一页|这一页)(?:呢|的文字)?[?]?"
+)
+CONFIRM = re.compile(r"(?:确认发送本页|确认发送|确认本次发送)([A-Fa-f0-9]{8})")
+RESERVED = re.compile(
+    r"确认发送(?:本页|[a-z0-9]{4})|确认本次发送|(?:第)?(?:[0-9一二三四五六七八九十两]+)(?:个|份|张)?(?:文件|附件|图片|PDF)|(?:提取|发送|识别|上传|读取|查看|分析)(?:附件|文件|图片)",
+    re.IGNORECASE,
+)
+
+
+def _int(raw):
+    if raw.isdecimal():
+        return int(raw)
+    if "十" in raw:
+        a, b = raw.split("十")
+        return (_int(a) if a else 1) * 10 + (_int(b) if b else 0)
+    return 2 if raw == "两" else DIGITS.index(raw) + 1
+
+
+def _choice(db, row, match):
+    item = _source(db, row, slot=_int(match["slot"]))
+    if not _visible(db, row, item):
+        raise Refused(UNAVAILABLE)
+    selected = row["context"]["selected"]
+    if selected:
+        target = intake.source(db, row, selected)
+        if (
+            not target
+            or target["id"] != item["turn"]
+            and not db.execute(
+                "SELECT 1 FROM conversation_media_uses WHERE ref=? AND turn=?", (item["id"], target["id"])
+            ).fetchone()
+        ):
+            raise Refused("引用的消息与文件不一致，请先取消引用并重新选择。")
+    if not match["page"] and item["pages"] != 1:
+        raise Refused(_label(item) + "。请明确指定其中一页。")
+    page = _int(match["page"] or "1")
+    if page > item["pages"]:
+        raise Refused(ERRORS["page"])
+    return item, page
+
+
+def _text_decision(item, page, result):
+    plain = public_mirror_text(result.get("text"), maximum=4000)
+    if not plain:
+        raise Refused("提取结果可能含敏感信息，未在聊天显示。请在原文件中核对。")
+    if result["method"] == "ocr":
+        score = result.get("confidence")
+        if score is None or not 0 <= score <= 1:
+            raise Refused(ERRORS["unclear"])
+        label = f"图片识别，最低置信度 {score:.0%}，请对照原件核对"
+        if score < 0.75:
+            raise Refused(ERRORS["unclear"])
+    else:
+        label = "PDF 文字层，未识别页面中的插图"
+    return {
+        "reply": f"第 {item['slot']} 个文件 · 第 {page} 页 · {label}\n以下为文件原文，仅供核对\n\n{plain}",
+        "evidence": (item, page, "local", {k: v for k, v in result.items() if k != "text"}),
+    }
+
+
+def _select(db, claim, question):
+    row = claim.row
+    if LIST.fullmatch(question):
+        return {"reply": _list(db, row)}
+    if MORE.fullmatch(question):
+        return {"reply": "需要重新选择页面。请明确写出文件编号和页码，例如“提取第二个文件第 3 页”。"}
+    if match := CONFIRM.fullmatch(question):
+        from . import conversation_media_consent
+
+        return conversation_media_consent.confirm(db, claim, match[1].upper())
+    if match := PICK.fullmatch(question):
+        item, page = _choice(db, row, match)
+        if match["op"] in ("分析", "总结", "解读", "让模型查看", "让模型分析", "把", "将") or "模型" in (
+            match["how"] or ""
+        ):
+            from . import conversation_media_consent
+
+            as_text = "文字" in (match["how"] or "")
+            return conversation_media_consent.propose(db, claim, item, page, as_text)
+        if not enabled("extraction"):
+            raise Refused("文字提取已暂停。仍可在网页预览所选页。")
+        return {"job": ("text", dict(item), page, _read(db, item))}
+    if RESERVED.search(question):
+        return {"reply": "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。"}
+    return None
+
+
+def resolve(store, claim):
+    row = claim.row
+    question = unicodedata.normalize("NFKC", claim.message).strip().removesuffix("。").replace(" ", "")
+    with store._connect() as db:
+        db.execute("BEGIN")
+        origin = db.execute("SELECT * FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()
+        if not origin and not (
+            LIST.fullmatch(question)
+            or MORE.fullmatch(question)
+            or CONFIRM.fullmatch(question)
+            or PICK.fullmatch(question)
+            or RESERVED.search(question)
+        ):
+            return None
+        if not enabled("files"):
+            raise Refused("共享附件已暂停。")
+        if claim.choice:
+            return {"reply": "请单独处理附件，暂不支持与助手调用合并。"}
+        if origin:
+            files = _upload(db, row, origin)
+    if origin:
+        try:
+            for item, raw in files:
+                item["pages"] = _run(raw, item["mime"], 1, "inspect")["pages"]
+        except Refused as exc:
+            return {"reply": str(exc) + " 本次附件均未保留。", "upload": (files, False)}
+        lines = [_label(f) for f, _ in files]
+        if origin["album"]:
+            lines.append("相册按原消息顺序登记，无法确认未到达的部分。请在附件清单核对收到的数量。")
+        lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
+        lines.append(f"可说“提取第 {files[0][0]['slot']} 个文件第 1 页”。")
+        return {"reply": "已收到\n" + "\n".join(lines), "upload": (files, True)}
+    # List/proposal/consent must be written together with the checked turn in
+    # _prepare. Work that can take seconds runs without a SQLite writer.
+    with store._connect() as db:
+        db.execute("BEGIN")
+        if LIST.fullmatch(question):
+            return {"listFiles": True}
+        result = _select(db, claim, question)
+    if not result or "job" not in result:
+        return result
+    operation, item, page, raw = result.pop("job")
+    extracted = _run(raw, item["mime"], page, operation)
+    if result.get("consent"):
+        from . import conversation_media_consent
+
+        return conversation_media_consent.material(claim, item, page, extracted, result)
+    return _text_decision(item, page, extracted)
+
+
+def apply(db, claim, decision):
+    row = claim.row
+    if "upload" in decision:
+        _commit_upload(db, row, *decision.pop("upload"))
+    if decision.pop("listFiles", False):
+        decision["reply"] = _list(db, row)
+    if "evidence" in decision:
+        item, page, purpose, proof = decision.pop("evidence")
+        current = _source(db, row, ref=item["id"])
+        if current["sha"] != item["sha"] or _hash(_read(db, current)) != item["sha"]:
+            raise Refused(UNAVAILABLE)
+        _link(db, row, current, page, purpose, proof)
+        if purpose == "local":
+            usage = {"media": {"number": item["slot"], "page": page, "method": proof["method"]}}
+            db.execute(
+                "UPDATE conversation_turn_contexts SET usage=? WHERE turn=?", (json.dumps(usage), row["id"])
+            )
+    if "proposal" in decision or "consent" in decision:
+        from . import conversation_media_consent
+
+        conversation_media_consent.apply(db, claim, decision)
+
+
+def describe(db, turn):
+    if not enabled("files"):
+        return []
+    items = []
+    for entry in db.execute(
+        """SELECT r.id FROM conversation_media_refs r WHERE turn=? AND state='ready'
+              AND expires>? ORDER BY ordinal""",
+        (turn["id"], time.time()),
+    ):
+        try:
+            item = _source(db, turn, ref=entry["id"])
+        except Refused:
+            continue
+        value = {
+            "id": item["id"],
+            "number": item["slot"],
+            "name": item["name"],
+            "pages": item["pages"],
+            "mime": item["mime"],
+            "bytes": item["size"],
+            "expires": item["expires"],
+        }
+        if item["album"]:
+            value.update(album=item["album"][:12], order=item["platform_message"], part=item["ordinal"] + 1)
+        items.append(value)
+    return items
+
+
+def _access(db, subject, routes, body):
+    status = conv.cursor(db, subject)
+    cid = status["active"]
+    if (
+        not cid
+        or type(body.get("expectedRevision")) is not int
+        or body["expectedRevision"] != status["revision"]
+        or body.get("conversationId") != cid
+        or not conv.available(db, cid, routes)
+        or not isinstance(body.get("id"), str)
+        or set(body) != {"action", "conversationId", "expectedRevision", "id", "page"}
+    ):
+        conv.changed()
+    owner = db.execute(
+        "SELECT subject,id AS conversation,epoch FROM conversations WHERE id=? AND subject=?", (cid, subject)
+    ).fetchone()
+    if not owner:
+        conv.changed()
+    item = _source(db, owner, ref=body["id"])
+    if type(body["page"]) is not int or not 1 <= body["page"] <= item["pages"]:
+        raise Refused(ERRORS["page"])
+    return item
+
+
+def preview(store, account, body):
+    def read():
+        if not enabled("files"):
+            raise Refused(UNAVAILABLE)
+        with store._connect() as db:
+            db.execute("BEGIN")
+            subject = account["user_subject"]
+            if not db.execute(
+                "SELECT 1 FROM workspace_accounts WHERE account_id=? AND user_subject=? AND state='active'",
+                (account["account_id"], subject),
+            ).fetchone():
+                conv.changed()
+            item = _access(db, subject, conv.endpoints(db, subject), body)
+            return dict(item), _read(db, item)
+
+    item, raw = read()
+    image = _run(raw, item["mime"], body["page"], "render")
+    if read() != (item, raw):
+        raise Refused(UNAVAILABLE)
+    return {"page": body["page"], "mime": "image/jpeg", "content": image["content"]}
+
+
+def delete(db, subject, routes, body):
+    item = _access(db, subject, routes, body)
+    _revoke(db, item["id"])
+    return {"removed": True}

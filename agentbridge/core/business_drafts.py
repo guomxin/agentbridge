@@ -125,6 +125,7 @@ class BusinessDraftStore:
                                "(SELECT draft_id FROM business_drafts WHERE state IN ('finalized','expired'))", (now,))
             business_content_drafts.cleanup(connection, datetime.fromisoformat(now))
             connection.execute("DELETE FROM business_draft_material_reviews WHERE expires_at<=?", (now,))
+            connection.execute("DELETE FROM business_material_digests WHERE expires_at<=?", (now,))
 
 
 class BusinessDraftService:

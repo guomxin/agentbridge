@@ -17,6 +17,8 @@ from . import conversation_log_followups as log_followups
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
+from . import conversation_media as media
+from . import conversation_media_consent as consent
 
 
 GUARD = (
@@ -32,6 +34,7 @@ def initialize(db):
     conversation_documents.initialize(db)
     compaction.initialize(db)
     memory.initialize(db)
+    media.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_preferences(
             conversation TEXT PRIMARY KEY, choice TEXT NOT NULL);
@@ -60,6 +63,7 @@ def set_preference(db, subject, cid, choice):
 
 def erase(db, cid):
     memory.erase(db,cid)
+    media.erase(db,cid)
     compaction.erase(db, cid)
     conversation_documents.erase(db, cid)
     conversation_context.erase(db, cid)
@@ -75,7 +79,7 @@ def permitted(db, service, row, cache=None):
     """A paraphrase remains dependent on all the material the model could read."""
     if cache is None:
         cache = {}
-    if (not memory.valid(db,row,cache) or not conversation_documents.valid(db, row)
+    if (not media.valid(db, row, cache) or not memory.valid(db,row,cache) or not conversation_documents.valid(db, row)
             or not compaction.valid(db, row, cache)):
         return False
     if service or row["snapshot"]:
@@ -116,7 +120,7 @@ class Claim:
     preference: dict | None
 
 
-def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context_protocol=0):
+def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context_protocol=0, media_capability=None):
     from .conversation_turns import STOP
 
     # A load may perform an authorized external read. Never repeat an uncertain
@@ -131,7 +135,8 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
     if memory.SKIP.search(message):
         context["options"]["skipMemory"] = True
     return Claim(
-        dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol),
+        dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol,
+             media_capability=consent.capability(media_capability)),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -159,6 +164,8 @@ def _prepare(db, service, claim, decision):
     system = reply = proof = None
     payload = {}
     reference = None
+    if decision:
+        media.apply(db,claim,decision)
     if not decision:
         notice, reference = conversation_documents.plan(db, service, claim)
         if notice:
@@ -181,6 +188,12 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Unsafe reply")
         payload["directReply"] = reply
         reply = digest(reply)
+    elif decision.get("material"):
+        material=decision["material"]
+        payload["media"]=material
+        payload["skillSystem"]=consent.GUARD
+        payload["inputBytes"]=2048+len(consent.GUARD.encode())+len(material["prompt"].encode())
+        system=digest(consent.GUARD)
     elif decision.get("restatement"):
         reference=log_followups.check(db,service,claim,decision["restatement"])
         conversation_documents._point(db,row,reference,"log-summary")
@@ -206,8 +219,8 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Inconsistent skill binding")
     history = []
     cache = memory.scope(row)
-    has_skill = bool(system)
-    if not reply:
+    has_skill = bool(system) and "media" not in payload
+    if not reply and "media" not in payload:
         extra, items = ("", []) if decision or reference is not None else memory.projection(db,claim,cache)
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     payload.get("skillSystem", ""), permitted, cache,extra=extra)
@@ -240,6 +253,8 @@ def _prepare(db, service, claim, decision):
                 system = digest(batch.system)
             for item in batch.sources:
                 compaction.inherit(db,tid,item,exact=reference is not None)
+            if batch.summary:
+                db.execute("INSERT OR IGNORE INTO conversation_summary_reads VALUES(?)", (tid,))
             for item in batch.summary:
                 compaction.inherit(db,tid,item,exact=True)
             db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
@@ -264,6 +279,8 @@ def _prepare(db, service, claim, decision):
     if not permitted(db, service, row, cache):
         raise PermissionError("Skill changed")
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
+    if "media" in payload:
+        snapshot=conv.digest(snapshot,payload["media"]["proof"])
     db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
     return dict(mode="shared", turnId=tid, snapshotId=snapshot, history=history, **payload)
 
@@ -282,6 +299,15 @@ def resolve_claim(store, service, host, token, claim):
             with store_transaction(store) as db:
                 if _live(db, claim):
                     return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。"})
+            return STOP
+        try:
+            selection=media.resolve(store,claim)
+        except media.Refused as exc:
+            selection={"reply":str(exc)}
+        if selection is not None:
+            with store_transaction(store) as db:
+                if _live(db, claim):
+                    return _prepare(db,service,claim,selection)
             return STOP
         if not claim.choice:
             with store_transaction(store) as db:

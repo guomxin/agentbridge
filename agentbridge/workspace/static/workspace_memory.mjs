@@ -200,6 +200,7 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
         button("重置记忆",()=>review("确认永久删除全部旧设置和项目关联，保留停读和停止新增状态？","reset",{},"确认重置")));
       return;
     }
+    if (data.suspended?.length) content.append(make("p","系统已暂停"+data.suspended.join("和")+"。下方为你的原设置，仍可暂停或删除。"));
     const toggles=make("div","","memory-toggles");
     for (const [key,label] of [["reading","读取"],["writing","新增和修改"]]) {
       const checked=data[key];

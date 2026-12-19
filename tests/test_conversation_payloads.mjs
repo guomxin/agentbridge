@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import test from "node:test";
+import {sharedPayload} from "../integrations/pi-agentbridge/pi_agentbridge/worker.mjs";
+import {capability,describePage,validatePage} from "../integrations/openclaw-agentbridge/lib/conversation-page.js";
+
+const hash = data => createHash("sha256").update(data).digest("hex");
+const system="已核准的前导说明", prompt="概括指定页。";
+const data=Buffer.from([255,216,255,224,1,255,217]);
+const url="data:image/jpeg;base64,"+data.toString("base64");
+const make = (model,protocol) => ({
+  prompt,content:data.toString("base64"),mime:"image/jpeg",width:2,height:3,
+  proof:{model,protocol,format:"image",version:1,page:3,number:2,attempts:1,order:"text,image",
+    bytes:data.length,sha256:hash(data),promptHash:hash(prompt)},
+});
+const expected = [{type:"input_text",text:prompt},{type:"input_image",image_url:url,detail:"auto"}];
+
+test("Pi Responses sends just the selected page and rejects substituted transport, history and content",()=>{
+  const model={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-5.6-sol",input:["text","image"]};
+  const request={history:[],message:"DO NOT SEND",system,page:make(model.provider+"/"+model.id,"responses")};
+  const candidate={model:model.id,stream:true,store:false,input:[{role:"user",content:"previous prompt"}]};
+  const projected=sharedPayload(request,model,candidate);
+  assert.deepEqual(projected,{model:model.id,stream:true,store:false,input:[
+    {role:"developer",content:system},{role:"user",content:expected},
+  ]});
+  for(const change of [{previous_response_id:"a"},{conversation:"thread"},{tools:[{}]},{store:true},{model:"other"}]){
+    assert.throws(()=>sharedPayload(request,model,{...candidate,...change}));
+  }
+  assert.throws(()=>sharedPayload({...request,history:[{prompt:"A",answer:"B"}]},model,candidate));
+  for(const change of [{prompt:"other"},{content:"ZA=="},{mime:"image/png"},
+    {proof:{...request.page.proof,order:"image,text"}},{proof:{...request.page.proof,attempts:2}}]){
+    assert.throws(()=>sharedPayload({...request,page:{...request.page,...change}},model,candidate));
+  }
+});
+
+test("OpenClaw standard media SDK verifies the selected model and transforms exactly once", async ()=>{
+  const model="gpt-5.6-sol", pinned="openai/"+model, api={config:{}};
+  const selected={provider:"openai",id:model,input:["text","image"],api:"openai-responses"};
+  const media=make(pinned,"gateway"), checks=[];
+  const ticket={media,history:[],skillSystem:system,check:async(...args)=>{checks.push(args);return true;}};
+  const candidate={model,stream:true,store:false,input:[{role:"user",content:[{type:"input_image",image_url:url}]}]};
+  let sent;
+  const sdk={async describeImageWithModelPayloadTransform(options,transform){
+    assert.equal(options.buffer.equals(data),true);
+    for(const override of [{provider:"fallback"},{id:"other"},{input:["text"]},{api:"other"}]){
+      await assert.rejects(transform(candidate,{...selected,...override}));
+    }
+    for(const override of [{model:"fallback"},{tools:[{}]},{previous_response_id:"old"},{store:true},
+                           {input:[{role:"user",content:"changed"}]}]){
+      await assert.rejects(transform({...candidate,...override},selected));
+    }
+    sent=await transform(candidate,selected);
+    await assert.rejects(transform(candidate,selected));
+    return {model,text:"合成回复"};
+  }};
+  assert.equal(await describePage(api,pinned,ticket,()=>true,()=>sdk),"合成回复");
+  assert.deepEqual(checks,[[1,hash(system)]]);
+  assert.deepEqual(sent,{model,stream:true,store:false,instructions:system,input:[{role:"user",content:expected}]});
+  assert.equal(capability(api,"unapproved/variant"),null);
+  for(const change of [{prompt:"changed"},{content:"ZA=="},{url:"local:///file"},
+                       {proof:{...media.proof,protocol:"chat"}}]){
+    assert.throws(()=>validatePage({...media,...change},capability(api,pinned)));
+  }
+  await assert.rejects(describePage(api,pinned,ticket,()=>false,()=>sdk));
+  await assert.rejects(describePage(api,pinned,{...ticket,history:[{}]},()=>true,()=>sdk));
+});

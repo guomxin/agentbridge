@@ -1,0 +1,351 @@
+"""Single-use document worker. Read one pipe, write one bounded response.
+
+Start this script with an isolated interpreter. Never pass the user's filename,
+file path, session key, network configuration or any other application state.
+"""
+
+import base64
+import ctypes
+import io
+import json
+import math
+import os
+import resource
+import socket
+import sys
+import warnings
+from contextlib import closing
+from pathlib import Path
+
+MAX_BYTES = 6 * 1024 * 1024
+MAX_PIXELS = 12_000_000
+MAX_PAGES = 60
+MAX_EDGE = 1600
+MAX_RENDER = 1_048_576
+MAX_CHARS = 4000
+MAX_REGIONS = 250
+FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "application/pdf": "PDF"}
+VERSION = "local-page/1:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
+
+
+class Refuse(Exception):
+    pass
+
+
+def _linux(roots):
+    # Restrict file lookup to installed library directories before loading any
+    # decoder. This process cannot inherit web connections or access user data.
+    libc = ctypes.CDLL(None, use_errno=True)
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+    if os.uname().machine not in ("x86_64", "aarch64") or libc.prctl(38, 1, 0, 0, 0):
+        raise Refuse("sandbox")
+    abi = syscall(444, 0, 0, 1)
+    if abi < 1:
+        raise Refuse("sandbox")
+    rights = ctypes.c_uint64((1 << (16 if abi >= 5 else 15 if abi >= 3 else 14 if abi >= 2 else 13)) - 1)
+    rules = syscall(444, ctypes.byref(rights), 8, 0)
+    if rules < 0:
+        raise Refuse("sandbox")
+    try:
+
+        class PathRule(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [("access", ctypes.c_uint64), ("fd", ctypes.c_int)]
+
+        for root in roots + [
+            "/lib",
+            "/lib64",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/share/zoneinfo",
+            "/proc/self/status",
+            "/proc/self/stat",
+            "/proc/self/maps",
+            "/sys/devices/system/cpu",
+            "/dev/urandom",
+            "/dev/null",
+            "/etc/ld.so.cache",
+            "/etc/localtime",
+        ]:
+            if not os.path.exists(root):
+                continue
+            fd = os.open(root, os.O_PATH | os.O_CLOEXEC)
+            try:
+                item = PathRule(12 if os.path.isdir(root) else 4, fd)
+                if syscall(445, rules, 1, ctypes.byref(item), 0):
+                    raise Refuse("sandbox")
+            finally:
+                os.close(fd)
+        if syscall(446, rules, 0):
+            raise Refuse("sandbox")
+    finally:
+        os.close(rules)
+    lib = ctypes.CDLL("libseccomp.so.2")
+    lib.seccomp_init.restype = ctypes.c_void_p
+    root = ctypes.c_void_p(lib.seccomp_init(0x7FFF0000))
+    if not root:
+        raise Refuse("sandbox")
+    try:
+        for name in (
+            "socket",
+            "socketpair",
+            "connect",
+            "listen",
+            "accept",
+            "accept4",
+            "bind",
+            "sendto",
+            "sendmsg",
+            "sendmmsg",
+            "execve",
+            "execveat",
+            "fork",
+            "vfork",
+            "ptrace",
+            "process_vm_readv",
+            "process_vm_writev",
+            "open_by_handle_at",
+            "io_uring_setup",
+            "mount",
+            "unshare",
+            "setns",
+        ):
+            nr = lib.seccomp_syscall_resolve_name(name.encode())
+            if nr >= 0 and lib.seccomp_rule_add(root, 0x50001, nr, 0):
+                raise Refuse("sandbox")
+        if lib.seccomp_load(root):
+            raise Refuse("sandbox")
+    finally:
+        lib.seccomp_release(root)
+    resource.setrlimit(resource.RLIMIT_AS, (2**31, 2**31))
+
+
+def _mac(roots):
+    lib = ctypes.CDLL("/usr/lib/libsandbox.dylib")
+    profile = """(version 1) (deny default) (allow sysctl-read) (allow mach-lookup)
+      (allow file-read-metadata) (allow file-read* (subpath "/System") (subpath "/usr/lib")
+      (subpath "/usr/share") (subpath "/private/var/db/timezone") (literal "/dev/urandom")
+      (literal "/dev/null") """
+    profile += " ".join("(subpath " + json.dumps(root, ensure_ascii=False) + ")" for root in roots)
+    profile += ") (deny network*) (deny process-exec) (deny process-fork)"
+    if lib.sandbox_init(profile.encode(), 0, ctypes.byref(ctypes.c_char_p())):
+        raise Refuse("sandbox")
+
+
+def _sandbox():
+    for key, limit in [
+        (resource.RLIMIT_CORE, 0),
+        (resource.RLIMIT_FSIZE, 0),
+        (resource.RLIMIT_CPU, 18),
+        (resource.RLIMIT_NOFILE, 96),
+    ]:
+        resource.setrlimit(key, (limit, limit))
+    libraries = (
+        Path(sys.executable).parent.parent
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    if not libraries.is_dir():
+        raise Refuse("sandbox")
+    sys.path.append(str(libraries))
+    roots = list(dict.fromkeys([str(libraries.resolve()), str(Path(os.__file__).resolve().parent)]))
+    if sys.platform == "darwin":
+        _mac(roots)
+    elif sys.platform == "linux":
+        _linux(roots)
+    else:
+        raise Refuse("sandbox")
+
+
+def _area(w, h):
+    if not all(math.isfinite(v) and 0 < v <= 16000 for v in (w, h)) or w * h > MAX_PIXELS:
+        raise Refuse("pixels")
+
+
+def _picture(raw, mime):
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    expected = FORMATS[mime]
+    if (
+        expected == "JPEG"
+        and not raw.endswith(b"\xff\xd9")
+        or expected == "PNG"
+        and not raw.endswith(b"IEND\xaeB\x60\x82")
+    ):
+        raise Refuse("invalid")
+
+    def load():
+        return Image.open(io.BytesIO(raw), formats=[expected])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        try:
+            with load() as source:
+                _area(*source.size)
+                if getattr(source, "n_frames", 1) != 1:
+                    raise Refuse("animated")
+                source.verify()
+            with load() as source:
+                fixed = ImageOps.exif_transpose(source)
+                if "A" in fixed.getbands() or "transparency" in fixed.info:
+                    fixed = fixed.convert("RGBA")
+                    result = Image.new("RGB", fixed.size, "white")
+                    result.paste(fixed, mask=fixed.getchannel("A"))
+                    return result
+                return fixed.convert("RGB")
+        except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+            raise Refuse("pixels") from None
+
+
+def _ocr(image):
+    import onnxruntime
+
+    onnxruntime.disable_telemetry_events()
+    import cv2
+    import numpy as np
+    from rapidocr import RapidOCR
+
+    cv2.setNumThreads(1)
+    detector = RapidOCR(
+        params={
+            "Global.text_score": 0.1,
+            "Global.log_level": "error",
+            "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+    )
+    result = detector(np.asarray(image)[:, :, ::-1].copy())
+    if not result.txts or result.boxes is None or not result.scores:
+        raise Refuse("empty")
+    if len(result.txts) > MAX_REGIONS:
+        raise Refuse("length")
+    lines = []
+    for content, score, box in zip(result.txts, result.scores, result.boxes, strict=True):
+        if not math.isfinite(float(score)) or not 0 <= score <= 1:
+            raise Refuse("unclear")
+        lines.append(
+            {
+                "box": [[round(float(x)), round(float(y))] for x, y in box],
+                "score": round(float(score), 3),
+                "characters": len(content),
+            }
+        )
+    return _text("\n".join(result.txts), "ocr", lines, image.size)
+
+
+def _text(value, method, lines, size):
+    value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not value:
+        raise Refuse("empty")
+    if len(value) > MAX_CHARS or len(value.encode()) > 12000:
+        raise Refuse("length")
+    if any(ord(c) < 32 and c not in "\n\t" for c in value) or "\ufffd" in value:
+        raise Refuse("unclear")
+    return {
+        "method": method,
+        "text": value,
+        "regions": lines,
+        "size": size,
+        "confidence": min((line["score"] for line in lines), default=None),
+    }
+
+
+def _process(raw, mime, page, operation):
+    if mime not in FORMATS or operation not in {"inspect", "text", "render"}:
+        raise Refuse("type")
+    if not raw or len(raw) > MAX_BYTES:
+        raise Refuse("size")
+    count = 1
+    if mime == "application/pdf":
+        import pypdfium2 as pdf
+
+        if not raw.startswith(b"%PDF-") or not raw.rstrip().endswith(b"%%EOF"):
+            raise Refuse("invalid")
+        try:
+            doc = pdf.PdfDocument(raw)
+        except pdf.PdfiumError as exc:
+            if "password" in str(exc).lower() or "security" in str(exc).lower():
+                raise Refuse("encrypted") from None
+            raise Refuse("invalid") from None
+        with doc:
+            if pdf.raw.FPDF_GetSecurityHandlerRevision(doc) >= 0:
+                raise Refuse("encrypted")
+            count = len(doc)
+            if not 1 <= count <= MAX_PAGES:
+                raise Refuse("pages")
+            if not 1 <= page <= count:
+                raise Refuse("page")
+            if operation == "inspect":
+                return {"pages": count}
+            with closing(doc[page - 1]) as selected:
+                w, h = selected.get_size()
+                _area(w, h)
+                if operation == "text":
+                    with closing(selected.get_textpage()) as textpage:
+                        if textpage.count_chars() > MAX_CHARS * 2:
+                            raise Refuse("length")
+                        text = textpage.get_text_bounded()
+                        if text and text.strip():
+                            return {"pages": count, **_text(text, "pdf", [], [w, h])}
+                scale = min(2.0, MAX_EDGE / max(w, h))
+                with closing(selected.render(scale=scale)) as bitmap:
+                    image = bitmap.to_pil().convert("RGB")
+    else:
+        if page != 1:
+            raise Refuse("page")
+        image = _picture(raw, mime)
+        if operation == "inspect":
+            return {"pages": count}
+        image.thumbnail((MAX_EDGE, MAX_EDGE))
+    if operation == "text":
+        return {"pages": count, **_ocr(image)}
+    # Render only a single static raster. No original bytes, EXIF, URLs or PDF
+    # object graph leave this process. No fallback or partial upload.
+    output = io.BytesIO()
+    image.info.clear()
+    image.save(output, "JPEG", quality=90, optimize=True)
+    if output.tell() > MAX_RENDER:
+        raise Refuse("render_size")
+    return {
+        "pages": count,
+        "method": "jpeg",
+        "size": image.size,
+        "content": base64.b64encode(output.getvalue()).decode("ascii"),
+    }
+
+
+def _probe():
+    """Non-networking startup check with a directory outside the allowlist."""
+    try:
+        with socket.socket(socket.AF_INET) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return {"network": "open"}
+    except PermissionError:
+        pass
+    try:
+        os.close(os.open("/dev/zero", os.O_RDONLY))
+    except PermissionError:
+        return {"isolated": True}
+    return {"isolated": False}
+
+
+if __name__ == "__main__":
+    response = os.dup(1)
+    os.dup2(2, 1)
+    try:
+        _sandbox()
+        raw = sys.stdin.buffer.read(MAX_BYTES + 1)
+        mode, format_name, number = sys.argv[1:4]
+        payload = _probe() if mode == "probe" else _process(raw, format_name, int(number), mode)
+        payload["version"] = VERSION
+    except Refuse as exc:
+        payload = {"error": str(exc)}
+    except (ImportError, OSError):
+        payload = {"error": "unavailable"}
+    except Exception:  # noqa: BLE001 - decoder errors must not escape the isolated process
+        payload = {"error": "invalid"}
+    with os.fdopen(response, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False, allow_nan=False)

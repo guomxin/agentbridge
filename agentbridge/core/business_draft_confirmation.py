@@ -23,6 +23,11 @@ def initialize(connection):
     from . import conversation_opinion_facts
     conversation_opinion_facts.initialize(connection)
     connection.executescript("""
+        CREATE TABLE IF NOT EXISTS business_material_digests (
+            submission_id TEXT NOT NULL, material_id TEXT NOT NULL,
+            digest TEXT NOT NULL, expires_at TEXT NOT NULL,
+            PRIMARY KEY(submission_id, material_id)
+        );
         CREATE TABLE IF NOT EXISTS business_draft_material_reviews (
             review_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL,
             identity_json TEXT NOT NULL, fingerprint TEXT NOT NULL,

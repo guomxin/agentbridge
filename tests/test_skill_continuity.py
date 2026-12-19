@@ -66,6 +66,10 @@ def test_upgrade_oa_original_binding_stays_on_the_original_card(lab, shared_oa, 
         binding()
     approve(service, old, new, "single")
     assert binding()["snapshot"] == old
+    with monkeypatch.context() as gate:
+        gate.setenv("AGENTBRIDGE_CONTEXT_DISABLED","skill-upgrade")
+        with pytest.raises(PermissionError):
+            binding()
     reply, origin = shared_oa("帮我拟一个审批意见")
     assert origin == tid and reply.startswith(oa.OPINION_SAVED)
     assert app.open(sid)["state"]["values"]["opinion"]

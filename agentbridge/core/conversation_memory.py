@@ -14,6 +14,7 @@ import unicodedata
 from pathlib import Path
 
 from . import conversations as common
+from .conversation_controls import enabled
 
 # A field has one purpose and one controlled vocabulary across all three hosts.
 FIELDS = {
@@ -209,7 +210,7 @@ def _available(db, subject, cid, channel, cache):
         return cache[key]
     available = {}
     cache[key] = available
-    if not settings(db, subject)["reading"]:
+    if not enabled("memory-read") or not settings(db, subject)["reading"]:
         return available
     pid = project(db, subject, cid)
     for item in db.execute(
@@ -412,6 +413,8 @@ def command(db, claim):
     subject = row["subject"]
     if STATUS.fullmatch(message):
         status = settings(db, subject)
+        status["reading"] &= enabled("memory-read")
+        status["writing"] &= enabled("memory-write")
         if status["blocked"]:
             return "记忆版本未能核实，已停用。请在网页「记忆与偏好」检查。"
         return (
@@ -432,7 +435,11 @@ def command(db, claim):
     if len(message) > 120:
         return "未保存。请在网页选择一条简短、明确的偏好或项目口径。"
     status = settings(db, subject)
-    if not status["writing"] or not row["context"]["options"].get("mayPropose"):
+    if (
+        not enabled("memory-write")
+        or not status["writing"]
+        or not row["context"]["options"].get("mayPropose")
+    ):
         return "没有新增记忆。请先在网页共享会话的「记忆与偏好」允许新增，保存前需要本人确认。"
     normalized = re.sub(r"[\s，,、。!！:：]+", "", match[1] if match else message)
     candidate = _parse(normalized) if len(normalized) <= 48 else None
@@ -469,6 +476,11 @@ def command(db, claim):
 
 def describe(db, subject, cid):
     status = settings(db, subject)
+    suspended = [
+        label for key, label in (("memory-read", "读取"), ("memory-write", "新增与修改")) if not enabled(key)
+    ]
+    if suspended:
+        status["suspended"] = suspended
     if status["blocked"]:
         return {**status, "items": [], "projects": []}
     projects = [
@@ -559,11 +571,17 @@ def _change(db, subject, cid, status, action, data):
         common.changed()
     if action == "settings":
         require(["reading", "writing"])
+        if (data["reading"] and not status["reading"] and not enabled("memory-read")) or (
+            data["writing"] and not status["writing"] and not enabled("memory-write")
+        ):
+            raise ValueError("此记忆功能暂时停用，请稍后再试。")
         if any(type(value) is not bool for value in data.values()):
             common.changed()
         status.update(data)
         return
-    if action not in ("delete", "pause", "detach", "deleteProject") and not status["writing"]:
+    if action not in ("delete", "pause", "detach", "deleteProject") and (
+        not enabled("memory-write") or not status["writing"]
+    ):
         raise ValueError("新增与修改已暂停。")
     pid = project(db, subject, cid)
     if action == "createProject":

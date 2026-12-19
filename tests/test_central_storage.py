@@ -55,6 +55,14 @@ class CentralStorageTests(unittest.TestCase):
                 # New companion ledgers are additive; preserve every frozen
                 # pre-refactor object's SQL instead of regenerating the baseline.
                 additions = [
+                    ['table', 'conversation_media_origins'],
+                    ['table', 'conversation_media_refs'],
+                    ['table', 'conversation_media_bytes'],
+                    ['table', 'conversation_media_parts'],
+                    ['table', 'conversation_media_uses'],
+                    ['table', 'conversation_media_consents'],
+                    ['index', 'conversation_media_expiry'],
+                    ['index', 'conversation_media_source'],
                     ['table', 'conversation_opinion_evidence'],
                     ['index', 'conversation_opinion_revision'],
                     ['table', 'skill_compatibility_reviews'],
@@ -67,6 +75,7 @@ class CentralStorageTests(unittest.TestCase):
                     ['table', 'conversation_memory_events'],
                     ['index', 'conversation_memory_owner'],
                     ['table', 'conversation_summaries'],
+                    ['table', 'conversation_summary_reads'],
                     ['table', 'conversation_dependencies'],
                     ['index', 'conversation_derived'],
                     ['table', 'conversation_documents'],
@@ -105,6 +114,7 @@ class CentralStorageTests(unittest.TestCase):
                     ['table', 'business_draft_decisions'],
                     ['table', 'business_draft_options'],
                     ['table', 'business_draft_material_reviews'],
+                    ['table', 'business_material_digests'],
                     ['index', 'business_draft_material_reviews_draft'],
                     ['trigger', 'immutable_business_draft_material_review'],
                     ['trigger', 'immutable_business_draft_preview'],

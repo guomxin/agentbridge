@@ -305,6 +305,7 @@ def test_pausing_preferences_during_review_cannot_apply_an_old_personalized_edit
     assert OPINION_SAVED not in shared_oa("按我的习惯拟一版，提醒核对时间")[0]
     assert app.open(sid)["state"]["revision"] == initial["revision"]
 
+
 def test_continuing_the_task_requires_naming_the_opinion_again(shared_oa, editor):
     app, task, sid = editor
     assert OPINION_SAVED in shared_oa("帮我拟一个审批意见")[0]
@@ -318,3 +319,19 @@ def test_continuing_the_task_requires_naming_the_opinion_again(shared_oa, editor
     reply, tid = shared_oa("保留时间，把审批意见改得正式些 " + task["code"])
     assert OPINION_SAVED in reply and tid == task["task_id"]
     assert app.open(sid)["state"]["ui"]["opinionBasis"]["style"] == "正式"
+
+
+@pytest.mark.parametrize(
+    "word", ["拟一版审批意见", "帮我写一版正式的审批意见", "请拟写一版审批意见，提醒核对时间"]
+)
+def test_explicit_approval_draft_with_version_classifier(word, editor, shared_oa):
+    app, task, sid = editor
+    answer, tid = shared_oa(word)
+    assert tid == task["task_id"] and OPINION_SAVED in answer
+    before = app.open(sid)["state"]
+    assert before["revision"] == 2
+    from agentbridge.core.conversation_followups import Clarify, parse
+
+    with pytest.raises(Clarify):
+        parse(word.split("，")[0] + "并直接提交")
+    assert app.open(sid)["state"]["revision"] == before["revision"]

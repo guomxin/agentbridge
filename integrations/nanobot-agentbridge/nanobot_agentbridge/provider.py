@@ -4,7 +4,7 @@ from dataclasses import replace
 from nanobot.providers.factory import make_provider
 
 
-async def conversation_completion(config, system, history, prompt, check):
+async def conversation_completion(config, system, history, prompt, check, *, page=None):
     """Run the SDK provider without a local session, agent loop or tool catalog."""
     from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 
@@ -29,6 +29,14 @@ async def conversation_completion(config, system, history, prompt, check):
     for pair in history:
         messages.append({"role": "user", "content": pair["prompt"]})
         messages.append({"role": "assistant", "content": pair["answer"]})
+    if page:
+        if (history or page["proof"]["model"]!=(model if "/" in model else "custom/"+model)
+                or page["proof"]["protocol"]!=("chat" if chat else "responses")):
+            raise ValueError("Unapproved media route")
+        prompt=page["prompt"]
+        if "content" in page:
+            prompt=[{"type":"text","text":prompt},
+                    {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+page["content"]}}]
     messages.append({"role": "user", "content": prompt})
     attempt = provider.chat_stream
 
@@ -45,9 +53,15 @@ async def conversation_completion(config, system, history, prompt, check):
         return await attempt(**kwargs)
 
     provider.chat_stream = checked_attempt
-    result = await provider.chat_stream_with_retry(
-        messages=[dict(m) for m in messages], tools=None, model=model, **options,
-    )
+    from copy import deepcopy
+    send = checked_attempt if page else provider.chat_stream_with_retry
+    try:
+        result = await send(messages=deepcopy(messages), tools=None, model=model, **options)
+    finally:
+        # A provider retaining the wrapper also retains the selected page.
+        provider.chat_stream = attempt
+        if callable(close := getattr(provider, "aclose", None)):
+            await close()
     if result.finish_reason != "stop" or result.tool_calls:
         raise RuntimeError("Incomplete shared reply")
     return result.content

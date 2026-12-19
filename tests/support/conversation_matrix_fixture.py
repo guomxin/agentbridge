@@ -62,16 +62,31 @@ class Bot:
         bot = BOTS[gateway.host_type]
         self.peer = peer(owner)
         self.updates, self.sent, self.polled = [], {}, set()
+        self.media_files={}
 
         class Api(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(handler):
+                path=handler.path.rsplit("/",1)[-1]
+                if not handler.path.startswith("/file/bot"+api._token+"/docs/") or path not in self.media_files:
+                    return handler.send_error(404)
+                body=self.media_files[path]
+                handler.send_response(200)
+                handler.send_header("Content-Length",str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
 
             def do_POST(handler):
                 body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
                 method = handler.path.split("/")[-1]
                 if method == "getMe":
                     result = {"id": bot, "is_bot": True, "username": f"fixture_{bot}_bot"}
+                elif method=="getFile":
+                    key=body["file_id"]
+                    name=next(name for name in self.media_files if name.split(".")[0]==key)
+                    result={"file_id":key,"file_unique_id":key,"file_size":len(self.media_files[name]),"file_path":"docs/"+name}
                 elif method == "getWebhookInfo":
                     result = {"url": ""}
                 elif method == "getUpdates":
@@ -117,13 +132,18 @@ class Bot:
         stack.callback(close, self.pilot)
         self.pilot.verify()
 
-    def send(self, message, *, when_working=None, reply_to=None):
+    def send(self, message, *, when_working=None, reply_to=None, document=None):
         number = max(101 + len(self.updates), max(self.sent,default=0)+1)
         extra = {}
         if reply_to is not None:
             extra["reply_to_message"] = {"message_id": reply_to, "chat":{"type":"private","id":self.peer},
                     "from":{"id":self.pilot.bot_id,"is_bot":True},"text":self.sent[reply_to]["text"]}
-        self.updates.append(update(number, self.peer, number, text=message, **extra))
+        item=update(number,self.peer,number,text=message,**extra)
+        if document:
+            from tests.support.shared_media_samples import telegram_document
+            item["message"].pop("text")
+            item["message"].update(caption=message,document=telegram_document(self,document))
+        self.updates.append(item)
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             self.pilot.poll_once()

@@ -16,6 +16,7 @@ from . import conversations
 from .business_draft_profiles import profile_for_source
 from .business_drafts import BusinessDraftError, BusinessDraftService
 from .capability_runtime import CapabilityRejected
+from .conversation_controls import enabled
 from .conversation_followups import OPINION_SAVED
 from .conversation_resume import _original, _validate
 from .conversation_tasks import _reply, _require
@@ -129,7 +130,9 @@ def _can_edit(db, row, task, source, action, draft):
 
 
 def _options(db, row, style, request, kind):
-    items = memory.select(db, row, memory.OPINION, memory.scope(row))
+    items = (
+        memory.select(db, row, memory.OPINION, memory.scope(row)) if enabled("opinion-preferences") else {}
+    )
     if kind not in facts.TIMED:
         items.pop("checklist", None)
     used = {}
@@ -173,6 +176,8 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
         profile, scopes, plan = lifecycle._authority(service, task, source)
         if plan or profile.action_kind != "approval" or not confirmation.eligible(source):
             return reply("当前事项不支持审批意见草稿，请打开原任务核对。")
+        if action != "材料" and not enabled("opinion", kind=profile.review_kind):
+            return reply("此类事项的意见拟写已暂停，请在原核对卡手工填写。")
         _original(service, claim, task, token, scopes)
         with service.tasks._connect() as db:
             db.execute("BEGIN")
@@ -263,6 +268,12 @@ def apply(db, service, claim, edit):
         ).fetchone()
     )
     profile = profile_for_source(source)
+    if (
+        not enabled("opinion", kind=profile.review_kind)
+        or edit.preferences
+        and not enabled("opinion-preferences")
+    ):
+        return None
     token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
     _require(lifecycle._verify(db, service, task, source, profile, token, edit.scopes, None) == edit.original)
     app._authority(db, source, interaction, tid)

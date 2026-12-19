@@ -72,7 +72,7 @@ async def receive(host,record,body):
                 raise web.HTTPForbidden()
             key="tg:"+record["endpoint_key"][9:]+":"+str(body["messageId"])
             data={**intent, "endpointKey":record["endpoint_key"], "requestKey":key}
-            delivering=intent.get("kind") in ("deliver", "present")
+            delivering=intent.get("kind") in ("deliver", "present", "mediaPart")
             if not delivering:
                 stamp=received_time(body.get("receivedAt"))
                 if current["generationScoped"] and stamp.timestamp()<=current["receptionFloor"]:
@@ -137,6 +137,9 @@ async def validate(host,record,key,*,opened=None):
 
 def _intent(msg, bot=None):
     from agentbridge.core.chat_mirror import public_mirror_text
+    from .telegram_media import MEDIA_FIELDS, shared_intake
+    if any(key in msg for key in MEDIA_FIELDS):
+        return shared_intake(msg)[0]
     text=(msg.get("text") or "").strip()
     if "reply_to_message" in msg and not text.startswith("/") and public_mirror_text(text, maximum=20000):
         ref = msg["reply_to_message"]

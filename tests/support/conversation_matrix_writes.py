@@ -521,11 +521,15 @@ class WriteSuite:
     def create(self, title):
         change(self.user, view(self.user), "create", title=title, endpointIds=list(self.ends.values()))
 
-    def run(self, users, bots, models, labels):
+    def run(self, users, bots, models, labels, *, cross=False):
         self.user, self.other, self.bots = users["a"], users["b"], bots
         self.ends = {e["hostType"] + "-" + e["channel"]: e["id"] for e in view(self.user)["endpoints"]}
         assert set(self.ends) == set(labels) == set(ENDPOINTS)
         calls = {name: len(model.calls) for name, model in models.items()}
+        directed=[]
+        if cross:
+            from tests.support.conversation_matrix_cross import run_opinions
+            directed=run_opinions(self, labels)
         self.preview()
         for i in range(len(ENDPOINTS)):
             self.exercise(i, "single")
@@ -548,6 +552,7 @@ class WriteSuite:
             "adapters": {**VERSIONS, "openclaw": ADAPTER},
             "versionSource": "working-tree",
             "endpoints": list(ENDPOINTS),
+            "directedOriginals":directed,
             "decisions": self.records,
             "oaSubmissions": len(self.oa.writes),
             "taihuaSubmissions": self.taihua.write_calls,

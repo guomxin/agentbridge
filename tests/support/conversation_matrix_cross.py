@@ -1,0 +1,74 @@
+"""Six by six isolated pending tasks. Pause at the trusted draft for every pair."""
+
+import json
+import re
+
+from tests.support.conversation_matrix import view
+
+
+def run_opinions(suite, labels):
+    assert not suite.oa.data["affairs"] and suite.effects() == (0, 0)
+    pairs = []
+    for i, source in enumerate(labels):
+        suite.create(f"原卡接续{i}")
+        # Only the fixture owns these two temporary affairs. Use distinct,
+        # stable source identities even though the visible titles are alike.
+        keys = [str(9800011 + 10 * i + n) for n in range(2)]
+        for key in keys:
+            suite.oa.add_affair(key, profile="missed_punch")
+        query = suite.check_turn(source, "查询我的 OA 待办", "query")
+        assert query["status"] == "succeeded"
+        listing = view(suite.user)["messages"][-1]["text"]
+        first, second = re.findall(r"^第 (\d+) 项\s+.*补签申请单", listing, re.MULTILINE)
+        a = suite.check_turn(source, f"办理第{first}项待办", "single")
+        b = suite.check_turn(labels[(i + 1) % 6], f"办理第{second}项待办", "single")
+        assert a["taskId"] != b["taskId"]
+        with suite.draft(b) as (_, _, other):
+            assert not other["values"]["opinion"]
+        previous = None
+        for j, target in enumerate(labels):
+            # Explicitly pin A after B. Let a short, implicit revision follow
+            # the observed receipt issued by each distinct source.
+            suite.check_turn(source, "拟一版审批意见，提醒核对时间 原任务 " + a["code"], "single", original=a)
+            with suite.draft(a) as (_, _, start):
+                assert start["ui"]["opinionBasis"]["style"] == "标准"
+                assert "起止时间" in start["values"]["opinion"]
+            if previous is not None:
+                assert (
+                    start["draftId"] == previous["draftId"] and start["revision"] == previous["revision"] + 1
+                )
+            short = j % 2 == 0
+            task = suite.check_turn(
+                target, "改得简短一点" if short else "保留时间，改得正式些", "single", original=a
+            )
+            assert task["status"] == "waiting_user"
+            with suite.draft(a) as (_, _, previous):
+                assert (
+                    previous["draftId"] == start["draftId"] and previous["revision"] == start["revision"] + 1
+                )
+                assert previous["ui"]["opinionBasis"]["style"] == ("精简" if short else "正式")
+                assert "13:30" in previous["values"]["opinion"] and not previous["preview"]
+                assert previous["values"]["opinion"] not in json.dumps(view(suite.user), ensure_ascii=False)
+            with suite.draft(b) as (_, _, untouched):
+                assert untouched["revision"] == other["revision"] and not untouched["values"]["opinion"]
+            assert not suite.resumptions(a) and suite.effects() == (0, 0)
+            pairs.append((source, target))
+            print("Original card edited with sibling unchanged", source, target)
+        result = suite.check_turn(source, "取消原任务 " + a["code"], "single", original=a)
+        assert result["status"] == "canceled"
+        for target in labels:
+            result = suite.check_turn(target, "恢复原任务 " + a["code"], "single", original=a)
+            assert result["status"] == "canceled" and not result["canRestore"]
+            print("Canceled task did not resume", source, target)
+        assert (
+            suite.check_turn(source, "取消原任务 " + b["code"], "single", original=b)["status"] == "canceled"
+        )
+        for key in keys:
+            del suite.oa.data["affairs"][key]
+        suite.oa.persist()
+    assert len(set(pairs)) == 36
+    assert suite.effects() == (0, 0) and not view(suite.other)["messages"]
+    with suite.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM business_draft_decisions").fetchone()
+    return pairs

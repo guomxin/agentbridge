@@ -1,6 +1,7 @@
-"""Central text-only turns shared by the NanoBot and Pi host adapters."""
+"""Checked central text and single-page turns shared by NanoBot and Pi."""
 
 import asyncio
+import base64
 from hashlib import sha256
 from contextlib import suppress
 
@@ -35,6 +36,34 @@ def _history(value):
     return value
 
 
+def checked_media(page, capability):
+    """Check the exact bytes independently, including their position and purpose."""
+    proof=page["proof"]
+    prompt=page["prompt"]
+    image=proof["format"]=="image"
+    expected={"prompt","proof"} | ({"content","mime","width","height"} if image else set())
+    if (not capability or set(page)!=expected or not _text(prompt,15000) or len(prompt.encode())>15000
+            or proof["version"]!=1 or proof["model"]!=capability["model"] or proof["protocol"]!=capability["protocol"]
+            or type(proof["page"]) is not int or not 1<=proof["page"]<=60
+            or type(proof["number"]) is not int or proof["number"]<1 or proof["attempts"]!=1
+            or proof["promptHash"]!=sha256(prompt.encode()).hexdigest()):
+        raise ValueError("Invalid shared page")
+    if image:
+        raw=base64.b64decode(page["content"],validate=True)
+        if (base64.b64encode(raw).decode("ascii") != page["content"] or capability["images"] is not True or proof["order"]!="text,image" or page["mime"]!="image/jpeg"
+                or not 1<=page["width"]<=1600 or not 1<=page["height"]<=1600
+                or not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9")
+                or not 0<len(raw)<=700000):
+            raise ValueError("Invalid shared rendering")
+    else:
+        if proof["format"]!="text" or proof["order"]!="text" or not 1<=proof["bytes"]<=12000:
+            raise ValueError("Invalid shared text")
+        raw=prompt.encode()[-proof["bytes"]:]
+    if proof["sha256"]!=sha256(raw).hexdigest() or proof["bytes"]!=len(raw):
+        raise ValueError("Changed shared page")
+    return proof
+
+
 async def _call(session, meta, action, data):
     result = await session.call_tool(
         "agentbridge_host_conversation",
@@ -47,7 +76,7 @@ async def _call(session, meta, action, data):
 
 
 async def shared_turn(session, meta, *, level, version, endpoint, key, run, message, extras, generate,
-                      require_shared=False):
+                      require_shared=False, media_capability=None):
     """Return None only for an isolated legacy request. Never stream unverified output."""
     explicit = require_shared or (isinstance(key, str) and key.startswith("shared:"))
     if version is None and not explicit:
@@ -68,7 +97,8 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
 
     async def check():
         nonlocal attempts, denied
-        if denied:
+        if denied or (attempts and "mediaProof" in receipt):
+            denied = True
             raise PermissionError("Conversation check already failed")
         attempts += 1
         # Sticky even if the provider catches an exception and requests another attempt.
@@ -81,6 +111,8 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
     try:
         request = {**scope, "message": message, "hasExtras": bool(extras), "skillProtocol": 1,
                    "inputBudget": INPUT_BYTES, "contextProtocol": 1}
+        if media_capability:
+            request["mediaCapability"]=media_capability
         async with asyncio.timeout(120):
             while True:
                 reply = await _call(session, meta, "open", request)
@@ -104,7 +136,7 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
         history = _history(reply.get("history"))
         if "directReply" in reply:
             answer = reply["directReply"]
-            if history or "skillSystem" in reply or not _text(answer, 12_000):
+            if history or "skillSystem" in reply or "media" in reply or not _text(answer, 12_000):
                 return STOPPED
         else:
             system = reply.get("skillSystem", SYSTEM)
@@ -113,11 +145,16 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
             if "skillSystem" in reply:
                 receipt["loadedHash"] = sha256(system.encode("utf-8")).hexdigest()
             # Match the central conservative UTF-8 estimate independently.
-            charged = 2048 + len(message.encode()) + len(reply.get("skillSystem", "").encode())
+            page=reply.get("media")
+            if "media" in reply:
+                if history or "skillSystem" not in reply:
+                    return STOPPED
+                receipt["mediaProof"]=checked_media(page,media_capability)
+            charged = 2048 + len((page["prompt"] if page else message).encode()) + len(reply.get("skillSystem", "").encode())
             charged += sum(96 + len(p["prompt"].encode()) + len(p["answer"].encode()) for p in history)
             if charged > INPUT_BYTES or reply.get("inputBytes", charged) != charged:
                 return STOPPED
-            answer = await generate(system, history, check)
+            answer = await generate(system, history, check, page) if page else await generate(system, history, check)
             if not attempts or denied or not _text(answer, 40_000):
                 return STOPPED
         result = await _call(session, meta, "finish", {**scope, "answer": answer})

@@ -354,7 +354,7 @@ function bindActions() {
   $("#chat-form").addEventListener("submit", sendChat);
   $("#workspace-host").addEventListener("change", changeDefaultHost);
   $("#attach-image").addEventListener("click", () => {
-    if (state.hostCapabilities && !state.hostCapabilities.includes("attachments")) {
+    if (!state.conversation?.activeId && state.hostCapabilities && !state.hostCapabilities.includes("attachments")) {
       return toast("当前宿主尚未开放图片输入。", true);
     }
     $("#image-input").click();
@@ -839,8 +839,10 @@ async function loadGatewayStatus() {
       ? result.capabilities : null;
     state.hostCapabilities = capabilities;
     const attach = $("#attach-image");
-    attach.setAttribute("aria-disabled", String(Boolean(capabilities && !capabilities.includes("attachments"))));
-    attach.title = capabilities && !capabilities.includes("attachments") ? "当前宿主尚未开放图片输入" : "添加图片";
+    const unavailable = !state.conversation?.activeId && capabilities && !capabilities.includes("attachments");
+    attach.setAttribute("aria-disabled", String(Boolean(unavailable)));
+    attach.title = unavailable ? "当前宿主尚未开放图片输入" :
+      state.conversation?.activeId ? "添加共享附件，仅保存到本会话" : "添加图片";
     const notice = $("#credential-notice");
     notice.textContent = credential.message || "";
     notice.hidden = !credential.message;
@@ -1321,7 +1323,7 @@ async function executeChatMessage(
   const local = messageElement({
     role: "user",
     text: message,
-    images: attachments,
+    images: state.conversation?.activeId ? [] : attachments,
     skillChoice,
   });
   setTimelineNode(local, {
@@ -1340,7 +1342,7 @@ async function executeChatMessage(
   addLiveProgress(idempotencyKey, "正在连接智能体", "active");
   try {
     const choices = state.hostChoices;
-    if (state.hostCapabilities && ((attachments.length && !state.hostCapabilities.includes("attachments"))
+    if (state.hostCapabilities && ((!state.conversation?.activeId && attachments.length && !state.hostCapabilities.includes("attachments"))
         || (skillTrial && !state.hostCapabilities.includes("skill_trial")))) {
       throw new Error("当前宿主尚未开放该输入，请选择支持图片或技能试用的宿主。");
     }
@@ -1368,6 +1370,10 @@ async function executeChatMessage(
     }
     if (state.conversation?.activeId) {
       conversations.failSend(idempotencyKey, message, error, friendlyError(error));
+      if (attachments.length && !state.composerAttachments.length && error.code === "INVALID_REQUEST") {
+        state.composerAttachments = attachments;
+        renderComposerAttachments();
+      }
       if (skillChoice && !state.composerSkillChoice && form.elements.message.value === message) {
         void skillPicker.expand(skillChoice);
       }

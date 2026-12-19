@@ -483,6 +483,7 @@ def main():
     parser.add_argument("nano")
     parser.add_argument("--six", action="store_true", help="Include the installed OpenClaw Gateway")
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--media",action="store_true",help="Verify selected pages and explicit model consent")
     suite.add_argument("--layers", action="store_true", help="Exercise document references and context layers")
     suite.add_argument(
         "--skills", action="store_true", help="Exercise central Skills with synthetic business data"
@@ -496,8 +497,14 @@ def main():
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--smoke", action="store_true")
     parser.add_argument("--runtime", action="store_true", help="Use native plugin LLM for the Gateway")
+    parser.add_argument("--cross", action="store_true", help="Exercise all 36 directed shared turn combinations")
     args = parser.parse_args()
-    if args.runtime or args.layers:
+    if args.cross and not (args.writes or args.skills or args.layers or args.media):
+        parser.error("--cross selects extended coverage for a suite")
+    if "AB_FIXTURE_PAGE_PIPE" in os.environ:
+        from tests.support.conversation_matrix_extractor import connect
+        connect()
+    if args.runtime or args.layers or args.media or args.cross:
         if not args.six:
             parser.error("--runtime requires --six")
         os.environ["AB_MATRIX_RUNTIME"] = "1"
@@ -510,6 +517,10 @@ def main():
         directory = Path(home)
         os.environ.update(HOME=home, TMPDIR=home, USER="lab")
         from tests.support.conversation_matrix_fixture import BOTS, fixture
+        if args.media:
+            import subprocess
+            subprocess.run([args.nano, "-I", "-B", "tests/support/conversation_matrix_oauth.py"],
+                           check=True,timeout=40)
 
         models = {host: Model(host) for host in BOTS}
         labels = ENDS
@@ -533,12 +544,15 @@ def main():
                 return serve(url, bots)
             for index, end in enumerate(labels):
                 send(users["a"], bots, models, end, "L" + str(index))
-            if args.layers:
+            if args.media:
+                from tests.support.conversation_matrix_media import run
+                run(users,bots,models,labels,cross=args.cross)
+            elif args.layers:
                 from tests.support.conversation_matrix_layers import run
-                run(users,bots,models,labels)
+                run(users,bots,models,labels,cross=args.cross)
             elif not args.smoke:
                 if skills:
-                    skills.run(users, bots, models, labels)
+                    skills.run(users, bots, models, labels, cross=args.cross)
                 else:
                     matrix(users, bots, models, labels)
     print("OK")

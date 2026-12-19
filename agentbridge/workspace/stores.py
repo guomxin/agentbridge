@@ -915,9 +915,18 @@ class WorkspaceStore:
                     "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
                     (user_subject, idempotency_key, shared_key),
                 ).fetchall()
+                shared_files=[]
                 if cid:
-                    if attachments or skill_trial or continuation_task_id:
-                        raise ValueError("共享会话暂不支持附件、试用或续办，请先返回独立会话。")
+                    if skill_trial or continuation_task_id:
+                        raise ValueError("共享会话暂不支持试用或独立任务续办，请先返回独立会话。")
+                    if attachments:
+                        if skill_choice:
+                            raise ValueError("请单独上传共享附件。")
+                        from agentbridge.core import conversation_media
+                        shared_files=conversation_media.prepare(attachments)
+                        # The host receives only a text receipt request. No private
+                        # timeline URL, mirrored upload or SDK attachment is created.
+                        attachments=[]
                     idempotency_key = shared_key
                     message_key = "conversation:" + shared_key
                 if previous and previous[0]["idempotency_key"] != idempotency_key:
@@ -961,7 +970,7 @@ class WorkspaceStore:
                     conversation_ref=host["session_key"],
                     message_key=message_key,
                     payload_hash=_host_dispatch_payload_hash(
-                        message, stored_attachments, skill_trial, continuation_task_id, skill_choice,
+                        message, shared_files or stored_attachments, skill_trial, continuation_task_id, skill_choice,
                         conversation if cid else None),
                     idempotency_key=idempotency_key,
                     attachment_refs=[item["attachment_id"] for item in stored_attachments],
@@ -977,7 +986,7 @@ class WorkspaceStore:
                             raise ValueError("助手选择未核验。")
                         validate_skill_choice(skill_choice)
                     conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
-                                                   context=conversation.get("context"))
+                                                   context=conversation.get("context"),files=shared_files)
                     return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:

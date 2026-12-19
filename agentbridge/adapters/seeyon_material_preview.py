@@ -252,7 +252,7 @@ def _archive(body, name):
     return {"kind": "archive", "name": name, "items": items, "totalEntries": len(items)}
 
 
-def fetch_current_material(adapter, worker, *, affair_id, expected):
+def _current_reference(adapter, worker, affair_id, expected):
     """Read one frozen reference only after proving current pending membership."""
     if not isinstance(affair_id, str) or not 1 <= len(affair_id) <= 256 or re.search(r"[\x00-\x1f]", affair_id):
         _fail("MATERIAL_SOURCE_UNSUPPORTED", "此办理入口暂不支持材料预览。", 404)
@@ -275,8 +275,14 @@ def fetch_current_material(adapter, worker, *, affair_id, expected):
     matches = [item for item in refs if item["public"] == expected and item["route"]]
     if len(matches) != 1:
         _fail("MATERIAL_SOURCE_CHANGED", "此材料已变化或缺少可核验的读取地址，请重新获取办理页面。")
-    reference = matches[0]
-    url = urljoin(adapter.base_url, reference["route"])
+    return matches[0]["route"], source.get("title"), source.get("category")
+
+
+def fetch_current_material(adapter, worker, *, affair_id, expected, validate=None):
+    initial = _current_reference(adapter, worker, affair_id, expected)
+    if validate:
+        validate()
+    url = urljoin(adapter.base_url, initial[0])
     limit = MAX_ARCHIVE_BYTES if expected["kind"] == "archive" else MAX_FILE_BYTES
     try:
         response = worker.request_bytes("GET", url, headers={"Accept": "image/png,image/jpeg,application/pdf,application/zip"},
@@ -291,6 +297,10 @@ def fetch_current_material(adapter, worker, *, affair_id, expected):
     # Redirects (including a login redirect) are rejected, never followed.
     if response.get("status") != 200 or response.get("url") != url:
         _fail("MATERIAL_READ_DENIED", "当前登录无法读取此材料，请恢复登录或在 OA 中查看。", 403)
+    if validate:
+        validate()
+    if _current_reference(adapter, worker, affair_id, expected) != initial:
+        _fail("MATERIAL_SOURCE_CHANGED", "读取过程中原事项或附件已变化，请重新获取办理页面。")
     body, content_type = response.get("body"), str(response.get("content_type") or "").split(";", 1)[0].strip().lower()
     if not isinstance(body, bytes) or not body:
         _fail("MATERIAL_EMPTY", "材料内容为空或读取失败，请重试。")
@@ -305,7 +315,7 @@ def fetch_current_material(adapter, worker, *, affair_id, expected):
     # this compatibility confined to that closed image route and known raster
     # formats; the returned MIME always comes from the actual file signature.
     rte_image_mime = (expected["kind"] == "image" and detected and detected[0] == "image"
-        and urlsplit(reference["route"]).path == "/seeyon/fileUpload.do"
+        and urlsplit(initial[0]).path == "/seeyon/fileUpload.do"
         and content_type in {"image/png", "image/jpeg"})
     if (not detected or detected[0] != expected["kind"]
             or (content_type not in {detected[1], "application/octet-stream"} and not rte_image_mime)):

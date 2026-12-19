@@ -1612,7 +1612,8 @@ class WorkspaceApplication:
         if self.gateway is None and not self.host_routes:
             self._gateway()
         message = str(message or "").strip()
-        normalized_attachments = _validated_chat_attachments(attachments)
+        shared = bool(isinstance(conversation,dict) and conversation.get("id"))
+        normalized_attachments = _validated_chat_attachments(attachments, shared=shared)
         skill_trial = normalize_skill_trial(skill_trial)
         skill_choice = normalize_choice(skill_choice)
         if skill_choice and (skill_trial or continuation_task_id):
@@ -1620,7 +1621,7 @@ class WorkspaceApplication:
         if skill_trial is not None and (not message or len(message) > 3000 or '\0' in message or normalized_attachments):
             raise ValueError('短试用仅支持1至3000字的文本，不支持附件')
         if not message and normalized_attachments:
-            message = "请处理附加图片中的内容。"
+            message = "上传共享附件" if shared else "请处理附加图片中的内容。"
         if not message or len(message) > 20_000:
             raise ValueError("chat message is empty or too long")
         effective_key = _safe_text(idempotency_key, 128) or str(uuid4())
@@ -2634,7 +2635,7 @@ def _may_have_reached_host(error: GatewayRequestError) -> bool:
     }
 
 
-def _validated_chat_attachments(values: list[dict] | None) -> list[dict]:
+def _validated_chat_attachments(values: list[dict] | None, *, shared=False) -> list[dict]:
     if values is None:
         return []
     if not isinstance(values, list) or len(values) > MAX_CHAT_ATTACHMENTS:
@@ -2646,6 +2647,10 @@ def _validated_chat_attachments(values: list[dict] | None) -> list[dict]:
             raise ValueError("chat attachment is invalid")
         mime_type = str(value.get("mimeType") or "").strip().lower()
         signature = _CHAT_IMAGE_TYPES.get(mime_type)
+        if shared and mime_type=="application/pdf":
+            signature=(b"%PDF-",".pdf")
+        if shared and mime_type not in {"image/png","image/jpeg","application/pdf"}:
+            raise ValueError("共享附件只支持 PNG、JPEG 或 PDF。")
         if signature is None:
             raise ValueError("chat attachment type is unsupported")
         content = str(value.get("content") or "").strip()
@@ -2676,7 +2681,7 @@ def _validated_chat_attachments(values: list[dict] | None) -> list[dict]:
             supplied_name = f"image-{index + 1}{signature[1]}"
         normalized.append(
             {
-                "type": "image",
+                "type": "document" if mime_type=="application/pdf" else "image",
                 "mimeType": mime_type,
                 "fileName": supplied_name[:120],
                 "content": content,

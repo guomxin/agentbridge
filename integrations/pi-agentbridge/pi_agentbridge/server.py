@@ -211,10 +211,19 @@ class Host:
             if version is not None or require_shared or (request_key or "").startswith("shared:"):
                 from nanobot_agentbridge.shared_conversation import shared_turn
 
-                async def generate(system, shared_history, check):
+                runtime=getattr(self,"runtime",None)
+                selected=getattr(runtime,"model",None)
+                capability=None
+                if selected:
+                    capability={"version":1,"model":selected["provider"]+"/"+selected["id"],
+                        "protocol":"responses" if selected["provider"]=="openai-codex" else "chat",
+                        "images":runtime.images is True}
+
+                async def generate(system, shared_history, check, page=None):
                     event = await self.invoke_model(
                         "chat", run=run, subject=record["user_subject"], history=shared_history,
                         message=message, system=system, trace=trace, conversation_check=check,
+                        **({"page": page} if page else {}),
                     )
                     self.ledger.record_usage(run, event.get("usage"))
                     return event["text"]
@@ -223,6 +232,7 @@ class Host:
                     central.session, central.meta, level=central.level, version=version,
                     endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
                     extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
+                    media_capability=capability,
                 )
                 if answer is not None:
                     self.ledger.exclude_from_history(run)

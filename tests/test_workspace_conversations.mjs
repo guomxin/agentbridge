@@ -269,7 +269,7 @@ test("a late fetch after logout, malformed directory, or stale mutation cannot m
   assert.equal(stale.reloads.length, 0);
 });
 
-test("shared composer sends OA pending requests as text, disables images, draft trials and private daily views", async () => {
+test("shared composer accepts personal attachments, sends OA pending requests as text, disables trials and private daily views", async () => {
   const f = await fixture();
   const sent = [];
   const composer = createComposer({...f, getScope:() => f.scope, skillPicker:{},
@@ -277,8 +277,9 @@ test("shared composer sends OA pending requests as text, disables images, draft 
     toast:message => f.warnings.push(message)});
   composer.renderComposerTrial();
   assert.equal(f.$("#composer-skill-picker").hidden, false);
-  assert.equal(f.$("#attach-image").hidden, true);
-  assert.equal(f.$("#image-input").disabled, true);
+  assert.equal(f.$("#attach-image").hidden, false);
+  assert.equal(f.$("#image-input").disabled, false);
+  assert.match(f.$("#image-input").accept, /application\/pdf/);
   await composer.addComposerFiles([{}]);
   composer.beginComposerTrial({});
   const send = () => composer.sendChat({preventDefault(){}, currentTarget:f.$("#chat-form")});
@@ -734,4 +735,59 @@ test("skip memory applies to the pending text once and never mutates the signed 
   assert.equal(f.ui.turn.selection().skipMemory,undefined);
   f.ui.reset();
   assert.equal(f.$("#memory-skip").hidden,true);
+});
+
+test("shared files authorize one numbered page, preserve drafts and discard stale previews", async () => {
+  const file = {number:2,id:"second",pages:3,bytes:1234,name:"notes.pdf",expires:Math.floor(Date.now()/1000)+120};
+  const message = {...active.messages[0],sharedFiles:[file]};
+  const context = {seen:[[1,1]],viewId:"visible"};
+  const f = await fixture({...active, context, messages:[message,active.messages[1]]});
+  f.input.value = "保留的业务草稿";
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  const find = (tag,text) => descendants(chat).find(node => node.tag===tag && (!text || node.textContent===text));
+  const click = text => find("button",text).events.click();
+  const page = find("select");
+  assert.equal(page.attributes["aria-label"],"第 2 个文件的页码");
+  assert.equal(page.children.length,3);
+  page.value="3";
+  const before=f.posts.length;
+  f.state.hostChanging = "p";
+  await click("概括页图");
+  assert.match(f.warnings.at(-1),/切换宿主/);
+  assert.equal(f.sends.length,0);
+  f.state.hostChanging=null;
+  f.state.activeStreams.set("request",{});
+  await click("预览");
+  assert.match(f.warnings.at(-1),/等待当前回复/);
+  f.state.activeStreams.clear();
+  f.approvals.push(false);
+  await click("移除");
+  assert.equal(f.posts.length,before);
+  const original=f.data;
+  f.data={page:3,mime:"image/jpeg",content:"JPEG"};
+  await click("预览");
+  assert.equal(find("img").src,"data:image/jpeg;base64,JPEG");
+  assert.deepEqual(f.posts.at(-1), {action:"mediaPreview",id:"second",conversationId:"a",expectedRevision:7,page:3});
+  const pending=click("预览");
+  page.value="1";
+  page.events.change();
+  await pending;
+  assert.equal(find("img"),undefined);
+  f.data=original;
+  await click("提取文字");
+  await click("概括文字");
+  await click("概括页图");
+  assert.deepEqual(f.sends.map(args=>args[0]),[
+    "提取第 2 个文件第 1 页","把第 2 个文件第 1 页的文字发给模型","把第 2 个文件第 1 页发给模型"
+  ]);
+  for (const args of f.sends) {
+    assert.deepEqual(args.at(-1),{...context,reply:1,skipMemory:true});
+    assert.deepEqual(args[2],[]);
+  }
+  assert.equal(f.input.value,"保留的业务草稿");
+  f.state.conversation={...original,revision:8};
+  await click("提取文字");
+  assert.match(f.warnings.at(-1),/原文件或会话已变化/);
+  assert.equal(f.sends.length,3);
 });

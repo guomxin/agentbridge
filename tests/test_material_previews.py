@@ -302,6 +302,49 @@ class MaterialDraftBoundaryTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "MATERIAL_SOURCE_CHANGED")
         self.assertEqual(self.reads, [])
 
+    def test_same_material_route_cannot_replace_bytes_under_the_original_card(self):
+        from tests.support.shared_media_samples import picture
+
+        for _ in range(2):
+            self.assertEqual(self.previews.fetch(**self.args)["body"], PNG)
+        original = self.query("SELECT * FROM business_drafts")
+        def changed(_worker, method, url, **kwargs):
+            return {"status": 200, "url": url, "content_type": "image/png", "body": picture()}
+        with patch.object(SyntheticOaWorker, "request_bytes", changed):
+            with self.assertRaises(BusinessDraftError) as caught:
+                self.previews.fetch(**self.args)
+        self.assertEqual(caught.exception.code, "MATERIAL_CONTENT_CHANGED")
+        self.assertEqual(self.query("SELECT * FROM business_drafts"), original)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM business_material_digests"), [(1,)])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM write_authorizations"), [(0,)])
+        self.assertEqual(self.fixture.oa.writes, [])
+
+    def test_source_and_draft_are_revalidated_after_file_download(self):
+        for change in ("source", "draft"):
+            with self.subTest(change=change):
+                def replace(_worker, method, url, **kwargs):
+                    if change == "source":
+                        affair = self.fixture.oa.data["affairs"][self.case["arguments"]["affair_id"]]
+                        affair["detail"]["fields"][-1]["value"] = "<p>已移除</p>"
+                        self.fixture.oa.persist()
+                    else:
+                        with sqlite3.connect(self.fixture.service.db_path) as connection:
+                            connection.execute("UPDATE business_drafts SET version=version+1")
+                    return {"status": 200, "url": url, "content_type": "image/png", "body": PNG}
+
+                affair = self.fixture.oa.data["affairs"][self.case["arguments"]["affair_id"]]
+                field = affair["detail"]["fields"][-1]
+                original = field["value"]
+                try:
+                    with patch.object(SyntheticOaWorker, "request_bytes", replace):
+                        with self.assertRaises(BusinessDraftError) as caught:
+                            self.previews.fetch(**self.args)
+                    self.assertEqual(caught.exception.code, "MATERIAL_" + change.upper() + "_CHANGED")
+                finally:
+                    field["value"] = original
+                    self.fixture.oa.persist()
+        self.assertEqual(self.query("SELECT COUNT(*) FROM business_material_digests"), [(0,)])
+
     def test_revocation_during_download_discards_bytes(self):
         def revoke(_worker, method, url, **kwargs):
             grant_permissions(self.fixture.service.user_grants, OWNER, [])
