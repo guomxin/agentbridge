@@ -412,6 +412,8 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
                 )
             )
         )
+        from .conversation_context import selected_task
+        selected_task(db, claim.row, task, action, record=False)
         _require(original == _verify(db, service, task, source, profile, token, scopes, plan))
         if action == "取消":
             if plan:

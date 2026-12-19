@@ -13,8 +13,9 @@ from .workspace_query_delivery import registered
 
 
 def initialize(db):
-    from . import conversation_decisions
+    from . import conversation_context, conversation_decisions
 
+    conversation_context.initialize(db)
     conversation_decisions.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_hosts(
@@ -293,6 +294,7 @@ def view(db, subject, routes, *, service=None):
     cache = {}
     catalog = None
     status = cursor(db, subject)
+    context = None
     items, messages = [], []
     for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
         cid = row["id"]
@@ -327,11 +329,14 @@ def view(db, subject, routes, *, service=None):
             )
         )
         if valid and cid == status["active"]:
+            from . import conversation_context
+            visible = []
             for turn in recent(db, cid, row["epoch"], limit=100, budget=250000):
                 if not decisions.permitted(db, service, turn, cache):
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
+                visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
                         dict(
@@ -346,7 +351,9 @@ def view(db, subject, routes, *, service=None):
                             createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat(),
                         )
                     )
+            context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible)
     return dict(
+        **({"context": context} if context else {}),
         revision=status["revision"],
         activeId=status["active"],
         conversations=items,
@@ -402,6 +409,10 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body, dict) and body.get("action") == "present":
+            from . import conversation_context
+            conversation_context.presented(db, subject, routes, body)
+            return {"recorded": True}
         if body is not None:
             handle_web(db, subject, account["account_id"], hosts, routes, body, service=service)
         return view(db, subject, routes, service=service)

@@ -354,3 +354,31 @@ def test_unupgraded_host_never_triggers_an_implicit_skill_read(chat, projection)
     assert chat.call("open")["mode"] == "stop"
     assert chat.call("open", skillProtocol=1)["mode"] == "stop"
     assert not projection["calls"]
+def test_private_delivery_proof_is_not_a_delivery_check_or_a_forwarded_quote(chat):
+    proof = chat.start()
+    assert chat.call("check", attempt=1, **proof)["allowed"]
+    assert chat.call("finish", answer="reply", **proof)["allowed"]
+    rcpt = {"answerHash": sha256(b"reply").hexdigest(), "messageIds": [4, 5], "complete": True}
+    assert chat.call("deliver", **rcpt)["allowed"]
+    with chat.store._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_presentations").fetchone()
+    for change in ({"messageIds": [4, 4]}, {"complete": False}, {"answerHash": "a"*64}, {"runId": "bad"}):
+        assert not chat.call("present", **(rcpt | change))["allowed"]
+    assert chat.call("present", **rcpt)["allowed"]
+    assert chat.call("present", **rcpt)["allowed"]
+    assert not chat.call("present", **(rcpt | {"messageIds": [4]}))["allowed"]
+    for host in ("pi", "nanobot"):
+        assert chat.call("receive", 8, host=host, replyTo=5)["mode"] == "shared"
+        assert chat.call("receive", 8, host=host, replyTo=4)["mode"] == "stop"
+        with chat.store._connect() as db:
+            r = db.execute("""SELECT selected,selection FROM conversation_turn_contexts c
+                JOIN conversation_turns t ON t.id=c.turn WHERE t.host=? ORDER BY t.ticket DESC LIMIT 1""",
+                           (host,)).fetchone()
+        if host == "pi":
+            assert tuple(r) == (1, "reply")
+        else:
+            assert tuple(r) == (None, "unavailable")
+    chat.management("clear")
+    with chat.store._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_presentations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_turn_contexts").fetchone()

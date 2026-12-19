@@ -11,7 +11,7 @@ import json
 import time
 from zoneinfo import ZoneInfo
 
-from . import conversations as conv, conversation_tasks
+from . import conversations as conv, conversation_tasks, conversation_context
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
@@ -54,6 +54,7 @@ def set_preference(db, subject, cid, choice):
 
 
 def erase(db, cid):
+    conversation_context.erase(db, cid)
     conversation_tasks.erase(db, cid)
     for table in ("conversation_provenance", "conversation_decisions"):
         db.execute(
@@ -116,7 +117,7 @@ def claim(db, row, run, message):
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
     return Claim(
-        dict(row),
+        dict(row, context=conversation_context.at_head(db, row)),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -220,6 +221,11 @@ def resolve_claim(store, service, host, token, claim):
 
     try:
         row = claim.row
+        if row.get("context", {}).get("selection") == "unavailable":
+            with store_transaction(store) as db:
+                if _live(db, claim):
+                    return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。"})
+            return STOP
         selection = skills.resolve(
             service,
             row["subject"],

@@ -43,7 +43,7 @@ def shared(case):
                 endpoint,
                 run,
                 turns._hash(text),
-                text,
+                text, context=view().get("context"),
             )
             if choice:
                 import json

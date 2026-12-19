@@ -135,7 +135,12 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       try {
         if (runtimeModel) {
           sent = await senderForTurn?.(text, () => routes.get(key) === route &&
-            (route.mode === "stop" || active(route)));
+            (route.mode === "stop" || active(route)), messageId => {
+              if (route.mode !== "shared" || route.approvedDigest !== digest(text.trim())) return;
+              return conversationCall(route.client, "present", {
+                ...route.scope, answerHash:digest(text.trim()), messageIds:[messageId], complete:true
+              }, 1800);
+            });
         } else {
           sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
             context.dispatcher.sendFinalReply({text,replyToId:id});
@@ -241,6 +246,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     if (runtimeModel) {
       const answer = await runtimeReply(api, runtimeModel, route, () => active(route));
       const allowed = active(route) && (!TG.test(key) || await route.deliver(answer).catch(() => false));
+      if (allowed && TG.test(key)) route.approvedDigest = digest(answer.trim());
       return {handled:true,reply:{text:allowed ? answer : UNAVAILABLE}};
     }
   }

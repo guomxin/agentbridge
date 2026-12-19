@@ -72,14 +72,14 @@ async def receive(host,record,body):
                 raise web.HTTPForbidden()
             key="tg:"+record["endpoint_key"][9:]+":"+str(body["messageId"])
             data={**intent, "endpointKey":record["endpoint_key"], "requestKey":key}
-            delivering=intent.get("kind")=="deliver"
+            delivering=intent.get("kind") in ("deliver", "present")
             if not delivering:
                 stamp=received_time(body.get("receivedAt"))
                 if current["generationScoped"] and stamp.timestamp()<=current["receptionFloor"]:
                     raise web.HTTPForbidden()
                 data["receivedAt"]=int(stamp.timestamp())
             reply=await session.call_tool("agentbridge_host_conversation",
-                {"action":"deliver" if delivering else "receive","data":data},meta=meta)
+                {"action":intent["kind"] if delivering else "receive","data":data},meta=meta)
             decision=reply.structuredContent
             if reply.isError or not isinstance(decision,dict):
                 raise web.HTTPServiceUnavailable()

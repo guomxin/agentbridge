@@ -161,13 +161,15 @@ def shared_oa(lab):
     endpoint = lab.account["endpoint_id"]
     with store_transaction(service.tasks) as db:
         routes = conversations.endpoints(db, OWNER)
-        routes[endpoint].update(id=endpoint, instanceId="openclaw-default", hostType="openclaw")
+        routes[endpoint].update(id=endpoint, instanceId="openclaw-default", hostType="openclaw", label="Test")
         conversations.point(db, OWNER, endpoint, lab.cid)
 
     def ask(text, *, expect_stop=False):
         run = uuid4().hex
         with store_transaction(service.tasks) as db:
-            tid = turns._enqueue(db, OWNER, lab.cid, routes, endpoint, run, turns._hash(text), text)
+            view = conversations.view(db, OWNER, routes, service=service)
+            tid = turns._enqueue(db, OWNER, lab.cid, routes, endpoint, run, turns._hash(text), text,
+                                 context=view.get("context"))
             row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
             claim = decisions.claim(db, row, run, text)
         result = decisions.resolve_claim(

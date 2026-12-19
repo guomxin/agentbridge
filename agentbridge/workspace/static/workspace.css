@@ -3093,3 +3093,25 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 #conversation-endpoints legend { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 4px; }
 #conversation-endpoints label { display: flex; align-items: center; gap: 9px; min-height: 32px; }
 #conversation-endpoints input { flex: none; width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; }
+#composer-context:not([hidden]), .shared-message-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: .82rem;
+  margin-block: 4px;
+}
+#composer-context span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 90px;
+}
+#composer-context button, .shared-message-context button {
+  padding: 2px 8px;
+  min-height: 28px;
+  font-size: .8rem;
+}
+.shared-message-context button { background: transparent; border-color: transparent; }
+.shared-message-context button:hover { text-decoration: underline; }

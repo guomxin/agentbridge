@@ -206,6 +206,9 @@ class WriteSuite:
         """Both transports must return the same answer and publish the original task."""
         print(kind, endpoint, "status" if prompt.startswith("查看") else "continue" if original else "start")
         before = self.task_ids()
+        if endpoint.endswith("-telegram"):
+            # Cross-surface receipt order is not provable in the same platform second.
+            time.sleep(1.02 - time.time() % 1)
         text, reply = dispatch(
             self.user, self.bots, endpoint, prompt, choice, replay=not original and endpoint.endswith("-web")
         )

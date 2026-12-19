@@ -131,6 +131,8 @@ def prepare(service, token, claim, task, action, style, still_active):
             original = lifecycle._verify(db, service, task, source, profile, token, scopes, None)
             draft = _editor(db, source, task)
             if action != "材料":
+                from .conversation_context import selected_task
+                selected_task(db, claim.row, task, action, record=False)
                 reason = _can_edit(db, claim.row, task, source, action, draft)
                 if reason:
                     return reply(reason)

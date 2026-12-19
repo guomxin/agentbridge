@@ -902,6 +902,23 @@ class TelegramPilot:
                 self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
                             delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
 
+                if self._shared(chat, message):
+                    # Report only after all parts have confirmed identities. Loss
+                    # of this acknowledgement must never cause a second send.
+                    ids = [row[0] for row in self.db.execute(
+                        """SELECT receipt FROM telegram_reply_parts
+                           WHERE bot=? AND chat=? AND message=? AND answer_digest=? ORDER BY part""",
+                        (*key, content_digest))]
+                    if len(ids) == len(parts):
+                        try:
+                            self.gateway._request("telegram-received-source", {
+                                "binding": binding, "messageId": message,
+                                "conversation": {"kind": "present", "runId": self._record(chat, message)["run_id"],
+                                                 "answerHash": content_digest, "messageIds": ids, "complete": True},
+                            })
+                        except (TelegramUnavailable, GatewayRequestError):
+                            pass
+
     def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
         self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)
 

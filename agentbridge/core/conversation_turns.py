@@ -7,7 +7,7 @@ import secrets
 import time
 from uuid import uuid4
 
-from . import conversations as conv
+from . import conversations as conv, conversation_context as context_store
 from . import conversation_decisions as decisions
 from .chat_mirror import public_mirror_text
 from .endpoint_instances import instance_key
@@ -30,7 +30,7 @@ def web_selection(db, subject, selection):
         return None
     if (
         not isinstance(selection, dict)
-        or set(selection) != {"id", "revision"}
+        or set(selection) - {"context"} != {"id", "revision"}
         or type(selection["revision"]) is not int
         or selection["revision"] != status["revision"]
         or selection["id"] != status["active"]
@@ -43,7 +43,7 @@ def _hash(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def enqueue_web(db, subject, cid, dispatch, message, choice=None):
+def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None):
     routes = conv.endpoints(db, subject)
     eid = dispatch["origin_endpoint_id"]
     route = routes.get(eid)
@@ -60,13 +60,13 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None):
         dispatch["idempotency_key"],
         _hash(message),
         message,
-        dispatch["dispatch_id"],
+        dispatch["dispatch_id"], context=context,
     )
     if choice:
         db.execute("INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)", (turn, json.dumps(choice)))
 
 
-def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None):
+def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None, *, context=None, incoming=None):
     row = conv.require(db, subject, cid, routes, eid)
     route = routes[eid]
     now = time.time()
@@ -95,6 +95,7 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
             pointer["revision"],
         ),
     )
+    context_store.capture(db, turn, route, context, incoming=incoming)
     return turn
 
 
@@ -232,6 +233,10 @@ def _receive(db, subject, routes, route, data):
     kind = data.get("kind")
     stamp = data.get("receivedAt")
     signature = conv.digest(kind, data.get("inputHash"), data.get("command"), stamp)
+    if "replyTo" in data:
+        if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63:
+            return STOP
+        signature = conv.digest(signature, data["replyTo"])
     pinned = (key, subject, eid, route["generation"], signature)
     prior = db.execute("SELECT * FROM conversation_intakes WHERE request_key=?", (key,)).fetchone()
     if prior:
@@ -261,7 +266,7 @@ def _receive(db, subject, routes, route, data):
         and re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
         and conv.available(db, status["active"], routes)
     ):
-        _enqueue(db, subject, status["active"], routes, eid, key, data["inputHash"])
+        _enqueue(db, subject, status["active"], routes, eid, key, data["inputHash"], incoming=data)
         result = dict(mode="shared")
     else:
         result = dict(
@@ -320,6 +325,8 @@ def _operate(db, row, action, data, service):
     run = data.get("runId")
     if not isinstance(run, str) or not 0 < len(run) <= 256:
         return STOP
+    if action == "present":
+        return dict(allowed=context_store.receipt(db, row, data))
     if action == "deliver":
         if row["run"] == run and (
             row["state"] == "stopped"
@@ -377,6 +384,7 @@ def _operate(db, row, action, data, service):
         db.execute(
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
+        context_store.completed(db, row, data["answer"])
     elif action == "stop":
         db.execute("UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=?", (row["id"],))
     else:

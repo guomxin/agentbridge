@@ -288,7 +288,13 @@ test("runtime Telegram uses one receipt-bound private reply in automatic and exp
     assert.equal(cfg.channels.telegram.retry.attempts,1);
     assert.equal(text,reject ? UNAVAILABLE : "&lt;pending&gt;&amp;");
     assert.deepEqual(payload,{text});
-    assert.deepEqual(f.calls.map(c => c.action),["receive","open","finish","deliver"]);
+    assert.deepEqual(f.calls.map(c => c.action),["receive","open","finish","deliver",...(reject ? [] : ["present"])]);
+    if (!reject) {
+      const presented = f.calls.at(-1).data;
+      assert.deepEqual(presented.messageIds,[456]);
+      assert.equal(presented.complete,true);
+      assert.equal(presented.answerHash, f.calls.at(-2).data.answerHash);
+    }
     assert.equal(turn.resumed(),0);
     assert.equal((await turn.dispatch()).queuedFinal,false);
     assert.equal(f.native.length,1);

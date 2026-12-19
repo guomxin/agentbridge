@@ -671,3 +671,33 @@ test("cancel confirms only the current unsubmitted card, restore is scoped to ex
   await f.ui.refresh();
   assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务"]);
 });
+test("a tab freezes its signed view on input, keeps drafts separate per task and acknowledges rendering", async () => {
+  const make = (seq,code) => ({...active.messages[1], seq,
+    task:{taskId:code, title:"事项 "+code, status:"waiting_user", kind:"single", code}});
+  const a = make(2,"A1234567"), b = make(4,"B1234567");
+  const initial = {...active, messages:[a], context:{seen:[[1,"old"]],viewId:"old"}};
+  const f = await fixture(initial);
+  f.ui.render();
+  assert.equal(f.posts[0].action, "present");
+  assert.deepEqual(f.posts[0].context, initial.context);
+  f.input.value = "稍后再说";
+  f.input.events.input();
+  f.data = {...initial, messages:[a,b], context:{seen:[[1,"old"],[2,"new"]],viewId:"new"}};
+  await f.ui.refresh();
+  assert.equal(f.ui.turn.selection().viewId,"old");
+  assert.match(f.$("#composer-context").textContent,/A1234567/);
+  const switchTo = i => descendants(f.$("#chat-messages")).filter(el => el.tag === "button" && el.textContent === "切回此事项")[i].events.click();
+  switchTo(0);
+  assert.equal(f.input.value, "");
+  f.input.value = "任务 A 的草稿";
+  f.input.events.input();
+  switchTo(1);
+  assert.equal(f.input.value, "");
+  assert.equal(f.ui.turn.selection().focus, 2);
+  switchTo(0);
+  assert.equal(f.input.value, "任务 A 的草稿");
+  assert.equal(f.ui.turn.selection().focus, 1);
+  assert.equal(f.sends.length, 0);
+  f.ui.reset();
+  assert.equal(f.ui.turn.selection(), undefined);
+});

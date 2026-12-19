@@ -68,6 +68,8 @@ def web_request(message, view=None):
     body = {"message": message, "idempotencyKey": "probe-" + uuid4().hex}
     if view:
         body["conversation"] = {"id": view["activeId"], "revision": view["revision"]}
+        if "context" in view:
+            body["conversation"]["context"] = view["context"]
     return body
 
 
@@ -89,7 +91,11 @@ def web_receipt(user, body):
 
 
 def view(user):
-    return user.get("/api/conversations").raise_for_status().json()
+    response = user.get("/api/conversations").raise_for_status().json()
+    if response.get("messages") and response.get("context"):
+        user.post("/api/conversations", json={"action": "present", "expectedRevision": response["revision"],
+                                               "context": response["context"]}).raise_for_status()
+    return response
 
 
 def change(user, old, action, **fields):

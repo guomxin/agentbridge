@@ -3,9 +3,11 @@ import { profileLabel } from "./workspace_skills.mjs";
 import { statusLabel } from "./workspace_results.mjs";
 import { hostName } from "./workspace_hosts.mjs";
 
-export function conversationSelection(conversation) {
+import { createTurnContext } from "./workspace_turn_context.mjs";
+
+export function conversationSelection(conversation, context = conversation?.context) {
   return conversation?.revision > 0
-    ? {conversation: {id: conversation.activeId, revision: conversation.revision}}
+    ? {conversation: {id: conversation.activeId, revision: conversation.revision, ...(context ? {context} : {})}}
     : {};
 }
 
@@ -47,6 +49,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const sendError = $("#conversation-error");
   const chat = $("#chat-messages");
   const path = "/api/conversations";
+  const turn = createTurnContext({state, document, $, getScope, api, toast});
   const nodes = new Map();
   let inputs = [];
   let saving = false;
@@ -87,6 +90,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function reset() {
+    turn.reset();
     if (panel.open) panel.close();
     panel.inert = false;
     saving = false;
@@ -133,6 +137,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function block(message) {
     if (panel.open) panel.close();
     state.conversationBlocked = true;
+    turn.reset();
     clearSendError();
     sync();
     chat.replaceChildren();
@@ -183,7 +188,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
           "？核对卡将失效，取消后无法恢复。不会提交业务。")) return;
       if (await switchView(chatAction ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
       // Leave any unsent draft and its one-turn skill selection in the composer.
-      if (chatAction) await executeChatMessage(action + " " + task.code);
+      if (chatAction && state.conversation.context) {
+        const sourceMessage = state.conversation.messages.findLast(m => taskOf(m)?.taskId === taskId);
+        const context = {...state.conversation.context, focus:sourceMessage.seq / 2};
+        await executeChatMessage(action + " " + task.code, undefined, [], undefined, undefined, undefined,
+          undefined, undefined, context);
+      } else if (chatAction) await executeChatMessage(action + " " + task.code);
       else await loadTaskDetail(taskId);
     } finally {
       button.disabled = false;
@@ -213,6 +223,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function render() {
     if (!selected()?.available) {
       nodes.clear();
+      turn.reset();
       chat.replaceChildren();
       return;
     }
@@ -231,6 +242,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
         if (task) appendTaskActions(node, task);
+        turn.actions(node, message);
         node.dataset.timelineKey = key;
         nodes.set(key, node);
       }
@@ -241,6 +253,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const live of state.liveMessages.values()) rows.push(live.item);
     if (!rows.length) rows.push(messageElement({role:"system", text:"发送第一条文字消息，开始共享会话。"}));
     reconcileChildren(chat, rows);
+    turn.render();
   }
 
   async function refresh({switchingHost = false} = {}) {
@@ -385,6 +398,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function bind() {
+    turn.bind();
     open.addEventListener("click", async () => {
       if (state.activeStreams.size) return toast("请等待当前回复完成后再管理会话。", true);
       if (!await refresh()) return;
@@ -407,6 +421,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return change({action:"create", title:title.value.trim(), endpointIds});
     });
   }
-  return {bind, reset, sync, block, load, refresh, render, clearSendError, failSend, savePreference,
+  return {bind, reset, sync, block, load, refresh, render, turn, clearSendError, failSend, savePreference,
     continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }

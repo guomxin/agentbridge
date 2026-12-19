@@ -186,7 +186,7 @@ export class TelegramReferenceReply {
     const current = () => !context.abortSignal?.aborted && this.current(source) && this.canSend(sdk, pinned);
     if (!current()) return null;
     let used = false;
-    return async (answer, active) => {
+    return async (answer, active, onConfirmed) => {
       if (used || !answer || !current() || !active()) return false;
       used = true;
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
@@ -206,6 +206,9 @@ export class TelegramReferenceReply {
         }));
         if (!receipt) capture(result);
       } catch { /* Unknown transport outcomes are never replayed. */ }
+      if (receipt && text === escaped && current() && active() && onConfirmed) {
+        try { await onConfirmed(receipt); } catch { /* Never retry a successful send. */ }
+      }
       return Boolean(receipt);
     };
   }

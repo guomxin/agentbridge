@@ -192,15 +192,18 @@ def parse(message):
 
 
 def last_reference(db, row):
+    from .conversation_context import previous_ticket
+
+    ticket = previous_ticket(row)
     previous = db.execute(
         """SELECT b.kind,b.code,b.task_id,t.prompt,t.input_hash,t.answer,t.state,d.reply_hash
         FROM conversation_turns t LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_task_turns l ON l.turn=t.id
         LEFT JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
             AND b.conversation=t.conversation AND b.epoch=t.epoch
-        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
+        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND (? IS NULL OR t.ticket=?)
         ORDER BY t.ticket DESC LIMIT 1""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], ticket, ticket),
     ).fetchone()
     if not previous or not previous["task_id"]:
         return None
@@ -274,6 +277,20 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
               JOIN conversation_turns p ON p.id=x.turn JOIN conversation_decisions d ON d.turn=p.id
               WHERE x.task_id=b.task_id AND p.subject=b.subject AND p.conversation=b.conversation
               AND p.epoch=b.epoch AND p.state='answered' AND d.reply_hash IS NOT NULL)"""
+    from . import conversation_context
+    ctx = row.get("context")
+    if ctx:
+        target = conversation_context.task_for_selection(db, row)
+        if target:
+            query += " AND b.task_id=?"
+            params.append(target)
+        if not target and not (code or day) and ctx["selection"] in ("incomplete", "detached", "unavailable_view"):
+            raise Clarify("请在共享会话中选择原任务，或提供原任务的八位编号。")
+        query += """ AND EXISTS (SELECT 1 FROM conversation_task_turns x JOIN conversation_turns p ON p.id=x.turn
+                      WHERE x.task_id=b.task_id AND p.ticket IN (SELECT value FROM json_each(?))
+                      AND p.state='answered' AND p.conversation=b.conversation AND p.epoch=b.epoch)"""
+        import json
+        params.append(json.dumps(list(ctx["seen"])))
     rows = db.execute(query + " ORDER BY t.rowid DESC", params)
     matches = []
     for task in rows:
@@ -307,6 +324,7 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
                 )
             ):
                 raise Clarify("上一项任务不符合操作条件，未改动其他任务。请核对原任务编号后重试。")
+        conversation_context.selected_task(db, row, matches[0], action)
         return matches[0]
     if not matches:
         raise Clarify(

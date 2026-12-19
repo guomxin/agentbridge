@@ -187,13 +187,15 @@ def _detail(code, number, item):
 def _previous(db, row):
     # Inspect the immediately preceding turn, not the last *matching* answer:
     # an unrelated, failed or unverified turn must break “这条”.
+    from .conversation_context import previous_ticket
+    ticket = previous_ticket(row)
     previous = db.execute(
         """SELECT t.id,t.state,t.answer,d.reply_hash,l.task_id FROM conversation_turns t
            LEFT JOIN conversation_decisions d ON d.turn=t.id
            LEFT JOIN conversation_task_turns l ON l.turn=t.id
-           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
+           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND (? IS NULL OR t.ticket=?)
            ORDER BY t.ticket DESC LIMIT 1""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], ticket, ticket),
     ).fetchone()
     if (
         not previous or not previous["task_id"] or previous["state"] != "answered"
@@ -213,14 +215,24 @@ def _chosen(db, claim, authority):
         raise PendingError("待办编号重复，请只选择不同的事项。")
     previous = _previous(db, row) if not numbers else None
     task = previous["task_id"] if previous else None
+    import json
+    from . import conversation_context
+    ctx = row.get("context")
+    if ctx:
+        if ctx["selection"] in ("incomplete", "unavailable_view") and not code:
+            raise PendingError("清单展示尚未核实，请先在共享会话中查看或引用原清单。")
+        task = conversation_context.task_for_selection(db, row) or task
+    visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
            LEFT JOIN conversation_decisions d ON d.turn=p.turn
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
            AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
+           AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
            ORDER BY t.ticket DESC LIMIT 2""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code, task, task),
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code, task, task,
+         visible_turns, visible_turns),
     ).fetchall()
     if not sources:
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")

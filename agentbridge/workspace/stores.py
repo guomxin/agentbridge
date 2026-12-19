@@ -976,7 +976,8 @@ class WorkspaceStore:
                         if validate_skill_choice is None:
                             raise ValueError("助手选择未核验。")
                         validate_skill_choice(skill_choice)
-                    conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice)
+                    conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
+                                                   context=conversation.get("context"))
                     return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:
