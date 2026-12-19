@@ -146,6 +146,18 @@ def gateway_history_managed(store, subject):
         )
 
 
+def resolving(db, row, run):
+    """A live claim may keep waiting. It cannot supply an answer yet."""
+    return (
+        row is not None
+        and row["state"] == "running"
+        and row["run"] == run
+        and row["snapshot"] is None
+        and row["deadline"] > time.time()
+        and _current(db, row, conv.endpoints(db, row["subject"]))
+    )
+
+
 def gateway_result(store, dispatch, run, *, ended=False, service=None):
     """Return a terminal chat event or None while the authenticated turn is live."""
     with store._connect() as db:
@@ -154,6 +166,11 @@ def gateway_result(store, dispatch, run, *, ended=False, service=None):
             "SELECT * FROM conversation_turns WHERE subject=? AND dispatch=?",
             (dispatch["user_subject"], dispatch["dispatch_id"]),
         ).fetchone()
+        # A progress pulse can fall between the OA read completing and its
+        # source being attached. Only the resolver can decide that claim.
+        # Once a snapshot exists, require full task and source checks below.
+        if not ended and resolving(db, row, run):
+            return None
         if (
             row
             and row["run"] in (None, run)

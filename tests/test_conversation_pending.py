@@ -9,8 +9,9 @@ import pytest
 
 from agentbridge.core import actionable_results as actions
 from agentbridge.core import conversation_pending as pending
-from agentbridge.core import conversation_tasks, conversations
+from agentbridge.core import conversation_tasks, conversation_turns as turns, conversations
 from agentbridge.core.conversation_decisions import Claim, digest
+from agentbridge.core.store_transactions import store_transaction
 from tests.authorization_fixtures import grant_permissions
 from tests.support.adapter_versions import ROOT
 from tests.support.latency_acceptance import (
@@ -141,6 +142,124 @@ def lab(tmp_path, monkeypatch):
 )
 def test_closed_intent(message, mode):
     assert pending.intent(message) == mode
+
+
+@pytest.mark.parametrize("invalidate", ["source", "permission", "conversation"])
+def test_gateway_poll_during_query_completion_waits_for_the_signed_list(lab, monkeypatch, invalidate):
+    service = lab.service
+    dispatch = {"dispatch_id": uuid4().hex, "user_subject": OWNER}
+    observed = []
+    invoke = service.invoke
+
+    def attach(db, task, kind):
+        assert kind == "query"
+        turn = db.execute("SELECT turn FROM conversation_pending WHERE task=?", (task,)).fetchone()[0]
+        db.execute("UPDATE conversation_turns SET dispatch=? WHERE id=?", (dispatch["dispatch_id"], turn))
+        dispatch["run"] = db.execute("SELECT run FROM conversation_turns WHERE id=?", (turn,)).fetchone()[0]
+
+    def poll(run=None, *, ended=False):
+        return turns.gateway_result(
+            service.workspace, dispatch, run or dispatch["run"], service=service, ended=ended
+        )
+
+    def observe_completion(**kwargs):
+        result = invoke(**kwargs)
+        # A separate reader polls between completion of the OA call and
+        # publication of the list. It must not return text or fail the run.
+        observed.append((poll(), poll("another-run"), poll(ended=True)))
+        return result
+
+    monkeypatch.setattr(service, "invoke", observe_completion)
+    result = lab.ask(QUERY, on_attach=attach)
+    assert len(observed) == 1
+    waiting, wrong, ended = observed[0]
+    assert waiting is None
+    assert wrong["state"] == ended["state"] == "error"
+    final = poll()
+    assert final["state"] == "final" and final["text"].startswith(result["reply"])
+    if invalidate == "permission":
+        grant_permissions(service.user_grants, OWNER, [])
+    else:
+        with store_transaction(service.tasks) as db:
+            if invalidate == "source":
+                db.execute("UPDATE conversation_pending SET source_hash='invalid' WHERE task=?", (result["taskId"],))
+            else:
+                conversations.point(db, OWNER, "web", None)
+    assert poll() == {"type": "chat", "runId": dispatch["run"], "state": "error"}
+    assert turns.web_text(service.workspace, dispatch, run=dispatch["run"], service=service) is None
+    assert not lab.oa.writes
+
+
+def test_workspace_gateway_progress_cannot_finish_an_oa_query_early(lab, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    service = lab.service
+    store = service.workspace
+    account = lab.account
+    ready, resume = Event(), Event()
+    with store._connect() as db:
+        eid = account["endpoint_id"]
+        route = conversations.endpoints(db, OWNER)[eid]
+        route.update(
+            id=eid, instanceId="openclaw-default", hostType="openclaw", label="Test", key=account["endpoint_key"]
+        )
+        view = conversations.view(db, OWNER, {eid: route}, service=service)
+    invoke = service.invoke
+
+    def read_once(**kwargs):
+        result = invoke(**kwargs)
+        if kwargs["capability_name"] == pending.CAPABILITY:
+            assert not ready.is_set()
+            ready.set()
+            assert resume.wait(10)
+        return result
+
+    class Gateway:
+        def call(self, method, params, **kwargs):
+            assert method == "system.info"
+            return {}
+
+        def send_stream(self, **kwargs):
+            key = kwargs["idempotency_key"]
+            proof = dict(endpointKey=kwargs["endpoint_key"], requestKey=key, runId=key)
+            yield dict(type="accepted", runId=key)
+
+            def call(action, **data):
+                return turns.host_call(
+                    store, OWNER, route["credential"], lab.host, action, {**proof, **data}, service=service
+                )
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    result = pool.submit(call, "open", message=QUERY, hasExtras=False, skillProtocol=1)
+                    assert ready.wait(10)
+                    yield dict(type="progress", kind="conversation", runId=key)
+                finally:
+                    resume.set()
+                opened = result.result(timeout=10)
+            proof.update(turnId=opened["turnId"], snapshotId=opened["snapshotId"])
+            assert call("finish", answer=opened["directReply"])["allowed"]
+            yield dict(type="chat", state="final", runId=key)
+
+    monkeypatch.setattr(service, "invoke", read_once)
+    monkeypatch.setattr(lab.app, "gateway", Gateway())
+    events = list(lab.app.send_chat_stream(
+        account, message=QUERY,
+        conversation={"id": lab.cid, "revision": view["revision"], "context": view["context"]},
+    ))
+    assert ready.is_set() and resume.is_set()
+    assert events[-1]["state"] == "final"
+    with store._connect() as db:
+        row = db.execute(
+            """SELECT d.state AS delivery,d.attempt_count,d.retry_count,t.state,t.answer
+               FROM conversation_turns t JOIN agent_host_dispatches d ON t.dispatch=d.dispatch_id
+               WHERE t.conversation=?""", (lab.cid,)
+        ).fetchall()
+        assert len(row) == 1
+        assert tuple(row[0])[:4] == ("completed", 1, 0, "answered")
+        assert row[0]["answer"].startswith("OA 待办清单")
+    assert not lab.oa.writes
 
 
 @pytest.mark.parametrize(("text", "kind"), [(ONE, "single"), (TWO, "batch")])

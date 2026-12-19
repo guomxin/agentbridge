@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
-import time
 from zoneinfo import ZoneInfo
 
 from . import conversations as conv, conversation_tasks, conversation_context, conversation_documents
@@ -145,17 +144,10 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
 
 
 def _live(db, claim):
-    from .conversation_turns import _current
+    from .conversation_turns import resolving
 
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (claim.row["id"],)).fetchone()
-    return (
-        row
-        and row["state"] == "running"
-        and row["run"] == claim.run
-        and row["snapshot"] is None
-        and row["deadline"] > time.time()
-        and _current(db, row, conv.endpoints(db, row["subject"]))
-    )
+    return resolving(db, row, claim.run)
 
 
 def _prepare(db, service, claim, decision):
