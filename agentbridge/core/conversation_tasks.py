@@ -1,0 +1,443 @@
+"""Owner-scoped references to original tasks. A reference conveys no authority."""
+
+import json
+import re
+import secrets
+from dataclasses import replace
+
+from . import conversation_worklog as worklog
+from .business_skills import skill_bundle, validate_binding
+from .store_transactions import store_transaction
+from .task_state_rules import ACTIVE_TASK_STATUSES
+
+PROFILES = {"oa-pending": {"single", "batch"}, "oa-work-log": {"preview", "fill"}}
+_STATUS = {
+    "active": "处理中",
+    "running": "处理中",
+    "waiting_user": "等待本人操作",
+    "succeeded": "已完成",
+    "failed": "办理失败",
+    "partially_succeeded": "部分完成",
+    "expired": "已过期",
+    "canceled": "已取消",
+    "superseded": "已被替代",
+    "outcome_unknown": "结果未知，请核验原任务，切勿重复提交",
+}
+_RESUME = re.compile(r"(继续|续办|查看)原任务(?:\s*([A-Fa-f0-9]{8}))?[。.]?")
+
+
+def initialize(db):
+    from . import conversation_pending
+
+    conversation_pending.initialize(db)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_business_tasks(
+            task_id TEXT PRIMARY KEY, subject TEXT NOT NULL, conversation TEXT, epoch INTEGER,
+            code TEXT NOT NULL, kind TEXT NOT NULL, endpoint TEXT NOT NULL,
+            host TEXT NOT NULL, instance TEXT NOT NULL, lease_version INTEGER,
+            binding TEXT, content_hash TEXT, log_date TEXT, request_hash TEXT, UNIQUE(subject, code));
+        CREATE INDEX IF NOT EXISTS conversation_task_lookup
+            ON conversation_business_tasks(subject, conversation, epoch);
+        CREATE TABLE IF NOT EXISTS conversation_task_turns(
+            turn TEXT PRIMARY KEY, task_id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_resumptions(
+            task_id TEXT NOT NULL, interaction TEXT NOT NULL, state TEXT NOT NULL,
+            PRIMARY KEY(task_id, interaction));
+    """)
+
+
+def erase(db, cid):
+    from . import conversation_pending
+
+    conversation_pending.erase(db, cid)
+    db.execute(
+        """DELETE FROM conversation_task_turns WHERE task_id IN
+        (SELECT task_id FROM conversation_business_tasks WHERE conversation=?)""",
+        (cid,),
+    )
+    # Retain the original transaction and daily duplicate protection, sever the shared reference.
+    db.execute(
+        "UPDATE conversation_business_tasks SET conversation=NULL,epoch=NULL WHERE conversation=?", (cid,)
+    )
+
+
+def reviewed(service, sid, profile, digest):
+    return profile in PROFILES.get(sid, ()) and service.skills.registry.get(sid)["content_hash"] == digest
+
+
+def _require(ok):
+    if not ok:
+        raise PermissionError("Original task unavailable")
+
+
+def _binding(service, db, subject, tid, kind):
+    from .conversation_skills import _same_snapshot
+
+    binding = service.skills.for_task(subject, tid, connection=db)
+    if kind == "query":
+        _require(binding is None)
+        return None
+    _require(binding and binding["profile"] == kind)
+    sid = binding["skill_id"]
+    digest = binding["snapshot"]["content_hash"]
+    _require(reviewed(service, sid, kind, digest) and _same_snapshot(binding, digest))
+    validate_binding(service, subject, binding)
+    return binding
+
+
+def _active(db, claim):
+    from .conversation_decisions import _live
+
+    _require(_live(db, claim))
+
+
+def _authorize(service, subject, credential, scopes):
+    resolver = service._task_plan_authority_resolver
+    _require(callable(resolver))
+    identity = resolver(credential, set(scopes))
+    _require(identity and identity["user_subject"] == subject and identity["token_id"] == credential)
+
+
+def _pending_scopes(service, command=None):
+    from .quick_queries import CAPABILITY
+
+    scopes = set(service.planning_required_scopes(CAPABILITY))
+    if command:
+        scopes.update(service.planning_required_scopes(command["capabilityName"]))
+        for item in command["selectedItems"]:
+            scopes.update(service.planning_required_scopes(item["display_summary"]["prepare_capability"]))
+    return scopes
+
+
+def _attach(db, service, host, claim, tid, kind, log_date=None, request_hash=None):
+    row = claim.row
+    subject = row["subject"]
+    _active(db, claim)
+    origin = db.execute(
+        """SELECT * FROM agent_tasks WHERE task_id=? AND user_subject=?
+        AND agent_host=? AND origin_endpoint_id=?""",
+        (tid, subject, host["agentHost"], row["endpoint"]),
+    ).fetchone()
+    _require(origin)
+    if kind in ("query", "single", "batch"):
+        from . import conversations as conv
+
+        credential = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
+        command = None if kind == "query" else json.loads(origin["summary_json"])["command"]
+        _authorize(service, subject, credential, _pending_scopes(service, command))
+    binding = _binding(service, db, subject, tid, kind)
+    lease = db.execute(
+        """SELECT version FROM agent_task_coordinator_leases
+        WHERE task_id=? AND user_subject=? AND agent_host=? AND host_instance_id=? AND state='active'
+        AND julianday(expires_at)>julianday('now')""",
+        (tid, subject, host["agentHost"], host["hostInstanceId"]),
+    ).fetchone()
+    _require(lease)
+    db.execute(
+        """INSERT INTO conversation_business_tasks
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            tid,
+            subject,
+            row["conversation"],
+            row["epoch"],
+            secrets.token_hex(4).upper(),
+            kind,
+            row["endpoint"],
+            host["agentHost"],
+            host["hostInstanceId"],
+            lease[0],
+            binding and binding["binding_id"],
+            binding and binding["snapshot"]["content_hash"],
+            log_date,
+            request_hash,
+        ),
+    )
+    db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+    # Suppress the private chat fanout in the same transaction as task.created.
+    db.execute("DELETE FROM user_timeline WHERE task_id=? AND entry_type='task_event'", (tid,))
+    db.execute("UPDATE task_subscriptions SET state='inactive' WHERE task_id=?", (tid,))
+    db.execute("DELETE FROM notification_outbox WHERE task_id=? AND state='pending'", (tid,))
+
+
+_JOIN = """SELECT b.*,t.title,t.status,t.current_interaction_id FROM conversation_business_tasks b
+    JOIN agent_tasks t ON t.task_id=b.task_id AND t.user_subject=b.subject
+    AND t.origin_endpoint_id=b.endpoint AND t.agent_host=b.host """
+
+
+def _check(db, service, task):
+    from . import conversation_pending
+
+    subject, tid = task["subject"], task["task_id"]
+    _require(service)
+    binding = _binding(service, db, subject, tid, task["kind"])
+    _require((binding and binding["binding_id"]) == task["binding"])
+    _require((binding and binding["snapshot"]["content_hash"]) == task["content_hash"])
+    if task["kind"] in ("query", "single", "batch"):
+        _require(conversation_pending.permitted(service, db, subject, tid))
+    return binding
+
+
+def describe(db, service, row, cache=None):
+    key = ("task", row["id"])
+    if cache is not None and key in cache:
+        return cache[key]
+    link = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (row["id"],)).fetchone()
+    result = None
+    if link:
+        task = db.execute(
+            _JOIN + " WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?",
+            (link[0], row["subject"], row["conversation"], row["epoch"]),
+        ).fetchone()
+        _require(task)
+        _check(db, service, task)
+        status = task["status"]
+        if (
+            status in ACTIVE_TASK_STATUSES
+            and db.execute(
+                """SELECT 1 FROM conversation_resumptions WHERE task_id=? AND interaction=?
+               AND state IN ('started','uncertain')""",
+                (task["task_id"], task["current_interaction_id"]),
+            ).fetchone()
+        ):
+            # Conservative shared projection only; never change the original ledger.
+            status = "outcome_unknown"
+        result = {
+            "taskId": task["task_id"],
+            "code": task["code"],
+            "kind": task["kind"],
+            "status": status,
+            "title": task["title"],
+        }
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _reply(service, claim, tid, text=None):
+    from .conversation_skills import _hash
+
+    subject = claim.row["subject"]
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        task = describe(db, service, claim.row)
+        _require(task and task["taskId"] == tid)
+        binding = service.skills.for_task(subject, tid, connection=db)
+    if task["status"] == "outcome_unknown":
+        text = "本次处理结果尚未核实，请核对原任务，不要重复提交。"
+    if not text:
+        text = (
+            worklog.public_reply(service, subject, tid)
+            if task["kind"] in ("fill", "preview")
+            else "OA 任务" + _STATUS[task["status"]] + "。"
+        )
+    code = task["code"]
+    text += f"\n任务编号 {code}"
+    if task["status"] == "outcome_unknown":
+        text += f"。仅查看进度可发送「查看原任务 {code}」。"
+    elif task["status"] in ACTIVE_TASK_STATUSES:
+        text += f"。在工作台打开原任务，按可信卡提示操作。完成后可发送「继续原任务 {code}」。"
+    result = {"reply": text}
+    if binding:
+        snap = binding["snapshot"]
+        result["skill"] = {
+            "id": binding["skill_id"],
+            "profile": binding["profile"],
+            "version": binding["version"],
+            "name": snap["manifest"]["name"],
+            "content_hash": snap["content_hash"],
+            "source_id": None,
+            "resources": [
+                {"path": p, "sha256": _hash(snap["resources"][p])}
+                for p in skill_bundle(binding)["loaded_resources"]
+            ],
+        }
+    return result
+
+
+def _new_log(service, subject, host, token, claim, request, item, today, still_active):
+    row = claim.row
+    from .conversations import digest
+
+    profile, day = request["profile"], request["log_date"]
+    signature = digest(day, request["collections"], request.get("hours"), request.get("project"))
+    _authorize(service, subject, token, service.task_plan_required_scopes(worklog.proposal_for(request)))
+    with store_transaction(service.tasks) as db:
+        _active(db, claim)
+        if profile == "fill":
+            # Different projects or source scopes can legitimately share a date.
+            # A lost commit receipt fences the entire day until verified.
+            prior = db.execute(
+                _JOIN
+                + """WHERE b.subject=? AND b.kind='fill' AND b.log_date=?
+                AND t.status NOT IN ('failed','expired','canceled','superseded')
+                AND (b.request_hash=? OR t.status='outcome_unknown' OR EXISTS (
+                    SELECT 1 FROM conversation_resumptions r WHERE r.task_id=b.task_id
+                    AND r.interaction=t.current_interaction_id AND r.state!='observed'))
+                LIMIT 1""",
+                (subject, day, signature),
+            ).fetchone()
+            if prior:
+                message = "已有填报任务或结果待核实，未重复发起。请在工作台核对原任务。"
+                if prior["conversation"] == row["conversation"] and prior["epoch"] == row["epoch"]:
+                    _check(db, service, prior)
+                    db.execute(
+                        "INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], prior["task_id"])
+                    )
+                    message += "\n任务编号 " + prior["code"]
+                return {"reply": message}
+        endpoint = db.execute(
+            "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
+            (row["endpoint"], subject),
+        ).fetchone()
+        bid = service.skills.bind(
+            subject, "oa-work-log", profile, expected_version=item["version"], connection=db
+        )
+        task, reused = service.tasks.ensure_task(
+            user_subject=subject,
+            agent_host=host["agentHost"],
+            host_task_key="shared-worklog:" + row["id"],
+            origin_endpoint_id=row["endpoint"],
+            active_conversation_ref=endpoint[0],
+            title=("工作日志填报 " if profile == "fill" else "工作日志草稿 ") + day,
+            connection=db,
+        )
+        _require(not reused)
+        tid = task["task_id"]
+        service.skills.attach(subject, tid, bid, connection=db)
+        binding = service.skills.binding(subject, bid, connection=db)
+        _require(binding["snapshot"]["content_hash"] == item["content_hash"])
+        lease = service.host_contract.acquire_coordinator_lease(
+            task_id=tid,
+            user_subject=subject,
+            host_instance_id=host["hostInstanceId"],
+            agent_host=host["agentHost"],
+            lease_seconds=600,
+            connection=db,
+        )
+        _attach(db, service, host, claim, tid, profile, day, signature)
+    try:
+        service.skills.record_load(
+            subject,
+            "oa-work-log",
+            profile,
+            "SKILL.md",
+            {
+                "status": "succeeded",
+                "binding_id": bid,
+                "version": binding["version"],
+                "loaded_resources": skill_bundle(binding)["loaded_resources"],
+            },
+            agent_host=host["agentHost"],
+            accepted_level="L3",
+        )
+        service.runtime_governance.ensure_trace(
+            user_subject=subject,
+            task_id=tid,
+            origin_endpoint_id=row["endpoint"],
+            host_type=host["agentHost"],
+            host_instance_id=host["hostInstanceId"],
+            host_run_id=task["host_task_key"],
+            request_kind="interaction",
+        )
+        worklog.start(
+            service,
+            subject,
+            task,
+            binding,
+            claim.message,
+            still_active=still_active,
+            token=token,
+            lease_version=lease["version"],
+            today=today,
+        )
+    except Exception:
+        # An interrupted preparation with no durable plan and no linked
+        # operations cannot have crossed a business submission boundary.
+        with store_transaction(service.tasks) as db:
+            if db.execute(
+                """SELECT 1 FROM agent_tasks t WHERE task_id=? AND user_subject=?
+                AND status='active' AND current_interaction_id IS NULL AND current_operation_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=t.task_id)
+                AND NOT EXISTS (SELECT 1 FROM task_operations WHERE task_id=t.task_id)
+                AND NOT EXISTS (SELECT 1 FROM task_interactions WHERE task_id=t.task_id)""",
+                (tid, subject),
+            ).fetchone():
+                service.tasks.fail_task(
+                    task_id=tid,
+                    user_subject=subject,
+                    error_code="SHARED_PLAN_NOT_CREATED",
+                    message="未创建日志计划，未提交。",
+                    connection=db,
+                )
+        raise
+    return _reply(service, claim, tid)
+
+
+def original_command(question):
+    return bool(re.match(r"(继续|续办|查看)(原|刚才的|上一个)任务", question.strip()))
+
+
+def route(service, subject, token, host, claim, decision, catalog, question, today, still_active):
+    from agentbridge.workspace.work_log_recovery import request as original_log
+
+    from . import conversation_pending as pending
+    from .conversation_resume import resume
+    from .conversation_skills import _authorized
+
+    sid = decision.get("id")
+    try:
+        # Explicit date-based recovery is read-only, including when the
+        # referenced authorization just became ready on a different surface.
+        target = original_log(question)
+        if target and target[1] is None:
+            _require(
+                decision["status"] == "ordinary"
+                and not claim.choice
+                and _authorized(service, subject, token, host)
+            )
+            return resume(service, subject, token, claim, "查看", None, still_active, day=target[0])
+        if original_command(question):
+            match = _RESUME.fullmatch(question)
+            if not match or decision["status"] != "ordinary" or claim.choice:
+                return {"reply": "请单独发送「继续原任务」或「查看原任务」和八位任务编号，不要选择其他助手。"}
+            _require(_authorized(service, subject, token, host))
+            return resume(service, subject, token, claim, *match.groups(), still_active)
+        if sid and sid not in PROFILES:
+            return None
+        kind = pending.intent(question)
+        request = None if kind else worklog.parse(question, decision.get("profile"), today=today)
+        if not kind and not request:
+            return {"reply": "请明确要办理的待办序号，或工作日志的日期和 OA 来源。"} if sid else None
+        expected = "oa-pending" if kind else "oa-work-log"
+        _require(not sid or sid == expected)
+        profile = kind or request["profile"]
+        _require(not decision.get("source_id"))
+        item = next((i for i in catalog["items"] if i["id"] == expected), None)
+        if sid or profile != "query":
+            _require(item and item["version"] == decision.get("version", item["version"]))
+            _require(not decision.get("profile") or decision["profile"] in item["profiles"])
+            _require(profile == "query" or profile in item["profiles"])
+        _require(_authorized(service, subject, token, host) and still_active())
+        claim = replace(claim, message=question)
+        if kind:
+            choice = (
+                {"skill_id": sid, "version": item["version"], "profile": decision.get("profile")}
+                if sid
+                else None
+            )
+            result = pending.start(
+                service,
+                subject,
+                host,
+                claim,
+                still_active=still_active,
+                choice=choice,
+                attach=lambda db, tid, k: _attach(db, service, host, claim, tid, k),
+            )
+            return _reply(service, claim, result["taskId"], result["reply"])
+        return _new_log(service, subject, host, token, claim, request, item, today, still_active)
+    except (pending.PendingError, worklog.WorkLogRequestError) as exc:
+        return {"reply": str(exc)}
+    except (ValueError, KeyError, PermissionError):
+        return {"reply": "无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。"}

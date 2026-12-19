@@ -4,6 +4,41 @@ from dataclasses import replace
 from nanobot.providers.factory import make_provider
 
 
+async def conversation_completion(config, system, history, prompt, check):
+    """Run the SDK provider without a local session, agent loop or tool catalog."""
+    from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+
+    config.agents.defaults.fallback_models = []
+    model = config.resolve_preset().model
+    provider = make_provider(config)
+    # The pinned chat-completions client disables transport retries. Responses
+    # can fall back internally and extra_body can inject messages or tools.
+    if not isinstance(provider, OpenAICompatProvider) or provider._extra_body:
+        raise ValueError("Unsupported shared conversation provider")
+    messages = [{"role": "system", "content": system}]
+    for pair in history:
+        messages.append({"role": "user", "content": pair["prompt"]})
+        messages.append({"role": "assistant", "content": pair["answer"]})
+    messages.append({"role": "user", "content": prompt})
+    attempt = provider.chat_stream
+
+    async def checked_attempt(**kwargs):
+        api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
+        if api.preferred_api != "chat_completions" or provider._hosted_web_search_enabled():
+            raise ValueError("Shared conversations require chat completions")
+        if (kwargs.get("messages") != messages or kwargs.get("model") != model or kwargs.get("tools")
+                or kwargs.get("provider_context") is not None):
+            raise ValueError("Unexpected shared conversation input")
+        await check()
+        return await attempt(**kwargs)
+
+    provider.chat_stream = checked_attempt
+    result = await provider.chat_stream_with_retry(messages=[dict(m) for m in messages], tools=None, model=model)
+    if result.finish_reason != "stop" or result.tool_calls:
+        raise RuntimeError("Incomplete shared reply")
+    return result.content
+
+
 class CheckedProvider:
     def __init__(self, config):
         self.provider = make_provider(config)

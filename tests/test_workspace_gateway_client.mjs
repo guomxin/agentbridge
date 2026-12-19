@@ -352,3 +352,17 @@ test('structured trial sends only after trusted host acknowledgement', () => {
   assert.equal(trace.some(item=>item.method==='chat.send'),true);
   assert.equal(events.at(-1).type,'chat');
 });
+
+test("shared text needs a positive binding on this socket before chat.send", () => {
+  const {events, trace} = runScenario("normal", {idempotencyKey:"shared:old-plugin"});
+  assert.equal(events.at(-1).error.code, "CONVERSATION_BINDING_UNAVAILABLE");
+  assert.equal(trace.filter(item => item.method === "chat.send").length, 0);
+});
+
+test("shared text leaves the final answer to the central receipt and never imports native history", () => {
+  const {events, trace} = runScenario("final_shared", {idempotencyKey:"shared:turn"});
+  assert.equal(trace.filter(item => item.method === "chat.send").length, 1);
+  assert.equal(trace.filter(item => item.method === "chat.history").length, 0);
+  assert.deepEqual(events.at(-1), {type:"chat",runId:"shared:turn",state:"final"});
+  assert.equal(events.some(event => event.text), false);
+});

@@ -93,6 +93,7 @@ class Ledger:
                     sequence INTEGER PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS run_events ON events(run,sequence);
                 CREATE TABLE IF NOT EXISTS history_usage(run TEXT PRIMARY KEY, usage TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS excluded_history(run TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS run_diagnostics(
                     run TEXT PRIMARY KEY,
                     request_key_sha256 TEXT NOT NULL,
@@ -339,7 +340,9 @@ class Ledger:
         try:
             async with self.locks.setdefault(binding, asyncio.Lock()):
                 rows = self.db.execute("""SELECT r.prompt,r.answer,u.usage FROM runs r LEFT JOIN history_usage u ON u.run=r.id
-                    WHERE r.binding=? AND r.state='completed' ORDER BY r.rowid DESC LIMIT 20""", (binding,)).fetchall()
+                    WHERE r.binding=? AND r.state='completed'
+                      AND NOT EXISTS (SELECT 1 FROM excluded_history x WHERE x.run=r.id)
+                    ORDER BY r.rowid DESC LIMIT 20""", (binding,)).fetchall()
                 history, size = [], 0
                 for row in rows:
                     size += len(row["prompt"]) + len(row["answer"])
@@ -377,6 +380,11 @@ class Ledger:
 
     def event(self, run, kind, text):
         self.db.execute("INSERT INTO events(run,kind,text) VALUES(?,?,?)", (run, kind, text))
+
+    def exclude_from_history(self, run):
+        """Keep delivery receipts for this run out of subsequent private model inputs."""
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO excluded_history(run) VALUES(?)", (run,))
 
     def record_usage(self, run, usage):
         if not isinstance(usage, dict) or not isinstance(usage.get("cost"), dict):

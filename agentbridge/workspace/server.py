@@ -329,6 +329,10 @@ def create_workspace_http_server(
                     return
                 if route.path == "/api/skills":
                     from agentbridge.core.business_skills import skill_catalog
+                    if _query_value(query, "shared") == "1":
+                        from agentbridge.core.conversation_skills import shared_catalog
+                        self._json(200, shared_catalog(application.service, account["user_subject"]))
+                        return
                     self._json(200, skill_catalog(application.service, account["user_subject"], source_names=True))
                     return
                 if original_match:
@@ -545,6 +549,10 @@ def create_workspace_http_server(
                 if route.path == "/api/credential-health":
                     self._json(200, application.credential_health(account))
                     return
+                if route.path == "/api/conversations":
+                    from agentbridge.core.conversations import workspace
+                    self._json(200, workspace(application.store, account, service=application.service))
+                    return
                 if route.path == "/api/hosts/telegram":
                     self._json(200, {"items": application.telegram_links(account)})
                     return
@@ -649,6 +657,10 @@ def create_workspace_http_server(
                         else MAX_BODY_BYTES
                     )
                 )
+                if route.path == "/api/conversations":
+                    from agentbridge.core.conversations import workspace
+                    self._json(200, workspace(application.store, account, body, service=application.service))
+                    return
                 telegram_link = re.fullmatch(r"/api/hosts/telegram/(begin|migrate|confirm|revoke)", route.path)
                 if route.path == "/api/personal-methods":
                     from agentbridge.workspace.personal_methods import action
@@ -1355,6 +1367,7 @@ def create_workspace_http_server(
             if isinstance(exc, WorkspaceConflictError):
                 conflict_code = str(exc)
                 if conflict_code not in {
+                    "CONVERSATION_CHANGED",
                     "IDEMPOTENCY_PAYLOAD_MISMATCH",
                     "WORKSPACE_HOST_QUEUE_CONVERSATION_LIMIT",
                     "WORKSPACE_HOST_QUEUE_USER_LIMIT",
@@ -1472,13 +1485,17 @@ def _public_gateway_stream_error(error: GatewayRequestError) -> dict[str, Any]:
 
 def _chat_host_selection(body: dict) -> dict:
     choice = {"skill_choice": body["skillChoice"]} if "skillChoice" in body else {}
+    if "conversation" in body:
+        if not isinstance(body["conversation"], dict):
+            raise ValueError("会话参数不正确。")
+        choice["conversation"] = body["conversation"]
     if "continuationTaskId" in body:
-        if choice:
+        if "skill_choice" in choice:
             raise ValueError("继续原任务时不能更换助手。")
         key = _required_string(body, "continuationTaskId")
         if not re.fullmatch(r"[0-9a-f-]{36}", key) or {"instanceId", "expectedRevision"} & body.keys():
             raise ValueError("原任务标识无效。")
-        return {"continuation_task_id": key}
+        return {"continuation_task_id": key, **choice}
     if not ({"instanceId", "expectedRevision"} & body.keys()):
         return choice
     instance_id = _required_string(body, "instanceId")

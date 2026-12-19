@@ -227,6 +227,9 @@ async def registered_session(spec, token, *, on_trace=None):
     context = {"version": "1", "agentHost": "pi", "hostInstanceId": instance, "hostVersion": VERSION}
     meta = {"io.agentbridge/host-context": context}
     profile = declared_profile(spec)
+    if "L3" in profile["levels"]:
+        from nanobot_agentbridge.shared_conversation import VERSION_META
+        meta[VERSION_META] = 1
     try:
         async with streamablehttp_client(spec["mcpUrl"], headers={"Authorization": "Bearer " + token},
                                          httpx_client_factory=client_factory) as (read, write, _):
@@ -371,6 +374,7 @@ async def connect(spec, record, token, *, catalog=True, on_trace=None):
                 raise ValueError("Repeated MCP catalog cursor")
             seen.add(cursor)
         tools = CentralTools(session, meta, definitions, level, record["user_subject"], governed, contextual_reads)
+        tools.conversation_version = payload.get("conversationVersion") if level == "L3" else None
         tools.origins = spec.get("trustedCardOrigins", [])
         tools.file_tools = file_tools
         yield tools

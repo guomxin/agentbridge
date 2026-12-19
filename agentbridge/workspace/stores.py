@@ -104,6 +104,8 @@ class WorkspaceStore:
             initialize_telegram_pilot_links(connection)
             from agentbridge.workspace.pi_timeline_media import initialize as initialize_pi_media
             initialize_pi_media(connection)
+            from agentbridge.core.conversations import initialize as initialize_conversations
+            initialize_conversations(connection)
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS workspace_accounts (
@@ -875,6 +877,7 @@ class WorkspaceStore:
         instance_id: str | None = None,
         continuation_task_id: str | None = None,
         validate_skill_trial: Callable[[sqlite3.Connection, dict], dict] | None = None,
+        conversation: dict | None = None,
     ) -> tuple[dict, bool]:
         """Atomically accept the message, media references, outbox and dispatch.
 
@@ -888,6 +891,8 @@ class WorkspaceStore:
         ):
             raise ValueError("workspace acceptance stores must share one database")
         hosts = self.hosts
+        from agentbridge.core import conversation_turns
+        shared_key = conversation_turns.web_key(idempotency_key)
         message_key = f"workspace:user:{idempotency_key}"
         created_paths: list[Path] = []
         try:
@@ -902,10 +907,21 @@ class WorkspaceStore:
                 ).fetchone()
                 if account is None:
                     raise WorkspaceLinkError("workspace dispatch identity is not active")
+                if skill_trial is not None and conversation is None:
+                    from agentbridge.core.conversations import cursor
+                    conversation = {"id": None, "revision": cursor(connection, user_subject)["revision"]}
+                cid = conversation_turns.web_selection(connection, user_subject, conversation)
                 previous = connection.execute(
-                    "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key=? LIMIT 2",
-                    (user_subject, idempotency_key),
+                    "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
+                    (user_subject, idempotency_key, shared_key),
                 ).fetchall()
+                if cid:
+                    if attachments or skill_trial or continuation_task_id:
+                        raise ValueError("共享会话暂不支持附件、试用或续办，请先返回独立会话。")
+                    idempotency_key = shared_key
+                    message_key = "conversation:" + shared_key
+                if previous and previous[0]["idempotency_key"] != idempotency_key:
+                    raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
                 if len(previous) > 1 or previous and previous[0]["account_id"] != account_id:
                     raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
                 if previous:
@@ -945,7 +961,8 @@ class WorkspaceStore:
                     conversation_ref=host["session_key"],
                     message_key=message_key,
                     payload_hash=_host_dispatch_payload_hash(
-                        message, stored_attachments, skill_trial, continuation_task_id, skill_choice),
+                        message, stored_attachments, skill_trial, continuation_task_id, skill_choice,
+                        conversation if cid else None),
                     idempotency_key=idempotency_key,
                     attachment_refs=[item["attachment_id"] for item in stored_attachments],
                     deadline_seconds=60,
@@ -954,6 +971,13 @@ class WorkspaceStore:
                 # expiration or while a different request fills the queue.
                 if reused:
                     return dispatch, True
+                if cid:
+                    if skill_choice is not None:
+                        if validate_skill_choice is None:
+                            raise ValueError("助手选择未核验。")
+                        validate_skill_choice(skill_choice)
+                    conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice)
+                    return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:
                         raise ValueError("不能在试用或续办时更换助手。")
@@ -2148,7 +2172,11 @@ class WorkspaceStore:
             ),
         )
         from agentbridge.workspace.workspace_dispatch_terminal import record
-        event = record(connection, row, state, event, now, error_code=error_code)
+        if row["idempotency_key"].startswith("shared:"):
+            from agentbridge.core.conversation_turns import terminal
+            event = terminal(connection, row["dispatch_id"], event)
+        else:
+            event = record(connection, row, state, event, now, error_code=error_code)
         self._append_host_dispatch_event(
             connection,
             dispatch_id=row["dispatch_id"],
@@ -2358,6 +2386,7 @@ def _host_dispatch_payload_hash(
     skill_trial: dict | None = None,
     continuation_task_id: str | None = None,
     skill_choice: dict | None = None,
+    conversation: dict | None = None,
 ) -> str:
     canonical = {
         "message": message,
@@ -2371,6 +2400,8 @@ def _host_dispatch_payload_hash(
             for item in attachments
         ],
     }
+    if conversation:
+        canonical["conversation"] = conversation
     if continuation_task_id:
         canonical['continuationTaskId'] = continuation_task_id
     if skill_trial is not None:

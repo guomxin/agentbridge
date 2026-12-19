@@ -3,6 +3,7 @@ import { CrossEndpointReference } from "./cross-endpoint-reference.js";
 import { TelegramReferenceReply } from "./telegram-reference-reply.js";
 import { businessSkillContext, releaseSkillRun, releaseSkillSession, workspaceSkillTrialContext, workspaceSkillTrialGuard, boundSkillToolGuard, draftSampleGuard, originalWorkLogDraft, unverifiedScopedReadStop, unverifiedWorkLogPreviewStop, selectionRequest, exactCatalog } from "./business-skills.js";
 import { registerSkillCompletion } from "./skill-completion.js";
+import { registerConversations } from "./conversation.js";
 import {
   createInteractionSharedState,
   InteractionCoordinator,
@@ -174,6 +175,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       })
     : null;
   coordinator.hostRuntimeReporter = hostRuntimeReporter;
+  const conversations = registerConversations(api, {modelId:config.conversationModel, runtimeModel:config.conversationRuntimeModel, router:identityRouter, sharedState});
 
   function toolTimingContext(event = {}, context = {}, requireObservedCall = false) {
     const value = {};
@@ -277,6 +279,9 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
   // OpenClaw 2026.7.1 omits session context from result middleware.
   api.on("before_tool_call", (event, context) => observeHostSync(performanceRecorder,
     () => toolTimingContext(event, context), () => {
+    if (conversations?.isolated(event.sessionKey || context.sessionKey, event.runId || context.runId)) {
+      return {block:true,blockReason:"共享文字会话不能调用工具。"};
+    }
     const referenceBlock = crossEndpointReference.guard(context) || crossEndpointReference.guard({...context,...event});
     if (referenceBlock) return {block:true,blockReason:referenceBlock.error.message};
     coordinator.bindToolCall(event, context);
@@ -321,9 +326,8 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
     }
   }, "host.before_tool_call", () => toolTimingContext(event, context, true)));
 
-  api.on("message_received", (event, context) => {
+  function recordOrdinaryMessage(event, context) {
     coordinator.recordUserMessage(event, context);
-    bindTrustedDeliveryRoute(coordinator, identityRouter, event, context);
     crossEndpointReference.capture(event,context);
     telegramReferenceReply.capture(event,context);
     void mediaPublisher?.capture({sessionKey:event.sessionKey||context.sessionKey,event,context});
@@ -337,11 +341,23 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         event.sessionKey || context.sessionKey,
       ),
     });
+  }
+
+  api.on("message_received", (event, context) => {
+    bindTrustedDeliveryRoute(coordinator, identityRouter, event, context);
+    const resume = () => recordOrdinaryMessage(event, context);
+    if (!conversations?.capture(event, context, resume)) resume();
   });
 
-  api.on("reply_dispatch", (event, context) => identityRouter.enabled
-    ? telegramReferenceReply.dispatch(event, context) : undefined);
+  api.on("reply_dispatch", (event, context) => {
+    const ordinary = () => identityRouter.enabled ? telegramReferenceReply.dispatch(event, context) : undefined;
+    return conversations ? conversations.telegram(event,context,ordinary) : ordinary();
+  });
   api.on("before_agent_reply", (event, context) => {
+    const ordinary = () => ordinaryReply(event,context);
+    return conversations ? conversations.beforeReply(event,context,ordinary) : ordinary();
+  });
+  function ordinaryReply(event, context) {
     if (!identityRouter.enabled) return undefined;
     const reference = telegramReferenceReply.fallback(event, context);
     if (reference) return reference;
@@ -349,9 +365,10 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
     if (!request || context.trigger !== "user" || !isPrivateSessionKey(context.sessionKey)
         || coordinator.skillTrialForSession(context.sessionKey)) return undefined;
     return exclusiveReplyBeforeModel(identityRouter, context, request);
-  });
+  }
 
   api.on("before_prompt_build", async (event, context) => {
+    if (conversations?.isolated(context.sessionKey, context.runId)) return undefined;
     if (!identityRouter.enabled) {
       return undefined;
     }
@@ -404,7 +421,9 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
     performanceRecorder?.record("host.agent_end", { outcome: event.success ? "completed" : "error" },
       { ...context, runId: event.runId || context.runId });
     const runContext = { ...context, runId: event.runId || context.runId };
+    conversations?.end(runContext);
     coordinator.releaseToolRun(runContext.sessionKey, runContext.runId);
+    if (conversations?.isolated(runContext.sessionKey, runContext.runId)) return;
     const read = telegramReferenceReply.finishRead(event, runContext);
     releaseSkillRun(identityRouter, runContext);
     return read.catch(() => api.logger.warn('AgentBridge private read delivery unconfirmed'));
@@ -429,7 +448,8 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       to: event.to || context.conversationId,
       accountId: context.accountId,
     });
-    if (!sessionKey || coordinator.isDirectDeliveryActive(sessionKey)) return;
+    if (!sessionKey || coordinator.isDirectDeliveryActive(sessionKey) ||
+        conversations?.isolated(sessionKey, event.runId || context.runId)) return;
     if (context.channelId === "telegram") {
       telegramReferenceReply.noteExternalMessage(sessionKey, {
         runId: event.runId || context.runId || null,
@@ -460,6 +480,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         to: context.conversationId || event.to,
         accountId: context.accountId,
       });
+    if (conversations?.isolated(sessionKey, event.runId || context.runId)) return;
     performanceRecorder?.record("host.reply_sending", {}, { ...context, sessionKey });
     if (routeChannel === "telegram" && sessionKey && !coordinator.isDirectDeliveryActive(sessionKey)) {
       telegramReferenceReply.noteExternalMessage(sessionKey, {
@@ -508,6 +529,9 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
         to: context.conversationId,
         accountId: context.accountId,
       });
+    if (conversations?.isolated(sessionKey, event.runId || context.runId)) {
+      return conversations.delivery(event,sessionKey,event.runId || context.runId);
+    }
     performanceRecorder?.record("host.reply_sending", {}, { ...context, sessionKey });
     if (event.kind === "final" && routeChannel === "telegram" && sessionKey && !coordinator.isDirectDeliveryActive(sessionKey)) {
       telegramReferenceReply.noteExternalMessage(sessionKey, {
@@ -715,6 +739,7 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       (options) =>
         bindWorkspaceGatewaySession({
           ...options,
+          conversations,
           identityRouter,
           coordinator,
           performanceRecorder,
@@ -1432,6 +1457,7 @@ async function confirmWorkspaceLink({
 async function bindWorkspaceGatewaySession({
   params,
   respond,
+  conversations,
   identityRouter,
   coordinator,
   performanceRecorder,
@@ -1475,13 +1501,19 @@ async function bindWorkspaceGatewaySession({
           endpointKey,
         })
       ) {
-        if (turnRef) {
+        const shared = turnRef?.startsWith("shared:");
+        if (turnRef && conversations && !await conversations.bind({
+          sessionKey, endpointKey, turnRef, message, client, binding, trial: result.binding?.skillTrial,
+        })) continue;
+        if (shared && !conversations) continue;
+        if (turnRef && !shared) {
           coordinator.bindWorkspaceTurn(sessionKey, turnRef, message, result.binding?.skillTrial || null);
           performanceRecorder?.bindTurn(sessionKey, turnRef);
         }
         respond(true, {
           status: "bound",
           sessionKey,
+          ...(shared ? {conversationBound:true} : {}),
           ...(result.binding?.skillTrial ? { trialBound: true } : {}),
         });
         return;

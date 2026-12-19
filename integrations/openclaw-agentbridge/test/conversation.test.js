@@ -1,0 +1,252 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerConversations } from "../lib/conversation.js";
+import { OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "../lib/host-contract.js";
+import { openConversation, digest, UNAVAILABLE } from "../lib/conversation-turn.js";
+
+const WEB = "agent:main:agentbridge-workspace:direct:entry";
+const TG = "agent:main:telegram:direct:501";
+const GATEWAY = "agentbridge-shared";
+const SHARED = {mode:"shared",turnId:"turn",snapshotId:"snapshot",history:[{prompt:"from-pi",answer:"from-nano"}]};
+const MESSAGE = "plain question";
+const PROFILE = {conversationVersion:1,host:{hostInstanceId:OPENCLAW_HOST_INSTANCE_ID,
+  hostVersion:OPENCLAW_HOST_VERSION, acceptedLevel:"L3"}};
+
+function fixture(options = {}) {
+  const calls = [], hooks = {}, state = {};
+  const binding = {key:"telegram:*:501", channel:"telegram", senderId:"501"};
+  const client = {async callTool(name, args, {meta}) {
+    assert.equal(meta["io.agentbridge/host-context"].agentHost,"openclaw");
+    if (name === "agentbridge_host_identity_profile") {
+      assert.equal(meta["io.agentbridge/conversation-version"],1);
+      assert.equal(meta["io.agentbridge/conversation-telegram"].endpointKey,binding.key);
+      return options.profile ?? PROFILE;
+    }
+    assert.equal(name, "agentbridge_host_conversation");
+    calls.push(args);
+    if (args.action === "open") return options.open ?? SHARED;
+    if (args.action === "receive") return options.receive ?? {mode:"shared"};
+    return {allowed:options.reject !== args.action};
+  }};
+  const router = {enabled:true, resolvePinnedSession:() => ({bound:true,binding,client}),
+    endpointKeyForSession:key => key === WEB ? "workspace:user" : binding.key};
+  const api = {
+    on(name, callback) { hooks[name] = callback; },
+    logger: {warn() {}},
+    registerProvider(provider) { assert.equal(provider.id,GATEWAY); },
+    registerContextEngine(name, factory) { hooks.engine = factory(); },
+    config: {
+      channels:{telegram:{botToken:"101:fixture"}},
+      agents:{defaults:{model:{primary:GATEWAY+"/test",fallbacks:options.fallbacks || []}}},
+      plugins:{slots:{contextEngine:"agentbridge-interactions"}},
+      models:{providers:{[GATEWAY]:{api:"openai-completions",models:[{id:"test"}]}}},
+    },
+  };
+  const runtimeModel = options.complete ? GATEWAY + "/test" : undefined;
+  if (runtimeModel) {
+    api.runtime = {llm:{complete:options.complete}};
+    api.registerProvider = assert.fail;
+    delete api.config.plugins.slots.contextEngine;
+  }
+  const plugin = registerConversations(api,{router, modelId:runtimeModel ? undefined : "test", runtimeModel, sharedState:state});
+  const bind = () => plugin.bind({client,binding,sessionKey:WEB,endpointKey:"workspace:user",turnRef:"shared:key",message:MESSAGE});
+  const context = (key=WEB) => ({sessionKey:key,sessionId:"sid",runId:"shared:key",modelProviderId:GATEWAY,modelId:"test"});
+  async function assemble(ctx) {
+    await plugin.beforeReply({cleanedBody:MESSAGE},ctx,assert.fail);
+    return (await hooks.engine.assemble({...ctx,messages:[{role:"user",content:"local-secret"}]})).messages;
+  }
+  return {plugin,client,hooks,calls,bind,context,assemble,tickets:state.conversations.tickets};
+}
+
+test("shared web turns require an approved gateway route, fresh credentials and no fallback", async () => {
+  assert.throws(() => fixture({fallbacks:["unapproved"]}));
+  await assert.rejects(fixture({profile:{...PROFILE,conversationVersion:undefined}}).bind());
+  const {bind,context,plugin,hooks,calls,assemble,tickets} = fixture();
+  assert.equal(await bind(),true);
+  const ctx = context();
+  assert.ok(plugin.isolated(WEB));
+  const messages = await assemble(ctx);
+  assert.deepEqual(messages.map(m => m.role),["user","assistant"]);
+  assert.ok(!JSON.stringify(messages).includes("local-secret"));
+  messages[0].content = "[Sat 2026-12-19 09:01 UTC] " + messages[0].content;
+  assert.equal(hooks.before_agent_run({messages,prompt:MESSAGE},ctx).outcome,"pass");
+  const ticket = tickets.get("sid");
+  assert.equal(ticket.mode,"shared");
+  assert.equal(ticket.history[0].prompt,"from-pi");
+  assert.ok(await ticket.check(1));
+  assert.ok(await ticket.check(2));
+  assert.ok(await ticket.finish("answer"));
+  const write = hooks.before_message_write({message:{role:"user",runId:"shared:key",content:MESSAGE}},ctx);
+  assert.equal(write.message.runId,ctx.runId);
+  assert.ok(!JSON.stringify(write).includes(MESSAGE));
+  plugin.end(ctx);
+  assert.ok(!tickets.has("sid"));
+  assert.equal(ticket.history,undefined);
+  assert.deepEqual(calls.map(a=>a.action),["open","check","check","finish"]);
+  assert.deepEqual(calls[0].data,{endpointKey:"workspace:user",requestKey:ctx.runId,
+    runId:ctx.runId,message:MESSAGE,hasExtras:false,skillProtocol:1});
+});
+
+for (const failure of ["provider","run","missing_engine","mixed_history","prompt"]) {
+  test("no model authorization for rejected " + failure, async () => {
+    const {bind,hooks,context,assemble,tickets,calls,plugin} = fixture();
+    await bind();
+    const ctx = context();
+    const messages = await assemble(ctx);
+    if (failure === "missing_engine") await hooks.engine.assemble({...ctx,sessionId:"other"});
+    if (failure === "mixed_history") messages.push({role:"user",content:"injected"});
+    if (failure === "run") ctx.runId = "other";
+    if (failure === "provider") ctx.modelProviderId = "other";
+    const gate = hooks.before_agent_run({messages,prompt:failure==="prompt"?"other":MESSAGE},ctx);
+    if (failure === "provider") assert.equal(gate.outcome,"block");
+    else assert.equal(tickets.get("sid").mode,"stop");
+    plugin.end(ctx);
+    assert.deepEqual(calls.map(a => a.action),["open","stop"]);
+  });
+}
+
+function intake(plugin, message=MESSAGE) {
+  const ctx = {channelId:"telegram", sessionKey:TG, conversationId:"telegram:501", accountId:"default"};
+  let resumed = 0;
+  const sent=[];
+  const received = {sessionKey:TG,senderId:"501",from:"telegram:501",messageId:"123",content:message,timestamp:1700000000000};
+  assert.ok(plugin.capture(received,ctx,()=>resumed++));
+  const event = {sessionKey:TG,sendPolicy:"allow",ctx:{
+    MessageSid:"123",SessionKey:TG,ChatType:"direct",AccountId:"default",From:"telegram:501",RawBody:message}};
+  const dispatch = () => plugin.telegram(event,{dispatcher:{sendFinalReply:payload=>!!sent.push(payload)}},()=>resumed++);
+  return {event,sent,resumed:()=>resumed,dispatch};
+}
+
+for (const revoked of [true,false]) {
+  test("Telegram delivery checks the original Bot, exact answer and current binding, revoked="+revoked, async () => {
+    const {plugin,hooks,context,assemble,tickets,calls} = fixture({reject:revoked?"deliver":null});
+    const update = intake(plugin);
+    await update.dispatch();
+    assert.equal(update.resumed(),0);
+    const ctx = context(TG);
+    const messages = await assemble(ctx);
+    hooks.before_agent_run({messages,prompt:MESSAGE},ctx);
+    const ticket = tickets.get("sid");
+    assert.ok(await ticket.check(1));
+    assert.ok(await ticket.finish("allowed"));
+    assert.ok(hooks.before_message_write({message:{role:"assistant",content:"allowed"}},ctx).block);
+    plugin.end(ctx);
+    const {payload} = await plugin.delivery({kind:"final",payload:{text:"allowed"}},TG);
+    assert.equal(payload.replyToId,"123");
+    assert.equal(payload.text,revoked?UNAVAILABLE:"allowed");
+    assert.deepEqual(calls.map(c => c.action),["receive","open","check","finish","deliver"]);
+    assert.equal(calls[0].data.inputHash,digest(MESSAGE));
+    assert.equal(calls[0].data.receivedAt,1700000000);
+    assert.equal(calls.at(-1).data.answerHash,digest("allowed"));
+    assert.ok(calls.every(c => c.data.requestKey === "tg:*:501:123" && c.data.routeRef === calls[0].data.routeRef));
+  });
+}
+
+test("Telegram commands do not enter timeline or agent history, legacy requires central approval", async () => {
+  const {plugin,calls} = fixture({receive:{mode:"stop",reason:"threads"}});
+  const update = intake(plugin,"/threads");
+  assert.ok((await update.dispatch()).handled);
+  assert.equal(calls[0].data.command,"/threads");
+  assert.equal(update.resumed(),0);
+  assert.deepEqual(update.sent,[{text:"threads",replyToId:"123"}]);
+  const ordinary = fixture({receive:{mode:"legacy"}});
+  const legacy = intake(ordinary.plugin);
+  await legacy.dispatch();
+  assert.equal(legacy.resumed(),2);
+  assert.ok(!ordinary.plugin.isolated(TG));
+});
+
+test("returning to private mode suppresses a late shared run and excludes its delivery records", async () => {
+  const {plugin,context,assemble,hooks,bind,client} = fixture();
+  await bind();
+  const ctx = context();
+  const messages = await assemble(ctx);
+  hooks.before_agent_run({messages,prompt:MESSAGE},ctx);
+  const masked = hooks.before_message_write({message:{role:"user",content:MESSAGE}},ctx).message;
+  plugin.end(ctx);
+  await plugin.bind({sessionKey:WEB,endpointKey:"workspace:user",turnRef:"private",message:"local",
+    client,binding:{key:"telegram:*:501"}});
+  assert.equal(plugin.isolated(WEB),false);
+  assert.equal(plugin.isolated(WEB,ctx.runId),true);
+  const user = {role:"user",content:"private question"};
+  const result = await hooks.engine.assemble({...ctx, messages:[user,masked,
+    {role:"assistant",runId:ctx.runId,content:"not for replay"}]});
+  assert.deepEqual(result.messages,[user]);
+});
+
+test("malformed central history and rejected check stop without further calls", async () => {
+  const malformed = fixture({open:{...SHARED,history:[{...SHARED.history[0],tool:"private"}]}});
+  const options = {scope:{endpointKey:"web",runId:"shared:key",requestKey:"shared:key"},message:MESSAGE,active:()=>true};
+  const blocked = await openConversation({client:malformed.client,...options});
+  assert.equal(blocked.mode,"stop");
+  assert.deepEqual(malformed.calls.map(c=>c.action),["open","stop"]);
+  const rejected = fixture({reject:"check"});
+  const ticket = await openConversation({client:rejected.client,...options});
+  assert.equal(await ticket.check(1),false);
+  assert.equal(await ticket.check(2),false);
+  assert.equal(await ticket.finish("not released"),false);
+  await ticket.stop();
+  await ticket.stop();
+  assert.deepEqual(rejected.calls.map(c=>c.action),["open","check","stop"]);
+});
+
+test("a forged or missing material digest cannot authorize the next request", async () => {
+  const skillSystem = "本轮资料";
+  const {bind,context,plugin,hooks,calls,assemble,tickets} = fixture({open:{...SHARED,skillSystem}});
+  await bind();
+  const ctx = context();
+  hooks.before_agent_run({messages:await assemble(ctx),prompt:MESSAGE},ctx);
+  const ticket = tickets.get("sid");
+  assert.equal(await ticket.check(1),false);
+  assert.equal(await ticket.check(1,digest("其他技能")),false);
+  assert.equal(await ticket.check(1,digest(skillSystem)),true);
+  assert.equal(calls.filter(c=>c.action === "check").length,1);
+  assert.equal(calls.at(-1).data.loadedHash,digest(skillSystem));
+  plugin.end(ctx);
+  assert.equal(ticket.skillSystem,undefined);
+});
+
+test("pinned plugin completion sees only the shared projection and never falls through to an agent", async () => {
+  const seen = [];
+  const complete = async args => {
+    seen.push(args);
+    return {provider:GATEWAY,model:"test",text:"central answer"};
+  };
+  assert.throws(() => fixture({complete,fallbacks:["other"]}));
+  const {plugin,bind,context,hooks,calls} = fixture({complete});
+  await bind();
+  const ctx = context();
+  const result = await plugin.beforeReply({cleanedBody:MESSAGE},ctx,assert.fail);
+  assert.deepEqual(result,{handled:true,reply:{text:"central answer"}});
+  assert.deepEqual(calls.map(c => c.action),["open","check","finish"]);
+  assert.deepEqual(seen[0].messages.slice(1).map(m => m.content),["from-pi","from-nano",MESSAGE]);
+  assert.ok(!seen[0].tools && !seen[0].sessionId && !hooks.engine);
+  assert.equal(hooks.before_agent_run({},ctx).outcome,"block");
+  assert.equal(hooks.before_agent_run({}, {...ctx,sessionKey:"agent:main:private"}).outcome,"pass");
+});
+
+test("pinned plugin replies block changed models and bypass completion for direct business answers", async () => {
+  const complete = async () => ({provider:"other",model:"test",text:"unauthorized"});
+  const f = fixture({complete});
+  await f.bind();
+  assert.equal((await f.plugin.beforeReply({cleanedBody:MESSAGE},f.context(),assert.fail)).reply.text,UNAVAILABLE);
+  assert.deepEqual(f.calls.map(c => c.action),["open","check","stop"]);
+  const direct = fixture({complete:assert.fail,open:{...SHARED,history:[],directReply:"prepare only"}});
+  await direct.bind();
+  const reply = await direct.plugin.beforeReply({cleanedBody:MESSAGE},direct.context(),assert.fail);
+  assert.equal(reply.reply.text,"prepare only");
+  assert.deepEqual(direct.calls.map(c => c.action),["open","finish"]);
+});
+
+test("private Telegram strips cached chat windows from both inbound representations", async () => {
+  const f = fixture({complete:assert.fail,receive:{mode:"legacy"}});
+  const {event,dispatch,resumed} = intake(f.plugin);
+  const cached = {type:"chat_window",source:"telegram",payload:{text:"shared text"}};
+  const other = {type:"other",payload:{}};
+  event.ctx.UntrustedStructuredContext = [cached,other];
+  event.ctx.SupplementalContext = {untrustedContext:[cached],quote:{body:"explicit"}};
+  await dispatch();
+  assert.equal(resumed(),2);
+  assert.deepEqual(event.ctx.UntrustedStructuredContext,[other]);
+  assert.deepEqual(event.ctx.SupplementalContext,{untrustedContext:[],quote:{body:"explicit"}});
+});

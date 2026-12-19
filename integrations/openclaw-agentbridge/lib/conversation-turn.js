@@ -1,0 +1,114 @@
+// Private MCP calls. No turn ids, server responses or route metadata enter the model.
+import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "./host-contract.js";
+import { telegramBotRouteRef } from "./telegram-identity.js";
+
+export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。";
+export const digest = text => createHash("sha256").update(text).digest("hex");
+const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max && !s.includes("\0") && s.isWellFormed();
+
+export function conversationMeta(config, binding) {
+  const meta = { ...hostContextMeta(), "io.agentbridge/conversation-version": 1 };
+  if (binding?.channel === "telegram") {
+    const routeRef = telegramBotRouteRef(config, binding.accountId, binding.senderId);
+    if (routeRef) meta["io.agentbridge/conversation-telegram"] = { endpointKey: binding.key, routeRef };
+  }
+  return meta;
+}
+
+export async function authorizeConversation(config, client, binding) {
+  const meta = conversationMeta(config, binding);
+  const result = await client.callTool("agentbridge_host_identity_profile", { agent_host: "openclaw" },
+    { meta, signal: AbortSignal.timeout(8000) });
+  if (result?.conversationVersion !== 1 || result.host?.acceptedLevel !== "L3" ||
+      result.host.hostInstanceId !== OPENCLAW_HOST_INSTANCE_ID || result.host.hostVersion !== OPENCLAW_HOST_VERSION) {
+    throw new Error("Conversation identity rejected");
+  }
+  return meta["io.agentbridge/conversation-telegram"]?.routeRef;
+}
+
+export function conversationCall(client, action, data, timeout = 8000) {
+  return client.callTool("agentbridge_host_conversation", {action, data}, {
+    meta: hostContextMeta(), signal: AbortSignal.timeout(timeout), retry: {delaysMs: []},
+  });
+}
+
+export function stopTicket(reason) {
+  return {mode:"stop", reason: valid(reason, 8000) ? reason : UNAVAILABLE};
+}
+
+function validHistory(history) {
+  if (!Array.isArray(history) || history.length > 20) return false;
+  let size = 0;
+  for (const pair of history) {
+    if (!pair || !valid(pair.prompt, 128000) || !valid(pair.answer, 80000) || Object.keys(pair).length !== 2) return false;
+    size += [...pair.prompt].length + [...pair.answer].length;
+  }
+  return size <= 64000;
+}
+
+export async function openConversation({client, scope, message, active}) {
+  let projection = {};
+  let reserved = false, completed = false, refused = false, attempts = 0;
+  const deadline = Date.now() + 120_000;
+  const call = (action, data, timeout) => conversationCall(client, action, {...scope, ...data}, timeout);
+  async function stop() {
+    refused = true;
+    if (!reserved || completed) return;
+    reserved = false;
+    await call("stop", {}, 3000).catch(() => {});
+  }
+  async function check(attempt, loadedHash) {
+    if (projection.directReply || (projection.skillSystem && digest(projection.skillSystem) !== loadedHash)) return false;
+    if (!active() || completed || refused || attempt !== attempts + 1) return false;
+    refused = true;
+    const decision = await call("check", {attempt, ...(loadedHash ? {loadedHash} : {})});
+    if (!active() || decision?.allowed !== true) return false;
+    attempts = attempt;
+    refused = false;
+    return true;
+  }
+  async function finish(answer) {
+    if (!active() || completed || refused || (projection.directReply ? answer !== projection.directReply : !attempts) || !valid(answer, 80000) || [...answer].length > 40000) return false;
+    refused = true;
+    const decision = await call("finish", {answer});
+    if (decision?.allowed !== true) return false;
+    completed = true;
+    projection = {};
+    return active();
+  }
+  try {
+    while (active() && Date.now() < deadline) {
+      const reply = await call("open", {message, hasExtras:false, skillProtocol:1}, Math.max(1, deadline - Date.now()));
+      if (reply?.mode === "stop") return stopTicket(reply.reason);
+      if (reply?.mode === "wait") {
+        reserved = true;
+        await sleep(250);
+        continue;
+      }
+      if (reply?.mode !== "shared" || !valid(reply.turnId, 256) || !valid(reply.snapshotId, 256)) break;
+      scope = {...scope, turnId:reply.turnId, snapshotId:reply.snapshotId};
+      reserved = true;
+      if (!active() || !validHistory(reply.history)) break;
+      if ("directReply" in reply) {
+        if ("skillSystem" in reply || reply.history.length || !valid(reply.directReply,24000)
+            || [...reply.directReply].length > 12000) break;
+        projection = {directReply:reply.directReply};
+      } else if ("skillSystem" in reply) {
+        if (!valid(reply.skillSystem,98000) || [...reply.skillSystem].length > 49000) break;
+        projection = {skillSystem:reply.skillSystem};
+      }
+      return {mode:"shared", message, history:reply.history, ...projection, check, finish, stop,
+        async deliver(answer) {
+          if (!active() || !completed || !valid(answer, 80000)) return false;
+          const result = await call("deliver", {answerHash:digest(answer.trim())}, 1500);
+          return active() && result?.allowed === true;
+        }};
+    }
+  } catch {
+    // Identity, transport and malformed replies all stop this turn.
+  }
+  await stop();
+  return stopTicket();
+}

@@ -1,6 +1,7 @@
 """Durable receipts for public history from an already registered private Telegram source."""
 import hashlib
 import json
+import re
 
 from . import actionable_results as actions
 from . import workspace_query_delivery as delivery
@@ -44,6 +45,26 @@ def _source(db, subject, host, instance, token, endpoint_key, sender, account, c
     return endpoint, proof
 
 
+def _gateway_private_source(db, subject, endpoint, message_key, role, source_message_id):
+    # Native projection v2 keeps a platform receipt in the key. On a reply
+    # that id belongs to the Bot, so only use the authenticated original id.
+    from .conversations import cursor
+
+    source = source_message_id
+    if role == "user":
+        match = re.fullmatch(r"telegram:v2:[a-f0-9]{64}:user:([1-9][0-9]*)", message_key)
+        if match:
+            source = match[1]
+    receipt = None
+    if source:
+        request = "oc:tg:" + endpoint["endpoint_key"].removeprefix("telegram:") + ":" + str(source)
+        receipt = db.execute("""SELECT mode FROM conversation_intakes
+            WHERE request_key=? AND subject=? AND endpoint=?""", (request, subject, endpoint["endpoint_id"])).fetchone()
+    if receipt:
+        return receipt["mode"] == "legacy"
+    return not cursor(db, subject, endpoint["endpoint_id"])["active"]
+
+
 def append(service, *, subject, host, instance, token, endpoint_key, sender, account, conversation,
            route, message_key, role, text, task_id, receipt_only=False, pairing_protocol=None,
            source_message_id=None, received_at=None, pairing_ref=None):
@@ -82,7 +103,17 @@ def append(service, *, subject, host, instance, token, endpoint_key, sender, acc
             raise PermissionError("Current private history protocol required")
         endpoint, proof = _source(db, subject, host, instance, token, endpoint_key, sender, account, conversation, route)
         endpoint_id = endpoint["endpoint_id"]
+        if (not previous and host == "openclaw"
+                and not _gateway_private_source(db, subject, endpoint, message_key, role, source_message_id)):
+            raise PermissionError("Shared intake cannot be projected into private history")
         if not previous and host in {'nanobot', 'pi'}:
+            if db.execute("SELECT 1 FROM conversation_excluded_history WHERE subject=? AND message_key=?",
+                          (subject,message_key)).fetchone():
+                raise PermissionError("Shared turns cannot be projected into private history")
+            if source_message_id is not None and db.execute(
+                    "SELECT 1 FROM conversation_intakes WHERE request_key=? AND mode!='legacy'",
+                    (f"tg:{account}:{sender}:{source_message_id}",)).fetchone():
+                raise PermissionError("Shared intake cannot be projected into private history")
             from agentbridge.workspace.telegram_pair_migration import reception_boundary
             boundary = reception_boundary(db, subject, instance, account, sender, token)
             if boundary['generationScoped']:

@@ -56,7 +56,7 @@ class PiRuntime:
         self.ready = False
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
-                     trace=None, message="", images=(), system=None):
+                     trace=None, message="", images=(), system=None, conversation_check=None):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -64,6 +64,10 @@ class PiRuntime:
                "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
         payload = {"runId": run, "mode": mode, "model": self.model, "system": system, "message": message,
                    "history": history, "images": images, "tools": list(central.definitions.values()) if central else []}
+        if conversation_check is not None:
+            if mode != "chat" or central is not None or images or not system:
+                raise ValueError("Invalid shared text request")
+            payload["shared"] = True
         if central and central.skill and central.skill.turn_material:
             # The in-memory model gets this turn's data only. Public history retains the original question.
             from nanobot_agentbridge.skill_turn import with_material
@@ -84,6 +88,7 @@ class PiRuntime:
                     trace("model")
                 await write(payload)
                 final, total, tool_ids = None, 0, set()
+                attempts = 0
                 async for line in proc.stdout:
                     event = json.loads(line)
                     if event.get("runId") != run or final is not None:
@@ -91,6 +96,12 @@ class PiRuntime:
                     kind = event.get("kind")
                     if kind == "ready" and mode == "ready":
                         final = event
+                    elif kind == "conversation_check" and conversation_check is not None:
+                        attempts += 1
+                        if event.get("attempt") != attempts:
+                            raise RuntimeError("Invalid Pi conversation attempt")
+                        await conversation_check()
+                        await write({"runId": run, "kind": "conversation_allowed", "attempt": attempts})
                     elif kind == "final" and mode != "ready" and isinstance(event.get("text"), str) and len(event["text"]) <= 200_000:
                         last_stage = "answer_generated"
                         if trace is not None:
@@ -109,7 +120,7 @@ class PiRuntime:
                         total += len(event["text"])
                         if total > 200_000:
                             raise RuntimeError("Pi output limit reached")
-                        if (not central or not central.governed_result and not (central.repair and central.repair.source)
+                        if conversation_check is None and (not central or not central.governed_result and not (central.repair and central.repair.source)
                                 and not (central.skill and (central.skill.work_log_profile or central.skill.exclusive_id))):
                             emit("delta", event["text"])
                     elif kind == "tool" and mode == "chat" and central:

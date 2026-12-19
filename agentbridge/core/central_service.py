@@ -2611,6 +2611,8 @@ class CentralCapabilityService:
                 raise TaskIntegrityError("planning repair task is bound to a different source")
             if planning_report_plan_id and task.get("summary", {}).get("piReportPlan") != planning_report_plan_id:
                 raise TaskIntegrityError("Pi report task is bound to a different plan")
+            if task_reused:
+                self.tasks.require_private_coordinator(user_subject, task["task_id"], connection=connection)
             if host_instance_id and host_version:
                 coordinator_lease = self.host_contract.acquire_coordinator_lease(
                     task_id=task["task_id"],
@@ -2863,6 +2865,7 @@ class CentralCapabilityService:
         expected_version: int | None = None,
     ) -> dict:
         self._check_lease_task(user_subject, task_id, registration)
+        self.tasks.require_private_coordinator(user_subject, task_id)
         return self.host_contract.acquire_coordinator_lease(
             task_id=task_id,
             user_subject=user_subject,
@@ -2898,6 +2901,7 @@ class CentralCapabilityService:
         expected_version: int | None = None,
     ) -> dict:
         self._check_lease_task(user_subject, task_id, registration)
+        self.tasks.require_private_coordinator(user_subject, task_id)
         return self.host_contract.release_coordinator_lease(
             task_id=task_id,
             user_subject=user_subject,
@@ -3387,7 +3391,8 @@ class CentralCapabilityService:
             tasks = []
             if scope:
                 candidates = ([self.tasks.get_task(history_task_id, user_subject=user_subject)] if history_task_id else
-                              self.tasks.list_tasks(user_subject=user_subject, endpoint_id=endpoint["endpoint_id"], terminal_only=True, limit=limit))
+                              self.tasks.list_tasks(user_subject=user_subject, endpoint_id=endpoint["endpoint_id"],
+                                                    terminal_only=True, private_only=True, limit=limit))
                 for task in candidates:
                     if historical_task_matches(task, endpoint, scope):
                         try:
@@ -3401,6 +3406,7 @@ class CentralCapabilityService:
             user_subject=user_subject,
             endpoint_id=endpoint["endpoint_id"],
             active_only=active_only,
+            private_only=True,
             limit=limit,
         )
         return {
@@ -3668,6 +3674,9 @@ class CentralCapabilityService:
                 else "single_candidate"
             )
 
+        # A private continuation changes the active route and can start a host
+        # worker. Explicit task snapshots remain available through their own API.
+        self.tasks.require_private_coordinator(user_subject, selected_task_id)
         task = self._refresh_host_task_for_continuation(
             user_subject=user_subject,
             task_id=selected_task_id,

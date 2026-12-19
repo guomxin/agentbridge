@@ -22,6 +22,44 @@ function result(version, status, interactions) {
 const findClass = (root, name) => descendants(root).find(node => node.className.split(" ").includes(name));
 const links = root => descendants(root).filter(node => node.tag === "a" && !node.hidden);
 
+test("shared detail keeps its private field link and offers continuation only for its own active task", async () => {
+  const calls = [];
+  const f = fixture({continueTask:task => calls.push(task.task_id)});
+  const r = result(1, "waiting_user", [interaction("field")]);
+  const task = {taskId:"task", code:"12345678", status:"waiting_user", kind:"fill"};
+  const actions = () => descendants(f.detail).filter(n => n.tag === "button" && !n.hidden && n.textContent === "继续原任务");
+  f.state.conversation = {activeId:"a", messages:[{role:"assistant", task}]};
+  f.renderTaskDetail(r);
+  assert.equal(links(f.detail).length, 1);
+  const [resume] = actions();
+  await resume.events.click();
+  assert.deepEqual(calls, ["task"]);
+  f.state.conversation.messages = [];
+  await resume.events.click();
+  assert.deepEqual(calls, ["task"]);
+  f.renderTaskDetail(r);
+  assert.equal(actions().length, 0);
+  f.state.conversation.messages = [{role:"assistant", task}];
+  f.renderTaskDetail(result(2, "outcome_unknown", []));
+  assert.equal(actions().length, 0);
+  assert.equal(links(f.detail).length, 0);
+});
+
+test("the shared pending list keeps target selection in the same conversation", () => {
+  const f = fixture({prepareTargets:assert.fail});
+  const r = result(1, "succeeded", []);
+  const task = {taskId:"task", code:"12345678", status:"succeeded", kind:"query"};
+  r.actionableResults = [{sourceTaskId:"task", operationId:"operation", coverage:"complete",
+    targets:[{targetKey:"target", title:"仅供合成测试", enabled:true}]}];
+  f.state.conversation = {activeId:"a", messages:[{role:"assistant", task}]};
+  f.renderTaskDetail(r);
+  assert.match(f.detail.textContent, /回到共享会话/);
+  assert.equal(findClass(f.detail, "actionable-result-row"), undefined);
+  f.state.conversation = null;
+  f.renderTaskDetail(r);
+  assert.ok(findClass(f.detail, "actionable-result-row"));
+});
+
 test('an old task keeps its creation position after a newer event first seeds its metadata',()=>{
   const positions=[],f=fixture({setTimelineNode:(node,value)=>positions.push(value)});
   f.state.taskCardMeta.set('task:summary',{createdAt:'2026-11-05T09:00:00Z',sequence:500});

@@ -1,3 +1,4 @@
+import { canContinueSharedTask, linkedTask } from "./workspace_conversations.mjs";
 import { completedInteractionPresentation, taskCardStatusForInteraction,
   taskCardStatusMessage, displayTaskTitle, skillProfileLabel, taskPlanProgress,
   taskPlanFailurePresentation, interactionLabel, interactionActionLabel,
@@ -644,7 +645,15 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
           queryAction.disabled = !view.readOnlyQuery;
         }
       });
-      actions.append(resume, resumeLink, queryAction);
+      const sharedResume = element("button", "secondary");
+      sharedResume.type = "button";
+      text(sharedResume, "继续原任务");
+      sharedResume.addEventListener("click", () => {
+        if (!sharedResume.hidden && canContinueSharedTask(state.conversation, view.task)) {
+          return continueTask(view.task, sharedResume);
+        }
+      });
+      actions.append(resume, resumeLink, sharedResume, queryAction);
       heading.append(back, copy, actions);
       const facts = {root:element("dl", "detail-grid"), rows:new Map()};
       const outcomeNotice = element("p", "application-card-copy");
@@ -663,7 +672,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       const feedback = createFeedbackView(task.task_id);
       const timeline = {root:element("div", "timeline"), rows:new Map()};
       detail.append(heading, facts.root, outcomeNotice, wait, plan, active.root, batch.root, history.root, executionHistory.root, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback.root, timeline.root);
-      view = {taskId:task.task_id, heading, title, status, retryLogin, resume, resumeLink, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
+      view = {taskId:task.task_id, heading, title, status, retryLogin, resume, resumeLink, sharedResume, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
       detailViews.set(detail, view);
       detail.dataset.taskId = task.task_id;
     }
@@ -687,15 +696,23 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       (task.status === 'succeeded' && historicalQuery(result) ? '历史查询' : task.status === 'succeeded' && result.actionableResults?.some(group => group.coverage === 'partial') ? '未取全' : statusLabel(execution?.running ? "running" : task.status)));
     view.readOnlyQuery = execution?.readOnlyQuery === true;
     view.resume.hidden = primaryAction.kind === "form";
+    view.sharedResume.hidden = !continueTask || !canContinueSharedTask(state.conversation, task);
     text(view.resume, primaryAction.label);
     view.resume.disabled = primaryAction.kind === "unavailable" || primaryAction.kind === "probe" && typeof probeRecovery !== "function";
     view.resumeLink.hidden = primaryAction.kind !== "form";
     text(view.resumeLink, primaryAction.kind === "form" ? primaryAction.label : "");
     if (primaryAction.kind === "form") view.resumeLink.href = primaryAction.url;
     else view.resumeLink.removeAttribute("href");
-    view.queryAction.hidden = !view.readOnlyQuery || Boolean(recovered?.completed);
+    // A shared pending list has its own selection code. The private selection
+    // endpoint would create a different task outside this conversation.
+    const sharedQuery = linkedTask(state.conversation, task.task_id)?.kind === "query";
+    view.queryAction.hidden = sharedQuery || !view.readOnlyQuery || Boolean(recovered?.completed);
     view.queryAction.disabled = Boolean(view.queryPending) || !view.readOnlyQuery || typeof refreshQuery !== "function";
     if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary));
+    if (sharedQuery && task.status === "succeeded" && !historicalQuery(result) &&
+        result.actionableResults?.some(group => group.coverage === "complete" && group.targets.length)) {
+      text(view.outcomeNotice, queryResultCopy(result) + "请回到共享会话，按原清单中的编号选择待办。");
+    }
     if (historyQuery) {
       text(view.title, historyQuery.title); text(view.status, historyQuery.label); text(view.outcomeNotice, historyQuery.message);
       view.queryAction.hidden = true;
@@ -720,7 +737,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     renderExecutionHistory(view.executionHistory, result);
     updateArtifacts(view, result, false);
     updateFeedback(view.feedback, result);
-    actionable.render(view.query, historyQuery ? [] : result.actionableResults);
+    actionable.render(view.query, historyQuery || sharedQuery ? [] : result.actionableResults);
     if (historyQuery) view.query.hidden = true;
     oaHistory.render(view.oaHistoryPanel, result, presentation => {
       if (!presentation) return;

@@ -30,7 +30,17 @@ def normalize_choice(value):
 def verify_choice(service, subject, choice):
     if choice.get("disabled"):
         return
-    catalog = skill_catalog(service, subject)
+    _verify_catalog(skill_catalog(service, subject), choice)
+
+
+def verify_shared_choice(service, subject, choice):
+    if choice.get("disabled"):
+        return
+    from agentbridge.core.conversation_skills import shared_catalog
+    _verify_catalog(shared_catalog(service,subject), choice)
+
+
+def _verify_catalog(catalog, choice):
     item = next((row for row in catalog["items"] if row["id"] == choice["skill_id"]), None)
     if not item or not item["assigned"] or item["status"] == "disabled" or item["version"] != choice["version"]:
         raise ValueError("所选助手已变更或不可用，请刷新目录重新选择。")

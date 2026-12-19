@@ -19,6 +19,7 @@ def transport(tls):
 PHASES = {
     "agentbridge_host_register": "registration",
     "agentbridge_host_identity_profile": "identity",
+    "agentbridge_host_conversation": "conversation",
     "agentbridge_host_telegram_endpoint": "telegram_endpoint",
     "agentbridge_host_task_ensure": "task",
     "agentbridge_host_coordinator_lease_acquire": "lease",

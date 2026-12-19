@@ -1,5 +1,6 @@
 """Exercise the loopback central server, enrollment, worker launcher and cleanup offline."""
 from argparse import Namespace
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import os
@@ -130,6 +131,65 @@ def test_mcp_business_tool_is_detected_even_if_denied_before_invoke(runtime):
             assert call("oa_workflow_pending_list")["isError"]
         assert app.service.denied_business_attempts == [{"tool": "oa_workflow_pending_list"}]
     assert not list(runtime[0].iterdir())
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_private_conversation_probe_only_matches_original_accepted_echo(runtime, invalid):
+    outcome = pytest.raises(RuntimeError, match="business operation") if invalid else nullcontext()
+    with outcome, release.workspace(*runtime) as (app, accounts, _):
+        root = Path(os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"]).parent
+        host = json.loads((root / "current/host.json").read_text())
+        vectors = json.loads((release.ROOT / "schemas/agent-host/v1/test-vectors.json").read_text())
+        profile = vectors["profiles"][0]["value"]
+        version = runtime[1]["adapterVersion"]
+        profile.update(hostInstanceId=release.INSTANCE, implementation={"name": "nanobot", "version": version})
+        meta = {"io.agentbridge/host-context": {"version": "1", "agentHost": "nanobot",
+                "hostInstanceId": release.INSTANCE, "hostVersion": version}, "io.agentbridge/conversation-version": 1}
+        name = "agentbridge_host_conversation"
+        with httpx.Client(trust_env=False, headers={"Accept": "application/json, text/event-stream"}) as client:
+            def call(tool, arguments, binding, metadata=meta):
+                response = client.post(host["mcpUrl"], headers={
+                    "Authorization": "Bearer " + Path(binding["tokenFile"]).read_text()},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": arguments, "_meta": metadata}})
+                response.raise_for_status()
+                return response.json()["result"]
+
+            def rejected(request, binding, metadata=meta):
+                denied = app.service.denied_business_attempts
+                before = len(denied)
+                assert call(name, request, binding, metadata)["isError"]
+                assert denied[before:] == [{"tool": name}]
+
+            for i, (account, binding) in enumerate(zip(accounts, host["bindings"], strict=True)):
+                registration = {**meta, "io.agentbridge/host-profile": profile}
+                registered = call("agentbridge_host_register", {}, binding, registration)
+                assert registered["structuredContent"]["acceptedLevel"] == "L3"
+                data = {"endpointKey": binding["endpoint_key"], "requestKey": f"web-{i}", "runId": f"run-{i}",
+                        "message": release._PROMPT + "AB-" + str(i) * 32, "hasExtras": False, "skillProtocol": 1}
+                request = {"action": "open", "data": data}
+                app.store.accept_chat_request(account_id=account["account_id"], user_subject=account["user_subject"],
+                    message=data["message"], idempotency_key=data["requestKey"], attachments=[], tasks=app.service.tasks,
+                    attachment_store=app.service.timeline_attachments, media_base_url=app.service.trusted_card_base_url)
+                dispatch = app.store.claim_next_host_dispatch(account_id=account["account_id"], claim_owner="test")
+                claim = {"dispatch_id": dispatch["dispatch_id"], "claim_token": dispatch["claim_token"]}
+                app.store.record_host_dispatch_attempt(**claim)
+                if invalid:
+                    rejected(request, binding)
+                app.store.mark_host_dispatch_accepted(**claim, run_id=data["runId"])
+                if invalid:
+                    for change in ({"endpointKey": "telegram:1:1"}, {"requestKey": "shared:x"}, {"runId": "other"},
+                                   {"message": release._PROMPT + "AB-" + "a" * 32}, {"hasExtras": True},
+                                   {"skillProtocol": True}, {"unexpected": 1}):
+                        rejected(dict(request, data={**data, **change}), binding)
+                    rejected(dict(request, action="check"), binding)
+                    rejected(request, host["bindings"][1-i])
+                    rejected(request, binding, {**meta, "io.agentbridge/conversation-version": True})
+                    context = dict(meta["io.agentbridge/host-context"], hostInstanceId="other")
+                    rejected(request, binding, {**meta, "io.agentbridge/host-context": context})
+                assert call(name, request, binding)["structuredContent"] == {"mode": "legacy"}
+                if invalid:
+                    rejected(request, binding)
 
 
 def test_mismatched_worker_exits_before_observation(runtime, monkeypatch):

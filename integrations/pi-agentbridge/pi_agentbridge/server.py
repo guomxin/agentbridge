@@ -189,7 +189,8 @@ class Host:
             for key in self.verified_bindings:
                 self.commands.recover_queries(self.bindings[key])
 
-    async def execute(self, record, run, history, emit, message, images, *, today=None, trial=None, request_key=None, documents=""):
+    async def execute(self, record, run, history, emit, message, images, *, today=None, trial=None,
+                      request_key=None, documents="", require_shared=False):
         if today is None:
             today = log_count.beijing_day()
         recorder = getattr(getattr(self, "ledger", None), "record_step", None)
@@ -206,6 +207,27 @@ class Host:
                     fresh = await self.telegram.current(central.session, central.meta)
                     return fresh is not None and binding_key(fresh) == binding_key(record)
                 central.binding_check = original_pair
+            version = getattr(central, "conversation_version", None)
+            if version is not None or require_shared or (request_key or "").startswith("shared:"):
+                from nanobot_agentbridge.shared_conversation import shared_turn
+
+                async def generate(system, shared_history, check):
+                    event = await self.invoke_model(
+                        "chat", run=run, subject=record["user_subject"], history=shared_history,
+                        message=message, system=system, trace=trace, conversation_check=check,
+                    )
+                    self.ledger.record_usage(run, event.get("usage"))
+                    return event["text"]
+
+                answer = await shared_turn(
+                    central.session, central.meta, level=central.level, version=version,
+                    endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
+                    extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
+                )
+                if answer is not None:
+                    self.ledger.exclude_from_history(run)
+                    emit("delta", answer)
+                    return answer
             if trial is not None:
                 if central.level != "L3":
                     raise PermissionError("Private draft trial not available")
@@ -409,7 +431,7 @@ class Host:
             if self.level in {"L2", "L3"}:
                 caps.append("credential_card")
             if self.level == "L3" and self.coordinator:
-                caps.extend(("skills", "skill_trial"))
+                caps.extend(("skills", "skill_trial", "shared_text_v1"))
             if self.runtime.images:
                 caps.append("attachments")
             return {"available": available, "sdkVersion": SDK_VERSION,
@@ -476,6 +498,9 @@ class Host:
         request_key = text_field(body.get("requestKey"), 512)
         binding = json.dumps(key, ensure_ascii=False)
         if action == "accept":
+            require_shared = body.get("requireShared", False)
+            if type(require_shared) is not bool:
+                raise HTTPException(400)
             record_admit = getattr(self.ledger, "record_admission_failure", None)
             if key[2].startswith("telegram:"):
                 from aiohttp import web
@@ -531,11 +556,14 @@ class Host:
                 raise HTTPException(400)
             digest_parts = [message, ids] if trial is None else [message, ids, trial]
             digest = hashlib.sha256(json.dumps(digest_parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            if require_shared:
+                digest = "shared:" + digest
             # A previous run on this binding may keep the new turn queued past midnight.
             today = log_count.beijing_day()
             row = self.ledger.accept(key[0], binding, request_key, digest, message,
                     lambda run, history, emit: self.execute(record, run, history, emit, message, images,
-                                                          today=today, trial=trial, request_key=request_key, documents=documents))
+                                                          today=today, trial=trial, request_key=request_key,
+                                                          documents=documents, require_shared=require_shared))
             return {"runId": row["id"], "state": row["state"]}
         row = self.ledger.lookup(binding, request_key)
         waiting = self.cards.waiting(row["id"]) if row and row["state"] == "accepted" else None

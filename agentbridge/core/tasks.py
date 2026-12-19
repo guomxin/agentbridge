@@ -3,6 +3,7 @@ from agentbridge.core import (telegram_media_receipts, telegram_notification_del
                               workspace_query_delivery, workspace_text_delivery, workspace_media_delivery)
 from agentbridge.core.chat_mirror import private_bot_digest_kind, private_bot_chat_kind
 from agentbridge.core.store_transactions import store_transaction
+from agentbridge.core.conversation_task_scope import managed, private_tasks
 from agentbridge.core.endpoint_instances import PRIVATE_BOT_HOSTS, endpoint_instances, instance_key
 from agentbridge.core.commit_notifications import (
     track_transaction, mark_transaction_change, transaction_committed, transaction_closed,
@@ -3397,6 +3398,12 @@ class TaskHubStore:
             "last_observed_at": row["last_observed_at"],
         }
 
+    def require_private_coordinator(self, user_subject: str, task_id: str, *, connection=None):
+        """A host lease does not delegate shared tasks to background host workers."""
+        with self._connect() if connection is None else nullcontext(connection) as db:
+            if managed(db, user_subject, task_id):
+                raise PermissionError("Shared tasks must be continued through their central conversation")
+
     def recovery_candidates(
         self,
         *,
@@ -3411,11 +3418,12 @@ class TaskHubStore:
             if endpoint["user_subject"] != user_subject:
                 raise TaskNotFound("client endpoint not found")
             rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM agent_tasks
                 WHERE user_subject = ? AND origin_endpoint_id = ?
                   AND current_interaction_id IS NOT NULL
                   AND status IN ('active', 'waiting_user', 'running')
+                  {private_tasks(connection, "agent_tasks")}
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -3439,6 +3447,7 @@ class TaskHubStore:
         task_scope=None,
         active_only: bool = False,
         terminal_only: bool = False,
+        private_only: bool = False,
         before_updated_at: str | None = None,
         before_task_id: str | None = None,
         limit: int = 100,
@@ -3515,12 +3524,14 @@ class TaskHubStore:
         if before_updated_at is not None:
             query += " AND (updated_at < ? OR (updated_at = ? AND task_id < ?))"
             parameters.extend((before_updated_at, before_updated_at, before_task_id))
-        query += " ORDER BY updated_at DESC, task_id DESC LIMIT ?"
         parameters.append(limit)
         if connection is not None and not connection.in_transaction:
             raise ValueError("an explicit task connection requires an active transaction")
         with self._connect() if connection is None else nullcontext(connection) as connection:
             self._expire_orphan_task_shells(connection)
+            if private_only:
+                query += private_tasks(connection, "agent_tasks")
+            query += " ORDER BY updated_at DESC, task_id DESC LIMIT ?"
             rows = connection.execute(query, parameters).fetchall()
         return [_task_from_row(row) for row in rows]
 
@@ -3581,7 +3592,6 @@ class TaskHubStore:
             placeholders = ", ".join("?" for _ in source_types)
             query += f" AND LOWER(origin.client_type) IN ({placeholders})"
             parameters.extend(source_types)
-        query += " ORDER BY task.updated_at DESC, task.created_at DESC LIMIT ?"
         parameters.append(limit)
 
         with self._connect() as connection:
@@ -3593,6 +3603,8 @@ class TaskHubStore:
                 or endpoint["state"] != "active"
             ):
                 raise TaskNotFound("client endpoint not found")
+            query += private_tasks(connection, "task")
+            query += " ORDER BY task.updated_at DESC, task.created_at DESC LIMIT ?"
             rows = connection.execute(query, parameters).fetchall()
             candidates = []
             for row in rows:
@@ -4971,6 +4983,8 @@ class TaskHubStore:
         user_subject: str,
         created_at: str,
     ) -> None:
+        if managed(connection, user_subject, task_id):
+            return
         task_row = connection.execute(
             "SELECT origin_endpoint_id, agent_host FROM agent_tasks WHERE task_id = ? AND user_subject = ?",
             (task_id, user_subject),
@@ -5105,6 +5119,11 @@ class TaskHubStore:
                 created_at,
             ),
         )
+        # Shared tasks have their own authenticated replies and original-task
+        # detail. Do not republish interaction events into a private conversation.
+        if managed(connection, user_subject, task_id):
+            mark_transaction_change(connection, user_subject=user_subject)
+            return event_id
         connection.execute(
             """
             INSERT OR IGNORE INTO user_timeline (

@@ -231,7 +231,8 @@ class OpenClawGatewayClient:
                                     str(item.get("runId") or "").strip()
                                     or None
                                 )
-                            if item.get("type") == "chat" and item.get("state") == "final":
+                            if (item.get("type") == "chat" and item.get("state") == "final"
+                                    and not normalized["idempotencyKey"].startswith("shared:")):
                                 # Stream snapshots may include abandoned generation prefixes.
                                 # Only the same accepted run's persisted final answer is authoritative.
                                 if not run_id or item.get("runId") != run_id:
@@ -268,6 +269,7 @@ class OpenClawGatewayClient:
                         if (
                             accepted
                             and run_id
+                            and not normalized["idempotencyKey"].startswith("shared:")
                             and exc.code in _POST_ACCEPT_RECONCILE_CODES
                         ):
                             recovered, observed_tool_activity = (

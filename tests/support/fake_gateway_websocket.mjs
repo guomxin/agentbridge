@@ -115,7 +115,7 @@ class FakeWebSocket {
       return;
     }
     if (request.method === "agentbridge.workspace.bind") {
-      this.respond(request, { ok: true, ...(scenario === "trial_bound" ? {trialBound:true} : {}) });
+      this.respond(request, { ok: true, ...(scenario === "final_shared" ? {conversationBound:true} : {}), ...(scenario === "trial_bound" ? {trialBound:true} : {}) });
       return;
     }
     if (request.method === "chat.send") {

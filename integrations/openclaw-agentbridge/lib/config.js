@@ -32,6 +32,8 @@ export function resolvePluginConfig(raw) {
   }
 
   return Object.freeze({
+    ...(source.conversationRuntimeModel ? {conversationRuntimeModel:boundedString(source.conversationRuntimeModel, "", 256)} : {}),
+    ...(source.conversationModel ? {conversationModel:boundedString(source.conversationModel, "", 256)} : {}),
     allowedCardOrigins: Object.freeze(allowedCardOrigins),
     mcpServerName: boundedString(source.mcpServerName, DEFAULTS.mcpServerName, 100),
     mcpUrl,

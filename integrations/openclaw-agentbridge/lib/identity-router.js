@@ -198,7 +198,7 @@ export class AgentBridgeIdentityRouter {
         { agent_host: "openclaw" },
         {
           signal,
-          meta: hostContextMeta(),
+          meta: this.conversationMeta?.(binding) || hostContextMeta(),
         },
       );
       const allowedToolNames = Array.isArray(

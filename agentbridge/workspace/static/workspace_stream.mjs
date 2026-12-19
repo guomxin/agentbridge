@@ -19,6 +19,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
     };
     registerActiveStream(activeStream, idempotencyKey);
     let runId = idempotencyKey;
+    const shared = Boolean(hostSelection?.conversation?.id);
     let hadToolActivity = false;
     let terminalFailure = null;
     let streamFailure = null;
@@ -68,6 +69,9 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         for (const block of blocks) {
           const event = parseSseBlock(block);
           if (!event) continue;
+          // Shared dispatches use a server-side key while queued. Keep the
+          // existing local bubble until accepted hands it over to the host run.
+          if (shared && (event.name === "progress" || event.name === "chat")) event.data.runId = runId;
           if (event.name === "accepted" && event.data.runId) {
             markWorkspaceTiming("accepted", {requestId:idempotencyKey, runId:event.data.runId});
             const previousRunId = runId;
@@ -142,7 +146,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
           safeToRetry,
           terminalFailure.state,
         );
-        renderRunFailure(runId, text, safeToRetry, message, attachments, activeStream.requestSkillTrial,
+        if (!shared) renderRunFailure(runId, text, safeToRetry, message, attachments, activeStream.requestSkillTrial,
           terminalFailure.skillTrial, onAccepted, onCanceled, terminalFailure.waitingTaskId, activeStream.requestSkillChoice);
         const error = new Error(text);
         error.code =
@@ -150,7 +154,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
             ? "AGENT_RUN_ABORTED"
             : "AGENT_RUN_FAILED";
         error.runId = runId;
-        error.rendered = true;
+        error.rendered = !shared;
         throw error;
       }
       if (!activeStream.terminal && !activeStream.timelineCompleted) {
@@ -168,6 +172,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         return;
       }
       if (!scope.current()) throw cancellationError();
+      if (shared) error.runId = runId;
       throw error;
     } finally {
       await closeReader();

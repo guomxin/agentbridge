@@ -1,0 +1,637 @@
+"""Shared OA pending lists and exact, human-selected preparation commands.
+
+The list is a read, outside the write skill's manifest. A list code only names
+an answered turn. Authority and targets always come from the original central
+operation, never from the text of a message or the requesting host.
+"""
+
+import re
+import secrets
+import unicodedata
+from datetime import timedelta
+from hashlib import sha256
+
+from . import actionable_results as actions
+from .business_skills import SkillRejected, validate_skill_bundle
+from .chat_mirror import public_mirror_text
+from .endpoint_instances import endpoint_instances, instance_key
+from .pending_query_intent import is_current_own_pending_query
+from .quick_queries import CAPABILITY
+from .store_transactions import store_transaction
+
+
+class PendingError(ValueError):
+    """A fixed, public explanation suitable for the direct reply."""
+
+
+_CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA 待办。"
+_EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
+_UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
+_NUM = r"(?:100|[1-9][0-9]?|[一二三四五六七八九十])"
+_PICK = re.compile(
+    rf"(?:请)?(?:帮我)?(?:办理|处理)(?:我的)?(?:OA)?(?:待办)?(?:清单(?P<code>[0-9a-f]{{8}}))?"
+    rf"第(?P<items>{_NUM}(?:[项条]?[、,和]第?{_NUM})*)[项条](?:OA)?(?:待办)?[。.!]?",
+    re.IGNORECASE,
+)
+
+
+def initialize(db):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS conversation_pending(
+            task TEXT PRIMARY KEY, turn TEXT UNIQUE NOT NULL, subject TEXT NOT NULL,
+            conversation TEXT NOT NULL, epoch INTEGER NOT NULL, authority TEXT NOT NULL,
+            profile TEXT NOT NULL, code TEXT, operation TEXT, source_hash TEXT, command TEXT,
+            UNIQUE(subject,conversation,epoch,code))
+    """)
+
+
+def erase(db, cid):
+    db.execute("DELETE FROM conversation_pending WHERE conversation=?", (cid,))
+
+
+def _selection(message):
+    if not isinstance(message, str) or len(message) > 1024:
+        return None
+    text = unicodedata.normalize("NFKC", message).strip()
+    if re.search(r"[0-9][ \t]+[0-9]", text):
+        return None
+    text = text.replace(" ", "").replace("\t", "")
+    match = _PICK.fullmatch(text)
+    if not match:
+        return None
+    numbers = [
+        int(n) if n.isascii() else "〇一二三四五六七八九十".index(n) for n in re.findall(_NUM, match["items"])
+    ]
+    return (match["code"] or "").lower(), numbers
+
+
+def intent(message):
+    if is_current_own_pending_query(message):
+        return "query"
+    if selected := _selection(message):
+        return "single" if len(selected[1]) == 1 else "batch"
+    return None
+
+
+def _authority(service, db, subject):
+    service.user_grants.require_capability(subject, CAPABILITY)
+    session = actions._oa_session(db, subject)
+    identity = actions._oa_identity(session)
+    if not identity or session.get("state") != "active":
+        raise PendingError("请先在工作台核实本人的 OA 登录，再查询待办。")
+    grant = service.user_grants.get(subject)
+    if not grant:
+        raise PendingError(_UNAVAILABLE)
+    return actions._hash([identity, grant["revision"]])
+
+
+def _rows(db, source, *, fresh):
+    _, pending = actions._source(db, source["subject"], source["task"], source["operation"], fresh=fresh)
+    if actions._hash(pending) != source["source_hash"]:
+        raise PendingError(_CHANGED)
+    return pending["items"]
+
+
+def permitted(service, db, subject, task_id):
+    """A read may stay visible after selection expiry, but never after an authority change."""
+    try:
+        source = db.execute(
+            "SELECT * FROM conversation_pending WHERE subject=? AND task=?", (subject, task_id)
+        ).fetchone()
+        if not source or source["authority"] != _authority(service, db, subject):
+            return False
+        if source["profile"] == "query":
+            if not source["operation"]:
+                return actions._owned_task(db, subject, task_id)["status"] != "succeeded"
+            _rows(db, source, fresh=False)
+        else:
+            _, command = actions._load_command(db, subject, task_id, source["command"])
+            actions._require_grants(service, subject, command["selectedItems"])
+            actions._reviewed_current_skill(service, subject, source["profile"], db)
+            binding = actions._binding(service, subject, task_id, command, db)
+            return (
+                binding["profile"] == source["profile"]
+                and command["skillHash"] == actions.REVIEWED_SKILL_HASH
+            )
+        return True
+    except (ValueError, KeyError, TypeError, PermissionError):
+        return False
+
+
+def _workspace(db, subject, host, row):
+    eid = row["endpoint"]
+    scope = instance_key(host["agentHost"], host["hostInstanceId"])
+    if (
+        subject != row["subject"]
+        or (row["host"], row["instance"]) != scope
+        or endpoint_instances(db, subject).get(eid) != scope
+    ):
+        raise PendingError(_UNAVAILABLE)
+    if row["channel"] == "telegram":
+        endpoint = actions._telegram_endpoint(db, subject, eid)
+        extra = {"_telegram": True, "_binding_hash": endpoint["_binding_hash"], "_request_scope": eid}
+    else:
+        endpoint = db.execute(
+            "SELECT * FROM client_endpoints WHERE user_subject=? AND endpoint_id=? AND client_type='web' AND state='active'",
+            (subject, eid),
+        ).fetchone()
+        if not endpoint or row["channel"] != "web":
+            raise PendingError(_UNAVAILABLE)
+        extra = {"account_id": endpoint["account_id"]}
+    return dict(
+        extra,
+        endpoint_id=eid,
+        endpoint_key=endpoint["endpoint_key"],
+        openclaw_session_key=endpoint["conversation_ref"],
+        agent_host=host["agentHost"],
+        instance_id=host["hostInstanceId"],
+    )
+
+
+def _list(code, items):
+    lines = [f"OA 待办清单 {code}（共 {len(items)} 项）"]
+    visible = set()
+    # Keep Telegram and web numbering identical, even for unsupported rows.
+    size = 0
+    for number, item in enumerate(items, 1):
+        title = public_mirror_text(item.get("title"), maximum=500)
+        if (
+            not title
+            or not title.isprintable()
+            or re.search(r"[:：]//|[@<>\[\]`]|清单\s*[a-f0-9]{8}", title, re.IGNORECASE)
+        ):
+            title = "标题不可显示，暂不能选择"
+        else:
+            title = title[:59] + "…" if len(title) > 60 else title
+            visible.add(number)
+        line = f"第 {number} 项　{title}"
+        size += len(line.encode("utf-16-le")) // 2 + 1
+        if size > 2300:
+            visible.discard(number)
+            lines.append("其余事项未显示，不能按本清单选择。")
+            break
+        lines.append(line)
+    if visible:
+        first = min(visible)
+        lines.append(f"10 分钟内发送「办理清单 {code} 第 {first} 项待办」可准备核对，多个编号用顿号分隔。")
+    return "\n".join(lines), visible
+
+
+def _visible(source, items):
+    shown, visible = _list(source["code"], items)
+    answer = source["answer"] or ""
+    if (
+        not (answer == shown or answer.startswith(shown + "\n"))
+        or source["reply_hash"] != sha256(answer.encode()).hexdigest()
+    ):
+        raise PendingError(_CHANGED)
+    return visible
+
+
+def _targets(db, claim, authority):
+    code, numbers = _selection(claim.message)
+    row = claim.row
+    if len(numbers) != len(set(numbers)):
+        raise PendingError("待办编号重复，请只选择不同的事项。")
+    sources = db.execute(
+        """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
+           ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
+           LEFT JOIN conversation_decisions d ON d.turn=p.turn
+           WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+           AND t.ticket<? AND (?='' OR p.code=?) LIMIT 2""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code),
+    ).fetchall()
+    if not sources:
+        raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")
+    if len(sources) != 1:
+        raise PendingError("本会话有多份清单，请按原清单中的示例带上清单编号。")
+    source = sources[0]
+    if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
+        raise PendingError(_CHANGED)
+    items = _rows(db, source, fresh=True)
+    if set(numbers) - _visible(source, items):
+        raise PendingError("只能选择这份清单中已显示标题的待办编号。")
+    keys = [actions._target_key(source["operation"], items[n - 1]) for n in numbers]
+    body = {"operationId": source["operation"], "targetKeys": keys, "requestKey": row["id"]}
+    actions._body(body)
+    return source["task"], body
+
+
+def _queue(service, db, subject, workspace, claim, kind, authority, choice):
+    if choice is not None:
+        profile = choice.get("profile")
+        if (
+            choice.get("skill_id") != actions.SKILL_ID
+            or choice.get("source_id")
+            or profile
+            and kind != "query"
+            and profile != kind
+        ):
+            raise PendingError("本次待办请求与所选助手或模式不一致，请重新选择。")
+        current = service.skills.current(actions.SKILL_ID, db)
+        if (
+            current["content_hash"] != actions.REVIEWED_SKILL_HASH
+            or choice.get("version") != current["manifest"]["version"]
+        ):
+            raise PendingError("所选待办助手已变化，请重新选择。")
+        if profile:
+            service.skills._allowed(subject, actions.SKILL_ID, profile, db)
+    if kind == "query":
+        task, reused = service.tasks.ensure_task(
+            user_subject=subject,
+            agent_host=workspace["agent_host"],
+            host_task_key="conversation-pending:" + claim.row["id"],
+            origin_endpoint_id=workspace["endpoint_id"],
+            active_conversation_ref=workspace["openclaw_session_key"],
+            title="查询 OA 待办",
+            connection=db,
+        )
+        if reused:
+            raise PendingError(_CHANGED)
+        service.host_contract.acquire_coordinator_lease(
+            task_id=task["task_id"],
+            user_subject=subject,
+            host_instance_id=workspace["instance_id"],
+            agent_host=workspace["agent_host"],
+            connection=db,
+        )
+        return task["task_id"], None, None
+    source, body = _targets(db, claim, authority)
+    receipt = actions._queue_preparation(service, subject, source, body, workspace, db)
+    if receipt["status"] != "queued":
+        raise PendingError(_EXISTING)
+    task_id = receipt["taskId"]
+    _, command = actions._load_command(db, subject, task_id, receipt["commandKey"])
+    binding = actions._binding(service, subject, task_id, command, db)
+    snapshot = binding["snapshot"]
+    if (
+        binding["profile"] != kind
+        or command["sourceTaskId"] != source
+        or validate_skill_bundle(snapshot["manifest"], snapshot["resources"])["content_hash"]
+        != actions.REVIEWED_SKILL_HASH
+    ):
+        raise PendingError(_CHANGED)
+    return task_id, command, binding
+
+
+def _read(service, subject, host, claim, task_id, authority, code):
+    result = service.invoke(
+        user_subject=subject,
+        capability_name=CAPABILITY,
+        arguments={},
+        idempotency_key="conversation-pending:" + claim.row["id"],
+        task_id=task_id,
+        request_id=claim.row["id"],
+        host_type=host["agentHost"],
+        host_instance_id=host["hostInstanceId"],
+        host_run_id=claim.run,
+        origin_endpoint_id=claim.row["endpoint"],
+    )
+    if result["status"] != "succeeded":
+        if result["status"] == "requires_user_action":
+            return "请先恢复本人的 OA 登录，再重新查询待办。"
+        return "未取得完整待办清单，请检查登录状态后重新查询。"
+    service.finish_host_task(
+        user_subject=subject,
+        task_id=task_id,
+        outcome="succeeded",
+        reason="shared_oa_pending_query_completed",
+        causation_ref=claim.row["id"],
+    )
+    with store_transaction(service.tasks) as db:
+        if authority != _authority(service, db, subject):
+            raise PendingError(_CHANGED)
+        _, pending = actions._source(db, subject, task_id, result["operationId"])
+        if not db.execute(
+            "UPDATE conversation_pending SET operation=?,source_hash=? WHERE task=? AND subject=? AND code=?",
+            (result["operationId"], actions._hash(pending), task_id, subject, code),
+        ).rowcount:
+            raise PendingError(_CHANGED)
+    return _list(code, pending["items"])[0]
+
+
+def _skill(service, subject, host, binding, command):
+    snapshot = binding["snapshot"]
+    paths = command["loadedResources"]
+    service.skills.record_load(
+        subject,
+        actions.SKILL_ID,
+        binding["profile"],
+        "SKILL.md",
+        {
+            "status": "succeeded",
+            "version": binding["version"],
+            "binding_id": binding["binding_id"],
+            "loaded_resources": paths,
+        },
+        agent_host=host["agentHost"],
+        accepted_level="L3",
+    )
+    return {
+        "id": actions.SKILL_ID,
+        "name": snapshot["manifest"]["name"],
+        "version": binding["version"],
+        "profile": binding["profile"],
+        "source_id": None,
+        "content_hash": snapshot["content_hash"],
+        "resources": [
+            {"path": p, "sha256": sha256(snapshot["resources"][p].encode()).hexdigest()} for p in paths
+        ],
+    }
+
+
+def _prepare(service, subject, registration, task_id, command, workspace, lease_version, turn, run):
+    result = service.prepare_host_task(
+        user_subject=subject,
+        registration=registration,
+        task_id=task_id,
+        command_key=command["commandKey"],
+        session_key=workspace["openclaw_session_key"],
+        endpoint_key=workspace["endpoint_key"],
+        runtime_context={
+            "endpointId": workspace["endpoint_id"],
+            "coordinatorLeaseVersion": lease_version,
+            "hostRunId": run,
+            "requestId": turn,
+        },
+    )
+    if result["status"] not in {"succeeded", "requires_user_action"}:
+        raise PendingError("本次准备未完成，请查看原任务，未提交办理。")
+    return f"已为所选 {len(command['selectedItems'])} 项 OA 待办发起核对，尚未提交。"
+
+
+def start(service, subject, host, claim, *, still_active, attach, choice=None):
+    """Create and associate a fresh task atomically. Never authorize or commit."""
+    kind = intent(claim.message)
+    row = claim.row
+    if not kind or not still_active():
+        raise PendingError(_UNAVAILABLE)
+    try:
+        registration = service.require_host_registration(
+            user_subject=subject,
+            agent_host=host["agentHost"],
+            host_instance_id=host["hostInstanceId"],
+            host_version=host["hostVersion"],
+            minimum_level="L3",
+        )
+        code = secrets.token_hex(4) if kind == "query" else None
+        with store_transaction(service.tasks) as db:
+            workspace = _workspace(db, subject, registration, row)
+            authority = _authority(service, db, subject)
+            task_id, command, binding = _queue(
+                service, db, subject, workspace, claim, kind, authority, choice
+            )
+            db.execute(
+                """INSERT INTO conversation_pending(task,turn,subject,conversation,epoch,authority,profile,code,command)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    task_id,
+                    row["id"],
+                    subject,
+                    row["conversation"],
+                    row["epoch"],
+                    authority,
+                    kind,
+                    code,
+                    command["commandKey"] if command else None,
+                ),
+            )
+            lease = db.execute(
+                """SELECT version FROM agent_task_coordinator_leases WHERE task_id=? AND user_subject=?
+                   AND host_instance_id=? AND agent_host=? AND state='active'""",
+                (task_id, subject, workspace["instance_id"], workspace["agent_host"]),
+            ).fetchone()
+            if not lease:
+                raise PendingError(_UNAVAILABLE)
+            attach(db, task_id, kind)
+        if not still_active():
+            raise PendingError(_UNAVAILABLE)
+        with service.tasks._connect() as db:
+            db.execute("BEGIN")
+            if not permitted(service, db, subject, task_id) or workspace != _workspace(
+                db, subject, registration, row
+            ):
+                raise PendingError(_CHANGED)
+        if kind == "query":
+            service.validate_host_call_context(
+                user_subject=subject,
+                registration=registration,
+                task_id=task_id,
+                endpoint_id=row["endpoint"],
+                require_coordinator_lease=True,
+                expected_lease_version=lease["version"],
+            )
+            reply = _read(service, subject, registration, claim, task_id, authority, code)
+            skill = None
+        else:
+            skill = _skill(service, subject, registration, binding, command)
+            reply = _prepare(
+                service,
+                subject,
+                registration,
+                task_id,
+                command,
+                workspace,
+                lease["version"],
+                row["id"],
+                claim.run,
+            )
+        return {"taskId": task_id, "profile": kind, "reply": reply, "skill": skill}
+    except actions.ActionableResultError as exc:
+        if exc.code == "ACTION_TARGET_ALREADY_PREPARED":
+            raise PendingError(_EXISTING) from exc
+        if exc.code == "ACTION_SOURCE_EXPIRED":
+            raise PendingError("这份清单已超过 10 分钟，请重新查询。") from exc
+        raise PendingError("原待办清单不完整、已变化或暂不支持所选事项，请重新核对。") from exc
+    except (PermissionError, SkillRejected) as exc:
+        raise PendingError(_UNAVAILABLE) from exc
+
+
+def _untouched(db, task, command, turn):
+    """Absence of a current card alone cannot prove a prepare never started."""
+    if (
+        task["status"] != "active"
+        or task["current_operation_id"]
+        or task["current_interaction_id"]
+        or command["kind"] != actions.COMMAND_KIND
+        or command["state"] != "pending"
+        or "operationId" in command
+        or "error" in command
+    ):
+        return False
+    # Operation creation can precede task linkage. Check both the original
+    # request and its unique idempotency key in the same snapshot as the links.
+    return not db.execute(
+        """SELECT 1 WHERE EXISTS (SELECT 1 FROM operations
+                  WHERE user_subject=:subject AND (request_id=:turn OR idempotency_key=:key))
+           OR EXISTS (SELECT 1 FROM task_operations WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM task_interactions WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM task_artifacts WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM task_batches WHERE parent_task_id=:task)
+           OR EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=:task)
+           OR EXISTS (SELECT 1 FROM business_drafts WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM business_draft_decisions WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM conversation_resumptions WHERE task_id=:task)
+           OR EXISTS (SELECT 1 FROM task_events WHERE task_id=:task
+                      AND event_type NOT IN ('task.created','task.prepare.requested'))""",
+        {
+            "subject": task["user_subject"],
+            "task": task["task_id"],
+            "turn": turn,
+            "key": f"workspace-prepare:{task['task_id']}:{command['commandKey']}",
+        },
+    ).fetchone()
+
+
+def _original_selection(service, db, row, command):
+    """Recover from the frozen server selection even when the interrupted prompt was erased."""
+    source = db.execute(
+        """SELECT p.*,t.answer,d.reply_hash FROM conversation_pending p
+           JOIN conversation_turns t ON t.id=p.turn AND t.subject=p.subject
+               AND t.conversation=p.conversation AND t.epoch=p.epoch
+           JOIN conversation_decisions d ON d.turn=t.id
+           WHERE p.task=? AND p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+               AND p.operation=? AND p.authority=? AND t.state='answered' AND t.ticket<?""",
+        (
+            command["sourceTaskId"],
+            row["subject"],
+            row["conversation"],
+            row["epoch"],
+            command["operationIdSource"],
+            row["authority"],
+            row["ticket"],
+        ),
+    ).fetchone()
+    if not source:
+        raise PendingError(_CHANGED)
+    operation, pending = actions._source(db, row["subject"], source["task"], source["operation"], fresh=False)
+    items = pending["items"]
+    visible = _visible(source, items)
+    keys = {
+        items[n - 1]["affair_id"]: actions._target_key(source["operation"], items[n - 1]) for n in visible
+    }
+    ids = command["affairIds"]
+    targets = [keys[aid] for aid in ids]
+    expected = {"sourceTaskId": source["task"], "operationId": source["operation"], "targetKeys": targets}
+    selected = actions._select(service, pending, ids)
+    if len(ids) == 1:
+        capability = selected[0]["display_summary"]["prepare_capability"]
+        arguments = {"affair_id": ids[0]}
+    else:
+        capability = actions.PENDING_BATCH_PREPARE_CAPABILITY
+        arguments = {"affair_ids": ids, "max_items": len(ids)}
+    if (
+        source["source_hash"] != actions._hash(pending)
+        or command["sourceHash"] != source["source_hash"]
+        or expected != command["requestIdentity"]
+        or row["kind"] != ("single" if len(ids) == 1 else "batch")
+        or len(set(ids)) != len(ids)
+        or selected != command["selectedItems"]
+        or command["capabilityName"] != capability
+        or command["arguments"] != arguments
+    ):
+        raise PendingError(_CHANGED)
+    finished = actions._date(operation["finished_at"])
+    if finished > actions._now() + timedelta(seconds=60):
+        raise PendingError(_CHANGED)
+    return finished + timedelta(seconds=actions.SOURCE_TTL_SECONDS) > actions._now()
+
+
+def _recovery_context(service, db, subject, task_id, registration, lease_version):
+    from . import conversation_tasks, conversations
+
+    row = db.execute(
+        """SELECT t.*,p.command,p.authority,b.binding,b.content_hash,b.kind,r.token_id FROM conversation_pending p
+           JOIN conversation_business_tasks b ON b.task_id=p.task AND b.subject=p.subject
+              AND b.conversation=p.conversation AND b.epoch=p.epoch AND b.kind=p.profile
+           JOIN conversations c ON c.id=b.conversation AND c.subject=b.subject AND c.epoch=b.epoch
+           JOIN conversation_turns t ON t.id=p.turn AND t.subject=p.subject AND t.conversation=b.conversation
+              AND t.epoch=b.epoch AND t.endpoint=b.endpoint AND t.host=b.host
+           JOIN conversation_task_turns link ON link.turn=t.id AND link.task_id=b.task_id
+           JOIN agent_task_coordinator_leases l ON l.task_id=b.task_id AND l.user_subject=b.subject
+              AND l.agent_host=b.host AND l.host_instance_id=b.instance AND l.version=b.lease_version
+           JOIN agent_host_registrations r ON r.user_subject=b.subject AND r.agent_host=b.host
+              AND r.host_instance_id=b.instance AND r.registration_id=?
+           WHERE p.task=? AND p.subject=? AND b.kind IN ('single','batch') AND b.instance=?
+              AND l.version=? AND l.state='active' AND julianday(l.expires_at)>julianday('now')""",
+        (registration["registrationId"], task_id, subject, registration["hostInstanceId"], lease_version),
+    ).fetchone()
+    if not row:
+        return None
+    task, command = actions._load_command(db, subject, task_id, row["command"])
+    if not _untouched(db, task, command, row["id"]):
+        return None
+    workspace = _workspace(db, subject, registration, row)
+    session = actions._oa_session(db, subject)
+    if (
+        task["origin_endpoint_id"] != row["endpoint"]
+        or task["agent_host"] != row["host"]
+        or task["active_conversation_ref"] != workspace["openclaw_session_key"]
+        or command.get("endpointBindingHash") != workspace.get("_binding_hash")
+        or command.get("oaIdentity") != actions._oa_identity(session)
+        or command["skillBindingId"] != row["binding"]
+        or command["skillHash"] != row["content_hash"]
+        or command["capabilityVersion"] != service.registry.get(command["capabilityName"]).version
+        or not permitted(service, db, subject, task_id)
+        or conversations.endpoints(db, subject)[row["endpoint"]]["credential"] != row["token_id"]
+    ):
+        return None
+    binding = conversation_tasks._binding(service, db, subject, task_id, row["kind"])
+    conversation_tasks._authorize(
+        service, subject, row["token_id"], conversation_tasks._pending_scopes(service, command)
+    )
+    if not _original_selection(service, db, row, command):
+        message = "原待办清单已过期，已结束尚未执行的准备任务。请重新查询我的 OA 待办。"
+        error = {"code": "ACTION_SOURCE_EXPIRED", "message": message}
+        actions._record_result(
+            service, subject, task_id, row["command"], {"status": "failed", "error": error}, connection=db
+        )
+        service.tasks.fail_task(
+            task_id=task_id,
+            user_subject=subject,
+            error_code=error["code"],
+            message=message,
+            causation_ref=row["command"],
+            connection=db,
+        )
+        return message
+    if actions.oa_preparation_conflicts(
+        service,
+        user_subject=subject,
+        session=session,
+        selections=actions._selection_items(command, [], []),
+        exclude_task_id=task_id,
+        connection=db,
+    ):
+        return None
+    return row, command, binding, workspace
+
+
+def recover(service, subject, task_id, registration, lease_version, *, still_active):
+    """Resume only an untouched prepare. No writer transaction spans the host call."""
+    with service._task_call_lock(task_id):
+        if type(lease_version) is not int or lease_version < 1 or not still_active():
+            return None
+        try:
+            live = service.require_host_registration(
+                user_subject=subject,
+                agent_host=registration["agentHost"],
+                host_instance_id=registration["hostInstanceId"],
+                host_version=registration["hostVersion"],
+                minimum_level="L3",
+            )
+            if live["registrationId"] != registration["registrationId"]:
+                return None
+            with store_transaction(service.tasks) as db:
+                context = _recovery_context(service, db, subject, task_id, live, lease_version)
+        except (KeyError, ValueError, PermissionError, TypeError, IndexError):
+            return None
+        if not context or isinstance(context, str):
+            return context
+        row, command, binding, workspace = context
+        if not still_active():
+            return None
+        _skill(service, subject, live, binding, command)
+        return _prepare(
+            service, subject, live, task_id, command, workspace, lease_version, row["id"], row["run"]
+        )

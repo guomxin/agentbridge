@@ -1,0 +1,393 @@
+import { reconcileChildren } from "./workspace_dom.mjs";
+import { profileLabel } from "./workspace_skills.mjs";
+import { statusLabel } from "./workspace_results.mjs";
+
+export function conversationSelection(conversation) {
+  return conversation?.revision > 0
+    ? {conversation: {id: conversation.activeId, revision: conversation.revision}}
+    : {};
+}
+
+// Codes are references from the authorized conversation projection. Never infer
+// a task from Markdown, a copied number, or the current host's private history.
+function taskOf(message) {
+  const task = message.role === "assistant" && message.task;
+  return task && typeof task.taskId === "string" && task.taskId &&
+    typeof task.code === "string" && /^[A-F0-9]{8}$/i.test(task.code) ? task : null;
+}
+
+const resumable = status => ["active", "running", "waiting_user"].includes(status);
+
+export function linkedTask(conversation, taskId) {
+  if (!conversation?.activeId) return null;
+  const row = conversation.messages?.findLast(message => taskOf(message)?.taskId === taskId);
+  return row ? taskOf(row) : null;
+}
+
+export function canContinueSharedTask(conversation, task) {
+  return resumable(task.status) && resumable(linkedTask(conversation, task.task_id)?.status);
+}
+
+function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
+  if (!choice) return "自动匹配";
+  if (choice.disabled) return "已关闭自动匹配";
+  return [skillName || choice.skill_id, choice.version, profileLabel(choice.profile), sourceName || choice.source_id].filter(Boolean).join(" · ");
+}
+
+export function createConversations({document, $, state, api, getScope, reload, messageElement,
+  switchView, loadTaskDetail, executeChatMessage,
+  scrollChat, toast, confirm = message => globalThis.confirm(message)}) {
+  const panel = $("#conversation-panel");
+  const status = $("#conversation-status");
+  const title = $("#conversation-title");
+  const open = $("#conversation-open");
+  const create = $("#conversation-create");
+  const notice = $("#conversation-notice");
+  const sendError = $("#conversation-error");
+  const chat = $("#chat-messages");
+  const path = "/api/conversations";
+  const nodes = new Map();
+  let inputs = [];
+  let saving = false;
+  const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
+  const currentWeb = () => state.conversation?.endpoints.find(endpoint =>
+    endpoint.channel === "web" && endpoint.instanceId === state.hostChoices?.default_instance_id);
+
+  async function request(scope, body) {
+    const result = await api(path, {scope, timeoutMs:15000,
+      ...(body ? {method:"POST", csrf:true, body:{...body, expectedRevision:state.conversation.revision}} : {})});
+    scope.assertCurrent();
+    if (!Number.isSafeInteger(result?.revision) || !Array.isArray(result.endpoints)
+        || !Array.isArray(result.messages) || !Array.isArray(result.conversations)
+        || (result.activeId !== null && !result.conversations.some(item => item.id === result.activeId))) {
+      throw new Error("会话状态不完整");
+    }
+    return result;
+  }
+
+  function clearSendError() {
+    sendError.hidden = true;
+    sendError.textContent = "";
+  }
+
+  function failSend(key, message, error, reason) {
+    // A rejected or uncertain request must not look like saved history.
+    state.localMessages.delete(key);
+    state.liveMessages.delete(error.runId || key);
+    render();
+    const input = $("#chat-form textarea[name='message']");
+    if (!input.value) input.value = message;
+    if (error.code === "INVALID_REQUEST") reason = "请核对助手版本、模式和数据源，并检查消息长度及敏感信息。";
+    if (!reason || error instanceof TypeError || error.code === "WORKSPACE_STREAM_INCOMPLETE") {
+      reason = "未能确认发送结果，请先刷新对话核对。系统不会自动重发。";
+    }
+    sendError.textContent = reason;
+    sendError.hidden = false;
+  }
+
+  function reset() {
+    if (panel.open) panel.close();
+    panel.inert = false;
+    saving = false;
+    inputs = [];
+    title.value = "";
+    nodes.clear();
+    clearSendError();
+    $("#conversation-list").replaceChildren();
+    $("#conversation-endpoints").replaceChildren();
+    state.conversation = null;
+    state.conversationBlocked = true;
+    state.sharedHistoryLoaded = false;
+    notice.hidden = open.hidden = true;
+    notice.textContent = status.textContent = "";
+    $("#chat-title").textContent = "与智能体协作";
+    $("#chat-title").title = "";
+  }
+
+  function sync() {
+    const active = selected();
+    const web = currentWeb();
+    const member = active?.endpointIds.includes(web?.id);
+    open.hidden = !state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web");
+    open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
+    const heading = $("#chat-title");
+    heading.textContent = active?.title || "与智能体协作";
+    heading.title = active?.title || "";
+    $("#chat-form").inert = Boolean(saving || state.conversationBlocked || state.hostChanging ||
+      !state.hostChoices?.default_instance_id || (active && (!member || !active.available)));
+    if (state.conversationBlocked) return;
+    notice.hidden = !active && !state.conversation?.revision;
+    if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请退出共享或关闭会话。";
+    else if (active && !member) notice.textContent = "当前宿主未加入此会话。请切换到已加入的宿主，或退出共享。";
+    else notice.textContent = active
+      ? "可跨端续办 OA 和工作日志。会话默认 · " + preferenceLabel(active)
+      : "网页当前使用私有会话。";
+  }
+
+  function block(message) {
+    if (panel.open) panel.close();
+    state.conversationBlocked = true;
+    clearSendError();
+    sync();
+    chat.replaceChildren();
+    nodes.clear();
+    notice.hidden = false;
+    notice.textContent = message;
+  }
+
+  async function load(scope) {
+    try {
+      const result = await request(scope);
+      scope.assertCurrent();
+      state.conversation = result;
+      state.conversationBlocked = false;
+    } catch (error) {
+      if (scope.current()) block("无法确认当前会话，请刷新对话后重试。");
+    }
+  }
+
+  async function taskAction(taskId, button, resume) {
+    if (button.disabled || state.conversationBlocked || saving || state.hostChanging) return;
+    const scope = getScope();
+    const {activeId, revision} = state.conversation;
+    const task = linkedTask(state.conversation, taskId);
+    const allowed = () => {
+      if (!task || !selected()?.available || activeId !== state.conversation?.activeId ||
+          revision !== state.conversation.revision) return false;
+      const current = linkedTask(state.conversation, taskId);
+      if (task.code !== current?.code || state.conversationBlocked || saving || state.hostChanging) return false;
+      const form = $("#chat-form");
+      return !resume || (resumable(current.status) && !form.inert &&
+        !form.elements.message.disabled && !state.activeStreams.size);
+    };
+    button.disabled = true;
+    try {
+      if (!allowed()) return toast("当前无法操作，请刷新共享会话并核对原任务。", true);
+      if (await switchView(resume ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
+      // Leave any unsent draft and its one-turn skill selection in the composer.
+      if (resume) await executeChatMessage("继续原任务 " + task.code);
+      else await loadTaskDetail(taskId);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function appendTaskActions(node, task) {
+    const group = document.createElement("div");
+    group.className = "shared-task-actions";
+    const label = document.createElement("span");
+    label.textContent = [task.title, statusLabel(task.status)].filter(Boolean).join(" · ");
+    group.append(label);
+    for (const resume of resumable(task.status) ? [false, true] : [false]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = resume ? "继续原任务" : "打开原任务";
+      button.addEventListener("click", () => taskAction(task.taskId, button, resume));
+      group.append(button);
+    }
+    node.append(group);
+  }
+
+  // Only central messages belong in this view. Never merge the host's private
+  // timeline, task cards or dispatch history into the shared conversation.
+  function render() {
+    if (!selected()?.available) {
+      nodes.clear();
+      chat.replaceChildren();
+      return;
+    }
+    const rows = [];
+    const keys = new Set();
+    for (const message of state.conversation.messages) {
+      const task = taskOf(message);
+      // Task status can change on a different client without a new message.
+      const key = "shared:" + message.seq + (task ? ":" + task.code + ":" + task.status : "");
+      keys.add(key);
+      if (!nodes.has(key)) {
+        const channel = message.channel === "telegram" ? "Telegram" : "网页";
+        const host = {openclaw:"OpenClaw", nanobot:"NanoBot", pi:"Pi"}[message.hostType] || message.hostType;
+        const skill = message.role === "assistant" && message.skill;
+        const sourceLabel = [host, message.instanceId, channel,
+          ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
+        ].filter(Boolean).join(" · ");
+        const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
+        if (task) appendTaskActions(node, task);
+        node.dataset.timelineKey = key;
+        nodes.set(key, node);
+      }
+      rows.push(nodes.get(key));
+    }
+    for (const key of nodes.keys()) if (!keys.has(key)) nodes.delete(key);
+    rows.push(...state.localMessages.values());
+    for (const live of state.liveMessages.values()) rows.push(live.item);
+    if (!rows.length) rows.push(messageElement({role:"system", text:"发送第一条文字消息，开始共享会话。"}));
+    reconcileChildren(chat, rows);
+  }
+
+  async function refresh() {
+    if (saving || state.activeStreams.size || state.conversationBlocked || panel.open) return false;
+    const scope = getScope().replace("conversation-read");
+    try {
+      const result = await request(scope);
+      if (!scope.current() || state.activeStreams.size || saving) return false;
+      const previous = state.conversation;
+      if (result.revision !== previous.revision || result.activeId !== previous.activeId) {
+        block("会话已在其他页面或设备上更改，请刷新对话后核对。");
+        return false;
+      }
+      state.conversation = result;
+      sync();
+      if (result.activeId) {
+        render();
+        if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
+      }
+      return true;
+    } catch (error) {
+      if (scope.current()) toast("未能更新会话，请刷新对话后重试。", true, "conversation-load");
+      return false;
+    }
+  }
+
+  async function change(body) {
+    if (saving || state.hostChanging || state.conversationBlocked || state.activeStreams.size) return;
+    const preference = body.action === "preference";
+    const switching = ["create", "select", "leave"].includes(body.action)
+      || body.action === "close" && body.conversationId === state.conversation.activeId;
+    const hasDraft = $("#chat-form textarea[name='message']").value.trim() || state.composerAttachments.length
+      || state.composerSkillChoice || state.composerSkillTrial;
+    if (switching && hasDraft && !confirm("切换会话将丢弃当前未发送的草稿和附件，继续吗？")) return;
+    const scope = getScope();
+    scope.replace("conversation-read").dispose();
+    saving = panel.inert = true;
+    sync();
+    status.textContent = "正在保存…";
+    try {
+      const result = await request(scope, body);
+      scope.assertCurrent();
+      if (preference) {
+        if (result.activeId !== body.conversationId || result.revision <= state.conversation.revision) {
+          block("未能确认会话设置，请刷新对话后核对。");
+          return;
+        }
+        state.conversation = result;
+        render();
+        toast("已更新此会话所有网页和 Telegram 私聊的默认助手设置。");
+        return true;
+      }
+      // Replace the entire scope to cancel old readers and detach private SSE.
+      await reload(switching);
+    } catch (error) {
+      if (!scope.current()) return;
+      if (error.code === "CONVERSATION_CHANGED") block("会话已更改，请刷新对话后核对。");
+      else if (preference && error.code === "INVALID_REQUEST") toast("默认助手未保存，请核对版本、模式和数据源。", true);
+      else if (preference) block("未能确认会话设置，请刷新对话后核对。");
+      else status.textContent = error.message;
+    } finally {
+      if (scope.current()) {
+        saving = panel.inert = false;
+        sync();
+      }
+    }
+  }
+
+  function savePreference(skillChoice) {
+    const active = selected();
+    if (!active?.available || !active.endpointIds.includes(currentWeb()?.id)) return;
+    return change({action:"preference", conversationId:active.id, skillChoice});
+  }
+
+  function renderPanel() {
+    const {conversations, endpoints, activeId} = state.conversation;
+    const web = currentWeb();
+    const list = $("#conversation-list");
+    list.replaceChildren();
+    const ordered = [...conversations].sort((a,b) => Number(b.id === activeId) - Number(a.id === activeId));
+    for (const item of ordered) {
+      const active = activeId === item.id;
+      const row = document.createElement("section");
+      const name = document.createElement("strong");
+      name.textContent = active ? "当前 · " + item.title : item.title;
+      const members = document.createElement("p");
+      members.textContent = item.endpointIds.map(id => {
+        const endpoint = endpoints.find(e => e.id === id);
+        if (!endpoint) return "已不可用";
+        return endpoint.label + (endpoint.channel === "telegram" && endpoint.activeId === item.id ? "（使用中）" : "");
+      }).join("、");
+      row.append(name, members);
+      if (item.available && item.skillChoice) {
+        const setting = document.createElement("p");
+        setting.textContent = "会话默认 · " + preferenceLabel(item);
+        row.append(setting);
+      }
+      function action(id, label, confirmation) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary";
+        button.textContent = label;
+        if (active) button.id = "conversation-" + id;
+        button.addEventListener("click", () => {
+          if (!confirmation || confirm(confirmation)) return change({action:id, conversationId:item.id});
+        });
+        row.append(button);
+        return button;
+      }
+      if (active) {
+        action("leave", "网页退出共享");
+        action("clear", "清空记录", "清空「" + item.title + "」在所有成员间共享的历史？此操作无法撤销。");
+      } else {
+        const member = item.endpointIds.includes(web?.id);
+        const hasWeb = endpoints.some(e => e.channel === "web" && item.endpointIds.includes(e.id));
+        const label = !item.available ? "成员已失效" : !hasWeb ? "仅 Telegram" : member ? "进入会话" : "请先切换宿主";
+        action("select", label).disabled = !item.available || !member;
+      }
+      const close = action("close", "永久关闭", "永久关闭「" + item.title + "」？所有成员将退出，中央历史将被清除。");
+      close.classList.add("conversation-danger");
+      list.append(row);
+    }
+    create.hidden = !web;
+    status.textContent = web ? "" : "请先将默认宿主切换到支持共享会话的实例。";
+    const field = $("#conversation-endpoints");
+    const legend = document.createElement("legend");
+    legend.textContent = "选择加入的成员";
+    field.replaceChildren(legend);
+    inputs = endpoints.map(endpoint => {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = endpoint.id;
+      input.checked = input.disabled = endpoint.id === web?.id;
+      const text = document.createElement("span");
+      text.textContent = endpoint.label + (input.disabled ? "（当前网页）" : "");
+      label.append(input, text);
+      field.append(label);
+      return input;
+    });
+  }
+
+  function bind() {
+    open.addEventListener("click", async () => {
+      if (state.activeStreams.size) return toast("请等待当前回复完成后再管理会话。", true);
+      if (!await refresh()) return;
+      renderPanel();
+      panel.showModal();
+    });
+    $("#conversation-dismiss").addEventListener("click", () => panel.close());
+    panel.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+    create.addEventListener("submit", event => {
+      event.preventDefault();
+      const endpointIds = inputs.filter(input => input.checked).map(input => input.value);
+      if (endpointIds.length > 32) {
+        status.textContent = "一个会话最多可加入 32 个成员。";
+        return;
+      }
+      if (!title.value.trim()) {
+        status.textContent = "请输入会话名称。";
+        return title.focus();
+      }
+      return change({action:"create", title:title.value.trim(), endpointIds});
+    });
+  }
+  return {bind, reset, sync, load, refresh, render, clearSendError, failSend, savePreference,
+    continueTask:(taskId, button) => taskAction(taskId, button, true)};
+}

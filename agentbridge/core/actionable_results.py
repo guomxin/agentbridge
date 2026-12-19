@@ -16,6 +16,7 @@ from agentbridge.adapters.seeyon_pending_batch import (
     PENDING_BATCH_PREPARE_CAPABILITY, PendingBatchSelectionError, select_pending_batch_items,
 )
 from agentbridge.core.business_skills import SkillRejected, skill_bundle, validate_binding
+from agentbridge.core.conversation_task_scope import private_tasks
 from agentbridge.core.operations import _operation_from_row
 from agentbridge.core.store_transactions import store_transaction
 from agentbridge.core.task_state_rules import TERMINAL_TASK_STATUSES
@@ -1113,9 +1114,10 @@ def pending_preparations(service, subject, limit=16, *, registration=None):
     """Bounded owned intents only; the host revalidates the exact Workspace."""
     limit = min(max(int(limit), 1), 64)
     with service.tasks._connect() as connection:
+        private = private_tasks(connection, "t")
         if registration and registration["agentHost"] != "openclaw":
             rows = connection.execute(
-                """SELECT t.*,e.endpoint_key AS prepare_endpoint_key FROM agent_tasks t
+                f"""SELECT t.*,e.endpoint_key AS prepare_endpoint_key FROM agent_tasks t
                    JOIN client_endpoints e ON e.endpoint_id=t.origin_endpoint_id AND e.user_subject=t.user_subject
                        AND e.agent_host=t.agent_host AND e.conversation_ref=t.active_conversation_ref
                        AND e.client_type='web' AND e.state='active'
@@ -1130,11 +1132,12 @@ def pending_preparations(service, subject, limit=16, *, registration=None):
                        AND t.status IN ('active','running','waiting_user')
                        AND json_extract(t.summary_json,'$.command.kind') IN (?,?)
                        AND json_extract(t.summary_json,'$.command.state')='pending'
+                       {private}
                    ORDER BY t.created_at,t.rowid LIMIT ?""",
                 (subject, registration["agentHost"], registration["hostInstanceId"], COMMAND_KIND, "oa_pending_query", limit)
             ).fetchall()
             telegram_candidates = connection.execute(
-                """SELECT t.*,e.endpoint_key AS prepare_endpoint_key FROM agent_tasks t
+                f"""SELECT t.*,e.endpoint_key AS prepare_endpoint_key FROM agent_tasks t
                    JOIN client_endpoints e ON e.endpoint_id=t.origin_endpoint_id AND e.user_subject=t.user_subject
                        AND e.conversation_ref=t.active_conversation_ref AND e.agent_host=t.agent_host
                        AND e.client_type='telegram' AND e.state='active'
@@ -1143,6 +1146,7 @@ def pending_preparations(service, subject, limit=16, *, registration=None):
                        AND json_extract(t.summary_json,'$.command.kind') IN (?,?)
                        AND json_extract(t.summary_json,'$.command.state')='pending'
                        AND json_extract(t.summary_json,'$.command.originKind')='telegram'
+                       {private}
                    ORDER BY t.created_at,t.rowid LIMIT ?""",
                 (subject, registration["agentHost"], COMMAND_KIND, "oa_pending_query", limit),
             ).fetchall()
@@ -1167,7 +1171,7 @@ def pending_preparations(service, subject, limit=16, *, registration=None):
                 "WHERE t.user_subject=? AND t.agent_host='openclaw' "
                 "AND t.status IN ('active','running','waiting_user') "
                 "AND json_extract(t.summary_json,'$.command.kind') IN (?,?) AND json_extract(t.summary_json,'$.command.state')='pending' "
-                "ORDER BY t.created_at,t.rowid LIMIT ?", (subject, COMMAND_KIND, "oa_pending_query", limit),
+                f"{private} ORDER BY t.created_at,t.rowid LIMIT ?", (subject, COMMAND_KIND, "oa_pending_query", limit),
             ).fetchall()
             telegram_rows = connection.execute(
                 "SELECT t.*,e.endpoint_key AS prepare_endpoint_key FROM agent_tasks t "
@@ -1176,7 +1180,8 @@ def pending_preparations(service, subject, limit=16, *, registration=None):
                 "AND e.client_type='telegram' AND e.state='active' WHERE t.user_subject=? AND t.agent_host='openclaw' "
                 "AND t.status IN ('active','running','waiting_user') "
                 "AND json_extract(t.summary_json,'$.command.kind') IN (?,?) AND json_extract(t.summary_json,'$.command.state')='pending' "
-                "AND json_extract(t.summary_json,'$.command.originKind')='telegram' ORDER BY t.created_at,t.rowid LIMIT ?",
+                "AND json_extract(t.summary_json,'$.command.originKind')='telegram' "
+                f"{private} ORDER BY t.created_at,t.rowid LIMIT ?",
                 (subject, COMMAND_KIND, "oa_pending_query", limit)).fetchall()
         rows = sorted([*rows, *telegram_rows], key=lambda row: (row["created_at"], row["task_id"]))[:limit]
         result = []

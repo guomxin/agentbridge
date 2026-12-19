@@ -193,16 +193,18 @@ class Host:
             env["OAUTH_CLI_KIT_TOKEN_PATH"] = str(self.model_oauth)
         return env
 
-    async def execute(self, record, run_id, message, emit, *, trial=None, request_key=None, images=()) -> str:
+    async def execute(self, record, run_id, message, emit, *, trial=None, request_key=None, images=(),
+                      require_shared=False) -> str:
         directory = Path(self.worker_payload(record, run_id)["userDir"])
         with staged_attachments(directory, images) as media:
             return await self._execute_worker(record, run_id, message, emit, trial=trial,
-                                              request_key=request_key, media=media)
+                                              request_key=request_key, media=media, require_shared=require_shared)
 
-    async def _execute_worker(self, record, run_id, message, emit, *, trial, request_key, media) -> str:
+    async def _execute_worker(self, record, run_id, message, emit, *, trial, request_key, media,
+                              require_shared=False) -> str:
         queued_at = time.monotonic()
         payload = self.worker_payload(record,run_id)
-        payload.update(message=message, trial=trial, requestKey=request_key, media=media,
+        payload.update(message=message, trial=trial, requestKey=request_key, media=media, requireShared=require_shared,
                        privateInputHandoff=bool(self.coordinator and self.skills and trial is None))
         subject = record["user_subject"]
         directory = Path(payload["userDir"])
@@ -344,8 +346,11 @@ class Host:
             from .workspace_query_delivery import acknowledge_receipt
             return await acknowledge_receipt(self, body, host_type="nanobot")
         if action == "ready":
-            return {"available":bool(self.bindings or self.enrollment.identities),"adapterVersion":COORDINATOR_VERSION if self.coordinator else VERSION,
-                    "capabilities":["chat", "attachments", *(["credential_card"] if self.card_origins else []), *(["skill_trial"] if self.skill_trials else []), *(["skills","skill_model"] if self.skills else [])]}
+            available = bool(self.bindings or self.enrollment.identities)
+            return {"available": available, "adapterVersion": COORDINATOR_VERSION if self.coordinator else VERSION,
+                    "capabilities": ["chat", "attachments", *(["credential_card"] if self.card_origins else []),
+                                     *(["skill_trial"] if self.skill_trials else []), *(["skills", "skill_model"] if self.skills else []),
+                                     *(["shared_text_v1"] if available and self.coordinator else [])]}
         if action == "telegram-enroll":
             return {"confirmed":await self.enrollment.confirm(body["botId"],body["senderId"],body["code"])}
         if action == "telegram-mirror-peers":
@@ -412,6 +417,9 @@ class Host:
             raise web.HTTPBadRequest()
         if action == "accept":
             message = body["message"]
+            require_shared = body.get("requireShared", False)
+            if type(require_shared) is not bool:
+                raise web.HTTPBadRequest()
             channel = channel_for(record["endpoint_key"])
             if channel == "telegram":
                 from .telegram_reception import validate
@@ -447,13 +455,16 @@ class Host:
             if images:
                 encoded = json.dumps([message, [image.identity() for image in images]], ensure_ascii=False).encode()
             digest = hashlib.sha256(encoded).hexdigest()
+            if require_shared:
+                digest = "shared:" + digest
             try:
                 entry = self.runs.accept(
                     **binding,
                     request_key=request_key,
                     payload_digest=digest,
                     public_prompt=message,
-                    execute=lambda run_id, emit: self.execute(record, run_id, message, emit,trial=trial,request_key=request_key,images=images),
+                    execute=lambda run_id, emit: self.execute(record, run_id, message, emit, trial=trial,
+                        request_key=request_key, images=images, require_shared=require_shared),
                 )
             except ValueError:
                 raise web.HTTPConflict() from None

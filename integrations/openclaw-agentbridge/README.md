@@ -159,6 +159,45 @@ openclaw config set "mcp.servers.agentbridge.timeout" 150
 同一私聊或 Workspace 会话一旦绑定身份就不能切换。未知身份只能看到
 `agentbridge_identity_status`，不能调用业务工具。
 
+### 4.3 可选的中央文字会话
+
+网页和 Telegram 私聊可与已加入同一中央会话的 Pi、NanoBot 分享最近 20 对、合计最多 64,000 字的问答。
+共享轮次支持文字、获准的只读助手以及中央控制的 OA 办理和日志填报。旧的独立历史不导入。Telegram 使用 `/threads` 列表中的短期
+`/use` 指令切换会话，`/newchat 名称` 新建仅该入口可用的会话，`/private` 返回独立模式。
+
+这个功能默认关闭。两种配置都使用标准内嵌 Gateway、本人 L3 身份绑定、按渠道与对端分开的私聊，以及下表中的两项 hooks 权限。
+
+使用 Gateway 已登录的模型时，把插件配置项 `conversationRuntimeModel` 设为当前默认的完整 `provider/model`，
+关闭模型回退，各 Agent 不另选模型。插件在共享回复钩子中通过 `api.runtime.llm.complete` 只提交中央投影，
+核对返回模型与终答。中央业务直答跳过模型。独立会话沿用原生链路，无需改动模型提供方、上下文引擎或凭据。
+插件只调用一次 SDK，SDK 内部的网络重试由宿主管理。禁止同时配置 `conversationModel`。
+
+使用专用 Chat Completions 模型时，同时设置下表中的字段。
+
+| 配置 | 取值 |
+| --- | --- |
+| `plugins.entries.agentbridge-interactions.config.conversationModel` | 受控模型的 ID |
+| `plugins.entries.agentbridge-interactions.hooks` | 开启 `allowConversationAccess` 和 `allowPromptInjection` |
+| `plugins.slots.contextEngine` | `agentbridge-interactions` |
+| `models.providers.agentbridge-shared` | 使用 `openai-completions`、受控服务地址、专用密钥及上述模型 |
+| `agents.defaults.model` | `primary` 设为 `agentbridge-shared/<模型 ID>`，`fallbacks` 设为空数组，各 Agent 不另选模型 |
+| `session.dmScope` | `per-channel-peer` |
+
+这组配置会占用 Gateway 的上下文引擎槽和默认模型路由。只有插件能解析实际 Bot 身份的已绑定私聊才可加入。
+受控服务应使用 HTTPS，本机回环测试支持 HTTP。模型服务需支持 Bearer 认证和带有 `stop`、`[DONE]` 结束标记的
+Chat Completions 事件流。共享请求不支持自定义认证头、请求覆盖或跳转。
+
+插件通过 `agentbridge.workspace.bind` 确认网页本轮的共享能力，Telegram 按已核验的 Bot、本人私聊及原消息编号核对。
+专用模型请求和获准的限流重试均先向中央复验，完整终答经过确认后才交付。共享文字不写入原业务时间线。
+网页保留脱敏的运行锚点，Telegram 在发送前另核对终答。此能力不负责清除已发出的 Telegram 消息或 Gateway 自身的通道缓存。
+
+共享会话沿用中央审批、版本和用户分配。网页可点选助手，符合条件的只读模式可设为会话默认，私聊发送“查看可用助手”可列出当前目录。
+插件在 `open` 时声明 `skillProtocol: 1`。中央按本轮原文和结构化选择加载固定版本与材料，执行获准的只读日志查询。
+插件在每次实际请求前核对系统消息摘要，模型不能调用本地技能或自行追加工具。目录和澄清直接经中央核验交付。
+办理和填报仅限本轮。发送“查询我的 OA 待办”后按清单序号选择，发送“继续原任务”并附上八位任务编号可从另一入口续办。
+可信卡从工作台原任务打开。插件传递中央核验后的公开答复，不向模型提供提交工具。详见[六端写入开发验收](../../docs/验收记录/三宿主共享会话写入与原任务续办开发验收-2026-12-19.md)。
+升级时需同时使用支持该协议的中央服务和适配器。旧适配器无法接管新协议的共享轮次。
+
 ## 五、可信卡片投递
 
 ### 5.1 Telegram

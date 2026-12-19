@@ -133,6 +133,7 @@ def telegram_original(service, *, text, subject, token, host, host_instance, reg
     """Resolve one original form. This read never issues a presentation or a new task."""
     from agentbridge.core.native_telegram_card_state import read_state
     from agentbridge.core.tasks import TaskNotFound
+    from agentbridge.core.conversation_task_scope import managed
 
     target = request(text)
     if not target:
@@ -160,6 +161,9 @@ def telegram_original(service, *, text, subject, token, host, host_instance, reg
         if len(matches) > 1:
             return {"status": "ambiguous"}
         row = matches[0]
+        if managed(db, subject, row["task_id"]):
+            # This is a duplicate, but the private chat cannot adopt the form.
+            return {"status": "unavailable"}
         if (json.loads(row["authority_snapshot_json"] or "{}") or {}).get("tokenId") != token:
             raise PermissionError("原任务身份已变动。")
         try:

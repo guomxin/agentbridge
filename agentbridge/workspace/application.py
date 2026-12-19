@@ -30,7 +30,7 @@ from agentbridge.core.timeline_attachments import (
     public_attachment,
 )
 from agentbridge.workspace.gateway import GatewayRequestError, OpenClawGatewayClient
-from agentbridge.workspace.skill_choice import host_message, normalize_choice, verify_choice
+from agentbridge.workspace.skill_choice import host_message, normalize_choice, verify_choice, verify_shared_choice
 from agentbridge.workspace.stores import WorkspaceConflictError, normalize_skill_trial
 from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID
 from agentbridge.workspace.performance import WorkspacePerformance
@@ -1546,7 +1546,9 @@ class WorkspaceApplication:
         except PermissionError:
             # Local account-scoped history still works when its original host is suspended.
             return {"messages": [], "sessionId": None, "source": "workspace_timeline"}
-        if binding["instance_id"] != LEGACY_INSTANCE_ID:
+        from agentbridge.core.conversation_turns import gateway_history_managed
+        if (binding["instance_id"] != LEGACY_INSTANCE_ID or
+                gateway_history_managed(self.store, account["user_subject"])):
             return {**self.store.host_chat_history(binding, limit=limit), "source": "workspace_timeline"}
         gateway = self._gateway()
         result = gateway.call(
@@ -1578,10 +1580,12 @@ class WorkspaceApplication:
         binding = self.store.view_host(account)
         if binding["instance_id"] != LEGACY_INSTANCE_ID:
             return iter(())
-        return self._gateway().stream(
+        source = self._gateway().stream(
             session_key=binding["session_key"],
             timeout_seconds=timeout_seconds,
         )
+        # Old tabs can keep a private SSE reader open across a mode change.
+        return (event for event in source if not str(event.get("runId") or "").startswith("shared:"))
 
     def send_chat_stream(
         self,
@@ -1594,6 +1598,7 @@ class WorkspaceApplication:
         skill_choice: dict | None = None,
         instance_id: str | None = None,
         expected_revision: int | None = None,
+        conversation: dict | None = None,
         continuation_task_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         if self.gateway is None and not self.host_routes:
@@ -1622,8 +1627,11 @@ class WorkspaceApplication:
             media_base_url=self.service.trusted_card_base_url,
             instance_id=instance_id, expected_revision=expected_revision, continuation_task_id=continuation_task_id,
             skill_trial=skill_trial,
+            conversation=conversation,
             skill_choice=skill_choice,
-            validate_skill_choice=lambda choice: verify_choice(self.service, account["user_subject"], choice),
+            validate_skill_choice=lambda choice: (
+                verify_shared_choice if conversation and conversation.get("id") else verify_choice
+            )(self.service, account["user_subject"], choice),
             validate_skill_trial=lambda db, trial: self.service.skill_authoring.validate_workspace_trial(
                 db, account['user_subject'], trial),
         )
@@ -1650,6 +1658,8 @@ class WorkspaceApplication:
             active_only=active_only,
             limit=limit,
         ):
+            if dispatch["idempotency_key"].startswith("shared:"):
+                continue
             try:
                 message = self.service.tasks.get_timeline_message(
                     user_subject=account["user_subject"],
@@ -1845,6 +1855,12 @@ class WorkspaceApplication:
                      else self._bound_client(binding).readiness())
         except (PermissionError, GatewayRequestError):
             ready = {"available": False, "recoverable": False, "code": "HOST_BINDING_UNAVAILABLE"}
+        shared = dispatch["idempotency_key"].startswith("shared:")
+        # OpenClaw proves support in the same authenticated workspace.bind
+        # response that precedes chat.send. Pi/NanoBot use adapter readiness.
+        if (shared and dispatch["instance_id"] != LEGACY_INSTANCE_ID
+                and ready["available"] and "shared_text_v1" not in ready.get("capabilities", [])):
+            ready = {"available": False, "recoverable": False, "code": "HOST_BINDING_UNAVAILABLE"}
         self.performance.record(dispatch, "workspace.gateway.readiness", started=readiness_started,
                                 status="succeeded" if ready["available"] else "failed")
         if not ready["available"]:
@@ -1933,6 +1949,16 @@ class WorkspaceApplication:
                             attempt=recovery_attempts,
                             status="succeeded",
                         )
+                    continue
+                if shared and accepted and dispatch["instance_id"] == LEGACY_INSTANCE_ID:
+                    from agentbridge.core.conversation_turns import gateway_result
+                    final = gateway_result(self.store, dispatch, run_id, service=self.service, ended=item_type == "chat")
+                    if final:
+                        self._finish_accepted_dispatch(dispatch, account, final)
+                        terminal = True
+                        return
+                    continue
+                if shared and (item_type != "chat" or item.get("state") not in {"final", "error", "aborted"}):
                     continue
                 if item_type == "progress":
                     if item.get("kind") == "tool":
@@ -2031,6 +2057,12 @@ class WorkspaceApplication:
         dispatch: dict,
         *, for_host: bool = False,
     ) -> tuple[str, list[dict]]:
+        if dispatch["idempotency_key"].startswith("shared:"):
+            from agentbridge.core.conversation_turns import web_text
+            prompt = web_text(self.store, dispatch, service=self.service)
+            if not prompt:
+                raise PermissionError("共享会话已失效。")
+            return prompt, []
         entry = self.service.tasks.get_timeline_message(
             user_subject=dispatch["user_subject"],
             message_key=dispatch["message_key"],
@@ -2160,6 +2192,15 @@ class WorkspaceApplication:
         evidence = None
         if self._dispatch_stop.is_set():
             return
+        if dispatch["instance_id"] == LEGACY_INSTANCE_ID and dispatch["idempotency_key"].startswith("shared:"):
+            from agentbridge.core.conversation_turns import gateway_result
+            final = gateway_result(self.store, dispatch, run_id, service=self.service)
+            if final:
+                self._finish_accepted_dispatch(dispatch, account, final)
+            else:
+                self.store.defer_host_dispatch_result(dispatch["dispatch_id"], claim_token=dispatch["claim_token"],
+                                                       had_tool_activity=False)
+            return
         try:
             evidence = self._run_evidence(dispatch, run_id)
         except PermissionError:
@@ -2268,7 +2309,16 @@ class WorkspaceApplication:
         supplied_run = _safe_text(item.get("runId"), 256)
         if dispatch["accepted_run_id"] and supplied_run and supplied_run != run_id:
             raise GatewayRequestError("GATEWAY_RESPONSE_INVALID", "宿主终态不属于原运行。")
-        if state == "final":
+        if dispatch["idempotency_key"].startswith("shared:"):
+            from agentbridge.core.conversation_turns import web_text
+            text = web_text(self.store, dispatch, service=self.service, run=run_id)
+            if state == "final" and text and text == item.get("text"):
+                terminal_state = "completed"
+            else:
+                terminal_state = "failed"
+                item = {"type": "chat", "state": "error"}
+                text = ""
+        elif state == "final":
             from agentbridge.workspace.skill_delivery import DELIVERY_MARKER, work_log_preview
             original_draft = work_log_preview(self.service, dispatch)
             text = original_draft if original_draft is not None else _safe_text(item.get("text"), WORKSPACE_RESPONSE_MAX_CHARACTERS)
@@ -2393,7 +2443,16 @@ class WorkspaceApplication:
             if payload.get('type') == 'accepted' and dispatch["agent_host"] == "pi":
                 payload['canStopGeneration'] = True
             if payload.get('type') == 'chat' and payload.get('state') in {'final', 'error', 'aborted'}:
-                payload = self._verified_trial_event(dispatch, payload)
+                if dispatch.get("idempotency_key", "").startswith("shared:"):
+                    if payload.get("state") == "final":
+                        from agentbridge.core.conversation_turns import web_text
+                        text = web_text(self.store, dispatch, service=self.service, run=payload["runId"])
+                        if text:
+                            payload["text"] = text
+                        else:
+                            payload.update(state="error", text="会话已变更，请刷新后查看。")
+                else:
+                    payload = self._verified_trial_event(dispatch, payload)
             return {**payload, 'dispatchId': dispatch_id}
 
         while True:
@@ -2472,6 +2531,7 @@ class WorkspaceApplication:
         skill_choice: dict | None = None,
         instance_id: str | None = None,
         expected_revision: int | None = None,
+        conversation: dict | None = None,
         continuation_task_id: str | None = None,
     ) -> WorkspaceChatResult:
         run_id = ""
@@ -2482,6 +2542,7 @@ class WorkspaceApplication:
             idempotency_key=idempotency_key,
             attachments=attachments,
             skill_trial=skill_trial,
+            conversation=conversation,
             skill_choice=skill_choice,
             instance_id=instance_id, expected_revision=expected_revision, continuation_task_id=continuation_task_id,
         ):

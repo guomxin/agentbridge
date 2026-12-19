@@ -58,6 +58,8 @@ const idempotencyKey =
   mode === "send-stream"
     ? requiredText(input.idempotencyKey, "idempotencyKey", 128)
     : null;
+const sharedText = idempotencyKey?.startsWith("shared:") === true;
+let conversationTimer = null;
 const preflightAbort =
   mode === "send-stream" && input.preflightAbort !== false;
 const abortAcceptedOnClose = input.abortAcceptedOnClose !== false;
@@ -168,6 +170,16 @@ socket.addEventListener("message", (event) => {
       streamRunId,
     );
     if (normalized) {
+      // Shared text is delivered from the central receipt only. Never
+      // reconcile a shared answer from an unverified native transcript.
+      if (sharedText) {
+        if (streamAccepted && normalized.type === "chat" &&
+            ["final", "error", "aborted"].includes(normalized.state)) {
+          process.stdout.write(JSON.stringify({type:"chat",runId:streamRunId,state:normalized.state}) + "\n");
+          finish();
+        }
+        return;
+      }
       if (isAbortEcho(normalized)) return;
       recordStreamProgress();
       clearStartupTimer();
@@ -308,6 +320,10 @@ socket.addEventListener("message", (event) => {
       );
       return;
     }
+    if (sharedText && frame.payload?.conversationBound !== true) {
+      finishError("CONVERSATION_BINDING_UNAVAILABLE", "宿主未核验共享会话，已停止发送。", stageDetails());
+      return;
+    }
     if (input.requireTrialBinding === true && frame.payload?.trialBound !== true) {
       finishError("SKILL_TRIAL_HOST_UNSUPPORTED", "当前宿主尚未确认草稿试用绑定，请升级或重载宿主后重试。", stageDetails());
       return;
@@ -347,7 +363,16 @@ socket.addEventListener("message", (event) => {
     requestStage = recoveryUsed ? "run_recovered" : "run";
     clearTimeout(timer);
     timer = setTimeout(() => handleRequestTimeout(), timeoutMs);
-    armStartupTimer();
+    if (sharedText) {
+      // A late provider refusal can leave the native session without a final
+      // chat event. Wake the observer to read the central receipt, never
+      // restart with a different run key.
+      conversationTimer = setInterval(() => {
+        process.stdout.write(JSON.stringify({type:"progress",kind:"conversation",runId:streamRunId}) + "\n");
+      }, 350);
+    } else {
+      armStartupTimer();
+    }
     process.stdout.write(
       `${JSON.stringify({
         type: "accepted",
@@ -1038,6 +1063,7 @@ function loadOrCreateIdentity(path) {
 function finish(payload) {
   if (settled) return;
   settled = true;
+  if (conversationTimer) clearInterval(conversationTimer);
   clearTimeout(timer);
   if (finalHistoryTimer) clearTimeout(finalHistoryTimer);
   if (finalHistoryBudgetTimer) clearTimeout(finalHistoryBudgetTimer);

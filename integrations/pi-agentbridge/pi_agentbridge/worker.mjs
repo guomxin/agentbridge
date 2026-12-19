@@ -35,6 +35,8 @@ async function main() {
   });
   const model = runtime.getModel(request.model.provider, request.model.id);
   if (!model || !runtime.hasConfiguredAuth(request.model.provider)) throw new Error("Pi model unavailable");
+  if (request.shared && (request.mode !== "chat" || model.api !== "openai-completions"
+      || request.tools.length || request.images.length || !request.system)) throw failWith("invalid_data");
   if (request.mode === "ready") {
     let serviceOrigin = null;
     if (typeof model.baseUrl === "string") {
@@ -73,16 +75,21 @@ async function main() {
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "你是业务工作台助手。按用户要求使用本人获准的中央工具，依据工具结果回答。权限和业务事实以中央结果为准。不要向用户收集密码、授权凭证或私有表单。" + (request.system ? "\n\n" + request.system : ""),
+    getSystemPrompt: () => request.shared ? request.system :
+      "你是业务工作台助手。按用户要求使用本人获准的中央工具，依据工具结果回答。权限和业务事实以中央结果为准。不要向用户收集密码、授权凭证或私有表单。" + (request.system ? "\n\n" + request.system : ""),
     getSystemPromptSource: () => undefined, getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
     extendResources() {}, async reload() {},
   };
   // The SDK can resume the same in-memory projection after an explicit
   // overload. Never restart the user turn or replay a dispatched tool.
   const overloadBudget = 3;
-  let called = false, continuations = 0, answerOnly = false, streamed = false;
+  let called = false, continuations = 0, answerOnly = !!request.shared, streamed = false;
   const settingsManager = sdk.SettingsManager.inMemory({
-    retry: { enabled: false, maxRetries: overloadBudget, baseDelayMs: 2500 + Math.floor(Math.random() * 1500) }, compaction: { enabled: false },
+    // Transport retries do not call onPayload again. Permit retries only by
+    // the SDK session, which requests a fresh authorization for each one.
+    retry: { enabled: false, maxRetries: overloadBudget, baseDelayMs: 2500 + Math.floor(Math.random() * 1500),
+      ...(request.shared ? { provider: { maxRetries: 0 } } : {}) },
+    compaction: { enabled: false },
   });
   const tools = request.tools.map(definition => ({
     ...definition, label: definition.name,
@@ -127,11 +134,35 @@ async function main() {
   });
   try {
     if (session.getActiveToolNames().sort().join(",") !== [...names].sort().join(",")) throw new Error("Unexpected tools");
+    if (request.shared) {
+      const previousPayload = session.agent.onPayload;
+      let attempts = 0;
+      session.agent.onPayload = async function (payload, selectedModel) {
+        const candidate = (await previousPayload?.call(this, payload, selectedModel)) ?? payload;
+        if (candidate.tools?.length || candidate.previous_response_id || !Array.isArray(candidate.messages)) {
+          throw failWith("invalid_data");
+        }
+        // Exclude local SDK prompt additions and any provider history, including on retry.
+        const messages = [{ role: "system", content: request.system }];
+        for (const pair of request.history) {
+          messages.push({ role: "user", content: pair.prompt }, { role: "assistant", content: pair.answer });
+        }
+        messages.push({ role: "user", content: request.message });
+        send("conversation_check", { attempt: ++attempts });
+        const next = await input.next();
+        if (next.done) throw failWith("invalid_data");
+        const reply = JSON.parse(next.value);
+        if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== attempts) {
+          throw failWith("invalid_data");
+        }
+        return { ...candidate, messages };
+      };
+    }
     let settled;
     session.subscribe(event => {
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
         streamed ||= !!event.assistantMessageEvent.delta;
-        send("delta", { text: event.assistantMessageEvent.delta });
+        if (!request.shared) send("delta", { text: event.assistantMessageEvent.delta });
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         const m = event.message;
         if (answerOnly && (m.stopReason === "toolUse" || m.content?.some(p => p.type === "toolCall"))) {
@@ -147,7 +178,7 @@ async function main() {
         }
       } else if (event.type === "auto_retry_start") {
         continuations++;
-        answerOnly = called;
+        answerOnly = !!request.shared || called;
         if (answerOnly) session.setActiveToolsByName([]);
         settingsManager.setRetryEnabled(false);
       } else if (event.type === "agent_settled") {

@@ -1,6 +1,7 @@
 {
   "id": "agentbridge-interactions",
   "name": "AgentBridge Interactions",
+  "providers": ["agentbridge-shared"],
   "description": "Renders trusted AgentBridge credential, field-input, and authorization cards in private OpenClaw conversations.",
   "contracts": {
     "agentToolResultMiddleware": [
@@ -135,6 +136,18 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "conversationRuntimeModel": {
+        "type": "string",
+        "description": "Pin the Gateway default provider/model for tool-free shared plugin replies. Exclusive with conversationModel.",
+        "pattern": "^[^/\\s]+/[^\\s]+$",
+        "maxLength": 256
+      },
+      "conversationModel": {
+        "type": "string",
+        "description": "Opt into central text conversations on the dedicated agentbridge-shared Chat Completions model.",
+        "minLength": 1,
+        "maxLength": 256
+      },
       "allowedCardOrigins": {
         "type": "array",
         "description": "Exact trusted origins allowed for AgentBridge card buttons.",

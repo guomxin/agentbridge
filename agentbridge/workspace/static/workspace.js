@@ -8,6 +8,7 @@ import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
 import { createChatStream } from "./workspace_stream.mjs";
 import { createComposer } from "./workspace_forms.mjs";
+import { createConversations, conversationSelection } from "./workspace_conversations.mjs";
 import { createPersonalMethods } from "./workspace_personal_methods.mjs";
 import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.mjs";
 import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
@@ -99,7 +100,9 @@ let viewStorage; try { viewStorage = window.sessionStorage; } catch {}
 const viewState = createWorkspaceViewState({
   storage: viewStorage,
   getAccountId: () => state.account?.accountId,
-  getHostId: () => state.hostChoices?.default_instance_id || null,
+  getHostId: () => state.conversation?.activeId
+    ? "shared:" + state.conversation.activeId + ":" + state.conversation.revision
+    : state.hostChoices?.default_instance_id || null,
 });
 const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope,
   read:(taskId,scope) => scopedApi(scope)(`/api/tasks/${encodeURIComponent(taskId)}`),
@@ -109,6 +112,11 @@ const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope
 const { api, fetchChatStreamResponse } = createWorkspaceRequests({
   document, getScope: () => sessionScope, getViewInstance: () => state.hostChoices?.default_instance_id,
   addLiveProgress: (...args) => addLiveProgress(...args),
+});
+const conversations = createConversations({
+  document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,
+  switchView, loadTaskDetail, executeChatMessage,
+  reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),
 });
 const { renderMarkdown, groupQueryCards, restoreHistoryCardState, resetHistoryGroups, renderTaskPlan, appendArtifactList } =
   createResultView({ document, state, reissueArtifact,
@@ -129,6 +137,7 @@ const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, resetTas
   submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery: queryOaPending, probeRecovery:probeOaPendingRecovery,
   prepareRecovery:prepareOaPendingRecovery, getScope:() => sessionScope,
   restartOaLogin:async instance => {
+    if (state.conversation?.activeId) return toast("请先退出共享会话，再登录 OA。", true);
     const scope = sessionScope;
     if (await switchView("chat") === false || !scope.current()) return;
     if (state.hostChoices?.default_instance_id !== instance) {
@@ -193,7 +202,8 @@ async function openToday(intent) {
   await todayPanel.activate(intent);
   if (intent !== "today" && current.current() && state.taskPanel === "today") $("#compare-title").scrollIntoView({block:"start"});
 }
-const skillPicker = createSkillPicker({ document, $, state, api, getScope: () => sessionScope, toast });
+const skillPicker = createSkillPicker({ document, $, state, api, getScope: () => sessionScope, toast,
+  savePreference:conversations.savePreference });
 const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   handleComposerDrop, addComposerFiles, clearComposerAttachments, renderComposerAttachments, beginComposerTrial, clearComposerTrial, renderComposerTrial, sendChat } = createComposer({
   document, state, $, toast, getScope: () => sessionScope, executeChatMessage, queryOaPending, openToday, skillPicker,
@@ -254,6 +264,7 @@ function scopedApi(scope) {
 
 function resetWorkspaceState() {
   state.hostChoices = null;
+  conversations.reset();
   $("#chat-form").inert = true;
   state.hostCapabilities = null;
   $("#workspace-host").disabled = true;
@@ -328,6 +339,7 @@ async function bootstrap() {
 }
 
 function bindActions() {
+  conversations.bind();
   $("#login-tab").addEventListener("click", () => switchAuth("login"));
   $("#enroll-tab").addEventListener("click", () => switchAuth("enroll"));
   $("#login-form").addEventListener("submit", login);
@@ -354,6 +366,9 @@ function bindActions() {
   composer.addEventListener("dragleave", handleComposerDragLeave);
   composer.addEventListener("drop", handleComposerDrop);
   $("#refresh-chat").addEventListener("click", () => {
+    if (state.conversationBlocked) return reloadHostWorkspace();
+    conversations.clearSendError();
+    if (!state.conversation?.activeId) void conversations.refresh();
     loadChat();
     loadGatewayStatus();
   });
@@ -536,14 +551,19 @@ function showHostChoices(choices) {
   }
   select.value = choices.default_instance_id || "";
   select.disabled = Boolean(state.hostChanging) || !choices.items.some(item => item.selectable);
-  $("#chat-form").inert = Boolean(state.hostChanging) || !choices.default_instance_id;
   $("#host-name").textContent = select.selectedOptions[0]?.textContent || "暂无宿主";
+  conversations.sync();
 }
 
 async function loadHostChoices(scope = sessionScope) {
   try {
-    const choices = await scopedApi(scope)("/api/hosts");
+    const [choices] = await Promise.all([scopedApi(scope)("/api/hosts"), conversations.load(scope)]);
     scope.assertCurrent();
+    if (state.conversation?.activeId) {
+      skillPicker.clear();
+      clearComposerTrial();
+      clearComposerAttachments();
+    }
     showHostChoices(choices);
   } catch (error) {
     if (scope.current()) toast(friendlyError(error), true, "host-options");
@@ -585,17 +605,23 @@ async function reloadHostWorkspace({message, attachments, skillTrial, skillChoic
   const images = attachments ?? [...state.composerAttachments];
   const trial = skillTrial ?? state.composerSkillTrial;
   const choice = skillChoice ?? state.composerSkillChoice;
+  const conversationId = state.conversation?.activeId;
   const account = state.account;
   const reload = enterWorkspace(account);
   const scope = sessionScope;
   // enterWorkspace clears the preceding view synchronously. Restore the draft
   // before waiting for history so later edits cannot be overwritten.
   if (trial) beginComposerTrial(trial);
-  else if (choice) void skillPicker.expand(choice);
   state.composerAttachments = images;
   renderComposerAttachments();
   input.value = draft;
   await reload;
+  if (scope.current() && choice && !trial && !state.conversationBlocked &&
+      conversationId === state.conversation?.activeId && !state.composerSkillChoice) {
+    // Recheck against the newly loaded catalog. A stale choice must not turn
+    // into an automatic match when the user switches hosts or refreshes.
+    void skillPicker.expand(choice);
+  }
   return scope.current() && state.account === account && Boolean(state.hostChoices);
 }
 
@@ -724,6 +750,10 @@ async function openBusinessWatch(target) {
 }
 
 async function startTrial(trial, permit) {
+  if (state.conversation?.activeId) {
+    toast("请先退出共享会话，再试用助手。", true);
+    return false;
+  }
   const scope = sessionScope;
   if (await switchView("chat", permit) === false || !scope.current()) return false;
   beginComposerTrial(trial);
@@ -733,6 +763,9 @@ async function startTrial(trial, permit) {
 async function selectSkill(item, catalog, example) {
   const scope = sessionScope;
   const input = $("#chat-form textarea[name='message']");
+  if (state.conversationBlocked || $("#chat-form").inert) {
+    return toast("请先核对会话状态和默认宿主，再选择助手。", true);
+  }
   if (input.disabled || state.hostChanging) {
     toast("当前消息仍在处理，请稍后选择助手。", true);
     return;
@@ -740,8 +773,11 @@ async function selectSkill(item, catalog, example) {
   if (await switchView("chat") === false || !scope.current()) return;
   clearComposerTrial();
   skillPicker.choose(item, catalog);
-  if (example && !input.value.trim()) input.value = example;
-  else if (example) toast("已选择助手，保留了输入框中的原文。");
+  if (example && !input.value.trim()) {
+    input.value = example;
+    const slot = example.indexOf("____");
+    if (slot >= 0) input.setSelectionRange(slot, slot + 4);
+  } else if (example) toast("已选择助手，保留了输入框中的原文。");
   input.focus();
 }
 
@@ -799,6 +835,16 @@ async function loadGatewayStatus() {
 }
 
 async function loadChat() {
+  if (state.conversationBlocked) return;
+  if (state.conversation?.activeId) {
+    if (state.sharedHistoryLoaded) return conversations.refresh();
+    state.sharedHistoryLoaded = true;
+    conversations.render();
+    readingScroll?.restore(initialReading);
+    initialReading = null;
+    markWorkspaceTiming("chat_loaded");
+    return;
+  }
   if (state.historyRestoring) return;
   const scope = sessionScope.replace("chat-load");
   const api = scopedApi(scope);
@@ -1000,6 +1046,8 @@ function ingestTimelineEntry(entry, render = true, advanceCursor = true) {
 }
 
 function renderChatTimeline() {
+  if (state.conversationBlocked) return;
+  if (state.conversation?.activeId) return conversations.render();
   const container = $("#chat-messages");
   const stable = [
     ...state.historyMessages.values(),
@@ -1060,6 +1108,7 @@ function olderChatControl() {
 }
 
 async function loadMoreHistory() {
+  if (state.conversationBlocked || state.conversation?.activeId) return false;
   const scope = sessionScope;
   let reading = readingScroll?.snapshot();
   if (state.historyLoading) return false;
@@ -1220,9 +1269,15 @@ async function executeChatMessage(
   continuationTaskId,
   skillChoice,
 ) {
+  if (state.conversationBlocked || state.conversation?.activeId && form.inert) return;
   const scope = sessionScope;
   const api = scopedApi(scope);
   dismissTerminalLiveMessages();
+  if (state.conversation?.activeId) {
+    scope.replace("conversation-read").dispose();
+    conversations.clearSendError();
+    state.localMessages.clear();
+  }
   const idempotencyKey = crypto.randomUUID();
   markWorkspaceTiming("send", {requestId:idempotencyKey});
   const local = messageElement({
@@ -1254,14 +1309,29 @@ async function executeChatMessage(
     if (!continuationTaskId && (!choices?.default_instance_id || choices.default_unavailable)) throw new Error("请先选择可用的默认宿主。");
     const hostSelection = continuationTaskId ? {continuationTaskId}
       : {instanceId:choices.default_instance_id, expectedRevision:choices.revision};
+    if (!skillTrial) Object.assign(hostSelection, conversationSelection(state.conversation));
     await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });
     scope.assertCurrent();
-    scheduleChatRefresh(500, 1);
+    if (state.conversation?.activeId) {
+      state.localMessages.delete(idempotencyKey);
+      lifecycle.clearTimer(state.chatTimer);
+      await conversations.refresh();
+    } else scheduleChatRefresh(500, 1);
   } catch (error) {
-    if (isCancellation(error)) return;
-    if (error.code === "HOST_REVISION_CONFLICT") {
-      if (await reloadHostWorkspace({message, attachments, skillTrial, skillChoice}))
-        toast(friendlyError(error), true, "host-default");
+    if (!scope.current() || (isCancellation(error) && !state.conversation?.activeId)) return;
+    if (error.code === "HOST_REVISION_CONFLICT" || error.code === "CONVERSATION_CHANGED") {
+      if (await reloadHostWorkspace({message, attachments, skillTrial, skillChoice})) {
+        const reason = error.code === "CONVERSATION_CHANGED"
+          ? "会话已更新，草稿未发送。请核对会话后再发送。" : friendlyError(error);
+        toast(reason, true, "host-default");
+      }
+      return;
+    }
+    if (state.conversation?.activeId) {
+      conversations.failSend(idempotencyKey, message, error, friendlyError(error));
+      if (skillChoice && !state.composerSkillChoice && form.elements.message.value === message) {
+        void skillPicker.expand(skillChoice);
+      }
       return;
     }
     if (!error.rendered) {
@@ -1548,6 +1618,7 @@ function attachDispatchCancel(runId, dispatchId, stopGeneration = false) {
         `/api/chat/dispatches/${encodeURIComponent(dispatchId)}/${stopGeneration ? "stop-generation" : "cancel"}`,
         { method: "POST", body: {}, csrf: true },
       );
+      if (state.liveMessages && state.liveMessages.get(runId) !== live) return;
       if (stopGeneration) {
         const labels = {stopped: "已停止生成回复", completed: "回复已完成", unknown: "原运行状态待核对"};
         addLiveProgress(runId, labels[receipt.runState] || "原运行状态待核对", "active");
@@ -1823,6 +1894,7 @@ async function queryOaPending(payload) {
 }
 
 async function continueTask(task, button) {
+  if (state.conversation?.activeId) return conversations.continueTask(task.task_id, button);
   const scope = sessionScope;
   const api = scopedApi(scope);
   if (!task?.task_id || button.disabled) return;
@@ -1917,6 +1989,8 @@ function refreshWorkspaceState() {
 }
 
 async function reconcileTimeline() {
+  if (state.conversationBlocked) return;
+  if (state.conversation?.activeId) return conversations.refresh();
   const scope = sessionScope;
   const api = scopedApi(scope);
   if (!state.account || state.timelineReconcileActive) return;
@@ -1966,7 +2040,7 @@ async function checkClientVersion() {
 }
 
 function openTimelineStream() {
-  if (!state.account) return;
+  if (!state.account || state.conversationBlocked || state.conversation?.activeId) return;
   const scope = sessionScope.replace("timeline-stream");
   lifecycle.clearTimer(state.timelineReconnectTimer);
   state.timelineReconnectTimer = null;

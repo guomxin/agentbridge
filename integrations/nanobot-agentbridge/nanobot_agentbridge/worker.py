@@ -21,6 +21,7 @@ from nanobot_agentbridge import COORDINATOR_VERSION, VERSION
 from nanobot_agentbridge.cards import RUN_BUDGET_SECONDS, credential_wait_budget, wait_for_credential
 from nanobot_agentbridge.private_files import private_text
 from nanobot_agentbridge.runtime import Conversation, run_readonly
+from nanobot_agentbridge.shared_conversation import VERSION_META, shared_turn
 from nanobot_agentbridge.turn_transport import TracedSession, category, phase, transport
 
 
@@ -50,6 +51,8 @@ async def verify_subject(session, request) -> tuple[dict,str]:
     if registration.isError:
         raise PermissionError("Central host registration failed")
     profile_meta = dict(meta)
+    if coordinator:
+        profile_meta[VERSION_META] = 1
     tg_match = re.fullmatch(r"telegram:([0-9]+):([0-9]+)", str(request.get("endpointKey") or ""))
     if tg_match:
         profile_meta["io.agentbridge/telegram-identity"] = {
@@ -61,6 +64,7 @@ async def verify_subject(session, request) -> tuple[dict,str]:
     if result.isError or payload.get("identity",{}).get("userSubject") != request["subject"]:
         raise PermissionError("Central token subject does not match the provisioned binding")
     accepted = payload.get("host",{}).get("acceptedLevel")
+    request["conversationVersion"] = payload.get("conversationVersion") if accepted == "L3" else None
     request["controlledPrepares"] = payload.get("controlledPrepares",{}) if accepted=="L3" else {}
     access = payload.get("agentToolAccess")
     allowed = access.get("allowedToolNames") if isinstance(access, dict) else None
@@ -70,6 +74,8 @@ async def verify_subject(session, request) -> tuple[dict,str]:
         request["telegramIdentityVerified"] = payload.get("telegramIdentityVerified") is True
     if accepted not in levels:
         raise PermissionError("Unexpected central host compatibility level")
+    if request["conversationVersion"] == 1:
+        meta = {**meta, VERSION_META: 1}
     return meta,accepted
 
 
@@ -150,6 +156,23 @@ async def run(request: dict) -> None:
                 verified = await verify_telegram_binding(session,request["instance"],binding.subject,meta,request["endpointKey"])
             if not verified:
                 raise PermissionError("Telegram identity has no active central binding")
+
+        async def generate(system, history, check):
+            from .provider import conversation_completion
+            trace("model")
+            return await conversation_completion(config, system, history, request["message"], check)
+
+        answer = await shared_turn(
+            session, meta, level=level, version=session_request.get("conversationVersion"),
+            endpoint=request["endpointKey"], key=request.get("requestKey"), run=request["runId"],
+            message=request["message"], extras=bool(request.get("media")) or request.get("trial") is not None,
+            generate=generate, require_shared=request.get("requireShared", False),
+        )
+        if answer is not None:
+            await emit(answer)
+            print(json.dumps({"kind": "final", "text": answer}, ensure_ascii=False), flush=True)
+            return
+
         async def deliver(target, card, *, task_meta=None):
             if target!=binding:
                 raise PermissionError("Card binding unavailable")

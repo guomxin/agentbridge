@@ -266,7 +266,7 @@ class NanoBotGatewayClient:
         status = {"available": available, "recoverable": False,
                   "code": None if available else "PI_BINDINGS_UNAVAILABLE",
                   "adapterVersion": result.get("adapterVersion"),
-                  "capabilities": [name for name in ("chat", "credential_card", "attachments", "skill_trial", "skills", "skill_model")
+                  "capabilities": [name for name in ("chat", "credential_card", "attachments", "skill_trial", "skills", "skill_model", "shared_text_v1")
                                    if name in capabilities]}
         if self.host_type == "pi":
             if result.get("sdkVersion") != "1.6.0" or result.get("acceptedLevel") not in ("L1", "L2", "L3"):
@@ -359,7 +359,8 @@ class NanoBotGatewayClient:
         if trial:
             fields = ("dispatch_id", "draft_id", "expected_revision", "profile")
             payload["trial"] = {field: trial[field] for field in fields}
-        result = self._request("accept", {**payload, "message": message, **({"attachments":attachments} if attachments else {})})
+        extra = {"requireShared": True} if dispatch.get("requireShared") is True else {}
+        result = self._request("accept", {**payload, **extra, "message": message, **({"attachments":attachments} if attachments else {})})
         run_id = result.get("runId")
         if not isinstance(run_id, str) or not run_id:
             raise GatewayRequestError(

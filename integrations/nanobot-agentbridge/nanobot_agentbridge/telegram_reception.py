@@ -60,10 +60,36 @@ async def receive(host,record,body):
     from aiohttp import web
     from .session_pool import open_host_session
     req=host.worker_payload(record,None)
+    body=dict(body)
+    intent=body.pop("conversation",None)
+    resolved={}
     async with open_host_session(host,req,lane='telegram-reception') as (session,meta,level):
+        if intent and level=="L3":
+            meta={**meta, "io.agentbridge/conversation-version":1}
         current=await scope(session,meta,record)
+        if intent and level=="L3" and current.get("conversationVersion")==1:
+            if not isinstance(intent,dict) or type(body.get("messageId")) is not int:
+                raise web.HTTPForbidden()
+            key="tg:"+record["endpoint_key"][9:]+":"+str(body["messageId"])
+            data={**intent, "endpointKey":record["endpoint_key"], "requestKey":key}
+            delivering=intent.get("kind")=="deliver"
+            if not delivering:
+                stamp=received_time(body.get("receivedAt"))
+                if current["generationScoped"] and stamp.timestamp()<=current["receptionFloor"]:
+                    raise web.HTTPForbidden()
+                data["receivedAt"]=int(stamp.timestamp())
+            reply=await session.call_tool("agentbridge_host_conversation",
+                {"action":"deliver" if delivering else "receive","data":data},meta=meta)
+            decision=reply.structuredContent
+            if reply.isError or not isinstance(decision,dict):
+                raise web.HTTPServiceUnavailable()
+            if delivering:
+                return {"allowed":decision.get("allowed") is True, "stopped":decision.get("stopped") is True}
+            if decision.get("mode") not in ("legacy","shared","stop"):
+                raise web.HTTPServiceUnavailable()
+            resolved={"conversation":decision}
     if not current['generationScoped']:
-        return {'accepted':True,'generationScoped':False}
+        return {'accepted':True,'generationScoped':False,**resolved}
     if level not in {'L2','L3'}:
         raise web.HTTPForbidden()
     stamp=received_time(body.get('receivedAt'))
@@ -75,7 +101,7 @@ async def receive(host,record,body):
             raise web.HTTPForbidden()
     else:
         result=_freeze_local_source(host,record,body,current['pairingRef'])
-    return {'accepted':True,'generationScoped':True,**result}
+    return {'accepted':True,'generationScoped':True,**result,**resolved}
 
 
 async def validate(host,record,key,*,opened=None):
@@ -109,6 +135,17 @@ async def validate(host,record,key,*,opened=None):
     return body
 
 
+def _intent(msg):
+    from agentbridge.core.chat_mirror import public_mirror_text
+    text=(msg.get("text") or "").strip()
+    if "reply_to_message" not in msg and public_mirror_text(text, maximum=20000):
+        if re.fullmatch(r"/(?:threads|private|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
+            return {"kind":"command","command":text}
+        if not text.startswith("/"):
+            return {"kind":"text","inputHash":hashlib.sha256(text.encode()).hexdigest()}
+    return {"kind":"unsupported"}
+
+
 def preflight(pilot,msg,chat,message,binding,digest):
     from agentbridge.workspace.gateway import GatewayRequestError
     from .telegram_errors import TelegramUnavailable
@@ -123,7 +160,7 @@ def preflight(pilot,msg,chat,message,binding,digest):
     while True:
         try:
             value=pilot.gateway._request('telegram-received-source',{
-                'binding':binding,'messageId':message,'receivedAt':stamp})
+                'binding':binding,'messageId':message,'receivedAt':stamp,'conversation':_intent(msg)})
             if value.get('accepted') is not True or type(value.get('generationScoped')) is not bool:
                 raise TelegramUnavailable('Original intake acknowledgement unavailable')
             if value['generationScoped']:
@@ -137,6 +174,18 @@ def preflight(pilot,msg,chat,message,binding,digest):
                         (pilot.bot_id,chat,message)).fetchone()
                     if tuple(original)!=(frozen,value['pairingRef'],stamp):
                         raise TelegramUnavailable('Original intake scope changed')
+            decision=value.get("conversation") or {}
+            if decision.get("mode")=="stop":
+                with pilot.db:
+                    first=pilot.db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,'conversation_notice',NULL,NULL)",
+                        (pilot.bot_id,chat,message,binding["user_subject"],digest)).rowcount
+                if first:
+                    pilot.deliver(chat,message,decision["reason"])
+                return False
+            if decision.get("mode")=="shared":
+                with pilot.db:
+                    pilot.db.execute("INSERT OR IGNORE INTO telegram_conversation_messages VALUES(?,?,?)",
+                        (pilot.bot_id,chat,message))
             return True
         except GatewayRequestError as exc:
             binding_code=pilot.host_type.upper()+'_BINDING_UNAVAILABLE'

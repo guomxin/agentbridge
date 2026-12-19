@@ -1,0 +1,400 @@
+"""Six real entry points backed by a single skill catalog and isolated read-only data.
+
+Run via tests/support/conversation_matrix.sh --six --skills on macOS.
+"""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Event
+
+from agentbridge.core.business_skills import skill_bundle
+from agentbridge.database.independent import IndependentDatabase
+from agentbridge.workspace.skill_choice import host_message
+from tests.support.conversation_matrix import (
+    change,
+    content,
+    instance_id,
+    marks,
+    select_host,
+    view,
+    web_receipt,
+    web_request,
+)
+from tests.support.conversation_matrix_fixture import VERSIONS
+from tests.support.conversation_matrix_gateway import ADAPTER, SDK
+from tests.support.skill_three_host_scenarios import DAY, RECORDS, SOURCE, _unnarrowed_day_log_query, scenario
+
+LOG = "log-review"
+TRACK = "issue-tracking"
+SIMILAR = "similar-cases"
+LOG_SKILLS = {LOG: "review", TRACK: "track", SIMILAR: "search"}
+SUMMARY = f"请总结合成日志库中人员编号 17 在 {DAY} 的工作日志"
+TRACKING = f"请根据合成日志库中人员编号 17 在 {DAY} 的工作日志，追踪暮云接口的进展。"
+SEARCH = f"请在合成日志库中人员编号 17 在 {DAY} 的工作日志里寻找接口联调的相似案例。"
+WEEKLY = "只用这两句写周报并逐句核对原文：联调已完成，测试还没补。"
+FOLLOW = "把刚才的答复改成一句话。"
+OPTIONAL = "references/weekly-check.md"
+ENDPOINTS = (
+    "openclaw-web",
+    "pi-telegram",
+    "nanobot-web",
+    "openclaw-telegram",
+    "pi-web",
+    "nanobot-telegram",
+)
+
+
+def catalog(user):
+    return user.get("/api/skills").raise_for_status().json()
+
+
+def dispatch(user, bots, endpoint, prompt, choice=None, *, replay=False):
+    host, channel = endpoint.split("-")
+    if channel == "telegram":
+        assert not replay
+        original = host_message(choice, prompt) if choice else prompt
+        return original, bots[host].send(original)
+    select_host(user, host)
+    body = web_request(prompt, view(user))
+    if choice:
+        body["skillChoice"] = choice
+    end = web_receipt(user, body)
+    if replay:
+        duplicate = web_receipt(user, body)
+        assert all(end[key] == duplicate[key] for key in ("dispatchId", "runId", "text"))
+    return prompt, end["text"]
+
+
+class SkillSuite:
+    def __init__(self, stack, central):
+        self.owner = central.subjects["a"]
+        self.service = central.service
+        self.observer = stack.enter_context(scenario(self.service, self.owner, expanded=True))
+        self.observer.select({})
+        self.weekly = self.observer.weekly
+        self.profiles = {**LOG_SKILLS, self.weekly: "use"}
+        self.snapshots = {sid: self.service.skills.current(sid) for sid in self.profiles}
+        self.bundles = {
+            sid: skill_bundle({"snapshot": self.snapshots[sid], "profile": profile})
+            for sid, profile in self.profiles.items()
+        }
+        self.optional_text = self.snapshots[self.weekly]["resources"][OPTIONAL]
+        self.records = []
+
+    def selection(self, sid):
+        result = {
+            "skill_id": sid,
+            "profile": self.profiles[sid],
+            "version": self.snapshots[sid]["manifest"]["version"],
+        }
+        if sid in LOG_SKILLS:
+            result["source_id"] = SOURCE
+        return result
+
+    def check_catalog(self, users, models):
+        first = catalog(users["a"])
+        second = catalog(users["b"])
+        assert not second["items"] and not second["source_names"]
+        assert first["source_names"] == {SOURCE: "合成日志库"}
+        items = {item["id"]: item for item in first["items"]}
+        for sid, profile in self.profiles.items():
+            item = items[sid]
+            assert item["assigned"] and item["profiles"][profile]["available"]
+            assert item["version"] == self.snapshots[sid]["manifest"]["version"]
+            assert item["content_hash"] == self.snapshots[sid]["content_hash"]
+        for model in models.values():
+            model.skill_reply = self.model_reply
+        print("Skill catalog, published version, user assignment and source checks passed")
+
+    def model_reply(self, messages):
+        """Emit distinct fixture answers only if the actual model input contains the evidence."""
+        system = content(messages[0])
+        if all(r["content"] in system for r in RECORDS):
+            if self.bundles[LOG]["content"] in system:
+                return f"{DAY} 的两条日志显示，暮云接口已完成联调，待回归。蓝湾资料已归档。"
+            if self.bundles[TRACK]["content"] in system:
+                return f"{DAY} 暮云接口联调已完成，回归结果待核对。"
+            if self.bundles[SIMILAR]["content"] in system:
+                return f"{DAY} 可参考暮云接口联调记录，回归结果未确认。"
+        if self.bundles[self.weekly]["content"] in system:
+            answer = "周报整理结果，联调已完成，测试待补。"
+            if self.optional_text in system:
+                answer += "已逐句核对原文。"
+            return answer
+        count = sum(item["role"] == "assistant" for item in messages)
+        return f"普通对话，当前可见 {count} 轮历史。"
+
+    def counters(self, models):
+        return (
+            {name: len(model.calls) for name, model in models.items()},
+            len(self.observer.queries),
+            len(self.service.skills.load_history(self.owner, limit=100)),
+        )
+
+    def check_load(self, host, sid, optional, before, body, system):
+        """Check the persisted binding, resource events and what reached the model independently."""
+        with self.service.skills._connect() as db:
+            row = db.execute(
+                """SELECT dedupe_key, payload_json FROM skill_load_events
+                   WHERE user_subject=? ORDER BY rowid DESC LIMIT 1""",
+                (self.owner,),
+            ).fetchone()
+        event = json.loads(row["payload_json"])
+        binding = self.service.skills.binding(self.owner, row["dedupe_key"])
+        pin = self.selection(sid)
+        assert event["agent_host"] == host and event["status"] == "succeeded"
+        assert all(event[k] == binding[k] == pin[k] for k in ("skill_id", "version", "profile"))
+        assert binding["snapshot"] == self.snapshots[sid]
+        assert (binding["settings"]["source_id"] or None) == pin.get("source_id")
+        assert binding["binding_id"] not in json.dumps(body)
+        bundle = self.bundles[sid]
+        assert event["loaded_resources"] == bundle["loaded_resources"]
+        assert event.get("optional_resources_read", []) == ([OPTIONAL] if optional else [])
+        assert system.count(bundle["content"]) == 1
+        assert system.count(self.optional_text) == int(optional)
+        if sid in LOG_SKILLS:
+            assert event["last_read"]["coverage"] == "complete"
+            (query,) = self.observer.queries[before:]
+            assert query["capability"] == "database.logs.query" and query["source_id"] == SOURCE
+            assert _unnarrowed_day_log_query(query["arguments"])
+            assert sorted(query["returned_log_ids"]) == [71, 72]
+            assert all(record["content"] in system for record in RECORDS)
+        resources = event["loaded_resources"] + event.get("optional_resources_read", [])
+        return {
+            "id": sid,
+            "name": binding["snapshot"]["manifest"]["name"],
+            "version": pin["version"],
+            "profile": pin["profile"],
+            "source_id": pin.get("source_id"),
+            "content_hash": binding["snapshot"]["content_hash"],
+            "resources": [
+                {"path": path, "sha256": sha256(binding["snapshot"]["resources"][path].encode()).hexdigest()}
+                for path in resources
+            ],
+        }
+
+    def turn(self, user, bots, models, endpoint, case, prompt, sid=None, choice=None, *, replay=False):
+        host, channel = endpoint.split("-")
+        previous = view(user)["messages"]
+        calls, reads, loads = self.counters(models)
+        print(case, endpoint)
+        original, reply = dispatch(user, bots, endpoint, prompt, choice, replay=replay)
+        after_calls, after_reads, after_loads = self.counters(models)
+        assert after_calls == {key: n + int(key == host) for key, n in calls.items()}
+        assert not any(model.failures for model in models.values())
+        assert after_reads == reads + int(sid in LOG_SKILLS)
+        assert after_loads == loads + int(bool(sid))
+        body = models[host].calls[-1]
+        assert not body.get("tools") and not body.get("previous_response_id")
+        assert not marks(body)
+        wire = json.dumps(body, ensure_ascii=False)
+        assert all(word not in wire for word in ("FILE_SENTINEL_", "次日才开始回归", "雨桐采购"))
+        messages = body["messages"]
+        assert messages[0]["role"] == "system"
+        history = [] if sid in LOG_SKILLS else previous[-40:]
+        expected = [(row["role"], row["text"]) for row in history] + [("user", original)]
+        assert [(row["role"], content(row)) for row in messages[1:]] == expected
+        system = content(messages[0])
+        assert all(bundle["content"] not in system for key, bundle in self.bundles.items() if key != sid)
+        if sid not in LOG_SKILLS:
+            assert not any(record["content"] in system for record in RECORDS)
+        optional = case == "weekly-auto-check"
+        skill = self.check_load(host, sid, optional, reads, body, system) if sid else None
+        assert reply == self.model_reply(messages)
+        current = view(user)["messages"]
+        assert current[:-2] == previous
+        for row, role, text in zip(current[-2:], ("user", "assistant"), (original, reply), strict=True):
+            assert row["role"] == role and row["text"] == text
+            assert (row["hostType"], row["instanceId"], row["channel"]) == (host, instance_id(host), channel)
+            assert row.get("skill") == skill
+        self.records.append(
+            {
+                "endpoint": endpoint,
+                "case": case,
+                "previousPairs": len(history) // 2,
+                "replay": replay,
+                "skill": skill,
+                "requiredBundleSha256": sha256(self.bundles[sid]["content"].encode()).hexdigest()
+                if sid
+                else None,
+                "optional": [OPTIONAL] if optional else [],
+                "logRows": 2 if sid in LOG_SKILLS else 0,
+            }
+        )
+
+    def check_commands(self, user, bots, models):
+        def business_counts():
+            with self.service.tasks._connect() as db:
+                return tuple(
+                    db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+                    for table in ("agent_tasks", "operations", "field_submissions", "write_authorizations")
+                )
+
+        before = self.counters(models)
+        business_before = business_counts()
+        shared = {
+            item["id"]: item for item in user.get("/api/skills?shared=1").raise_for_status().json()["items"]
+        }
+        assert set(self.profiles) | {"oa-work-log", "oa-pending"} == set(shared)
+        assert set(shared["oa-work-log"]["profiles"]) == {"preview", "fill"}
+        assert set(shared["oa-pending"]["profiles"]) == {"single", "batch"}
+        for sid, profile in LOG_SKILLS.items():
+            assert shared[sid]["profiles"][profile]["read_paths"] == {SOURCE: ["database.logs.query"]}
+        for end in ENDPOINTS:
+            print("catalog, stale version and missing scope", end)
+            _, listing = dispatch(user, bots, end, "查看可用助手")
+            assert view(user)["messages"][-1]["text"] == listing
+            assert all(item["name"] in listing for item in shared.values())
+            bad = {**self.selection(LOG), "version": "999.0.0"}
+            host, channel = end.split("-")
+            if channel == "web":
+                select_host(user, host)
+                response = user.post(
+                    "/api/chat/send-stream", json={**web_request(SUMMARY, view(user)), "skillChoice": bad}
+                )
+                assert response.status_code in (400, 409)
+            else:
+                _, error = dispatch(user, bots, end, SUMMARY, bad)
+                assert "版本" in error
+            _, clarification = dispatch(user, bots, end, "请总结今天的工作日志。", self.selection(LOG))
+            assert "人员编号" in clarification
+            _, missing = dispatch(
+                user, bots, end, "只使用技能 ID：oa-work-log，模式：fill，请求：提交工作日志。"
+            )
+            assert "OA" in missing and "已办" in missing and "已发" in missing
+            assert not view(user)["messages"][-1].get("task")
+        assert before == self.counters(models)
+        assert business_before == business_counts()
+        print("Directory and stale-version checks passed on all six entry points")
+
+    def check_preference(self, user, bots, models):
+        choice = self.selection(self.weekly)
+        initial = view(user)
+        active = change(user, initial, "preference", conversationId=initial["activeId"], skillChoice=choice)
+        current = next(item for item in active["conversations"] if item["id"] == active["activeId"])
+        assert current["skillChoice"] == choice
+        for end in ENDPOINTS:
+            self.turn(user, bots, models, end, "preference", "联调已完成，测试待补。", self.weekly)
+        self.turn(user, bots, models, "openclaw-telegram", "override", FOLLOW, choice={"disabled": True})
+        self.turn(user, bots, models, "pi-web", "override", SUMMARY, LOG, self.selection(LOG))
+        assert (
+            next(item for item in view(user)["conversations"] if item["id"] == active["activeId"])[
+                "skillChoice"
+            ]
+            == choice
+        )
+        print("Saved assistant and one-turn overrides passed")
+
+    def revoke_and_check(self, user, bots, models):
+        # Even summaries produced on a different host may contain material from a revoked source.
+        self.turn(user, bots, models, "nanobot-web", "before-revoke", SUMMARY, LOG)
+        self.turn(user, bots, models, "openclaw-telegram", "before-revoke-follow", FOLLOW)
+        assert len(view(user)["messages"]) == 4
+        grants = IndependentDatabase(self.service.home).grants
+        # Revoke after the real Gateway's HTTP request arrives and before it can send the answer.
+        select_host(user, "openclaw")
+        body = {**web_request(SUMMARY + "（INPUT_V1）", view(user)), "skillChoice": self.selection(LOG)}
+        started, release = Event(), Event()
+        model = models["openclaw"]
+        model.gate = ("INPUT_V1", started, release)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            inflight = pool.submit(user.post, "/api/chat/send-stream", json=body)
+            try:
+                assert started.wait(12)
+                system = content(model.calls[-1]["messages"][0])
+                assert all(record["content"] in system for record in RECORDS)
+                grants.set(self.owner, [], source_id=SOURCE)
+            finally:
+                release.set()
+                model.gate = None
+            stopped = inflight.result(timeout=15).raise_for_status().text
+            assert '"error"' in stopped and not marks(stopped)
+        assert not catalog(user)["source_names"]
+        visible = view(user)["messages"]
+        assert not visible
+        for end in ENDPOINTS:
+            self.turn(user, bots, models, end, "after-revoke", "请确认还能正常对话。")
+            wire = json.dumps(models[end.split("-")[0]].calls[-1], ensure_ascii=False)
+            assert "暮云接口" not in wire and "蓝湾资料" not in wire
+        self.service.skills.save(
+            "user:" + self.owner,
+            {},
+            expected_revision=catalog(user)["revision"],
+            actor="fixture",
+            reason="isolated shared assignment revocation",
+        )
+        assert not catalog(user)["items"]
+        before = self.counters(models)
+        for end in ENDPOINTS:
+            _, listing = dispatch(user, bots, end, "查看可用助手")
+            assert "暂无可用助手" in listing
+        assert before == self.counters(models)
+        print("Data grant and skill assignment revocation checks passed")
+
+    def run(self, users, bots, models, labels):
+        user = users["a"]
+        initial = view(user)
+        ends = {e["hostType"] + "-" + e["channel"]: e["id"] for e in initial["endpoints"]}
+        assert set(ends) == set(labels) == set(ENDPOINTS)
+
+        def create(title):
+            change(user, view(user), "create", title=title, endpointIds=list(ends.values()))
+
+        create("三宿主技能验收")
+        # Rotate the starting endpoint so each follow-up changes both channel and host.
+        cases = [
+            ("log-explicit", SUMMARY, LOG, self.selection(LOG)),
+            ("disabled", WEEKLY, None, {"disabled": True}),
+            ("log-auto", SUMMARY, LOG, None),
+            ("follow", FOLLOW, None, None),
+            ("weekly-auto-check", WEEKLY, self.weekly, None),
+            ("weekly-explicit", "请写周报：需求已确认，文档待补。", self.weekly, self.selection(self.weekly)),
+            ("tracking-auto", TRACKING, TRACK, None),
+            ("search-auto", SEARCH, SIMILAR, None),
+        ]
+        for start in range(len(ENDPOINTS)):
+            for index, case in enumerate(cases):
+                end = ENDPOINTS[(start + index) % len(ENDPOINTS)]
+                self.turn(user, bots, models, end, *case, replay=index == 0 and end.endswith("web"))
+        assert len({(r["case"], r["endpoint"]) for r in self.records}) == len(cases) * len(ENDPOINTS)
+        assert not view(users["b"])["messages"]
+        create("目录及版本验收")
+        self.check_commands(user, bots, models)
+        create("会话助手偏好")
+        self.check_preference(user, bots, models)
+        create("来源及助手撤权")
+        self.revoke_and_check(user, bots, models)
+        assert not self.service.denied_business_attempts
+        assert not catalog(users["b"])["items"]
+        with self.service.skills._connect() as db:
+            for table in ("field_submissions", "write_authorizations"):
+                assert db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] == 0
+        report = Path("output/context-isolation-lab/conversation-matrix-skills/results.json")
+        report.parent.mkdir(parents=True, exist_ok=True)
+        result = {
+            "transport": "loopback only, synthetic model, Telegram Bot API and read-only data",
+            "sdk": {"pi": "1.6.0", "nanobot": "0.4.2", "openclaw": SDK},
+            "adapters": {**VERSIONS, "openclaw": ADAPTER},
+            "versionSource": "working-tree",
+            "endpoints": list(ENDPOINTS),
+            "cases": [case[0] for case in cases],
+            "turns": self.records,
+            "logQueries": len(self.observer.queries),
+            "skillLoads": len(self.service.skills.load_history(self.owner, limit=100)),
+            "catalogAndVersionChecks": True,
+            "missingWorkLogSourceBlocked": True,
+            "noPrivateReplay": True,
+            "assignmentRevoked": True,
+            "preferenceAndOverrides": True,
+            "grantRevoked": True,
+            "lateGatewayAnswerBlocked": True,
+            "writeAuthorizations": 0,
+        }
+        with NamedTemporaryFile("w", dir=report.parent, delete=False) as stream:
+            json.dump(result, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        Path(stream.name).replace(report)
+        print(report)

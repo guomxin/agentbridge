@@ -1,0 +1,573 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {createConversations, conversationSelection} from "../agentbridge/workspace/static/workspace_conversations.mjs";
+import {createComposer} from "../agentbridge/workspace/static/workspace_forms.mjs";
+import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
+import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
+import {createChatStream} from "../agentbridge/workspace/static/workspace_stream.mjs";
+import {createChatProgress} from "../agentbridge/workspace/static/workspace_progress.mjs";
+import {createSkillPicker, createSkillLibrary} from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
+import {createDocument, descendants} from "./workspace_dom_fixture.mjs";
+
+const endpoints = [
+  {id:"p", instanceId:"pi1", hostType:"pi", channel:"web", label:"Pi · 网页"},
+  {id:"n", instanceId:"nano1", hostType:"nanobot", channel:"web", label:"NanoBot · 网页"},
+  {id:"tg", instanceId:"nano1", hostType:"nanobot", channel:"telegram", label:"NanoBot · Telegram", activeId:"a"},
+];
+const active = {
+  revision:7, activeId:"a", endpoints,
+  conversations:[
+    {id:"a", title:"跨端", endpointIds:["p","n","tg"], available:true},
+    {id:"b", title:"网页", endpointIds:["p"], available:true},
+  ],
+  messages:[
+    {...endpoints[2], seq:1, role:"user", text:"跨端提问"},
+    {...endpoints[2], seq:2, role:"assistant", text:"跨端回答"},
+    {...endpoints[0], seq:3, role:"user", text:"切回网页"},
+  ],
+};
+
+async function fixture(data = active) {
+  const document = createDocument(), elements = new Map();
+  const $ = selector => {
+    if (!elements.has(selector)) elements.set(selector, document.createElement("div"));
+    return elements.get(selector);
+  };
+  const input = $("#chat-form textarea[name='message']");
+  input.value = "";
+  $("#chat-form").elements = {message:input};
+  const panel = $("#conversation-panel");
+  panel.showModal = () => { panel.open = true; };
+  panel.close = () => { panel.open = false; };
+  const scope = createLifecycle().scope();
+  const state = {account:{}, hostChoices:{default_instance_id:"pi1"}, composerAttachments:[],
+    localMessages:new Map(), liveMessages:new Map(), activeStreams:new Map()};
+  const f = {document, $, input, scope, state, panel, data, posts:[], reloads:[], warnings:[], approvals:[],
+    views:[], details:[], sends:[]};
+  const ui = createConversations({document, $, state, getScope:() => scope, scrollChat(){},
+    switchView:view => f.views.push(view), loadTaskDetail:id => f.details.push(id),
+    executeChatMessage:(...args) => f.sends.push(args),
+    toast:text => f.warnings.push(text), confirm:() => f.approvals.shift(),
+    messageElement: message => Object.assign(document.createElement("article"), {
+      textContent:[message.text, message.sourceLabel].join(" "),
+    }),
+    api:async (path, options) => {
+      assert.equal(path, "/api/conversations");
+      if (options.method === "POST") {
+        assert.ok(options.csrf);
+        f.posts.push(options.body);
+        if (f.postError) throw f.postError;
+      }
+      return f.data;
+    },
+    reload:switching => f.reloads.push(switching),
+  });
+  ui.reset();
+  ui.bind();
+  await ui.load(scope);
+  ui.sync();
+  return Object.assign(f, {ui, open:$("#conversation-open").events.click,
+    action:label => descendants($("#conversation-list")).find(node => node.tag === "button" && node.textContent === label),
+  });
+}
+
+test("create selects the current web endpoint and only explicitly checked additional members", async () => {
+  const f = await fixture({revision:0, activeId:null, endpoints, conversations:[], messages:[]});
+  await f.open();
+  assert.equal(f.panel.open, true);
+  const inputs = descendants(f.$("#conversation-endpoints")).filter(node => node.tag === "input");
+  assert.deepEqual(inputs.map(item => [item.value,item.checked,item.disabled]), [
+    ["p",true,true], ["n",false,false], ["tg",false,false],
+  ]);
+  inputs[1].checked = inputs[2].checked = true;
+  f.$("#conversation-title").value = "   ";
+  const submit = () => f.$("#conversation-create").events.submit({preventDefault() {}});
+  await submit();
+  assert.equal(f.posts.length, 0);
+  f.$("#conversation-title").value = "  共享  ";
+  f.input.value = "未发送的私有草稿";
+  f.approvals.push(false, true);
+  await submit();
+  assert.equal(f.posts.length, 0);
+  await submit();
+  assert.deepEqual(f.posts, [{action:"create", title:"共享", expectedRevision:0, endpointIds:["p","n","tg"]}]);
+  assert.deepEqual(f.reloads, [true]);
+});
+
+test("switching web and leaving web preserve Telegram membership; global clear and close require confirmation", async () => {
+  const f = await fixture();
+  await f.open();
+  assert.match(f.$("#conversation-list").textContent, /NanoBot · Telegram（使用中）/);
+  for (const [label, action, conversationId] of [
+    ["进入会话","select","b"], ["网页退出共享","leave","a"], ["清空记录","clear","a"], ["永久关闭","close","a"],
+  ]) {
+    const button = f.action(label);
+    if (["clear","close"].includes(action)) {
+      f.approvals.push(false, true);
+      await button.events.click();
+      assert.equal(f.posts.length, 0);
+    }
+    await button.events.click();
+    assert.deepEqual(f.posts.pop(), {action, conversationId, expectedRevision:7});
+  }
+  assert.deepEqual(f.reloads, [true,true,false,true]);
+});
+
+test("Telegram-only conversations are visible but cannot be selected from a web host", async () => {
+  const f = await fixture({...active, revision:0, activeId:null, messages:[],
+    conversations:[{id:"tg-only", title:"私聊", endpointIds:["tg"], available:true}]});
+  await f.open();
+  assert.equal(f.action("仅 Telegram").disabled, true);
+  f.approvals.push(true);
+  await f.action("永久关闭").events.click();
+  assert.deepEqual(f.posts, [{action:"close", conversationId:"tg-only", expectedRevision:0}]);
+  assert.deepEqual(f.reloads, [false]);
+});
+
+test("missing default web member blocks sending but permits exit; revoked membership also removes history", async () => {
+  const f = await fixture();
+  f.state.hostChoices.default_instance_id = "other";
+  f.ui.sync();
+  assert.equal(f.$("#chat-form").inert, true);
+  assert.match(f.$("#conversation-notice").textContent, /未加入/);
+  await f.open();
+  assert.equal(f.action("请先切换宿主").disabled, true);
+  assert.equal(f.$("#conversation-create").hidden, true);
+  assert.ok(f.action("网页退出共享"));
+  f.panel.close();
+  f.state.hostChoices.default_instance_id = "pi1";
+  f.data = {...active, conversations:active.conversations.map(item => ({...item, available:false}))};
+  await f.ui.refresh();
+  assert.equal(f.$("#chat-messages").textContent, "");
+  assert.equal(f.$("#chat-form").inert, true);
+  assert.match(f.$("#conversation-notice").textContent, /失效/);
+});
+
+test("actual chat, history, SSE and refresh entry points show only the selected shared history", async () => {
+  const f = await fixture();
+  const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
+  const functions = ["loadChat", "loadMoreHistory", "openTimelineStream", "reconcileTimeline", "renderChatTimeline"];
+  const code = functions.map(name => {
+    const start = source.lastIndexOf("\n", source.indexOf("function " + name + "(")) + 1;
+    return source.slice(start, source.indexOf("\n}", start) + 2);
+  });
+  const ui = new Function("state", "conversations", "readingScroll", "markWorkspaceTiming",
+    code.join("\n") + "\nlet initialReading = null; return {" + functions.join(",") + "};")(f.state, f.ui, null, () => {});
+  const chat = f.$("#chat-messages");
+  chat.append(Object.assign(f.document.createElement("article"), {textContent:"私有对话"}));
+  f.state.historyMessages = new Map([["legacy", "旧历史"]]);
+  f.state.taskCards = new Map([["task", "任务"]]);
+  await ui.loadChat();
+  assert.match(chat.textContent, /跨端提问 NanoBot · nano1 · Telegram.*跨端回答.*切回网页 Pi · pi1 · 网页/);
+  assert.doesNotMatch(chat.textContent, /私有对话|旧历史|任务/);
+  const first = chat.children[0];
+  assert.equal(await ui.loadMoreHistory(), false);
+  ui.openTimelineStream();
+  f.data = {...active, messages:[...active.messages, {...endpoints[0], seq:4, role:"assistant", text:"已同步"}]};
+  await ui.reconcileTimeline();
+  ui.renderChatTimeline();
+  assert.equal(chat.children[0], first);
+  assert.equal(chat.children.length, 4);
+  assert.match(chat.textContent, /已同步/);
+  f.data = {...active, activeId:"b", revision:8};
+  await ui.loadChat();
+  assert.equal(chat.children.length, 0);
+  assert.equal(f.$("#chat-form").inert, true);
+  assert.match(f.$("#conversation-notice").textContent, /刷新/);
+});
+
+test("a late fetch after logout, malformed directory, or stale mutation cannot merge another timeline", async () => {
+  const f = await fixture();
+  const refresh = f.ui.refresh();
+  f.scope.dispose();
+  f.ui.reset();
+  await refresh;
+  assert.equal(f.state.conversation, null);
+  assert.equal(f.$("#chat-messages").textContent, "");
+  const invalid = await fixture({});
+  assert.equal(invalid.state.conversationBlocked, true);
+  assert.equal(invalid.$("#chat-form").inert, true);
+  const stale = await fixture();
+  await stale.open();
+  stale.postError = Object.assign(new Error(), {code:"CONVERSATION_CHANGED"});
+  await stale.action("网页退出共享").events.click();
+  assert.equal(stale.panel.open, false);
+  assert.equal(stale.state.conversationBlocked, true);
+  assert.equal(stale.reloads.length, 0);
+});
+
+test("shared composer sends OA pending requests as text, disables images, draft trials and private daily views", async () => {
+  const f = await fixture();
+  const sent = [];
+  const composer = createComposer({...f, getScope:() => f.scope, skillPicker:{},
+    executeChatMessage:message => sent.push(message), queryOaPending:assert.fail, openToday:assert.fail,
+    toast:message => f.warnings.push(message)});
+  composer.renderComposerTrial();
+  assert.equal(f.$("#composer-skill-picker").hidden, false);
+  assert.equal(f.$("#attach-image").hidden, true);
+  assert.equal(f.$("#image-input").disabled, true);
+  await composer.addComposerFiles([{}]);
+  composer.beginComposerTrial({});
+  const send = () => composer.sendChat({preventDefault(){}, currentTarget:f.$("#chat-form")});
+  f.input.value = "查看我的OA待办";
+  await send();
+  assert.equal(f.input.value, "");
+  f.input.value = "今日清单";
+  await send();
+  assert.equal(f.input.value, "今日清单");
+  f.input.value = "普通问题";
+  await send();
+  assert.deepEqual(sent, ["查看我的OA待办", "普通问题"]);
+  assert.equal(f.warnings.length, 3);
+  const legacy = await fixture({revision:0, activeId:null, endpoints:[], conversations:[], messages:[]});
+  assert.equal(legacy.$("#conversation-open").hidden, true);
+  assert.equal(legacy.$("#chat-form").inert, false);
+});
+
+const skill = {id:"log-review", name:"日志总结", version:"1.2.3", status:"enabled", assigned:true,
+  profiles:{review:{needs_source:true, sources:["mine", "team"]}}};
+const catalog = {source_names:{mine:"个人日志", team:"团队日志"}, items:[
+  skill,
+  {...skill, id:"draft", status:"draft"},
+  {...skill, id:"disabled", status:"disabled"},
+  {...skill, id:"unassigned", assigned:false},
+  {...skill, id:"blocked", profiles:{review:{needs_source:true, missing:["查询权限"]}}},
+]};
+const choice = {skill_id:skill.id, version:skill.version, profile:"review", source_id:"mine"};
+
+test("only a server-linked assistant task can open details or resume by code, without the draft's skill", async () => {
+  const task = {taskId:"original", code:"ABC12345", title:"工作日志填报", kind:"fill", status:"waiting_user"};
+  const withStatus = status => ({...active, messages:[
+    {...active.messages[0], task, text:"继续原任务 12345678"},
+    {...active.messages[1], task:{...task, status, url:"https://private.example.test/"}},
+    {...active.messages[1], seq:3, task:{...task, taskId:"other", code:"wrong"}, text:"继续原任务 ABC12345"},
+  ]});
+  const f = await fixture(withStatus("waiting_user"));
+  f.input.value = "保留草稿";
+  f.state.composerSkillChoice = choice;
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  const actions = () => descendants(chat).filter(n => n.tag === "button");
+  assert.deepEqual(actions().map(button => button.textContent), ["打开原任务", "继续原任务"]);
+  assert.match(chat.textContent, /工作日志填报 · 等待确认/);
+  assert.doesNotMatch(chat.textContent, /private\.example/);
+  assert.equal(descendants(chat).filter(n => n.tag === "a").length, 0);
+  const [open, resume] = actions();
+  await open.events.click();
+  await resume.events.click();
+  assert.deepEqual(f.views, ["tasks", "chat"]);
+  assert.deepEqual(f.details, ["original"]);
+  assert.deepEqual(f.sends, [["继续原任务 ABC12345"]]);
+  assert.equal(f.input.value, "保留草稿");
+  assert.equal(f.state.composerSkillChoice, choice);
+  await f.ui.continueTask("unlinked", {});
+  for (const status of ["succeeded", "outcome_unknown", "canceled", "expired", "failed"]) {
+    f.data = withStatus(status);
+    await f.ui.refresh();
+    assert.deepEqual(actions().map(button => button.textContent), ["打开原任务"]);
+    await resume.events.click();
+  }
+  assert.equal(f.sends.length, 1);
+});
+
+test("conversation changes during navigation cannot send a continuation in the destination", async () => {
+  const task = {taskId:"original", code:"1234ABCD", status:"active"};
+  const f = await fixture({...active, messages:[{...active.messages[1], task}]});
+  const continuing = f.ui.continueTask("original", {});
+  f.state.conversation = {...active, activeId:"b", revision:8};
+  await continuing;
+  assert.equal(f.sends.length, 0);
+});
+const withSetting = (skillChoice, revision) => ({...active, revision, conversations:[
+  {...active.conversations[0], skillChoice, skillName:"日志总结", sourceName:"个人日志"}, active.conversations[1],
+]});
+
+function skillControls(f) {
+  const bodies = [], paths = [];
+  const {document, $, state, scope, input} = f;
+  const shared = {document, $, state, getScope:() => scope, toast:message => f.warnings.push(message)};
+  const picker = createSkillPicker({...shared, savePreference:f.ui.savePreference,
+    api:async path => { paths.push(path); return catalog; }});
+  picker.bind();
+  const {fetchChatStreamResponse} = createWorkspaceRequests({document:{cookie:""},
+    fetch:async (path, request) => {
+      assert.equal(path, "/api/chat/send-stream");
+      bodies.push(JSON.parse(request.body));
+    }});
+  const composer = createComposer({...shared, skillPicker:picker, openToday:assert.fail, queryOaPending:assert.fail,
+    executeChatMessage:(message, _, attachments, skillTrial, accepted, canceled, continuation, skillChoice) =>
+      fetchChatStreamResponse({message, attachments, skillTrial, skillChoice, idempotencyKey:"stream",
+        hostSelection:conversationSelection(state.conversation), activeStream:{controller:new AbortController()}})});
+  const send = message => {
+    input.value = message;
+    return composer.sendChat({preventDefault(){}, currentTarget:$("#chat-form")});
+  };
+  const change = (id, value) => {
+    const element = $("#composer-skill" + id);
+    element.value = value;
+    element.events.change();
+  };
+  return {send, picker, change, bodies, paths, save:$("#composer-skill-default").events.click};
+}
+
+test("shared picker sends the approved choice separately, supports opt-out and rejects stale versions or sources", async () => {
+  const f = await fixture(), {picker, change, send, paths, bodies} = skillControls(f);
+  await picker.expand();
+  assert.deepEqual(paths, ["/api/skills?shared=1"]);
+  assert.deepEqual(f.$("#composer-skill").children.map(option => option.value), ["", "-", "log-review"]);
+  change("", "log-review");
+  change("-source", "mine");
+  const prompt = "总结今天的工作日志";
+  await send(prompt);
+  assert.deepEqual(bodies[0], {message:prompt, skillChoice:choice, conversation:{id:"a", revision:7},
+    attachments:[], idempotencyKey:"stream"});
+  assert.equal(f.state.composerSkillChoice, null);
+  await picker.expand();
+  change("", "-");
+  await send("今日清单");
+  assert.deepEqual(bodies[1].skillChoice, {disabled:true});
+  await send("简化上面的回复");
+  assert.ok(!("skillChoice" in bodies[2]));
+  for (const stale of [{...choice, version:"1.0.0"}, {...choice, source_id:"old"}]) {
+    await picker.expand(stale);
+    await send(prompt);
+    assert.equal(f.input.value, prompt);
+    assert.match(f.$("#composer-skill-notice").textContent, /重新选择/);
+    assert.equal(f.$("#composer-skill-default").hidden, true);
+  }
+  assert.equal(bodies.length, 3);
+});
+
+test("OA and work-log choices cannot be made a shared conversation default", async () => {
+  for (const [id, profile] of [["oa-pending", "single"], ["oa-work-log", "fill"]]) {
+    const f = await fixture();
+    const {picker, save, bodies, send} = skillControls(f);
+    const item = {...skill, id, profiles:{[profile]:{available:true}}};
+    picker.choose(item, {items:[item]});
+    assert.equal(f.$("#composer-skill-default").hidden, true);
+    assert.match(f.$("#composer-skill-notice").textContent, /仅本轮.*可信卡/);
+    await save();
+    assert.equal(f.posts.length, 0);
+    await send("本轮选择");
+    assert.deepEqual(bodies[0].skillChoice, {skill_id:id, version:item.version, profile});
+    assert.equal(f.state.composerSkillChoice, null);
+  }
+});
+
+test("shared default applies only to this conversation, survives per-turn opt-out and resets without sending the draft", async () => {
+  const f = await fixture(), {picker, change, send, save, bodies} = skillControls(f);
+  const setting = f.$("#composer-skill-default");
+  f.input.value = "未发送的问题";
+  await picker.expand();
+  assert.equal(setting.hidden, true);
+  change("", "log-review");
+  change("-source", "mine");
+  assert.equal(setting.hidden, false);
+  f.data = withSetting(choice, 8);
+  const inflight = save();
+  assert.equal(f.$("#chat-form").inert, true);
+  await inflight;
+  assert.equal(f.$("#chat-form").inert, false);
+  assert.deepEqual(f.posts, [{action:"preference", conversationId:"a", expectedRevision:7, skillChoice:choice}]);
+  assert.match(f.$("#conversation-notice").textContent, /日志总结.*1.2.3.*总结与复核.*个人日志/);
+  assert.equal(f.input.value, "未发送的问题");
+  assert.equal(f.state.composerSkillChoice, null);
+  assert.equal(bodies.length, 0);
+  await picker.expand();
+  assert.match(f.$("#composer-skill-notice").textContent, /日志总结/);
+  change("", "-");
+  await send("简单打招呼");
+  assert.deepEqual(bodies[0].skillChoice, {disabled:true});
+  assert.deepEqual(bodies[0].conversation, {id:"a", revision:8});
+  assert.equal(f.posts.length, 1);
+  await picker.expand();
+  change("", "-");
+  f.data = withSetting({disabled:true}, 9);
+  await save();
+  assert.match(f.$("#conversation-notice").textContent, /已关闭自动匹配/);
+  await picker.expand();
+  assert.match(setting.textContent, /恢复/);
+  f.data = withSetting(null, 10);
+  await save();
+  assert.deepEqual(f.posts.slice(1), [
+    {action:"preference", conversationId:"a", expectedRevision:8, skillChoice:{disabled:true}},
+    {action:"preference", conversationId:"a", expectedRevision:9, skillChoice:null},
+  ]);
+  assert.equal(bodies.length, 1);
+  assert.doesNotMatch(f.$("#conversation-notice").textContent, /已关闭/);
+});
+
+test("a rejected preference retains the selection and a stale revision blocks further sending", async () => {
+  const f = await fixture(), {picker, save, send, bodies} = skillControls(f);
+  f.input.value = "草稿";
+  await picker.expand(choice);
+  f.postError = Object.assign(new Error(), {code:"INVALID_REQUEST"});
+  await save();
+  assert.deepEqual(f.state.composerSkillChoice, choice);
+  assert.equal(f.input.value, "草稿");
+  assert.match(f.warnings.at(-1), /未保存/);
+  f.postError = Object.assign(new Error(), {code:"CONVERSATION_CHANGED"});
+  await save();
+  assert.equal(f.state.conversationBlocked, true);
+  await send("草稿");
+  assert.equal(bodies.length, 0);
+  assert.equal(f.input.value, "草稿");
+});
+
+test("shared skill library uses the narrowed catalog and does not offer private methods in shared chat", async () => {
+  const f = await fixture(), chosen = [], paths = [];
+  const {$, document, state} = f;
+  state.recentSkillEvents = [];
+  const use = Object.assign(document.createElement("button"), {dataset:{section:"use"},classList:{toggle(){}}});
+  $("#skill-sections").querySelectorAll = () => [use];
+  const library = createSkillLibrary({$, document, state, getScope:() => f.scope,
+    api:async path => {paths.push(path); return catalog;}, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
+    personalMethods:{reset(){}, render(){}, load:assert.fail}, selectSkill:item => chosen.push(item.id)});
+  library.bind();
+  library.reset();
+  await library.load();
+  use.events.click();
+  assert.deepEqual(paths, ["/api/skills?shared=1"]);
+  assert.equal($("#skill-list").children.length,1);
+  assert.match($("#skill-list").textContent, /人员编号____今天/);
+  descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();
+  assert.deepEqual(chosen,["log-review"]);
+});
+
+test("shared answers identify the skill actually used by the responding host without displaying internal proof", async () => {
+  const used = {id:skill.id, name:skill.name, version:"1.2.3", profile:"review", source_id:"mine", content_hash:"private-hash"};
+  const f = await fixture({...active, messages:active.messages.map(row => ({...row, skill:used}))});
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  assert.doesNotMatch(chat.children[0].textContent, /日志总结/);
+  assert.match(chat.children[1].textContent, /NanoBot.*Telegram.*日志总结.*1.2.3.*总结与复核.*mine/);
+  assert.doesNotMatch(chat.textContent, /private-hash/);
+  f.data = {...active, messages:[]};
+  await f.ui.refresh();
+  assert.doesNotMatch(chat.textContent, /日志总结|跨端提问|跨端回答/);
+});
+
+test("rechecking a composer choice waits for the destination host and never moves it to a different conversation", async () => {
+  const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function reloadHostWorkspace("), source.indexOf("async function enterWorkspace("));
+  for (const activeId of ["a", "b", null]) {
+    const f = await fixture();
+    const {state, scope, $} = f;
+    state.composerSkillChoice = choice;
+    f.input.value = "没发出的草稿";
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const restored = [];
+    const bindings = {state, sessionScope:scope, $, renderComposerAttachments(){},
+      skillPicker:{expand:selection => restored.push(selection)},
+      enterWorkspace:async () => {
+        state.composerSkillChoice = null;
+        state.conversation = null;
+        f.input.value = "";
+        await pending;
+        state.conversation = {...active, activeId};
+      }};
+    const reload = new Function(...Object.keys(bindings), code + "\nreturn reloadHostWorkspace;")(...Object.values(bindings));
+    const loading = reload();
+    assert.equal(restored.length,0);
+    finish();
+    assert.equal(await loading,true);
+    assert.deepEqual(restored, activeId === "a" ? [choice] : []);
+    assert.equal(f.input.value, "没发出的草稿");
+  }
+});
+
+test("stream request carries the shared selection including explicit private mode after leaving", async () => {
+  const bodies = [];
+  const {fetchChatStreamResponse} = createWorkspaceRequests({document:{cookie:""},
+    fetch:async (_, request) => bodies.push(JSON.parse(request.body))});
+  for (const selection of [active, {revision:8,activeId:null}, {revision:0,activeId:null}]) {
+    await fetchChatStreamResponse({message:"内容", attachments:[], idempotencyKey:"key",
+      hostSelection:{instanceId:"pi1", expectedRevision:5, ...conversationSelection(selection)},
+      activeStream:{controller:new AbortController()}});
+  }
+  assert.deepEqual(bodies.map(body => body.conversation), [{id:"a", revision:7}, {id:null, revision:8}, undefined]);
+  assert.ok(bodies.every(body => body.instanceId === "pi1" && body.expectedRevision === 5));
+});
+
+async function sharedSend(events) {
+  const f = await fixture();
+  const {state, document, $, scope} = f;
+  const newNode = document.createElement;
+  document.createElement = tag => {
+    const node = newNode(tag);
+    node.prepend = item => node.insertBefore(item, node.children[0]);
+    node.classList.remove = value => { node.className = node.className.replace(value, ""); };
+    Object.defineProperties(node, {
+      isConnected:{get:() => Boolean(node.parentNode)},
+      lastElementChild:{get:() => node.children.at(-1)},
+    });
+    return node;
+  };
+  const scrollChat = () => {}, attachDispatchCancel = () => {};
+  const progress = createChatProgress({state, document, $, scrollChat, attachDispatchCancel,
+    scheduleChatRefresh() {}, renderMarkdown:(node,text) => { node.textContent = text; }});
+  const stream = createChatStream({...progress, state, getScope:() => scope, attachDispatchCancel,
+    agentFailureMessage:text => text,
+    fetchChatStreamResponse:async () => new Response(events.map(([kind, data]) =>
+      "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n").join("")),
+  });
+  const bindings = {...progress, ...stream, document, state, $, sessionScope:scope, scrollChat,
+    setTimelineNode() {}, setBusy() {}, renderComposerTrial() {}, renderSkillTrialStatus() {},
+    scopedApi() {}, markWorkspaceTiming() {}, dismissTerminalLiveMessages() {},
+    crypto:{randomUUID:() => "browser-key"}, isCancellation:() => false, friendlyError:error => error.message,
+    lifecycle:{clearTimer() {}}, conversationSelection, conversations:f.ui, renderChatTimeline:f.ui.render,
+    messageElement:message => Object.assign(newNode("article"), {textContent:message.text})};
+  const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function executeChatMessage("), source.indexOf("function scheduleChatRefresh("));
+  const send = new Function(...Object.keys(bindings), code + "\nreturn executeChatMessage;")(...Object.values(bindings));
+  const persisted = events.at(-1)[1].state === "final";
+  if (persisted) f.data = {...active, messages:[...active.messages,
+    {...endpoints[0], seq:4, role:"user", text:"网页新问题"}, {...endpoints[0], seq:5, role:"assistant", text:"网页新回答"}]};
+  await send("网页新问题");
+  await f.ui.refresh();
+  assert.equal(state.activeStreams.size, 0);
+  assert.equal(state.liveMessages.size, 0);
+  assert.equal(state.localMessages.size, 0);
+  assert.doesNotMatch($("#chat-messages").textContent, /正在交给智能体处理|正在连接智能体/);
+  return f;
+}
+
+const queued = ["progress", {phase:"queued", runId:"shared:server-key", label:"请求已保存，正在连接智能体"}];
+const dispatching = ["progress", {phase:"dispatching", runId:"shared:server-key", label:"正在交给智能体处理"}];
+const accepted = ["accepted", {runId:"host-id"}];
+
+test("shared server dispatch key, local UUID and host run produce just one completed pair", async () => {
+  const f = await sharedSend([queued, dispatching, accepted, ["chat", {runId:"host-id", state:"final", text:"网页新回答"}]]);
+  assert.equal(f.$("#chat-messages").children.length, 5);
+  assert.match(f.$("#chat-messages").textContent, /网页新问题.*网页新回答/);
+  assert.equal(f.$("#conversation-error").hidden, true);
+});
+
+test("shared failures before or after acceptance and stream interruptions leave a draft and alert outside history", async () => {
+  for (const events of [
+    [queued, ["chat", {runId:"shared:server-key", state:"aborted", text:"已取消等待"}]],
+    [queued, dispatching, accepted, ["chat", {runId:"host-id", state:"error", text:"回复失败"}]],
+    [queued, dispatching, accepted],
+  ]) {
+    const f = await sharedSend(events);
+    assert.equal(f.input.value, "网页新问题");
+    assert.equal(f.$("#conversation-error").hidden, false);
+    assert.match(f.$("#conversation-error").textContent, /已取消等待|回复失败|未能确认发送结果/);
+    assert.doesNotMatch(f.$("#chat-messages").textContent, /网页新问题|回复失败|已取消等待/);
+    f.ui.reset();
+    assert.equal(f.$("#conversation-error").textContent, "");
+  }
+});
+
+test("OpenClaw messages preserve the native host and distinguish Web from Telegram", async () => {
+  const f = await fixture({...active, messages:["web","telegram"].map((channel,i) => ({
+    hostType:"openclaw", instanceId:"openclaw-default", channel, seq:i+1,
+    role:i ? "assistant" : "user", text:i ? "回答" : "提问",
+  }))});
+  f.ui.render();
+  const chat = f.$("#chat-messages").textContent;
+  assert.match(chat,/提问 OpenClaw · openclaw-default · 网页.*回答 OpenClaw · openclaw-default · Telegram/);
+  assert.doesNotMatch(chat,/NanoBot/);
+});

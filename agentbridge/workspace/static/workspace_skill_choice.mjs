@@ -9,6 +9,16 @@ const examples = new Map([
   ["oa-pending", "核对第一条待办的办理依据，先让我确认。"],
 ]);
 
+const sharedExamples = new Map([
+  ["oa-work-log", "请根据昨天的 OA 已办和已发准备填写工作日志，先核对，不提交。"],
+  ["oa-pending", "办理第 1 条待办。"],
+  ["log-review", "请总结人员编号____今天的工作日志，分开展示成果和待办。"],
+  ["issue-tracking", "从人员编号____今天的工作日志中追踪接口联调进展。"],
+  ["similar-cases", "在人员编号____今天的工作日志中查找类似接口超时的案例。"],
+]);
+
+const oneTurnOnly = choice => ["oa-pending", "oa-work-log"].includes(choice?.skill_id);
+
 export function skillChoiceBinding(choice) {
   if (choice.disabled === true) return {disabled:true};
   const {skill_id, version, profile, source_id} = choice;
@@ -19,6 +29,17 @@ function available(item) {
   return item.assigned !== false && item.status !== "disabled" && skillCatalogModes(item.profiles).some(mode => mode.usable);
 }
 
+async function readCatalog(api, scope, state) {
+  const shared = Boolean(state.conversation?.activeId);
+  const result = await api(shared ? "/api/skills?shared=1" : "/api/skills", {scope});
+  scope.assertCurrent();
+  if (!shared) return result;
+  // The server narrows the execution profiles. The picker never accepts drafts
+  // or local trial bindings in place of an assigned catalog version.
+  return {...result, items:result.items.filter(item =>
+    item.assigned === true && ["enabled", "trial"].includes(item.status) && available(item))};
+}
+
 function choiceFor(item) {
   const modes = skillCatalogModes(item.profiles).filter(mode => mode.usable);
   const choice = {skill_id:item.id, version:item.version};
@@ -26,9 +47,16 @@ function choiceFor(item) {
   return choice;
 }
 
+function matchesChoice(item, choice) {
+  if (!item || item.version !== choice.version || !available(item)) return false;
+  if (!choice.profile) return !choice.source_id;
+  const mode = skillCatalogModes(item.profiles).find(entry => entry.id === choice.profile);
+  return mode?.usable && (!choice.source_id || item.profiles[choice.profile].sources?.includes(choice.source_id));
+}
+
 // The account's last 50 loading events are already read for the chat timeline.
 // Join only to the current catalog so a revoked name never resurfaces here.
-export function skillDirectory(items, events, query = "", filter = "all") {
+export function skillDirectory(items, events, query = "", filter = "all", shared = false) {
   const counts = new Map();
   for (const event of events) {
     if (event.status !== "succeeded") continue;
@@ -43,8 +71,14 @@ export function skillDirectory(items, events, query = "", filter = "all") {
     if (item.assigned === false || (filter !== "all" && !available(item))) continue;
     if (filter === "recent" && !usage) continue;
     if (filter === "frequent" && !(usage?.count >= 2)) continue;
-    const example = examples.get(item.id);
     const modes = skillCatalogModes(item.profiles);
+    let example = (shared ? sharedExamples : examples).get(item.id);
+    if (shared && item.id === "oa-work-log" && !modes.some(m => m.id === "fill" && m.usable)) {
+      example = examples.get(item.id);
+    }
+    if (shared && item.id === "oa-pending" && !modes.some(m => m.id === "single" && m.usable)) {
+      example = "办理第 1、2 条待办。";
+    }
     const searchable = [item.name, item.id, item.description, item.selection?.use_when, example, ...modes.map(m => m.text)];
     if (term && !searchable.join(" ").toLowerCase().includes(term)) continue;
     rows.push({item, example, modes, usage, usable:available(item)});
@@ -56,13 +90,14 @@ export function skillDirectory(items, events, query = "", filter = "all") {
   });
 }
 
-export function createSkillPicker({document, $, state, api, getScope, toast}) {
+export function createSkillPicker({document, $, state, api, getScope, toast, savePreference}) {
   const open = $("#composer-skill-open");
   const options = $("#composer-skill-options");
   const assistant = $("#composer-skill");
   const mode = $("#composer-skill-mode");
   const source = $("#composer-skill-source");
   const notice = $("#composer-skill-notice");
+  const preference = $("#composer-skill-default");
   let items = [], names = {};
   let loading = null;
 
@@ -81,6 +116,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
     open.hidden = false;
     open.setAttribute("aria-expanded", "false");
     options.hidden = true;
+    preference.hidden = true;
     notice.textContent = "";
     for (const select of [assistant, mode, source]) select.replaceChildren();
     items = [];
@@ -89,22 +125,22 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
 
   function display() {
     const choice = state.composerSkillChoice;
+    const current = state.conversation?.conversations.find(row => row.id === state.conversation.activeId);
+    const saved = current?.skillChoice;
     const item = choice?.skill_id && items.find(i => i.id === choice.skill_id && i.version === choice.version);
     const modes = item ? skillCatalogModes(item.profiles) : [];
     const eligible = modes.filter(m => m.usable);
     const active = choice?.profile || "";
     const sources = active && item && Object.hasOwn(item.profiles, active) ? item.profiles[active].sources || [] : [];
-    const valid = !choice || choice.disabled || (item && available(item)
-      && (!choice.profile || eligible.some(m => m.id === choice.profile))
-      && (!choice.source_id || sources.includes(choice.source_id)));
+    const valid = !choice || choice.disabled || matchesChoice(item, choice);
     open.hidden = true;
     open.setAttribute("aria-expanded", "true");
     options.hidden = false;
-    assistant.replaceChildren(option("", "自动匹配"), option("-", "本轮不用助手"));
+    assistant.replaceChildren(option("", saved ? "沿用会话设置" : "自动匹配"), option("-", "本轮不用助手"));
     for (const candidate of items) {
       const duplicate = items.some(other => other.id !== candidate.id && other.name === candidate.name);
       const label = duplicate ? candidate.name + " · " + candidate.id : candidate.name;
-      assistant.append(option(candidate.id, label, !available(candidate)));
+      assistant.append(option(candidate.id, label + (current && candidate.status === "trial" ? " · 试用版" : ""), !available(candidate)));
     }
     if (choice?.skill_id && !item) assistant.append(option("!", loading ? "正在核对原选择" : "原选择已变更", true));
     assistant.value = choice?.disabled ? "-" : choice?.skill_id && !item ? "!" : item?.id || "";
@@ -116,10 +152,21 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
     source.replaceChildren(option("", "按提问确认来源"));
     for (const id of sources) source.append(option(id, Object.hasOwn(names, id) ? names[id] : id));
     source.value = choice?.source_id || "";
+    preference.hidden = !current || !valid || Boolean(loading) || !(choice || saved) || oneTurnOnly(choice);
+    preference.textContent = !choice ? "恢复会话自动匹配"
+      : choice.disabled ? "关闭会话自动匹配" : "设为会话默认";
     if (!valid) notice.textContent = "原助手版本、模式或来源已变化，请重新选择。";
     else if (item) {
       const label = !mode.hidden || !active ? "" : " · " + profileLabel(active);
-      notice.textContent = "仅本轮 · " + item.version + label;
+      const hint = current && oneTurnOnly(choice) ? "。请在原任务的可信卡中核对和授权。"
+        : current && sources.length ? "。查询日志时请写明人员编号和日期。" : "";
+      notice.textContent = "仅本轮 · " + item.version + label + hint;
+    } else if (!choice && saved?.skill_id) {
+      const match = items.find(entry => entry.id === saved.skill_id);
+      notice.textContent = matchesChoice(match, saved)
+        ? "会话默认 · " + match.name : "默认助手不可用，请重新选择或恢复自动匹配。";
+    } else if (current && !choice && !items.length) {
+      notice.textContent = "暂无可在共享会话使用的助手。";
     } else notice.textContent = "";
     return Boolean(valid);
   }
@@ -140,7 +187,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
     display();
     notice.textContent = "正在读取可用助手…";
     try {
-      const catalog = await api("/api/skills", {scope});
+      const catalog = await readCatalog(api, scope, state);
       scope.assertCurrent();
       items = catalog.items;
       names = catalog.source_names || {};
@@ -155,6 +202,14 @@ export function createSkillPicker({document, $, state, api, getScope, toast}) {
 
   function bind() {
     open.addEventListener("click", () => expand());
+    preference.addEventListener("click", async () => {
+      if (preference.hidden || loading || !state.conversation?.activeId || !ready() || oneTurnOnly(state.composerSkillChoice)) return;
+      const choice = state.composerSkillChoice;
+      if (await savePreference(choice ? skillChoiceBinding(choice) : null)) {
+        clear();
+        $("#chat-form textarea[name='message']").focus();
+      }
+    });
     $("#composer-skill-cancel").addEventListener("click", () => {
       clear();
       $("#chat-form textarea[name='message']").focus();
@@ -230,9 +285,11 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     personalMethods?.render();
     if (!catalog) return;
     list.replaceChildren();
-    const rows = skillDirectory(catalog.items, state.recentSkillEvents, search.value, order.value);
+    const rows = skillDirectory(catalog.items, state.recentSkillEvents, search.value, order.value,
+      Boolean(state.conversation?.activeId));
     if (!rows.length) {
-      const message = !catalog.items.length ? "尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"
+      const message = !catalog.items.length && state.conversation?.activeId ? "暂无可在共享会话使用的助手。"
+        : !catalog.items.length ? "尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"
         : search.value.trim() ? "没有匹配的业务助手，请尝试其他关键词。"
         : order.value === "frequent" ? "最近的记录中还没有使用两次及以上的助手。" : "暂无最近使用的助手。";
       list.append(emptyState(message));
@@ -271,9 +328,13 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     const scope = getScope().replace("skills-list");
     catalog = null;
     list.textContent = "正在加载助手…";
-    personalMethods?.load();
+    $("#skill-library-scope").textContent = state.conversation?.activeId
+      ? "OA 办理和工作日志助手仅供本轮选择。可在网页或 Telegram 续办原任务，提交前需本人核对和授权。"
+      : "选择助手后描述需求，业务操作仍按你的权限执行。";
+    if (state.conversation?.activeId) personalMethods?.reset();
+    else personalMethods?.load();
     try {
-      const result = await api("/api/skills", {scope});
+      const result = await readCatalog(api, scope, state);
       scope.assertCurrent();
       catalog = result;
       render();
@@ -288,7 +349,10 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     for (const button of sectionButtons) button.addEventListener("click", () => {
       const section = button.dataset.section;
       show(section);
-      if (section === "use") { render(); personalMethods?.load(); }
+      if (section === "use") {
+        render();
+        if (!state.conversation?.activeId) personalMethods?.load();
+      }
       else if (!draftsLoaded) {
         draftsLoaded = true;
         loadSkillDrafts();

@@ -66,15 +66,16 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   }
   function renderComposerTrial() {
     const trial = state.composerSkillTrial;
+    const shared = Boolean(state.conversation?.activeId);
     const card = $("#composer-skill-trial");
     if (skillPicker) $("#composer-skill-picker").hidden = Boolean(trial);
     card.replaceChildren();
     card.hidden = !trial;
     const input = $("#chat-form textarea[name='message']");
     input.maxLength = trial ? 3000 : 20000;
-    input.placeholder = trial ? "输入简短的合成材料，例如：计划修复登录问题。" : "输入你的任务或问题";
-    $("#attach-image").disabled = Boolean(trial || input.disabled);
-    $("#image-input").disabled = Boolean(trial || input.disabled);
+    input.placeholder = shared ? "发送文字到共享会话" : trial ? "输入简短的合成材料，例如：计划修复登录问题。" : "输入你的任务或问题";
+    $("#attach-image").hidden = shared;
+    $("#attach-image").disabled = $("#image-input").disabled = Boolean(shared || trial || input.disabled);
     if (!trial) return;
     const title = document.createElement("strong");
     title.textContent = `正在试用：${skillTrialTitle(trial)}`;
@@ -92,6 +93,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     renderComposerTrial();
   }
   function beginComposerTrial(trial) {
+    if (state.conversation?.activeId) return toast("请先退出共享会话，再试用助手。", true);
     if (state.hostCapabilities && !state.hostCapabilities.includes("skill_trial")) {
       toast("当前宿主尚未开放技能试用。", true);
       return;
@@ -147,6 +149,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   }
 
   async function addComposerFiles(fileList) {
+    if (state.conversation?.activeId) return toast("共享会话仅支持文字，请先退出共享再添加图片。", true);
     if (state.hostCapabilities && !state.hostCapabilities.includes("attachments")) {
       toast("当前宿主尚未开放图片输入。", true);
       return;
@@ -297,13 +300,18 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     event.preventDefault();
     const form = event.currentTarget;
     const textarea = form.elements.message;
-    if (textarea.disabled || form.inert || state.hostChanging) return;
+    if (textarea.disabled || form.inert || state.hostChanging || state.conversationBlocked) return;
     const trial = state.composerSkillTrial;
     const attachments = state.composerAttachments.map((item) => ({ ...item }));
     const message =
       textarea.value.trim() ||
       (attachments.length > 0 ? "请处理附加图片中的内容。" : "");
     if (!message) return;
+    const shared = Boolean(state.conversation?.activeId);
+    if (shared && (trial || attachments.length)) {
+      toast("请先退出共享会话，再添加图片或试用助手草稿。", true);
+      return;
+    }
     if (trial && (attachments.length || message.length > 3000)) {
       toast(attachments.length ? "短试用不支持图片，请移除图片。" : "短试用材料不能超过 3000 字。", true, "trial-material");
       return;
@@ -325,6 +333,15 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       textarea.value = "";
       clearComposerAttachments();
       await executeChatMessage(message, form, attachments, undefined, undefined, undefined, undefined, choice);
+      return;
+    }
+    if (shared) {
+      if (dayIntent(message)) {
+        toast("请先退出共享会话，再使用今日清单。", true);
+        return;
+      }
+      textarea.value = "";
+      await executeChatMessage(message, form, []);
       return;
     }
     const intent = openToday && !attachments.length && dayIntent(message);

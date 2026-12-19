@@ -390,6 +390,7 @@ HOST_PRESENTATION_TOOL_NAMES = (
 )
 
 HOST_COORDINATION_TOOL_NAMES = (
+    "agentbridge_host_conversation",
     "agentbridge_result_view",
     "agentbridge_host_coordinator_lease_acquire",
     "agentbridge_host_coordinator_lease_get",
@@ -558,6 +559,8 @@ async def _require_registered_host_call(
         raise HostContractError(
             "coordinator lease version must be an integer"
         ) from exc
+    if require_coordinator_lease and task_id:
+        await asyncio.to_thread(service.tasks.require_private_coordinator, identity["user_subject"], task_id)
     await asyncio.to_thread(
         service.validate_host_call_context,
         user_subject=identity["user_subject"],
@@ -1301,6 +1304,8 @@ def create_central_mcp_server(
         has_formal_host_context = isinstance(
             request_meta.get(HOST_CONTEXT_META_KEY), Mapping
         )
+        if task_id:
+            await asyncio.to_thread(service.tasks.require_private_coordinator, identity["user_subject"], task_id)
         if has_formal_host_context or task_id:
             _host_context, registration = await _registered_host_context(
                 ctx,
@@ -4214,6 +4219,7 @@ def create_central_mcp_server(
         if capability == 'database.report.download':
             task_id = _request_task_id(ctx)
             if task_id:
+                await asyncio.to_thread(service.tasks.require_private_coordinator, identity["user_subject"], task_id)
                 runtime_context = _request_runtime_context(ctx)
                 _, registration = await _registered_host_context(ctx, service=service, identity=identity, minimum_level='L3')
                 await asyncio.to_thread(service.validate_host_call_context, user_subject=identity['user_subject'],
@@ -5777,6 +5783,7 @@ def create_central_mcp_server(
                 raise PermissionError(
                     "trusted interaction task context does not match"
                 )
+            await asyncio.to_thread(service.tasks.require_private_coordinator, identity["user_subject"], task_id)
             _host_context, registration = await _registered_host_context(
                 ctx,
                 service=service,
@@ -6048,6 +6055,19 @@ def create_central_mcp_server(
         return CallToolResult(content=[TextContent(type="text", text="Workspace binding checked")],
                               _meta={"io.agentbridge/workspace-binding": binding})
 
+    @mcp.tool(name="agentbridge_host_conversation", title="Resolve a private text conversation turn",
+              description="Host-private. Only the authenticated L3 adapter may route and complete its own text turn.",
+              annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
+                                          openWorldHint=False), structured_output=True)
+    async def agentbridge_host_conversation(ctx: Context, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        from agentbridge.core.conversation_turns import host_call
+        identity = _request_identity(identity_store)
+        host, _ = await _registered_host_context(ctx, service=service, identity=identity, minimum_level="L3")
+        if host["agentHost"] not in (*PRIVATE_BOT_HOSTS, "openclaw"):
+            raise PermissionError("Unsupported conversation host")
+        return await asyncio.to_thread(host_call, service.workspace, identity["user_subject"],
+                                       identity["token_id"], host, action, data, service=service)
+
     @mcp.tool(name="agentbridge_host_telegram_endpoint", title="Resolve the paired private Telegram endpoint",
               description="Host-private. Resolve the authenticated user's exact deployed Telegram and Workspace endpoints.",
               annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True,openWorldHint=False),
@@ -6055,10 +6075,18 @@ def create_central_mcp_server(
     async def agentbridge_host_telegram_endpoint(ctx: Context, bot_id: str, sender_id: str) -> dict[str, Any]:
         from agentbridge.workspace.telegram_pilot_links import TelegramPilotLinks
         identity = _request_identity(identity_store)
-        host,_ = await _private_bot_context(ctx, service=service, identity=identity, minimum_level="L1")
-        return await asyncio.to_thread(TelegramPilotLinks(service).ensure_endpoint,
+        host, registration = await _private_bot_context(ctx, service=service, identity=identity, minimum_level="L1")
+        endpoint = await asyncio.to_thread(TelegramPilotLinks(service).ensure_endpoint,
             identity["user_subject"],identity["token_id"],host["hostInstanceId"],bot_id,sender_id,
             protocol=_request_meta(ctx).get(PROTOCOL_META))
+
+        if registration["acceptedLevel"] == "L3" and _request_meta(ctx).get("io.agentbridge/conversation-version") == 1:
+            endpoint["conversationVersion"] = 1
+        else:
+            from agentbridge.core.conversations import telegram_active
+            if await asyncio.to_thread(telegram_active, service.workspace, identity["user_subject"], endpoint["endpointId"]):
+                raise PermissionError("Active shared chat requires a compatible private host")
+        return endpoint
 
     @mcp.tool(name="agentbridge_host_telegram_mirror_peers", title="Find verified private Telegram chat peers",
               description="Host-private. Resolve only the caller's current paired private senders for its deployed Bot.",
@@ -6129,6 +6157,13 @@ def create_central_mcp_server(
         if agent_host in PRIVATE_BOT_HOSTS and registration["acceptedLevel"] == "L3":
             from agentbridge.core.write_catalog import host_prepare_contracts
             governed_prepares["controlledPrepares"] = host_prepare_contracts(allowed_tools)
+        if (agent_host in (*PRIVATE_BOT_HOSTS, "openclaw") and registration["acceptedLevel"] == "L3"
+                and _request_meta(ctx).get("io.agentbridge/conversation-version") == 1):
+            from agentbridge.core.conversations import advertise
+            await asyncio.to_thread(advertise, service.workspace, identity["user_subject"],
+                                    identity["token_id"], host_context,
+                                    _request_meta(ctx).get("io.agentbridge/conversation-telegram"))
+            governed_prepares["conversationVersion"] = 1
         return {
             **stamps,
             **governed_prepares,

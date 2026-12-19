@@ -1,0 +1,476 @@
+"""Opt-in, personal text conversations. Membership never grants a business capability."""
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+import time
+from uuid import uuid4
+
+from .chat_mirror import public_mirror_text
+from .endpoint_instances import LEGACY_OPENCLAW, endpoint_instances
+from .workspace_query_delivery import registered
+
+
+def initialize(db):
+    from . import conversation_decisions
+
+    conversation_decisions.initialize(db)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_hosts(
+            subject TEXT NOT NULL, instance TEXT NOT NULL, host TEXT NOT NULL,
+            version TEXT NOT NULL, credential TEXT NOT NULL,
+            PRIMARY KEY(subject,instance));
+        CREATE TABLE IF NOT EXISTS conversation_gateway_routes(
+            subject TEXT NOT NULL, endpoint_key TEXT NOT NULL, credential TEXT NOT NULL, route_ref TEXT NOT NULL,
+            PRIMARY KEY(subject,endpoint_key));
+        CREATE TABLE IF NOT EXISTS conversations(
+            id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS conversations_owner ON conversations(subject,created);
+        CREATE TABLE IF NOT EXISTS conversation_members(
+            conversation TEXT NOT NULL, endpoint TEXT NOT NULL, generation TEXT NOT NULL,
+            PRIMARY KEY(conversation,endpoint));
+        CREATE TABLE IF NOT EXISTS conversation_cursors(
+            subject TEXT NOT NULL, surface TEXT NOT NULL, active TEXT, revision INTEGER NOT NULL,
+            changed INTEGER NOT NULL, source_message INTEGER, PRIMARY KEY(subject,surface));
+        CREATE TABLE IF NOT EXISTS conversation_turns(
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, subject TEXT NOT NULL,
+            conversation TEXT NOT NULL, epoch INTEGER NOT NULL, endpoint TEXT NOT NULL,
+            channel TEXT NOT NULL, instance TEXT NOT NULL, host TEXT NOT NULL, request_key TEXT NOT NULL,
+            input_hash TEXT NOT NULL, prompt TEXT NOT NULL, answer TEXT, state TEXT NOT NULL,
+            cursor_revision INTEGER NOT NULL,
+            dispatch TEXT UNIQUE, run TEXT, snapshot TEXT, attempt INTEGER NOT NULL DEFAULT 0,
+            created REAL NOT NULL, deadline REAL NOT NULL,
+            UNIQUE(subject,instance,endpoint,request_key));
+        CREATE INDEX IF NOT EXISTS conversation_order ON conversation_turns(conversation,epoch,state,ticket);
+        CREATE UNIQUE INDEX IF NOT EXISTS conversation_run ON conversation_turns(subject,instance,run)
+            WHERE run IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS conversation_choices(
+            endpoint TEXT NOT NULL, subject TEXT NOT NULL, code TEXT NOT NULL,
+            conversation TEXT NOT NULL, epoch INTEGER NOT NULL, generation TEXT NOT NULL,
+            expires REAL NOT NULL, PRIMARY KEY(endpoint,subject,code));
+        CREATE TABLE IF NOT EXISTS conversation_excluded_history(
+            subject TEXT NOT NULL, message_key TEXT NOT NULL, PRIMARY KEY(subject,message_key));
+        CREATE TABLE IF NOT EXISTS conversation_intakes(
+            request_key TEXT PRIMARY KEY, subject TEXT NOT NULL, endpoint TEXT NOT NULL,
+            generation TEXT NOT NULL, input_hash TEXT NOT NULL, mode TEXT NOT NULL);
+    """)
+
+
+def digest(*fields):
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def changed():
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    raise WorkspaceConflictError("CONVERSATION_CHANGED")
+
+
+def advertise(store, subject, token, context, telegram=None):
+    """Record the authenticated adapter handshake separately from the v1 host schema."""
+    args = (subject, context["hostInstanceId"], context["agentHost"], context["hostVersion"], token)
+    with store._connect() as db:
+        row = db.execute(
+            "SELECT * FROM conversation_hosts WHERE subject=? AND instance=?", args[:2]
+        ).fetchone()
+        if not row or tuple(row) != args:
+            db.execute("INSERT OR REPLACE INTO conversation_hosts VALUES(?,?,?,?,?)", args)
+        if context["agentHost"] == "openclaw" and isinstance(telegram, dict):
+            key, ref = telegram.get("endpointKey"), telegram.get("routeRef")
+            if (
+                isinstance(key, str)
+                and re.fullmatch(r"telegram:[^:]{1,512}:[1-9][0-9]{0,15}", key)
+                and isinstance(ref, str)
+                and re.fullmatch("[a-f0-9]{64}", ref)
+            ):
+                db.execute(
+                    """INSERT INTO conversation_gateway_routes VALUES(?,?,?,?)
+                    ON CONFLICT(subject,endpoint_key) DO UPDATE SET credential=excluded.credential,
+                    route_ref=excluded.route_ref WHERE credential<>excluded.credential OR route_ref<>excluded.route_ref""",
+                    (subject, key, token, ref),
+                )
+
+
+def _gateway_binding(db, subject, ownership):
+    # OpenClaw predates the host directory. Its account-owned web endpoint has
+    # no workspace_host_bindings row. Only the approved built-in alias is valid.
+    row = db.execute(
+        """SELECT c.host,c.credential,h.instance_id AS instance,h.display_name,h.revision,
+                  a.endpoint_id,a.openclaw_session_key AS session_key,NULL AS credential_ref
+        FROM conversation_hosts c JOIN workspace_accounts a ON a.user_subject=c.subject
+        JOIN workspace_host_instances h ON h.instance_id='openclaw-default' AND h.host_type='openclaw'
+        JOIN agent_host_registrations r ON r.user_subject=c.subject AND r.host_instance_id=c.instance
+          AND r.agent_host=c.host AND r.host_version=c.version AND r.token_id=c.credential
+        JOIN mcp_identity_tokens t ON t.token_id=c.credential AND t.user_subject=c.subject
+        WHERE c.subject=? AND c.host='openclaw' AND c.instance='openclaw-gateway'
+          AND r.accepted_level='L3' AND r.compatibility_status='approved'
+          AND h.state='enabled' AND a.state='active' AND t.state='active'
+          AND julianday(t.expires_at)>julianday('now')""",
+        (subject,),
+    ).fetchone()
+    if (
+        row
+        and ownership.get(row["endpoint_id"]) == LEGACY_OPENCLAW
+        and registered(db, subject, "openclaw", LEGACY_OPENCLAW, row["credential"])
+    ):
+        return row
+
+
+def _gateway_telegram(db, subject, row, end):
+    from .actionable_results import _telegram_endpoint
+
+    if end["token_id"] != row["credential"]:
+        return None
+    sender = end["external_subject"]
+    account = end["account_id"] or "default"
+    legal = {f"telegram:{account}:{sender}"}
+    if account == "default":
+        legal.add(f"telegram:*:{sender}")
+    if end["endpoint_key"] not in legal:
+        return None
+    reference = db.execute(
+        """SELECT route_ref FROM conversation_gateway_routes
+        WHERE subject=? AND endpoint_key=? AND credential=?""",
+        (subject, end["endpoint_key"], row["credential"]),
+    ).fetchone()
+    if not reference:
+        return None
+    try:
+        endpoint = _telegram_endpoint(db, subject, end["endpoint_id"])
+    except (ValueError, TypeError):
+        return None
+    return (endpoint["_binding_hash"], reference[0])
+
+
+def endpoints(db, subject):
+    """Reconstruct the current personal routes, including Telegram's actual pairing generation."""
+    from agentbridge.workspace.telegram_pilot_links import mirror_binding, mirror_pair_proof
+
+    if not db.execute("SELECT 1 FROM conversation_hosts WHERE subject=?", (subject,)).fetchone():
+        return {}
+    ownership = endpoint_instances(db, subject)
+    routes = {}
+    for row in db.execute(
+        """SELECT c.*,h.display_name,h.revision,b.endpoint_id,b.credential_ref,b.session_key
+            FROM conversation_hosts c JOIN workspace_host_instances h ON h.instance_id=c.instance
+            JOIN workspace_accounts a ON a.user_subject=c.subject
+            JOIN workspace_host_bindings b ON b.instance_id=c.instance AND b.account_id=a.account_id
+            JOIN agent_host_registrations r ON r.user_subject=c.subject AND r.host_instance_id=c.instance
+              AND r.agent_host=c.host AND r.host_version=c.version AND r.token_id=c.credential
+            JOIN mcp_identity_tokens t ON t.token_id=c.credential AND t.user_subject=c.subject
+            WHERE c.subject=? AND h.host_type=c.host AND h.state='enabled' AND a.state='active'
+              AND (h.all_subjects OR EXISTS (SELECT 1 FROM workspace_host_visibility v
+                  WHERE v.instance_id=h.instance_id AND v.user_subject=a.user_subject))
+              AND t.state='active' AND julianday(t.expires_at)>julianday('now')""",
+        (subject,),
+    ):
+        scope = row["host"], row["instance"]
+        if (
+            ownership.get(row["endpoint_id"]) != scope
+            or row["host"] not in {"pi", "nanobot"}
+            or not registered(db, subject, row["host"], scope, row["credential"])
+        ):
+            continue
+        routes[scope] = row
+    gateway = _gateway_binding(db, subject, ownership)
+    if gateway:
+        routes[LEGACY_OPENCLAW] = gateway
+    result = {}
+    for end in db.execute(
+        "SELECT * FROM client_endpoints WHERE user_subject=? AND state='active'", (subject,)
+    ):
+        eid = end["endpoint_id"]
+        row = routes.get(ownership.get(eid))
+        if row is None:
+            continue
+        channel, proof = "web", None
+        if end["client_type"] == "telegram":
+            channel = "telegram"
+            if row["host"] == "openclaw":
+                proof = _gateway_telegram(db, subject, row, end)
+            else:
+                binding = mirror_binding(db, subject, row["instance"], ownership)
+                if not binding or str(binding["bot"]) != str(end["account_id"]):
+                    continue
+                proof = mirror_pair_proof(db, subject, binding, end["external_subject"])
+            if not proof:
+                continue
+        elif eid != row["endpoint_id"]:
+            continue
+        gen = digest(
+            subject,
+            row["instance"],
+            row["credential"],
+            row["credential_ref"],
+            row["endpoint_id"],
+            row["session_key"],
+            row["revision"],
+            eid,
+            end["endpoint_key"],
+            end["conversation_ref"],
+            proof,
+        )
+        result[eid] = dict(
+            id=eid,
+            instanceId=row["instance"],
+            hostType=row["host"],
+            channel=channel,
+            label=row["display_name"] + (" · 网页" if channel == "web" else " · Telegram"),
+            generation=gen,
+            key=end["endpoint_key"],
+            credential=row["credential"],
+            routeRef=proof[1] if channel == "telegram" and row["host"] == "openclaw" else None,
+        )
+    return result
+
+
+def cursor(db, subject, surface="web"):
+    row = db.execute(
+        "SELECT * FROM conversation_cursors WHERE subject=? AND surface=?", (subject, surface)
+    ).fetchone()
+    return dict(row) if row else dict(active=None, revision=0, changed=0, source_message=None)
+
+
+def telegram_active(store, subject, eid):
+    with store._connect() as db:
+        return bool(cursor(db, subject, eid)["active"])
+
+
+def point(db, subject, surface, target, source_message=None):
+    db.execute(
+        """INSERT INTO conversation_cursors VALUES(?,?,?,1,?,?)
+        ON CONFLICT(subject,surface) DO UPDATE SET active=excluded.active,
+        revision=revision+1,changed=excluded.changed,source_message=excluded.source_message""",
+        (subject, surface, target, int(time.time()), source_message),
+    )
+    # Withdraw unfinished turns immediately. Switching back cannot revive an old run.
+    db.execute(
+        """UPDATE conversation_turns SET state='stopped',prompt='' WHERE subject=?
+        AND state IN ('queued','running') AND (CASE WHEN channel='web' THEN 'web' ELSE endpoint END)=?""",
+        (subject, surface),
+    )
+
+
+def members(db, cid):
+    return dict(
+        db.execute("SELECT endpoint,generation FROM conversation_members WHERE conversation=?", (cid,))
+    )
+
+
+def available(db, cid, routes):
+    # Text replies can derive from every previous participant. A stale route fences the whole
+    # conversation, including summaries, until the owner clears it or closes it.
+    group = members(db, cid)
+    return bool(group) and all(routes.get(eid, {}).get("generation") == gen for eid, gen in group.items())
+
+
+def require(db, subject, cid, routes, eid):
+    row = db.execute("SELECT * FROM conversations WHERE id=? AND subject=?", (cid, subject)).fetchone()
+    if row is None or eid not in members(db, cid) or not available(db, cid, routes):
+        changed()
+    return row
+
+
+def recent(db, cid, epoch, *, limit=20, budget=64000):
+    selected = []
+    for row in db.execute(
+        """SELECT t.*,d.skill,d.reply_hash FROM conversation_turns t LEFT JOIN conversation_decisions d ON d.turn=t.id WHERE conversation=? AND epoch=?
+        AND state='answered' ORDER BY ticket DESC LIMIT ?""",
+        (cid, epoch, limit),
+    ):
+        budget -= len(row["prompt"]) + len(row["answer"])
+        if budget < 0:
+            break
+        selected.append(row)
+    return reversed(selected)
+
+
+def view(db, subject, routes, *, service=None):
+    from . import conversation_decisions as decisions
+
+    cache = {}
+    catalog = None
+    status = cursor(db, subject)
+    items, messages = [], []
+    for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
+        cid = row["id"]
+        valid = available(db, cid, routes)
+        choice = decisions.preference(db, cid) if valid else None
+        labels = {}
+        if service and choice and choice.get("skill_id"):
+            if catalog is None:
+                from .conversation_skills import shared_catalog
+
+                catalog = shared_catalog(service, subject)
+            item = next(
+                (
+                    s
+                    for s in catalog["items"]
+                    if s["id"] == choice["skill_id"] and s["version"] == choice["version"]
+                ),
+                None,
+            )
+            labels["skillName"] = item["name"] if item else "原助手已变更，请重新选择"
+            if choice.get("source_id"):
+                labels["sourceName"] = catalog["source_names"].get(choice["source_id"], "来源不可用")
+        items.append(
+            dict(
+                id=cid,
+                title=row["title"],
+                endpointIds=list(members(db, cid)),
+                epoch=row["epoch"],
+                available=valid,
+                skillChoice=choice,
+                **labels,
+            )
+        )
+        if valid and cid == status["active"]:
+            for turn in recent(db, cid, row["epoch"], limit=100, budget=250000):
+                if not decisions.permitted(db, service, turn, cache):
+                    continue
+                task = decisions.conversation_tasks.describe(db, service, turn, cache)
+                skill = json.loads(turn["skill"]) if turn["skill"] else None
+                for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
+                    messages.append(
+                        dict(
+                            role=role,
+                            **({"task": task} if task else {}),
+                            **({"skill": skill} if skill else {}),
+                            text=turn[column],
+                            instanceId=turn["instance"],
+                            hostType=turn["host"],
+                            channel=turn["channel"],
+                            seq=2 * turn["ticket"] - 1 + idx,
+                            createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat(),
+                        )
+                    )
+    return dict(
+        revision=status["revision"],
+        activeId=status["active"],
+        conversations=items,
+        messages=messages,
+        endpoints=[
+            dict(
+                activeId=cursor(db, subject, e["id"] if e["channel"] == "telegram" else "web")["active"],
+                **{k: e[k] for k in ("id", "instanceId", "hostType", "channel", "label")},
+            )
+            for e in routes.values()
+        ],
+    )
+
+
+def create(db, subject, title, routes, ids, source_message=None):
+    if (
+        not isinstance(title, str)
+        or not 1 <= len(title.strip()) <= 48
+        or not public_mirror_text(title)
+        or any(ord(c) < 32 for c in title)
+    ):
+        raise ValueError("请输入 1 到 48 字的公开会话名称。")
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or len(ids) > 32
+        or not all(isinstance(e, str) and e in routes for e in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        changed()
+    if db.execute("SELECT COUNT(*) FROM conversations WHERE subject=?", (subject,)).fetchone()[0] >= 50:
+        raise ValueError("请先关闭不再使用的会话。")
+    cid = str(uuid4())
+    db.execute(
+        "INSERT INTO conversations(id,subject,title,created) VALUES(?,?,?,?)",
+        (cid, subject, title.strip(), time.time()),
+    )
+    for eid in ids:
+        db.execute("INSERT INTO conversation_members VALUES(?,?,?)", (cid, eid, routes[eid]["generation"]))
+        if routes[eid]["channel"] == "telegram":
+            point(db, subject, eid, cid, source_message)
+    return cid
+
+
+def workspace(store, account, body=None, *, service=None):
+    subject = account["user_subject"]
+    hosts = store.hosts
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE" if body is not None else "BEGIN")
+        if not db.execute(
+            "SELECT 1 FROM workspace_accounts WHERE account_id=? AND user_subject=? AND state='active'",
+            (account["account_id"], subject),
+        ).fetchone():
+            changed()
+        routes = endpoints(db, subject)
+        if body is not None:
+            handle_web(db, subject, account["account_id"], hosts, routes, body, service=service)
+        return view(db, subject, routes, service=service)
+
+
+def handle_web(db, subject, account, hosts, routes, body, *, service=None):
+    from . import conversation_decisions as decisions
+
+    status = cursor(db, subject)
+    if (
+        not isinstance(body, dict)
+        or type(body.get("expectedRevision")) is not int
+        or body["expectedRevision"] != status["revision"]
+    ):
+        changed()
+    action = body.get("action")
+    cid = body.get("conversationId")
+    fields = {"title", "endpointIds"} if action == "create" else {"conversationId"}
+    if action == "preference":
+        fields.add("skillChoice")
+    if set(body) != fields | {"action", "expectedRevision"}:
+        raise ValueError("会话参数不正确。")
+    if action in ("create", "select"):
+        eid = hosts.resolve(db, account)["endpoint_id"]
+        if action == "create":
+            cid = create(db, subject, body["title"], routes, body["endpointIds"])
+        if not isinstance(cid, str):
+            changed()
+        require(db, subject, cid, routes, eid)
+        point(db, subject, "web", cid)
+        return
+    if (
+        not isinstance(cid, str)
+        or not db.execute("SELECT 1 FROM conversations WHERE subject=? AND id=?", (subject, cid)).fetchone()
+    ):
+        changed()
+    if action == "preference":
+        from agentbridge.workspace.skill_choice import normalize_choice, verify_shared_choice
+
+        if status["active"] != cid or not available(db, cid, routes):
+            changed()
+        choice = normalize_choice(body["skillChoice"])
+        if choice:
+            if choice.get("skill_id") in decisions.conversation_tasks.PROFILES:
+                raise ValueError("办理和填报助手仅支持本轮选择。")
+            verify_shared_choice(service, subject, choice)
+        decisions.set_preference(db, subject, cid, choice)
+        return
+    if action == "leave":
+        if cid != status["active"]:
+            changed()
+        point(db, subject, "web", None)
+        return
+    if action not in ("clear", "close") or (action == "clear" and cid != status["active"]):
+        changed()
+    decisions.erase(db, cid)
+    # A cleared turn remains a dedupe tombstone. Never recreate its contents from an old receipt.
+    db.execute(
+        """UPDATE conversation_turns SET prompt='',answer=NULL,state='erased',snapshot=NULL
+                  WHERE conversation=?""",
+        (cid,),
+    )
+    db.execute("UPDATE conversations SET epoch=epoch+1 WHERE id=?", (cid,))
+    if action == "close":
+        db.execute("DELETE FROM conversation_preferences WHERE conversation=?", (cid,))
+        db.execute("DELETE FROM conversation_members WHERE conversation=?", (cid,))
+        db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+    for pointer in db.execute(
+        "SELECT surface FROM conversation_cursors WHERE subject=? AND active=?", (subject, cid)
+    ).fetchall():
+        point(db, subject, pointer["surface"], None if action == "close" else cid)
+    db.execute("DELETE FROM conversation_choices WHERE conversation=?", (cid,))

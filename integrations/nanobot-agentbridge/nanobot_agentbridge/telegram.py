@@ -219,6 +219,8 @@ class TelegramPilot:
                 bot INTEGER, chat INTEGER, message INTEGER, subject TEXT, binding_hash TEXT,
                 state TEXT, run_id TEXT, receipt INTEGER, PRIMARY KEY(bot,chat,message));
             CREATE INDEX IF NOT EXISTS messages_waiting ON messages(bot,state);
+            CREATE TABLE IF NOT EXISTS telegram_conversation_messages(
+                bot INTEGER,chat INTEGER,message INTEGER,PRIMARY KEY(bot,chat,message));
             CREATE TABLE IF NOT EXISTS telegram_inbound_sources(
                 bot INTEGER,chat INTEGER,message INTEGER,binding_json TEXT NOT NULL,pairing TEXT NOT NULL,
                 received_at TEXT NOT NULL,PRIMARY KEY(bot,chat,message));
@@ -398,6 +400,12 @@ class TelegramPilot:
     def _key(self, chat, message):
         return f"tg:{self.bot_id}:{chat}:{message}"
 
+    def _shared(self, chat, message):
+        return self.db.execute(
+            "SELECT 1 FROM telegram_conversation_messages WHERE bot=? AND chat=? AND message=?",
+            (self.bot_id, chat, message),
+        ).fetchone() is not None
+
     def _state(self, chat, message, state, *, run=None, receipt=None, public_answer=None, confirmed_part=None):
         with self.db:
             if confirmed_part:
@@ -408,7 +416,7 @@ class TelegramPilot:
                 WHERE bot=? AND chat=? AND message=?""",
                 (state, run, receipt, self.bot_id, chat, message),
             )
-            if public_answer is not None:
+            if public_answer is not None and not self._shared(chat, message):
                 self.timeline.queue(chat, message, "assistant", public_answer)
 
     def _record(self, chat, message):
@@ -563,6 +571,7 @@ class TelegramPilot:
         if not preflight(self,msg,chat_id,message_id,binding,digest):
             return
         text = msg["text"].strip()
+        shared = self._shared(chat_id, message_id)
         navigation = navigation_command(text, msg.get("reply_to_message"))
         plain = not navigation and not text.startswith("/") and "reply_to_message" not in msg
         ordinary = plain and public_mirror_text(text) is not None
@@ -573,7 +582,7 @@ class TelegramPilot:
                 "INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,'accepting',NULL,NULL)",
                 (self.bot_id, chat_id, message_id, binding["user_subject"], digest),
             ).rowcount
-            if inserted and ordinary:
+            if inserted and ordinary and not shared:
                 if not daily:
                     self.direct_replies.admit(chat_id, message_id, digest)
                 self.timeline.queue(chat_id, message_id, "user", text, projection_mode="telegram_received_v2")
@@ -582,6 +591,9 @@ class TelegramPilot:
         self._trace(chat_id, message_id, last_confirmed_stage="intake", terminal_state="accepting", delivery_state="pending")
         self.diagnostics.record(self.diagnostics.message_key(self.bot_id, chat_id, message_id),
             1, "intake", intake_timing)
+        if shared:
+            self._dispatch_ordinary(chat_id, message_id, binding, text, [])
+            return
         if ordinary:
             # Publish the durable intake independently of model admission.
             self.timeline.advance()
@@ -634,7 +646,8 @@ class TelegramPilot:
             try:
                 # The same accepted run continues in the host after this observer closes.
                 generator = self.gateway.send_dispatch(
-                    {"idempotency_key": key}, binding, text, attachments, None
+                    {"idempotency_key": key, **({"requireShared": True} if self._shared(chat_id, message_id) else {})},
+                    binding, text, attachments, None
                 )
                 try:
                     accepted = next(generator)
@@ -849,6 +862,25 @@ class TelegramPilot:
                 except TelegramUnavailable:
                     return  # Previous segments are known; a later poll can check this unsent segment.
                 if not binding or digest != binding_digest:
+                    self._state(chat, message, "binding_changed")
+                    return
+            if self._shared(chat, message):
+                try:
+                    binding, digest = self._binding(chat)
+                    if not binding or digest != binding_digest:
+                        self._state(chat, message, "binding_changed")
+                        return
+                    result = self.gateway._request("telegram-received-source", {
+                        "binding": binding, "messageId": message,
+                        "conversation": {"kind": "deliver", "runId": self._record(chat, message)["run_id"],
+                                         "answerHash": content_digest},
+                    })
+                except (TelegramUnavailable, GatewayRequestError):
+                    return
+                if result.get("stopped") is True and not index:
+                    self._send(chat, message, "共享会话本轮已停止，未保存回答。请检查会话状态。")
+                    return
+                if result.get("allowed") is not True:
                     self._state(chat, message, "binding_changed")
                     return
             formatted = format_ordinary_telegram_message(text)
