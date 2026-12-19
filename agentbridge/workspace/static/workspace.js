@@ -14,6 +14,7 @@ import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.
 import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
 import { renderSkillTrialStatus } from "./workspace_skill_trial.mjs";
 import { reconcileChildren } from "./workspace_dom.mjs";
+import { replyHostLabel } from "./workspace_hosts.mjs";
 import { markWorkspaceTiming, clearWorkspaceTimings } from "./workspace_performance.mjs";
 import { createProjectionQueue, createProjectionOrder, applyCurrentSnapshot, enqueueActionableSources } from "./workspace_projection.mjs";
 import { createWorkspaceViewState, createReadingScroll, createPreparationHandoff, timelineNodeMatchesKey } from './workspace_navigation.mjs';
@@ -262,9 +263,9 @@ function scopedApi(scope) {
   return (path, options = {}) => api(path, { ...options, scope });
 }
 
-function resetWorkspaceState() {
+function resetWorkspaceState(keepShared = false) {
   state.hostChoices = null;
-  conversations.reset();
+  if (!keepShared) conversations.reset();
   $("#chat-form").inert = true;
   state.hostCapabilities = null;
   $("#workspace-host").disabled = true;
@@ -313,11 +314,15 @@ function resetWorkspaceState() {
   state.taskHistoryHasMore = true;
   state.taskHistoryLoading = false;
   state.gatewayStatusCheckActive = false;
-  for (const selector of ["#chat-messages", "#task-list", "#task-detail", "#endpoint-list",
+  for (const selector of ["#task-list", "#task-detail", "#endpoint-list",
     "#skill-list", "#skill-authoring", "#telegram-links", "#composer-attachments", "#toast-region"]) $(selector).replaceChildren();
-  $("#chat-form textarea[name='message']").value = "";
+  if (!keepShared) {
+    $("#chat-messages").replaceChildren();
+    $("#chat-form textarea[name='message']").value = "";
+  }
   $("#composer-attachments").hidden = true;
   setBusy($("#chat-form"), false);
+  if (keepShared) renderComposerTrial();
   closeImageViewer();
 }
 
@@ -573,33 +578,55 @@ async function loadHostChoices(scope = sessionScope) {
 async function changeDefaultHost() {
   const scope = sessionScope;
   const select = $("#workspace-host");
+  const form = $("#chat-form");
   if (state.hostChanging || !state.hostChoices) return;
+  if (form.inert || form.elements.message.disabled || state.activeStreams?.size) {
+    select.value = state.hostChoices.default_instance_id || "";
+    return;
+  }
+  const target = select.value;
+  if (target === state.hostChoices.default_instance_id) return;
   const change = Symbol();
   state.hostChanging = change;
-  $("#chat-form").inert = true;
   select.disabled = true;
+  conversations.sync();
   try {
-    await scopedApi(scope)("/api/hosts/default", {method:"POST", csrf:true,
-      body:{instanceId:select.value, expectedRevision:state.hostChoices.revision}});
+    const choices = await scopedApi(scope)("/api/hosts/default", {method:"POST", csrf:true, timeoutMs:15000,
+      body:{instanceId:target, expectedRevision:state.hostChoices.revision}});
     scope.assertCurrent();
-    if (await reloadHostWorkspace()) toast("默认宿主已保存，新消息将发往所选实例。");
+    if (state.conversation?.activeId && !state.conversationBlocked && choices?.default_instance_id === target) {
+      // Revalidate the same web cursor. Never replace it with another tab's
+      // selection or import a private history on an ordinary host switch.
+      const verified = await conversations.refresh({switchingHost:true});
+      scope.assertCurrent();
+      if (verified) await reloadHostWorkspace({sharedChoices:choices});
+      else {
+        showHostChoices(choices);
+        if (!state.conversationBlocked) conversations.block("宿主已切换，未能核对当前会话。请刷新对话后再发送。");
+      }
+    } else {
+      await reloadHostWorkspace();
+    }
   } catch (error) {
     if (!scope.current()) return;
     if (error.code === "HOST_REVISION_CONFLICT") {
       if (!await reloadHostWorkspace()) return;
-    } else {
-      showHostChoices(state.hostChoices);
     }
     toast(friendlyError(error), true, "host-default");
   } finally {
     if (state.hostChanging === change) {
       state.hostChanging = null;
-      if (state.hostChoices) showHostChoices(state.hostChoices);
+      if (state.hostChoices) {
+        showHostChoices(state.hostChoices);
+        if (!form.inert && !state.hostBlocked && state.activeView === "chat") {
+          form.elements.message.focus({preventScroll:true});
+        }
+      }
     }
   }
 }
 
-async function reloadHostWorkspace({message, attachments, skillTrial, skillChoice} = {}) {
+async function reloadHostWorkspace({message, attachments, skillTrial, skillChoice, sharedChoices} = {}) {
   const input = $("#chat-form textarea[name='message']");
   const draft = input.value || message || "";
   const images = attachments ?? [...state.composerAttachments];
@@ -607,14 +634,14 @@ async function reloadHostWorkspace({message, attachments, skillTrial, skillChoic
   const choice = skillChoice ?? state.composerSkillChoice;
   const conversationId = state.conversation?.activeId;
   const account = state.account;
-  const reload = enterWorkspace(account);
+  const reload = enterWorkspace(account, sharedChoices);
   const scope = sessionScope;
-  // enterWorkspace clears the preceding view synchronously. Restore the draft
-  // before waiting for history so later edits cannot be overwritten.
+  // Private views reset synchronously. Restore before waiting for history so
+  // later edits cannot be overwritten. Shared switches keep the textarea.
   if (trial) beginComposerTrial(trial);
   state.composerAttachments = images;
   renderComposerAttachments();
-  input.value = draft;
+  if (input.value !== draft) input.value = draft;
   await reload;
   if (scope.current() && choice && !trial && !state.conversationBlocked &&
       conversationId === state.conversation?.activeId && !state.composerSkillChoice) {
@@ -625,14 +652,18 @@ async function reloadHostWorkspace({message, attachments, skillTrial, skillChoic
   return scope.current() && state.account === account && Boolean(state.hostChoices);
 }
 
-async function enterWorkspace(account) {
+async function enterWorkspace(account, sharedChoices) {
+  // Rebuild host-scoped readers and caches, leaving the verified shared
+  // transcript, reading position and textarea (including its selection) intact.
+  const keepShared = Boolean(sharedChoices && state.account === account && state.conversation?.activeId);
+  const reading = keepShared ? readingScroll?.snapshot() : null;
   if (state.account !== account) state.hostChanging = null;
   stopWorkspaceObservers();
   sessionScope.dispose();
   sessionScope = lifecycle.scope();
   viewScope = sessionScope.child();
   const accountScope = sessionScope;
-  resetWorkspaceState();
+  resetWorkspaceState(keepShared);
   state.account = account;
   taskSearch.restore();
   initialReading = null;
@@ -646,9 +677,12 @@ async function enterWorkspace(account) {
   $("#app-view").hidden = false;
   $("#account-name").textContent = account.username;
   void inbox.start(accountScope);
-  await loadHostChoices(accountScope);
+  if (keepShared) {
+    showHostChoices(sharedChoices);
+    state.sharedHistoryLoaded = false;
+  } else await loadHostChoices(accountScope);
   if (!accountScope.current()) return;
-  initialReading = viewState.reading();
+  initialReading = reading || viewState.reading();
   if (await switchView("chat") === false || !accountScope.current()) return;
   loadTasks();
   loadChat().finally(() => {
@@ -763,7 +797,7 @@ async function startTrial(trial, permit) {
 async function selectSkill(item, catalog, example) {
   const scope = sessionScope;
   const input = $("#chat-form textarea[name='message']");
-  if (state.conversationBlocked || $("#chat-form").inert) {
+  if (state.conversationBlocked || state.hostBlocked || $("#chat-form").inert) {
     return toast("请先核对会话状态和默认宿主，再选择助手。", true);
   }
   if (input.disabled || state.hostChanging) {
@@ -910,8 +944,10 @@ function messageElement(message) {
   item.dataset.messageRole = String(message.role || "");
   item.dataset.messageTextHash = textHash(message.text);
   const text = document.createElement("div");
-  if (message.role === "assistant") renderMarkdown(text, message.text);
-  else text.textContent = message.text;
+  if (message.role === "assistant") {
+    item.append(replyHostLabel(document, message.source || message));
+    renderMarkdown(text, message.text);
+  } else text.textContent = message.text;
   item.append(text);
   appendMessageImages({document, container:item, images:message.images, formatTime,
     onOpen:openImageViewer, scope:sessionScope});
@@ -994,6 +1030,7 @@ function ingestTimelineEntry(entry, render = true, advanceCursor = true) {
     if (!item) {
       item = messageElement({
         role: entry.role === "user" ? "user" : "assistant",
+        source: entry.source,
         text: entry.text,
         images: timelineEntryImages(entry),
         timestamp: entry.created_at,
@@ -1269,7 +1306,7 @@ async function executeChatMessage(
   continuationTaskId,
   skillChoice,
 ) {
-  if (state.conversationBlocked || state.conversation?.activeId && form.inert) return;
+  if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId && (form.inert || state.hostBlocked)) return;
   const scope = sessionScope;
   const api = scopedApi(scope);
   dismissTerminalLiveMessages();
@@ -1361,6 +1398,7 @@ async function executeChatMessage(
   } finally {
     if (!scope.current()) return;
     setBusy(form, false);
+    conversations.sync();
     renderComposerTrial();
     form.elements.message?.focus();
   }
@@ -1446,7 +1484,8 @@ function reconcileOriginChatMessage(entry, render = true) {
         );
       } else {
         activeStream.onAccepted?.();
-        handleChatDelta({ runId, state: "final", text: entry.text, skillTrial: entry.payload?.skillTrial });
+        handleChatDelta({ runId, state: "final", text: entry.text, skillTrial: entry.payload?.skillTrial,
+          hostType:entry.source?.hostType, instanceId:entry.source?.host?.instance_id });
       }
       activeStream.controller.abort();
     }
@@ -1477,7 +1516,7 @@ function reconcileOriginChatMessage(entry, render = true) {
       role: "assistant",
       text: entry.text,
       timestamp: entry.created_at,
-      sourceLabel: entry.source?.host?.display_name,
+      source: entry.source,
     });
     if (failed) item.classList.add("failed");
     if (failed && dispatchMeta?.state === "result_unknown") {
@@ -2029,7 +2068,9 @@ async function checkClientVersion() {
     const result = await api("/api/client-version");
     scope.assertCurrent();
     const runActive = state.activeStreams.size > 0;
-    if (result.version && result.version !== CLIENT_VERSION && !runActive && !state.composerSkillChoice && canAutoReloadSkillEditor()) {
+    const composing = state.hostChanging || state.composerSkillChoice || state.composerAttachments.length ||
+      $("#chat-form").elements.message.value;
+    if (result.version && result.version !== CLIENT_VERSION && !runActive && !composing && canAutoReloadSkillEditor()) {
       location.reload();
     }
   } catch {
@@ -2088,6 +2129,10 @@ function openTimelineStream() {
 
 function setBusy(form, busy) {
   [...form.querySelectorAll("button, input, textarea, select")].forEach((element) => {
+    if (element.id === "workspace-host") {
+      element.disabled = busy || Boolean(state.hostChanging) || !state.hostChoices?.items.some(item => item.selectable);
+      return;
+    }
     element.disabled = busy;
   });
 }

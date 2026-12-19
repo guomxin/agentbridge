@@ -7,6 +7,7 @@ from dataclasses import replace
 from . import conversation_followups as followups
 from . import conversation_worklog as worklog
 from .business_skills import skill_bundle, validate_binding
+from .endpoint_instances import instance_key
 from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
@@ -209,9 +210,13 @@ def describe(db, service, row, cache=None):
         ):
             # Conservative shared projection only; never change the original ledger.
             status = "outcome_unknown"
+        # A follow-up can arrive through a different endpoint from the task owner.
+        host, instance = instance_key(task["host"], task["instance"])
         result = {
             **(lifecycle if status != "outcome_unknown" else {}),
             "taskId": task["task_id"],
+            "hostType": host,
+            "instanceId": instance,
             "code": task["code"],
             "kind": task["kind"],
             "status": status,

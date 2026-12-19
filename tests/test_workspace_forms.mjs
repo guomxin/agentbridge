@@ -1716,13 +1716,19 @@ test('automatic version refresh waits for unsaved evaluation inputs and pending 
   await f.$('#skill-eval-form').onsubmit(submitEvent(f.$('#skill-eval-form')));
   assert.equal(f.forms.canAutoReloadSkillEditor(),true);
   let reloads=0,allowed=false;
-  const state={activeStreams:new Set(),clientVersionCheckActive:false};
+  const state={activeStreams:new Set(),clientVersionCheckActive:false,composerAttachments:[]};
+  const message={value:""};
   const start=workspaceSource.indexOf('async function checkClientVersion()');
   const end=workspaceSource.indexOf('\n}',start)+2;
-  const check=new Function('sessionScope','scopedApi','CLIENT_VERSION','state','canAutoReloadSkillEditor','location',
-    workspaceSource.slice(start,end)+';return checkClientVersion;')(f.view,()=>async()=>({version:'new'}),'old',state,()=>allowed,{reload(){reloads++;}});
+  const check=new Function('sessionScope','scopedApi','CLIENT_VERSION','state','canAutoReloadSkillEditor','location','$',
+    workspaceSource.slice(start,end)+';return checkClientVersion;')(f.view,()=>async()=>({version:'new'}),'old',state,()=>allowed,{reload(){reloads++;}},
+      () => ({elements:{message}}));
   await check();assert.equal(reloads,0);assert.equal(state.clientVersionCheckActive,false);
-  allowed=true;await check();assert.equal(reloads,1);
+  allowed=true;
+  state.hostChanging=Symbol();await check();assert.equal(reloads,0);
+  state.hostChanging=null;message.value="切换后继续编辑";await check();assert.equal(reloads,0);
+  message.value="";state.composerAttachments=[{}];await check();assert.equal(reloads,0);
+  state.composerAttachments=[];await check();assert.equal(reloads,1);
   f.view.dispose();
 });
 

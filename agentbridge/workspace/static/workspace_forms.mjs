@@ -43,7 +43,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const request = quickQueryRequest ||= {requestKey: crypto.randomUUID(), userMessage: message,
       ...(choice ? {instanceId:choice.default_instance_id, expectedRevision:choice.revision} : {})};
     const textarea = form.elements.message;
-    const controls = [textarea, ...Array.from(form.querySelectorAll?.('button[type="submit"]') || [])];
+    const controls = [textarea, ...Array.from(form.querySelectorAll?.('button[type="submit"], #workspace-host') || [])];
     const disabled = controls.map(control => Boolean(control.disabled));
     controls.forEach(control => { control.disabled = true; });
     try {
@@ -300,7 +300,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     event.preventDefault();
     const form = event.currentTarget;
     const textarea = form.elements.message;
-    if (textarea.disabled || form.inert || state.hostChanging || state.conversationBlocked) return;
+    if (textarea.disabled || form.inert || state.hostChanging || state.hostBlocked || state.conversationBlocked) return;
     const trial = state.composerSkillTrial;
     const attachments = state.composerAttachments.map((item) => ({ ...item }));
     const message =

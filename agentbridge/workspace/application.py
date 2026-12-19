@@ -1387,6 +1387,8 @@ class WorkspaceApplication:
             own_web = source.get("client_type") in {"web", "webchat"} and source.get("account_id") == account["account_id"]
             public = _public_timeline_entry(entry, source=source,
                 is_origin=own_web or entry.get("source_endpoint_id") == account.get("endpoint_id"))
+            if entry.get("entry_type") == "chat_message" and source.get("agent_host"):
+                public["source"]["hostType"] = source["agent_host"]
             if entry.get("source_endpoint_id") in hosts:
                 public["source"]["host"] = hosts[entry["source_endpoint_id"]]
             if public["entry_id"] in reference_ids and str(entry.get("created_at") or "") >= cutoff_24h:
@@ -1547,9 +1549,13 @@ class WorkspaceApplication:
             # Local account-scoped history still works when its original host is suspended.
             return {"messages": [], "sessionId": None, "source": "workspace_timeline"}
         from agentbridge.core.conversation_turns import gateway_history_managed
+        origin = {"hostType": binding["host_type"], "instanceId": binding["instance_id"]}
         if (binding["instance_id"] != LEGACY_INSTANCE_ID or
                 gateway_history_managed(self.store, account["user_subject"])):
-            return {**self.store.host_chat_history(binding, limit=limit), "source": "workspace_timeline"}
+            history = self.store.host_chat_history(binding, limit=limit)
+            for message in history["messages"]:
+                message.update(origin)
+            return {**history, "source": "workspace_timeline"}
         gateway = self._gateway()
         result = gateway.call(
             "chat.history",
@@ -1563,7 +1569,7 @@ class WorkspaceApplication:
         from agentbridge.workspace.skill_delivery import delivered_preview_history
         result = delivered_preview_history(self.service, binding, result, account_id=account['account_id'])
         return {
-            "messages": _visible_messages(result),
+            "messages": [{**message, **origin} for message in _visible_messages(result)],
             "sessionId": (
                 _safe_text(result.get("sessionId"), 256)
                 if isinstance(result, dict)
@@ -1585,7 +1591,8 @@ class WorkspaceApplication:
             timeout_seconds=timeout_seconds,
         )
         # Old tabs can keep a private SSE reader open across a mode change.
-        return (event for event in source if not str(event.get("runId") or "").startswith("shared:"))
+        return ({**event, "hostType": binding["host_type"], "instanceId": binding["instance_id"]}
+                for event in source if not str(event.get("runId") or "").startswith("shared:"))
 
     def send_chat_stream(
         self,
@@ -1671,6 +1678,7 @@ class WorkspaceApplication:
                 {
                     "dispatchId": dispatch["dispatch_id"],
                     "instanceId": dispatch["instance_id"],
+                    "hostType": dispatch["agent_host"],
                     "hasPrivateCard": dispatch["has_private_card"] and dispatch["state"] == "accepted",
                     **({"canStopGeneration": True} if dispatch["agent_host"] == "pi" and dispatch["state"] == "accepted" else {}),
                     "cardRevision": dispatch.get("card_revision"),
@@ -2453,7 +2461,9 @@ class WorkspaceApplication:
                             payload.update(state="error", text="会话已变更，请刷新后查看。")
                 else:
                     payload = self._verified_trial_event(dispatch, payload)
-            return {**payload, 'dispatchId': dispatch_id}
+            # Idempotent joins and continuations may outlive a default-host change.
+            return {**payload, "dispatchId": dispatch_id, "hostType": dispatch["agent_host"],
+                    "instanceId": dispatch["instance_id"]}
 
         while True:
             events = self.store.list_host_dispatch_events(

@@ -74,6 +74,8 @@ def test_shared_plan_binding_and_continuation(shared):
     assert msg["skill"]["id"] == "oa-work-log" and msg["skill"]["profile"] == "fill"
     task = msg["task"]
     tid, code = task["taskId"], task["code"]
+    assert (msg["hostType"], msg["instanceId"]) == ("openclaw", "openclaw-default")
+    assert (task["hostType"], task["instanceId"]) == ("openclaw", "openclaw-default")
     assert code in msg["text"] and tid not in msg["text"]
     assert "http" not in msg["text"] and task["status"] == "waiting_user"
     assert shared.ask("继续原任务")["task"] == task

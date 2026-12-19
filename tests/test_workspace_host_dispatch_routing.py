@@ -42,7 +42,10 @@ def test_retry_joins_original_after_default_change_and_history_is_scoped(workspa
                                                                instance_id=host, expected_revision=version)
     send("already-saved", "old message", LEGACY_INSTANCE_ID, old["revision"])
     new = app.hosts.set_default(account_id, "office", expected_revision=old["revision"])
-    send("already-saved", "old message", LEGACY_INSTANCE_ID, old["revision"])
+    joined = send("already-saved", "old message", LEGACY_INSTANCE_ID, old["revision"])
+    receipt = next(joined)
+    assert (receipt["hostType"], receipt["instanceId"]) == ("openclaw", LEGACY_INSTANCE_ID)
+    joined.close()
     with pytest.raises(WorkspaceConflictError, match="IDEMPOTENCY_PAYLOAD_MISMATCH"):
         send("already-saved", "different", "office", new["revision"])
     with pytest.raises(HostInstanceConflict):
@@ -77,11 +80,14 @@ def test_original_task_binding_and_private_card_are_independent_of_default(works
     app.hosts.set_default(account["account_id"], LEGACY_INSTANCE_ID, expected_revision=new["revision"])
     assert app.store.task_host(account, task["task_id"]) == host
     followup = app.continue_task(account, task["task_id"])
-    app.send_chat_stream(account, message=followup["message"], idempotency_key="original-task",
-                         continuation_task_id=task["task_id"])
+    reply = app.send_chat_stream(account, message=followup["message"], idempotency_key="original-task",
+                                 continuation_task_id=task["task_id"])
+    first = next(reply)
+    assert (first["hostType"], first["instanceId"]) == ("nanobot", "office")
+    reply.close()
     assert app.list_chat_dispatches(account) == []
     dispatch = app.list_chat_dispatches({**account, "_workspace_view_instance":"office"})[0]
-    assert dispatch["instanceId"] == "office"
+    assert (dispatch["hostType"], dispatch["instanceId"]) == ("nanobot", "office")
     with pytest.raises(KeyError):
         app.private_card_url({**account, "user_subject":"another-user"}, dispatch["dispatchId"])
 
@@ -95,6 +101,10 @@ def test_model_context_excludes_the_same_accounts_other_host(workspace):
     for endpoint_id, message in ((account["endpoint_id"], "legacy-only"), (office["endpoint_id"], "office-only")):
         app.service.tasks.append_timeline_message(user_subject=subject, source_endpoint_id=endpoint_id,
             message_key=message, role="assistant", text=message)
+    timeline = app.history_page(account)["timeline"]["items"]
+    assert [(entry["text"], entry["source"]["hostType"]) for entry in timeline] == [("office-only", "nanobot")]
+    assistant, = app.chat_history(account)["messages"]
+    assert (assistant["text"], assistant["hostType"], assistant["instanceId"]) == ("office-only", "nanobot", "office")
     for host, endpoint, instance in (("nanobot", office["endpoint_key"], "office"),
                                      ("openclaw", account["endpoint_key"], LEGACY_INSTANCE_ID)):
         result = app.service.get_host_cross_endpoint_context(user_subject=subject, agent_host=host,

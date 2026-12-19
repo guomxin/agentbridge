@@ -12,6 +12,8 @@ class _WorkspaceShell(HTMLParser):
         super().__init__()
         self.ids = set()
         self.chat_header_buttons = []
+        self.host_selectors = []
+        self.form = None
         self.chat_section = False
         self.chat_header = False
         self.feed(page)
@@ -26,8 +28,14 @@ class _WorkspaceShell(HTMLParser):
             self.chat_header = True
         if tag == "button" and self.chat_header:
             self.chat_header_buttons.append(attrs.get("id"))
+        if tag == "form":
+            self.form = attrs.get("id")
+        if tag == "select" and attrs.get("id") == "workspace-host":
+            self.host_selectors.append((self.form, attrs.get("aria-label")))
 
     def handle_endtag(self, tag):
+        if tag == "form":
+            self.form = None
         if tag == "header":
             self.chat_header = False
         if tag == "section":
@@ -38,12 +46,13 @@ class WorkspaceShellTests(unittest.TestCase):
     def test_general_conversation_header_retains_only_refresh(self):
         shell = _WorkspaceShell((_STATIC / "index.html").read_text(encoding="utf-8"))
         self.assertEqual(shell.chat_header_buttons, ["refresh-chat"])
+        self.assertEqual(shell.host_selectors, [("chat-form", "选择宿主")])
         self.assertTrue({"chat-form", "chat-messages", "attach-image", "refresh-chat"} <= shell.ids)
 
     def test_initialization_does_not_reference_removed_controls(self):
         shell = _WorkspaceShell((_STATIC / "index.html").read_text(encoding="utf-8"))
         script = (_STATIC / "workspace.js").read_text(encoding="utf-8")
-        reset = script.split("function resetWorkspaceState() {", 1)[1].split("async function bootstrap()", 1)[0]
+        reset = script.split("function resetWorkspaceState(", 1)[1].split("async function bootstrap()", 1)[0]
         bindings = script.split("function bindActions() {", 1)[1].split("function showAuth()", 1)[0]
         # A stale synchronous selector here would prevent login or workspace
         # initialization, even if the removed button no longer appears in HTML.

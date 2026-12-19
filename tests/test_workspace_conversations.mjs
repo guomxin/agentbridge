@@ -7,6 +7,7 @@ import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecyc
 import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
 import {createChatStream} from "../agentbridge/workspace/static/workspace_stream.mjs";
 import {createChatProgress} from "../agentbridge/workspace/static/workspace_progress.mjs";
+import {replyHostLabel} from "../agentbridge/workspace/static/workspace_hosts.mjs";
 import {createSkillPicker, createSkillLibrary} from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
 import {createDocument, descendants} from "./workspace_dom_fixture.mjs";
 
@@ -41,7 +42,7 @@ async function fixture(data = active) {
   panel.showModal = () => { panel.open = true; };
   panel.close = () => { panel.open = false; };
   const scope = createLifecycle().scope();
-  const state = {account:{}, hostChoices:{default_instance_id:"pi1"}, composerAttachments:[],
+  const state = {account:{}, hostChanging:null, hostChoices:{default_instance_id:"pi1"}, composerAttachments:[],
     localMessages:new Map(), liveMessages:new Map(), activeStreams:new Map()};
   const f = {document, $, input, scope, state, panel, data, posts:[], reloads:[], warnings:[], approvals:[],
     views:[], details:[], sends:[]};
@@ -49,9 +50,12 @@ async function fixture(data = active) {
     switchView:view => f.views.push(view), loadTaskDetail:id => f.details.push(id),
     executeChatMessage:(...args) => f.sends.push(args),
     toast:text => f.warnings.push(text), confirm:() => f.approvals.shift(),
-    messageElement: message => Object.assign(document.createElement("article"), {
-      textContent:[message.text, message.sourceLabel].join(" "),
-    }),
+    messageElement: message => {
+      const article = document.createElement("article");
+      if (message.role === "assistant") article.append(replyHostLabel(document, message));
+      article.append(Object.assign(document.createElement("div"), {textContent:[message.text, message.sourceLabel].join(" ")}));
+      return article;
+    },
     api:async (path, options) => {
       assert.equal(path, "/api/conversations");
       if (options.method === "POST") {
@@ -129,7 +133,12 @@ test("missing default web member blocks sending but permits exit; revoked member
   const f = await fixture();
   f.state.hostChoices.default_instance_id = "other";
   f.ui.sync();
-  assert.equal(f.$("#chat-form").inert, true);
+  assert.equal(f.$("#chat-form").inert, false, "the host selector must remain operable");
+  assert.equal(f.$("#chat-form .send-button").disabled, true);
+  f.input.value = "未发出的草稿";
+  const composer = createComposer({state:f.state, executeChatMessage:assert.fail});
+  await composer.sendChat({preventDefault(){},currentTarget:f.$("#chat-form")});
+  assert.equal(f.input.value, "未发出的草稿");
   assert.match(f.$("#conversation-notice").textContent, /未加入/);
   await f.open();
   assert.equal(f.action("请先切换宿主").disabled, true);
@@ -137,11 +146,73 @@ test("missing default web member blocks sending but permits exit; revoked member
   assert.ok(f.action("网页退出共享"));
   f.panel.close();
   f.state.hostChoices.default_instance_id = "pi1";
+  f.ui.sync();
+  assert.equal(f.$("#chat-form .send-button").disabled, false);
   f.data = {...active, conversations:active.conversations.map(item => ({...item, available:false}))};
   await f.ui.refresh();
   assert.equal(f.$("#chat-messages").textContent, "");
-  assert.equal(f.$("#chat-form").inert, true);
+  assert.equal(f.$("#chat-form .send-button").disabled, true);
   assert.match(f.$("#conversation-notice").textContent, /失效/);
+});
+
+test("changing the web host revalidates the same shared cursor and keeps old replies and unsent text", async () => {
+  const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function changeDefaultHost("), source.indexOf("async function enterWorkspace("));
+  const task = {taskId:"original", code:"ABCD1234", status:"active", hostType:"pi", instanceId:"pi1"};
+  const data = {...active, messages:active.messages.map(m => m.role === "assistant" ? {...m,task} : m)};
+  for (const scenario of ["success","changed","streaming","conflict","network"]) {
+    const f = await fixture(data);
+    const {ui,state,scope,$,input} = f;
+    state.hostChoices.revision = 9;
+    input.value = " 未发草稿\n第二行  ";
+    ui.render();
+    const chat = $("#chat-messages"), reply = chat.children[1], select = $("#workspace-host");
+    assert.equal(reply.children[0].textContent,"NanoBot");
+    assert.match(reply.textContent,/原任务宿主 Pi/);
+    let posted = 0, reloads = 0;
+    if (scenario === "changed") f.data = {...data, revision:8, activeId:"b"};
+    if (scenario === "streaming") state.activeStreams.set("running",{});
+    const saved = {default_instance_id:"nano1",revision:10};
+    const bindings = {state, $:f.$, sessionScope:scope, conversations:ui, toast:t=>f.warnings.push(t),
+      friendlyError:e=>e.code, renderComposerAttachments(){},
+      scopedApi:() => async (path,options) => {
+        posted++;
+        assert.equal(path,"/api/hosts/default");
+        assert.deepEqual(options.body,{instanceId:"nano1",expectedRevision:9});
+        assert.equal($("#chat-form").inert,true);
+        assert.equal(await ui.refresh(),false,"background polling waits for the host switch");
+        if (scenario === "conflict") throw Object.assign(Error(), {code:"HOST_REVISION_CONFLICT"});
+        if (scenario === "network") throw Object.assign(Error(), {code:"offline"});
+        return saved;
+      },
+      enterWorkspace:async (account,keep) => {
+        reloads++;
+        assert.equal(account,state.account);
+        assert.equal(keep,scenario === "success" ? saved : undefined);
+        state.hostChoices = saved;
+        if (!keep) input.value = "";
+      },
+      showHostChoices:choices=>{state.hostChoices=choices;select.value=choices.default_instance_id;ui.sync();},
+    };
+    const change = new Function(...Object.keys(bindings), code+"\nreturn changeDefaultHost;")(...Object.values(bindings));
+    select.value = "nano1";
+    await change();
+    assert.equal(posted,scenario === "streaming" ? 0 : 1);
+    assert.equal(reloads,["success","conflict"].includes(scenario) ? 1 : 0);
+    assert.equal(input.value," 未发草稿\n第二行  ");
+    assert.deepEqual(f.sends,[]);
+    assert.equal(state.hostChanging, null);
+    assert.equal(select.value, ["network","streaming"].includes(scenario) ? "pi1" : "nano1");
+    if (scenario === "changed") {
+      assert.equal(chat.children.length,0);
+      assert.equal($("#chat-form").inert,true);
+    } else {
+      assert.equal(chat.children[1],reply);
+      assert.equal(reply.children[0].textContent,"NanoBot");
+      assert.equal(state.conversation.activeId,"a");
+    }
+    if (["success","streaming"].includes(scenario)) assert.deepEqual(f.warnings,[]);
+  }
 });
 
 test("actual chat, history, SSE and refresh entry points show only the selected shared history", async () => {
@@ -159,7 +230,8 @@ test("actual chat, history, SSE and refresh entry points show only the selected 
   f.state.historyMessages = new Map([["legacy", "旧历史"]]);
   f.state.taskCards = new Map([["task", "任务"]]);
   await ui.loadChat();
-  assert.match(chat.textContent, /跨端提问 NanoBot · nano1 · Telegram.*跨端回答.*切回网页 Pi · pi1 · 网页/);
+  assert.match(chat.textContent, /跨端提问 NanoBot · Telegram.*NanoBot跨端回答.*切回网页 Pi · 网页/);
+  assert.equal(chat.children[1].children[0].title,"NanoBot · nano1");
   assert.doesNotMatch(chat.textContent, /私有对话|旧历史|任务/);
   const first = chat.children[0];
   assert.equal(await ui.loadMoreHistory(), false);
@@ -568,7 +640,8 @@ test("OpenClaw messages preserve the native host and distinguish Web from Telegr
   }))});
   f.ui.render();
   const chat = f.$("#chat-messages").textContent;
-  assert.match(chat,/提问 OpenClaw · openclaw-default · 网页.*回答 OpenClaw · openclaw-default · Telegram/);
+  assert.match(chat,/提问 OpenClaw · 网页.*OpenClaw回答 Telegram/);
+  assert.equal(f.$("#chat-messages").children[1].children[0].title,"OpenClaw · openclaw-default");
   assert.doesNotMatch(chat,/NanoBot/);
 });
 

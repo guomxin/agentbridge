@@ -1,8 +1,12 @@
 import { renderSkillTrialStatus } from "./workspace_skill_trial.mjs";
+import { replyHostLabel, updateReplyHost } from "./workspace_hosts.mjs";
 export function createChatProgress({ document, state, $, scrollChat, scheduleChatRefresh, renderMarkdown, attachDispatchCancel }) {
-  function ensureLiveMessage(runId) {
+  function ensureLiveMessage(runId, source) {
     let live = state.liveMessages.get(runId);
-    if (live?.item?.isConnected) return live;
+    if (live?.item?.isConnected) {
+      if (source?.hostType) updateReplyHost(live.hostLabel, source);
+      return live;
+    }
     const item = document.createElement("article");
     item.className = "message assistant live-message";
     const progress = document.createElement("div");
@@ -11,10 +15,13 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
     text.className = "live-text";
     const actions = document.createElement("div");
     actions.className = "live-actions";
-    item.append(progress, text, actions);
+    const hostLabel = replyHostLabel(document, source);
+    hostLabel.hidden = !source?.hostType;
+    item.append(hostLabel, progress, text, actions);
     $("#chat-messages").append(item);
     live = {
       item,
+      hostLabel,
       progress,
       text,
       actions,
@@ -54,6 +61,7 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
 
   function handleChatProgress(payload) {
     if (!payload.runId) return;
+    if (payload.hostType) ensureLiveMessage(payload.runId, payload);
     if (payload.kind === "private_interaction") {
       const live = ensureLiveMessage(payload.runId);
       if (payload.status === "closed") {
@@ -132,7 +140,7 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
 
   function handleChatDelta(payload) {
     if (!payload.runId) return;
-    const live = ensureLiveMessage(payload.runId);
+    const live = ensureLiveMessage(payload.runId, payload);
     if (typeof payload.text === "string") {
       renderMarkdown(live.text, payload.text);
     }
@@ -160,7 +168,7 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
       const key = dispatch.runId || dispatch.idempotencyKey;
       if (!key) return;
       activeKeys.add(key);
-      const live = ensureLiveMessage(key);
+      const live = ensureLiveMessage(key, dispatch);
       live.dispatchId = dispatch.dispatchId;
       live.restoredDispatch = true;
       live.requestMessage = dispatch.requestMessage || null;

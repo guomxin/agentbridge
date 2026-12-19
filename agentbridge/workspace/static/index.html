@@ -161,9 +161,6 @@
               <p class="eyebrow">当前会话</p>
               <h2 id="chat-title">与智能体协作</h2>
             </div>
-            <label class="workspace-host-setting">默认宿主
-              <select id="workspace-host" aria-label="默认宿主" title="选择处理新消息的宿主；已有任务由原宿主继续" disabled></select>
-            </label>
             <button id="refresh-chat" class="secondary" type="button" title="刷新对话">刷新</button>
           </header>
           <div class="conversation-bar">
@@ -175,6 +172,14 @@
           <p id="conversation-error" role="alert" hidden></p>
           <form id="chat-form" class="composer">
             <div id="composer-drop-zone" class="composer-panel">
+              <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>
+              <div id="composer-attachments" class="composer-attachments" aria-live="polite" hidden></div>
+              <textarea name="message" rows="2" maxlength="20000" placeholder="输入你的任务或问题" required></textarea>
+            </div>
+            <div class="composer-toolbar">
+              <button id="attach-image" class="attach-image-button" type="button" title="添加图片" aria-label="添加图片">＋</button>
+              <input id="image-input" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+              <select id="workspace-host" aria-label="选择宿主" title="选择处理新消息的宿主。已有任务保留原宿主。" disabled></select>
               <div id="composer-skill-picker" class="composer-skill-picker">
                 <button type="button" id="composer-skill-open" aria-controls="composer-skill-options" aria-expanded="false" class="secondary">选择助手</button>
                 <div id="composer-skill-options" hidden>
@@ -186,15 +191,8 @@
                 </div>
                 <span id="composer-skill-notice" role="status"></span>
               </div>
-              <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>
-              <div id="composer-attachments" class="composer-attachments" aria-live="polite" hidden></div>
-              <div class="composer-input-row">
-                <button id="attach-image" class="attach-image-button" type="button" title="添加图片" aria-label="添加图片">＋</button>
-                <input id="image-input" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" multiple>
-                <textarea name="message" rows="2" maxlength="20000" placeholder="输入你的任务或问题" required></textarea>
-              </div>
+              <button class="primary send-button" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 18-8-6 18-3.5-7.5L3 11Zm8.5 2.5L21 3"/></svg>发送</button>
             </div>
-            <button class="primary send-button" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 18-8-6 18-3.5-7.5L3 11Zm8.5 2.5L21 3"/></svg>发送</button>
           </form>
         </section>
 

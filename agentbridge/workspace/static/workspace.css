@@ -932,9 +932,6 @@ code {
   gap: 14px;
 }
 
-.workspace-host-setting { display: flex; align-items: center; gap: 8px; margin-inline-start: auto; white-space: nowrap; font-size: 13px; color: var(--muted); }
-.workspace-host-setting select { width: auto; max-width: min(15rem, 30vw); min-height: 36px; height: 36px; font: inherit; }
-
 .toggle-label {
   display: flex;
   grid: none;
@@ -984,6 +981,24 @@ code {
   border-color: var(--line-strong);
   box-shadow: var(--shadow);
   background: var(--assistant-bg);
+}
+
+.reply-host {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 650;
+  color: var(--accent-dark);
+}
+.reply-host::before {
+  content: "";
+  width: 3px;
+  height: 1em;
+  border-radius: 2px;
+  background: currentColor;
 }
 
 .markdown-body {
@@ -1557,7 +1572,7 @@ code {
   width: min(850px, 100%);
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   align-items: end;
   margin: 4px auto 0;
@@ -1594,21 +1609,29 @@ code {
   gap: 8px;
 }
 
-.composer-input-row {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: 38px minmax(0, 1fr);
-  gap: 8px;
-  align-items: end;
-}
-
-.composer-skill-picker, #composer-skill-options, .skill-filters {
+.composer-toolbar, #composer-skill-options, .skill-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
+.composer-skill-picker { display: contents; }
+#composer-skill-options, #composer-skill-notice { order: 1; flex-basis: 100%; }
+#workspace-host {
+  width: auto;
+  max-width: min(16rem, 40%);
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  background-color: var(--control-bg);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+#workspace-host:disabled { cursor: default; opacity: .65; }
 .composer-skill-picker select, .composer-skill-picker button {
   min-width: 0;
   width: auto;
@@ -1650,8 +1673,8 @@ code {
 .skill-leave-dialog::backdrop { background: rgb(3 6 14 / 62%); backdrop-filter: blur(4px); }
 
 .attach-image-button {
-  width: 38px;
-  height: 42px;
+  width: 34px;
+  height: 34px;
   display: grid;
   place-items: center;
   border: 1px solid var(--line-strong);
@@ -1883,10 +1906,11 @@ code {
 }
 
 .send-button {
+  margin-inline-start: auto;
   gap: 7px;
   white-space: nowrap;
   min-width: 4em;
-  min-height: 42px;
+  min-height: 36px;
   height: auto;
 }
 .chat-new-content {flex:0 0 auto;align-self:center;margin:8px 0;white-space:normal;}
@@ -2526,9 +2550,6 @@ td {
     white-space: normal;
   }
 
-  .composer {
-    grid-template-columns: minmax(0, 1fr) max-content;
-  }
 }
 
 @media (max-width: 680px) {
@@ -2554,9 +2575,9 @@ td {
   .auth-controls { padding: 20px; }
   .view-header { gap: 7px; margin-bottom: 12px; }
   .view-header h2 { font-size: 20px; }
-  .workspace-host-setting { flex-direction: column; align-items: flex-start; gap: 2px; }
-  .chat-view .workspace-host-setting { font-size: 11px; }
-  .chat-view .workspace-host-setting select { height: 30px; min-height: 30px; }
+  .composer-toolbar { gap: 6px; }
+  #workspace-host { padding: 0 4px; }
+  .composer-toolbar #composer-skill-open { padding-inline: 7px; }
   .send-button { padding: 0 10px; }
   .send-button svg { display: none; }
   .task-filters { padding: 8px; }
@@ -3072,4 +3093,3 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 #conversation-endpoints legend { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 4px; }
 #conversation-endpoints label { display: flex; align-items: center; gap: 9px; min-height: 32px; }
 #conversation-endpoints input { flex: none; width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; }
-.composer-input-row:has(#attach-image[hidden]) { grid-template-columns: minmax(0, 1fr); }

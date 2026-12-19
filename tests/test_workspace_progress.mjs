@@ -4,6 +4,7 @@ import { createChatProgress } from "../agentbridge/workspace/static/workspace_pr
 import { createResultView } from "../agentbridge/workspace/static/workspace_results.mjs";
 import { createChatStream } from "../agentbridge/workspace/static/workspace_stream.mjs";
 import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
+import { replyHostLabel } from "../agentbridge/workspace/static/workspace_hosts.mjs";
 
 class Element {
   children = [];
@@ -32,6 +33,25 @@ function fixture() {
   });
   return { ...api, state, root, scrolls: () => scrolls };
 }
+
+test("streamed and recovered replies identify their own dispatch, independent of the new default", () => {
+  const f = fixture();
+  f.state.hostChoices = {default_instance_id:"pi1"};
+  const live = f.ensureLiveMessage("local");
+  assert.equal(live.hostLabel.hidden,true);
+  f.adoptLiveMessage("local","actual","question");
+  f.handleChatProgress({runId:"actual",hostType:"openclaw",instanceId:"openclaw-default",label:"已接收"});
+  assert.equal(live.hostLabel.textContent,"OpenClaw");
+  assert.equal(live.hostLabel.hidden,false);
+  f.handleChatDelta({runId:"actual",state:"final",text:"Pi"});
+  assert.equal(live.hostLabel.textContent,"OpenClaw");
+  assert.equal(live.hostLabel.title,"OpenClaw · openclaw-default");
+  f.restoreActiveDispatches([{runId:"resumed",state:"accepted",hostType:"nanobot",instanceId:"nb1"}]);
+  assert.equal(f.state.liveMessages.get("resumed").hostLabel.textContent,"NanoBot");
+  const document = {createElement:()=>new Element()};
+  assert.equal(replyHostLabel(document,{host:{display_name:"Pi",instance_id:"pi1"}}).textContent,"Pi");
+  assert.equal(replyHostLabel(document,{}).textContent,"宿主未记录");
+});
 
 test("cumulative preambles replace one collapsed description without scrolling per fragment", () => {
   const f = fixture();

@@ -78,7 +78,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
             runId = event.data.runId;
             registerActiveStream(activeStream, runId);
             adoptLiveMessage(previousRunId, runId, message);
-            ensureLiveMessage(runId).requestSkillTrial = activeStream.requestSkillTrial;
+            ensureLiveMessage(runId, event.data).requestSkillTrial = activeStream.requestSkillTrial;
             addLiveProgress(runId, "请求已交给智能体", "active");
             ensureLiveMessage(runId).actions.replaceChildren();
             if (event.data.canStopGeneration) attachDispatchCancel(runId, event.data.dispatchId, true);
@@ -98,6 +98,9 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
               ensureLiveMessage(runId).actions.replaceChildren();
             }
           } else if (event.name === "chat") {
+            if (event.data.hostType && ["error", "aborted"].includes(event.data.state)) {
+              ensureLiveMessage(runId, event.data);
+            }
             if (event.data.text && !activeStream.firstTextMarked) {
               activeStream.firstTextMarked = true;
               markWorkspaceTiming("first_text", {requestId:idempotencyKey, runId});

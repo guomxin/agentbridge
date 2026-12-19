@@ -24,6 +24,7 @@ test('an immediate submit cannot consume a draft or reach either host while the 
   let submits=0;
   const {sendChat} = createComposer({state, executeChatMessage:() => {submits++;}});
   const change = handler('changeDefaultHost','reloadHostWorkspace',{state, sessionScope:scope, $:id => elements[id],
+    conversations:{sync:() => {form.inert=Boolean(state.hostChanging);}},
     scopedApi:() => () => post.promise, reloadHostWorkspace:async () => {
       await history.promise;
       state.hostChoices={default_instance_id:'pi-office', revision:2}; return true;

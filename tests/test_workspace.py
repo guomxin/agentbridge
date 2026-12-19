@@ -1113,6 +1113,8 @@ class WorkspaceApplicationTests(unittest.TestCase):
             )
             self.assertEqual(result.run_id, "web-message-1")
             self.assertEqual(streamed[-1]["state"], "final")
+            for message in (history["messages"][-1], streamed[-1], send_streamed[-1]):
+                self.assertEqual((message["hostType"], message["instanceId"]), ("openclaw", "openclaw-default"))
             self.assertEqual(send_streamed[0]["type"], "progress")
             self.assertTrue(
                 any(item["type"] == "accepted" for item in send_streamed)
@@ -1887,6 +1889,8 @@ class WorkspaceApplicationTests(unittest.TestCase):
                             "type": "chat",
                             "state": "final",
                             "text": "committed final result",
+                            "hostType": "openclaw",
+                            "instanceId": "disregard-payload",
                         },
                     }
                 ],
@@ -1903,6 +1907,7 @@ class WorkspaceApplicationTests(unittest.TestCase):
                     app.store,
                     "get_host_dispatch",
                     return_value={"state": "completed", "dispatch_id": "dispatch-race",
+                                  "agent_host": "pi", "instance_id": "office-pi",
                                   "user_subject": "user-a", "account_id": "account-race"},
                 ),
             ):
@@ -1914,6 +1919,7 @@ class WorkspaceApplicationTests(unittest.TestCase):
                 )
 
             self.assertEqual([event["type"] for event in events], ["progress", "chat"])
+            self.assertTrue(all((event["hostType"], event["instanceId"]) == ("pi", "office-pi") for event in events))
             self.assertEqual(events[-1]["state"], "final")
             self.assertEqual(events[-1]["text"], "committed final result")
 

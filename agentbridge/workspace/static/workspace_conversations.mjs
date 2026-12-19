@@ -1,6 +1,7 @@
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { profileLabel } from "./workspace_skills.mjs";
 import { statusLabel } from "./workspace_results.mjs";
+import { hostName } from "./workspace_hosts.mjs";
 
 export function conversationSelection(conversation) {
   return conversation?.revision > 0
@@ -113,15 +114,20 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const heading = $("#chat-title");
     heading.textContent = active?.title || "与智能体协作";
     heading.title = active?.title || "";
-    $("#chat-form").inert = Boolean(saving || state.conversationBlocked || state.hostChanging ||
-      !state.hostChoices?.default_instance_id || (active && (!member || !active.available)));
+    // The selector is inside the composer: an unusable route must not
+    // prevent choosing a valid one. Keep the draft editable in that case.
+    const form = $("#chat-form");
+    form.inert = Boolean(saving || state.conversationBlocked || state.hostChanging);
+    state.hostBlocked = Boolean(!state.hostChoices?.default_instance_id || state.hostChoices.default_unavailable ||
+      (active && (!member || !active.available)));
+    $("#chat-form .send-button").disabled = state.hostBlocked || Boolean(form.elements.message.disabled);
     if (state.conversationBlocked) return;
-    notice.hidden = !active && !state.conversation?.revision;
+    notice.hidden = !active && open.hidden && !state.conversation?.revision;
     if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请退出共享或关闭会话。";
     else if (active && !member) notice.textContent = "当前宿主未加入此会话。请切换到已加入的宿主，或退出共享。";
     else notice.textContent = active
       ? "可跨端续办 OA 和工作日志。会话默认 · " + preferenceLabel(active)
-      : "网页当前使用私有会话。";
+      : "私有会话的历史按宿主分开。创建或进入共享会话后，可跨宿主继续对话。";
   }
 
   function block(message) {
@@ -167,7 +173,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (task.code !== current?.code || state.conversationBlocked || saving || state.hostChanging) return false;
       const form = $("#chat-form");
       if (task.cardRevision !== current.cardRevision || !taskActions(current).includes(action)) return false;
-      return !chatAction || (!form.inert &&
+      return !chatAction || (!form.inert && !state.hostBlocked &&
         !form.elements.message.disabled && !state.activeStreams.size);
     };
     button.disabled = true;
@@ -188,7 +194,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const group = document.createElement("div");
     group.className = "shared-task-actions";
     const label = document.createElement("span");
-    label.textContent = [task.title, statusLabel(task.status)].filter(Boolean).join(" · ");
+    label.textContent = [task.title, statusLabel(task.status),
+      task.hostType && "原任务宿主 " + hostName(task)].filter(Boolean).join(" · ");
     group.append(label);
     for (const action of taskActions(task)) {
       const button = document.createElement("button");
@@ -214,13 +221,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel]) : "");
+      const key = "shared:" + message.seq + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
-        const host = {openclaw:"OpenClaw", nanobot:"NanoBot", pi:"Pi"}[message.hostType] || message.hostType;
         const skill = message.role === "assistant" && message.skill;
-        const sourceLabel = [host, message.instanceId, channel,
+        const sourceLabel = [message.role === "user" && hostName(message), channel,
           ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
@@ -237,8 +243,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     reconcileChildren(chat, rows);
   }
 
-  async function refresh() {
-    if (saving || state.activeStreams.size || state.conversationBlocked || panel.open) return false;
+  async function refresh({switchingHost = false} = {}) {
+    // Periodic polling must not abort the selector's own cursor check.
+    if ((state.hostChanging && !switchingHost) || saving || state.activeStreams.size || state.conversationBlocked || panel.open) return false;
     const scope = getScope().replace("conversation-read");
     try {
       const result = await request(scope);
@@ -400,6 +407,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return change({action:"create", title:title.value.trim(), endpointIds});
     });
   }
-  return {bind, reset, sync, load, refresh, render, clearSendError, failSend, savePreference,
+  return {bind, reset, sync, block, load, refresh, render, clearSendError, failSend, savePreference,
     continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }
