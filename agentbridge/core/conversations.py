@@ -274,12 +274,15 @@ def require(db, subject, cid, routes, eid):
     return row
 
 
-def recent(db, cid, epoch, *, limit=20, budget=64000):
+def recent(db, cid, epoch, *, limit=20, budget=64000, before=None):
     selected = []
     for row in db.execute(
-        """SELECT t.*,d.skill,d.reply_hash FROM conversation_turns t LEFT JOIN conversation_decisions d ON d.turn=t.id WHERE conversation=? AND epoch=?
-        AND state='answered' ORDER BY ticket DESC LIMIT ?""",
-        (cid, epoch, limit),
+        """SELECT t.*,d.skill,d.reply_hash,c.usage FROM conversation_turns t
+        LEFT JOIN conversation_decisions d ON d.turn=t.id
+        LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+        WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<?
+        ORDER BY ticket DESC LIMIT ?""",
+        (cid, epoch, before if before is not None else 2**63-1, limit),
     ):
         budget -= len(row["prompt"]) + len(row["answer"])
         if budget < 0:
@@ -288,13 +291,13 @@ def recent(db, cid, epoch, *, limit=20, budget=64000):
     return reversed(selected)
 
 
-def view(db, subject, routes, *, service=None):
+def view(db, subject, routes, *, service=None, before=None):
     from . import conversation_decisions as decisions
 
     cache = {}
     catalog = None
     status = cursor(db, subject)
-    context = None
+    context = earlier = None
     items, messages = [], []
     for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
         cid = row["id"]
@@ -331,17 +334,24 @@ def view(db, subject, routes, *, service=None):
         if valid and cid == status["active"]:
             from . import conversation_context, conversation_documents
             visible = []
-            for turn in recent(db, cid, row["epoch"], limit=100, budget=250000):
+            window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before))
+            if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
+                                     AND state='answered' AND ticket<? LIMIT 1""",
+                                     (cid,row["epoch"],window[0]["ticket"])).fetchone():
+                earlier = window[0]["ticket"]
+            for turn in window:
                 if not decisions.permitted(db, service, turn, cache):
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
+                usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
                         dict(
                             role=role,
+                            **({"contextUsage":usage} if usage and idx else {}),
                             **({"document":document} if document and idx else {}),
                             **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"] else {}),
                             **({"task": task} if task else {}),
@@ -357,6 +367,7 @@ def view(db, subject, routes, *, service=None):
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible)
     return dict(
         **({"context": context} if context else {}),
+        **({"earlier": earlier} if earlier else {}),
         revision=status["revision"],
         activeId=status["active"],
         conversations=items,
@@ -412,6 +423,15 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body, dict) and body.get("action") == "history":
+            status = cursor(db, subject)
+            before = body.get("before")
+            if (type(before) is not int or not 0 < before < 2**63 or not status["active"] or
+                status["active"] != body.get("conversationId") or status["revision"] != body.get("expectedRevision")
+                or not available(db,status["active"],routes)):
+                changed()
+            # A ticket is only a page boundary. Scope is always the authenticated cursor.
+            return view(db, subject, routes, service=service, before=before)
         if isinstance(body, dict) and body.get("action") == "present":
             from . import conversation_context
             conversation_context.presented(db, subject, routes, body)

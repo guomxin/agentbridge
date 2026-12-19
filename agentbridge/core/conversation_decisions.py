@@ -12,6 +12,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from . import conversations as conv, conversation_tasks, conversation_context, conversation_documents
+from . import conversation_compaction as compaction
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
@@ -28,6 +29,7 @@ GUARD = (
 def initialize(db):
     conversation_tasks.initialize(db)
     conversation_documents.initialize(db)
+    compaction.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_preferences(
             conversation TEXT PRIMARY KEY, choice TEXT NOT NULL);
@@ -55,6 +57,7 @@ def set_preference(db, subject, cid, choice):
 
 
 def erase(db, cid):
+    compaction.erase(db, cid)
     conversation_documents.erase(db, cid)
     conversation_context.erase(db, cid)
     conversation_tasks.erase(db, cid)
@@ -69,7 +72,7 @@ def permitted(db, service, row, cache=None):
     """A paraphrase remains dependent on all the material the model could read."""
     if cache is None:
         cache = {}
-    if not conversation_documents.valid(db, row):
+    if not conversation_documents.valid(db, row) or not compaction.valid(db, row, cache):
         return False
     if service or row["snapshot"]:
         try:
@@ -109,7 +112,7 @@ class Claim:
     preference: dict | None
 
 
-def claim(db, row, run, message):
+def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context_protocol=0):
     from .conversation_turns import STOP
 
     # A load may perform an authorized external read. Never repeat an uncertain
@@ -121,7 +124,7 @@ def claim(db, row, run, message):
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
     return Claim(
-        dict(row, context=conversation_context.at_head(db, row)),
+        dict(row, context=conversation_context.at_head(db, row), input_budget=input_budget,context_protocol=context_protocol),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -186,7 +189,35 @@ def _prepare(db, service, claim, decision):
             or any(proof[key] != descriptor[key] for key in ("version", "profile", "content_hash"))
         ):
             raise ValueError("Inconsistent skill binding")
-    if decision:
+    history = []
+    cache = {}
+    has_skill = bool(system)
+    if not reply:
+        batch = compaction.assemble(db, service, claim, decision, reference,
+                                    payload.get("skillSystem", ""), permitted, cache)
+        if batch is None:
+            # No generative call, clipped quotation or half-created version.
+            db.execute("DELETE FROM conversation_documents WHERE turn=? AND state='pending'",(tid,))
+            db.execute("DELETE FROM conversation_references WHERE turn=?", (tid,))
+            payload = {"directReply":compaction.TOO_LARGE}
+            reply = digest(payload["directReply"])
+            decision,proof,system,has_skill = {"reply":payload["directReply"]},None,None,False
+        else:
+            history = batch.history
+            if row.get("context_protocol"):
+                payload["inputBytes"] = batch.usage["inputBytes"]
+            if batch.system:
+                payload["skillSystem"] = batch.system
+                system = digest(batch.system)
+            for item in batch.sources:
+                compaction.inherit(db,tid,item,exact=reference is not None)
+            for item in batch.summary:
+                compaction.inherit(db,tid,item,exact=True)
+            db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
+                       (json.dumps(batch.usage),tid))
+    elif reference is not None:
+        compaction.inherit(db,tid,reference,exact=True)
+    if decision or system:
         db.execute(
             """INSERT INTO conversation_decisions(turn,skill,proof,system_hash,reply_hash) VALUES(?,?,?,?,?)
             ON CONFLICT(turn) DO UPDATE SET skill=excluded.skill,proof=excluded.proof,
@@ -199,22 +230,8 @@ def _prepare(db, service, claim, decision):
                 reply,
             ),
         )
-    if system:
+    if has_skill:
         db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
-    history = []
-    cache = {}
-    if reference is not None or not reply and not decision.get("clearHistory"):
-        inputs = [reference] if reference is not None else conv.recent(db, row["conversation"], row["epoch"])
-        for turn in inputs:
-            if reference is None and (turn["reply_hash"] or not permitted(db, service, turn, cache)):
-                continue
-            if not reply:
-                history.append(dict(prompt=turn["prompt"], answer=turn["answer"]))
-            db.execute(
-                """INSERT OR IGNORE INTO conversation_provenance(turn,source)
-                           SELECT ?,source FROM conversation_provenance WHERE turn=?""",
-                (tid, turn["id"]),
-            )
     if not permitted(db, service, row, cache):
         raise PermissionError("Skill changed")
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)

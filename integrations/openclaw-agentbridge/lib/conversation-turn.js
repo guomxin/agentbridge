@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "./host-contract.js";
 import { telegramBotRouteRef } from "./telegram-identity.js";
 
+const INPUT_BYTES = 88000;
 export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。";
 export const digest = text => createHash("sha256").update(text).digest("hex");
 const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max && !s.includes("\0") && s.isWellFormed();
@@ -80,7 +81,7 @@ export async function openConversation({client, scope, message, active}) {
   }
   try {
     while (active() && Date.now() < deadline) {
-      const reply = await call("open", {message, hasExtras:false, skillProtocol:1}, Math.max(1, deadline - Date.now()));
+      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1}, Math.max(1, deadline - Date.now()));
       if (reply?.mode === "stop") return stopTicket(reply.reason);
       if (reply?.mode === "wait") {
         reserved = true;
@@ -98,6 +99,12 @@ export async function openConversation({client, scope, message, active}) {
       } else if ("skillSystem" in reply) {
         if (!valid(reply.skillSystem,98000) || [...reply.skillSystem].length > 49000) break;
         projection = {skillSystem:reply.skillSystem};
+      }
+      if (!projection.directReply) {
+        const charged = reply.history.reduce((size, p) =>
+          size + 96 + Buffer.byteLength(p.prompt) + Buffer.byteLength(p.answer),
+          2048 + Buffer.byteLength(message) + Buffer.byteLength(projection.skillSystem || ""));
+        if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
       return {mode:"shared", message, history:reply.history, ...projection, check, finish, stop,
         async deliver(answer) {

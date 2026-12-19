@@ -83,6 +83,31 @@ def run(users, bots, models, labels):
     assert marks(models["openclaw"].calls[-1]) == ["INPUT_D0", "ANSWER_D0", "INPUT_ORIG1"]
     assert not view(users["b"])["messages"]
     evidence["root"] = True
+
+    start("早期约定")
+    evidence["summaries"] = []
+    for i in range(1, 25):
+        text = {
+            1: "项目约定统计周期为自然周。",
+            2: "更正项目周期为自然月。",
+            3: "不要记住临时参数青鹭。",
+        }.get(i, "")
+        code = f"S{i}"
+        assert send(labels[i % 6], text + "INPUT_" + code) == "ANSWER_" + code
+    sources = [m["seq"] for m in view(user)["messages"][1:4:2]]
+    for i, label in enumerate(labels):
+        code = f"C{i}"
+        assert send(label, "项目原定与最终周期分别是什么？INPUT_" + code) == "ANSWER_" + code
+        body = models[label.split("-")[0]].calls[-1]
+        actual = json.dumps(body, ensure_ascii=False)
+        assert actual.count("自然周") == actual.count("自然月") == 1 and "青鹭" not in actual
+        assert actual.count("INPUT_" + code) == 1 and "自动摘要" in actual
+        usage = view(user)["messages"][-1]["contextUsage"]
+        assert usage["summarySources"] == sources and usage["historyPairs"] == 20
+        assert usage["inputBytes"] <= usage["budgetBytes"]
+        evidence["summaries"].append(label)
+        print("Verified summary", label)
+
     report = Path("output/context-isolation-lab/conversation-matrix-layers/results.json")
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(evidence, indent=2) + "\n")

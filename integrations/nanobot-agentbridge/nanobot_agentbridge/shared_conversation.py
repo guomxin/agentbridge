@@ -5,6 +5,7 @@ from hashlib import sha256
 from contextlib import suppress
 
 
+INPUT_BYTES = 88_000
 VERSION_META = "io.agentbridge/conversation-version"
 STOPPED = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。"
 SYSTEM = (
@@ -78,7 +79,8 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
         denied = False
 
     try:
-        request = {**scope, "message": message, "hasExtras": bool(extras), "skillProtocol": 1}
+        request = {**scope, "message": message, "hasExtras": bool(extras), "skillProtocol": 1,
+                   "inputBudget": INPUT_BYTES, "contextProtocol": 1}
         async with asyncio.timeout(120):
             while True:
                 reply = await _call(session, meta, "open", request)
@@ -110,6 +112,11 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
                 return STOPPED
             if "skillSystem" in reply:
                 receipt["loadedHash"] = sha256(system.encode("utf-8")).hexdigest()
+            # Match the central conservative UTF-8 estimate independently.
+            charged = 2048 + len(message.encode()) + len(reply.get("skillSystem", "").encode())
+            charged += sum(96 + len(p["prompt"].encode()) + len(p["answer"].encode()) for p in history)
+            if charged > INPUT_BYTES or reply.get("inputBytes", charged) != charged:
+                return STOPPED
             answer = await generate(system, history, check)
             if not attempts or denied or not _text(answer, 40_000):
                 return STOPPED

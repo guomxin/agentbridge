@@ -3,6 +3,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const input = $("#chat-form textarea[name='message']");
   const bar = $("#composer-context");
   const drafts = new Map();
+  const history = $("#conversation-history");
+  const page = $("#history-page");
   let focus, quote, pinned, lastView, revision, detached = false;
 
   const latest = () => state.conversation;
@@ -24,6 +26,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function reset() {
     drafts.clear();
+    if (history.open) history.close();
+    page.replaceChildren();
     detached = false;
     focus = quote = pinned = lastView = revision = null;
     bar.hidden = true;
@@ -54,13 +58,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     render();
     input.focus?.();
   }
-  function reply(message) {
+  function reply(message, source) {
     if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
     if (focus && message.task?.taskId !== focus.task.taskId) {
       return toast("这条消息与当前事项不同，请先退出当前事项或切回对应任务。", true);
     }
     quote = message;
-    pinned = snapshot();
+    pinned = source ? {...source,reply:ticket(message)} : snapshot();
     render();
     input.focus?.();
   }
@@ -131,6 +135,42 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     });
     return menu;
   }
+  async function older(before, source = null) {
+    const scope = getScope();
+    const {activeId,revision} = latest();
+    try {
+      const result = await api("/api/conversations", {method:"POST",scope,csrf:true,
+        body:{action:"history", conversationId:activeId, expectedRevision:revision, before}});
+      scope.assertCurrent();
+      if (latest()?.activeId !== result.activeId || revision !== result.revision || !result.context) return;
+      page.replaceChildren();
+      if (!source && result.earlier) page.append(button("继续向前查看", () => older(result.earlier)));
+      const messages = source ? result.messages.filter(m => Math.ceil(m.seq/2) === source) : result.messages;
+      if (!messages.length) page.append("此范围内没有可以查看的原文。");
+      for (const m of messages) {
+        const item=document.createElement("article");
+        const label=document.createElement("strong");
+        label.textContent = "序号 " + m.seq + " · " + (m.role==="user" ? "本人" : m.hostType);
+        const text=document.createElement("p");
+        text.textContent=m.text;
+        item.append(label,text);
+        if (m.role==="assistant") item.append(button("引用这条", () => {
+          history.close();
+          reply(m,result.context);
+        }));
+        page.append(item);
+      }
+      if (!history.open) history.showModal();
+      history.scrollTop=0;
+    } catch {
+      if (scope.current()) toast("原文已不可用，请刷新共享会话。",true);
+    }
+  }
+  function previous() {
+    const before=latest()?.earlier;
+    if (!before) return;
+    return button("查看更早的消息", () => older(before));
+  }
   function actions(node, message) {
     if (!latest()?.context || message.role !== "assistant") return;
     const group = document.createElement("div");
@@ -140,9 +180,20 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (message.document) group.append(versionMenu(message));
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));
+    const sources = message.contextUsage?.summarySources;
+    if (sources?.length) {
+      const details = document.createElement("details");
+      const label=document.createElement("summary");
+      label.textContent="使用了 " + sources.length + " 处早期摘要 · 查看依据";
+      details.append(label);
+      for (const seq of sources) details.append(button("序号 " + (seq-1) + "–" + seq, () => older(seq/2+1, seq/2)));
+      group.append(details);
+    }
     node.append(group);
   }
   function bind() {
+    $("#history-close").addEventListener("click", () => history.close());
+    history.addEventListener("close", () => page.replaceChildren());
     input.addEventListener("input", () => {
       if (!latest()?.context) return;
       if (input.value && !pinned) pinned = snapshot();
@@ -155,5 +206,5 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     pinned = quote = null;
     render();
   }
-  return {reset, render, actions, bind, sent, selection:() => pinned || snapshot()};
+  return {reset, render, actions, bind, sent, previous, selection:() => pinned || snapshot()};
 }

@@ -228,6 +228,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return;
     }
     const rows = [];
+    const older = turn.previous();
+    if (older) rows.push(older);
     const keys = new Set();
     for (const message of state.conversation.messages) {
       const task = taskOf(message);

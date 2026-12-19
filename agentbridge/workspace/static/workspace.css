@@ -3120,3 +3120,16 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 .shared-versions { max-height: 14rem; overflow: auto; }
 .shared-versions > div { display: flex; align-items: center; gap: 6px; padding: 5px; flex-wrap: wrap; }
 .shared-versions span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.context-dialog {
+  width: min(44rem, calc(100% - 28px));
+  max-height: min(82dvh, 48rem);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 20px;
+  background: var(--surface, white);
+  color: inherit;
+}
+.context-dialog::backdrop { background: rgb(10 20 40 / 38%); }
+.context-dialog header { display: flex; justify-content: space-between; align-items: center; }
+.context-dialog article { border-bottom: 1px solid var(--border); padding-block: 12px; }
+.context-dialog p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92rem; }

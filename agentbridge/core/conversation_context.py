@@ -121,8 +121,9 @@ def presented(db, subject, routes, body):
 
 
 def completed(db, row, answer):
-    from . import conversation_documents
+    from . import conversation_documents, conversation_compaction
     conversation_documents.completed(db, row, answer)
+    conversation_compaction.index(db, row, answer)
     current = dict(row, answer=answer)
     version = _version(db, current, _link(db, row["id"]))
     db.execute(
@@ -207,6 +208,18 @@ def _private(db, row, data, route):
         ):
             selected = r["ticket"]
             seen[selected] = r["version"]
+    if target and not selected:
+        # Explicit original replies may refer to an older page. A platform
+        # message number is meaningful only on its own, still-paired endpoint.
+        pinned = db.execute("""SELECT t.ticket,p.version FROM conversation_presentations p
+                  JOIN conversation_turns t ON t.id=p.turn
+                  WHERE p.surface=? AND p.generation=? AND p.message_id=? AND p.message_id<?
+                    AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<?""",
+                  (route["id"],route["generation"],target,original,row["subject"],
+                   row["conversation"],row["epoch"],row["ticket"])).fetchone()
+        if pinned:
+            selected = pinned["ticket"]
+            seen[selected] = pinned["version"]
     last = db.execute(
         """SELECT ticket FROM conversation_turns WHERE subject=? AND conversation=? AND epoch=?
                       AND ticket<? AND state='answered' ORDER BY ticket DESC LIMIT 1""",

@@ -78,8 +78,8 @@ def test_one_snapshot_and_recheck_for_every_retry():
     scope = dict(endpointKey="telegram:1:2", requestKey="tg:1:2:3", runId="run")
     turn = dict(scope, turnId="turn", snapshotId="snapshot")
     assert session.calls == [
-        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1)),
-        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1)),
+        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1)),
+        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1)),
         ("check", dict(turn, attempt=1)),
         ("check", dict(turn, attempt=2)),
         ("finish", dict(turn, answer="确认结果")),
@@ -324,3 +324,14 @@ def test_central_reply_skips_model_and_is_committed_before_delivery():
     assert run(Session(dict(response, skillSystem="mixed"), ALLOWED), generate=generate) == STOPPED
     assert run(Session(dict(OPENED, skillSystem=""), ALLOWED), generate=generate) == STOPPED
     generate.assert_not_called()
+@pytest.mark.parametrize("overflow", [
+    {"inputBytes": 100},
+    {"history":[{"prompt":"输入"*13000, "answer":"正文"*12000}]},
+    {"skillSystem":"原文"*16500},
+])
+def test_shared_turn_bounds_the_actual_payload_before_the_model(overflow):
+    session = Session({**OPENED,**overflow}, ALLOWED)
+    generate = AsyncMock()
+    assert run(session, generate=generate) == STOPPED
+    generate.assert_not_awaited()
+    assert session.actions == ["open", "stop"]

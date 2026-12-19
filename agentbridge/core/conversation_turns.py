@@ -307,7 +307,12 @@ def _open(db, row, data, run, service):
                 (row["id"],),
             )
             return STOP
-        return decisions.claim(db, row, run, prompt)
+        budget = data.get("inputBudget", decisions.compaction.INPUT_BYTES)
+        protocol = data.get("contextProtocol", 0)
+        if type(budget) is not int or budget < 1 or type(protocol) is not int or protocol not in (0,1):
+            db.execute("UPDATE conversation_turns SET state='stopped' WHERE id=? AND state='queued'",(row["id"],))
+            return STOP
+        return decisions.claim(db, row, run, prompt, input_budget=budget, context_protocol=protocol)
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
         for r in conv.recent(db, row["conversation"], row["epoch"])

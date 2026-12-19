@@ -135,6 +135,13 @@
         <footer>已读仅影响通知中心，不会更改 OA 事项状态。</footer>
       </dialog>
 
+      <dialog id="conversation-history" class="context-dialog" aria-labelledby="conversation-history-title">
+        <header><h2 id="conversation-history-title">共享会话原文</h2>
+          <button type="button" class="icon-command" id="history-close" aria-label="关闭原文">×</button>
+        </header>
+        <div id="history-page"></div>
+      </dialog>
+
       <dialog id="conversation-panel" aria-labelledby="conversation-heading">
         <header>
           <h2 id="conversation-heading">共享会话</h2>
@@ -147,7 +154,7 @@
             <input id="conversation-title" type="text" maxlength="48" placeholder="会话名称，最多 48 字" required>
           </label>
           <fieldset id="conversation-endpoints"></fieldset>
-          <p>创建后网页和勾选的 Telegram 私聊将切入新会话。当前宿主可读取最近 20 轮获准的共享问答。查询日志只使用本轮指定的人员、日期和来源。原有私有历史不会导入。</p>
+          <p>创建后网页和勾选的 Telegram 私聊将切入新会话。宿主按预算读取最近至多 20 轮获准问答，长会话可带入更早记录的原句摘要。查询日志只使用本轮指定的人员、日期和来源。原有私有历史不会导入。</p>
           <button type="submit" class="primary">创建并进入</button>
         </form>
         <p id="conversation-status" role="status"></p>
