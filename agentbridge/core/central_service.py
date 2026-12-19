@@ -1801,6 +1801,7 @@ class CentralCapabilityService:
                             user_subject=user_subject,
                             operation_id=record.get("operation_id"),
                             expected_ordinal=current_ordinal,
+                            expected_interaction_id=interaction_id,
                             item_state=(
                                 "canceled"
                                 if interaction["state"] == "declined"
@@ -4581,7 +4582,7 @@ class CentralCapabilityService:
         except OaPendingRecoveryError as exc:
             raise CapabilityRejected(exc.code, str(exc)) from exc
 
-    def _business_input_interaction(self, submission: dict) -> dict:
+    def _business_input_interaction(self, submission: dict, *, connection=None) -> dict:
         schema = submission["form_schema"]
         record = self.interactions.register(
             interaction_type="business_input",
@@ -4611,6 +4612,7 @@ class CentralCapabilityService:
             },
             created_at=submission["created_at"],
             expires_at=submission["expires_at"],
+            connection=connection,
         )
         return build_interaction_envelope(record, submission)
 

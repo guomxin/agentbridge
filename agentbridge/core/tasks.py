@@ -1641,6 +1641,7 @@ class TaskHubStore:
         expected_ordinal: int,
         item_state: str,
         error_code: str,
+        expected_interaction_id: str | None = None,
     ) -> dict:
         if item_state not in {
             "failed",
@@ -1678,6 +1679,9 @@ class TaskHubStore:
             ).fetchone()
             if item is None:
                 raise TaskIntegrityError("expected batch item is missing")
+            # The same ordinal can now have a fresh, explicitly restored card.
+            if expected_interaction_id is not None and item["interaction_id"] != expected_interaction_id:
+                return self._batch_snapshot(connection, batch, include_resource_refs=True)
             if int(batch["current_ordinal"]) != int(expected_ordinal):
                 if item["state"] not in {"queued", "preparing", "waiting_user"}:
                     return self._batch_snapshot(

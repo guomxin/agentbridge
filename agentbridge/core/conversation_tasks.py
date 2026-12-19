@@ -1,10 +1,10 @@
 """Owner-scoped references to original tasks. A reference conveys no authority."""
 
 import json
-import re
 import secrets
 from dataclasses import replace
 
+from . import conversation_followups as followups
 from . import conversation_worklog as worklog
 from .business_skills import skill_bundle, validate_binding
 from .store_transactions import store_transaction
@@ -23,7 +23,6 @@ _STATUS = {
     "superseded": "已被替代",
     "outcome_unknown": "结果未知，请核验原任务，切勿重复提交",
 }
-_RESUME = re.compile(r"(继续|续办|查看)原任务(?:\s*([A-Fa-f0-9]{8}))?[。.]?")
 
 
 def initialize(db):
@@ -57,7 +56,8 @@ def erase(db, cid):
     )
     # Retain the original transaction and daily duplicate protection, sever the shared reference.
     db.execute(
-        "UPDATE conversation_business_tasks SET conversation=NULL,epoch=NULL WHERE conversation=?", (cid,)
+        "UPDATE conversation_business_tasks SET conversation=NULL,epoch=NULL WHERE conversation=?",
+        (cid,),
     )
 
 
@@ -191,7 +191,14 @@ def describe(db, service, row, cache=None):
         ).fetchone()
         _require(task)
         _check(db, service, task)
-        status = task["status"]
+        from . import conversation_lifecycle
+
+        lifecycle = conversation_lifecycle.describe(db, task)
+        if lifecycle.get("canCancel") or lifecycle.get("canRestore"):
+            from .conversations import digest
+
+            lifecycle["cardRevision"] = digest(task["task_id"], task["current_interaction_id"])[:16]
+        status = lifecycle.get("status", task["status"])
         if (
             status in ACTIVE_TASK_STATUSES
             and db.execute(
@@ -203,6 +210,7 @@ def describe(db, service, row, cache=None):
             # Conservative shared projection only; never change the original ledger.
             status = "outcome_unknown"
         result = {
+            **(lifecycle if status != "outcome_unknown" else {}),
             "taskId": task["task_id"],
             "code": task["code"],
             "kind": task["kind"],
@@ -225,6 +233,8 @@ def _reply(service, claim, tid, text=None):
         binding = service.skills.for_task(subject, tid, connection=db)
     if task["status"] == "outcome_unknown":
         text = "本次处理结果尚未核实，请核对原任务，不要重复提交。"
+    if not text and task["status"] in ("expired", "canceled"):
+        text = "原核对卡" + _STATUS[task["status"]] + "。"
     if not text:
         text = (
             worklog.public_reply(service, subject, tid)
@@ -235,8 +245,12 @@ def _reply(service, claim, tid, text=None):
     text += f"\n任务编号 {code}"
     if task["status"] == "outcome_unknown":
         text += f"。仅查看进度可发送「查看原任务 {code}」。"
+    elif task.get("canRestore"):
+        text += f"。原卡已失效。请发送「恢复原任务 {code}」重新核对材料。"
     elif task["status"] in ACTIVE_TASK_STATUSES:
         text += f"。在工作台打开原任务，按可信卡提示操作。完成后可发送「继续原任务 {code}」。"
+    if task.get("canModify"):
+        text += " 要调整工时，可发送「换成两个小时」。"
     result = {"reply": text}
     if binding:
         snap = binding["snapshot"]
@@ -261,7 +275,12 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
 
     profile, day = request["profile"], request["log_date"]
     signature = digest(day, request["collections"], request.get("hours"), request.get("project"))
-    _authorize(service, subject, token, service.task_plan_required_scopes(worklog.proposal_for(request)))
+    _authorize(
+        service,
+        subject,
+        token,
+        service.task_plan_required_scopes(worklog.proposal_for(request)),
+    )
     with store_transaction(service.tasks) as db:
         _active(db, claim)
         if profile == "fill":
@@ -282,7 +301,8 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
                 if prior["conversation"] == row["conversation"] and prior["epoch"] == row["epoch"]:
                     _check(db, service, prior)
                     db.execute(
-                        "INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], prior["task_id"])
+                        "INSERT INTO conversation_task_turns VALUES(?,?)",
+                        (row["id"], prior["task_id"]),
                     )
                     message += "\n任务编号 " + prior["code"]
                 return {"reply": message}
@@ -291,7 +311,11 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
             (row["endpoint"], subject),
         ).fetchone()
         bid = service.skills.bind(
-            subject, "oa-work-log", profile, expected_version=item["version"], connection=db
+            subject,
+            "oa-work-log",
+            profile,
+            expected_version=item["version"],
+            connection=db,
         )
         task, reused = service.tasks.ensure_task(
             user_subject=subject,
@@ -375,10 +399,24 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
 
 
 def original_command(question):
-    return bool(re.match(r"(继续|续办|查看)(原|刚才的|上一个)任务", question.strip()))
+    try:
+        return followups.parse(question) is not None
+    except followups.Clarify:
+        return True
 
 
-def route(service, subject, token, host, claim, decision, catalog, question, today, still_active):
+def route(
+    service,
+    subject,
+    token,
+    host,
+    claim,
+    decision,
+    catalog,
+    question,
+    today,
+    still_active,
+):
     from agentbridge.workspace.work_log_recovery import request as original_log
 
     from . import conversation_pending as pending
@@ -396,13 +434,36 @@ def route(service, subject, token, host, claim, decision, catalog, question, tod
                 and not claim.choice
                 and _authorized(service, subject, token, host)
             )
-            return resume(service, subject, token, claim, "查看", None, still_active, day=target[0])
-        if original_command(question):
-            match = _RESUME.fullmatch(question)
-            if not match or decision["status"] != "ordinary" or claim.choice:
-                return {"reply": "请单独发送「继续原任务」或「查看原任务」和八位任务编号，不要选择其他助手。"}
-            _require(_authorized(service, subject, token, host))
-            return resume(service, subject, token, claim, *match.groups(), still_active)
+            return resume(
+                service,
+                subject,
+                token,
+                claim,
+                "查看",
+                None,
+                still_active,
+                day=target[0],
+            )
+        follow = followups.parse(question)
+        if follow and (follow.detail or follow.hours and not follow.code):
+            with service.tasks._connect() as db:
+                follow = followups.focus(db, claim.row, follow)
+        if follow:
+            if decision["status"] != "ordinary" or claim.choice:
+                return {"reply": "请单独发送原任务指令，不要选择其他助手。"}
+            _require(_authorized(service, subject, token, host) and still_active())
+            return resume(
+                service,
+                subject,
+                token,
+                claim,
+                follow.action,
+                follow.code,
+                still_active,
+                family=follow.family,
+                hours=follow.hours,
+                explicit_resume=follow.explicit_resume,
+            )
         if sid and sid not in PROFILES:
             return None
         kind = pending.intent(question)
@@ -414,15 +475,19 @@ def route(service, subject, token, host, claim, decision, catalog, question, tod
         profile = kind or request["profile"]
         _require(not decision.get("source_id"))
         item = next((i for i in catalog["items"] if i["id"] == expected), None)
-        if sid or profile != "query":
+        if sid or profile not in ("query", "detail"):
             _require(item and item["version"] == decision.get("version", item["version"]))
             _require(not decision.get("profile") or decision["profile"] in item["profiles"])
-            _require(profile == "query" or profile in item["profiles"])
+            _require(profile in ("query", "detail") or profile in item["profiles"])
         _require(_authorized(service, subject, token, host) and still_active())
         claim = replace(claim, message=question)
         if kind:
             choice = (
-                {"skill_id": sid, "version": item["version"], "profile": decision.get("profile")}
+                {
+                    "skill_id": sid,
+                    "version": item["version"],
+                    "profile": decision.get("profile"),
+                }
                 if sid
                 else None
             )
@@ -437,7 +502,11 @@ def route(service, subject, token, host, claim, decision, catalog, question, tod
             )
             return _reply(service, claim, result["taskId"], result["reply"])
         return _new_log(service, subject, host, token, claim, request, item, today, still_active)
-    except (pending.PendingError, worklog.WorkLogRequestError) as exc:
+    except (
+        followups.Clarify,
+        pending.PendingError,
+        worklog.WorkLogRequestError,
+    ) as exc:
         return {"reply": str(exc)}
     except (ValueError, KeyError, PermissionError):
         return {"reply": "无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。"}

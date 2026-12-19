@@ -146,26 +146,38 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
   }
 
-  async function taskAction(taskId, button, resume) {
+  function taskActions(task) {
+    const actions = ["打开原任务"];
+    if (resumable(task.status)) actions.push("继续原任务");
+    if (task.status === "expired" && task.canRestore === true) actions.push("恢复原任务");
+    if (task.status === "waiting_user" && task.canCancel === true) actions.push("取消原任务");
+    return actions;
+  }
+
+  async function taskAction(taskId, button, action, source) {
     if (button.disabled || state.conversationBlocked || saving || state.hostChanging) return;
     const scope = getScope();
     const {activeId, revision} = state.conversation;
-    const task = linkedTask(state.conversation, taskId);
+    const task = source || linkedTask(state.conversation, taskId);
+    const chatAction = action !== "打开原任务";
     const allowed = () => {
       if (!task || !selected()?.available || activeId !== state.conversation?.activeId ||
           revision !== state.conversation.revision) return false;
       const current = linkedTask(state.conversation, taskId);
       if (task.code !== current?.code || state.conversationBlocked || saving || state.hostChanging) return false;
       const form = $("#chat-form");
-      return !resume || (resumable(current.status) && !form.inert &&
+      if (task.cardRevision !== current.cardRevision || !taskActions(current).includes(action)) return false;
+      return !chatAction || (!form.inert &&
         !form.elements.message.disabled && !state.activeStreams.size);
     };
     button.disabled = true;
     try {
       if (!allowed()) return toast("当前无法操作，请刷新共享会话并核对原任务。", true);
-      if (await switchView(resume ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
+      if (action === "取消原任务" && !confirm("取消原任务 " + task.code +
+          "？核对卡将失效，取消后无法恢复。不会提交业务。")) return;
+      if (await switchView(chatAction ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
       // Leave any unsent draft and its one-turn skill selection in the composer.
-      if (resume) await executeChatMessage("继续原任务 " + task.code);
+      if (chatAction) await executeChatMessage(action + " " + task.code);
       else await loadTaskDetail(taskId);
     } finally {
       button.disabled = false;
@@ -178,12 +190,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const label = document.createElement("span");
     label.textContent = [task.title, statusLabel(task.status)].filter(Boolean).join(" · ");
     group.append(label);
-    for (const resume of resumable(task.status) ? [false, true] : [false]) {
+    for (const action of taskActions(task)) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "secondary";
-      button.textContent = resume ? "继续原任务" : "打开原任务";
-      button.addEventListener("click", () => taskAction(task.taskId, button, resume));
+      button.textContent = action;
+      button.addEventListener("click", () => taskAction(task.taskId, button, action, task));
       group.append(button);
     }
     node.append(group);
@@ -202,7 +214,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (task ? ":" + task.code + ":" + task.status : "");
+      const key = "shared:" + message.seq + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -389,5 +401,5 @@ export function createConversations({document, $, state, api, getScope, reload, 
     });
   }
   return {bind, reset, sync, load, refresh, render, clearSendError, failSend, savePreference,
-    continueTask:(taskId, button) => taskAction(taskId, button, true)};
+    continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }

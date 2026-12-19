@@ -130,7 +130,10 @@ def proposal_for(request):
             "transformName": "merge_work_items.v1",
             "dependsOn": sources,
             "bindings": {
-                "sources": {"mode": "many", "items": [{"step": key, "pointer": ""} for key in sources]}
+                "sources": {
+                    "mode": "many",
+                    "items": [{"step": key, "pointer": ""} for key in sources],
+                }
             },
         },
         {
@@ -230,7 +233,18 @@ def _binding(service, subject, task_id):
     return current
 
 
-def start(service, subject, task, binding, message, *, still_active, token, lease_version, today=None):
+def start(
+    service,
+    subject,
+    task,
+    binding,
+    message,
+    *,
+    still_active,
+    token,
+    lease_version,
+    today=None,
+):
     """Prepare once. Return the private central response only to the task dispatcher."""
     _require(still_active())
     task_id = task["task_id"]
@@ -267,7 +281,8 @@ def public_reply(service, subject, task_id):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         rows = db.execute(
-            "SELECT plan_id FROM task_plans WHERE parent_task_id=? AND user_subject=?", (task_id, subject)
+            "SELECT plan_id FROM task_plans WHERE parent_task_id=? AND user_subject=?",
+            (task_id, subject),
         ).fetchall()
         _require(len(rows) == 1)
         plan = service.task_plans.get(rows[0]["plan_id"], user_subject=subject, connection=db)
@@ -319,3 +334,144 @@ def public_reply(service, subject, task_id):
     if plan["state"] == "outcome_unknown" or plan.get("commit_operation_id"):
         return "工作日志提交结果尚未核实，请核对原任务，勿重复提交。"
     return "工作日志尚未核实完成，请查看原任务状态。"
+
+
+def _source_evidence(service, subject, step):
+    from .task_plans import json_hash
+
+    op = service.operations.get(step["operation_id"])
+    _require(
+        op["user_subject"] == subject
+        and op["status"] == step["state"] == "succeeded"
+        and step["output_hash"] == json_hash(op["result"])
+    )
+    return op["result"]
+
+
+def _checked_rows(result, collection, day):
+    coverage = result["coverage"]
+    _require(
+        result["collection"] == collection
+        and coverage["status"] == "complete"
+        and coverage["queryApplied"] is True
+        and coverage["hasMore"] is False
+        and coverage["dateBasis"] == ("processed_at" if collection == "done" else "initiated_at")
+        and coverage["requestedRange"] == {"start": day, "end": day}
+        and coverage["matchedCount"] == len(result["items"])
+        and isinstance(result["items"], list)
+    )
+    # Observation times and scan counters naturally change between reads.
+    return result["items"]
+
+
+def refresh_fields(service, subject, task, submission, *, hours=None):
+    """Recheck the original, bounded read set. Never start a second plan or write step."""
+    from copy import deepcopy
+
+    from .business_draft_profiles import profile_for_source
+
+    tid, day = task["task_id"], task["log_date"]
+    _require(task["subject"] == submission["user_subject"] == subject and task["kind"] == "fill")
+    _require(
+        submission["capability_name"] == _PREPARE and profile_for_source(submission).view_kind == "work_log"
+    )
+    _require(_binding(service, subject, tid)["binding_id"] == task["binding"])
+    plan = service.task_plans.get_for_task(parent_task_id=tid, user_subject=subject)
+    schema = deepcopy(submission["form_schema"])
+    fields = {field["name"]: field for field in schema["fields"]}
+    context = schema["_agentbridge_business_draft_context"]
+    _require(
+        plan
+        and not plan["commit_operation_id"]
+        and context["taskId"] == tid
+        and context["plan"] == {"planId": plan["plan_id"], "revision": plan["revision"], "stepKey": "write"}
+        and fields["log_date"]["value"] == day
+    )
+    reads, (merge, draft, write) = plan["steps"][:-3], plan["steps"][-3:]
+    _require(
+        [s["step_key"] for s in reads] in (["done"], ["sent"], ["done", "sent"])
+        and merge["transform_name"] == "merge_work_items.v1"
+        and draft["transform_name"] == "work_items_to_log_draft.v2"
+        and write["capability_name"] == _PREPARE
+        and write["operation_id"] == submission["create_operation_id"]
+        and (
+            write["interaction_id"] == task["current_interaction_id"]
+            or (
+                write["interaction_id"] is None
+                and write["state"] == plan["state"] == "failed"
+                and write["error_code"] == plan["terminal_reason"] == "INTERACTION_EXPIRED"
+            )
+        )
+        and _source_evidence(service, subject, draft)["draft"] == fields["content"]["value"]
+        and not _source_evidence(service, subject, merge)["source_incomplete"]
+    )
+    if hours is not None:
+        _require(type(hours) in (int, float) and 0.5 <= hours <= 16 and hours * 2 == int(hours * 2))
+        fields["hours"]["value"] = float(hours)
+    for step in reads:
+        collection = step["step_key"]
+        capability = f"oa.workflow.{collection}.list"
+        _require(step["capability_name"] == capability)
+        previous = _checked_rows(_source_evidence(service, subject, step), collection, day)
+        service.validate_skill_task(subject, tid, capability=capability)
+        # Separate read operations must not overwrite a pending task's interaction.
+        result = service.invoke(
+            user_subject=subject,
+            capability_name=capability,
+            arguments={"start_date": day, "end_date": day, "limit": 1000},
+            host_type="task_plan",
+            host_run_id=plan["plan_id"],
+        )
+        _require(result["status"] == "succeeded")
+        if _checked_rows(result["result"], collection, day) != previous:
+            raise WorkLogRequestError("OA 来源已变化，未换卡。请核对原任务和最新材料。")
+    return schema
+
+
+def apply_refresh(db, task, submission, form_schema, *, hours=None):
+    """Move only the duplicate-request guard. The original plan and evidence stay immutable."""
+    import json
+
+    from .conversations import digest
+
+    context = submission["form_schema"]["_agentbridge_business_draft_context"]
+    tid, subject, day = task["task_id"], task["subject"], task["log_date"]
+    _require(form_schema["_agentbridge_business_draft_context"] == context)
+    plan_id = context["plan"]["planId"]
+    rows = db.execute(
+        """SELECT s.step_key, s.arguments_json FROM task_plan_steps s JOIN task_plans p USING(plan_id)
+        WHERE p.parent_task_id=? AND p.user_subject=? AND p.plan_id=? AND p.revision=?
+        AND p.commit_operation_id IS NULL ORDER BY s.ordinal""",
+        (tid, subject, plan_id, context["plan"]["revision"]),
+    ).fetchall()
+    _require(rows and rows[-1][0] == "write")
+    arguments = json.loads(rows[-1][1])
+    _require(arguments["log_date"] == day)
+    signature = task["request_hash"]
+    if hours is not None:
+        signature = digest(day, [s[0] for s in rows[:-3]], float(hours), arguments.get("project"))
+    conflict = db.execute(
+        """SELECT 1 FROM conversation_business_tasks b JOIN agent_tasks t ON t.task_id=b.task_id
+        WHERE b.subject=? AND b.kind='fill' AND b.log_date=? AND b.task_id<>?
+        AND ((b.request_hash=? AND t.status NOT IN ('failed','expired','canceled','superseded'))
+            OR t.status='outcome_unknown' OR EXISTS (SELECT 1 FROM conversation_resumptions r
+                WHERE r.task_id=b.task_id AND r.state<>'observed')) LIMIT 1""",
+        (subject, day, tid, signature),
+    ).fetchone()
+    if conflict:
+        raise WorkLogRequestError("同日已有相同日志或结果待核实。未换卡，请先核对已有任务。")
+    _require(
+        db.execute(
+            """UPDATE conversation_business_tasks SET request_hash=?
+        WHERE subject=? AND task_id=? AND request_hash=? AND conversation=? AND epoch=?""",
+            (
+                signature,
+                subject,
+                tid,
+                task["request_hash"],
+                task["conversation"],
+                task["epoch"],
+            ),
+        ).rowcount
+        == 1
+    )

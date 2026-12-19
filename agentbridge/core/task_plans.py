@@ -432,7 +432,8 @@ class TaskPlanStore:
         error_code: str,
         error_message: str,
         effect_outcome: str | None = None,
-    ) -> dict[str, Any]:
+        expected_interaction_id: str | None = None,
+    ) -> dict[str, Any] | None:
         if state not in {"failed", "outcome_unknown"}:
             raise ValueError("unsupported failed step state")
         now = _utc_now()
@@ -441,7 +442,10 @@ class TaskPlanStore:
             plan = self._select_owned_plan(connection, plan_id, user_subject)
             if plan["state"] in TERMINAL_PLAN_STATES:
                 return self._snapshot(connection, plan)
-            self._select_step(connection, plan_id, step_key)
+            step = self._select_step(connection, plan_id, step_key)
+            if expected_interaction_id is not None and step["interaction_id"] != expected_interaction_id:
+                # A delayed expiry observation must not close the successor.
+                return None
             connection.execute(
                 """
                 UPDATE task_plan_steps
@@ -598,11 +602,10 @@ class TaskPlanStore:
             return self._snapshot(connection, self._select_plan(connection, plan_id))
 
     def cancel(
-        self, plan_id: str, *, user_subject: str, reason: str
+        self, plan_id: str, *, user_subject: str, reason: str, connection: sqlite3.Connection | None = None
     ) -> dict[str, Any]:
         now = _utc_now()
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with store_transaction(self, connection) as connection:
             plan = self._select_owned_plan(connection, plan_id, user_subject)
             if plan["state"] in TERMINAL_PLAN_STATES:
                 return self._snapshot(connection, plan)

@@ -204,6 +204,7 @@ class TaskPlanRuntime:
                 state=state,
                 error_code=error_code,
                 error_message=f"可信交互已结束：{interaction_state}。",
+                expected_interaction_id=interaction_id,
             )
 
     def cancel(
@@ -719,6 +720,7 @@ class TaskPlanRuntime:
         state: str,
         error_code: str,
         error_message: str,
+        expected_interaction_id: str | None = None,
     ) -> dict[str, Any]:
         current = self.plans.get(plan["plan_id"], user_subject=plan["user_subject"])
         if current["state"] not in ACTIVE_PLAN_STATES:
@@ -731,6 +733,7 @@ class TaskPlanRuntime:
             state=state,
             error_code=error_code,
             error_message=error_message,
+            expected_interaction_id=expected_interaction_id,
             effect_outcome=(
                 "source_incomplete"
                 if error_code == "PLAN_SOURCE_INCOMPLETE"
@@ -739,6 +742,8 @@ class TaskPlanRuntime:
                 else None
             ),
         )
+        if updated is None:
+            return self._plan_result(self.plans.get(plan["plan_id"], user_subject=plan["user_subject"]))
         self._event(
             updated,
             "plan.outcome_unknown" if state == "outcome_unknown" else "plan.step.failed",

@@ -177,6 +177,7 @@ class FieldSubmissionStore:
         form_schema: dict[str, Any],
         card_base_url: str,
         ttl_seconds: int = 900,
+        connection: sqlite3.Connection | None = None,
     ) -> dict:
         required = {
             "user_subject": user_subject,
@@ -207,8 +208,7 @@ class FieldSubmissionStore:
         submission_id = secrets.token_urlsafe(32)
         card_url = f"{base_url}/input/{submission_id}"
 
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with store_transaction(self, connection) as connection:
             connection.execute(
                 """
                 UPDATE field_submissions
@@ -523,9 +523,10 @@ class FieldSubmissionStore:
             self._verify_integrity(row, include_values=True)
         return _submission_from_row(row, include_values=False)
 
-    def supersede(self, submission_id: str, *, user_subject: str, pending_only: bool = False, before_supersede: Callable[[sqlite3.Connection], None] | None = None) -> None:
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+    def supersede(self, submission_id: str, *, user_subject: str, pending_only: bool = False,
+                  before_supersede: Callable[[sqlite3.Connection], None] | None = None,
+                  connection: sqlite3.Connection | None = None) -> None:
+        with store_transaction(self, connection) as connection:
             row = self._select(connection, submission_id)
             if row["user_subject"] != user_subject:
                 raise FieldSubmissionAccessDenied("field submission belongs to another user")

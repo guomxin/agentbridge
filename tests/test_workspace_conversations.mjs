@@ -571,3 +571,30 @@ test("OpenClaw messages preserve the native host and distinguish Web from Telegr
   assert.match(chat,/提问 OpenClaw · openclaw-default · 网页.*回答 OpenClaw · openclaw-default · Telegram/);
   assert.doesNotMatch(chat,/NanoBot/);
 });
+
+test("cancel confirms only the current unsubmitted card, restore is scoped to expired tasks", async () => {
+  const card = {taskId:"original",code:"CAFE1234",kind:"fill",status:"waiting_user",canCancel:true};
+  const data = patch => ({...active,messages:[{...active.messages[1],task:{...card,...patch}}]});
+  const f = await fixture(data({cardRevision:"initial"}));
+  f.ui.render();
+  const buttons = () => descendants(f.$("#chat-messages")).filter(n => n.tag === "button");
+  assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务","继续原任务","取消原任务"]);
+  const cancel = buttons()[2];
+  f.approvals.push(false,true);
+  await cancel.events.click();
+  assert.deepEqual(f.sends,[]);
+  f.data = data({cardRevision:"new"});
+  await f.ui.refresh();
+  await cancel.events.click();
+  assert.deepEqual(f.sends,[]);
+  await buttons()[2].events.click();
+  assert.deepEqual(f.sends,[["取消原任务 CAFE1234"]]);
+  f.data = data({status:"expired",canRestore:true,canCancel:false,cardRevision:"new"});
+  await f.ui.refresh();
+  assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务","恢复原任务"]);
+  await buttons()[1].events.click();
+  assert.deepEqual(f.sends.at(-1),["恢复原任务 CAFE1234"]);
+  f.data = data({status:"canceled",canRestore:false,canCancel:false});
+  await f.ui.refresh();
+  assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务"]);
+});

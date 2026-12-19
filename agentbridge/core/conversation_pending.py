@@ -7,13 +7,13 @@ operation, never from the text of a message or the requesting host.
 
 import re
 import secrets
-import unicodedata
 from datetime import timedelta
 from hashlib import sha256
 
 from . import actionable_results as actions
 from .business_skills import SkillRejected, validate_skill_bundle
 from .chat_mirror import public_mirror_text
+from .conversation_oa_selection import selection
 from .endpoint_instances import endpoint_instances, instance_key
 from .pending_query_intent import is_current_own_pending_query
 from .quick_queries import CAPABILITY
@@ -27,12 +27,7 @@ class PendingError(ValueError):
 _CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA 待办。"
 _EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
 _UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
-_NUM = r"(?:100|[1-9][0-9]?|[一二三四五六七八九十])"
-_PICK = re.compile(
-    rf"(?:请)?(?:帮我)?(?:办理|处理)(?:我的)?(?:OA)?(?:待办)?(?:清单(?P<code>[0-9a-f]{{8}}))?"
-    rf"第(?P<items>{_NUM}(?:[项条]?[、,和]第?{_NUM})*)[项条](?:OA)?(?:待办)?[。.!]?",
-    re.IGNORECASE,
-)
+_CLARIFY = "请说明要查看或办理哪一项，例如「查看第 2 条详情」或「办理第 2 项待办」。"
 
 
 def initialize(db):
@@ -49,27 +44,11 @@ def erase(db, cid):
     db.execute("DELETE FROM conversation_pending WHERE conversation=?", (cid,))
 
 
-def _selection(message):
-    if not isinstance(message, str) or len(message) > 1024:
-        return None
-    text = unicodedata.normalize("NFKC", message).strip()
-    if re.search(r"[0-9][ \t]+[0-9]", text):
-        return None
-    text = text.replace(" ", "").replace("\t", "")
-    match = _PICK.fullmatch(text)
-    if not match:
-        return None
-    numbers = [
-        int(n) if n.isascii() else "〇一二三四五六七八九十".index(n) for n in re.findall(_NUM, match["items"])
-    ]
-    return (match["code"] or "").lower(), numbers
-
-
 def intent(message):
     if is_current_own_pending_query(message):
         return "query"
-    if selected := _selection(message):
-        return "single" if len(selected[1]) == 1 else "batch"
+    if selected := selection(message):
+        return selected.kind
     return None
 
 
@@ -148,18 +127,21 @@ def _workspace(db, subject, host, row):
     )
 
 
+def _public_label(value, maximum=500):
+    text = public_mirror_text(value, maximum=maximum)
+    if text and text.isprintable() and not re.search(r"[:：]//|[@<>\[\]`]|清单\s*[a-f0-9]{8}", text, re.IGNORECASE):
+        return text
+    return None
+
+
 def _list(code, items):
     lines = [f"OA 待办清单 {code}（共 {len(items)} 项）"]
     visible = set()
     # Keep Telegram and web numbering identical, even for unsupported rows.
     size = 0
     for number, item in enumerate(items, 1):
-        title = public_mirror_text(item.get("title"), maximum=500)
-        if (
-            not title
-            or not title.isprintable()
-            or re.search(r"[:：]//|[@<>\[\]`]|清单\s*[a-f0-9]{8}", title, re.IGNORECASE)
-        ):
+        title = _public_label(item.get("title"))
+        if not title:
             title = "标题不可显示，暂不能选择"
         else:
             title = title[:59] + "…" if len(title) > 60 else title
@@ -188,43 +170,100 @@ def _visible(source, items):
     return visible
 
 
-def _targets(db, claim, authority):
-    code, numbers = _selection(claim.message)
+def _detail(code, number, item):
+    # Project only the original list's public metadata. The workflow body,
+    # approval opinions, internal identifiers and attachments stay private.
+    lines = [f"OA 待办清单 {code} 第 {number} 项详情（查询时）"]
+    for key, label in (("title", "标题"), ("sender", "发送人"), ("date", "日期"), ("category", "类别")):
+        value = _public_label(item.get(key), 500 if key == "title" else 100)
+        if value:
+            lines.append(f"{label}：{value}")
+    if type(item.get("read")) is bool:
+        lines.append("阅读状态：" + ("已读" if item["read"] else "未读"))
+    lines.append("如需准备核对，请回复「办理这条」。尚未提交。")
+    return "\n".join(lines)
+
+
+def _previous(db, row):
+    # Inspect the immediately preceding turn, not the last *matching* answer:
+    # an unrelated, failed or unverified turn must break “这条”.
+    previous = db.execute(
+        """SELECT t.id,t.state,t.answer,d.reply_hash,l.task_id FROM conversation_turns t
+           LEFT JOIN conversation_decisions d ON d.turn=t.id
+           LEFT JOIN conversation_task_turns l ON l.turn=t.id
+           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
+           ORDER BY t.ticket DESC LIMIT 1""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+    ).fetchone()
+    if (
+        not previous or not previous["task_id"] or previous["state"] != "answered"
+        or not previous["answer"] or sha256(previous["answer"].encode()).hexdigest() != previous["reply_hash"]
+    ):
+        raise PendingError(_CLARIFY)
+    return previous
+
+
+def _chosen(db, claim, authority):
+    selected = selection(claim.message)
+    if not selected:
+        raise PendingError(_CLARIFY)
+    code, numbers = selected.code, selected.numbers
     row = claim.row
     if len(numbers) != len(set(numbers)):
         raise PendingError("待办编号重复，请只选择不同的事项。")
+    previous = _previous(db, row) if not numbers else None
+    task = previous["task_id"] if previous else None
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
            LEFT JOIN conversation_decisions d ON d.turn=p.turn
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
-           AND t.ticket<? AND (?='' OR p.code=?) LIMIT 2""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code),
+           AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
+           ORDER BY t.ticket DESC LIMIT 2""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code, task, task),
     ).fetchall()
     if not sources:
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")
-    if len(sources) != 1:
-        raise PendingError("本会话有多份清单，请按原清单中的示例带上清单编号。")
+    if len(sources) != 1 and not selected.recent:
+        raise PendingError("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
     if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
         raise PendingError(_CHANGED)
     items = _rows(db, source, fresh=True)
-    if set(numbers) - _visible(source, items):
+    visible = _visible(source, items)
+    if previous:
+        if previous["id"] == source["turn"]:
+            if len(items) != 1:
+                raise PendingError(_CLARIFY)
+            numbers = (1,)
+        else:
+            # Rebuild the exact fixed central projection. Never infer a target
+            # from an assistant's prose, a title fragment or an ordinal in chat.
+            shown = previous["answer"].partition("\n任务编号 ")[0]
+            numbers = tuple(n for n in visible if _detail(source["code"], n, items[n - 1]) == shown)
+            if len(numbers) != 1:
+                raise PendingError(_CLARIFY)
+    if set(numbers) - visible:
         raise PendingError("只能选择这份清单中已显示标题的待办编号。")
+    return source, items, numbers
+
+
+def _targets(db, claim, authority):
+    source, items, numbers = _chosen(db, claim, authority)
     keys = [actions._target_key(source["operation"], items[n - 1]) for n in numbers]
-    body = {"operationId": source["operation"], "targetKeys": keys, "requestKey": row["id"]}
+    body = {"operationId": source["operation"], "targetKeys": keys, "requestKey": claim.row["id"]}
     actions._body(body)
     return source["task"], body
 
 
-def _queue(service, db, subject, workspace, claim, kind, authority, choice):
+def _check_choice(service, db, subject, kind, choice):
     if choice is not None:
         profile = choice.get("profile")
         if (
             choice.get("skill_id") != actions.SKILL_ID
             or choice.get("source_id")
             or profile
-            and kind != "query"
+            and kind not in ("query", "detail")
             and profile != kind
         ):
             raise PendingError("本次待办请求与所选助手或模式不一致，请重新选择。")
@@ -236,6 +275,32 @@ def _queue(service, db, subject, workspace, claim, kind, authority, choice):
             raise PendingError("所选待办助手已变化，请重新选择。")
         if profile:
             service.skills._allowed(subject, actions.SKILL_ID, profile, db)
+
+
+def _show_detail(service, db, subject, claim, authority):
+    from . import conversation_tasks as tasks
+    from . import conversations
+
+    row = claim.row
+    tasks._active(db, claim)
+    credential = conversations.endpoints(db, subject)[row["endpoint"]]["credential"]
+    tasks._authorize(service, subject, credential, tasks._pending_scopes(service))
+    source, items, numbers = _chosen(db, claim, authority)
+    original = db.execute(
+        tasks._JOIN + """ JOIN conversation_task_turns x ON x.task_id=b.task_id
+        WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND b.kind='query'
+            AND b.task_id=? AND x.turn=?""",
+        (subject, row["conversation"], row["epoch"], source["task"], source["turn"]),
+    ).fetchone()
+    if not original:
+        raise PendingError(_CHANGED)
+    tasks._check(db, service, original)
+    db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], source["task"]))
+    reply = _detail(source["code"], numbers[0], items[numbers[0] - 1])
+    return {"taskId": source["task"], "profile": "detail", "reply": reply, "skill": None}
+
+
+def _queue(service, db, subject, workspace, claim, kind, authority):
     if kind == "query":
         task, reused = service.tasks.ensure_task(
             user_subject=subject,
@@ -307,7 +372,11 @@ def _read(service, subject, host, claim, task_id, authority, code):
             (result["operationId"], actions._hash(pending), task_id, subject, code),
         ).rowcount:
             raise PendingError(_CHANGED)
-    return _list(code, pending["items"])[0]
+    shown, visible = _list(code, pending["items"])
+    if visible:
+        # Preserve the signed list prefix used by earlier ten-minute selections.
+        shown += f"\n查看清单记录可发送「查看最近清单第 {min(visible)} 项详情」。"
+    return shown
 
 
 def _skill(service, subject, host, binding, command):
@@ -378,9 +447,10 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
         with store_transaction(service.tasks) as db:
             workspace = _workspace(db, subject, registration, row)
             authority = _authority(service, db, subject)
-            task_id, command, binding = _queue(
-                service, db, subject, workspace, claim, kind, authority, choice
-            )
+            _check_choice(service, db, subject, kind, choice)
+            if kind == "detail":
+                return _show_detail(service, db, subject, claim, authority)
+            task_id, command, binding = _queue(service, db, subject, workspace, claim, kind, authority)
             db.execute(
                 """INSERT INTO conversation_pending(task,turn,subject,conversation,epoch,authority,profile,code,command)
                    VALUES(?,?,?,?,?,?,?,?,?)""",

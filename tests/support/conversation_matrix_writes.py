@@ -7,9 +7,11 @@ card URL, credential, task identifier or business material is logged.
 import json
 import re
 import secrets
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from unittest.mock import patch
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -396,6 +398,47 @@ class WriteSuite:
         assert not view(self.user)["messages"][-1].get("task") and task["code"] not in reply
         assert tasks == self.task_ids() and before == self.effects()
 
+    def natural(self):
+        """Only local synthetic data. Check the six routes before any authorization."""
+        before = self.effects()
+        self.create("合成跨端续办")
+        self.add_pending(2)
+        query = self.check_turn("openclaw-web", "查询我的 OA 待办", "query")
+        self.check_turn("pi-telegram", "查看第二条详情", "query", original=query)
+        oa = self.check_turn("nanobot-web", "办理这条", "single")
+        assert oa["canCancel"] and oa["status"] == "waiting_user"
+        self.check_turn("openclaw-telegram", "继续刚才的办理", "single", original=oa)
+        canceled = self.check_turn("pi-web", "取消刚才的办理", "single", original=oa)
+        assert canceled["status"] == "canceled" and not canceled["canRestore"]
+        canceled = self.check_turn("nanobot-telegram", "恢复原任务 " + oa["code"], "single", original=oa)
+        assert canceled["status"] == "canceled"
+
+        # Give just the test input a short lifetime. No clock or store edits.
+        store = self.service.field_submissions
+        create_input = store.create
+
+        def short_input(**kwargs):
+            return create_input(**{**kwargs, "ttl_seconds": 30})
+
+        with patch.object(store, "create", short_input):
+            task = self.check_turn(
+                "nanobot-telegram",
+                "把我在 2026-08-27 的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。",
+                "fill",
+            )
+        assert task["canModify"]
+        time.sleep(30.2)
+        expired = self.check_turn("openclaw-web", "查看详情", "fill", original=task)
+        assert expired["status"] == "expired" and expired["canRestore"]
+        restored = self.check_turn("pi-telegram", "恢复原任务", "fill", original=task)
+        assert restored["canModify"] and restored["cardRevision"] != task["cardRevision"]
+        self.check_turn("nanobot-web", "修改刚才的日志", "fill", original=task)
+        edited = self.check_turn("openclaw-telegram", "换成两个小时", "fill", original=task)
+        assert edited["canModify"] and edited["cardRevision"] != restored["cardRevision"]
+        self.check_turn("pi-web", "继续刚才的日志", "fill", original=task)
+        assert self.effects() == before
+        assert not self.resumptions(task) and not self.resumptions(oa)
+
     def create(self, title):
         change(self.user, view(self.user), "create", title=title, endpointIds=list(self.ends.values()))
 
@@ -410,6 +453,7 @@ class WriteSuite:
             self.exercise(i, "fill")
         self.exercise(1, "batch")
         self.exercise(2, "fill", unknown=True)
+        self.natural()
         assert self.effects() == (8, 7) and len(self.records) == 15
         assert not view(self.other)["messages"]
         assert calls == {name: len(model.calls) for name, model in models.items()}
@@ -431,6 +475,7 @@ class WriteSuite:
             "duplicateSubmissions": 0,
             "sharedModelCalls": 0,
             "previewOnly": True,
+            "naturalReferencesAndCardRecovery": True,
             "wrongConversationBlocked": True,
             "wrongAccountBlocked": True,
         }

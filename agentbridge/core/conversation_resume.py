@@ -3,7 +3,6 @@
 from . import conversation_pending
 from . import conversations as conv
 from .conversation_tasks import (
-    _JOIN,
     _active,
     _authorize,
     _check,
@@ -15,19 +14,20 @@ from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
 
-def _validate(db, service, claim, task):
+def _validate(db, service, claim, task, *, allow_expired=False):
     _active(db, claim)
     _check(db, service, task)
     _require(
         db.execute(
             """SELECT 1 FROM agent_tasks t JOIN agent_task_coordinator_leases l
             ON t.task_id=l.task_id WHERE t.task_id=? AND t.user_subject=? AND t.current_interaction_id IS ?
-            AND t.status IN ('waiting_user','active','running') AND l.agent_host=?
+            AND (t.status IN ('waiting_user','active','running') OR (? AND t.status IN ('expired','failed'))) AND l.agent_host=?
             AND l.host_instance_id=? AND l.version=? AND l.state='active'""",
             (
                 task["task_id"],
                 task["subject"],
                 task["current_interaction_id"],
+                allow_expired,
                 task["host"],
                 task["instance"],
                 task["lease_version"],
@@ -36,7 +36,7 @@ def _validate(db, service, claim, task):
     )
 
 
-def _original(service, claim, task, token, scopes):
+def _original(service, claim, task, token, scopes, *, allow_expired=False):
     subject, tid = task["subject"], task["task_id"]
     with service.tasks._connect() as db:
         original = conv.endpoints(db, subject)[task["endpoint"]]["credential"]
@@ -57,7 +57,7 @@ def _original(service, claim, task, token, scopes):
     )
     _require(registration["registrationId"] == registered["registration_id"])
     with store_transaction(service.tasks) as db:
-        _validate(db, service, claim, task)
+        _validate(db, service, claim, task, allow_expired=allow_expired)
         # Renew only the frozen registration. The caller never takes over its lease.
         service.host_contract.acquire_coordinator_lease(
             task_id=tid,
@@ -87,33 +87,43 @@ def _recover_preparation(service, subject, token, claim, task, still_active):
     scopes = _pending_scopes(service, command)
     registration = _original(service, claim, task, token, scopes)
     return conversation_pending.recover(
-        service, subject, tid, registration, task["lease_version"], still_active=still_active
+        service,
+        subject,
+        tid,
+        registration,
+        task["lease_version"],
+        still_active=still_active,
     )
 
 
-def resume(service, subject, token, claim, action, code, still_active, *, day=None):
+def resume(
+    service,
+    subject,
+    token,
+    claim,
+    action,
+    code,
+    still_active,
+    *,
+    day=None,
+    family=None,
+    hours=None,
+    explicit_resume=False,
+):
+    from . import conversation_followups, conversation_lifecycle
+
     row = claim.row
     with store_transaction(service.tasks) as db:
         _active(db, claim)
-        query = _JOIN + " WHERE b.subject=? AND b.conversation=? AND b.epoch=?"
-        params = (subject, row["conversation"], row["epoch"])
-        if day:
-            query += " AND b.kind='fill' AND b.log_date=?"
-            params += (day,)
-        elif code:
-            query += " AND b.code=?"
-            params += (code.upper(),)
-        else:
-            query += " AND b.kind IN ('single','batch','fill','preview') AND t.status IN ('active','running','waiting_user')"
-        found = db.execute(query + " LIMIT 2", params).fetchall()
-        if len(found) != 1:
-            return {
-                "reply": "请从当前共享会话中选择一项任务，发送「继续原任务」或「查看原任务」并附上该任务的八位编号。"
-            }
-        task = found[0]
+        _require(row["subject"] == subject)
+        task = conversation_followups.choose(db, service, row, action, family=family, code=code, day=day)
         tid = task["task_id"]
-        _check(db, service, task)
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+    message = conversation_lifecycle.handle(
+        service, subject, token, claim, task, action, still_active, hours=hours
+    )
+    if message is not None or action in ("取消", "恢复", "修改"):
+        return _reply(service, claim, tid, message or "当前任务不支持该操作，请核对原任务。")
     iid = task["current_interaction_id"]
     if action == "查看" or task["status"] not in ACTIVE_TASK_STATUSES or task["kind"] == "query":
         return _reply(service, claim, tid)
@@ -125,6 +135,12 @@ def resume(service, subject, token, claim, action, code, still_active, *, day=No
         return _reply(service, claim, tid, message)
     args = {"user_subject": subject, "interaction_id": iid}
     _require(service.tasks.task_id_for_interaction(iid, user_subject=subject) == tid)
+    if (
+        not explicit_resume
+        and service.interactions.get(iid, user_subject=subject)["interaction_type"]
+        == "execution_authorization"
+    ):
+        return _reply(service, claim, tid, "请在原任务核对授权和提交状态。本轮仅查看，未推进提交。")
     scopes = service.interaction_required_scopes(**args)
     _, _, interaction = service._load_interaction(**args)
     readiness = interaction.get("resume") or {}
@@ -143,7 +159,8 @@ def resume(service, subject, token, claim, action, code, still_active, *, day=No
     with store_transaction(service.tasks) as db:
         _validate(db, service, claim, task)
         claimed = db.execute(
-            "INSERT OR IGNORE INTO conversation_resumptions VALUES(?,?,'started')", (tid, iid)
+            "INSERT OR IGNORE INTO conversation_resumptions VALUES(?,?,'started')",
+            (tid, iid),
         ).rowcount
     if not claimed:
         return _reply(service, claim, tid)
