@@ -588,12 +588,40 @@ class AdminControlPlane:
             tokens=self.identity_store.list(limit=1000),
             sessions=self.service.sessions.list(limit=1000),
         )
-        return [{**user, 'database_grants': self.database_grants.get(user['user_subject'])} for user in users]
+        summaries = self.database_grants.summary_by_subject()
+        return [
+            {
+                **user,
+                'database_grants': self.database_grants.get(user['user_subject']),
+                'database_grants_summary': summaries.get(
+                    user['user_subject'],
+                    {'total_capabilities': 0, 'source_count': 0, 'by_source': {}},
+                ),
+            }
+            for user in users
+        ]
 
     def database_sources(self):
+        from agentbridge.database.registry import pack_display_name
         from agentbridge.database.sources import Sources
-        sources=Sources(self.service.home)
-        return {'items':[sources.public(r) for r in sources.list()]}
+        sources = Sources(self.service.home)
+        counts = self.database_grants.counts_by_source()
+        items = []
+        for record in sources.list():
+            public = sources.public(record)
+            cfg = public.get('active') or public.get('draft') or {}
+            sid = public['source_id']
+            objects = (public.get('preflight') or {}).get('objects') or []
+            public['granted_user_count'] = counts.get(sid, 0)
+            public['template_pack_label'] = pack_display_name(cfg.get('template_pack', 'generic'))
+            public['preflight_object_count'] = len({
+                f"{o.get('table_schema')}.{o.get('table_name')}" for o in objects if isinstance(o, dict)
+            })
+            items.append(public)
+        return {'items': items}
+
+    def database_audit(self, *, source_id: str | None = None, limit: int = 100) -> dict:
+        return self.database_grants.audit_summary(source_id=source_id, limit=limit)
 
     def save_database_source(self, *, actor, request_ip, body):
         from agentbridge.database.sources import Sources

@@ -143,6 +143,82 @@ class DatabaseGrants:
             raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
         return grant
 
+    def summary_by_subject(self):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        summary = {}
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            rows = c.execute('SELECT subject, source, capabilities FROM source_grants').fetchall()
+        for subject, sid, raw in rows:
+            caps = json.loads(raw)
+            if not caps:
+                continue
+            entry = summary.setdefault(subject, {'total_capabilities': 0, 'source_count': 0, 'by_source': {}})
+            entry['by_source'][sid] = caps
+            entry['source_count'] += 1
+            entry['total_capabilities'] += len(caps)
+        return summary
+
+    def counts_by_source(self):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        counts = {}
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            rows = c.execute('SELECT source, capabilities FROM source_grants').fetchall()
+        for sid, raw in rows:
+            if json.loads(raw):
+                counts[sid] = counts.get(sid, 0) + 1
+        return counts
+
+    def audit_summary(self, *, source_id=None, limit=100):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        if source_id is not None:
+            validate_source_id(source_id)
+        bounded = max(1, min(500, int(limit)))
+        scan_limit = max(bounded * 5, 500)
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            rows = c.execute(
+                'SELECT id, subject, capability, status, recorded_at, details '
+                'FROM database_audit ORDER BY rowid DESC LIMIT ?',
+                (scan_limit,),
+            ).fetchall()
+        items = []
+        stats = {'total': 0, 'succeeded': 0, 'rejected': 0, 'by_code': {}, 'by_capability': {}}
+        for row_id, subject, capability, status, recorded_at, raw_details in rows:
+            try:
+                details = json.loads(raw_details) if raw_details else {}
+            except ValueError:
+                details = {}
+            if not isinstance(details, dict):
+                details = {}
+            row_source = details.get('source_id')
+            if source_id is not None and row_source != source_id:
+                continue
+            stats['total'] += 1
+            if status == 'succeeded':
+                stats['succeeded'] += 1
+            elif status == 'rejected':
+                stats['rejected'] += 1
+            stats['by_capability'][capability] = stats['by_capability'].get(capability, 0) + 1
+            code = details.get('code')
+            if isinstance(code, str) and code:
+                stats['by_code'][code] = stats['by_code'].get(code, 0) + 1
+            if len(items) < bounded:
+                item = {
+                    'id': row_id,
+                    'subject': subject,
+                    'capability': capability,
+                    'status': status,
+                    'recorded_at': recorded_at,
+                    'source_id': row_source,
+                }
+                for key in ('code', 'truncated', 'row_count', 'query_id'):
+                    if key in details:
+                        item[key] = details[key]
+                items.append(item)
+        return {'items': items, 'stats': stats, 'source_id': source_id}
+
 
 def validate_sql(statement, allowed_relations=None):
     """Parse PostgreSQL syntax, reject nested writes and executable escape routes."""

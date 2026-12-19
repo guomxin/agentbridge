@@ -234,6 +234,14 @@ def create_admin_http_server(
                     self._json(200, control_plane.user_grant_config(_query_value(query, "user")))
                 elif route.path == "/api/database-sources":
                     self._json(200, control_plane.database_sources())
+                elif route.path == "/api/database-audit":
+                    self._json(
+                        200,
+                        control_plane.database_audit(
+                            source_id=_query_value(query, "source"),
+                            limit=_query_int(query, "limit", 100),
+                        ),
+                    )
                 elif route.path == "/api/tokens":
                     self._json(
                         200,

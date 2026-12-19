@@ -280,14 +280,55 @@ async function renderDatabases() {
     const items = [
       { label: admin ? "配置数据源" : "查看数据源", attrs: { "data-source-edit": r.source_id } },
       { label: "账号授权", attrs: { "data-source-grants": r.source_id } },
+      { label: "预检与对象", attrs: { "data-source-objects": r.source_id } },
+      { label: "运行与审计", attrs: { "data-source-audit": r.source_id } },
       ...(admin ? [
         { label: "只读预检", attrs: { "data-source-action": "preflight", "data-source-id": r.source_id } },
         { label: r.state === "enabled" ? "停用数据源" : "启用数据源", attrs: { "data-source-action": r.state === "enabled" ? "disable" : "enable", "data-source-id": r.source_id }, danger: r.state === "enabled" },
       ] : []),
     ];
-    return filterRow(`${c.name} ${r.source_id}`, r.state, `<td><strong>${escapeHtml(c.name)}</strong><div class="muted">${escapeHtml(r.source_id)}</div></td><td>PostgreSQL<div class="muted">${c.template_pack === "taihua_logs" ? "日志系统" : "通用只读"}</div></td><td>${status}<div class="muted">${check} · 版本 ${r.revision}</div>${r.preflight?.code ? `<p class="form-error">${escapeHtml(r.preflight.code)}</p>` : ""}</td><td>${c.allowed_relations.length} 个开放对象</td><td class="row-action-cell">${rowMenuButton(`${c.name} ${r.source_id}数据源`, items)}</td>`);
+    const packLabel = r.template_pack_label || (c.template_pack === "taihua_logs" ? "日志系统" : "通用只读");
+    const grantedCount = r.granted_user_count ?? 0;
+    return filterRow(`${c.name} ${r.source_id}`, r.state, `<td><strong>${escapeHtml(c.name)}</strong><div class="muted">${escapeHtml(r.source_id)}</div></td><td>PostgreSQL<div class="muted">${escapeHtml(packLabel)}</div></td><td>${status}<div class="muted">${check} · 版本 ${r.revision}</div>${r.preflight?.code ? `<p class="form-error">${escapeHtml(r.preflight.code)}</p>` : ""}</td><td>${c.allowed_relations.length} 个开放对象<div class="muted">已授权 ${grantedCount} 人</div></td><td class="row-action-cell">${rowMenuButton(`${c.name} ${r.source_id}数据源`, items)}</td>`);
   });
   content.innerHTML = `<div class="toolbar"><div><strong>独立数据源</strong><p class="muted">先配置与预检，再启用并按账号授权。保存授权无需更换 Token。</p></div>${admin ? '<button class="button primary" data-source-new>接入数据库</button>' : ""}</div>${filteredTable(["数据源","引擎与能力包","状态","开放范围","操作"],rows,"搜索数据源")}`;
+}
+
+async function openSourceObjects(sourceId) {
+  const read = beginModalRead();
+  const data = await read("/api/database-sources");
+  const r = data.items.find(x => x.source_id === sourceId);
+  if (!r) throw new Error("数据源已变化，请刷新");
+  const objects = r.preflight?.objects || [];
+  const grouped = {};
+  for (const col of objects) {
+    const rel = `${col.table_schema}.${col.table_name}`;
+    (grouped[rel] ||= []).push(`${col.column_name} (${col.data_type})`);
+  }
+  const entries = Object.entries(grouped);
+  const body = entries.length
+    ? entries.map(([rel, cols]) => `<div class="panel"><strong>${escapeHtml(rel)}</strong><p class="muted">${escapeHtml(cols.join("、"))}</p></div>`).join("")
+    : `<p class="muted">${r.preflight?.code ? `预检失败：${escapeHtml(r.preflight.code)}` : "尚无预检对象明细，请先运行只读预检。"}</p>`;
+  openModal({
+    title: `预检与对象 · ${(r.draft || r.active).name}`,
+    submit: "关闭",
+    body: `<p class="muted">预检状态：${escapeHtml(r.preflight?.status || "pending")} · 发现 ${entries.length} 个对象</p>${body}`,
+    action: async () => closeModal(),
+  });
+}
+
+async function openDatabaseAudit(sourceId) {
+  const read = beginModalRead();
+  const data = await read(`/api/database-audit?source=${encodeURIComponent(sourceId)}&limit=50`);
+  const stats = data.stats || { total: 0, succeeded: 0, rejected: 0, by_code: {} };
+  const topCodes = Object.entries(stats.by_code || {}).map(([code, count]) => `${escapeHtml(code)}: ${count}`).join("；") || "无";
+  const rows = (data.items || []).map(item => `<tr><td>${fmtTime(item.recorded_at)}</td><td>${escapeHtml(item.subject)}</td><td>${escapeHtml(item.capability)}</td><td>${badge(item.status)}</td><td>${escapeHtml(item.code || (item.truncated ? "截断" : "--"))}</td></tr>`);
+  openModal({
+    title: `运行与审计 · ${sourceId}`,
+    submit: "关闭",
+    body: `<p class="muted">近期样本 ${stats.total} 条 · 成功 ${stats.succeeded} · 拒绝 ${stats.rejected} · 拒绝原因：${topCodes}</p>${rows.length ? table(["时间", "账号", "能力", "状态", "备注"], rows) : empty("暂无此数据源审计记录")}`,
+    action: async () => closeModal(),
+  });
 }
 
 async function sourceGrantUser(sourceId) {
@@ -335,7 +376,9 @@ async function renderUsers() {
       { label: admin ? "配置数据库能力" : "查看数据库能力", attrs: { "data-database-grants": user.user_subject } },
       ...(admin ? [{ label: "暂停写入", attrs: { "data-pause-user": user.user_subject }, danger: true }] : []),
     ];
-    return filterRow(`${user.user_subject} ${Object.values(user.principal_bindings || {}).flatMap(value => [value.expected, value.verified]).join(" ")}`, "", `<td><strong>${escapeHtml(user.user_subject)}</strong></td><td>${principalBindingSummary(user)}</td><td>${user.active_token_count} / ${user.token_count}</td><td>${Object.entries(user.sessions).map(([system, value]) => `${escapeHtml(system)} ${badge(value)}`).join(" ") || "--"}</td><td><span class="muted">${user.database_grants?.capabilities?.length || 0} 项；按源配置</span></td><td class="row-action-cell">${rowMenuButton(`${user.user_subject}用户`, items)}</td>`);
+    const grantSummary = user.database_grants_summary;
+    const grantText = grantSummary ? `${grantSummary.total_capabilities} 项 · ${grantSummary.source_count} 源；按源配置` : `${user.database_grants?.capabilities?.length || 0} 项；按源配置`;
+    return filterRow(`${user.user_subject} ${Object.values(user.principal_bindings || {}).flatMap(value => [value.expected, value.verified]).join(" ")}`, "", `<td><strong>${escapeHtml(user.user_subject)}</strong></td><td>${principalBindingSummary(user)}</td><td>${user.active_token_count} / ${user.token_count}</td><td>${Object.entries(user.sessions).map(([system, value]) => `${escapeHtml(system)} ${badge(value)}`).join(" ") || "--"}</td><td><span class="muted">${escapeHtml(grantText)}</span></td><td class="row-action-cell">${rowMenuButton(`${user.user_subject}用户`, items)}</td>`);
   });
   const expiring = tokens.items.filter(token => token.state === "active" && Date.parse(token.expires_at) <= Date.now() + 7 * 86400000);
   const tokenRows = tokens.items.map(token => {
@@ -703,7 +746,7 @@ async function openDatabaseGrants(userSubject, sourceId) {
   const editable = state.account.role === "admin";
   const selected = new Set(config.capabilities);
   const labels = { "database.schema": "数据库结构", "database.directory": "人员、部门与项目目录", "database.logs.query": "日志正文查询", "database.logs.analyze": "日志统计分析", "database.logs.content_analyze": "日志内容分析", "database.comments.analyze": "日志评论分析", "database.free.read": "自由只读 SQL", "database.report.export": "CSV 导出与下载" };
-  const choices = advanced => config.available.filter(item => item.advanced === advanced).map(item => `<label class="check database-capability"><input type="checkbox" name="database_capability" value="${escapeHtml(item.name)}" ${selected.has(item.name) ? "checked" : ""} ${editable ? "" : "disabled"}><span><strong>${escapeHtml(labels[item.name] || item.name)}</strong><small>${escapeHtml(item.description)}</small></span></label>`).join("");
+  const choices = advanced => config.available.filter(item => item.advanced === advanced).map(item => `<label class="check database-capability"><input type="checkbox" name="database_capability" value="${escapeHtml(item.name)}" ${selected.has(item.name) ? "checked" : ""} ${editable ? "" : "disabled"}><span><strong>${escapeHtml(item.label || labels[item.name] || item.name)}</strong><small>${escapeHtml(item.description)}</small></span></label>`).join("");
   openModal({ title: `${userSubject} · ${sourceId}`, submit: editable ? "保存授权" : "关闭",
     body: `<div class="database-grant-note"><strong>保存即生效</strong><p>继续使用原 Token，无需重启 OpenClaw。只影响此中央账号在当前数据源的能力。</p></div><fieldset class="scope-group"><legend>常规只读能力</legend><div class="checkbox-grid">${choices(false)}</div></fieldset><fieldset class="scope-group database-advanced"><legend>高级能力</legend>${choices(true)}<p class="muted">可查询当前源的全部开放对象，可能包含评论。请独立选择此项。</p></fieldset><p class="muted">全部取消只撤销当前数据源权限，其他数据源不受影响。当前配置版本：${config.revision}</p>${editable ? reasonField() : '<p class="muted">审计员仅可查看。</p>'}`,
     action: async form => {
@@ -823,6 +866,8 @@ content.addEventListener("click", async event => {
   else if (target.dataset.sourceEdit) await openSource(target.dataset.sourceEdit);
   else if (target.dataset.sourceAction) await sourceAction(target.dataset.sourceId, target.dataset.sourceAction);
   else if (target.dataset.sourceGrants) await sourceGrantUser(target.dataset.sourceGrants);
+  else if (target.dataset.sourceObjects) await openSourceObjects(target.dataset.sourceObjects);
+  else if (target.dataset.sourceAudit) await openDatabaseAudit(target.dataset.sourceAudit);
   else if (target.dataset.userGrants) await openUserGrants(target.dataset.userGrants);
   else if (target.dataset.skillUser) await openSkillConfig(target.dataset.skillUser);
   else if (target.hasAttribute("data-skill-global")) await openSkillConfig();
