@@ -128,11 +128,17 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     const index = JSON.stringify([key,id]);
     const source = received.get(index);
     received.delete(index);
-    const reply = reason => {
-      install(key, {...stopTicket(reason),sourceId:id});
-      const sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
-        context.dispatcher.sendFinalReply({text:routes.get(key).reason,replyToId:id});
+    const dispatch = text => {
+      let sent = false;
+      try {
+        sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
+          context.dispatcher.sendFinalReply({text,replyToId:id});
+      } catch { /* A send with an unknown outcome must never be replayed. */ }
       return {handled:true, queuedFinal:Boolean(sent),counts:{tool:0,block:0,final:sent ? 1 : 0}};
+    };
+    const reply = reason => {
+      const stopped = install(key, {...stopTicket(reason),sourceId:id,runId:event.runId});
+      return dispatch(stopped.reason);
     };
     try {
       const identity = router.resolvePinnedSession({sessionKey:key});
@@ -178,9 +184,16 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         return legacy();
       }
       if (decision?.mode !== "shared" || intent.kind !== "text") return reply(decision?.reason);
-      install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
+      const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
         scope:{...scope,runId:randomUUID()}});
-      return undefined;
+      if (!runtimeModel) return undefined;
+      // Own delivery in this inbound dispatch. A short-circuited native
+      // before_agent_reply can otherwise finish with no queued Telegram reply.
+      route.runId = event.runId;
+      if (route.runId) remember(key, route.runId);
+      const result = await openReply(route);
+      if (routes.get(key) !== route) return {handled:true,queuedFinal:false,counts:{tool:0,block:0,final:0}};
+      return dispatch(result.reply.text);
     } catch {
       return reply();
     }
@@ -196,6 +209,11 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       return {handled:true,reply:{text:UNAVAILABLE}};
     }
     if (context.runId) remember(key, context.runId);
+    return openReply(route);
+  }
+
+  async function openReply(route) {
+    const key = route.key;
     route.mode = "opening";
     const result = await openConversation({...route, active:() => active(route)});
     Object.assign(route,result);

@@ -18,6 +18,32 @@ function failWith(category) {
   return err;
 }
 
+// Only transport fields and the central snapshot cross the provider boundary.
+// In particular, never forward Pi's native instructions, ids or cached transcript.
+function sharedPayload(request, model, candidate) {
+  const responses = model.api === "openai-codex-responses";
+  if (candidate?.model !== model.id || candidate.stream !== true || candidate.store === true
+      || "previous_response_id" in candidate || "conversation" in candidate
+      || (candidate.tools !== undefined && (!Array.isArray(candidate.tools) || candidate.tools.length))
+      || !Array.isArray(responses ? candidate.input : candidate.messages)) {
+    throw failWith("invalid_data");
+  }
+  // Responses uses a leading developer item for the system prompt. Plain
+  // content keeps past assistant text independent of provider response ids.
+  const messages = [{ role: responses ? "developer" : "system", content: request.system }];
+  for (const pair of request.history) {
+    messages.push({ role: "user", content: pair.prompt }, { role: "assistant", content: pair.answer });
+  }
+  messages.push({ role: "user", content: request.message });
+  if (messages.some(item => typeof item.content !== "string" || !item.content.trim())) {
+    throw failWith("invalid_data");
+  }
+  if (responses) return { model: model.id, stream: true, store: false, input: messages };
+  return { model: model.id, stream: true, messages,
+    ...(candidate.store === false ? { store: false } : {}),
+    ...(candidate.stream_options?.include_usage ? { stream_options: { include_usage: true } } : {}) };
+}
+
 async function main() {
   const first = await input.next();
   if (first.done) throw new Error("Missing request");
@@ -35,7 +61,8 @@ async function main() {
   });
   const model = runtime.getModel(request.model.provider, request.model.id);
   if (!model || !runtime.hasConfiguredAuth(request.model.provider)) throw new Error("Pi model unavailable");
-  if (request.shared && (request.mode !== "chat" || model.api !== "openai-completions"
+  if (request.shared && (request.mode !== "chat"
+      || !(model.api === "openai-completions" || model.api === "openai-codex-responses" && model.provider === "openai-codex")
       || request.tools.length || request.images.length || !request.system)) throw failWith("invalid_data");
   if (request.mode === "ready") {
     let serviceOrigin = null;
@@ -85,6 +112,9 @@ async function main() {
   const overloadBudget = 3;
   let called = false, continuations = 0, answerOnly = !!request.shared, streamed = false;
   const settingsManager = sdk.SettingsManager.inMemory({
+    // WebSocket fallback and cached continuation can change or replay an
+    // already approved payload without another onPayload callback.
+    ...(request.shared ? { transport: "sse" } : {}),
     // Transport retries do not call onPayload again. Permit retries only by
     // the SDK session, which requests a fresh authorization for each one.
     retry: { enabled: false, maxRetries: overloadBudget, baseDelayMs: 2500 + Math.floor(Math.random() * 1500),
@@ -135,19 +165,13 @@ async function main() {
   try {
     if (session.getActiveToolNames().sort().join(",") !== [...names].sort().join(",")) throw new Error("Unexpected tools");
     if (request.shared) {
-      const previousPayload = session.agent.onPayload;
+      session.agent.sessionId = undefined;
       let attempts = 0;
-      session.agent.onPayload = async function (payload, selectedModel) {
-        const candidate = (await previousPayload?.call(this, payload, selectedModel)) ?? payload;
-        if (candidate.tools?.length || candidate.previous_response_id || !Array.isArray(candidate.messages)) {
+      session.agent.onPayload = async (payload, selectedModel) => {
+        if (selectedModel.api !== model.api || selectedModel.provider !== model.provider || selectedModel.id !== model.id) {
           throw failWith("invalid_data");
         }
-        // Exclude local SDK prompt additions and any provider history, including on retry.
-        const messages = [{ role: "system", content: request.system }];
-        for (const pair of request.history) {
-          messages.push({ role: "user", content: pair.prompt }, { role: "assistant", content: pair.answer });
-        }
-        messages.push({ role: "user", content: request.message });
+        const body = sharedPayload(request, model, payload);
         send("conversation_check", { attempt: ++attempts });
         const next = await input.next();
         if (next.done) throw failWith("invalid_data");
@@ -155,7 +179,7 @@ async function main() {
         if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== attempts) {
           throw failWith("invalid_data");
         }
-        return { ...candidate, messages };
+        return body;
       };
     }
     let settled;

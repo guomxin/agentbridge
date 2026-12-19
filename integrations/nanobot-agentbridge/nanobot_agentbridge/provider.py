@@ -11,9 +11,19 @@ async def conversation_completion(config, system, history, prompt, check):
     config.agents.defaults.fallback_models = []
     model = config.resolve_preset().model
     provider = make_provider(config)
-    # The pinned chat-completions client disables transport retries. Responses
-    # can fall back internally and extra_body can inject messages or tools.
-    if not isinstance(provider, OpenAICompatProvider) or provider._extra_body:
+    # Generic Responses clients can fall back internally. The dedicated OAuth
+    # provider in NanoBot 0.4.2 sends one stateless SSE request per chat_stream
+    # when provider_context is absent (no replay, compaction or websocket).
+    chat = isinstance(provider, OpenAICompatProvider)
+    options = {}
+    if not chat:
+        from nanobot.providers.openai_codex_provider import OpenAICodexProvider
+
+        if (type(provider) is not OpenAICodexProvider or provider.provider_name != "openai_codex"
+                or model != "openai-codex/gpt-5.6-sol" or provider.get_default_model() != model):
+            raise ValueError("Unsupported shared conversation provider")
+        options["tool_choice"] = "none"
+    if provider._extra_body:
         raise ValueError("Unsupported shared conversation provider")
     messages = [{"role": "system", "content": system}]
     for pair in history:
@@ -23,17 +33,21 @@ async def conversation_completion(config, system, history, prompt, check):
     attempt = provider.chat_stream
 
     async def checked_attempt(**kwargs):
-        api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
-        if api.preferred_api != "chat_completions" or provider._hosted_web_search_enabled():
-            raise ValueError("Shared conversations require chat completions")
+        if chat:
+            api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
+            if api.preferred_api != "chat_completions" or provider._hosted_web_search_enabled():
+                raise ValueError("Shared conversations require chat completions")
         if (kwargs.get("messages") != messages or kwargs.get("model") != model or kwargs.get("tools")
-                or kwargs.get("provider_context") is not None):
+                or kwargs.get("provider_context") is not None or provider._extra_body
+                or kwargs.get("tool_choice") != options.get("tool_choice")):
             raise ValueError("Unexpected shared conversation input")
         await check()
         return await attempt(**kwargs)
 
     provider.chat_stream = checked_attempt
-    result = await provider.chat_stream_with_retry(messages=[dict(m) for m in messages], tools=None, model=model)
+    result = await provider.chat_stream_with_retry(
+        messages=[dict(m) for m in messages], tools=None, model=model, **options,
+    )
     if result.finish_reason != "stop" or result.tool_calls:
         raise RuntimeError("Incomplete shared reply")
     return result.content

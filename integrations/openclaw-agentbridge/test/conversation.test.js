@@ -250,3 +250,18 @@ test("private Telegram strips cached chat windows from both inbound representati
   assert.deepEqual(event.ctx.UntrustedStructuredContext,[other]);
   assert.deepEqual(event.ctx.SupplementalContext,{untrustedContext:[],quote:{body:"explicit"}});
 });
+
+test("runtime Telegram dispatch owns one final reply with the bound run and source", async () => {
+  for (const reject of [null, "deliver"]) {
+    const f = fixture({complete:assert.fail,reject,open:{...SHARED,history:[],directReply:"pending"}});
+    const intakeEvent = intake(f.plugin);
+    intakeEvent.event.runId = "dispatch-1";
+    const result = await intakeEvent.dispatch();
+    assert.deepEqual(result,{handled:true,queuedFinal:true,counts:{tool:0,block:0,final:1}});
+    assert.deepEqual(intakeEvent.sent,[{text:reject ? UNAVAILABLE : "pending",replyToId:"123"}]);
+    assert.deepEqual(f.calls.map(c => c.action),["receive","open","finish","deliver"]);
+    const final = await f.plugin.delivery({kind:"final",payload:intakeEvent.sent[0]},TG,"dispatch-1");
+    assert.deepEqual(final.payload,intakeEvent.sent[0]);
+    assert.equal(intakeEvent.resumed(),0);
+  }
+});
