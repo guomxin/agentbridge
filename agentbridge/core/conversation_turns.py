@@ -189,8 +189,8 @@ def _command(db, subject, routes, eid, text, message_id):
         db.execute("DELETE FROM conversation_choices WHERE endpoint=? AND subject=?", (eid, subject))
         rows = db.execute(
             """SELECT c.* FROM conversations c JOIN conversation_members m ON c.id=m.conversation
-            WHERE subject=? AND endpoint=? AND generation=? ORDER BY created DESC""",
-            (subject, eid, generation),
+            WHERE subject=? AND endpoint=? ORDER BY created DESC""",
+            (subject, eid),
         )
         lines = ["可用会话（选择码 5 分钟内有效）"]
         for row in rows:

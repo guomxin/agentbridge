@@ -175,6 +175,7 @@ def receipt(db, row, data):
 
 def _private(db, row, data, route):
     """Server receipt time is an upper bound, Telegram dates have one-second precision."""
+    generation = conv.turn_generation(db, row["id"], route)
     stamp = data["receivedAt"]
     original = int(data["requestKey"].rsplit(":", 1)[1])
     target = data.get("replyTo")
@@ -189,7 +190,7 @@ def _private(db, row, data, route):
             row["epoch"],
             stamp,
             route["id"],
-            route["generation"],
+            generation,
             original,
         ),
     ).fetchall()
@@ -202,7 +203,7 @@ def _private(db, row, data, route):
         if (
             target is not None
             and r["surface"] == route["id"]
-            and r["generation"] == route["generation"]
+            and r["generation"] == generation
             and r["message_id"] == target
             and target < original
         ):
@@ -215,7 +216,7 @@ def _private(db, row, data, route):
                   JOIN conversation_turns t ON t.id=p.turn
                   WHERE p.surface=? AND p.generation=? AND p.message_id=? AND p.message_id<?
                     AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<?""",
-                  (route["id"],route["generation"],target,original,row["subject"],
+                  (route["id"],generation,target,original,row["subject"],
                    row["conversation"],row["epoch"],row["ticket"])).fetchone()
         if pinned:
             selected = pinned["ticket"]

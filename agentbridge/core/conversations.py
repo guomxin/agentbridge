@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from .chat_mirror import public_mirror_text
+from . import conversation_adapter_revisions
 from .endpoint_instances import LEGACY_OPENCLAW, endpoint_instances
 from .workspace_query_delivery import registered
 
@@ -154,7 +155,8 @@ def endpoints(db, subject):
     ownership = endpoint_instances(db, subject)
     routes = {}
     for row in db.execute(
-        """SELECT c.*,h.display_name,h.revision,b.endpoint_id,b.credential_ref,b.session_key
+        """SELECT c.*,h.display_name,h.revision,h.adapter_version,h.all_subjects,
+                  b.endpoint_id,b.credential_ref,b.session_key
             FROM conversation_hosts c JOIN workspace_host_instances h ON h.instance_id=c.instance
             JOIN workspace_accounts a ON a.user_subject=c.subject
             JOIN workspace_host_bindings b ON b.instance_id=c.instance AND b.account_id=a.account_id
@@ -178,6 +180,9 @@ def endpoints(db, subject):
     gateway = _gateway_binding(db, subject, ownership)
     if gateway:
         routes[LEGACY_OPENCLAW] = gateway
+    previous = {
+        scope: conversation_adapter_revisions.previous(db, row) for scope, row in routes.items()
+    }
     result = {}
     for end in db.execute(
         "SELECT * FROM client_endpoints WHERE user_subject=? AND state='active'", (subject,)
@@ -200,31 +205,33 @@ def endpoints(db, subject):
                 continue
         elif eid != row["endpoint_id"]:
             continue
-        gen = digest(
-            subject,
-            row["instance"],
-            row["credential"],
-            row["credential_ref"],
-            row["endpoint_id"],
-            row["session_key"],
-            row["revision"],
-            eid,
-            end["endpoint_key"],
-            end["conversation_ref"],
-            proof,
-        )
+        generations = _generations(row, subject, end, proof, previous[ownership[eid]])
         result[eid] = dict(
             id=eid,
             instanceId=row["instance"],
             hostType=row["host"],
             channel=channel,
             label=row["display_name"] + (" · 网页" if channel == "web" else " · Telegram"),
-            generation=gen,
+            generation=generations[0],
+            generations=generations,
             key=end["endpoint_key"],
             credential=row["credential"],
             routeRef=proof[1] if channel == "telegram" and row["host"] == "openclaw" else None,
         )
     return result
+
+
+def _generations(row, subject, end, proof, previous):
+    # Vary only the audited directory revision. All other fields, including the
+    # current Telegram pairing proof and personal token, must match exactly.
+    return tuple(
+        digest(
+            subject, row["instance"], row["credential"], row["credential_ref"],
+            row["endpoint_id"], row["session_key"], revision, end["endpoint_id"],
+            end["endpoint_key"], end["conversation_ref"], proof,
+        )
+        for revision in (row["revision"], *previous)
+    )
 
 
 def cursor(db, subject, surface="web"):
@@ -260,11 +267,34 @@ def members(db, cid):
     )
 
 
+def _matches(route, generation):
+    if not route or not generation:
+        return False
+    current = route.get("generation")
+    if current == generation:
+        return True
+    proofs = route.get("generations")
+    return bool(proofs and proofs[0] == current and generation in proofs[1:])
+
+
+def turn_generation(db, turn, route):
+    """Keep replies and files in the namespace in which this member joined."""
+    member = db.execute(
+        """SELECT m.generation FROM conversation_turns t JOIN conversation_members m
+           ON t.conversation=m.conversation AND t.endpoint=m.endpoint
+           WHERE t.id=? AND t.endpoint=?""",
+        (turn, route["id"]),
+    ).fetchone()
+    if not member or not _matches(route, member[0]):
+        changed()
+    return member[0]
+
+
 def available(db, cid, routes):
     # Text replies can derive from every previous participant. A stale route fences the whole
     # conversation, including summaries, until the owner clears it or closes it.
     group = members(db, cid)
-    return bool(group) and all(routes.get(eid, {}).get("generation") == gen for eid, gen in group.items())
+    return bool(group) and all(_matches(routes.get(eid), gen) for eid, gen in group.items())
 
 
 def require(db, subject, cid, routes, eid):

@@ -1,14 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": [
-    "21fb78da5270"
-  ],
-  "dataCompatibility": "reviewed-schema-transition",
-  "reason": "Add shared context receipts, versions, extractive summaries, memory, approved skill continuity, evidence and expiring files. Verified additive and idempotent on schema-only copies of all four predecessor databases.",
-  "schemaTransitions": {
-    "agentbridge.db": {
-      "beforeSha256": "0585e4de640964385a8d519829339fbc6ec9511e2831a1684891beadb5506eae",
-      "afterSha256": "920c487876350d8474d2380280d043d738a5747454f73fe8ea36a66c9925cbda"
-    }
-  }
+  "compatibleFrom": "ancestor",
+  "dataCompatibility": "no-migration",
+  "reason": "Default no-migration policy: any live release that is a verified Git ancestor of the candidate is eligible, and the Linux transaction enforces unchanged SQLite schemas under lock."
 }

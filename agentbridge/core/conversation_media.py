@@ -290,7 +290,7 @@ def web_upload(db, turn, route, files):
         "INSERT INTO conversation_media_origins VALUES(?,?,NULL,NULL,?,?,?)",
         (
             turn,
-            route["generation"],
+            conv.turn_generation(db, turn, route),
             row["created"],
             len(files),
             conv.digest(*[f["content_hash"] for f in files]),
@@ -316,7 +316,7 @@ def telegram_receive(db, turn, route, data):
         "INSERT INTO conversation_media_origins VALUES(?,?,?,?,?,?,?)",
         (
             turn,
-            route["generation"],
+            conv.turn_generation(db, turn, route),
             album,
             int(data["requestKey"].rsplit(":", 1)[1]),
             data["receivedAt"],
@@ -340,7 +340,7 @@ def telegram_part(db, row, data, route):
     digest, mime, encoded = (data.get(k) for k in ("sha256", "mimeType", "content"))
     if (
         not origin
-        or origin["generation"] != route["generation"]
+        or origin["generation"] != conv.turn_generation(db, row["id"], route)
         or origin["received"] + TTL <= time.time()
         or any(type(i) is not int for i in (ordinal, number, total, size))
         or not 0 <= ordinal < origin["count"]
