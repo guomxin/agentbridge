@@ -1,5 +1,6 @@
 """Exercise the loopback central server, enrollment, worker launcher and cleanup offline."""
 from argparse import Namespace
+import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
 import json
@@ -7,6 +8,8 @@ import os
 from pathlib import Path
 import socket
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
 import httpx
@@ -133,8 +136,28 @@ def test_mcp_business_tool_is_detected_even_if_denied_before_invoke(runtime):
     assert not list(runtime[0].iterdir())
 
 
+def _worker_probe(binding, marker, meta):
+    """Use the adapter's actual open request so new scope fields cannot go unnoticed."""
+    from nanobot_agentbridge.shared_conversation import shared_turn
+
+    session = AsyncMock()
+    session.call_tool.return_value = SimpleNamespace(isError=False, structuredContent={"mode": "legacy"})
+    result = asyncio.run(shared_turn(
+        session, meta, level="L3", version=1, endpoint=binding["endpoint_key"],
+        key=f"web-{marker}", run=f"run-{marker}", message=release._PROMPT + "AB-" + str(marker) * 32,
+        extras=False, generate=None,
+        media_capability={"version": 1, "model": "openai-codex/gpt-5.6-sol", "images": True, "protocol": "responses"},
+    ))
+    assert result is None
+    session.call_tool.assert_awaited_once()
+    call = session.call_tool.await_args
+    assert call.args[0] == "agentbridge_host_conversation" and call.kwargs == {"meta": meta}
+    return call.args[1]
+
+
 @pytest.mark.parametrize("invalid", [False, True])
-def test_private_conversation_probe_only_matches_original_accepted_echo(runtime, invalid):
+def test_private_conversation_probe_only_matches_original_accepted_echo(runtime, invalid, monkeypatch):
+    monkeypatch.syspath_prepend(str(release.ROOT / "integrations/nanobot-agentbridge"))
     outcome = pytest.raises(RuntimeError, match="business operation") if invalid else nullcontext()
     with outcome, release.workspace(*runtime) as (app, accounts, _):
         root = Path(os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"]).parent
@@ -165,9 +188,8 @@ def test_private_conversation_probe_only_matches_original_accepted_echo(runtime,
                 registration = {**meta, "io.agentbridge/host-profile": profile}
                 registered = call("agentbridge_host_register", {}, binding, registration)
                 assert registered["structuredContent"]["acceptedLevel"] == "L3"
-                data = {"endpointKey": binding["endpoint_key"], "requestKey": f"web-{i}", "runId": f"run-{i}",
-                        "message": release._PROMPT + "AB-" + str(i) * 32, "hasExtras": False, "skillProtocol": 1}
-                request = {"action": "open", "data": data}
+                request = _worker_probe(binding, i, meta)
+                data = request["data"]
                 app.store.accept_chat_request(account_id=account["account_id"], user_subject=account["user_subject"],
                     message=data["message"], idempotency_key=data["requestKey"], attachments=[], tasks=app.service.tasks,
                     attachment_store=app.service.timeline_attachments, media_base_url=app.service.trusted_card_base_url)
@@ -180,8 +202,15 @@ def test_private_conversation_probe_only_matches_original_accepted_echo(runtime,
                 if invalid:
                     for change in ({"endpointKey": "telegram:1:1"}, {"requestKey": "shared:x"}, {"runId": "other"},
                                    {"message": release._PROMPT + "AB-" + "a" * 32}, {"hasExtras": True},
-                                   {"skillProtocol": True}, {"unexpected": 1}):
+                                   {"skillProtocol": True}, {"unexpected": 1}, {"contextProtocol": True},
+                                   {"inputBudget": 88000.0}, {"inputBudget": 87999}, {"mediaCapability": {}}):
                         rejected(dict(request, data={**data, **change}), binding)
+                    for missing in ("inputBudget", "contextProtocol", "mediaCapability"):
+                        rejected(dict(request, data={k: v for k, v in data.items() if k != missing}), binding)
+                    for change in ({"version": True}, {"images": 1}, {"model": "unreviewed"},
+                                   {"protocol": "chat"}, {"content": "not an echo"}):
+                        media = {**data["mediaCapability"], **change}
+                        rejected(dict(request, data={**data, "mediaCapability": media}), binding)
                     rejected(dict(request, action="check"), binding)
                     rejected(request, host["bindings"][1-i])
                     rejected(request, binding, {**meta, "io.agentbridge/conversation-version": True})

@@ -55,6 +55,26 @@ def _archive(root, spec, options):
     return archive
 
 
+def _echo_context(data):
+    """Only the pinned adapter's routing metadata. No page, file or model request."""
+    if not isinstance(data, dict) or set(data) != {
+        "endpointKey", "requestKey", "runId", "message", "hasExtras", "skillProtocol",
+        "inputBudget", "contextProtocol", "mediaCapability",
+    }:
+        return False
+    media = data["mediaCapability"]
+    return (
+        data["hasExtras"] is False
+        and type(data["skillProtocol"]) is int and data["skillProtocol"] == 1
+        and type(data["contextProtocol"]) is int and data["contextProtocol"] == 1
+        and type(data["inputBudget"]) is int and data["inputBudget"] == 88_000
+        and isinstance(media, dict) and set(media) == {"version", "model", "images", "protocol"}
+        and type(media["version"]) is int and media["version"] == 1
+        and media["model"] == "openai-codex/gpt-5.6-sol"
+        and media["images"] is True and media["protocol"] == "responses"
+    )
+
+
 def _echo_probe(store, version, subject, arguments):
     """Match only the L3 worker's private-web routing check for this accepted echo."""
     if (not arguments or set(arguments) != {"action", "data", "ctx"}
@@ -66,10 +86,7 @@ def _echo_probe(store, version, subject, arguments):
     if (meta.get("io.agentbridge/host-context") != {
             "version": "1", "agentHost": "nanobot", "hostInstanceId": INSTANCE, "hostVersion": version}
             or type(protocol) is not int or protocol != 1
-            or not isinstance(data, dict)
-            or set(data) != {"endpointKey", "requestKey", "runId", "message", "hasExtras", "skillProtocol"}
-            or data["hasExtras"] is not False or type(data["skillProtocol"]) is not int
-            or data["skillProtocol"] != 1
+            or not _echo_context(data)
             or not all(isinstance(data[k], str) and data[k] for k in ("endpointKey", "requestKey", "runId", "message"))
             or data["endpointKey"].startswith("telegram:") or data["requestKey"].startswith("shared:")
             or not re.fullmatch(re.escape(_PROMPT) + r"AB-[0-9a-f]{32}", data["message"])):
