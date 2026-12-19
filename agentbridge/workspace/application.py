@@ -1387,7 +1387,8 @@ class WorkspaceApplication:
             own_web = source.get("client_type") in {"web", "webchat"} and source.get("account_id") == account["account_id"]
             public = _public_timeline_entry(entry, source=source,
                 is_origin=own_web or entry.get("source_endpoint_id") == account.get("endpoint_id"))
-            if entry.get("entry_type") == "chat_message" and source.get("agent_host"):
+            if (entry.get("entry_type") == "chat_message" and entry.get("role") == "assistant"
+                    and source.get("agent_host")):
                 public["source"]["hostType"] = source["agent_host"]
             if entry.get("source_endpoint_id") in hosts:
                 public["source"]["host"] = hosts[entry["source_endpoint_id"]]
