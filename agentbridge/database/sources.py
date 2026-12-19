@@ -151,7 +151,45 @@ class Sources:
         record = self.get(sid)
         return self.capabilities(record['active'] or record['draft'])
 
-    def write(self, sid, action, *, revision, actor, reason, config=None, password=None):
+    def _ensure_revisions_table(self, conn):
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS source_revisions ('
+            'source TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, '
+            'reason TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL, '
+            'snapshot TEXT NOT NULL, PRIMARY KEY(source, revision))'
+        )
+
+    def revisions(self, sid, *, limit=30):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        source_id(sid)
+        self.get(sid)
+        bounded = max(1, min(100, int(limit)))
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            self._ensure_revisions_table(c)
+            rows = c.execute(
+                'SELECT revision, actor, reason, action, at, snapshot '
+                'FROM source_revisions WHERE source=? ORDER BY revision DESC LIMIT ?',
+                (sid, bounded),
+            ).fetchall()
+        items = []
+        for rev, actor, reason, action, at, raw_snap in rows:
+            snap = json.loads(raw_snap)
+            pub = self.public(snap)
+            items.append({
+                'revision': rev,
+                'actor': actor,
+                'reason': reason,
+                'action': action,
+                'at': at,
+                'state': pub.get('state'),
+                'draft_revision': pub.get('draft_revision'),
+                'preflight_status': (pub.get('preflight') or {}).get('status'),
+                'config': pub.get('draft') or pub.get('active'),
+            })
+        return items
+
+    def write(self, sid, action, *, revision, actor, reason, config=None, password=None, target_revision=None):
         source_id(sid)
         if type(revision) is not int or revision<0 or not isinstance(reason,str) or not reason.strip():
             raise ValueError('请提供版本与变更原因')
@@ -169,6 +207,31 @@ class Sources:
                 new['credential_updated_at']=datetime.now(timezone.utc).isoformat()
             if not ref: raise ValueError('请安全配置只读数据库密码')
             new.update(draft={**config,'credential_ref':ref},draft_revision=revision+1,preflight={'status':'pending'})
+        elif action=='restore_draft':
+            if not old: raise ValueError('数据源不存在')
+            if type(target_revision) is not int or target_revision<1:
+                raise ValueError('请提供有效的目标历史版本')
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+                self._ensure_revisions_table(c)
+                snap_row=c.execute('SELECT snapshot FROM source_revisions WHERE source=? AND revision=?',(sid,target_revision)).fetchone()
+            if not snap_row:
+                raise ValueError('历史版本不存在')
+            snap=json.loads(snap_row[0])
+            snap_cfg=dict(snap.get('draft') or snap.get('active') or {})
+            snap_ref=snap_cfg.pop('credential_ref',None)
+            restored_cfg=validate(snap_cfg)
+            ref=None
+            if snap_ref:
+                try:
+                    self.secrets.load(snap_ref)
+                    ref=snap_ref
+                except Exception:
+                    ref=None
+            if not ref:
+                ref=(new.get('draft') or {}).get('credential_ref')
+            if not ref:
+                raise ValueError('目标版本凭据不可用，请重新配置密码')
+            new.update(draft={**restored_cfg,'credential_ref':ref},draft_revision=revision+1,preflight={'status':'pending'})
         elif action=='preflight':
             if not old: raise ValueError('请先保存草稿')
             checked_at=datetime.now(timezone.utc).isoformat()
@@ -194,13 +257,17 @@ class Sources:
             new['state']='disabled'
         else: raise ValueError('数据源操作无效')
         new['revision']=revision+1
+        now_iso=datetime.now(timezone.utc).isoformat()
         with sqlite_connection(self.path, row_factory=None) as c:
             c.execute('BEGIN IMMEDIATE')
+            self._ensure_revisions_table(c)
             row=c.execute('SELECT record FROM sources WHERE id=?',(sid,)).fetchone()
             if (json.loads(row[0]) if row else {}).get('revision',0)!=revision: raise SourceConflict('数据源已变化，请刷新后重试')
-            c.execute('INSERT INTO sources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',(sid,json.dumps(new)))
-            c.execute('INSERT INTO source_audit VALUES (?,?,?,?,?,?,?)',(uuid4().hex,sid,actor,reason,action,datetime.now(timezone.utc).isoformat(),new['revision']))
-        if action in ('save', 'enable', 'disable'):
+            serialized=json.dumps(new)
+            c.execute('INSERT INTO sources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',(sid,serialized))
+            c.execute('INSERT INTO source_audit VALUES (?,?,?,?,?,?,?)',(uuid4().hex,sid,actor,reason,action,now_iso,new['revision']))
+            c.execute('INSERT OR REPLACE INTO source_revisions VALUES (?,?,?,?,?,?,?)',(sid,new['revision'],actor,reason,action,now_iso,serialized))
+        if action in ('save', 'enable', 'disable', 'restore_draft'):
             evict_source_connections(self.home, sid)
         return self.public(new)
 

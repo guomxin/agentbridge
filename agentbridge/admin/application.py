@@ -626,15 +626,42 @@ class AdminControlPlane:
     def save_database_source(self, *, actor, request_ip, body):
         from agentbridge.database.sources import Sources
         _require_admin(actor)
-        allowed={'source_id','action','expected_revision','reason','config','password'}
+        allowed={'source_id','action','expected_revision','reason','config','password','target_revision'}
         if set(body)-allowed: raise ValueError('数据源请求字段无效')
         sources=Sources(self.service.home)
         sources.migrate()
         result=sources.write(body.get('source_id'),body.get('action'),revision=body.get('expected_revision'),
-            actor=actor['username'],reason=body.get('reason'),config=body.get('config'),password=body.get('password'))
+            actor=actor['username'],reason=body.get('reason'),config=body.get('config'),
+            password=body.get('password'),target_revision=body.get('target_revision'))
         self.audit.append(actor=actor,action='database.source.'+body['action'],target_type='database_source',
             target_id=body['source_id'],request_ip=request_ip,reason=body['reason'],result='succeeded',after={'revision':result['revision'],'state':result['state'],'preflight':result.get('preflight',{}).get('status')})
         return result
+
+    def database_source_revisions(self, source_id: str, *, limit: int = 30) -> dict:
+        from agentbridge.database.sources import Sources
+        items = Sources(self.service.home).revisions(source_id, limit=limit)
+        return {'source_id': source_id, 'items': items}
+
+    def database_reports_status(self) -> dict:
+        from agentbridge.database.independent import IndependentDatabase
+        from agentbridge.database.reports import Reports
+        return Reports(IndependentDatabase(self.service.home)).stats()
+
+    def cleanup_database_reports(self, *, actor: dict, request_ip: str, reason: str) -> dict:
+        from agentbridge.database.independent import IndependentDatabase
+        from agentbridge.database.reports import Reports
+        _require_admin(actor)
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+            raise ValueError('请填写不超过 1000 字的清理原因')
+        reports = Reports(IndependentDatabase(self.service.home))
+        summary = reports.cleanup()
+        stats = reports.stats()
+        self.audit.append(
+            actor=actor, action='database.reports.cleanup', target_type='database_reports',
+            target_id='all', request_ip=request_ip, reason=reason.strip(), result='succeeded',
+            after={'cleanup': summary, 'stats': stats},
+        )
+        return {'cleanup': summary, 'stats': stats}
 
     def database_grant_config(self, user_subject: str, source_id='taihua_primary') -> dict:
         if not isinstance(user_subject, str) or not any(user['user_subject'] == user_subject for user in self.users()):

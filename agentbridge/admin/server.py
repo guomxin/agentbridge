@@ -234,6 +234,16 @@ def create_admin_http_server(
                     self._json(200, control_plane.user_grant_config(_query_value(query, "user")))
                 elif route.path == "/api/database-sources":
                     self._json(200, control_plane.database_sources())
+                elif route.path == "/api/database-sources/revisions":
+                    self._json(
+                        200,
+                        control_plane.database_source_revisions(
+                            _query_value(query, "source"),
+                            limit=_query_int(query, "limit", 30),
+                        ),
+                    )
+                elif route.path == "/api/database-reports":
+                    self._json(200, control_plane.database_reports_status())
                 elif route.path == "/api/database-audit":
                     self._json(
                         200,
@@ -366,6 +376,13 @@ def create_admin_http_server(
                     return
                 if route.path == "/api/database-sources":
                     self._json(200,control_plane.save_database_source(actor=actor,request_ip=self.client_address[0],body=body))
+                    return
+                if route.path == "/api/database-reports/cleanup":
+                    if set(body) != {'reason'}:
+                        raise ValueError('报告清理请求字段无效')
+                    self._json(200, control_plane.cleanup_database_reports(
+                        actor=actor, request_ip=self.client_address[0],
+                        reason=_required_string(body, 'reason')))
                     return
                 if route.path == "/api/database-grants":
                     if set(body)-{'user_subject','capabilities','expected_revision','reason','source_id'} or not {'user_subject','capabilities','expected_revision','reason'}.issubset(body):

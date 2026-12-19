@@ -281,6 +281,7 @@ async function renderDatabases() {
       { label: admin ? "配置数据源" : "查看数据源", attrs: { "data-source-edit": r.source_id } },
       { label: "账号授权", attrs: { "data-source-grants": r.source_id } },
       { label: "预检与对象", attrs: { "data-source-objects": r.source_id } },
+      { label: "版本历史", attrs: { "data-source-revisions": r.source_id } },
       { label: "运行与审计", attrs: { "data-source-audit": r.source_id } },
       ...(admin ? [
         { label: "只读预检", attrs: { "data-source-action": "preflight", "data-source-id": r.source_id } },
@@ -291,7 +292,80 @@ async function renderDatabases() {
     const grantedCount = r.granted_user_count ?? 0;
     return filterRow(`${c.name} ${r.source_id}`, r.state, `<td><strong>${escapeHtml(c.name)}</strong><div class="muted">${escapeHtml(r.source_id)}</div></td><td>PostgreSQL<div class="muted">${escapeHtml(packLabel)}</div></td><td>${status}<div class="muted">${check} · 版本 ${r.revision}</div>${r.preflight?.code ? `<p class="form-error">${escapeHtml(r.preflight.code)}</p>` : ""}</td><td>${c.allowed_relations.length} 个开放对象<div class="muted">已授权 ${grantedCount} 人</div></td><td class="row-action-cell">${rowMenuButton(`${c.name} ${r.source_id}数据源`, items)}</td>`);
   });
-  content.innerHTML = `<div class="toolbar"><div><strong>独立数据源</strong><p class="muted">先配置与预检，再启用并按账号授权。保存授权无需更换 Token。</p></div>${admin ? '<button class="button primary" data-source-new>接入数据库</button>' : ""}</div>${filteredTable(["数据源","引擎与能力包","状态","开放范围","操作"],rows,"搜索数据源")}`;
+  content.innerHTML = `<div class="toolbar"><div><strong>独立数据源</strong><p class="muted">先配置与预检，再启用并按账号授权。保存授权无需更换 Token。</p></div><div class="toolbar-actions"><button class="button secondary" data-database-reports>报告留存与清理</button>${admin ? '<button class="button primary" data-source-new>接入数据库</button>' : ""}</div></div>${filteredTable(["数据源","引擎与能力包","状态","开放范围","操作"],rows,"搜索数据源")}`;
+}
+
+async function openSourceRevisions(sourceId) {
+  const read = beginModalRead();
+  const [sourcesData, data] = await Promise.all([
+    read("/api/database-sources"),
+    read(`/api/database-sources/revisions?source=${encodeURIComponent(sourceId)}&limit=30`),
+  ]);
+  const current = sourcesData.items.find(x => x.source_id === sourceId);
+  if (!current) throw new Error("数据源已变化，请刷新");
+  const admin = state.account.role === "admin";
+  const rows = (data.items || []).map(item => {
+    const cfg = item.config || {};
+    const summary = `${(cfg.allowed_relations || []).length} 对象 · ${cfg.statement_timeout_ms || 0}ms · 并发 ${cfg.max_concurrency ?? 2}`;
+    const restoreBtn = admin
+      ? `<button type="button" class="button secondary small" data-source-restore="${item.revision}" data-source-id="${escapeHtml(sourceId)}" data-expected-revision="${current.revision}">恢复到草稿</button>`
+      : "--";
+    return `<tr><td>v${item.revision}</td><td>${escapeHtml(item.action)}</td><td>${escapeHtml(item.actor)}</td><td>${fmtTime(item.at)}</td><td>${escapeHtml(item.reason)}</td><td>${escapeHtml(summary)}</td><td>${restoreBtn}</td></tr>`;
+  });
+  openModal({
+    title: `版本历史 · ${sourceId}`,
+    submit: "关闭",
+    body: `<p class="muted">恢复到草稿不会立即改变生效配置；恢复后须重新通过只读预检才可启用。</p>${rows.length ? table(["版本", "操作", "操作人", "时间", "原因", "配置摘要", "操作"], rows) : empty("暂无历史版本快照")}`,
+    action: async () => closeModal(),
+  });
+}
+
+async function restoreSourceDraft(sourceId, targetRevision, expectedRevision) {
+  openModal({
+    title: `恢复到草稿 · ${sourceId} v${targetRevision}`,
+    submit: "确认恢复",
+    body: `<p>仅将历史版本 v${escapeHtml(String(targetRevision))} 的配置写入当前草稿，不影响正在生效的版本；恢复后需重新执行只读预检。</p>${reasonField()}`,
+    action: async form => {
+      await api("/api/database-sources", {
+        method: "POST",
+        body: JSON.stringify({
+          source_id: sourceId,
+          action: "restore_draft",
+          expected_revision: Number(expectedRevision),
+          target_revision: Number(targetRevision),
+          reason: form.get("reason"),
+        }),
+      });
+      closeModal();
+      toast("已恢复到草稿，请重新运行只读预检");
+      await loadView("databases");
+    },
+  });
+}
+
+async function openDatabaseReports() {
+  const read = beginModalRead();
+  const data = await read("/api/database-reports");
+  const admin = state.account.role === "admin";
+  const bySource = Object.entries(data.by_source || {}).map(([sid, counts]) =>
+    `<tr><td>${escapeHtml(sid)}</td><td>${counts.active_ready}</td><td>${counts.expired_or_failed}</td></tr>`
+  );
+  const summary = `有效留存 ${data.active_ready} · 到期未清 ${data.expired_ready} · 运行中 ${data.running} · 失败/已过期 ${data.failed + data.expired} · 文件 ${data.payload_files} 个（${data.payload_bytes} 字节）`;
+  openModal({
+    title: "报告留存与清理",
+    submit: admin ? "清理过期报告" : "关闭",
+    body: `<p class="muted">${escapeHtml(summary)}</p>${bySource.length ? table(["数据源", "有效留存", "待清理/已过期"], bySource) : empty("暂无报告记录")}${admin ? `<p class="muted">仅清理已过期、失败或无有效租约的残留文件，不会删除有效期内报告。</p>${reasonField("清理原因")}` : ""}`,
+    action: async form => {
+      if (!admin) { closeModal(); return; }
+      const result = await api("/api/database-reports/cleanup", {
+        method: "POST",
+        body: JSON.stringify({ reason: form.get("reason") }),
+      });
+      closeModal();
+      toast(`已清理报告 ${result.cleanup.cleaned_reports} 条，孤儿文件 ${result.cleanup.removed_orphans} 个`);
+      await loadView("databases");
+    },
+  });
 }
 
 async function openSourceObjects(sourceId) {
@@ -868,7 +942,10 @@ content.addEventListener("click", async event => {
   else if (target.dataset.sourceAction) await sourceAction(target.dataset.sourceId, target.dataset.sourceAction);
   else if (target.dataset.sourceGrants) await sourceGrantUser(target.dataset.sourceGrants);
   else if (target.dataset.sourceObjects) await openSourceObjects(target.dataset.sourceObjects);
+  else if (target.dataset.sourceRevisions) await openSourceRevisions(target.dataset.sourceRevisions);
+  else if (target.dataset.sourceRestore) await restoreSourceDraft(target.dataset.sourceId, target.dataset.sourceRestore, target.dataset.expectedRevision);
   else if (target.dataset.sourceAudit) await openDatabaseAudit(target.dataset.sourceAudit);
+  else if (target.hasAttribute("data-database-reports")) await openDatabaseReports();
   else if (target.dataset.userGrants) await openUserGrants(target.dataset.userGrants);
   else if (target.dataset.skillUser) await openSkillConfig(target.dataset.skillUser);
   else if (target.hasAttribute("data-skill-global")) await openSkillConfig();

@@ -41,15 +41,68 @@ class Reports:
                 c.execute('CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, owner TEXT, source TEXT, request_key TEXT, fingerprint TEXT, status TEXT, expires TEXT, UNIQUE(owner,source,request_key))')
             mark_schema_initialized(self.path, 'database_reports')
 
+    def stats(self):
+        """Read-only retention counts and disk footprint; never reads report payloads."""
+        now=datetime.now(timezone.utc).isoformat()
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            rows=c.execute('SELECT source, status, expires FROM reports').fetchall()
+        total_rows=len(rows)
+        active_ready=expired_ready=running=failed=expired=0
+        by_source={}
+        for sid, status, expires in rows:
+            entry=by_source.setdefault(sid, {'active_ready':0, 'expired_or_failed':0})
+            if status=='ready':
+                if expires>now:
+                    active_ready+=1
+                    entry['active_ready']+=1
+                else:
+                    expired_ready+=1
+                    entry['expired_or_failed']+=1
+            elif status=='running':
+                running+=1
+            elif status=='failed':
+                failed+=1
+                entry['expired_or_failed']+=1
+            elif status=='expired':
+                expired+=1
+                entry['expired_or_failed']+=1
+        payload_files=0
+        payload_bytes=0
+        if self.payloads.root.exists():
+            for path in self.payloads.root.glob('*'):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    payload_bytes+=path.stat().st_size
+                    payload_files+=1
+                except FileNotFoundError:
+                    pass
+        return {
+            'checked_at': now,
+            'total_rows': total_rows,
+            'active_ready': active_ready,
+            'expired_ready': expired_ready,
+            'running': running,
+            'failed': failed,
+            'expired': expired,
+            'payload_files': payload_files,
+            'payload_bytes': payload_bytes,
+            'by_source': by_source,
+        }
+
     def cleanup(self):
         now=datetime.now(timezone.utc).isoformat()
         with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             candidates=c.execute("SELECT id FROM reports WHERE status IN ('running','failed','expired') OR expires<?",(now,)).fetchall()
         active=False
+        cleaned_reports=0
+        removed_orphans=0
+        skipped_active=0
         for (rid,) in candidates:
             with report_lease(self._lease_path(rid)) as acquired:
                 if not acquired:
                     active=True
+                    skipped_active+=1
                     continue
                 with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
                     c.execute('BEGIN IMMEDIATE')
@@ -61,6 +114,7 @@ class Reports:
                         self.payloads.delete(rid)
                         c.execute('UPDATE reports SET status=? WHERE id=?',
                                   ('expired' if expires<now or status=='expired' else 'failed',rid))
+                        cleaned_reports+=1
         with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             known={self.payloads.path(rid).name for (rid,) in c.execute('SELECT id FROM reports')}
         cutoff=time.time()-3600
@@ -68,9 +122,16 @@ class Reports:
             if path.is_symlink() or not path.is_file(): continue
             orphan=(path.suffix=='.bin' and path.name not in known) or (path.suffix=='.tmp' and not active)
             try:
-                if orphan and path.stat().st_mtime<cutoff: path.unlink(missing_ok=True)
+                if orphan and path.stat().st_mtime<cutoff:
+                    path.unlink(missing_ok=True)
+                    removed_orphans+=1
             except FileNotFoundError:
                 pass  # Another cleanup cycle already removed the orphan.
+        return {
+            'cleaned_reports': cleaned_reports,
+            'removed_orphans': removed_orphans,
+            'skipped_active': skipped_active,
+        }
 
     def _lease_path(self, rid):
         return self.path.parent/'report-leases'/(self.payloads.path(rid).stem+'.lock')
