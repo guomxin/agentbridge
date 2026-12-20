@@ -138,7 +138,9 @@ def completed(db, row, answer):
     ).fetchone()
     if not v:
         return
-    if row["state"] == "running" and row["attempt"] and output.no_draft(answer):
+    if row["state"] == "running" and row["attempt"] and (
+        output.no_draft(answer) or output.lost_identifiers(db, row, v, answer)
+    ):
         output.decline(db, row["id"])
         return
     evidence.bind(db, row, v, _digest(dict(row, answer=answer)))

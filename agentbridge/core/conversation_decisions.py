@@ -240,7 +240,7 @@ def _prepare(db, service, claim, decision):
             decision = {**decision, "newDocument": True}
         # A trusted edit binding is charged and hashed like other system text,
         # without inventing a skill assignment or a new authority dependency.
-        instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""))
+        instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""), claim.message)
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     instructions, permitted, cache, items=items)
         if batch is None and items:
