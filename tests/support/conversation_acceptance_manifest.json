@@ -1,0 +1,954 @@
+{
+  "T01": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_task_choices.expiry_latches_reselection_through_retries_and_allows_explicit_pick"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "T02": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_task_choices.expiry_latches_reselection_through_retries_and_allows_explicit_pick"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "T03": {
+    "priority": "P0",
+    "webTelegram": "甲丁",
+    "original": [
+      "test_workspace_conversations.mjs::typing on B parks the draft on B and cannot quote A or clear a stale version"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask"
+    ],
+    "manual": []
+  },
+  "T04": {
+    "priority": "P0",
+    "webTelegram": "甲",
+    "original": [
+      "conversation_task_choices.independent_latest_and_quoted_detail_must_agree_with_the_requested_row",
+      "conversation_oa_selection.only_explicit_recency_disambiguates_two_lists"
+    ],
+    "supplement": [
+      "conversation_presentation.old_window_alone_cannot_substitute_for_current_view",
+      "conversation_presentation.proven_active_and_history_views_are_independent",
+      "conversation_presentation.locating_one_history_entry_never_attests_the_rest",
+      "test_workspace_conversations.mjs::quoting a single historical record binds both rendered windows without extending the quote"
+    ],
+    "directions": [
+      "originalTask"
+    ],
+    "manual": []
+  },
+  "T05": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_task_choices.cancel_requires_current_one_time_workspace_confirmation",
+      "conversation_lifecycle.oa_cancel_is_terminal_and_does_not_create_authority",
+      "conversation_task_choices.disabled_actions_never_choose_an_older_path",
+      "test_workspace_conversations.mjs::cancel asks Central for a challenge only on the current card, restore is scoped to expired tasks",
+      "test_workspace_conversations.mjs::only server-issued cancellation can be confirmed, declined or abandoned"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": [
+      "isolatedChrome"
+    ]
+  },
+  "T06": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_task_choices.two_tabs_force_a_private_choice_until_owner_resolves_it"
+    ],
+    "supplement": [
+      "conversation_presentation.expiry_before_second_page_cannot_remove_an_unresolved_choice",
+      "conversation_presentation.page_replays_and_aba_change_cannot_authorize_a_queued_action",
+      "conversation_presentation.a_single_expired_unsent_intent_cannot_authorize_the_last_card",
+      "conversation_presentation.whole_delivery_must_precede_inbound_even_after_clock_jump"
+    ],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "T07": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_task_choices.pending_menu_survives_an_intervening_turn",
+      "conversation_task_choices.old_or_unverifiable_choice_cannot_pick_or_act",
+      "conversation_task_choices.empty_menu_does_not_require_a_reselection_before_the_first_card"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask"
+    ],
+    "manual": []
+  },
+  "T08": {
+    "priority": "P1",
+    "webTelegram": "甲",
+    "original": [
+      "conversation_task_choices.original_ordinal_replaces_focus_without_replacing_the_card",
+      "conversation_context.ordinal_return_finds_original_without_creating_or_editing_other_task"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "T09": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_lifecycle.explicit_oa_restore_preserves_the_frozen_target_and_closes_old_cards",
+      "conversation_lifecycle.expiry_is_not_authority_to_change_original_oa_scope",
+      "conversation_lifecycle.saved_private_edits_are_not_replaced_or_sent_to_chat",
+      "conversation_lifecycle.original_authorization_never_replaced_by_lifecycle_commands",
+      "conversation_lifecycle.submit_wins_a_race_with_refresh_and_expired_submitted_card_is_not_restorable"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "C01": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_turns.revocation_hides_transitive_paraphrases_but_not_unrelated_history"
+    ],
+    "supplement": [],
+    "directions": [
+      "logReading",
+      "document"
+    ],
+    "manual": []
+  },
+  "C02": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_turns.revocation_hides_transitive_paraphrases_but_not_unrelated_history"
+    ],
+    "supplement": [
+      "conversation_boundaries.c02_c03_d06_revoke_old_directory_without_hiding_unrelated_draft",
+      "conversation_boundaries.c02_missing_directory_evidence_hides_old_directory",
+      "conversation_boundaries.c02_d06_directory_cannot_swap_content_or_sources"
+    ],
+    "directions": [
+      "logReading",
+      "document"
+    ],
+    "manual": []
+  },
+  "C03": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.web_correction_survives_skill_and_revocation",
+      "conversation_fact_scope.legacy_known_scope_is_rechecked_unknown_is_not_guessed",
+      "conversation_fact_scope.recovered_clause_requires_the_original_whole_turn_permission"
+    ],
+    "supplement": [
+      "conversation_boundaries.c02_c03_d06_revoke_old_directory_without_hiding_unrelated_draft"
+    ],
+    "directions": [
+      "logReading",
+      "document"
+    ],
+    "manual": []
+  },
+  "C04": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_fact_scope.current_only_overrides_history_and_preferences"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.c04_missing_material_cannot_be_taken_from_a_previous_turn",
+      "conversation_log_contract.only_current_rejects_external_evidence_even_with_pinned_skill",
+      "conversation_fact_scope.current_only_overrides_history_and_preferences"
+    ],
+    "directions": [
+      "document",
+      "memory"
+    ],
+    "manual": []
+  },
+  "C05": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_skill_context.quoted_reply_cannot_trigger_an_unrelated_log_read"
+    ],
+    "supplement": [],
+    "directions": [
+      "logReading",
+      "document"
+    ],
+    "manual": []
+  },
+  "C06": {
+    "priority": "P1",
+    "webTelegram": "乙丙",
+    "original": [
+      "conversation_documents.new_draft_and_project_correction_do_not_adopt_a_document",
+      "conversation_followups.log_navigation_and_replace_only_changed_hours",
+      "conversation_quality.observed_turns_and_unknown_denominators",
+      "conversation_intent_isolation.same_history_only_changes_the_named_object",
+      "conversation_intent_isolation.an_intervening_notice_cannot_redirect_a_log_edit"
+    ],
+    "supplement": [
+      "conversation_boundaries.c06_incompatible_business_never_generates",
+      "conversation_boundaries.c06_typed_target_and_negation",
+      "conversation_boundaries.c06_clause_does_not_drop_explicit_object",
+      "conversation_boundaries.c06_negative_scope_across_clauses",
+      "conversation_task_choices.telegram_selector_prepares_only_displayed_web_items"
+    ],
+    "directions": [
+      "workLog",
+      "document",
+      "memory",
+      "originalTask"
+    ],
+    "manual": []
+  },
+  "D01": {
+    "priority": "P1",
+    "webTelegram": "丙",
+    "original": [
+      "conversation_documents.new_draft_and_project_correction_do_not_adopt_a_document"
+    ],
+    "supplement": [],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "D02": {
+    "priority": "P1",
+    "webTelegram": "丙",
+    "original": [
+      "conversation_skill_context.writing_reuses_only_the_requested_reply_and_style",
+      "conversation_documents.new_draft_and_project_correction_do_not_adopt_a_document"
+    ],
+    "supplement": [],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "D03": {
+    "priority": "P1",
+    "webTelegram": "丙",
+    "original": [
+      "conversation_documents.named_drafts_match_exactly_and_collision_requires_selection",
+      "conversation_documents.legacy_display_code_collision_cannot_change_another_owner"
+    ],
+    "supplement": [],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "D04": {
+    "priority": "P0",
+    "webTelegram": "丙",
+    "original": [
+      "conversation_documents.version_must_have_been_presented_at_admission",
+      "conversation_documents.two_queued_root_edits_and_stale_restore",
+      "conversation_documents.never_quote_a_revoked_version_or_reuse_a_cleared_reference",
+      "conversation_documents.concurrent_rewrites_keep_both_versions_until_explicit_selection"
+    ],
+    "supplement": [
+      "conversation_presentation.whole_delivery_must_precede_inbound_even_after_clock_jump",
+      "conversation_presentation.missing_or_damaged_fragments_are_not_complete_proof",
+      "conversation_presentation.late_and_same_second_receipts_do_not_extend_a_cross_surface_snapshot",
+      "conversation_boundaries.d04_web_origin_without_delivery_and_q07_supplemental_view",
+      "conversation_boundaries.d04_explicit_read_receipt_points_back_to_its_version"
+    ],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "D05": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_documents.long_version_chain_pages_remain_stable_and_broken_parent_fails"
+    ],
+    "supplement": [
+      "conversation_boundaries.d05_invalid_chain_not_reclassified_as_ordinary",
+      "conversation_boundaries.d05_missing_record_does_not_erase_document_identity"
+    ],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "D06": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [
+      "conversation_documents.never_quote_a_revoked_version_or_reuse_a_cleared_reference",
+      "conversation_documents.long_version_chain_pages_remain_stable_and_broken_parent_fails",
+      "conversation_documents.revoked_title_disappears_from_list_and_selection"
+    ],
+    "supplement": [
+      "conversation_boundaries.c02_c03_d06_revoke_old_directory_without_hiding_unrelated_draft",
+      "conversation_boundaries.c02_missing_directory_evidence_hides_old_directory",
+      "conversation_boundaries.c02_d06_directory_cannot_swap_content_or_sources"
+    ],
+    "directions": [
+      "document"
+    ],
+    "manual": []
+  },
+  "F01": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_fact_scope.web_correction_survives_skill_and_revocation",
+      "conversation_fact_scope.mixed_correction_window"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F02": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_fact_scope.mixed_correction_window",
+      "conversation_compaction.current_correction_before_a_question_only_masks_the_declared_field",
+      "conversation_fact_scope.prohibition_cannot_erase_an_independent_correction"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.f02_local_qualifiers",
+      "conversation_fact_semantics.f02_attribution_is_preserved_across_clause_boundaries",
+      "conversation_fact_semantics.f02_scoped_attribution_preserves_unrelated_assertion"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F03": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.no_change_when_not_asserted",
+      "conversation_fact_scope.bare_cancellation_requires_a_unique_project",
+      "conversation_fact_scope.bare_withdrawal_and_pending_apply_to_one_project_only",
+      "conversation_fact_scope.clashing_same_turn_assertions_require_confirmation",
+      "conversation_fact_scope.v2_pending_rebuild_stays_closed_until_complete_and_never_revives_old_value",
+      "conversation_fact_scope.open_recall_cannot_restore_obsolete_whole_sentences"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.f03_negations_do_not_void_a_value",
+      "conversation_fact_semantics.f03_old_value_inside_replacement_is_not_current",
+      "conversation_fact_semantics.f03_cancellation_compares_canonical_active_value",
+      "conversation_fact_semantics.f03_negation_applies_through_modal_chain"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F04": {
+    "priority": "P1",
+    "webTelegram": "乙丙",
+    "original": [
+      "conversation_fact_scope.exact_field_does_not_depend_on_excerpt_count",
+      "conversation_compaction.project_comparison_and_followup_without_question_mark_do_not_replace_facts",
+      "conversation_fact_scope.prohibition_cannot_erase_an_independent_correction",
+      "conversation_fact_scope.field_timeline_never_adds_another_named_project"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.f04_distinct_parallel_clauses",
+      "conversation_fact_semantics.f04_parallel_predicate_ellipsis_is_local",
+      "conversation_fact_semantics.retroactive_scope_and_parallel_value_guards"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F05": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.exact_field_does_not_depend_on_excerpt_count"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F06": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.long_facts_are_never_clipped",
+      "conversation_compaction.input_limit_is_final_and_never_cuts_the_current_prompt"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F07": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_fact_scope.deleted_memory_does_not_hide_independent_statement_or_revive_prior",
+      "conversation_memory.per_turn_skip_filters_summaries_recent_documents_and_quotes",
+      "conversation_fact_scope.rejected_sources_do_not_consume_the_history_window"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.f07_m03_restatement_is_never_an_independent_agreement",
+      "conversation_fact_semantics.v3_tampering_cannot_revive_an_earlier_value",
+      "conversation_fact_semantics.f07_derived_answer_revalidates_standalone_span_and_predecessor",
+      "conversation_fact_semantics.f07_migration_catches_up_change_in_order_after_restart"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F08": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.old_fact_beyond_general_scan_and_truncated_history"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "F09": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.exact_field_does_not_depend_on_excerpt_count",
+      "conversation_fact_scope.old_fact_beyond_general_scan_and_truncated_history",
+      "conversation_fact_scope.timeline_does_not_disclose_a_withdrawn_source_as_a_boundary",
+      "conversation_fact_scope.timeline_exposes_only_visible_endpoints_and_rechecks_the_missing_segment",
+      "conversation_fact_scope.long_clauses_leave_room_for_readable_timeline_segments"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M01": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.old_project_never_interpreted_as_new_owner",
+      "conversation_fact_scope.rebind_between_receive_and_open_never_retargets"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.m01_m02_name_precedes_verb",
+      "conversation_fact_semantics.disambiguate_instruction_modifiers_before_project_names"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M02": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_fact_scope.old_project_never_interpreted_as_new_owner",
+      "conversation_fact_scope.rejoining_same_id_under_a_new_label_preserves_current_value_and_saved_default",
+      "conversation_fact_scope.identically_named_projects_of_two_people_share_neither_defaults_nor_corrections"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.m01_m02_name_precedes_verb",
+      "conversation_fact_semantics.m02_unbound_homonym_requires_an_explicit_project"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M03": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_memory.memory_skip_is_one_turn_for_queries_history_and_projection",
+      "conversation_memory.per_turn_skip_filters_summaries_recent_documents_and_quotes"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.f07_m03_restatement_is_never_an_independent_agreement",
+      "conversation_fact_semantics.m03_legacy_derivative_has_no_independent_grant"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M04": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_memory.atomic_revision_replay_expiry_and_read_write_separation",
+      "conversation_fact_scope.deleted_memory_does_not_hide_independent_statement_or_revive_prior",
+      "conversation_memory.offline_restore_requires_independent_current_epochs",
+      "conversation_memory.revoke_before_retry_or_delivery_never_replays"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.m04_actual_fields_only"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M05": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_compaction.corrections_override_only_the_matching_project_defaults_without_changing_memory",
+      "conversation_memory.project_setting_query_never_uses_unconfirmed_or_unlinked_item"
+    ],
+    "supplement": [
+      "conversation_fact_semantics.m05_stored_and_active_stay_distinct",
+      "conversation_fact_semantics.m05_explicit_comparison_retains_both_authorized_sources"
+    ],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M06": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [
+      "conversation_memory.expired_proposal_requires_a_new_confirm_and_source",
+      "test_workspace_memory.mjs::expired suggestions offer a fresh proposal or deletion and cannot be edited"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "M07": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [
+      "conversation_memory.all_closed_preferences_reject_uncontrolled_values",
+      "conversation_memory.scope_priority_controlled_vocabulary_and_audience"
+    ],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": []
+  },
+  "L01": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_log_followups.refresh_and_rewrite_do_not_leak_previous_material",
+      "conversation_skills.named_skill_overrides_preference_and_day_uses_admission_clock",
+      "conversation_log_followups.week_recheck_preserves_both_endpoints_across_midnight_and_rewrite"
+    ],
+    "supplement": [
+      "conversation_log_contract.partial_selector_cannot_expand_to_an_entire_day_or_join_ids",
+      "conversation_log_contract.switch_preserves_delimiters_and_timezone"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L02": {
+    "priority": "P0",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_log_followups.comment_followup_has_separate_read_and_evidence",
+      "conversation_log_followups.direct_comment_authorization_and_empty_evidence",
+      "conversation_quality.empty_comment_rejection_keeps_only_the_read_count"
+    ],
+    "supplement": [
+      "conversation_log_contract.new_sibling_log_cannot_supply_its_comments",
+      "conversation_log_contract.pinned_parent_rechecked_across_pages_fragments_rewrites_and_requeries",
+      "conversation_log_contract.bad_parent_or_lost_authority_never_reaches_the_model",
+      "conversation_log_contract.comments_may_point_to_one_or_multiple_parents_and_honor_date_basis"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L03": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "database_comment_evidence.verified_comment_fragments_preserve_tail_whitespace_and_viewer_link",
+      "database_comment_evidence.comment_cursor_rejected_before_contacting_different_scope",
+      "database_comment_evidence.command_verifies_both_comments_independently_without_leaking_text",
+      "database_comment_evidence.content_guard_covers_the_comment_not_the_associated_log"
+    ],
+    "supplement": [],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L04": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_log_followups.switch_and_clarification_require_unambiguous_parameters",
+      "conversation_skills.multiple_sources_are_disambiguated_and_scope_cannot_be_overridden",
+      "conversation_log_followups.filters_require_complete_recognition_before_read_or_load",
+      "conversation_log_followups.comment_basis_switch_and_refresh_keep_the_explicit_filter",
+      "conversation_log_followups.switch_one_selector_keeps_the_other_and_rejects_ambiguous_ranges",
+      "conversation_log_followups.previous_inconsistent_selector_or_window_cannot_trigger_another_read"
+    ],
+    "supplement": [
+      "conversation_log_contract.partial_selector_cannot_expand_to_an_entire_day_or_join_ids",
+      "conversation_log_contract.switch_preserves_delimiters_and_timezone",
+      "conversation_log_contract.scoped_hint_respects_numeric_boundaries_before_date_and_format_parsing"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L05": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_log_followups.round_receipt_covers_fragments_and_rejects_missing_tail",
+      "conversation_log_followups.direct_comment_authorization_and_empty_evidence",
+      "conversation_skills.round_stops_on_page_failure_or_excessive_fetches",
+      "conversation_skills.continuation_pages_cannot_replay_a_duplicate"
+    ],
+    "supplement": [
+      "conversation_log_contract.any_truncated_or_altered_tail_stops_the_whole_read",
+      "conversation_log_contract.physical_call_cap_preserves_all_sixteen_verified_rows"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L06": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [
+      "conversation_log_followups.refresh_and_rewrite_do_not_leak_previous_material",
+      "conversation_log_followups.comment_followup_has_separate_read_and_evidence",
+      "conversation_log_followups.week_recheck_preserves_both_endpoints_across_midnight_and_rewrite",
+      "conversation_log_followups.explicit_private_selector_and_natural_query_shapes_remain_usable",
+      "conversation_log_followups.comment_basis_switch_and_refresh_keep_the_explicit_filter"
+    ],
+    "supplement": [
+      "conversation_log_contract.unavailable_or_conflicting_reads_do_not_reuse_quoted_summary",
+      "conversation_log_contract.switch_back_from_comments_does_not_inherit_comment_mode",
+      "conversation_log_contract.followup_requires_the_original_sealed_receipt",
+      "conversation_log_contract.cutoff_applies_to_initial_read_and_original_rewrite",
+      "conversation_log_contract.legacy_proof_hidden_without_retargeting_and_clear_discards_new_locators",
+      "conversation_log_contract.scoped_first_read_followed_by_trailing_no_read_and_ack_only",
+      "conversation_log_contract.disabled_helper_cannot_use_explicit_old_summary_for_new_comments"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "L07": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_skills.continuation_pages_cannot_replay_a_duplicate",
+      "conversation_skills.log_fragments_pin_the_original_revision",
+      "conversation_skills.round_stops_on_page_failure_or_excessive_fetches",
+      "conversation_log_followups.evidence_exposes_only_the_receipt_window_without_snapshot_claims"
+    ],
+    "supplement": [
+      "conversation_log_contract.any_truncated_or_altered_tail_stops_the_whole_read",
+      "conversation_log_contract.every_fragment_contributes_to_the_exact_body",
+      "conversation_log_contract.physical_call_cap_preserves_all_sixteen_verified_rows",
+      "database_comment_evidence.lossless_form_round_trips_every_codepoint",
+      "database_comment_evidence.lossless_continuations_reject_changed_parent_scope_or_parent_revision"
+    ],
+    "directions": [
+      "logReading"
+    ],
+    "manual": []
+  },
+  "A01": {
+    "priority": "P0",
+    "webTelegram": "丁",
+    "original": [
+      "conversation_media_quality.ocr_keeps_original_minimum_through_exact_decision",
+      "conversation_media_quality.missing_mismatched_and_invalid_raw_scores_are_refused",
+      "conversation_media_quality.full_page_gates_apply_before_filtering_even_at_high_confidence"
+    ],
+    "supplement": [
+      "conversation_media_quality.labeled_ambiguous_number_never_becomes_an_exact_hit",
+      "conversation_media_quality.labeled_true_digits_are_usable"
+    ],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "A02": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_media.repeat_reorder_missing_fragment_album_and_old_generation"
+    ],
+    "supplement": [],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "A03": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "conversation_media.same_album_identifier_on_other_bot_never_joins_original_group",
+      "conversation_media.repeat_reorder_missing_fragment_album_and_old_generation"
+    ],
+    "supplement": [],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "A04": {
+    "priority": "P1",
+    "webTelegram": "丁",
+    "original": [
+      "conversation_media.same_named_same_page_late_reply_is_bound_to_original_version",
+      "conversation_media.source_changes_invalidate_history_and_never_select_a_same_named_replacement",
+      "conversation_media.same_name_exact_page_and_no_ambient_model_or_skill_context"
+    ],
+    "supplement": [],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "A05": {
+    "priority": "P1",
+    "webTelegram": "丁",
+    "original": [
+      "conversation_media_quality.clear_numeric_scans_match_every_character",
+      "conversation_media_quality.low_resolution_skew_and_confusable_glyphs_require_manual_review",
+      "conversation_media_quality.text_table_never_moves_or_merges_cells_between_rows",
+      "conversation_media_quality.duplicate_labels_show_both_literal_rows_and_request_review"
+    ],
+    "supplement": [
+      "conversation_media_quality.labeled_ambiguous_number_never_becomes_an_exact_hit",
+      "conversation_media_quality.labeled_true_digits_are_usable"
+    ],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "A06": {
+    "priority": "P2",
+    "webTelegram": "丁",
+    "original": [
+      "conversation_media_quality.pdf_illustration_fields_are_not_in_text_and_only_confirmed_page_is_sent",
+      "conversation_media.consent_is_scoped_and_cannot_cross_change_or_revocation",
+      "conversation_media.single_consent_pins_an_actual_input_and_no_retry_or_memory"
+    ],
+    "supplement": [],
+    "directions": [
+      "attachment"
+    ],
+    "manual": []
+  },
+  "Q01": {
+    "priority": "P1",
+    "webTelegram": "甲乙丙丁",
+    "original": [
+      "conversation_matrix_coverage.offline_report_reads_all_inputs_with_independent_totals_and_no_raw_log_data",
+      "conversation_matrix_coverage.missing_or_duplicate_direction_is_not_a_pass"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog",
+      "document",
+      "memory",
+      "logReading",
+      "attachment"
+    ],
+    "manual": []
+  },
+  "Q02": {
+    "priority": "P0",
+    "webTelegram": "甲丁",
+    "original": [
+      "conversation_context.pending_b_cannot_steal_a_at_queue_head",
+      "conversation_task_choices.independent_latest_and_quoted_detail_must_agree_with_the_requested_row"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog"
+    ],
+    "manual": []
+  },
+  "Q03": {
+    "priority": "P1",
+    "webTelegram": "乙",
+    "original": [],
+    "supplement": [],
+    "directions": [
+      "memory"
+    ],
+    "manual": [
+      "modelAnswers"
+    ]
+  },
+  "Q04": {
+    "priority": "P1",
+    "webTelegram": "甲乙丙丁",
+    "original": [
+      "conversation_acceptance_manifest.continuity_rejects_swapped_turns_or_wrong_fact_ancestry"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog",
+      "document",
+      "memory",
+      "logReading",
+      "attachment"
+    ],
+    "manual": [
+      "upgradeAndRestore"
+    ]
+  },
+  "Q05": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [
+      "host_release_echo.nanobot_observation_stages_with_two_isolated_accounts"
+    ],
+    "supplement": [],
+    "directions": [],
+    "manual": [
+      "nanobotObservations"
+    ]
+  },
+  "Q06": {
+    "priority": "P0",
+    "webTelegram": "",
+    "original": [
+      "conversation_media_quality.media_acceptance_rejects_swapped_images_wrong_origin_and_blanket_denial",
+      "conversation_matrix_coverage.deny_all_or_cross_linked_evidence_cannot_satisfy_positive_and_negative_cases",
+      "conversation_matrix_coverage.incorrect_correction_or_branch_cannot_pass_with_complete_direction_log",
+      "conversation_quality.one_run_reconciles_targets_materials_read_counts_and_unknowns",
+      "conversation_acceptance_manifest.fail_closed_on_wrong_scope_or_missing_parameter"
+    ],
+    "supplement": [],
+    "directions": [
+      "originalTask",
+      "workLog",
+      "document",
+      "memory",
+      "logReading",
+      "attachment"
+    ],
+    "manual": []
+  },
+  "Q07": {
+    "priority": "P1",
+    "webTelegram": "甲乙丙丁",
+    "original": [
+      "conversation_quality.observed_turns_and_unknown_denominators",
+      "conversation_quality.one_run_reconciles_targets_materials_read_counts_and_unknowns",
+      "conversation_quality.static_replies_distinguish_choice_reselection_and_refusal",
+      "conversation_quality.empty_comment_rejection_keeps_only_the_read_count",
+      "conversation_oa_selection.quality_distinguishes_linked_refusal_exit_and_reselection"
+    ],
+    "supplement": [
+      "conversation_presentation.whole_delivery_must_precede_inbound_even_after_clock_jump",
+      "conversation_presentation.missing_or_damaged_fragments_are_not_complete_proof",
+      "conversation_presentation.all_three_presentation_profiles_obey_their_advertised_limits",
+      "conversation_boundaries.q07_origin_delivery_not_replaced_by_web_view",
+      "conversation_acceptance_manifest.production_receipts_require_real_private_routes_and_restoration",
+      "conversation_presentation.q07_intake_snapshot_does_not_leak_a_future_attempt_or_answer",
+      "conversation_presentation.q07_original_evidence_survives_pairing_change_without_granting_access"
+    ],
+    "directions": [
+      "originalTask",
+      "workLog",
+      "document",
+      "memory",
+      "logReading",
+      "attachment"
+    ],
+    "manual": []
+  },
+  "Q08": {
+    "priority": "P2",
+    "webTelegram": "",
+    "original": [],
+    "supplement": [],
+    "directions": [],
+    "manual": [
+      "reportNavigation"
+    ]
+  },
+  "Q09": {
+    "priority": "P1",
+    "webTelegram": "",
+    "original": [],
+    "supplement": [
+      "conversation_acceptance_manifest.performance_rejects_wrong_predecessor_or_edited_measurements"
+    ],
+    "directions": [],
+    "manual": []
+  }
+}

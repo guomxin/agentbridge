@@ -19,10 +19,22 @@ _NO_FETCH = re.compile(r"(?:不要|不必|不准|禁止|无需|不用|别|勿|�
                        r"|仅(?:解释|举例|讨论)|假如|假设|示例|(?:原样|照抄|翻译|转述|复述|复制)(?:这|下|以|引|如)")
 _RANGE = re.compile(r"昨天|前天|今天|本周|这周|上周|最近|过去|至今|起至|截[至止]|以来|所有人|多人|其他人|全体|全员|部门|同事"
                     r"|(?:日|[0-9])(?:起|至|到|到现在|之前|之后|以前|以后)|(?:至|到|和|及|、)[0-9]+(?:月|日)")
+LOG_FORMAT = r"(?:用|分成|写成|列成|整理成|总结成|概括成|归纳为|分为|列为|总结为)[1-9一二三四五六七八九十](?:个)?(?:点|条|句话|句|段)"
+_CLOCK = re.compile(r"[0-9零一二两三四五六七八九十]{1,3}(?:点|时|:[0-9]{2})")
 
 
 def _normalize(text):
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    # Preserve token boundaries before parsing owners, projects and dates.
+    # NFKC folds fullwidth digits, but spaces must never join separate IDs.
+    normalized = unicodedata.normalize("NFKC", text)
+    return re.sub(r"(?P<between>(?<=[0-9])\s+(?=[0-9]))|\s+",
+                  lambda m: " " if m["between"] else "", normalized)
+
+
+def broken_selector(text):
+    # A complete calendar date can legitimately follow an owner ID.
+    unconsumed = _DAY.sub(" ", text)
+    return bool(re.search(r"[0-9] +[0-9]", unconsumed) or _CLOCK.search(re.sub(LOG_FORMAT, " ", unconsumed)))
 
 
 def _purpose(text):
@@ -67,12 +79,12 @@ def _week_scope(text, source_id, source_name, today):
 
 
 def _scope(text, source_id):
-    if not source_id or _RANGE.search(text):
+    if not source_id or _RANGE.search(text) or broken_selector(text):
         return
     if re.search(r"说明|举例|解释|改写|替换|转发|转述|请勿|不是真的|授权|权限|不使用|翻译|如何|怎么查", text):
         return
     owners, days = _OWNER.findall(text), _DAY.findall(text)
-    if len(owners) != 1 or len(days) != 1 or not 0 < int(owners[0]) < 2**63:
+    if len(owners) != 1 or len(days) != 1 or owners[0].startswith("0") or not 0 < int(owners[0]) < 2**63:
         return
     if re.search(r"(?:人员编号|员工编号|用户编号|用户ID)[:=]?[0-9]+(?:、|,|和|或|及|/|到|至)[0-9]", text):
         return

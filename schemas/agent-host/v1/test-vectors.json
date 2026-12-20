@@ -1,5 +1,14 @@
 {
   "schemaVersion": "agentbridge.host-test-vectors.v1",
+  "sharedPresentation": [
+    {"host": "openclaw", "utf16": 3500, "parts": 1, "bodyReceipt": true},
+    {"host": "openclaw", "utf16": 3501, "parts": 1, "bodyReceipt": false},
+    {"host": "nanobot", "utf16": 4096, "parts": 1, "bodyReceipt": true},
+    {"host": "nanobot", "utf16": 4097, "parts": 1, "bodyReceipt": false},
+    {"host": "nanobot", "utf16": 4097, "parts": 2, "bodyReceipt": true},
+    {"host": "pi", "utf16": 4097, "parts": 2, "bodyReceipt": true},
+    {"host": "pi", "utf16": 4097, "parts": 1, "bodyReceipt": false}
+  ],
   "profiles": [
     {
       "name": "reference-host-l3",

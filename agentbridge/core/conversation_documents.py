@@ -8,6 +8,9 @@ import re
 import unicodedata
 
 from .conversation_quality import direct
+from .conversation_intent import CHANGE, VERSION
+from .conversation_controls import enabled
+from . import conversation_document_evidence as evidence
 from . import conversation_context as intake
 from . import conversation_document_scope as scope
 from . import conversation_compaction as compaction
@@ -15,12 +18,6 @@ from . import conversation_memory as memory
 from . import conversations as conv
 
 _CREATE = re.compile(r"(?:起草|拟一份|拟写|草拟|(?:另|新)?写一[份封篇段]|另写|生成一份|写个)(?!审批意见)")
-_CHANGE = re.compile(
-    r"(?:改写|修改|改得|改成|改为|精简|缩短|缩成|扩写|润色|重写|改短|再短|正式些|补上|补充|加上|删掉|去掉|撤回这次修改)"
-)
-_VERSION = re.compile(
-    r"(?:(?:文稿|稿件) *([0-9a-fA-F]{8}) *)?(?:第 *([1-9][0-9]{0,5}) *版|[vV]([1-9][0-9]{0,5})\b)"
-)
 _ROOT = re.compile(r"(?<!起草)(?<!写)(?<!一份)初稿|(?:最初|初始|原始|第一)(?:的)?(?:版本|版|稿)")
 _LAST = re.compile(r"(?:上一|上个|上一个|刚才那一|当前|最新)(?:份|个)?(?:版本|版|稿|文稿)")
 _SAVE = re.compile(
@@ -74,6 +71,15 @@ def _text(db, service, row, ticket):
         or not permitted(db, service, turn, memory.scope(row))
     ):
         return None
+    read = db.execute("SELECT source FROM conversation_references WHERE turn=? AND kind='read'",
+                      (turn["id"],)).fetchone()
+    if read:
+        original = db.execute("SELECT * FROM conversation_turns WHERE id=?", (read[0],)).fetchone()
+        if (not original or original["answer"] != turn["answer"] or not describe(db, original)
+                or not scope.delivered(db, row, original)
+                or not permitted(db, service, original, memory.scope(row))):
+            return None
+        return original
     if (
         not describe(db, turn)
         and db.execute(
@@ -131,6 +137,7 @@ def completed(db, row, answer):
     ).fetchone()
     if not v:
         return
+    evidence.bind(db, row, v, _digest(dict(row, answer=answer)))
     state = "current"
     if v["parent"]:
         changed = db.execute(
@@ -165,6 +172,9 @@ def plan(db, service, claim):
     if not ctx:
         return None, None
     text = unicodedata.normalize("NFKC", claim.message).strip().removesuffix("。")
+    routing = getattr(claim, "intent", None)
+    if routing and routing.forbid_edit:
+        return None, None
     selected = ctx["selected"]
     if selected:
         quoted = intake.source(db, row, selected)
@@ -177,7 +187,12 @@ def plan(db, service, claim):
     quote = _text(db, service, row, selected) if selected else None
     if selected and not quote:
         return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
-    create, edit = bool(_CREATE.search(text)), bool(_CHANGE.search(text))
+    if selected:
+        selected = quote["ticket"]
+    create, edit = bool(_CREATE.search(text)), bool(CHANGE.search(text))
+    if (create or edit or scope.RENAME.fullmatch(text) or _SAVE.fullmatch(text)
+            or text.startswith(("切回文稿", "恢复上一版"))) and not enabled("document-edit"):
+        return direct("文稿编辑已暂停。", "decline", "document_paused"), None
     only = compaction.only_current(text)
     if only and selected:
         return direct("本轮限定只用当前文字，请取消引用或明确改用所选原文。", "clarify", "reference_conflict", purpose="document"), None
@@ -212,7 +227,7 @@ def plan(db, service, claim):
     first = bool(_ROOT.search(text))
     last = bool(_LAST.search(text))
     named = (
-        _VERSION.search(text) if "文稿" in text or "稿件" in text or "第" in text and "版" in text else None
+        VERSION.search(text) if "文稿" in text or "稿件" in text or "第" in text and "版" in text else None
     )
     show, save = _LIST.fullmatch(text), _SAVE.fullmatch(text)
     if not (
@@ -260,34 +275,28 @@ def plan(db, service, claim):
         return None, quote
     versions = _versions(db, service, row, doc=named[1].upper() if named and named[1] else None)
     if show or more:
-        listed = [v for v in versions if (v["channel"] == "web" or scope.delivered(db, row, v))]
-        return scope.page(db, row, listed, more), None
+        listed = [v for v in versions if scope.delivered(db, row, v)]
+        return scope.page(db, service, row, listed, more), None
     visible = scope.seen(row)
     # A generic "再简短些" after a non-document must remain ordinary chat.
-    prior = intake.previous_ticket(row)
+    prior = selected or intake.previous_ticket(row)
     base = next((v for v in versions if v["ticket"] == prior), None)
     if not base and prior:
         pointer = db.execute(
             """SELECT r.source FROM conversation_references r JOIN conversation_turns t ON t.id=r.turn
-                               WHERE t.ticket=? AND r.kind='select' AND t.state='answered'""",
+                               WHERE t.ticket=? AND r.kind IN ('select','read') AND t.state='answered'""",
             (prior,),
         ).fetchone()
         if pointer:
             base = next((v for v in versions if v["id"] == pointer[0]), None)
-    if (
-        edit
-        and not (selected or title or named or first or last)
-        and (kind := re.search(r"(?:这份|这篇|这封|该|刚才的)(通知|邮件|报告|文稿|备忘)", text))
-    ):
-        candidates = []
-        for head in versions:
-            if head["version_state"] != "current" or head["ticket"] not in visible:
-                continue
-            root = scope.root(db, row, head["document"])
-            if root and (
-                kind[1] == "文稿" or any(v["id"] == root["turn"] and kind[1] in v["prompt"] for v in versions)
-            ):
-                candidates.append(head)
+    kind = routing and routing.document_kind
+    if edit and kind and not (title or named):
+        candidates = [
+            head for head in versions
+            if head["ticket"] in visible and (head["ticket"] == selected if selected else head["version_state"] == "current")
+            and (key := scope.root(db, row, head["document"]))
+            and (kind in ("文稿", "稿件") or key["kind"] == kind)
+        ]
         if len(candidates) != 1:
             return direct("请查看文稿版本，按唯一文稿编号和版本选择。", "clarify", "document_choice", purpose="document"), None
         base = candidates[0]
@@ -299,6 +308,7 @@ def plan(db, service, claim):
             and v["version_state"] == "current"
             and (key := scope.root(db, row, v["document"]))
             and key["title"] == title[1]
+            and _usable_title(db, service, row, key)
         ]
         if len(matches) != 1 or (selected and selected != matches[0]["ticket"]) or named:
             return direct("请查看文稿版本，按唯一文稿编号和版本选择。", "clarify", "document_choice", purpose="document"), None
@@ -310,6 +320,7 @@ def plan(db, service, claim):
         if not rename[1].strip() or re.search("密码|口令|密钥|验证码|令牌", rename[1]):
             return direct("请使用不含敏感信息的简短名称。", "decline", "document_label", purpose="document"), None
         scope.bump(db, key["turn"], rename[1].strip())
+        evidence.naming(db, row, key["turn"])
         _point(db, row, base, "select")
         return direct("已命名文稿 " + base["document"] + "。", "continue", "document_named", purpose="document"), base
     if named:
@@ -339,8 +350,15 @@ def plan(db, service, claim):
                 _reserve(db, row["id"])
         return None, quote
     key = scope.root(db, row, base["document"])
-    if not key:
+    if not key or not scope.delivered(db, row, base):
         return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
+    if kind and kind not in ("文稿", "稿件") and key["kind"] != kind:
+        return direct("请核对文稿类型与引用的版本。", "clarify", "document_choice"), None
+    if named and text.startswith(("查看文稿", "请查看文稿")) and text[named.end():] in ("", "正文"):
+        if len(base["answer"]) > 12000:
+            return direct("请在网页打开原文核对。", "decline", "document_budget"), None
+        _point(db, row, base, "read")
+        return direct(base["answer"], "continue", "document_read", purpose="document"), base
     if first:
         base = next((v for v in versions if v["id"] == key["turn"]), None)
         if not base or not scope.delivered(db, row, base):
@@ -349,7 +367,7 @@ def plan(db, service, claim):
     restore = text in ("撤回这次修改", "恢复上一版")
     if restore:
         original = next((v for v in versions if v["id"] == base["parent"]), None)
-        if not original or base["version_state"] != "current" or expected != base["id"]:
+        if not original or not scope.delivered(db, row, original) or base["version_state"] != "current" or expected != base["id"]:
             return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         edit, base = True, original
     explicit = bool(selected or named or first or text in ("撤回这次修改", "恢复上一版"))
@@ -388,8 +406,16 @@ def plan(db, service, claim):
     return None, base
 
 
-def valid(db, row):
+def _usable_title(db, service, row, key):
+    from .conversation_decisions import permitted
+    name = evidence.title_source(db, row, key["turn"])
+    return name and permitted(db, service, name, memory.scope(row))
+
+
+def valid(db, row, cache):
     """No recursion. The set of source permissions is also copied to every derived turn."""
+    if not evidence.chain(db, row, cache):
+        return False
     ref = db.execute("SELECT * FROM conversation_references WHERE turn=?", (row["id"],)).fetchone()
     if ref:
         r = db.execute(
@@ -397,6 +423,6 @@ def valid(db, row):
                         AND epoch=? AND state='answered' AND ticket<?""",
             (ref["source"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
         ).fetchone()
-        if not r or ref["digest"] != _digest(r):
+        if not r or ref["digest"] != _digest(r) or not evidence.chain(db, r, cache):
             return False
     return True

@@ -6,7 +6,9 @@ Raw instructions and database rows exist only in the response to the claiming ad
 
 from dataclasses import dataclass
 
-from . import conversation_quality as quality
+from . import conversation_quality as quality, conversation_intent as intents
+from . import conversation_document_evidence as evidence
+from .conversation_controls import enabled
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -80,8 +82,15 @@ def permitted(db, service, row, cache=None):
     """A paraphrase remains dependent on all the material the model could read."""
     if cache is None:
         cache = {}
-    if (not media.valid(db, row, cache) or not memory.valid(db,row,cache) or not conversation_documents.valid(db, row)
+    if (not media.valid(db, row, cache) or not memory.valid(db,row,cache) or not conversation_documents.valid(db, row, cache)
             or not compaction.valid(db, row, cache)):
+        return False
+    if not enabled("derived-read") and db.execute(
+        "SELECT 1 FROM conversation_dependencies WHERE turn=? UNION ALL SELECT 1 FROM conversation_references WHERE turn=?",
+        (row["id"], row["id"]),
+    ).fetchone():
+        return False
+    if not evidence.directory(db, service, row, cache):
         return False
     if service or row["snapshot"]:
         try:
@@ -119,6 +128,7 @@ class Claim:
     message: str
     choice: dict | None
     preference: dict | None
+    intent: intents.Intent | None = None
 
 
 def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context_protocol=0, media_capability=None):
@@ -133,7 +143,8 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
     context = conversation_context.at_head(db, row)
-    if memory.skip_requested(message) or compaction.only_current(message):
+    routing = intents.parse(message)
+    if memory.skip_requested(message) or routing.limited:
         context["options"]["skipMemory"] = True
     return Claim(
         dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol,
@@ -142,6 +153,7 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
         message,
         json.loads(choice[0]) if choice else None,
         preference(db, row["conversation"]),
+        routing,
     )
 
 
@@ -222,7 +234,7 @@ def _prepare(db, service, claim, decision):
     has_skill = bool(system) and "media" not in payload
     if not reply and "media" not in payload:
         items = []
-        if writing or (not decision and reference is None):
+        if (writing or (not decision and reference is None)) and not compaction.only_current(claim.message):
             items = memory.projection(db, claim, cache, writing=writing)
         if row.get("context",{}).get("options",{}).get("newDocument"):
             decision = {**decision, "newDocument": True}
@@ -304,11 +316,11 @@ def resolve_claim(store, service, host, token, claim):
 
     try:
         row = claim.row
-        if quality.incompatible(claim.message):
+        routing = claim.intent or intents.parse(claim.message)
+        if notice := routing.stop(claim):
             with store_transaction(store) as db:
-                if _live(db,claim):
-                    return _prepare(db,service,claim,{"reply": quality.SEPARATE, "outcome":"clarify",
-                                                      "reason":"multiple_actions"})
+                if _live(db, claim):
+                    return _prepare(db, service, claim, notice)
             return STOP
         if row.get("context", {}).get("selection") == "unavailable":
             with store_transaction(store) as db:
@@ -344,6 +356,8 @@ def resolve_claim(store, service, host, token, claim):
             preference=claim.preference,
             still_active=still_active,
         )
+        if routing.target and not (selection or {}).get("reply"):
+            selection = quality.direct("请明确原清单和待办序号，未执行任何操作。", "clarify", "task_scope")
         with store_transaction(store) as db:
             if _live(db, claim):
                 return _prepare(db, service, claim, selection)

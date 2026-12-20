@@ -6,10 +6,11 @@ An assistant answer and a task title cannot supply the source or the identity.
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from . import conversation_context, conversation_memory, skill_turn
+from . import conversation_compaction, conversation_context, conversation_log_evidence, conversation_memory, skill_turn
 from . import conversations as conv
 from .business_skills import SkillRejected
 from . import conversation_skill_logs as logs
@@ -34,7 +35,13 @@ _VERIFY = re.compile(
     r"(?:请|帮我)?(?:再|重新|帮我再)?(?:核实|核对|复查|重查|查|查询|查证|确认|复核)(?:下|一下|一遍)?(?:原范围|日志)?[。!?]?"
 )
 _COMMENTS = re.compile(
-    r"(?:请|帮我)?(?:再|补查|查查|改为|改)?(?:只|仅)?(?:依据|根据|按|看|查|用|从|以)?(?:这条|该条|这份|这些|这条日志|日志)?(?:的|下的)?(?:评论|留言|评语)(?:来|中|里|为准)?(?:判断|核对|复核|核实|分析|确认|总结)?(?:工作|任务|事项)?(?:是否|有没有|有无)?(?:已经|已)?(?:完成|办结|落实)?(?:了|吗)?[。!?]?"
+    r"(?:请|请帮我|帮我)?(?:再|补查|查查|改为|改查|改)?(?:只|仅)?(?:依据|根据|按|看|查|用|从|以)?"
+    r"(?:(?:这条|该条|这份|这些|这篇|该篇)?(?:工作)?日志|这条|该条|这份|这些)?(?:的|下的)?(?:评论|留言|评语)"
+    r"(?:来|中|里|为准)?(?:判断|核对|复核|核实|分析|确认|总结)?(?:工作|任务|事项)?"
+    r"(?:是否|有没有|有无)?(?:已经|已)?(?:完成|办结|落实)?(?:了|吗)?[。!?]?"
+)
+_LOG_BODY = re.compile(
+    r"(?:请|帮我)?(?:换成|改为|改查|改看|再查|再看|再核实|重查|复核|查|看)(?:原范围的?)?(?:工作)?日志(?:正文|内容|总结)?[。!?]?"
 )
 _BY_LOG_DATE = re.compile(r"(?:请)?(?:改)?(?:按|以)日志的?(?:日期|时间)(?:为准)?(?:来)?(?:复核|核实|核对|查询|分析)(?:评论|留言|评语)?[。!?]?")
 _CHANGE = re.compile(
@@ -48,12 +55,47 @@ _SUSPICIOUS = re.compile(
 _CLARIFY = "请引用一条仍可查看的单人日志总结，或明确日志来源、人员编号和日期或自然周。可指定一个项目编号。未重新查询。"
 _SOURCE = "SKILL_LOG_SOURCE"
 _SCOPE = "SKILL_LOG_SCOPE"
+_NO_LOOKUP = r"(?:请)?(?:不要|不用|别|无需|不)(?:再|重新)?(?:查|查询|查库|查日志|查询日志|查询数据库)"
 REWRITE_GUARD = "本轮只改写上一条已公开的日志总结。保留日期、原有范围和不确定项，不补充新事实，不重新查询。"
 
 
 def _require(ok, code="SHARED_SKILL_UNAVAILABLE"):
     if not ok:
         raise SkillRejected(code, _CLARIFY)
+
+
+@dataclass(frozen=True)
+class Followup:
+    action: str
+    when: str | None = None
+    capability: str | None = None
+    single_parent: bool = False
+
+
+def interpret(text):
+    """Consume the whole follow-up. An unsupported modifier cannot disappear."""
+    formatting = re.sub(rf"^(?:{_NO_LOOKUP})(?:,|(?=只|仅|把|将|改写))|[,。](?:{_NO_LOOKUP})[。!]?$", "", text)
+    if _REWRITE.fullmatch(formatting) or re.fullmatch(r"(?:只|仅)(?:改写|润色|改格式)[。!]?", formatting):
+        return Followup("rewrite")
+    if skill_turn._NO_FETCH.search(text) and re.search(
+        "昨天|今天|上周|本周|日志|评论|评语|留言|补证|核实|查新|新进展|新事实", text
+    ):
+        return Followup("conflict")
+    if change := _READ.fullmatch(text) or _SHORT.fullmatch(text):
+        return Followup("date", change[1], logs.QUERY if "日志" in text else None)
+    if _CHANGE.fullmatch(text):
+        return Followup("switch", capability=logs.QUERY if "日志" in text else None)
+    if _COMMENTS.fullmatch(logs._COMMENT_DATE.sub("评论", text)) or _BY_LOG_DATE.fullmatch(text):
+        return Followup("read", capability=logs.COMMENTS, single_parent=bool(re.search("[这该][条篇份]", text)))
+    if _LOG_BODY.fullmatch(text):
+        return Followup("read", capability=logs.QUERY)
+    if _VERIFY.fullmatch(text):
+        return Followup("read")
+    if (_SUSPICIOUS.search(text)
+            or (logs.comments(text) and re.search(r"日志|[这该]条|判断|核实|补查|复核", text)
+                and not skill_turn._OWNER.search(text))
+            or re.search(r"(?:再核实|重新查询|再查一下|再复核|改查).*(?:日志|日期|原范围)", text)):
+        return Followup("unresolved")
 
 
 def _window(db, row, proof):
@@ -63,13 +105,21 @@ def _window(db, row, proof):
     a discrepancy with the turn proof cannot widen a single day to a week.
     """
     receipt = db.execute(
-        """SELECT json_extract(payload_json,'$.last_read') FROM skill_load_events
+        """SELECT json_extract(payload_json,'$.last_read'), json_extract(payload_json,'$.read_summary')
+           FROM skill_load_events
            WHERE user_subject=? AND dedupe_key=? AND json_extract(payload_json,'$.status')='succeeded'""",
         (row["subject"], proof["binding_id"]),
     ).fetchone()
     page = json.loads(receipt[0]) if receipt and receipt[0] else None
+    summary = json.loads(receipt[1]) if receipt and receipt[1] else None
     _require(
-        page and all(page.get(k) == proof.get(k) for k in ("start_date", "end_date_exclusive", "capability")),
+        page and all(page.get(k) == proof.get(k) for k in ("start_date", "end_date_exclusive", "capability"))
+        and summary and summary.get("stop") == "end"
+        and summary.get("transport") == logs.LOSSLESS
+        and summary.get("coverage") == ("complete" if proof.get("matching") else "empty")
+        and summary.get("returned") == proof.get("matching")
+        and summary.get("date_basis") == proof.get("date_basis", "log_date")
+        and all(summary.get(k) == proof.get(k) for k in ("matching", "parents", "pinned", "capability")),
         _SOURCE,
     )
     try:
@@ -143,6 +193,21 @@ def _source(db, service, claim):
     ).fetchone()
     if not data or not data["skill"] or json.loads(data["skill"]).get("id") != "log-review":
         return
+    if not row["context"].get("selected"):
+        # A missing or newly hidden read must not silently retarget "this
+        # log" to an older still-visible summary. An explicit quote can
+        # intentionally select that earlier result after all normal checks.
+        newer = db.execute(
+            """SELECT 1 FROM conversation_turns t
+               LEFT JOIN conversation_decisions d ON d.turn=t.id
+               WHERE t.subject=? AND t.conversation=? AND t.epoch=?
+                 AND t.ticket>? AND t.ticket<? AND t.state='answered'
+                 AND (json_extract(d.skill,'$.id')='log-review'
+                      OR EXISTS (SELECT 1 FROM conversation_references r
+                                 WHERE r.turn=t.id AND r.kind='log-summary')) LIMIT 1""",
+            (row["subject"], row["conversation"], row["epoch"], prior, row["ticket"]),
+        ).fetchone()
+        _require(not newer, _SOURCE)
     proof = json.loads(data["proof"])
     cache = conversation_memory.scope(row)
     _require(
@@ -157,34 +222,21 @@ def _source(db, service, claim):
 
 def resolve(service, claim, question, decision, catalog, today):
     text = skill_turn._normalize(question)
-    if len(text) > 90 or not claim or not claim.row.get("context"):
+    request = interpret(text)
+    if not request or not claim or not claim.row.get("context"):
         return
-    change = _READ.fullmatch(text) or _SHORT.fullmatch(text)
-    verify = _VERIFY.fullmatch(text)
-    comment = _COMMENTS.fullmatch(logs._COMMENT_DATE.sub("评论", text)) or _BY_LOG_DATE.fullmatch(text)
-    switch = _CHANGE.fullmatch(text)
-    no_fetch = skill_turn._NO_FETCH.search(text)
-    formatting = re.sub(
-        r"^(?:请)?(?:不要|不用|别|无需|不)(?:再|重新)?(?:查|查询|查库|查日志)(?:询|库|日志)?[,]?", "", text
-    )
-    rewrite = _REWRITE.fullmatch(formatting) or re.fullmatch(r"(?:只|仅)(?:改写|润色|改格式)[。!]?", formatting)
-    if not (
-        change
-        or verify
-        or comment
-        or switch
-        or rewrite
-        or _SUSPICIOUS.search(text)
-        or (no_fetch and re.search("昨天|今天|评论|补证|核实|查新", text))
-    ):
-        return
+    _require(request.action != "conflict" and not conversation_compaction.only_current(question), _SCOPE)
+    switch = request.action == "switch"
+    rewrite = request.action == "rewrite"
+    comment = request.capability == logs.COMMENTS
     with service.skills._connect() as db:
         db.execute("BEGIN")
         result = _source(db, service, claim)
         if not result:
             if _SUSPICIOUS.search(text) and len(logs._RELATIVE.findall(text) + skill_turn._DAY.findall(text)) > 1:
                 _require(False, _SCOPE)
-            if (change and "日志" in text) or comment or (rewrite and "日志" in text) or switch:
+            if ("日志" in text or comment or switch or logs.comments(text)
+                    or (rewrite and skill_turn._NO_FETCH.search(text) and not conversation_context.previous_ticket(claim.row))):
                 _require(False, _SOURCE)
             return
         prior, proof = result
@@ -197,7 +249,7 @@ def resolve(service, claim, question, decision, catalog, today):
         )
         if not rewrite:
             logs.require_readable(text)
-            _require((change or verify or comment or switch) and not no_fetch, _SCOPE)
+            _require(request.action != "unresolved" and not skill_turn._NO_FETCH.search(text), _SCOPE)
         # The first log request must itself name one owner. Bind it to the
         # original read receipt even after a chain of re-writes and changes.
         anchor = proof.get("owner_anchor")
@@ -210,6 +262,12 @@ def resolve(service, claim, question, decision, catalog, today):
         ).fetchone()
         _require(root, _SOURCE)
         owner = _owner(root, proof, catalog)
+        try:
+            parent = conversation_log_evidence.unseal(service, row, proof)
+        except ValueError as exc:
+            raise SkillRejected(_SOURCE, _CLARIFY) from exc
+        _require(logs.readable(proof.get("capability")), _SOURCE)
+        start, end = _window(db, row, proof)
         if rewrite:
             _require(decision.get("version", proof["version"]) == proof["version"])
             return {"restatement": prior["id"]}
@@ -220,14 +278,13 @@ def resolve(service, claim, question, decision, catalog, today):
             and source in item["profiles"]["review"]["sources"],
             _SOURCE,
         )
-        start, end = _window(db, row, proof)
         new_owner = skill_turn._OWNER.findall(text) if switch else []
         if new_owner:
             _require(len(new_owner) == 1 and 0 < int(new_owner[0]) < 2**63, _SCOPE)
             owner = new_owner[0]
             anchor = identify(claim, {"source_id": source, "owner_id": owner})
-        if change:
-            start, end = logs.window(change[1], today)
+        if request.when:
+            start, end = logs.window(request.when, today)
         scope = dict(source_id=source, owner_id=owner, start_date=start, end_date_exclusive=end)
         project_anchor = proof.get("project_anchor")
         if switch and not new_owner:
@@ -249,11 +306,14 @@ def resolve(service, claim, question, decision, catalog, today):
         prior_comment = proof.get("capability") == logs.COMMENTS
         if prior_comment:
             _require(proof.get("date_basis") in ("log_date", "comment_created_at"), _SOURCE)
-        if comment or prior_comment:
-            if comment and re.search("这条|该条", text):
-                _require(proof.get("matching") == 1, _SCOPE)
+        if comment or (prior_comment and request.capability is None):
             _require(prior_comment or logs.comments(text), _SCOPE)
             scope["date_basis"] = logs.basis(text, proof.get("date_basis", "log_date"))
+            if request.single_parent or (
+                proof["pinned"] and request.action == "read" and scope["date_basis"] == proof.get("date_basis")
+            ):
+                _require(parent, _SCOPE)
+                scope["parent"] = parent
         return {
             "selected": (item, "review", scope, None),
             "prior": prior["id"],
@@ -265,4 +325,5 @@ def resolve(service, claim, question, decision, catalog, today):
 def check(db, service, claim, tid):
     result = _source(db, service, claim)
     _require(result and result[0]["id"] == tid, _SOURCE)
+    _window(db, claim.row, result[1])
     return result[0]

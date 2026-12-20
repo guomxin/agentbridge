@@ -57,12 +57,14 @@ FILTER_PROPERTIES = {
                          'items': {'type': 'string', 'minLength': 1, 'maxLength': 100}},
     'has_comments': {'type': 'boolean', 'description': '仅筛选有或无评论的日志。'},
 }
+LOSSLESS = 'lossless-v1'
 PAGE_PROPERTIES = {
     'include_diagnostics': {'type':'boolean', 'default':False, 'description':'按需返回 SQL、字段和完整组织清单；仍受容量限制，普通查询省略。'},
     'expected_revision': {'type': 'string', 'pattern': '^[0-9a-f]{64}$', 'description': '长正文续读时传前页 source_revision_hash，内容变化则停止。'},
     'text_offset': {'type': 'integer', 'minimum': 0, 'description': '仅 log_id 内容查询；按 next_text_offset 继续读取同一日志长正文。'},
     'max_chars': {'type': 'integer', 'minimum': 4000, 'maximum': 14000, 'default': 12000},
-    'evidence_format': {'enum': ['compact', 'full'], 'default': 'compact'},
+    'evidence_format': {'enum': ['compact', 'full', LOSSLESS], 'default': 'compact',
+                        'description': 'lossless-v1 按 Unicode 码点连续返回原样纯文本片段，保留换行和空白。按偏移拼接 passages.text 后核对长度与 source_revision_hash。'},
     'page_size': {'type': 'integer', 'minimum': 1, 'maximum': 200, 'default': 50},
     'order': {'enum': ['asc', 'desc'], 'default': 'asc'},
     'after': object_schema({'date': {'type': 'string'}, 'id': ID_SCHEMA,
@@ -606,7 +608,7 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                     or not re.fullmatch(schema['properties']['comment_scope']['pattern'], stamp)):
                 raise ValueError()
         evidence_format = arguments.get('evidence_format', 'compact')
-        if type(max_chars) is not int or not 4000 <= max_chars <= 14000 or evidence_format not in ('compact', 'full'):
+        if type(max_chars) is not int or not 4000 <= max_chars <= 14000 or evidence_format not in PAGE_PROPERTIES['evidence_format']['enum']:
             raise ValueError()
         if type(page_size) is not int or not 1 <= page_size <= 200:
             raise ValueError()
@@ -617,11 +619,15 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         if comments:
             # Switching from a list to one comment adds a row selector. Bind
             # that row and its parent separately from the original filters.
-            filters = [source_scope, capability, mode, order, search_in, operator, prefix + base, params]
-            comment_scope = hashlib.sha256(json.dumps(filters, default=str).encode()).hexdigest()
+            filters = [source_scope, capability, mode, order, search_in, operator, prefix + base, list(params)]
             if 'log_id' in arguments:
                 base += ' AND l.id = %s'
                 params.append(positive_id(arguments['log_id']))
+            if evidence_format == LOSSLESS:
+                # Legacy clients may add an exact parent on continuation.
+                # The lossless reader retains the initial filter throughout.
+                filters.extend([LOSSLESS, str(arguments.get('log_id', ''))])
+            comment_scope = hashlib.sha256(json.dumps(filters, default=str).encode()).hexdigest()
             if exact_comment:
                 base += ' AND m.id = %s'
                 params.append(positive_id(arguments['comment_id']))
@@ -717,7 +723,7 @@ def add_evidence(result, plan, total_matching):
         row['evidence_id'] = source
         row['plain_text'] = plain_text(row['content'])
         row['matches'] = snippets(row['plain_text'], plan.keywords)
-        if plan.mode:
+        if plan.mode and plan.evidence_format != LOSSLESS:
             row['passages'] = [{'evidence_id': f'{source}:paragraph:{i}', 'text': line.strip()}
                                for i, line in enumerate(row['plain_text'].splitlines(), 1) if line.strip()]
         if plan.comments:

@@ -230,7 +230,8 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
     from . import conversation_context
     ctx = row.get("context")
     if ctx:
-        if ctx["selection"] in ("incomplete", "unavailable_view") and not code:
+        conversation_context.task_focus.check_revision(db, row)
+        if ctx["selection"] in ("incomplete", "unavailable_view", "unavailable") and not code:
             raise ChooseList("清单展示尚未核实，请先在共享会话中查看或引用原清单。", outcome="reselect", reason="pending_unseen")
         task = conversation_context.task_for_selection(db, row, accept_handoff=True) or task
         if switching and task:

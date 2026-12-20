@@ -321,18 +321,18 @@ def test_log_fragments_pin_the_original_revision(lab, monkeypatch):
 def test_round_stops_on_page_failure_or_excessive_fetches(lab,monkeypatch,fault):
     execute=IndependentDatabase.execute
     calls=[]
+    if fault == "over_limit":
+        # Use genuinely distinct records, including their coverage manifests.
+        # Mutating just the row ID would test identity drift on the first page.
+        from tests.support import skill_three_host_scenarios as scenarios
+
+        monkeypatch.setattr(scenarios, "RECORDS", [
+            dict(scenarios.RECORDS[0], log_id=100-i) for i in range(20)
+        ])
     def changed(runtime,subject,name,args,source_id):
-        if fault!="over_limit":
-            page=execute(runtime,subject,name,{**args,"page_size":1},source_id)
+        page=execute(runtime,subject,name,{**args,"page_size":1},source_id)
         calls.append(1)
-        if fault=="over_limit":
-            page=execute(runtime,subject,name,{k:v for k,v in {**args,"page_size":1}.items() if k!="after"},source_id)
-            row=page["rows"][0]
-            row["id"]=100-len(calls)
-            row["evidence_id"]=f"fixture-{row['id']}"
-            page["next_cursor"]["id"]=str(row["id"])
-            page["total_matching"]=20
-        elif "after" in args:
+        if fault!="over_limit" and "after" in args:
             if fault=="missing":
                 page.update(rows=[],returned=0)
             elif fault=="cursor":

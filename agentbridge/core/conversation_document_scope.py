@@ -9,6 +9,8 @@ import re
 import secrets
 
 from .conversation_quality import direct
+from . import conversation_document_evidence as evidence
+from .conversation_presentation import delivered
 
 MORE = re.compile(r"(?:请)?(?:继续查看|下一页)文稿版本(?: *(\d{1,18}))?")
 RENAME = re.compile(r"(?:请)?(?:将|把)?(?:当前|这份|本份)?文稿(?:重?命名|改名)为[「“]([\w ·-]{1,32})[」”]")
@@ -32,9 +34,11 @@ def new_code(db):
 
 def root(db, row, document):
     found = db.execute(
-        """SELECT v.turn, m.title, coalesce(m.revision,0) AS revision
+        """SELECT v.turn, m.title, coalesce(m.revision,0) AS revision,
+                json_extract(c.options,'$.documentProof.kind') AS kind
            FROM conversation_documents v JOIN conversation_turns t ON t.id=v.turn
            LEFT JOIN conversation_document_meta m ON m.root=v.turn
+           LEFT JOIN conversation_turn_contexts c ON c.turn=v.turn
            WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND v.document=?
            AND v.parent IS NULL AND t.state='answered' AND v.state!='pending' LIMIT 2""",
         (row["subject"], row["conversation"], row["epoch"], document),
@@ -71,8 +75,8 @@ def capture(db, row, options, seen):
             if key:
                 heads[r["document"]] = [key["turn"], r["id"], key["revision"]]
         summary = r["version_list"] and json.loads(r["version_list"])
-        if summary:
-            lists[str(r["ticket"])] = summary
+        if isinstance(summary, dict) and evidence.page_valid(r["id"], summary):
+            lists[str(r["ticket"])] = {k: summary[k] for k in ("before", "heads")}
     if heads:
         options["documentHeads"] = heads
     if lists:
@@ -82,22 +86,7 @@ def capture(db, row, options, seen):
 
 
 def seen(row):
-    ctx = row["context"]
-    return set(ctx["seen"]).union(ctx["options"].get("documentPage", {}).get("tickets", ()))
-
-
-def delivered(db, row, item):
-    """An old private delivery may no longer be among the last 100 pairs."""
-    if item["ticket"] in seen(row):
-        return True
-    boundary = row["context"]["options"].get("presentedBefore")
-    return bool(
-        boundary
-        and db.execute(
-            "SELECT 1 FROM conversation_presentations WHERE turn=? AND presented<? LIMIT 1",
-            (item["id"], boundary),
-        ).fetchone()
-    )
+    return set(row["context"]["seen"])
 
 
 def expected(db, row, base, versions):
@@ -117,7 +106,11 @@ def expected(db, row, base, versions):
     return head["id"]
 
 
-def page(db, row, versions, more):
+def page(db, service, row, versions, more):
+    from .conversation_documents import _digest
+    from .conversation_decisions import permitted
+    from .conversation_memory import scope
+    cache = scope(row)
     boundary = row["ticket"]
     if more:
         previous = row["context"]["options"].get("documentPage") or {}
@@ -130,27 +123,29 @@ def page(db, row, versions, more):
         return direct(text, "continue", "document_empty", purpose="document")
     labels = {"current": "当前", "alternative": "待选择", "previous": "历史"}
     result = ["文稿版本（从新到旧）"]
-    heads = {}
+    heads, entries = {}, []
     for item in rows[:30]:
         code = item["document"]
         key = root(db, row, code)
         if not key:
             continue
-        label = "「" + key["title"] + "」" if key["title"] else ""
+        sources = [item]
+        name = evidence.title_source(db, row, key["turn"]) if key["title"] else None
+        label = ""
+        if name and permitted(db, service, name, cache):
+            label = "「" + key["title"] + "」"
+            sources.append(name)
+        entries.append({"sources": [[x["id"], _digest(x)] for x in sources]})
         result.append(f"文稿 {code} 第 {item['ordinal']} 版 · {labels[item['version_state']]}{label}")
         if item["version_state"] == "current":
             heads[code] = [key["turn"], item["id"], key["revision"]]
     before = rows[29]["ticket"] if len(rows) > 30 else None
-    proof = dict(tickets=[v["ticket"] for v in rows[:30]], heads=heads, before=before)
-    db.execute(
-        """UPDATE conversation_turn_contexts SET options=json_set(options,'$.versionList',json(?))
-                  WHERE turn=?""",
-        (json.dumps(proof), row["id"]),
-    )
     if before:
         result.append("继续查看文稿版本 " + str(before))
-    result.append("发送「切回文稿 编号 第 2 版」或引用对应回复。")
-    return direct("\n".join(result), "continue", "document_versions", purpose="document")
+    result.append("发送「查看文稿 编号 第 2 版正文」核对，或引用对应完整回复。")
+    text = "\n".join(result)
+    evidence.save_page(db, row, text, entries, [v["ticket"] for v in rows[:30]], heads, before)
+    return direct(text, "continue", "document_versions", purpose="document")
 
 
 def choose(db, row, base):

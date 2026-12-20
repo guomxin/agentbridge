@@ -5,10 +5,10 @@ synthetic case to its oracle. In production an absent oracle remains unknown.
 """
 
 import json
-import re
+import time
 from collections import Counter, defaultdict
 
-POLICY = 3
+POLICY = 4
 OUTCOMES = frozenset(("continue", "clarify", "reselect", "decline", "lookup", "ordinary"))
 
 
@@ -33,43 +33,8 @@ class SelectionError(ValueError):
         return direct(str(self), self.outcome, self.reason, purpose=purpose)
 
 
-BUSINESS = re.compile(
-    r"(?:提交|办理|准备|同意|拒绝|取消|续办|恢复|修改|授权)(?:第.{1,6}项|原任务|待办|审批|日志|核对卡)"
-)
-READ = re.compile("查询|总结|读取|复核|重查|查一下|核实")
-# A shared verb does not identify a target. Require an object and a
-# corresponding change, independent of which operation matched first.
-_EDIT = r"(?:改为|改成|修改为|调整为|换成|更正为|改短|精简|缩短|润色|重写|改写)"
-_DOCUMENT = re.compile(r"(?:通知|文稿|邮件|稿件|初稿|上一版|报告)(?:的正文|内容)?(?:再)?" + _EDIT
-                       +r"|(?:改写|润色|精简|重写|改短)(?:这份|上份|这封)?(?:通知|文稿|邮件|稿件|初稿|报告)")
-_FACT = re.compile(r"(?:统计周期|项目周期|交付日|截止日|例会日|统计口径|估算单位)" + _EDIT)
-_HOURS = re.compile(r"(?:日志|工时)(?:的?工时)?"+_EDIT+r"(?:为)?[0-9一二两三四五六七八九十.半]+(?:个)?小时")
-SEPARATE = "本轮包含不同操作，请分开发送并分别指定目标。未执行操作。"
-
-
-def incompatible(text):
-    """A combined request cannot run the first matching side effect."""
-    text = re.sub(r"\s+", "", text)
-    actions = set()
-    for part in re.split(r"[，,。；;\n]|然后|同时|顺便|并且|接着", text):
-        if BUSINESS.search(part):
-            actions.add("task")
-        if _HOURS.search(part):
-            actions.add("task")
-        if _FACT.search(part):
-            actions.add("fact")
-        if _DOCUMENT.search(part):
-            actions.add("document")
-        if READ.search(part) and re.search(r"日志|评论|附件", part):
-            actions.add("read")
-        if re.search("切回文稿|切换文稿|文稿命名|撤回这次修改|起草一份通知", part):
-            actions.add("document")
-        if re.match("(?:请|帮我)?(?:记住|删除记忆|清除记忆)", part):
-            actions.add("memory")
-    # A confirmed memory may itself be a single project-field correction.
-    if actions == {"memory","fact"} and not re.search(r"同时|然后|并且|另[外再]",text):
-        return False
-    return len(actions) > 1
+# Compatibility for callers of the former diagnostics helper.
+from .conversation_intent import incompatible, SEPARATE  # noqa: F401
 
 
 def record(db, claim, decision, payload, proof, reference):
@@ -132,8 +97,17 @@ def record(db, claim, decision, payload, proof, reference):
     else:
         outcome, reason = "continue", "context_verified"
     opts = ctx.get("options", {})
+    routing = getattr(claim, "intent", None)
+    if routing and routing.limited and any(k in materials for k in (
+        "logs", "comments", "history", "reference", "facts", "memory", "media", "task"
+    )):
+        raise ValueError("Material exceeds the current-turn scope")
     event = dict(
         strategy=POLICY,
+        isVersion=bool(single("SELECT 1 FROM conversation_documents WHERE turn=?")),
+        actions=list(routing.actions) if routing else [],
+        onlyCurrent=bool(routing and routing.limited),
+        noEdit=bool(routing and routing.forbid_edit),
         intent=intent,
         materials=materials,
         outcome=outcome,
@@ -165,23 +139,36 @@ def record(db, claim, decision, payload, proof, reference):
     )
 
 
-def events(db, subject, *, after=0, limit=1000):
+def events(db, subject, *, after=0, limit=1000, as_of=None):
     """One event per ticket, irrespective of retries. No user text, IDs, or receipts."""
+    from .conversation_presentation import origin_status
+    cutoff = time.time() if as_of is None else as_of
     for r in db.execute(
-        """SELECT t.ticket,t.host,t.channel,t.state,t.attempt,c.completed,
+        """SELECT t.*,c.completed,
               c.completed-t.created AS elapsed,json_extract(c.options,'$.decision') AS decision,c.usage,
-              EXISTS(SELECT 1 FROM conversation_presentations p WHERE p.turn=t.id) AS presented,
+              (EXISTS(SELECT 1 FROM conversation_presentations p WHERE p.turn=t.id AND p.presented<=?)
+               OR EXISTS(SELECT 1 FROM conversation_renderings w WHERE w.turn=t.id AND w.presented<=?)) AS presented,
               json_extract(e.payload_json,'$.read_summary') AS summary
            FROM conversation_turns t LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
            LEFT JOIN conversation_decisions d ON d.turn=t.id
            LEFT JOIN skill_load_events e ON e.user_subject=t.subject
               AND e.dedupe_key=json_extract(d.proof,'$.binding_id')
-           WHERE t.subject=? AND t.ticket>? ORDER BY t.ticket LIMIT ?""",
-        (subject, after, min(10000, max(1, limit))),
+           WHERE t.subject=? AND t.ticket>? AND t.created<=? ORDER BY t.ticket LIMIT ?""",
+        (cutoff, cutoff, subject, after, cutoff, min(10000, max(1, limit))),
     ):
+        # Only intake and completion have durable timestamps. For an explicit
+        # historical cutoff, never interpolate an attempt or decision from a
+        # mutable live row between these snapshots. Current diagnostics still
+        # expose in-progress and stopped runs.
+        if as_of is not None and (r["completed"] is None or r["completed"] > cutoff):
+            r = dict(r, state="queued", attempt=0, decision=None, usage=None, summary=None,
+                     completed=None, elapsed=None, presented=False)
         data = json.loads(r["decision"] or "{}")
         usage = json.loads(r["usage"] or "{}")
         read = data.get("read") or json.loads(r["summary"] or "{}")
+        delivery = origin_status(db, r, as_of=cutoff)
+        if r["state"] != "answered" or (r["completed"] and r["completed"] > cutoff):
+            delivery = "waiting" if r["state"] in ("queued", "running", "answered") else "notRequired"
         yield dict(
             ticket=r["ticket"],
             entry=r["host"] + "-" + r["channel"],
@@ -192,7 +179,9 @@ def events(db, subject, *, after=0, limit=1000):
             materials=data.get("materials"),
             policy=data.get("strategy"),
             attempts=r["attempt"],
-            presented=bool(r["presented"]),
+            presented=delivery == "complete",
+            anyPresented=bool(r["presented"]),
+            delivery=delivery,
             inputBytes=data.get("inputBytes"),
             elapsedMs=round(r["elapsed"] * 1000) if r["elapsed"] is not None else None,
             summaryCount=len(usage.get("summarySources", [])),
@@ -219,7 +208,11 @@ def measure(rows, *, observations=None):
             group["unclassified"] += 1
         group["attempts"] += r["attempts"]
         group["retries"] += max(0, r["attempts"] - 1)
-        group["missingDelivery"] += int(not r["presented"])
+        delivery = r.get("delivery", "complete" if r["presented"] else "unknown")
+        group["delivery." + delivery] += 1
+        group["expectedDelivery"] += int(delivery != "notRequired")
+        group["anyPresented"] += int(r.get("anyPresented", r["presented"]))
+        group["missingDelivery"] += int(delivery in {"partial", "failed", "unknown"})
         for name in ("elapsedMs", "inputBytes", "logicalReads", "physicalReads", "firstByteMs"):
             value = r.get(name, fact.get(name))
             if value is None:

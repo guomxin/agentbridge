@@ -345,7 +345,7 @@ def _unique_log(db, row, task):
         """SELECT 1 FROM conversation_business_tasks
              WHERE subject=? AND conversation=? AND epoch=? AND task_id<>? AND kind IN ('fill','preview')
            UNION ALL SELECT 1 FROM conversation_task_focus
-             WHERE subject=? AND conversation=? AND epoch=? AND (task_id IS NOT ? OR state NOT IN ('bound','intent'))
+             WHERE subject=? AND conversation=? AND epoch=? AND state!='resolved' AND (task_id IS NOT ? OR state NOT IN ('bound','intent'))
            LIMIT 1""", scope * 2,
     ).fetchone()
 

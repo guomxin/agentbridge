@@ -1,6 +1,6 @@
 """Offline §9.1 rehearsal. Run via python -m tests.support.conversation_upgrade.
 
-Only the pinned predecessor seeds data. No live database path, external model,
+Only the two pinned predecessors seed data. No live database path, external model,
 business call, or delivery endpoint is accepted by the comparison stages.
 """
 
@@ -17,7 +17,15 @@ import tempfile
 from types import SimpleNamespace
 from uuid import uuid4
 
-PREVIOUS = "cf6cb080e9e8b7dcc07eb849226e069dc3b8919d"
+PREVIOUS = {
+    2: "cf6cb080e9e8b7dcc07eb849226e069dc3b8919d",
+    3: "6a3489c4e8018a3146df34f83a43986d134badc9",
+}
+SCOPES = {
+    2: ["32", "32", "unfiltered", "log_date"],
+    3: ["32", "clarify", "clarify", "comment_created_at"],
+}
+CANDIDATE = 4
 PROTECTED = (
     "agent_tasks",
     "task_interactions",
@@ -51,7 +59,7 @@ def copy_db(db, dest):
         db.backup(target)
 
 
-def seed(home):
+def seed(home, previous):
     from pytest import MonkeyPatch
     from agentbridge.core import (
         conversation_decisions as decisions,
@@ -148,7 +156,7 @@ def seed(home):
         fixture.assert_no_write(service)
         with service.tasks._connect() as db:
             assert db.execute(
-                "SELECT count(*) FROM conversation_fact_index WHERE policy=2"
+                "SELECT count(*) FROM conversation_fact_index WHERE policy=?", (previous,)
             ).fetchone()[0]
             assert (
                 db.execute(
@@ -235,13 +243,13 @@ def select(db):
     )
 
 
-def probe(home, phase):
+def probe(home, phase, previous):
     from agentbridge.core import conversations as conv, conversation_facts as facts
     from agentbridge.core import conversation_controls as controls
 
     file = home / "upgraded.db"
     if phase == "seed":
-        seed(home)
+        seed(home, previous)
         file = home / "backup.db"
     with closing(sqlite3.connect(file)) as db:
         db.row_factory = sqlite3.Row
@@ -250,18 +258,18 @@ def probe(home, phase):
             conv.initialize(db)
             assert snapshot(db) == base
         if phase == "seed":
-            assert facts.POLICY == 2
+            assert facts.POLICY == previous
             result = select(db)
             db.rollback()
             assert result == dict(
                 stable=True,
-                stale=True,
-                pending=False,
-                scopes=["32", "32", "unfiltered", "log_date"],
+                stale=previous == 2,
+                pending=previous == 3,
+                scopes=SCOPES[previous],
             ), result
             copy_db(db, home / "upgraded.db")
         elif phase == "compare":
-            assert facts.POLICY == 3
+            assert facts.POLICY == CANDIDATE
             result = select(db)
             assert result == dict(
                 stable=True,
@@ -276,7 +284,7 @@ def probe(home, phase):
                     "SELECT policy,count(*) FROM conversation_fact_index GROUP BY policy"
                 )
             )
-            assert set(counts) == {2, 3}
+            assert set(counts) == {previous, CANDIDATE}
             assert select(db) == result
             assert (
                 dict(
@@ -295,7 +303,7 @@ def probe(home, phase):
                     "SELECT policy,count(*) FROM conversation_fact_index GROUP BY policy"
                 )
             )
-            assert set(counts) == {2, 3}
+            assert set(counts) == {previous, CANDIDATE}
             result = select(db)
             assert result["pending"] and not result["stale"]
             assert counts == dict(
@@ -304,24 +312,23 @@ def probe(home, phase):
                 )
             )
         elif phase == "compat":
-            assert facts.POLICY == 2
+            assert facts.POLICY == previous
             assert not controls.enabled("summary-read") and not controls.enabled(
                 "summary-index"
             )
             assert db.execute(
-                "SELECT count(*) FROM conversation_fact_index WHERE policy=3"
+                "SELECT count(*) FROM conversation_fact_index WHERE policy=?", (CANDIDATE,)
             ).fetchone()[0]
             result = select(db)
             assert not result["stable"] and not result["stale"]
-            # The old parser is evaluated offline only. These unsafe decisions
-            # explicitly rule out reopening business traffic on that version.
-            assert result["scopes"] == ["32", "32", "unfiltered", "log_date"]
+            # Older parsers are evaluated offline only with their original scope semantics.
+            assert result["scopes"] == SCOPES[previous]
             assert snapshot(db) == base
         elif phase == "interrupt":
             db.execute("BEGIN IMMEDIATE")
             result = select(db)
             assert db.execute(
-                "SELECT count(*) FROM conversation_fact_index WHERE policy=3"
+                "SELECT count(*) FROM conversation_fact_index WHERE policy=?", (CANDIDATE,)
             ).fetchone()[0]
             print(json.dumps({"phase": "interrupt", "uncommitted": True}), flush=True)
             os._exit(43)
@@ -329,7 +336,7 @@ def probe(home, phase):
             with closing(sqlite3.connect(home / "backup.db")) as source:
                 assert snapshot(source) == base
                 assert not db.execute(
-                    "SELECT 1 FROM conversation_fact_index WHERE policy=3"
+                    "SELECT 1 FROM conversation_fact_index WHERE policy=?", (CANDIDATE,)
                 ).fetchone()
                 source.backup(db)
             assert select(db)["pending"] and snapshot(db) == base
@@ -379,7 +386,7 @@ def probe(home, phase):
         )
 
 
-def main():
+def rehearse(previous, revision):
     from scripts.validation_plan import test_environment
 
     assert __debug__
@@ -389,10 +396,13 @@ def main():
         old.mkdir()
         path = Path(__file__).resolve()
         archive = root / "source.tar"
-        subprocess.run(["git", "archive", "-o", archive, PREVIOUS], check=True)
+        subprocess.run(["git", "archive", "-o", archive, revision], check=True)
         subprocess.run(["tar", "-xf", archive, "-C", old], check=True)
         # Import each version from its own Git tree. Share only the temporary SQLite fixtures.
-        code = "import runpy,sys,pathlib;runpy.run_path(sys.argv[1])['probe'](pathlib.Path(sys.argv[2]),sys.argv[3])"
+        code = (
+            "import runpy,sys,pathlib;"
+            "runpy.run_path(sys.argv[1])['probe'](pathlib.Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]))"
+        )
         home = root / "fixture"
         home.mkdir()
         for stage in (
@@ -414,7 +424,7 @@ def main():
                 else ""
             )
             worker = subprocess.run(
-                [sys.executable, "-B", "-c", code, path, home, stage],
+                [sys.executable, "-B", "-c", code, path, home, stage, str(previous)],
                 cwd=old if stage in ("seed", "compat") else path.parents[2],
                 env={
                     **env,
@@ -424,7 +434,12 @@ def main():
                 },
             )
             assert worker.returncode == (43 if stage == "interrupt" else 0), stage
-        print("OK", PREVIOUS)
+        print("OK", revision, "policy", previous, "->", CANDIDATE, flush=True)
+
+
+def main():
+    for previous, revision in PREVIOUS.items():
+        rehearse(previous, revision)
 
 
 if __name__ == "__main__":

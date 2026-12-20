@@ -368,11 +368,11 @@ def _operate(db, row, action, data, service):
             or (row["state"] in ("running", "queued") and row["deadline"] <= time.time())
         ):
             return dict(allowed=False, stopped=True)
-        return dict(
-            allowed=row["state"] == "answered"
-            and row["run"] == run
-            and _hash(row["answer"]) == data.get("answerHash")
-        )
+        allowed = (row["state"] == "answered" and row["run"] == run
+                   and _hash(row["answer"]) == data.get("answerHash"))
+        if allowed and "presentationVersion" in data:
+            return context_store.presentation.negotiate(row, data)
+        return dict(allowed=allowed)
     if row["deadline"] <= time.time():
         return STOP
     if row["dispatch"]:

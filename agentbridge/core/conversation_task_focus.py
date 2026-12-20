@@ -4,6 +4,7 @@ import time
 
 from . import conversations as conv
 from .conversation_followups import Clarify
+from .conversation_controls import enabled
 from .store_transactions import store_transaction
 
 
@@ -36,7 +37,23 @@ def _get(db, row):
         WHERE subject=? AND conversation=? AND epoch=? AND surface='*'""", _scope(row)).fetchone()
 
 
+def revision(db, row):
+    gate = _get(db, row)
+    return gate["revision"] if gate else 0
+
+
+def _expired(db, row):
+    return db.execute("""SELECT 1 FROM conversation_task_focus WHERE subject=? AND conversation=?
+        AND epoch=? AND surface!='*' AND state='intent' AND updated<=? LIMIT 1""",
+        (*_scope(row), time.time() - 900)).fetchone()
+
+
 def set_state(db, row, state, tid=None, surface="*"):
+    if surface == "*" and state in ("bound", "exited"):
+        # Retain per-page high water marks. A delayed registration cannot
+        # revive an intent already resolved by the owner's explicit choice.
+        db.execute("""UPDATE conversation_task_focus SET state='resolved', task_id=NULL
+            WHERE subject=? AND conversation=? AND epoch=? AND surface!='*'""", _scope(row))
     db.execute("""INSERT INTO conversation_task_focus VALUES(?,?,?,?,?,?,?,1,?)
         ON CONFLICT(subject,conversation,epoch,surface) DO UPDATE SET
         state=excluded.state,task_id=excluded.task_id,origin=excluded.origin,
@@ -46,8 +63,10 @@ def set_state(db, row, state, tid=None, surface="*"):
 
 def capture(db, row, options):
     gate = _get(db, row)
-    if gate:
-        options["taskGate"] = [gate["revision"], gate["state"]]
+    if _expired(db, row) and (not gate or gate["state"] in ("bound", "intent")):
+        set_state(db, row, "conflict")
+        gate = _get(db, row)
+    options["taskGate"] = [gate["revision"], gate["state"]] if gate else [0, "open"]
 
 
 def waiting_for(db, row, parent):
@@ -67,19 +86,36 @@ def block(service, claim, *, exit_task=False):
                   None if exit_task or not prior else prior["task_id"])
 
 
+def check_revision(db, row):
+    ctx = row.get("context")
+    if not ctx:
+        return
+    frozen = ctx["options"].get("taskGate")
+    if (not enabled("presentation-use") or (frozen and frozen[0] != revision(db, row))
+            or (not frozen and revision(db, row))
+            or (frozen and frozen[1] == "intent" and _expired(db, row))):
+        raise Clarify("事项选择已变化，未操作。请重新核对原任务。", outcome="reselect", reason="task_focus_lost")
+
+
 def guard(db, row):
     """Use both the intake and current barrier. A queued turn cannot inherit a later unlock."""
     ctx = row.get("context")
+    check_revision(db, row)
     if not ctx or ctx["selected"]:
         return
     gate = _get(db, row)
     frozen = ctx["options"].get("taskGate")
     state = gate and gate["state"]
+    if state == "intent" and row["channel"] == "telegram":
+        from .conversation_followups import last_reference
+        last = last_reference(db, row)
+        if not last or last["task_id"] != gate["task_id"]:
+            state = "conflict"
     if state == "conflict":
         raise Clarify("不同页面选中了不同事项，未操作。请明确选择原任务。", menu="task", outcome="clarify", reason="task_focus_conflict")
     if state == "pending":
         raise Clarify("请在原私聊单独选择一项。选择失效请重新发送「选择事项」或「选择清单」。未操作。")
-    if state in ("exited", "reselect") or frozen and frozen[1] != "bound":
+    if state in ("exited", "reselect") or frozen and frozen[1] not in ("open", "bound", "intent"):
         raise Clarify("上次选择已退出或失效，未操作。请重新选择或核对原任务编号。", outcome="reselect", reason="task_focus_lost")
 
 
@@ -116,10 +152,26 @@ def workspace(db, subject, routes, body, service):
     surface = "web:" + page
     row = dict(subject=subject, conversation=cid, epoch=epoch, id=None)
     n = view.get("focus")
+    seq = body.get("intentSeq")
+    if (not enabled("presentation-use") or view.get("page", page) != page or view.get("window")
+            or "intentSeq" in body and (type(seq) is not int or not 0 < seq < 2**53)):
+        conv.changed()
+    prior = db.execute("""SELECT * FROM conversation_task_focus WHERE subject=? AND conversation=?
+        AND epoch=? AND surface=?""", (*_scope(row), surface)).fetchone()
+    seq = seq or (1 + (prior["revision"] if prior else 0))
+    stamp = conv.digest(view["viewId"], n, view.get("detached"), body.get("releaseOnly", False))
+    if prior and seq <= prior["revision"]:
+        if seq == prior["revision"] and prior["origin"] == stamp:
+            return {"recorded": True, "intentSeq": seq, "taskRevision": revision(db, row)}
+        conv.changed()
+    gate = _get(db, row)
+    if (gate and gate["state"] in ("bound", "exited") and view["taskRevision"] < gate["revision"]
+            and view.get("page")):
+        conv.changed()
+    expired = _expired(db, row)
+    tid = None
     if view.get("detached") is True and n is None:
-        set_state(db, row, "exited", surface=surface)
-        if not body.get("releaseOnly"):
-            set_state(db, row, "exited")
+        state = "released"
     else:
         if type(n) is not int or n not in seen:
             conv.changed()
@@ -130,12 +182,22 @@ def workspace(db, subject, routes, body, service):
             conv.changed()
         tid = task["taskId"]
         row["id"] = turn["id"]
-        set_state(db, row, "intent", tid, surface)
-        clash = db.execute("""SELECT 1 FROM conversation_task_focus WHERE subject=? AND conversation=?
-            AND epoch=? AND surface!='*' AND task_id<>? AND updated>? LIMIT 1""",
-            (*_scope(row), tid, time.time() - 900)).fetchone()
-        if clash:
-            set_state(db, row, "conflict")
-    db.execute("""DELETE FROM conversation_task_focus WHERE subject=? AND conversation=? AND epoch=?
-        AND surface!='*' AND updated<?""", (*_scope(row), time.time() - 900))
-    return {"recorded": True}
+        state = "intent"
+    db.execute("""INSERT INTO conversation_task_focus VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(subject,conversation,epoch,surface) DO UPDATE SET state=excluded.state,
+        task_id=excluded.task_id,origin=excluded.origin,revision=excluded.revision,updated=excluded.updated""",
+        (*_scope(row), surface, state, tid, stamp, seq, time.time()))
+    clash = db.execute("""SELECT 1 FROM conversation_task_focus WHERE subject=? AND conversation=?
+        AND epoch=? AND surface!='*' AND state='intent' AND task_id IS NOT ? LIMIT 1""",
+        (*_scope(row), tid)).fetchone()
+    if not tid and not body.get("releaseOnly"):
+        set_state(db, row, "exited")
+    elif clash or expired or gate and gate["state"] == "conflict":
+        set_state(db, row, "conflict")
+    elif gate and gate["state"] in ("pending", "reselect", "exited"):
+        set_state(db, row, "reselect")
+    elif not tid:
+        set_state(db, row, "reselect")
+    else:
+        set_state(db, row, "intent", tid)
+    return {"recorded": True, "intentSeq": seq, "taskRevision": revision(db, row)}

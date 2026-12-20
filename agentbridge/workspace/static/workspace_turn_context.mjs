@@ -7,7 +7,12 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const history = $("#conversation-history");
   const page = $("#history-page");
   const tab = globalThis.crypto.randomUUID();
-  let intents = Promise.resolve(), switching;
+  let intents = Promise.resolve(true), switching, intentSeq = 0, renderSeq = 0;
+  function projection(view, messages) {
+    if (view.viewProtocol !== 2) return {};
+    const visible = messages.filter(m => m.role === "assistant").map(ticket);
+    return {render:{page:tab, sequence:++renderSeq, visible}};
+  }
   let focus, quote, pinned, owner, receipt, detached = false;
 
   const latest = () => state.conversation;
@@ -70,14 +75,15 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function pin(context = snapshot(), historyPage = false) {
     const row = quote || current();
-    pinned = context && {context, historyPage, revision:latest().revision, taskId:isTask(row) ? row.task.taskId : null};
+    pinned = context && {context, historyPage, receipt, revision:latest().revision, taskId:isTask(row) ? row.task.taskId : null};
   }
   function verified(view) {
     if (!pinned) return !focus || Boolean(current());
     const old = pinned.context;
     const target = old.reply || old.focus;
     const sameRevision = pinned.revision === latest().revision;
-    if (sameRevision && (old.viewId === view.viewId || pinned.historyPage)) return true;
+    if (pinned.historyPage) return sameRevision && old.viewId === view.viewId;
+    if (sameRevision && old.viewId === view.viewId) return true;
     const anchor = target || (!old.detached && old.seen.at(-1)?.[0]);
     if (anchor) {
       const version = old.seen.find(([id]) => id === anchor)?.[1];
@@ -96,23 +102,42 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         (receipt?.id === view.viewId && receipt.scope.current())) return;
     receipt?.scope.dispose();
     const scope = getScope().child();
-    receipt = {id:view.viewId, scope};
-    const body = {action:"present", expectedRevision:latest().revision, context:view};
-    async function report(attempt) {
+    const body = {action:"present", expectedRevision:latest().revision, context:view,
+      ...projection(view, latest().messages)};
+    let resolve;
+    const ready = new Promise(done => { resolve=done; });
+    scope.defer?.(() => resolve());
+    async function report(attempt=0) {
       if (!scope.current() || state.conversationBlocked || latest()?.context?.viewId !== view.viewId) return;
       try {
-        await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+        const ack = await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+        if (!body.render) return resolve(view);
+        if (ack?.recorded && ack.rendered?.page === tab && ack.rendered.sequence === body.render.sequence) {
+          return resolve(ack.rendered);
+        }
       } catch (error) {
         if (!scope.current() || state.conversationBlocked || latest()?.context?.viewId !== view.viewId) return;
         const temporary = !error.status || error.status >= 500 || [408,429].includes(error.status);
         if (attempt < 2 && temporary && error.code !== "CONVERSATION_CHANGED") {
           scope.timeout(() => report(attempt+1), attempt ? 3000 : 750);
-        } else {
-          toast("未能确认网页展示记录。跨端接续请引用原消息或指定原任务。", true);
+          return;
         }
       }
+      resolve();
+      toast("未能确认网页展示记录。请刷新后重新选择。", true);
     }
-    void report(0);
+    receipt = {id:view.viewId, scope, ready};
+    void report();
+  }
+  async function prepare(override) {
+    const view = override || selection();
+    if (view?.viewProtocol !== 2 || !view.seen.length) return view;
+    const original = receipt?.id === view.viewId ? receipt : pinned?.receipt;
+    const ack = original?.id === view.viewId && await original.ready;
+    if (!ack || (!(await intents) && (view.focus || pinned?.taskId))) {
+      throw new Error("未能确认本页的展示或事项选择，请刷新后重新核对。");
+    }
+    return {...view,...ack};
   }
   function button(label, click) {
     const el = document.createElement("button");
@@ -126,11 +151,22 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   function intent(next, releaseOnly = false) {
     const scope = getScope();
     const context = {...latest().context, ...(next ? {focus:ticket(next)} : {detached:true})};
-    const body = {action:"taskFocus", page:tab, expectedRevision:latest().revision, context, releaseOnly};
+    const body = {action:"taskFocus", page:tab, expectedRevision:latest().revision, context, releaseOnly,
+      intentSeq:++intentSeq};
+    const original = receipt;
     intents = intents.then(async () => {
-      if (scope.current()) await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+      if (context.viewProtocol === 2) {
+        const ack = original?.id === context.viewId && await original.ready;
+        if (!ack) throw new Error();
+        body.context = {...context,...ack};
+      }
+      if (!scope.current()) return false;
+      const ack = await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+      if (context.viewProtocol === 2 && (!ack?.recorded || ack.intentSeq !== body.intentSeq)) throw new Error();
+      return true;
     }).catch(() => {
-      if (scope.current()) toast("未能同步当前事项。跨端操作请明确选择原任务。", true);
+      if (scope.current()) toast("仅本页选择，跨端请重新选择。", true);
+      return false;
     });
   }
   function change(next, exit = false) {
@@ -175,7 +211,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       return toast("这条消息与当前事项不同，请先退出当前事项或切回对应任务。", true);
     }
     quote = message;
-    pin(source ? {...source,reply:ticket(message)} : snapshot(), Boolean(source));
+    pin(source ? {...snapshot(),quotation:source} : snapshot(), Boolean(source));
     render();
     input.focus?.();
   }
@@ -273,6 +309,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       if (!source && result.earlier) page.append(button("继续向前查看", () => older(result.earlier)));
       const messages = source ? result.messages.filter(m => Math.ceil(m.seq/2) === source) : result.messages;
       if (!messages.length) page.append("此范围内没有可以查看的原文。");
+      const entries = [];
       for (const m of messages) {
         const item=document.createElement("article");
         const label=document.createElement("strong");
@@ -280,14 +317,24 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         const text=document.createElement("p");
         text.textContent=m.text;
         item.append(label,text);
-        if (m.role==="assistant") item.append(button("引用这条", () => {
-          history.close();
-          reply(m,result.context);
-        }));
+        if (m.role==="assistant") entries.push([item,m]);
         page.append(item);
       }
       if (!history.open) history.showModal();
       history.scrollTop=0;
+      const display = projection(result.context, messages);
+      if (!display.render) return toast("请刷新工作台后再引用历史。",true);
+      const ack = await api("/api/conversations", {method:"POST",scope,csrf:true,
+        body:{action:"present", expectedRevision:revision, context:result.context,...display}});
+      scope.assertCurrent();
+      if (!history.open || latest()?.activeId !== activeId || revision !== latest().revision) return;
+      if (!ack?.recorded || ack.rendered?.page !== tab || ack.rendered.sequence !== display.render.sequence) {
+        return toast("无法确认历史展示，请重新打开。", true);
+      }
+      for (const [item,m] of entries) item.append(button("引用这条", () => {
+        history.close();
+        reply(m,ack.rendered);
+      }));
     } catch {
       if (scope.current()) toast("原文已不可用，请刷新共享会话。",true);
     }
@@ -364,5 +411,5 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const context=pinned?.context || snapshot();
     return context && skip.checked ? {...context,skipMemory:true} : context;
   }
-  return {reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection};
+  return {reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection, prepare};
 }

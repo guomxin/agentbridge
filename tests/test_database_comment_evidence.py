@@ -167,6 +167,7 @@ def test_mcp_and_cli_resume_the_same_evidence_under_the_same_grant(
     runtime.grants.set("reader", [CAP], source_id=SOURCE)
     request = dict(source_id=SOURCE, capability=CAP)
     schema = call("database_capabilities", request)["structuredContent"]
+    assert "lossless-v1" in schema["capability"]["input_schema"]["properties"]["evidence_format"]["enum"]
     assert "comment_id" in schema["capability"]["input_schema"]["properties"]
     assert "comment_scope" in schema["capability"]["input_schema"]["properties"]
 
@@ -318,3 +319,58 @@ def test_comment_cursor_pins_resolved_departments_including_unreturned_members()
     assert load(args, 24)["text_offset"] == args["text_offset"]
     with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
         load(args, 25)
+
+
+@pytest.mark.parametrize("limit", [4000, 12000])
+@pytest.mark.parametrize("capability", ["database.logs.query", CAP])
+def test_lossless_form_round_trips_every_codepoint(limit, capability):
+    from hashlib import sha256
+
+    body = " 改前🙂\r\n\r\n  " + "甲🙂" * 6000 + "\n\n  更正，尚未完成。 "
+    args = dict(WINDOW, max_chars=limit, evidence_format="lossless-v1")
+    parts = []
+    while True:
+        item = comment(99, body) if capability == CAP else dict(
+            id=42, log_date=WINDOW["start_date"], content=body)
+        plan = compile_query(capability, args)
+        data = add_evidence(dict(source_id=SOURCE, rows=[item], truncated=False), plan, 1)
+        page = prepare_evidence_page(data, plan, args, BASE)
+        assert response_chars(page) + 64 <= limit
+        assert page["evidence_format"] == "lossless-v1"
+        row, = page["rows"]
+        assert "log_content" not in row and "log_plain_text" not in row and "log_matches" not in row
+        assert row["text_offset"] == sum(map(len, parts))
+        parts.append("".join(p["text"] for p in row["passages"]))
+        if row["next_text_offset"] is None:
+            break
+        if capability == CAP:
+            args.update(next_slice(row))
+        else:
+            args.update(log_id=42, text_offset=row["next_text_offset"], expected_revision=row["source_revision_hash"])
+    assert len(parts) > 1
+    value = "".join(parts)
+    assert value == body.replace("\r\n", "\n")
+    assert len(value) == row["total_text_chars"]
+    assert sha256(value.encode()).hexdigest() == row["source_revision_hash"]
+
+
+@pytest.mark.parametrize("fault", ["omit", "replace", "encoding", "revision", "project"])
+def test_lossless_continuations_reject_changed_parent_scope_or_parent_revision(reader, fault):
+    runtime, rows, connect = reader
+    request = dict(WINDOW, evidence_format="lossless-v1", log_id=42)
+    row = runtime.execute("reader", CAP, request, SOURCE)["rows"][0]
+    request.update(next_slice(row))
+    calls = connect.call_count
+    if fault == "omit":
+        request.pop("log_id")
+    elif fault == "replace":
+        request["log_id"] = 43
+    elif fault == "encoding":
+        request["evidence_format"] = "compact"
+    elif fault == "revision":
+        rows[0]["log_content"] = "已编辑"
+    else:
+        rows[0]["project_id"] = 18
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
+        runtime.execute("reader", CAP, request, SOURCE)
+    assert connect.call_count == calls + int(fault in ("revision", "project"))

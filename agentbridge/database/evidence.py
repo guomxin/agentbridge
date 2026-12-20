@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from agentbridge.core.conversation_controls import enabled
 from agentbridge.core.session_secrets import SessionSecretError, _default_protector
-from agentbridge.database.content import plain_text, CONTENT_MODES, COMMENT_MODES
+from agentbridge.database.content import plain_text, CONTENT_MODES, COMMENT_MODES, LOSSLESS
 
 
 def response_chars(value):
@@ -52,11 +52,13 @@ def verify_comment_scope(plan, source, arguments):
         raise DatabaseRejected('DATABASE_COMMENT_SCOPE_CHANGED') from None
 
 
-def _identity(row, departments):
+def _identity(row, departments, *, lossless):
     # Log content has a separate revision. Reparenting a comment, replacing
     # its author or changing the actual department tree invalidates the chain.
     keys = ('id', 'work_log_id', 'created_at', 'commenter_id', 'log_date', 'user_id')
     values = [departments, *(str(row.get(k)) for k in keys)]
+    if lossless:
+        values.extend([str(row.get('project_id')), row['log_revision_hash']])
     return hashlib.sha256(json.dumps(values).encode()).digest()
 
 
@@ -65,6 +67,9 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
     from agentbridge.database.independent import DatabaseRejected
 
     rows = result['rows']
+    lossless = plan.evidence_format == LOSSLESS
+    if lossless:
+        result['evidence_format'] = LOSSLESS
     if plan.comments and 'comment_id' in arguments:
         if (not rows and 'expected_revision' in arguments) or (rows and (
                 len(rows) != 1 or int(rows[0]['id']) != int(arguments['comment_id'])
@@ -86,7 +91,8 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
     def issue(row, offset):
         if protector is not None:
             context = _context(plan, result['source_id'], row['id'], row['source_revision_hash'], offset)
-            row['comment_scope'] = protector.protect(_identity(row, scope_fingerprint), context=context).hex()
+            identity = _identity(row, scope_fingerprint, lossless=lossless)
+            row['comment_scope'] = protector.protect(identity, context=context).hex()
 
     selector = 'comment_id=该行 id（非 work_log_id）、该行最新的 comment_scope' if plan.comments else 'log_id=该行 id'
     result['analysis'] = {'status':'evidence_ready', 'mode':plan.mode or 'read', 'performed_by':'calling_agent',
@@ -99,10 +105,14 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         row.update(source_reference(result['source_id'], row, base_url))
         if arguments.get('expected_revision') and arguments['expected_revision'] != row['source_revision_hash']:
             raise DatabaseRejected('DATABASE_CONTENT_CHANGED')
-        if expected_identity is not None and _identity(row, scope_fingerprint) != expected_identity:
+        if expected_identity is not None and _identity(row, scope_fingerprint, lossless=lossless) != expected_identity:
             raise DatabaseRejected('DATABASE_COMMENT_SCOPE_CHANGED')
         # A compact, complete row may be re-read verbatim at offset zero.
         issue(row, 0)
+        if lossless and plan.comments:
+            # Preserve the parent revision for scope checks, never its body.
+            for key in ('log_content', 'log_plain_text', 'log_matches'):
+                row.pop(key, None)
         if plan.evidence_format == 'compact':
             # Paragraphs carry the text once; raw/full text remains in the source viewer.
             if not row.get('passages'):
@@ -131,9 +141,9 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         for i, line in enumerate(lines, number):
             # Keep blank lines and boundary whitespace for byte-exact comment
             # reassembly. Log fragments retain their original paragraph shape.
-            if plan.comments and i < number + len(lines) - 1:
+            if (lossless or plan.comments) and i < number + len(lines) - 1:
                 line += '\n'
-            if line and (plan.comments or line.strip()):
+            if line and (lossless or plan.comments or line.strip()):
                 passages.append({'evidence_id': row['evidence_id'] + f':paragraph:{i}', 'text': line})
         row['passages'] = passages
         row.pop('content', None)
@@ -147,6 +157,9 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
             issue(row, end)
         row['content_complete'] = offset == 0 and end == len(text)
         row['total_text_chars'] = len(text)
+    if lossless and 'text_offset' not in arguments:
+        for row in rows:
+            fragment(row, 0, len(texts[str(row['id'])]))
     if 'text_offset' in arguments and rows:
         offset = arguments['text_offset']
         if offset > len(texts[str(rows[0]['id'])]):

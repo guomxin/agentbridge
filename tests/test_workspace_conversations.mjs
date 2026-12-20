@@ -62,6 +62,7 @@ async function fixture(data = active) {
         assert.ok(options.csrf);
         f.posts.push(options.body);
         if (f.postError) throw f.postError;
+        if (f.respond) return f.respond(options.body);
       }
       return f.data;
     },
@@ -1095,4 +1096,36 @@ test("only the matching Central receipt can move a focused tab to the requested 
   await f.ui.refresh();
   assert.equal(f.ui.turn.selection().focus, 3);
   assert.equal(f.input.value,"");
+});
+
+test("quoting a single historical record binds both rendered windows without extending the quote", async () => {
+  const state = signedTasks();
+  state.context = {...state.context, viewProtocol:2, window:0, taskRevision:3};
+  state.messages[1].contextUsage={quoteSource:20};
+  const f = await fixture(state);
+  const history=f.$("#conversation-history");
+  history.showModal=()=>{ history.open=true; };
+  history.close=()=>{ history.open=false; };
+  f.respond = body => {
+    if (body.action==="history") return {...state,
+      messages:[{...state.messages[0],seq:18},{...state.messages[1],seq:20}],
+      context:{...state.context,viewId:"old",window:11,seen:[[9,"other"],[10,"quoted"]]}};
+    assert.equal(body.action,"present");
+    const {page,sequence,visible}=body.render;
+    const seen=body.context.seen.filter(([n])=>visible.includes(n));
+    return {recorded:true,rendered:{...body.context,page,sequence,seen,viewId:"ack-"+sequence}};
+  };
+  f.ui.render();
+  await taskButton(f,"已引用第 20 条回复").events.click();
+  assert.equal(history.open,true);
+  const quote=descendants(f.$("#history-page")).find(n=>n.tag==="button" && n.textContent==="引用这条");
+  quote.events.click();
+  const selected=await f.ui.turn.prepare();
+  assert.equal(selected.reply,10);
+  assert.equal(selected.viewId,"ack-1");
+  assert.equal(selected.quotation.viewId,"ack-2");
+  assert.deepEqual(selected.seen,state.context.seen);
+  assert.deepEqual(selected.quotation.seen,[[10,"quoted"]]);
+  assert.equal(selected.page,selected.quotation.page);
+  assert.deepEqual(f.posts.filter(r=>r.action==="present").map(r=>r.render.visible),[[1,2],[10]]);
 });

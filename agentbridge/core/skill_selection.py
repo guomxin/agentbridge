@@ -84,6 +84,18 @@ def exclusive_selection(request, catalog):
     return decision
 
 
+def selector_payload(text):
+    """Split a leading ID selector from NFKC text. This never authorizes its use."""
+    prefix = _PREFIX.match(text)
+    if not prefix:
+        return None
+    target = text[prefix.end():].lstrip()
+    if pin := _PICK.match(target):
+        # Keep the entire remaining instruction, including any prohibitions.
+        return re.sub(r"^,\s*(?:请求:\s*)?", "", target[pin.end():].lstrip(), count=1)
+    return None
+
+
 def selection_details(request, catalog):
     text = unicodedata.normalize("NFKC", request.strip())
     pin = {}

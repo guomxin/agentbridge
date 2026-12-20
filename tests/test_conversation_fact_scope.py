@@ -104,7 +104,8 @@ def test_field_timeline_never_adds_another_named_project(lab, web, scope, distan
 
 
 @pytest.mark.parametrize("mode", ["auto", "explicit", "default", "disabled"])
-def test_current_only_overrides_history_and_preferences(lab, web, mode):
+@pytest.mark.parametrize("constraint", ["只用本轮这两句", "仅用我本轮提供的两句话", "只用如下两句"])
+def test_current_only_overrides_history_and_preferences(lab, web, mode, constraint):
     web("别处输入", "无关材料")
     writing.memory(lab, "settings", reading=True, writing=True)
     writing.memory(lab, "save", field="report", value="first", days=1, scope="account", audience="both")
@@ -113,7 +114,7 @@ def test_current_only_overrides_history_and_preferences(lab, web, mode):
             cid = logs.conv.cursor(db, logs.OWNER)["active"]
             decisions.set_preference(db, logs.OWNER, cid, writing.weekly(lab))
     choice = {"disabled": True} if mode == "disabled" else writing.weekly(lab) if mode == "explicit" else None
-    out = web("请写周报，只用本轮这两句。联调已完成。测试已通过。", "新材料", choose=choice)
+    out = web(f"请写周报，{constraint}。联调已完成。测试已通过。", "新材料", choose=choice)
     assert (
         out["history"] == [] and "无关材料" not in content(out) and "周报结构 · 先写结论" not in content(out)
     )

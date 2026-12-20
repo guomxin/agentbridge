@@ -192,3 +192,20 @@ def test_media_acceptance_rejects_swapped_images_wrong_origin_and_blanket_denial
     for wrong in ("请重新选择。", correct.replace("4 个", "3 个"), correct[:-1], correct + "\n第 2 行　OTHER"):
         with pytest.raises(AssertionError):
             assert_literal(wrong, "AMT -1.23", 4)
+
+
+@pytest.mark.parametrize("text", ["ID 1O07", "ID 0I2", "ID 01O7", "AMT 1O07", "ID 0I21"])
+def test_labeled_ambiguous_number_never_becomes_an_exact_hit(text):
+    try:
+        result = media._run(picture(text), "image/png", 1, "text")
+    except media.Refused as exc:
+        assert "人工核对" in str(exc)
+    else:
+        assert not rows(exact(result)["reply"]) and "人工核对" in exact(result)["reply"]
+
+
+@pytest.mark.parametrize("text", ["ID 4628", "ID 1007", "ID 012"])
+def test_labeled_true_digits_are_usable(text):
+    result = media._run(picture(text), "image/png", 1, "text")
+    # The detector may split the field label into its own (non-numeric) box.
+    assert rows(exact(result)["reply"]) == (["4628"] if text == "ID 4628" else [text])

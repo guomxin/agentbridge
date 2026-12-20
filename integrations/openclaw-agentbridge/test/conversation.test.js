@@ -294,6 +294,10 @@ test("runtime Telegram uses one receipt-bound private reply in automatic and exp
       const presented = f.calls.at(-1).data;
       assert.deepEqual(presented.messageIds,[456]);
       assert.equal(presented.complete,true);
+      for (const data of [presented, f.calls.at(-2).data]) {
+        assert.equal(data.presentationVersion,2);
+        assert.equal(data.partCount,1);
+      }
       assert.equal(presented.answerHash, f.calls.at(-2).data.answerHash);
     }
     assert.equal(turn.resumed(),0);

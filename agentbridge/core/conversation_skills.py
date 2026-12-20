@@ -13,7 +13,7 @@ from agentbridge.database.independent import DatabaseRejected
 from agentbridge.workspace.skill_choice import normalize_choice
 
 from .conversation_quality import direct
-from . import conversation_tasks, skill_selection, skill_turn
+from . import conversation_compaction, conversation_log_evidence, conversation_tasks, skill_selection, skill_turn
 from . import skill_continuity, conversation_log_followups as log_followups
 from .business_skills import (
     SkillRejected,
@@ -28,6 +28,7 @@ from .conversation_skill_logs import (
     QUERY,
     comments,
     read_logs,
+    readable,
     scope_for,
     source_revision,
     _COMMENT_FAILURE,
@@ -176,13 +177,9 @@ def _question(decision, message):
     # Routing always uses the unmodified current question. In particular the web
     # skill selector cannot replace a relative date with a prefixed instruction.
     question = unicodedata.normalize("NFKC", message.strip())
-    if decision["status"] == "selected" and (prefix := skill_selection._PREFIX.match(question)):
-        # Remove only the parsed Telegram selector, not user text containing
-        # punctuation such as "不要查询，请求…". Such wording must still block reads.
-        target = question[prefix.end() :].lstrip()
-        if pin := skill_selection._PICK.match(target):
-            question = re.sub(r"^,\s*(?:请求:\s*)?", "", target[pin.end() :].lstrip(), count=1)
-            _require(not re.search(r"(?:技能|助手)\s*ID\s*[:= ]", question, re.IGNORECASE), _CONFLICT, "SKILL_CONFLICT")
+    if decision["status"] == "selected" and (payload := skill_selection.selector_payload(question)) is not None:
+        question = payload
+        _require(not re.search(r"(?:技能|助手)\s*ID\s*[:= ]", question, re.IGNORECASE), _CONFLICT, "SKILL_CONFLICT")
     return question
 
 
@@ -198,7 +195,9 @@ def _pick(catalog, methods, decision, message, today):
             }
         elif (
             "日志" in question
-            and (purpose := "log-review" if comments(question) else skill_turn._purpose(question))
+            and (purpose := "log-review" if comments(question) else (
+                skill_turn._purpose(question) or ("log-review" if re.search("查|读取", question) else None)
+            ))
             and not skill_turn._NO_FETCH.search(question)
             and re.search(
                 "今天|今日|昨天|昨日|前天|本周|上周|这周|人员编号|员工编号|日志库|[0-9]{4}[-年]", question
@@ -260,6 +259,7 @@ def revalidate(service, subject, proof, *, db):
         ):
             return False
         if proof["source_id"]:
+            conversation_log_evidence.require_verified_read(db, service, subject, proof)
             sid = proof["source_id"]
             pinned = proof["source_revision"]
             current = source_revision(service.home, subject, sid, proof.get("capability", QUERY))
@@ -363,21 +363,28 @@ def resolve(
             outcome = {"skill_changed": "reselect", "skill_ambiguous": "clarify"}.get(reason, "decline")
             return notice(decision["message"], outcome, reason)
         question = _question(decision, message)
-        if comments(question) and "日志" in question and skill_turn._NO_FETCH.search(question):
+        normalized = skill_turn._normalize(question)
+        if comments(normalized) and "日志" in normalized and skill_turn._NO_FETCH.search(normalized):
             _require(False, "本轮禁止查询。仅凭原日志不能核实新增的评论，请明确是只改写已有材料还是补查评论。", "SKILL_CONFLICT")
         disabled = decision["status"] == "disabled"
         original = conversation_tasks.original_command(
             question, service=service, claim=claim, disabled=disabled
         )
+        # A disabled skill is not permission to answer an evidence request
+        # from the quoted summary. Unrelated ordinary text remains available.
+        auto_disabled = (
+            decision["status"] == "ordinary" and not choice and preference and preference.get("disabled")
+        )
+        if claim and (disabled or auto_disabled) and comments(normalized) and (
+            "日志" in normalized or log_followups.interpret(normalized)
+        ):
+            return notice("本轮已禁用助手，没有读取评论，不能判断是否完成。", "decline", "skill_disabled")
         if disabled:
             if original:
                 return notice("请取消本轮禁用后，单独发送原任务指令。", "decline", "skill_disabled")
             return {}
         # A saved preference controls automatic selection of a new skill.
         # An explicit reference must resolve against the original binding.
-        auto_disabled = (
-            decision["status"] == "ordinary" and not choice and preference and preference.get("disabled")
-        )
         follow = (
             None
             if auto_disabled
@@ -415,8 +422,20 @@ def resolve(
                 "新查询不能与本次引用合并。请取消引用后单独查询，或引用原日志总结并说明要改查的日期。",
                 "clarify", "log_reference_conflict",
             )
+        if scope:
+            capability = COMMENTS if "date_basis" in scope else QUERY
+            read_purpose = "comments" if capability == COMMENTS else "logs"
+            _require(not conversation_compaction.only_current(question), "本轮只使用当前材料，未查询日志或评论。", "SKILL_CONFLICT")
+            _require(readable(capability), "当前已暂停此类读取，请稍后重试。")
         source = scope["source_id"] if scope else ""
         _require(_authorized(service, subject, token, host) and still_active())
+        if scope:
+            try:
+                pinned = source_revision(service.home, subject, source, capability)
+            except (PermissionError, ValueError, KeyError) as exc:
+                if capability == COMMENTS:
+                    raise SkillRejected("SKILL_EVIDENCE_INVALID", _COMMENT_FAILURE) from exc
+                raise
         binding, bundle = _load(service, subject, host, item, profile, source)
         paths = list(bundle["loaded_resources"])
         content = bundle["content"]
@@ -459,17 +478,14 @@ def resolve(
 
         _require(public_mirror_text(instructions, maximum=48000))
         if scope:
-            capability = COMMENTS if "date_basis" in scope else QUERY
-            read_purpose = "comments" if capability == COMMENTS else "logs"
             if capability == COMMENTS:
                 try:
                     validate_binding(service, subject, binding, capability=capability)
-                    source_revision(service.home, subject, source, capability)
                 except (PermissionError, ValueError, KeyError) as exc:
                     raise SkillRejected("SKILL_EVIDENCE_INVALID", _COMMENT_FAILURE) from exc
                 proof["date_basis"] = scope["date_basis"]
             proof["capability"] = capability
-            proof["source_revision"] = source_revision(service.home, subject, source, capability)
+            proof["source_revision"] = pinned
             if claim and item["id"] == "log-review":
                 proof.update(start_date=scope["start_date"], end_date_exclusive=scope["end_date_exclusive"])
                 proof["owner_anchor"] = follow["anchor"] if follow else log_followups.identify(claim, scope)
@@ -483,8 +499,10 @@ def resolve(
                         }
                     )
             read_binding = binding["binding_id"]
-            evidence = read_logs(service, subject, binding, scope, authorize)
+            evidence, parents = read_logs(service, subject, binding, scope, authorize)
             proof["matching"] = json.loads(evidence)["count"]
+            if claim:
+                conversation_log_evidence.seal(service, claim.row, proof, parents, "parent" in scope)
             guide = (
                 "只依据评论证据。收到、知悉不等于完成，缺乏明确完成证据时说明不能判断。"
                 "说明日期口径，log_date 指日志日期，comment_created_at 指评论发表日期。"

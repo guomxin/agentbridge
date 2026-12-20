@@ -131,7 +131,10 @@ def test_corrections_override_only_the_matching_project_defaults_without_changin
     update = "更正星桥项目交付日为周五。"
     first = send(chat, 10, update, "已知悉")
     assert "周三" not in str(first)
-    assert set(usage(chat, first)["memoryFields"]) == {"对话详略", "项目例会日"}
+    # M04 records only fields used. A delivery correction does not ask for
+    # the meeting day. The two-field questions below must still receive it.
+    assert usage(chat, first)["memoryFields"] == ["对话详略"]
+    assert "周二" not in str(first)
     for n in range(2, 26):
         if n in (2, 25):
             result = send(chat, n * 10, "星桥项目交付日和例会日分别是哪天？", "答复", host="nanobot")

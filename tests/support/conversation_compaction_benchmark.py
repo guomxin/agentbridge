@@ -181,6 +181,7 @@ def measure(db, chat, enc, case, question, expected, mode, budget, baseline):
             output[-2 if case != "sparse" else 1] in ({"周三"} if "phase" in case else {"周三", "周四"})
         ),
         "other_projects": len(re.findall(r"星桥[0-9]+项目", body)),
+        "samples_ms": [first_ms, final_ms],
         "first_ms": percentile(first_ms),
         "total_ms": percentile(final_ms),
     }
@@ -225,6 +226,7 @@ def loopback(db, chat, question, case, expected, budget, baseline):
     return dict(
         case=case,
         budget=budget,
+        samples_ms=[first_ms, elapsed],
         first_ms=percentile(first_ms),
         total_ms=percentile(elapsed),
         correct=values == expected,
@@ -286,6 +288,9 @@ def growth():
                 "conversation_summary_reads",
             ):
                 assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+            for table in ("conversation_renderings", "conversation_delivery_groups"):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
             cleared = space(db, path)
         first = samples[1200]["payload_bytes"] - samples[0]["payload_bytes"]
         last = samples[2400]["payload_bytes"] - samples[1200]["payload_bytes"]

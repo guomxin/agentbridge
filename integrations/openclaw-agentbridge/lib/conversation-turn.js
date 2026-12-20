@@ -116,7 +116,8 @@ export async function openConversation({client, scope, message, active, mediaCap
       return {mode:"shared", message, history:reply.history, ...projection, check, finish, stop,
         async deliver(answer) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
-          const result = await call("deliver", {answerHash:digest(answer.trim())}, 1500);
+          const result = await call("deliver", {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1}, 1500);
+          if (result?.presentationVersion != null && (result.presentationVersion !== 2 || result.partCount !== 1)) return false;
           return active() && result?.allowed === true;
         }};
     }

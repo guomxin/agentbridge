@@ -97,6 +97,31 @@ def codes(menu):
     return re.findall(r"选 (\d{4})$", menu.text, re.M)
 
 
+@pytest.mark.parametrize("mode,command,n", [("single", "办理第 1 项待办", 1), ("batch", "办理第 1、2 项待办", 2)])
+def test_telegram_selector_prepares_only_displayed_web_items(lab, chats, shared_oa, mode, command, n):
+    from agentbridge.workspace.skill_choice import host_message
+    from tests.test_conversation_oa_selection import _items
+    from tests.test_conversation_pending import CHOICE, QUERY
+
+    _, source = shared_oa(QUERY)
+    displayed(lab)
+    pin = dict(CHOICE, profile=mode)
+    for text in (host_message(pin, "不要" + command), host_message(pin, command + "并提交"),
+                 host_message(pin, "禁止办理，请求：" + command),
+                 host_message(dict(pin, version="0.0.0"), command),
+                 host_message(dict(pin, profile="batch" if n == 1 else "single"), command)):
+        assert not chats(text).task
+    reply = chats(host_message(pin, command))
+    assert reply.task and reply.task != source, reply.text
+    task = lab.service.tasks.get_task(reply.task, user_subject=OWNER)
+    selection = task["summary"]["command"]
+    assert task["status"] == "waiting_user" and selection["sourceTaskId"] == source
+    assert selection["affairIds"] == [item["affair_id"] for item in _items(lab, source)[:n]]
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    assert not lab.oa.writes
+
+
 @pytest.mark.parametrize("target", ["one", "two", "web"])
 def test_choice_only_locates_then_hands_off_by_receipt(lab, pair, chats, shared_oa, target):
     app, a, sid, b, sid_b = pair

@@ -3,12 +3,13 @@
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
-from hashlib import sha256
 
+from agentbridge.database.content import LOSSLESS
 from agentbridge.database.independent import IndependentDatabase
 from agentbridge.database.sources import Sources
 
-from . import skill_turn
+from . import conversation_log_evidence as evidence, skill_turn
+from .conversation_controls import enabled
 from .business_skills import SkillRejected
 from .oa_query_temporal import calendar_week
 from .skill_observations import page_receipt, record_page, record_round
@@ -67,13 +68,13 @@ _DAYS = {"今天": 0, "今日": 0, "昨天": 1, "昨日": 1, "前天": 2}
 # extra selectors (including a second number without another field label).
 _REQUEST_WORD = re.compile(
     r"请|帮我|帮忙|麻烦|为我|给我|一下|看看|我本人|本人|我的|使用|采用|调用|助手|日志总结与事项复核|"
-    r"(?:用|分成|写成|列成|整理成|总结成|概括成)[1-9一二三四五六七八九十](?:个)?(?:点|条|句话|句|段)|"
-    r"查询|查看|查阅|读取|查下|查一下|列出|归纳|概括|总结|汇总|分析|整理成|整理|复核|核实|核对|确认|"
+    rf"{skill_turn.LOG_FORMAT}|"
+    r"查询|查看|查阅|读取|查下|查一下|查|列出|归纳|概括|总结|汇总|分析|整理成|整理|复核|核实|核对|确认|"
     r"重点工作|工作内容|工作情况|工作|日志|记录|内容|全部|所有|当天|当日|那天|做了什么|忙了哪些|"
     r"仅依据|只依据|仅根据|只根据|仅凭|只凭|依据|根据|基于|判断|是否|有没有|有无|已经|完成|办结|落实|"
     r"(?:只|仅)(?:看|查|读)(?:评论|评语|留言)|评论|评语|留言|任务|事项|为准|"
     r"并且|并|然后|简要|简短|简洁|分点|要点|列为|"
-    r"[1-9一二三四五六七八九十](?:个)?(?:点|条要点|句话|句|段)|"
+    r"[1-9一二三四五六七八九十](?:个)?(?:条要点|句话|句|段)|"
     r"[ ,。;!?、:()的在于中里从下按以用为将把来上了吗呢吧]"
 )
 _TOPIC = re.compile(
@@ -158,7 +159,7 @@ def scope_for(catalog, question, allowed, requested, today):
     sid = _source(catalog, text, allowed, requested)
     if not sid or skill_turn._NO_FETCH.search(text) or "日志" not in text:
         raise SkillRejected("SKILL_LOG_SCOPE", _SCOPE)
-    if _ADDITIONAL_ID.search(skill_turn._DAY.sub(" ", text)) or not _known_request(
+    if skill_turn.broken_selector(text) or _ADDITIONAL_ID.search(skill_turn._DAY.sub(" ", text)) or not _known_request(
         text, sid, catalog["source_names"][sid]
     ):
         raise SkillRejected("SKILL_LOG_SCOPE", _SCOPE)
@@ -183,8 +184,13 @@ def scope_for(catalog, question, allowed, requested, today):
     return scope
 
 
+def readable(capability):
+    return enabled("comments-read" if capability == COMMENTS else "logs-read")
+
+
 def source_revision(home, subject, sid, capability=QUERY):
     """Only persist revisions, never the source connection or credentials."""
+    _require(readable(capability))
     grant = IndependentDatabase(home).grants.authorize(subject, QUERY, sid)
     source = Sources(home, initialize=False).get(sid)
     _require(source["state"] == "enabled" and QUERY in Sources.capabilities(source["active"]))
@@ -199,6 +205,7 @@ def source_revision(home, subject, sid, capability=QUERY):
 
 def _page(result, scope, arguments, capability):
     _require(result.get("source_id") == scope["source_id"] and result.get("capability") == capability)
+    evidence.check_page(result, "asc" if capability == COMMENTS else "desc", scope.get("date_basis", "log_date"))
     page = page_receipt(capability, arguments, result)
     _require(
         page
@@ -211,70 +218,24 @@ def _page(result, scope, arguments, capability):
         _require(
             str(row.get("user_id")) == scope["owner_id"] and re.fullmatch("[1-9][0-9]*", str(row.get("id")))
         )
+        kind = "comment" if capability == COMMENTS else "log"
+        _require(row["evidence_id"] == f"{scope['source_id']}:{kind}:{row['id']}")
         if scope.get("project_id"):
             _require(str(row.get("project_id")) == scope["project_id"])
+        if "parent" in scope:
+            _require(evidence.parent(row, capability == COMMENTS) == scope["parent"])
         stamp = row["log_date"]
         if capability == COMMENTS:
             _require(result.get("date_basis") == scope["date_basis"] and row.get("work_log_id"))
+            posted = datetime.fromisoformat(row["created_at"])
+            _require(posted.tzinfo is None)
             if scope["date_basis"] == "comment_created_at":
-                stamp = datetime.fromisoformat(row["created_at"]).date().isoformat()
+                stamp = posted.date().isoformat()
         _require(
             date.fromisoformat(stamp).isoformat() == stamp
             and scope["start_date"] <= stamp < scope["end_date_exclusive"]
         )
     return rows, page["matching"], result.get("next_cursor")
-
-
-def _text(row, fetch, comment):
-    """Reassemble long paragraphs only when identity, revision and offset remain pinned."""
-    pieces = {}
-    original = row
-    offset = 0
-    while True:
-        _require(row.get("text_offset", 0) == offset and isinstance(row["passages"], list))
-        for item in row["passages"]:
-            key = item["evidence_id"]
-            _require(isinstance(key, str) and key and isinstance(item["text"], str))
-            pieces[key] = pieces.get(key, "") + item["text"]
-        next_offset = row.get("next_text_offset")
-        # A final fragment is complete only after joining the preceding ones.
-        _require(row.get("content_complete", True) is (offset == 0 and next_offset is None))
-        if comment and "text_offset" in row:
-            content = "".join(pieces.values())
-            _require(
-                len(content) == (next_offset if next_offset is not None else original["total_text_chars"])
-            )
-            if next_offset is None:
-                _require(sha256(content.encode()).hexdigest() == original["source_revision_hash"])
-                return content
-        if next_offset is None:
-            return "\n".join(pieces.values())
-        revision = original["source_revision_hash"]
-        _require(
-            re.fullmatch("[0-9a-f]{64}", revision)
-            and type(next_offset) is int
-            and offset < next_offset < original["total_text_chars"]
-        )
-        offset = next_offset
-        selector = (
-            {"comment_id": original["id"], "comment_scope": row["comment_scope"]}
-            if comment
-            else {"log_id": original["id"]}
-        )
-        rows, count, more = fetch(**selector, text_offset=offset, expected_revision=revision)
-        _require(len(rows) == count == 1 and not more)
-        row = rows[0]
-        if comment:
-            _require(
-                all(
-                    row.get(k) == original.get(k)
-                    for k in ("work_log_id", "created_at", "commenter_id", "log_revision_hash")
-                )
-            )
-        _require(
-            all(row[k] == original[k] for k in ("id", "log_date", "source_revision_hash", "total_text_chars"))
-            and "next_text_offset" in row
-        )
 
 
 def read_logs(service, subject, binding, scope, authorize):
@@ -285,6 +246,7 @@ def read_logs(service, subject, binding, scope, authorize):
     base = {
         "user_id": owner if owner < 2**53 else scope["owner_id"],
         "max_chars": 14000,
+        "evidence_format": LOSSLESS,
         "start_date": scope["start_date"],
         "end_date_exclusive": scope["end_date_exclusive"],
     }
@@ -295,12 +257,20 @@ def read_logs(service, subject, binding, scope, authorize):
         base.update(date_basis=scope["date_basis"], mode="feedback")
     if scope.get("project_id"):
         base["project_id"] = scope["project_id"]
-    logs = {}
+    if "parent" in scope:
+        base["log_id"] = scope["parent"]["id"]
+    logs, parents = {}, {}
     stats = dict(
         capability=capability,
+        transport=LOSSLESS,
+        date_basis=base.get("date_basis", "log_date"),
+        pinned="parent" in scope,
         pages=0,
         fragments=0,
+        requested=0,
         calls=0,
+        received=0,
+        parents=0,
         matching=None,
         returned=0,
         coverage="unknown",
@@ -309,17 +279,23 @@ def read_logs(service, subject, binding, scope, authorize):
     )
 
     def fetch(**extra):
+        stats["requested"] += 1
         if stats["calls"] >= 16:
             stats.update(stop="read_limit", coverage="partial")
             _require(False)
-        _require(authorize())
+        _require(readable(capability) and authorize())
         arguments = {**base, **extra}
         service.user_grants.require_tool(
             subject, "database_execute", {"capability": capability, "source_id": sid}
         )
         stats["calls"] += 1
-        result = runtime.execute(subject, capability, arguments, sid)
-        _require(authorize())
+        try:
+            result = runtime.execute(subject, capability, arguments, sid)
+        except (RuntimeError, OSError):
+            stats.update(coverage="unknown", stop="read_failed")
+            raise
+        stats["received"] += 1
+        _require(readable(capability) and authorize())
         checked = _page(result, scope, arguments, capability)
         record_page(service.skills, subject, binding["binding_id"], capability, arguments, result)
         stats["fragments" if "text_offset" in extra else "pages"] += 1
@@ -336,11 +312,15 @@ def read_logs(service, subject, binding, scope, authorize):
                 key = (row[column], int(identity))
                 _require(identity not in logs and (last is None or (key > last if comment else key < last)))
                 last = key
-                logs[identity] = {
-                    "date": row[column],
-                    "evidence": row["evidence_id"],
-                    "content": _text(row, fetch, comment),
-                }
+                parent = evidence.parent(row, comment)
+                body = evidence.body(row, fetch, comment)
+                _require(parents.setdefault(parent["id"], parent) == parent)
+                stats["parents"] = len(parents)
+                logs[identity] = {"date": row[column], "content": body}
+                if comment:
+                    logs[identity]["log_date"] = row["log_date"]
+                else:
+                    logs[identity]["evidence"] = row["evidence_id"]
                 stats["returned"] += 1
             if not cursor:
                 _require(len(logs) == total)
@@ -357,7 +337,7 @@ def read_logs(service, subject, binding, scope, authorize):
             cursor_scope = cursor["scope"]
             rows, count, cursor = fetch(after=cursor)
             _require(rows and count == total)
-        _require(authorize())
+        _require(readable(capability) and authorize())
         stats.update(coverage="complete" if total else "empty", stop="end")
     except (
         KeyError,
@@ -367,6 +347,7 @@ def read_logs(service, subject, binding, scope, authorize):
         AttributeError,
         SkillRejected,
         RuntimeError,
+        OSError,
     ) as exc:
         if stats["stop"] == "unverified":
             stats.update(coverage="invalid", stop="inconsistent_or_unavailable")
@@ -376,12 +357,17 @@ def read_logs(service, subject, binding, scope, authorize):
         record_round(service.skills, subject, binding["binding_id"], stats)
     if comment and not total:
         raise SkillRejected("SKILL_EVIDENCE_INVALID", "该范围未查到评论，不能据此判断是否完成。")
+    if comment and all(re.fullmatch(r"(?:已?收到|知悉|已阅|好的)?[，,。！!\s]*", x["content"].strip()) for x in logs.values()):
+        raise SkillRejected("SKILL_EVIDENCE_INVALID", "评论仅表示收到或没有提供完成证据，不能据此判断是否完成。")
+    fields = ("start_date", "end_date_exclusive", "date_basis") if comment else (
+        "source_id", "start_date", "end_date_exclusive", "owner_id", "project_id"
+    )
     return json.dumps(
         {
-            **scope,
+            **{k: scope[k] for k in fields if k in scope},
             "read_window_utc": {"started": stats["started"], "finished": stats["finished"]},
             "count": total,
             "comments" if comment else "logs": list(logs.values()),
         },
         ensure_ascii=False,
-    )
+    ), parents

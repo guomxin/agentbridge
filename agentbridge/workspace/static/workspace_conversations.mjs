@@ -281,6 +281,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const older = turn.previous();
     if (older) rows.push(older);
     const keys = new Set();
+    const versions = new Map(state.conversation.context?.seen || []);
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       const media = message.role === "assistant" && message.contextUsage?.media;
@@ -288,7 +289,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       // Task status can change on a different client without a new message.
       const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
       const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
-      const key = "shared:" + message.seq + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";

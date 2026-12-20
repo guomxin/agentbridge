@@ -146,7 +146,7 @@ def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat
     observations = _judge(samples)
     # This fixture does not stream. Missing first-byte telemetry stays unknown.
     measured = quality.measure(rows, observations=observations)
-    assert all(r["policy"] == 3 and r["outcome"] in quality.OUTCOMES and r["reason"] for r in rows)
+    assert all(r["policy"] == 4 and r["outcome"] in quality.OUTCOMES and r["reason"] for r in rows)
     assert sum(sum(g["reasons"].values()) for g in measured) == len(rows)
     mislabeled = deepcopy(rows)
     mislabeled[3]["outcome"] = "decline"
@@ -183,7 +183,7 @@ def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat
         for _ in range(2):
             conversation_context.presented(db, OWNER, routes, receipt)
         delivered = list(quality.events(db, OWNER))
-    assert delivered == [dict(r, presented=True) for r in rows]
+    assert delivered == [dict(r, presented=True, anyPresented=True, delivery="complete") for r in rows]
     assert _totals(quality.measure(delivered), "unjudged") == 8
 
     # Inject one failed retry and separate verifier flags into a copy. An

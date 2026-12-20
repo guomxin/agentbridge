@@ -396,6 +396,14 @@ def view(db, subject, routes, *, service=None, before=None):
                 earlier = window[0]["ticket"]
             for turn in window:
                 if not decisions.permitted(db, service, turn, cache):
+                    # Display only the newly authorised projection. It does not
+                    # issue a signature for, or acknowledge, the old list.
+                    from .conversation_document_evidence import directory
+                    safe = directory(db, service, turn, cache, project=True)
+                    if safe:
+                        messages.append(dict(role="assistant", text=safe, instanceId=turn["instance"],
+                            hostType=turn["host"], channel=turn["channel"], seq=2 * turn["ticket"],
+                            createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat()))
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
                 cancel = task and cancellation.projection(db, turn, task, status["revision"])
@@ -423,7 +431,7 @@ def view(db, subject, routes, *, service=None, before=None):
                             createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat(),
                         )
                     )
-            context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible)
+            context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
@@ -512,8 +520,7 @@ def workspace(store, account, body=None, *, service=None):
             return view(db, subject, routes, service=service, before=before)
         if isinstance(body, dict) and body.get("action") == "present":
             from . import conversation_context
-            conversation_context.presented(db, subject, routes, body)
-            return {"recorded": True}
+            return conversation_context.presented(db, subject, routes, body)
         if body is not None:
             handle_web(db, subject, account["account_id"], hosts, routes, body, service=service)
         return view(db, subject, routes, service=service)

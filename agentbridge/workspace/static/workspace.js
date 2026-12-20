@@ -1370,7 +1370,11 @@ async function executeChatMessage(
     if (!continuationTaskId && (!choices?.default_instance_id || choices.default_unavailable)) throw new Error("请先选择可用的默认宿主。");
     const hostSelection = continuationTaskId ? {continuationTaskId}
       : {instanceId:choices.default_instance_id, expectedRevision:choices.revision};
-    if (!skillTrial) Object.assign(hostSelection, conversationSelection(state.conversation, contextOverride || conversations.turn.selection()));
+    if (!skillTrial) {
+      const context = await conversations.turn.prepare(contextOverride);
+      scope.assertCurrent();
+      Object.assign(hostSelection, conversationSelection(state.conversation, context));
+    }
     await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });
     scope.assertCurrent();
     if (state.conversation?.activeId) {

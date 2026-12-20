@@ -167,8 +167,22 @@ def project(db, subject, cid):
     return row[0] if row else None
 
 
+def _catalog(db, subject):
+    # Owner-local names may disambiguate a reference but never establish a
+    # binding. Keep only a digest of this bounded index in the turn snapshot.
+    from . import conversation_facts as facts
+
+    return {
+        pid: facts.normalize(name.removesuffix("项目"))
+        for pid, name in db.execute(
+            "SELECT id,label FROM conversation_memory_projects WHERE subject=? ORDER BY id", (subject,)
+        )
+    }
+
+
 def capture_project(db, subject, cid):
     pid = project(db, subject, cid)
+    aliases = _catalog(db, subject)
     revision = db.execute(
         "SELECT revision FROM conversation_project_scopes WHERE conversation=?", (cid,)
     ).fetchone()
@@ -176,6 +190,8 @@ def capture_project(db, subject, cid):
         "project": pid,
         "projectState": "bound" if pid else "unbound",
         "projectRevision": revision[0] if revision else 0,
+        "projectNamesVersion": common.digest(aliases) if aliases else None,
+        **({"projectAlias": common.digest(aliases[pid])} if pid else {}),
     }
 
 
@@ -336,6 +352,8 @@ def record(db, turn, items):
 
 def projection(db, claim, cache, *, writing=None):
     """Writing assistants may use output preferences, never project facts or approval settings."""
+    from . import conversation_facts as facts
+
     text = claim.message
     fields = set()
     if not re.search(
@@ -347,8 +365,14 @@ def projection(db, claim, cache, *, writing=None):
         "先写|分点|分条|按时间|按日期|按天|结论先行|保留原格式|[0-9一二三四五六七八九十]点", text
     ):
         fields.add("report")
-    if not writing and re.search("项目|统计|口径|周期|例会|估算|交付|自然[周月]|周报|记忆|约定", text):
-        fields.update(PROJECT)
+    if not writing:
+        requested = facts.fields(facts.normalize(text))
+        if requested:
+            fields.update(PROJECT.intersection(requested))
+        elif report:
+            fields.add("period")
+        elif re.search("项目(?:约定|背景|记忆|设置)|项目的(?:约定|背景)|所有约定", text):
+            fields.update(PROJECT)
     selected = select(db, claim.row, fields, cache)
     return [selected[k] for k in sorted(selected)]
 
@@ -514,6 +538,9 @@ def _setting_query(db, row, text):
     source = _SETTING_SOURCE.match(first)
     if source:
         first = first[source.end() :]
+    from . import conversation_facts as facts
+
+    first, matching = facts.stored_field(first, context.get("options", {}).get("projectAlias"), bool(source))
     question = _SETTING_QUESTION.fullmatch(first)
     if not question:
         return None
@@ -533,7 +560,12 @@ def _setting_query(db, row, text):
     field = _FIELD_LABELS[question["field"]]
     label, values = FIELDS[field]
     cache = scope(row)
-    item = select(db, row, {field}, cache).get(field)
+    if field in PROJECT:
+        options = context.get("options", {})
+        matching = matching and all(
+            options.get(k) == v for k, v in capture_project(db, row["subject"], row["conversation"]).items()
+        )
+    item = select(db, row, {field}, cache).get(field) if matching else None
     usage = {}
     if cache.get("skipMemory"):
         usage["memorySkipped"] = True
@@ -553,19 +585,35 @@ def command(db, claim):
     row = claim.row
     message = unicodedata.normalize("NFKC", claim.message).strip()
     subject = row["subject"]
+    if "项目" in message and row["context"]["options"].get("projectNamesVersion"):
+        from . import conversation_facts as facts
+
+        aliases = _catalog(db, subject)
+        attached = aliases.get(row["context"]["options"].get("project"))
+        if facts.ambiguous_name(message, attached, aliases):
+            return direct(
+                "项目名称有歧义，请在网页明确选择项目后重试。", "clarify", "project_name", purpose="memory"
+            )
     if STATUS.fullmatch(message):
         status = settings(db, subject)
         status["reading"] &= enabled("memory-read")
         status["writing"] &= enabled("memory-write")
         if status["blocked"]:
-            return direct("记忆版本未能核实，已停用。请在网页「记忆与偏好」检查。", "decline", "memory_unverified", purpose="memory")
+            return direct(
+                "记忆版本未能核实，已停用。请在网页「记忆与偏好」检查。",
+                "decline",
+                "memory_unverified",
+                purpose="memory",
+            )
         return direct(
             "长期记忆 · 读取"
             + ("已开启" if status["reading"] else "已暂停")
             + " · 新增"
             + ("已开启" if status["writing"] else "已暂停")
             + "。请在网页「记忆与偏好」查看、修改或删除，聊天不会代为更改开关。",
-            "continue", "memory_status", purpose="memory",
+            "continue",
+            "memory_status",
+            purpose="memory",
         )
     if len(message) < 120 and SKIP.fullmatch(message.rstrip("。！!")):
         return direct("本轮已跳过记忆。请在问题前加上「本轮不用记忆」，或到网页「记忆与偏好」暂停后续读取。", "continue", "memory_skipped", purpose="memory")

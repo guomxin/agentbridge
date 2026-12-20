@@ -47,15 +47,41 @@ _TAGS = ("摘录", "约定", "待核对", "更正")
 _STOP = set("的是在和与请问什么怎么多少上次我们我的之前这里有了吧")
 
 
+_THIS_TURN = re.compile(
+    r"(?:只|仅仅?)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:在)?)?"
+    r"(?:(?:提供|给出|写|发)的)?(?:本轮|这次|本次|这条消息|以下|如下|下[面列])"
+    r"(?:(?:我)?(?:提供|给出|写|发)的)?(?:这|以下|如下)?(?:两句(?:话)?|2句(?:话)?)?|"
+    r"(?:只|仅)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:提供|给出|写|发)的)?"
+    r"这(?:两|几|一|[0-9]+)(?:句(?:话)?|段|行|条)"
+)
+_NO_HISTORY = re.compile(
+    r"(?:不要|不用|别|禁止|不)(?:再)?(?:参考|带入|使用|看|读|用)(?:之前的|对话|聊天)?历史"
+)
+
+
 def only_current(message):
-    return bool(
-        re.search(
-            r"(?:只|仅)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:提供|写|发)的)?"
-            r"(?:这(?:两|几|一|[0-9]+)(?:句|段|行|条)|本轮|这次|本次|以下|下[面列])|"
-            r"(?:不要|不用|别|禁止|不)(?:再)?(?:参考|带入|使用|看|读|用)(?:之前的|对话|聊天)?历史",
-            facts.normalize(message),
-        )
-    )
+    text = facts.normalize(message)
+    return bool(_THIS_TURN.search(text) or _NO_HISTORY.search(text))
+
+
+def current_only_notice(message):
+    """An explicit two-sentence source cannot be completed from a previous turn."""
+    text = facts.normalize(message.replace("\n", "。"))
+    restriction = _THIS_TURN.search(text)
+    if not restriction or not re.search("[两2]句", restriction[0]):
+        return None
+    for part in text[: restriction.start()], text[restriction.end() :]:
+        pieces = [
+            s
+            for s in re.split("[。!?;,:]+", part)
+            if s
+            and not re.match(
+                r"^(?:请|帮我|麻烦)?(?:把|将|写|起草|拟|编写|生成|整理|润色|改写|汇总|总结|制作)", s
+            )
+        ]
+        if len(pieces) >= 2:
+            return None
+    return "请在本轮一并提供要使用的两句话，我将只按这两句处理。"
 
 
 def initialize(db):
@@ -150,12 +176,12 @@ def index(db, row, answer):
 
 def inherit(db, turn, source, *, exact=False):
     """Preserve the original sources of every excerpt, including second-order restatements."""
-    if exact and "independent" in source.keys() and source["independent"]:
+    if exact and "standalone" in source.keys() and source["standalone"]:
         # Only an authenticated standalone user span was supplied. No answer
         # or other model input from that turn crossed this boundary.
         db.execute(
             "INSERT OR IGNORE INTO conversation_dependencies VALUES(?,?,?)",
-            (turn, source["id"], _hash(source)),
+            (turn, source["id"], json.dumps([facts.POLICY, source["standalone"]], separators=(",", ":"))),
         )
         return
     conversation_memory.inherit(db, turn, source["id"])
@@ -188,7 +214,7 @@ def valid(db, row, cache):
     ):
         return False
     for r in db.execute(
-        """SELECT d.source,d.digest,t.id,t.epoch,t.prompt,t.answer FROM conversation_dependencies d
+        """SELECT d.source,d.digest,t.* FROM conversation_dependencies d
                            LEFT JOIN conversation_turns t ON t.id=d.source AND t.subject=? AND t.conversation=?
                             AND t.epoch=? AND t.state='answered' AND t.ticket<?
                            WHERE d.turn=?""",
@@ -196,10 +222,19 @@ def valid(db, row, cache):
     ):
         if not r["id"]:
             return False
+        if r["digest"].startswith("["):
+            key = ("fact-proof", r["id"], r["digest"])
+            if key not in cache:
+                cache[key] = facts.validate_dependency(db, r, r["digest"])
+            if not cache[key]:
+                return False
+            continue
         key = ("digest", r["id"])
         if key not in cache:
             cache[key] = _hash(r)
-        if r["digest"] != cache[key]:
+        # Earlier policies used the whole-message hash for standalone
+        # claims too. Without exact proof, keep the source's memory limits.
+        if r["digest"] != cache[key] or not conversation_memory.valid(db, r, cache):
             return False
     return True
 
@@ -255,8 +290,9 @@ class _Focus:
     def __init__(self, question, project):
         self.terms = _terms(question)
         self.fields = _fields(facts.normalize(question))
-        self.projects = _projects(question) or ({project} if project else set())
+        self.projects = _projects(question, project) or ({project} if project else set())
         self.project = project
+        self.compare_stored = facts.compare_stored(question)
         self.pending = bool(_PENDING.search(question) or _UNRESOLVED.search(question))
         self.initial = bool(_INITIAL.search(question))
         self.timeline = bool(_TIMELINE.search(question) or (self.initial and _CURRENT.search(question)))
@@ -296,7 +332,7 @@ class _Focus:
         ))
 
     def _keys(self, sentence):
-        names = _projects(sentence)
+        names = _projects(sentence, self.project)
         if not names:
             names = {name for name in self.projects if name in sentence}
         if self.projects and not names and self.project in self.projects:
@@ -396,7 +432,7 @@ class _Focus:
         if not self.lookup and not self.overview:
             return True
         prompt = source["prompt"]
-        names = _projects(prompt)
+        names = _projects(prompt, self.project)
         if self._outside_scope(names, prompt):
             return False
         keys = _fields(facts.normalize(prompt))
@@ -407,11 +443,23 @@ class _Focus:
         if not keys:
             return True
         if not self.indexed:
+            if facts.dependent(facts.normalize(prompt)) or _OMIT.search(prompt):
+                return False
             return facts.GAP not in self.notices and (not self.fields or bool(keys & self.fields))
         local = list(facts.parse(prompt, self.project))
         if not local:
             return False
-        return all((source["ticket"], f.start) in self.exact for f in local)
+        # A selected fact does not grant the model every other phrase and
+        # answer in the same turn. Mixed speech uses the exact span path.
+        if not all((source["ticket"], f.start) in self.exact for f in local):
+            return False
+        spans = sorted({(f.start, f.end) for f in local})
+        position = 0
+        for start, end in spans:
+            if prompt[position:start].strip("，、；,; \n"):
+                return False
+            position = end
+        return not prompt[position:].strip("，、；,; \n")
 
     def defaults(self, items):
         if not self.project:
@@ -423,7 +471,7 @@ class _Focus:
             if m["scope"] != "project"
             or (
                 same
-                and (self.project, m["field"]) not in self.covered
+                and ((self.project, m["field"]) not in self.covered or self.compare_stored)
                 and facts.GAP not in self.notices
                 and not (m["field"] == "delivery" and any(f.startswith("delivery/") for f in self.fields))
             )
@@ -543,7 +591,11 @@ def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact,
             continue
         lines.append((ticket, 0, start, text))
         remaining -= cost(text) + 1
-        selected[ticket] = item
+        proof = selected.setdefault(ticket, dict(item, standalone=[]))
+        if not item["independent"]:
+            proof["standalone"] = None
+        elif proof["standalone"] is not None:
+            proof["standalone"].append((start, item["field"], item["digest"]))
         used.add(sentence)
     hint = focus.segment_hint(selected.keys() | recent, readable) if facts.PARTIAL in focus.notices else None
     if compact and not focus.interval and focus.broad and focus.recall and facts.GAP not in focus.notices:

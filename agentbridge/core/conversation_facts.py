@@ -8,7 +8,7 @@ import unicodedata
 from . import conversations as conv
 from . import conversation_memory as memory
 
-POLICY = 3
+POLICY = 4
 CANCELLATIONS = {"cancel", "cancel_pending"}
 PENDING = {"pending", "cancel_pending"}
 GAP = "现有材料不足以确认当前约定，请引用原话或重新确认。"
@@ -23,17 +23,24 @@ FIELDS = {
     "code": re.compile("代号|别名"),
     "limit": re.compile("运输上限|运输限额"),
 }
-_PROJECT = re.compile(r"([\w·-]{1,32})[」”】》]?$")
+_PROJECT = re.compile(r"([\w·-]+)[」”】》]?$")
 _PREFIX = re.compile(
-    "请问|关于|请|梳理|回查|回忆|记得|查一下|查询|说明|列出|比较|根据|总结|一下|现在|目前|当前|最新|"
-    "原定|最初|更正|纠正|调整|更新|修订|确认|补充|约定|记录|确定|撤回|取消原|取消|废止|把|将|看看|核对|告诉我"
+    "(?:请问|请帮我|帮我|请|麻烦|能否|请你)?(?:分别|逐项|详细|简要|依次|再|重新|一起|同时|单独)*"
+    "(?:梳理|回查|回忆|记得|查一下|查询|查看|说明|列出|比较|对比|总结|告诉我|核对|看看|介绍|回答|概述)|"
+    "请问|关于|请|根据|一下|现在|目前|当前|最新|"
+    "原定|最初|最终|更正|纠正|调整|修订|重新确认|确认|补充|约定|记录|确定|撤回|取消原|取消|废止|把|将|"
+    "看看|核对|告诉我|我本人|本人|我已?保存的|已保存的|已经|之前的|本轮不用记忆|麻烦"
 )
 _PENDING = re.compile("待确认|尚未|待定|待解决|遗留|未完成|未决|待处理|待核对|还没定|未确定|未确认|不确定")
 _CHANGED = re.compile("更正|纠正|替换为|改[为成]|变更为|以此为准|修订|纠错|取代|调整为|更新为")
 _CANCEL = re.compile("废止|撤回|取消|作废|不再(?:使用|采用|按|是)")
-_ASSERTED = re.compile("确定|明确|约定|定为|已确认|采用|按.+统计|[日人限号期位][为是]|周[一二三四五六日]交付")
+_ASSERTED = re.compile(
+    "确定|明确|约定|定为|已确认|采用|按.+统计|[日人限号期位][为是]|周[一二三四五六日]交付|[日人期位]定在|"
+    "(?:(?:交付日|交货日|例会日|截止日期)(?:本|下|上)?(?:周|星期)[一二三四五六日天]|"
+    "统计(?:周期|口径)(?:自然(?:周|月|年|季度)|滚动七天)|估算单位人[时日月])[。!]*$"
+)
 _TENTATIVE = re.compile(
-    "请问|回忆|回查|查询|列出|说明|总结|是否|哪天|哪些|几号|什么|如何|怎么|要不要|"
+    "请问|回忆|回查|查询|查一下|列出|说明|总结|是否|哪天|哪些|哪个|几号|什么|如何|怎么|要不要|"
     "建议|考虑|能否|可否|[吗呢么吧][。!？?]?$|[?？]$"
 )
 _CONDITIONAL = re.compile(
@@ -41,16 +48,33 @@ _CONDITIONAL = re.compile(
 )
 _NEGATIVE = re.compile(
     "不要|不应|不宜|不必|不可|不能|不允许|不建议|不需要|拒绝|并非|没有|不对|"
-    "(?:未|没|别|勿|禁止|不)(?:再|要|能)?(?:改|更正|变更|调整|确认修改|将|把)|不生效|不成立|并未|暂缓|仅供参考"
+    "(?:未|没|别|勿|禁止|不)(?:再次|再|要|能|会|想|曾|打算|准备|计划|继续|考虑|重新|主动|申请|直接|去)*"
+    "(?:改|更正|变更|调整|确认修改|将|把|取消|撤回|废止|作废)|"
+    "不生效|不成立|并未|暂缓|仅供参考"
 )
 _DEPENDENT = re.compile(
-    "根据|依据|照上|按上|上述|上面|刚才|上一条|引用|复述|材料|原单|附件|审批|日志|周报|原文"
+    "根据|依据|照上|按上|上述|上面|刚才|上一条|引用|复述|材料|原单|附件|审批|日志|周报|原文|"
+    "(?:你|助手|模型)(?:刚|的|说|答|提|讲|回复|回答|给|上次|之前|前面)|以上(?:仅|只|是|为)|"
+    "转述|照抄|原话|回复中|回答中|按之前|照旧|同上|沿用前|依前|照前"
 )
 _QUOTED = re.compile("[“”‘’「」『』\x22\x27`]")
+_RETROACTIVE = re.compile("以上|上面|前文|上述|前面|前一句|上一句|上句|刚说的")
 _END = re.compile(r"[^\n。！？!?]+[。！？!?]*")
-_COMMA = re.compile(r"[,，；;]")
+_COMMA = re.compile(r"[,，；;、]")
 _AMBIGUOUS = re.compile("或者|二选一|还是|也许|可能|大概|暂拟|周[一二三四五六日]或周")
-_WEEKDAY = re.compile("周[一二三四五六日]")
+_DATE = re.compile(
+    r"(?:(?:本|下|上)?(?:周|星期)[一二三四五六日天]|(?:\d{4}[-年/.])?\d{1,2}[-月/.]\d{1,2}[日号]?|第\d+天)"
+)
+_VALUES = {
+    "weekday": _DATE,
+    "delivery": _DATE,
+    "period": re.compile("自然(?:周|月|季度|年)|滚动七天"),
+    "unit": re.compile("人[时日月]"),
+}
+_ARCHIVE = re.compile(
+    "(?:我(?:已|已经|曾经)?|已|已经|曾经)(?:保存的|确认的|设置的)|存档(?:中)?的?|已保存|长期记忆中(?:的)?"
+)
+_COMPARE = re.compile("对比|比较|分别|差异|区别|一致|一样|相同|不同")
 _CURRENT = "@"
 _MILESTONE = re.compile(
     r"(?:的)?([^，,。？！!?；;]{0,32}?(?:联调|验收|测试|试产|上线|[一二三四五六七八九十0-9]+期|区|批次))"
@@ -63,13 +87,24 @@ def normalize(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
 
 
-def projects(text):
+def _name(raw, label):
+    # Consume instructions only at the left boundary. Splitting anywhere in
+    # the entity turns “系统更新项目” into an implicit reference to a different ID.
+    while raw and raw != label:
+        prefix = _PREFIX.match(raw)
+        if not prefix:
+            break
+        raw = raw[prefix.end() :]
+    return raw
+
+
+def projects(text, label=None):
     names = set()
     for i, part in enumerate(normalize(text).split("项目")[:-1]):
-        match = _PROJECT.search(part[-33:])
+        match = _PROJECT.search(part[-96:])
         if match:
-            name = _PREFIX.split(match[1])[-1]
-            names.add(re.sub("^(?:和|与|以及)", "", name) if i else name)
+            raw = re.sub("^(?:和|与|以及)", "", match[1]) if i else match[1]
+            names.add(_name(raw, label))
     return names - {
         "",
         "的",
@@ -84,7 +119,55 @@ def projects(text):
         "所有",
         "各",
         "相关",
+        "当前",
+        "目前",
+        "现在",
+        "查看",
     }
+
+
+def ambiguous_name(text, attached, catalog):
+    for part in normalize(text).split("项目")[:-1]:
+        match = _PROJECT.search(part[-96:])
+        if not match:
+            continue
+        raw = match[1]
+        resolved = _name(raw, attached)
+        candidates = [v for v in catalog.values() if v and (v == resolved or v == raw)]
+        # An explicitly attached ID resolves an exact homonym. Other
+        # collisions, including an action prefix that is itself a name,
+        # cannot safely be assigned to the active project.
+        if candidates and (
+            len(set(candidates)) > 1
+            or resolved not in candidates
+            or (len(candidates) > 1 and attached != resolved)
+        ):
+            return True
+    return False
+
+
+def compare_stored(text):
+    return bool(_ARCHIVE.search(text) and _COMPARE.search(text))
+
+
+def stored_field(text, bound_alias, explicit_source=False):
+    """Distinguish an exact archive lookup from an ordinary current-value question."""
+    if not (explicit_source or _ARCHIVE.search(text)) or compare_stored(text):
+        return text, True
+    plain = re.sub("默认(?:的)?", "", _ARCHIVE.sub("", text))
+    detail = re.fullmatch(
+        r"(?:请|帮我|请帮我)?(?:告诉我|查看|查询|查一下|显示|核对|给出)?"
+        r"(?:(?P<name>[\w·-]{0,32}?)项目(?:的)?)?(?P<field>统计周期|统计口径|例会日|交付日|估算单位)"
+        r"(?:是(?:什么|哪个|哪天|多少|怎样的)|呢)?",
+        plain,
+    )
+    if not detail:
+        return text, True
+    name = detail["name"] or ""
+    matching = bool(bound_alias) and (
+        name in {"", "本", "当前", "这个", "我的"} or conv.digest(name) == bound_alias
+    )
+    return "已保存的项目" + detail["field"], matching
 
 
 def fields(text):
@@ -114,35 +197,108 @@ def _segments(line):
     for i, sep in enumerate(separators):
         next_start = separators[i + 1].start() if i + 1 < len(separators) else len(line)
         rest = normalize(line[sep.end() : next_start])
-        if not fields(rest):
+        if _RETROACTIVE.match(rest) and dependent(rest):
+            yield offset, sep.start()
+            offset = sep.end()
+            continue
+        if not fields(rest) and not _TENTATIVE.search(rest):
             continue
         left = normalize(line[offset : sep.start()])
+        if _CONDITIONAL.search(left) and not _TENTATIVE.search(left) and sep[0] not in "；;":
+            continue
+        if _TENTATIVE.search(left) and fields(rest) and (_CHANGED.search(rest) or _ASSERTED.search(rest)):
+            yield offset, sep.start()
+            offset = sep.end()
+            continue
         if not fields(left):
             continue
-        if not (_ASSERTED.search(left) or _CHANGED.search(left) or _PENDING.search(left) or _CANCEL.search(left)):
+        if not (
+            _ASSERTED.search(left) or _CHANGED.search(left) or _PENDING.search(left) or _CANCEL.search(left)
+        ):
             continue
-        if projects(rest) or _TENTATIVE.search(rest) or _ASSERTED.search(rest) or _CHANGED.search(rest):
+        if sep[0] == "、" and not (_ASSERTED.search(rest) or _CHANGED.search(rest) or _PENDING.search(rest)):
+            continue
+        if (
+            projects(rest)
+            or _TENTATIVE.search(rest)
+            or _ASSERTED.search(rest)
+            or _CHANGED.search(rest)
+            or _CONDITIONAL.search(rest)
+        ):
             yield offset, sep.start()
             offset = sep.end()
     yield offset, len(line)
 
 
-def _clauses(body, label):
-    if _QUOTED.search(body) or _DEPENDENT.search(body):
+def _protect_quotes(body):
+    if not _QUOTED.search(body):
+        return body
+    # Do not mistake a full stop inside a quoted statement for its end.
+    pairs = {"“": "”", "‘": "’", "「": "」", "『": "』", '"': '"', "'": "'", "`": "`"}
+    stack, masked = [], list(body)
+    for i, char in enumerate(body):
+        if stack and char == stack[-1]:
+            stack.pop()
+            if not stack and re.search("[。！？!?][”’」』]*$", body[max(0, i - 12) : i]):
+                masked[i] = "。"
+        elif char in pairs:
+            stack.append(pairs[char])
+        elif stack:
+            masked[i] = "·"
+    return "".join(masked)
+
+
+def dependent(text):
+    return bool(_DEPENDENT.search(text) or _CONDITIONAL.search(text) or _QUOTED.search(text))
+
+
+def _attributions(masked, label):
+    """Resolve a backward qualifier to a sentence, a named field, or a whole block."""
+    if not _RETROACTIVE.search(masked):
         return
-    for match in _END.finditer(body):
+    previous = 0
+    for sentence in _END.finditer(masked):
+        for ref in _RETROACTIVE.finditer(masked, sentence.start(), sentence.end()):
+            separator = _COMMA.search(masked, ref.end(), sentence.end())
+            end = separator.start() if separator else sentence.end()
+            if not dependent(normalize(masked[ref.start() : end])):
+                continue
+            suffix = normalize(masked[ref.end() : end])
+            subject = re.split("仅|只是|是|为|出自|源自|来自|属于", suffix, maxsplit=1)[0]
+            start = 0
+            if ref[0].endswith("句") or subject in {"这句", "一句", "那句"}:
+                start = sentence.start() if masked[sentence.start() : ref.start()].strip() else previous
+            yield start, ref.start(), projects(subject, label), fields(subject)
+        previous = sentence.start()
+
+
+def _clauses(body, label):
+    masked = _protect_quotes(body)
+    attributions = list(_attributions(masked, label))
+    for match in _END.finditer(masked):
         line = match[0]
-        if _CONDITIONAL.search(normalize(line)):
-            continue
         prior_name = None
         for a, b in _segments(line):
-            text = normalize(line[a:b])
-            if not text or _TENTATIVE.search(text) or _NEGATIVE.search(text):
+            start, end = match.start() + a, match.start() + b
+            text = normalize(body[start:end])
+            if not text:
                 continue
-            names = projects(text)
+            names = projects(text, label)
             if len(names) > 1:
                 continue
             name = next(iter(names), prior_name or label or "")
+            if names and (
+                name == label
+                or not (
+                    _CONDITIONAL.match(name)
+                    or _NEGATIVE.match(name)
+                    or _DEPENDENT.match(name)
+                    or _TENTATIVE.match(name)
+                )
+            ):
+                text = text.replace(name + "项目", "项目", 1)
+            if dependent(text) or _TENTATIVE.search(text) or _NEGATIVE.search(text):
+                continue
             prior_name = name
             kind = (
                 "uncertain"
@@ -162,10 +318,21 @@ def _clauses(body, label):
             if not kind:
                 continue
             keys = fields(text)
-            if not keys and kind in CANCELLATIONS and _WEEKDAY.search(text):
+            if not keys and kind in CANCELLATIONS and _DATE.search(text):
                 keys = {"delivery"}
+            if kind in {"assert", "change"} and re.search(
+                "(?:交付日|统计周期|估算单位|例会日|确定|改为|为|调整为|更新为|约定|确认)[。!?]*$", text
+            ):
+                continue
             for field in sorted(keys):
-                yield Fact(match.start() + a, match.start() + b, name, field, kind)
+                if any(
+                    first <= start < marker
+                    and (not names or name in names)
+                    and (not targets or field in targets or field.partition("/")[0] in targets)
+                    for first, marker, names, targets in attributions
+                ):
+                    continue
+                yield Fact(start, end, name, field, kind)
 
 
 def parse(body, label=None):
@@ -217,7 +384,10 @@ def _progress_key(cid):
 
 
 def erase(db, cid):
-    db.execute("DELETE FROM conversation_fact_progress WHERE conversation IN (?,?)", (cid, _progress_key(cid)))
+    db.execute(
+        "DELETE FROM conversation_fact_progress WHERE conversation=? OR substr(conversation,instr(conversation,':')+1)=?",
+        (cid, cid),
+    )
     db.execute(
         """DELETE FROM conversation_fact_index WHERE turn IN
                (SELECT id FROM conversation_turns WHERE conversation=?)""",
@@ -239,25 +409,84 @@ def options(db, row):
     return json.loads(item[0]) if item else {}
 
 
+def effective_value(text, field):
+    """Comparable current value, never the left hand side of a replacement."""
+    text = normalize(text).rstrip("。!?")
+    tail = re.split("改为|改成|调整为|更新为|变更为|替换为|更正为", text)[-1]
+    # Explicit retirement of a previous value is not a second appointment.
+    tail = re.split("[,;]不再", tail)[0]
+    values = _values(tail, field)
+    if values:
+        return next(iter(values)) if len(values) == 1 else None
+    return re.split("[为是]", tail)[-1] or None
+
+
+def _values(text, field):
+    pattern = _VALUES.get(field.partition("/")[0])
+    if pattern is None:
+        return set()
+    return {v.replace("星期", "周").replace("周天", "周日") for v in pattern.findall(text)}
+
+
 def record(db, row, opts):
     if "project" not in opts:
         return
-    # A second project or a superseding appointment may still be on the
-    # next migration page. Revisit this withdrawal in ticket order, using
-    # the original whole-turn proof, rather than guessing from a partial set.
-    if _CANCEL.search(normalize(row["prompt"])) and db.execute(
+    pid = opts["project"]
+    label = normalize(memory.bound_label(db, row["subject"], pid) or "")
+    if pid and opts.get("projectAlias") != conv.digest(label):
+        return
+    clauses = list(parse(row["prompt"], label))
+    if not clauses:
+        return
+    # The actual predecessor can be on a later migration page. Preserve
+    # the immutable intake and owner statement until all earlier events
+    # are available in order. No live text or consent is fabricated.
+    if db.execute(
         """UPDATE conversation_fact_progress SET target=?
            WHERE conversation=? AND epoch=? AND through<target AND target<?""",
         (row["ticket"], _progress_key(row["conversation"]), row["epoch"], row["ticket"]),
     ).rowcount:
+        db.execute(
+            """UPDATE conversation_turn_contexts SET options=json_set(options,'$.pendingFacts',?)
+               WHERE turn=?""",
+            (_pending_stamp(row, opts), row["id"]),
+        )
         return
-    pid = opts["project"]
-    label = memory.bound_label(db, row["subject"], pid)
-    entries = (
-        (fact, project_key(fact.name, label), int("projectRevision" in opts))
-        for fact in parse(row["prompt"], label)
-    )
+    entries = ((fact, project_key(fact.name, label), int(_standalone(row, opts, fact))) for fact in clauses)
     _store(db, row, opts, entries)
+
+
+def _pending_stamp(row, opts):
+    return conv.digest(
+        POLICY,
+        row["id"],
+        scope(row, opts["project"]),
+        row["ticket"],
+        opts.get("projectRevision"),
+        opts.get("projectAlias"),
+        opts.get("projectNamesVersion"),
+        row["input_hash"],
+        row["prompt"],
+        row["answer"],
+    )
+
+
+def _standalone(row, opts, fact):
+    """Only a positively identified owner statement may outlive its answer's inputs."""
+    statement = normalize(row["prompt"][fact.start : fact.end])
+    if fact.name:
+        statement = statement.replace(fact.name + "项目", "项目", 1)
+    return (
+        opts.get("projectState") == ("bound" if opts["project"] else "unbound")
+        and "projectRevision" in opts
+        and not dependent(statement)
+        and bool(
+            _ASSERTED.search(statement)
+            or _CHANGED.search(statement)
+            or _PENDING.search(statement)
+            or _CANCEL.search(statement)
+        )
+    )
 
 
 def _store(db, row, opts, entries):
@@ -276,23 +505,17 @@ def _store(db, row, opts, entries):
             elif len(choices) > 1:
                 continue
         before = db.execute(
-            """SELECT ticket,start,turn,end FROM conversation_fact_index
+            """SELECT ticket,start,turn,end,kind FROM conversation_fact_index
                WHERE scope=? AND policy=? AND project=? AND field=? AND (ticket,start)<(?,?)
                ORDER BY ticket DESC,start DESC LIMIT 1""",
             (identity, POLICY, key, fact.field, row["ticket"], fact.start),
         ).fetchone()
-        if before and fact.kind in CANCELLATIONS:
-            day = _WEEKDAY.search(normalize(row["prompt"][fact.start : fact.end]))
-            if day:
-                message = db.execute(
-                    "SELECT prompt FROM conversation_turns WHERE id=? AND subject=? AND conversation=? AND epoch=?",
-                    (before["turn"], row["subject"], row["conversation"], row["epoch"]),
-                ).fetchone()
-                if not message or day[0] not in normalize(message[0][before["start"] : before["end"]]):
-                    # Cancelling an earlier date cannot cancel its replacement.
-                    continue
+        if fact.kind in CANCELLATIONS and not _matches_active(db, row, opts["project"], fact, before):
+            continue
         prior = (before["ticket"], before["start"]) if before else (None, None)
-        stamp = checksum(row, opts, identity, key, fact.start, fact.end, fact.field, fact.kind, independent)
+        stamp = checksum(
+            row, opts, identity, key, fact.start, fact.end, fact.field, fact.kind, independent, prior=prior
+        )
         db.execute(
             """INSERT OR IGNORE INTO conversation_fact_index
                (turn,policy,start,end,scope,project,field,ticket,kind,prior_ticket,prior_start,digest,independent)
@@ -314,7 +537,46 @@ def _store(db, row, opts, entries):
         )
 
 
-def checksum(row, opts, identity, key, start, end, field, kind, independent, *, policy=POLICY):
+def _matches_active(db, row, pid, fact, before):
+    if not before or before["kind"] not in ("assert", "change"):
+        return False
+    previous = db.execute(
+        """SELECT f.*,t.*,t.ticket AS source_ticket,c.options FROM conversation_fact_index f
+           JOIN conversation_turns t ON t.id=f.turn JOIN conversation_turn_contexts c ON c.turn=f.turn
+           WHERE f.turn=? AND f.policy=? AND f.start=? AND f.field=?
+             AND t.subject=? AND t.conversation=? AND t.epoch=?""",
+        (
+            before["turn"],
+            POLICY,
+            before["start"],
+            fact.field,
+            row["subject"],
+            row["conversation"],
+            row["epoch"],
+        ),
+    ).fetchone()
+    if not previous or not verified(previous, pid):
+        return False
+    values = _values(normalize(row["prompt"][fact.start : fact.end]), fact.field)
+    if not values:
+        return "原定" not in row["prompt"][fact.start : fact.end]
+    # Only compare the active value, never a substring on the superseded
+    # side of a "changed from ... to ..." declaration.
+    return values == {effective_value(previous["prompt"][previous["start"] : previous["end"]], fact.field)}
+
+
+def checksum(
+    row, opts, identity, key, start, end, field, kind, independent, *, policy=POLICY, prior=(None, None)
+):
+    proof = ()
+    if policy >= 4:
+        proof = (
+            opts.get("projectState"),
+            opts.get("projectAlias"),
+            opts.get("projectNamesVersion"),
+            *prior,
+            effective_value(row["prompt"][start:end], field),
+        )
     return conv.digest(
         policy,
         row["id"],
@@ -330,6 +592,7 @@ def checksum(row, opts, identity, key, start, end, field, kind, independent, *, 
         row["input_hash"],
         row["prompt"],
         row["answer"],
+        *proof,
     )
 
 
@@ -337,7 +600,8 @@ def _reindex(db, source, eligible):
     """Re-parse only verified text. A new clause cannot inherit a sibling's standalone grant."""
     clauses = list(parse(source["prompt"]))
     previous = db.execute(
-        "SELECT * FROM conversation_fact_index WHERE turn=? AND policy=2", (source["id"],)
+        "SELECT * FROM conversation_fact_index WHERE turn=? AND policy IN (2,3) ORDER BY policy",
+        (source["id"],),
     ).fetchall()
     if not clauses and not previous:
         return True
@@ -346,41 +610,82 @@ def _reindex(db, source, eligible):
         pid = opts["project"]
     except (KeyError, TypeError, ValueError):
         return False
+    if "pendingFacts" in opts:
+        if opts["pendingFacts"] != _pending_stamp(source, opts) or source["state"] != "answered":
+            return False
+        record(db, source, opts)
+        db.execute(
+            """UPDATE conversation_turn_contexts SET options=json_remove(options,'$.pendingFacts')
+               WHERE turn=?""",
+            (source["id"],),
+        )
+        return True
     origins = {}
     for old in previous:
         proof = {**source, **old, "source_ticket": source["ticket"]}
-        if not verified(proof, pid, policy=2):
+        if not verified(proof, pid, policy=old["policy"]):
             return False
         origins[old["start"], old["end"], old["field"]] = old
     entries = []
     whole_readable = None
     for fact in clauses:
         old = origins.get((fact.start, fact.end, fact.field))
-        if old and old["independent"]:
-            entries.append((fact, old["project"], 1))
+        if pid and fact.name:
+            if not opts.get("projectAlias"):
+                # Legacy rows do not attest which exact label the owner saw.
+                # A previously collapsed action word cannot stand in for that evidence.
+                return False
+            key = conv.digest(_CURRENT if conv.digest(fact.name) == opts["projectAlias"] else fact.name)
+        else:
+            key = conv.digest(_CURRENT) if pid else project_key(fact.name, None)
+        if (
+            old
+            and old["independent"]
+            and key == old["project"]
+            and _standalone(source, opts, fact)
+            and (fact.name or not pid or "projectAlias" in opts)
+        ):
+            entries.append((fact, key, 1))
             continue
         if whole_readable is None:
             whole_readable = source["spans"] and eligible(source)
         if not whole_readable:
             return False
-        if old:
-            key = old["project"]
-        elif pid and fact.name:
-            # The present label cannot prove the name of a binding at intake.
-            return False
-        else:
-            key = conv.digest(_CURRENT) if pid else project_key(fact.name, None)
         entries.append((fact, key, 0))
     _store(db, source, opts, entries)
     return True
 
 
+def validate_dependency(db, source, digest):
+    """Recheck all independently quoted spans. A changed predecessor, scope
+    or policy cannot be hidden by a still-matching whole-message hash."""
+    try:
+        policy, expected = json.loads(digest)
+        if policy != POLICY or not expected or len(expected) > 24:
+            return False
+        opts = options(db, source)
+        for start, field, stamp in expected:
+            item = db.execute(
+                "SELECT * FROM conversation_fact_index WHERE turn=? AND policy=? AND start=? AND field=?",
+                (source["id"], policy, start, field),
+            ).fetchone()
+            if not item or not item["independent"] or item["digest"] != stamp:
+                return False
+            proof = {**source, **item, "source_ticket": source["ticket"], "options": json.dumps(opts)}
+            if not verified(proof, opts["project"]):
+                return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def rebuild(db, row, eligible):
-    """One bounded, idempotent migration slice per ordinary claim. Preserve v1/v2 proofs."""
+    """Bounded, idempotent migration slices preserve older policies' original proofs."""
     cid = row["conversation"]
     progress_key = _progress_key(cid)
     progress = db.execute(
-        "SELECT * FROM conversation_fact_progress WHERE conversation=? AND epoch=?", (progress_key, row["epoch"])
+        "SELECT * FROM conversation_fact_progress WHERE conversation=? AND epoch=?",
+        (progress_key, row["epoch"]),
     ).fetchone()
     if progress:
         through, target, incomplete = progress["through"], progress["target"], progress["incomplete"]
@@ -403,7 +708,7 @@ def rebuild(db, row, eligible):
              AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
              AND NOT EXISTS (SELECT 1 FROM conversation_fact_index n WHERE n.turn=t.id AND n.policy=?)
              AND (t.state='answered' OR EXISTS (
-                 SELECT 1 FROM conversation_fact_index f WHERE f.turn=t.id AND f.policy=2))
+                 SELECT 1 FROM conversation_fact_index f WHERE f.turn=t.id AND f.policy IN (2,3)))
            ORDER BY t.ticket LIMIT 100""",
         (row["subject"], cid, row["epoch"], through, target, POLICY),
     ).fetchall()
@@ -454,7 +759,16 @@ def search(db, row, pid, label, names, requested, initial, timeline, interval=No
     if interval:
         sql += " AND f.ticket>? AND f.ticket<?"
     for name, key, field in _targets(db, identity, row["ticket"], label, names, requested):
-        params = (identity, POLICY, key, field, row["ticket"], row["subject"], row["conversation"], row["epoch"])
+        params = (
+            identity,
+            POLICY,
+            key,
+            field,
+            row["ticket"],
+            row["subject"],
+            row["conversation"],
+            row["epoch"],
+        )
         if interval:
             params += interval
         part = []
@@ -492,6 +806,7 @@ def verified(source, pid, *, policy=POLICY):
                 source["kind"],
                 source["independent"],
                 policy=policy,
+                prior=(source["prior_ticket"], source["prior_start"]),
             )
         )
     except (TypeError, ValueError):

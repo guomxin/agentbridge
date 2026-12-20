@@ -13,6 +13,7 @@ import unicodedata
 
 from . import conversation_context as context
 from . import conversation_task_focus as focus
+from .conversation_controls import enabled
 from . import conversations as conv
 from .conversation_quality import direct
 from .store_transactions import store_transaction
@@ -204,6 +205,8 @@ def _codes(db, row):
 def offer(service, claim, family, *, fallback=None):
     from . import conversation_tasks as tasks
 
+    if not enabled("presentation-use"):
+        return direct("共享交接已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
     row = claim.row
     with store_transaction(service.tasks) as db:
         tasks._active(db, claim)
@@ -255,6 +258,8 @@ def validate_projection(db, service, row):
 def pick(service, claim):
     from . import conversation_tasks as tasks
 
+    if not enabled("presentation-use"):
+        return direct("共享交接已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
     row = claim.row
     ctx = row["context"]
     parent = ctx["options"].get("menuParent")

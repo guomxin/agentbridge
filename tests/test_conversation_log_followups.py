@@ -345,7 +345,16 @@ def test_previous_inconsistent_selector_or_window_cannot_trigger_another_read(la
         else:
             db.execute("""UPDATE conversation_decisions SET proof=json_set(
                           proof,'$.end_date_exclusive','2026-09-02')""")
-    assert "未重新查询" in chat("再核实一下", reply=1)["directReply"]
+    if fault == "proof":
+        # §6.2. A broken sealed scope is no longer present in a new view.
+        # A stale reply is refused at admission, before any model dispatch.
+        from agentbridge.workspace.stores import WorkspaceConflictError
+
+        with pytest.raises(WorkspaceConflictError, match="CONVERSATION_CHANGED"):
+            chat("再核实一下", reply=1)
+        assert "未重新查询" in chat("再核实一下日志")["directReply"]
+    else:
+        assert "未重新查询" in chat("再核实一下", reply=1)["directReply"]
     assert len(reads) == 1
 
 

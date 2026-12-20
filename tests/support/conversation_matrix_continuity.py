@@ -146,10 +146,17 @@ class Continuity(WriteSuite):
         data = dict(step=step, view=state, a=self.a["code"], b=self.b["code"])
         self.ui.stdin.write(json.dumps(data) + "\n")
         self.ui.stdin.flush()
-        intents = json.loads(self.ui.stdout.readline())
+        while True:
+            intents = json.loads(self.ui.stdout.readline())
+            if isinstance(intents, list):
+                break
+            body = intents["request"]
+            assert body["action"] in ("present", "taskFocus")
+            response = self.user.post("/api/conversations", json=body).raise_for_status().json()
+            assert response["recorded"]
+            self.ui.stdin.write(json.dumps(response) + "\n")
+            self.ui.stdin.flush()
         assert len(intents) == {"begin": 1, "switch": 2, "clear": 0}[step]
-        for body in intents:
-            assert self.user.post("/api/conversations", json=body).raise_for_status().json()["recorded"]
 
     def logs(self):
         queries = self.skills.observer.queries

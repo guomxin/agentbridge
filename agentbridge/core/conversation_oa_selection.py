@@ -48,6 +48,9 @@ def selection(message):
     if re.search(r"[0-9][ \t]+[0-9]", text):
         return None
     text = re.sub(r"[。.!]\Z", "", text.replace(" ", "").replace("\t", ""))
+    # A negative submit constraint can only narrow a closed prepare command.
+    if re.match(r"(?:请)?(?:帮我)?(?:办理|处理)", text):
+        text = re.sub(r"[,，]?(?:先|暂时)?(?:不要|不必|不用|别|不)提交$", "", text)
     if _THIS.fullmatch(text):
         return Selection("single", ())
     if _DETAIL.fullmatch(text):

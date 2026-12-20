@@ -53,6 +53,40 @@ _LOG_CHUNK_KEYS = frozenset({"log_id", "text_offset", "expected_revision"})
 
 
 COMMENT_TEXT = "评论独有标记，收到。"
+COMMENT_ROWS = None
+
+
+def _comment_page(arguments, plan, source_id, capability):
+    """Model server-side parent, date, owner, project and cursor constraints."""
+    from agentbridge.database.content import add_evidence
+    from agentbridge.database.evidence import prepare_evidence_page
+
+    records = COMMENT_ROWS
+    if records is None:
+        day = arguments["start_date"]
+        log = next((r["content"] for r in RECORDS if r["log_id"] == 71 and r["log_date"] == day), "关联日志禁入标记")
+        records = [dict(id=92, user_id=17, log_date=day, created_at=day+" 10:10:00",
+                        work_log_id=71, commenter_id=18, log_content=log, content=COMMENT_TEXT, project_id=32)]
+    filters = {"user_id": "user_id", "project_id": "project_id", "log_id": "work_log_id",
+               "comment_id": "id", "commenter_id": "commenter_id"}
+    stamp = "created_at" if plan.date_basis == "comment_created_at" else "log_date"
+    rows = [dict(row) for row in records
+            if arguments["start_date"] <= row[stamp][:10] < arguments["end_date_exclusive"]
+            and all(str(row[col]) == str(arguments[arg]) for arg, col in filters.items() if arg in arguments)]
+    descending = plan.order == "desc"
+    def key(row):
+        return row["created_at"], int(row["id"])
+    rows.sort(key=key, reverse=descending)
+    total = len(rows)
+    if after := arguments.get("after"):
+        cursor = (after["date"], int(after["id"]))
+        rows = [r for r in rows if (key(r) < cursor if descending else key(r) > cursor)]
+    page = dict(source_id=source_id, capability=capability, rows=rows[:plan.limit],
+                truncated=len(rows) > plan.limit, query_id='synthetic', sql_sha256='fixture')
+    add_evidence(page, plan, total)
+    for row in page["rows"]:
+        row["evidence_id"] = source_id + ":" + row["evidence_id"]
+    return prepare_evidence_page(page, plan, arguments)
 
 
 def _unnarrowed_day_log_query(args):
@@ -270,17 +304,7 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
         else:
             plan = compile_query(capability, arguments)
             if capability == "database.comments.analyze":
-                from agentbridge.database.content import add_evidence
-                from agentbridge.database.evidence import prepare_evidence_page
-
-                day = arguments["start_date"]
-                rows = [dict(id=92, user_id=17, log_date=day, created_at=day+" 10:10:00",
-                             work_log_id=71, commenter_id=18, log_content="关联日志禁入标记",
-                             content=COMMENT_TEXT,project_id=32)] if (str(arguments["user_id"])=="17"
-                            and str(arguments.get("project_id",32))=="32") else []
-                page = dict(source_id=source_id, capability=capability, rows=rows, truncated=False, query_id='synthetic',sql_sha256='fixture')
-                add_evidence(page, plan, len(rows))
-                return prepare_evidence_page(page, plan, arguments)
+                return _comment_page(arguments, plan, source_id, capability)
             candidates = [
                 {**row, "user_id": 17, "fullname": "郑平", "project_id":32} for row in RECORDS
             ] + [

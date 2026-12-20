@@ -4,17 +4,22 @@ A cursor chooses a conversation. It cannot attest which question, task or card
 the author of a draft was looking at. No field in a view confers authority.
 """
 
-import hashlib
-import hmac
 import json
 import time
 
 from . import conversations as conv
-from . import conversation_task_focus as task_focus
+from . import conversation_task_focus as task_focus, conversation_presentation as presentation
+from . import conversation_web_views as web
+from .conversation_controls import enabled
+
+presented = web.presented
+_validate = web.validate
+receipt = presentation.receipt
 
 
 def initialize(db):
     task_focus.initialize(db)
+    presentation.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_context_keys(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), secret BLOB NOT NULL);
@@ -34,7 +39,7 @@ def initialize(db):
 
 def erase(db, cid):
     task_focus.erase(db, cid)
-    for table in ("conversation_presentations", "conversation_turn_contexts"):
+    for table in ("conversation_delivery_groups", "conversation_renderings", "conversation_presentations", "conversation_turn_contexts"):
         db.execute(
             f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)",
             (cid,),
@@ -68,59 +73,11 @@ def _link(db, turn):
     return link[0] if link else None
 
 
-def _seal(db, subject, cid, epoch, revision, seen):
-    key = db.execute("SELECT secret FROM conversation_context_keys WHERE singleton=1").fetchone()[0]
-    scope = conv.digest("web", subject, cid, epoch, revision, seen)
-    return hmac.digest(key, scope.encode(), "sha256").hex()
-
-
-def web_view(db, status, subject, cid, epoch, visible):
+def web_view(db, status, subject, cid, epoch, visible, *, before=None):
     seen = [[r["ticket"], _version(db, r, task and task["taskId"])] for r, task in visible]
-    return {"seen": seen, "viewId": _seal(db, subject, cid, epoch, status["revision"], seen)}
-
-
-def _validate(db, subject, cid, epoch, revision, context):
-    seen = context.get("seen")
-    if (
-        not isinstance(seen, list)
-        or len(seen) > 100
-        or not isinstance(context.get("viewId"), str)
-        or not context["viewId"].isascii()
-        or not hmac.compare_digest(context["viewId"], _seal(db, subject, cid, epoch, revision, seen))
-    ):
-        conv.changed()
-    return seen
-
-
-def presented(db, subject, routes, body):
-    """Register only signed web views that the original client finished rendering."""
-    status = conv.cursor(db, subject)
-    cid = status["active"]
-    if not cid or body.get("expectedRevision") != status["revision"] or not conv.available(db, cid, routes):
-        conv.changed()
-    epoch = db.execute("SELECT epoch FROM conversations WHERE id=? AND subject=?", (cid, subject)).fetchone()[
-        0
-    ]
-    context = body.get("context")
-    if not isinstance(context, dict):
-        conv.changed()
-    seen = _validate(db, subject, cid, epoch, status["revision"], context)
-    if seen:
-        # Only the last row can establish adjacency. Preserve the original
-        # presentation time for previously displayed rows on periodic refresh.
-        when = time.time()
-        db.executemany(
-            """INSERT INTO conversation_presentations(turn,surface,generation,message_id,presented,version)
-               SELECT id,'web',?,0,?,? FROM conversation_turns
-               WHERE ticket=? AND subject=? AND conversation=? AND epoch=? AND state='answered'
-               ON CONFLICT(turn,surface,message_id) DO UPDATE SET
-                 presented=excluded.presented,version=excluded.version,generation=excluded.generation
-               WHERE version!=excluded.version""",
-            [
-                (str(status["revision"]), when, version, ticket, subject, cid, epoch)
-                for ticket, version in seen
-            ],
-        )
+    revision = task_focus.revision(db, dict(subject=subject, conversation=cid, epoch=epoch))
+    return web.signed(db, subject, cid, epoch, status["revision"], seen=seen,
+                      window=before or 0, taskRevision=revision)
 
 
 def completed(db, row, answer):
@@ -137,108 +94,6 @@ def completed(db, row, answer):
     )
 
 
-def receipt(db, row, data):
-    """Acknowledge an entire, confirmed private send. Never initiate a send here."""
-    ids = data.get("messageIds")
-    if (
-        row["channel"] != "telegram"
-        or row["state"] != "answered"
-        or row["run"] != data.get("runId")
-        or hashlib.sha256(row["answer"].strip().encode()).hexdigest() != data.get("answerHash")
-        or not isinstance(ids, list)
-        or not 1 <= len(ids) <= 128
-        or any(type(n) is not int or not 0 < n < 2**63 for n in ids)
-        or ids != sorted(set(ids))
-        or data.get("complete") is not True
-    ):
-        return False
-    version = db.execute(
-        "SELECT version FROM conversation_turn_contexts WHERE turn=?", (row["id"],)
-    ).fetchone()
-    if not version or not version[0]:
-        return False
-    endpoint = row["endpoint"]
-    generation = db.execute(
-        "SELECT generation FROM conversation_members WHERE conversation=? AND endpoint=?",
-        (row["conversation"], endpoint),
-    ).fetchone()[0]
-    prior = db.execute(
-        """SELECT turn,message_id FROM conversation_presentations
-                     WHERE surface=? AND generation=? AND (turn=? OR message_id IN (SELECT value FROM json_each(?)))
-                     ORDER BY message_id""",
-        (endpoint, generation, row["id"], json.dumps(ids)),
-    ).fetchall()
-    if prior:
-        return [(r[0], r[1]) for r in prior] == [(row["id"], n) for n in ids]
-    when = time.time()
-    db.executemany(
-        "INSERT INTO conversation_presentations VALUES(?,?,?,?,?,?)",
-        [(row["id"], endpoint, generation, n, when, version[0]) for n in ids],
-    )
-    return True
-
-
-def _private(db, row, data, route):
-    """Server receipt time is an upper bound, Telegram dates have one-second precision."""
-    generation = conv.turn_generation(db, row["id"], route)
-    stamp = data["receivedAt"]
-    original = int(data["requestKey"].rsplit(":", 1)[1])
-    target = data.get("replyTo")
-    sources = db.execute(
-        """SELECT t.ticket,p.* FROM conversation_turns t JOIN conversation_presentations p ON p.turn=t.id
-           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
-           AND (p.presented<? OR (p.surface=? AND p.generation=? AND p.message_id<?))
-           ORDER BY t.ticket DESC,p.presented DESC LIMIT 500""",
-        (
-            row["subject"],
-            row["conversation"],
-            row["epoch"],
-            stamp,
-            route["id"],
-            generation,
-            original,
-        ),
-    ).fetchall()
-    seen = {}
-    selected = None
-    for r in sources:
-        if len(seen) >= 100 and r["ticket"] not in seen:
-            break
-        seen.setdefault(r["ticket"], r["version"])
-        if (
-            target is not None
-            and r["surface"] == route["id"]
-            and r["generation"] == generation
-            and r["message_id"] == target
-            and target < original
-        ):
-            selected = r["ticket"]
-            seen[selected] = r["version"]
-    if target and not selected:
-        # Explicit original replies may refer to an older page. A platform
-        # message number is meaningful only on its own, still-paired endpoint.
-        pinned = db.execute("""SELECT t.ticket,p.version FROM conversation_presentations p
-                  JOIN conversation_turns t ON t.id=p.turn
-                  WHERE p.surface=? AND p.generation=? AND p.message_id=? AND p.message_id<?
-                    AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<?""",
-                  (route["id"],generation,target,original,row["subject"],
-                   row["conversation"],row["epoch"],row["ticket"])).fetchone()
-        if pinned:
-            selected = pinned["ticket"]
-            seen[selected] = pinned["version"]
-    last = db.execute(
-        """SELECT ticket FROM conversation_turns WHERE subject=? AND conversation=? AND epoch=?
-                      AND ticket<? AND state='answered' ORDER BY ticket DESC LIMIT 1""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
-    ).fetchone()
-    # Do not silently revert to A if B's delivery is uncertain or cannot be ordered.
-    if target is not None and selected is None:
-        return [], None, "unavailable"
-    if last and last[0] not in seen and not selected:
-        return sorted(seen.items()), None, "incomplete"
-    return sorted(seen.items()), selected, "reply" if selected else None
-
-
 def capture(db, turn, route, context=None, *, incoming=None):
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
     selection = selected = None
@@ -248,33 +103,15 @@ def capture(db, turn, route, context=None, *, incoming=None):
     if memory.settings(db, row["subject"])["writing"]:
         options["mayPropose"] = True
     if incoming is not None:
-        seen, selected, selection = _private(db, row, incoming, route)
-        options["presentedBefore"] = min(row["created"], incoming["receivedAt"])
+        seen, selected, selection = presentation.private(db, row, incoming, route, options)
     elif context is None:
         # An older web client can still send new questions. It cannot attest
         # which previous item an implicit business action refers to.
         seen, selection = [], "unavailable_view"
     else:
-        if not isinstance(context, dict) or set(context) - {"seen", "viewId", "focus", "reply", "detached","skipMemory"}:
-            conv.changed()
-        seen = _validate(
-            db, row["subject"], row["conversation"], row["epoch"], row["cursor_revision"], context
-        )
-        for key in ("focus", "reply"):
-            if key not in context:
-                continue
-            n = context[key]
-            if type(n) is not int or n not in dict(seen) or (selected and selected != n):
-                conv.changed()
-            selection, selected = key, n
-        if "skipMemory" in context:
-            if context["skipMemory"] is not True:
-                conv.changed()
-            options["skipMemory"]=True
-        if "detached" in context:
-            if context["detached"] is not True or selected:
-                conv.changed()
-            selection = "detached"
+        seen, selected, selection = web.capture(db, row, context, options)
+    if not enabled("presentation-use"):
+        seen, selected, selection = [], None, "unavailable" if selected else "unavailable_view"
     task_focus.capture(db, row, options)
     if selection in (None, "reply") and seen:
         from . import conversation_task_choices
@@ -318,7 +155,7 @@ def previous_ticket(row):
 
 def source(db, row, ticket, *, require_current=True):
     ctx = row["context"]
-    if ticket not in ctx["seen"]:
+    if not enabled("presentation-use") or ticket not in ctx["seen"]:
         return None
     r = db.execute(
         """SELECT t.*,l.task_id FROM conversation_turns t
@@ -356,6 +193,7 @@ def selected_task(db, row, task, action, *, record=True):
     ctx = row.get("context")
     if not ctx:
         return
+    task_focus.check_revision(db, row)
     selected = ctx["selected"]
     for n in [selected] if selected else sorted(ctx["seen"], reverse=True):
         r = source(db, row, n, require_current=False)

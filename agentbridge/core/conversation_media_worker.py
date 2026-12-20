@@ -11,6 +11,7 @@ import json
 import math
 import numbers
 import os
+import re
 import resource
 import socket
 import sys
@@ -26,7 +27,7 @@ MAX_RENDER = 1_048_576
 MAX_CHARS = 4000
 MAX_REGIONS = 250
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "application/pdf": "PDF"}
-VERSION = "local-page/2:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
+VERSION = "local-page/3:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
 
 
 class Refuse(Exception):
@@ -201,7 +202,7 @@ def _picture(raw, mime):
             raise Refuse("pixels") from None
 
 
-def _review_region(image, box, text):
+def _review_region(image, box, text, detector, budget):
     # Conservative review gates on the actual raster passed to the detector.
     # A small or skewed box can still get a near-perfect recognition score.
     if len(box) != 4 or any(not 0 <= x <= image.width or not 0 <= y <= image.height for x, y in box):
@@ -211,22 +212,38 @@ def _review_region(image, box, text):
         return True
     if abs(y2 - y1) > 0.08 * (x2 - x1) or abs(y3 - y4) > 0.08 * (x3 - x4):
         return True
-    # The recognizer can report O as 0 or I as 1 with score 1.0. For an
-    # isolated numeric region, reject ambiguous glyph shapes and lost glyphs.
-    # Never use segmentation to infer a replacement digit.
-    if not text.isascii() or not text.isdecimal() or not ("0" in text or "1" in text):
+    # Work from the original raster, including labels in the same box.
+    # Align only substantial glyphs. Never guess which strokes to drop.
+    if not any(c in text for c in "01"):
         return False
     import cv2
     import numpy as np
 
     crop = image.crop((min(x1, x4), min(y1, y2), max(x2, x3), max(y3, y4))).convert("L")
-    _, mask = cv2.threshold(np.asarray(crop), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    pixels = np.asarray(crop)
+    _, mask = cv2.threshold(pixels, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
-    glyphs = sorted((x, width / height) for x, _, width, height, _ in stats[1:] if height >= crop.height / 4)
-    return len(glyphs) != len(text) or any(
-        (ch == "0" and ratio > 0.85) or (ch == "1" and ratio < 0.25)
-        for ch, (_, ratio) in zip(text, glyphs, strict=True)
-    )
+    glyphs = sorted((x, width, height) for x, _, width, height, _ in stats[1:] if height >= crop.height / 4)
+    chars = "".join(c for c in text if c.isalnum())
+    if len(glyphs) != len(chars) or any(
+        (ch == "0" and width / height > 0.85) or (ch == "1" and width / height < 0.25)
+        for ch, (_, width, height) in zip(chars, glyphs, strict=True)
+    ):
+        return True
+    for run in re.finditer("[0-9]+", chars):
+        if not any(c in run[0] for c in "01"):
+            continue
+        if budget[0] <= 0:
+            return True
+        budget[0] -= 1
+        left = glyphs[run.start()][0]
+        x, w, _ = glyphs[run.end() - 1]
+        number = cv2.copyMakeBorder(pixels[:, left:x+w], 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=255)
+        check = detector(cv2.cvtColor(number, cv2.COLOR_GRAY2BGR), use_det=False, use_cls=False)
+        if (tuple(check.txts or ()) != (run[0],) or len(check.scores) != 1
+                or not 0.95 <= check.scores[0] <= 1):
+            return True
+    return False
 
 
 def _ocr(image):
@@ -255,6 +272,7 @@ def _ocr(image):
     if len(result.txts) > MAX_REGIONS:
         raise Refuse("length")
     lines = []
+    budget = [16]
     for content, score, box in zip(result.txts, result.scores, result.boxes, strict=True):
         if (
             isinstance(score, bool)
@@ -272,7 +290,7 @@ def _ocr(image):
                 "box": points,
                 "score": float(score),
                 "characters": len(content),
-                "review": _review_region(image, points, content),
+                "review": _review_region(image, points, content, detector, budget),
             }
         )
     return _text("\n".join(result.txts), "ocr", lines, image.size)

@@ -873,14 +873,17 @@ class TelegramPilot:
                     result = self.gateway._request("telegram-received-source", {
                         "binding": binding, "messageId": message,
                         "conversation": {"kind": "deliver", "runId": self._record(chat, message)["run_id"],
-                                         "answerHash": content_digest},
+                                         "answerHash": content_digest, "presentationVersion": 2, "partCount": len(parts)},
                     })
                 except (TelegramUnavailable, GatewayRequestError):
                     return
                 if result.get("stopped") is True and not index:
                     self._send(chat, message, "共享会话本轮已停止，未保存回答。请检查会话状态。")
                     return
-                if result.get("allowed") is not True:
+                negotiated = result.get("presentationVersion")
+                if (result.get("allowed") is not True or
+                        (negotiated is not None or len(parts) > 1)
+                        and (negotiated != 2 or result.get("partCount") != len(parts))):
                     self._state(chat, message, "binding_changed")
                     return
             formatted = format_ordinary_telegram_message(text)
@@ -914,7 +917,8 @@ class TelegramPilot:
                             self.gateway._request("telegram-received-source", {
                                 "binding": binding, "messageId": message,
                                 "conversation": {"kind": "present", "runId": self._record(chat, message)["run_id"],
-                                                 "answerHash": content_digest, "messageIds": ids, "complete": True},
+                                                 "answerHash": content_digest, "messageIds": ids, "complete": True,
+                                                 "presentationVersion": 2, "partCount": len(parts)},
                             })
                         except (TelegramUnavailable, GatewayRequestError):
                             pass

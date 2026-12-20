@@ -14,13 +14,17 @@ const input = $("#chat-form textarea[name='message']");
 input.value = "";
 const state = {account:{}, activeStreams:new Map(), composerAttachments:[]};
 const intents = [];
+const inputLines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 const turn = createTurnContext({state, document, $, getScope:()=>scope, toast(){},
   executeChatMessage:assert.fail, api:async (_, {body}) => {
+    process.stdout.write(JSON.stringify({request:body})+"\n");
+    const result = JSON.parse((await inputLines.next()).value);
     if (body.action === "taskFocus") intents.push(body);
+    return result;
   }});
 turn.bind();
 let reference;
-for await (const line of createInterface({input:process.stdin})) {
+for await (const line of inputLines) {
   const {view, step, a, b} = JSON.parse(line);
   state.conversation = view;
   turn.adopt(view);
@@ -54,6 +58,9 @@ for await (const line of createInterface({input:process.stdin})) {
     assert.equal(turn.hasDraft(),false);
     assert.equal(input.value,"");
   }
-  await new Promise(resolve=>setImmediate(resolve));
+  if (step !== "clear") {
+    const context = await turn.prepare();
+    assert.ok(context.page && context.sequence && context.reply === reference);
+  }
   process.stdout.write(JSON.stringify(intents.splice(0))+"\n");
 }
