@@ -641,6 +641,7 @@ class HostContractStore:
             ("openclaw", "0.4.149", "L3", "sha256:ea5d27ffc5efa0e49a39d596cc4b441bf73be180c098ec99c61ea5ad92daabfd"),
             ("openclaw", "0.4.150", "L3", "sha256:9baf6c80816347de8c778cbeab8d829e7b91ea0440323a18a281f35bd94a0007"),
             ("openclaw", "0.4.151", "L3", "sha256:a7b28803de5f958961d1d006af234411e23c4efdcab6f6fbaacc295f90f947bc"),
+            ("openclaw", "0.4.152", "L3", "sha256:870d570b0418ce9728485631e42eadaf366c7afbc88d867ff1649e3ed0f9a7df"),
     )
 
     @classmethod
