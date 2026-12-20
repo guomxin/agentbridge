@@ -161,12 +161,16 @@ def test_d04_legacy_refusal_is_quarantined_without_renumbering(chat, projection,
     assert send(chat, 140, ask, "花园展通知，南门集合，初版紫藤。")["history"][0]["answer"] == ROOT
     assert versions(chat)[-1] == dict(id=code, version=6, state="current")
 
-def test_d04_polish_checks_identifiers_before_publishing_and_keeps_them_out_of_instructions(chat, projection):
+
+@pytest.mark.parametrize("suffix", [
+    "", "请逐字保留原文中的入场标记编号。", "\n请保留所有标记，不要删除编号！", " 只需润色，不得删改任何编号。",
+])
+def test_d04_polish_checks_identifiers_before_publishing_and_keeps_them_out_of_instructions(chat, projection, suffix):
     original = ROOT + "\n场次 AB-123，入场标记为 V4F83CE。"
     send(chat, 10, ORIGINAL, original)
     prior = versions(chat)
     code = prior[0]["id"]
-    request = f"取文稿 {code} 第 1 版润色，保留花园展、南门集合和初版紫藤。"
+    request = f"取文稿 {code} 第 1 版润色，保留花园展、南门集合和初版紫藤。" + suffix
     for n, bad in [(20, ROOT), (30, original.replace("V4F83CE", "V4F83CE0")),
                    (40, original.replace("AB-123", "ab-123"))]:
         result = send(chat, n, request, bad)
@@ -179,3 +183,16 @@ def test_d04_polish_checks_identifiers_before_publishing_and_keeps_them_out_of_i
     assert versions(chat)[-1]["version"] == 2
     send(chat, 70, f"取文稿 {code} 第 1 版润色，删除入场标记", ROOT)
     assert versions(chat)[-1]["version"] == 3
+
+
+@pytest.mark.parametrize("request_text,expected", [
+    ("只润色文字。换行排版，编号不要删。", True),
+    ("请校对一下，不替换标记。", True),
+    ("取初稿润色。只保留第一句。", False),
+    ("取初稿润色。请把编号换为新的标记。", False),
+    ("匿名处理后润色全文。", False),
+    ("润色后删除标记再发布。", False),
+    ("请将通知改短。", False),
+])
+def test_d04_identifier_retention_respects_explicit_edit_scope(request_text, expected):
+    assert output.polishing(request_text) is expected

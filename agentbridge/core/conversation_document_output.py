@@ -7,11 +7,23 @@ import unicodedata
 NO_DRAFT = "所选回复没有生成可用文稿，本次未修改版本。请发送「查看文稿版本」并选择有效版本，或引用原文重新编辑。"
 
 
+_POLISH = re.compile(r"润色|校对")
+_CHANGE_SCOPE = re.compile(
+    r"删|替换|去掉|移除|不(?:要|再|必|需|用)?保留|舍弃|遮盖|隐去|隐藏|隐匿|脱敏|匿名|清除|省略|摘[要录]|"
+    r"改(?:成|为|短|掉|写|名)|换(?:成|为|掉)|精简|简化|缩[短写]|压缩|另写|限.{0,6}字|"
+    r"(?:只|仅)(?:需|要|用|允许|能|可|想|让)?(?:保留|留|用|输出|写|取|包括|包含)"
+)
+_KEEP_INTACT = re.compile(
+    r"(?:不要|不得|不许|不可|不能|不应|无需|不用|禁止|切勿|勿|别|严禁|不)"
+    r"(?:再|擅自|随意|做任何)?(?:删除|删改|删减|删|替换|去掉|移除|省略|改动|改写|改|遗漏|缩短|精简|压缩)"
+)
+
+
 def polishing(message):
-    # Pure polishing retains identifiers. Summaries, redactions, replacements,
-    # formatting and other compound requests have different output contracts.
-    return bool(re.search(r"(?:润色|校对)(?:一下|一遍)?(?:[，,、 ]*(?:请)?保留[^。！？；\n]{1,256})?[。！!.]*$", message)
-                and not re.search(r"删|替换|去掉|移除|不保留|仅|只|舍弃|遮|隐|脱敏|匿名|清除|省略|改[成为短]|精简|缩短|摘要|另写", message))
+    # Document routing has already picked a unique parent. Check the entire
+    # request, including later sentences that clarify or change the edit.
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", message))
+    return bool(_POLISH.search(text) and not _CHANGE_SCOPE.search(_KEEP_INTACT.sub("", text)))
 
 
 def identifiers(text):

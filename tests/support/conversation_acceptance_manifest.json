@@ -301,7 +301,8 @@
       "conversation_document_output.d04_request_in_a_real_notice_is_valid_body",
       "conversation_document_output.d04_provenance_guard_is_hashed_and_charged_with_an_exact_single_source",
       "conversation_document_output.d04_legacy_refusal_is_quarantined_without_renumbering",
-      "conversation_document_output.d04_polish_checks_identifiers_before_publishing_and_keeps_them_out_of_instructions"
+      "conversation_document_output.d04_polish_checks_identifiers_before_publishing_and_keeps_them_out_of_instructions",
+      "conversation_document_output.d04_identifier_retention_respects_explicit_edit_scope"
     ],
     "directions": [
       "document"
