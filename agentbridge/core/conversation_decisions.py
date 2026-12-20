@@ -158,7 +158,11 @@ def _prepare(db, service, claim, decision):
     reference = None
     if decision:
         media.apply(db,claim,decision)
-    if not decision:
+    # A text-only assistant supplies instructions, not its own source.
+    # Resolve the exact quote/version in the same transaction as its dependencies.
+    writing = (decision.get("skill") if decision.get("instructions")
+               and not decision.get("clearHistory") and not decision["skill"].get("source_id") else None)
+    if not decision or writing:
         notice, reference = conversation_documents.plan(db, service, claim)
         if notice:
             decision = {"reply":notice}
@@ -213,7 +217,9 @@ def _prepare(db, service, claim, decision):
     cache = memory.scope(row)
     has_skill = bool(system) and "media" not in payload
     if not reply and "media" not in payload:
-        extra, items = ("", []) if decision or reference is not None else memory.projection(db,claim,cache)
+        extra, items = "", []
+        if writing or (not decision and reference is None):
+            extra, items = memory.projection(db, claim, cache, writing=writing)
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     payload.get("skillSystem", ""), permitted, cache,extra=extra)
         if batch is None and items:
@@ -231,6 +237,8 @@ def _prepare(db, service, claim, decision):
             history = batch.history
             if decision.get("restatement"):
                 batch.usage["rewriteSource"]=reference["ticket"]*2
+            elif reference is not None:
+                batch.usage["quoteSource"] = reference["ticket"] * 2
             if decision.get("logPrior"):
                 batch.usage["newLogRead"]=True
             if items:

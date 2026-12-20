@@ -153,6 +153,24 @@ class NanoBotGatewayClient:
         return {name: cls.from_spec(spec) for name, spec in route_specs_for(cls.host_type).items()}
 
     def _request(self, action: str, payload: dict, *, timeout=8) -> dict:
+        # The caller has already persisted the Telegram receipts. Only repeat
+        # the complete presentation acknowledgement, never deliver or receive.
+        intent = payload.get("conversation") if action == "telegram-received-source" else None
+        ack = (isinstance(intent, dict) and intent.get("kind") == "present"
+               and intent.get("complete") is True and bool(intent.get("messageIds"))
+               and bool(intent.get("runId")) and bool(intent.get("answerHash")))
+        if not ack:
+            return self._exchange(action, payload, timeout=timeout)
+        try:
+            return self._exchange(action, payload, timeout=min(timeout, 3))
+        except GatewayRequestError as exc:
+            if exc.code not in {"GATEWAY_CONNECTION_CLOSED", "GATEWAY_CONNECTION_FAILED",
+                                "GATEWAY_RESPONSE_INVALID"}:
+                raise
+        # The receiver rechecks the original binding, message ids and hash.
+        return self._exchange(action, payload, timeout=min(timeout, 3))
+
+    def _exchange(self, action: str, payload: dict, *, timeout) -> dict:
         try:
             token = _private_text(self.token_file).strip()
             if (

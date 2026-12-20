@@ -207,7 +207,17 @@ export class TelegramReferenceReply {
         if (!receipt) capture(result);
       } catch { /* Unknown transport outcomes are never replayed. */ }
       if (receipt && text === escaped && current() && active() && onConfirmed) {
-        try { await onConfirmed(receipt); } catch { /* Never retry a successful send. */ }
+        // The send is final. Reconcile only the exact confirmed presentation
+        // after a transport failure, while both original bindings still hold.
+        for (let attempt = 0; attempt < 2 && current() && active(); attempt++) {
+          try {
+            const result = await onConfirmed(receipt);
+            if (result?.allowed === false) this.api.logger.warn("AgentBridge shared presentation declined");
+            break;
+          } catch {
+            if (attempt === 1) this.api.logger.warn("AgentBridge shared presentation unconfirmed");
+          }
+        }
       }
       return Boolean(receipt);
     };

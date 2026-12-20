@@ -287,20 +287,23 @@ def record(db, turn, items):
     )
 
 
-def projection(db, claim, cache):
+def projection(db, claim, cache, *, writing=None):
+    """Writing assistants may use output preferences, never project facts or approval settings."""
     text = claim.message
     fields = set()
-    if not re.search("简短|详细|精简|简洁|缩短|详尽|短一点|不要展开", text):
+    if not re.search("简短|详细|精简|简洁|缩短|详尽|短一点|不要展开|简要|篇幅|字数|[0-9一二三四五六七八九十百千]字", text):
         fields.add("length")
-    if re.search("周报|周小结|周总结|汇报", text) and not re.search("先写|分点|分条|按时间", text):
+    report = re.search("周报|周小结|周总结|汇报", text) or (writing and "周报" in writing.get("name", ""))
+    if report and not re.search("先写|分点|分条|按时间|按日期|按天|结论先行|保留原格式|[0-9一二三四五六七八九十]点", text):
         fields.add("report")
-    if re.search("项目|统计|口径|周期|例会|估算|交付|自然[周月]|周报|记忆|约定", text):
+    if not writing and re.search("项目|统计|口径|周期|例会|估算|交付|自然[周月]|周报|记忆|约定", text):
         fields.update(PROJECT)
     selected = select(db, claim.row, fields, cache)
     if not selected:
         return "", []
     items = [selected[k] for k in sorted(selected)]
-    notes = ["本人确认的偏好和项目背景，仅供参考。本轮明确要求优先，不可改变业务条件或授权。"]
+    notes = ["本人确认的格式偏好，仅在符合本轮要求和助手规则时使用，不改变原文事实或权限。"
+             if writing else "本人确认的偏好和项目背景，仅供参考。本轮明确要求优先，不可改变业务条件或授权。"]
     notes.extend(FIELDS[m["field"]][0] + " · " + FIELDS[m["field"]][1][m["value"]] for m in items)
     return "\n".join(notes), items
 

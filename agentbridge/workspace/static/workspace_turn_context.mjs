@@ -6,7 +6,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const skip = $("#skip-memory");
   const history = $("#conversation-history");
   const page = $("#history-page");
-  let focus, quote, pinned, lastView, revision, detached = false;
+  let focus, quote, pinned, owner, receipt, detached = false;
 
   const latest = () => state.conversation;
   const ticket = m => m?.seq / 2;
@@ -25,16 +25,91 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     return {...context, ...(quote ? {reply:ticket(quote)} :
       focus ? {focus:ticket(selected || focus)} : detached ? {detached:true} : {})};
   }
-  function reset() {
-    drafts.clear();
-    skip.checked=false;
+  // A settings change fences requests, but does not transfer an unsent draft.
+  // A new conversation or a clear (new epoch) is a different owner.
+  function owns(conversation) {
+    const id = conversation?.activeId;
+    const epoch = conversation?.conversations.find(c => c.id === id)?.epoch;
+    return owner?.account === state.account && owner?.id === id && owner?.epoch === epoch;
+  }
+  function leaving(conversation) {
+    return owner?.account === state.account && Boolean(owner) && !owns(conversation);
+  }
+  function adopt(conversation) {
+    if (owner && !owns(conversation)) {
+      const discarded = input.value || hasDraft();
+      reset();
+      input.value = "";
+      state.composerAttachments = [];
+      if (discarded) toast("会话已切换或清空，原草稿未带入。", true);
+    }
+    owner = {account:state.account, id:conversation.activeId,
+      epoch:conversation.conversations.find(c => c.id === conversation.activeId)?.epoch};
+  }
+  function suspend() {
+    receipt?.scope.dispose();
+    receipt = null;
     $("#memory-skip").hidden=true;
     if (history.open) history.close();
     page.replaceChildren();
-    detached = false;
-    focus = quote = pinned = lastView = revision = null;
     bar.hidden = true;
     bar.replaceChildren();
+  }
+  function reset() {
+    suspend();
+    drafts.clear();
+    skip.checked=false;
+    state.turnNeedsReview = state.hasTurnDraft = false;
+    detached = false;
+    focus = quote = pinned = owner = null;
+  }
+  function hasDraft() {
+    return Boolean(input.value || drafts.size || quote || skip.checked);
+  }
+  function pin(context = snapshot(), historyPage = false) {
+    pinned = context && {context, historyPage, revision:latest().revision, taskId:(quote || current())?.task?.taskId};
+  }
+  function verified(view) {
+    if (!pinned) return !focus || Boolean(current());
+    const old = pinned.context;
+    const target = old.reply || old.focus;
+    const sameRevision = pinned.revision === latest().revision;
+    if (sameRevision && (old.viewId === view.viewId || pinned.historyPage)) return true;
+    const anchor = target || (!old.detached && old.seen.at(-1)?.[0]);
+    if (anchor) {
+      const version = old.seen.find(([id]) => id === anchor)?.[1];
+      if (!version || !view.seen.some(([id, hash]) => id === anchor && hash === version)) return false;
+    }
+    // Preserve the signed, original window on normal polling. Only replace
+    // its signature after a cursor change and verification of the same source.
+    if (!sameRevision) {
+      if (!target && !old.detached && JSON.stringify(old.seen) !== JSON.stringify(view.seen)) return false;
+      pin({...old, ...view});
+    }
+    return true;
+  }
+  function acknowledge(view) {
+    if (!view.viewId || !view.seen.length || !getScope().current() ||
+        (receipt?.id === view.viewId && receipt.scope.current())) return;
+    receipt?.scope.dispose();
+    const scope = getScope().child();
+    receipt = {id:view.viewId, scope};
+    const body = {action:"present", expectedRevision:latest().revision, context:view};
+    async function report(attempt) {
+      if (!scope.current() || state.conversationBlocked || latest()?.context?.viewId !== view.viewId) return;
+      try {
+        await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+      } catch (error) {
+        if (!scope.current() || state.conversationBlocked || latest()?.context?.viewId !== view.viewId) return;
+        const temporary = !error.status || error.status >= 500 || [408,429].includes(error.status);
+        if (attempt < 2 && temporary && error.code !== "CONVERSATION_CHANGED") {
+          scope.timeout(() => report(attempt+1), attempt ? 3000 : 750);
+        } else {
+          toast("未能确认网页展示记录。跨端接续请引用原消息或指定原任务。", true);
+        }
+      }
+    }
+    void report(0);
   }
   function button(label, click) {
     const el = document.createElement("button");
@@ -50,15 +125,25 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       return toast("请先移除本轮助手或附件，再切换事项。", true);
     }
     const from = scopeKey();
-    if (input.value) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked});
+    const reselected = state.turnNeedsReview && next && !quote && next.task.taskId === pinned?.taskId;
+    const implicit = reselected && !focus && !drafts.has(next.task.taskId);
+    if (!implicit && (input.value || quote || skip.checked)) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked});
     else drafts.delete(from);
     focus = next;
     detached = exit;
+    if (implicit) {
+      pin();
+      render();
+      input.focus?.();
+      return;
+    }
     const saved = drafts.get(scopeKey());
+    drafts.delete(scopeKey());
     input.value = saved?.value || "";
     pinned = saved?.pinned;
     quote = saved?.quote;
     skip.checked=Boolean(saved?.skip);
+    if (next && !quote && (!saved || reselected)) pin();
     render();
     input.focus?.();
   }
@@ -68,7 +153,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       return toast("这条消息与当前事项不同，请先退出当前事项或切回对应任务。", true);
     }
     quote = message;
-    pinned = source ? {...source,reply:ticket(message)} : snapshot();
+    pin(source ? {...source,reply:ticket(message)} : snapshot(), Boolean(source));
     render();
     input.focus?.();
   }
@@ -77,32 +162,41 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     bar.hidden = true;
     const conversation = latest();
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
-    if (revision && revision !== conversation.revision) reset();
-    revision = conversation.revision;
+    adopt(conversation);
     $("#memory-skip").hidden=!conversation.memoryReading && !skip.checked;
     const view = conversation.context;
-    const active = pinned?.focus || pinned?.reply || (!pinned?.detached && pinned?.seen.at(-1)?.[0]);
+    state.turnNeedsReview = !verified(view);
+    state.hasTurnDraft = hasDraft() || Boolean(focus || detached);
+    $("#chat-form .send-button").disabled = Boolean(state.turnNeedsReview || state.hostBlocked || input.disabled);
+    const frozen = pinned?.context;
+    const active = frozen?.focus || frozen?.reply || (!frozen?.detached && frozen?.seen.at(-1)?.[0]);
     const selected = pinned ? conversation.messages.find(m => m.seq === active * 2) : current();
     const row = quote || selected;
     const task = row?.task;
-    if (quote || isTask(row) || focus || detached || drafts.size) {
+    if (state.turnNeedsReview || quote || isTask(row) || focus || detached || drafts.size) {
       const label = document.createElement("span");
-      label.textContent = quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) :
+      label.textContent = state.turnNeedsReview ? "原文或事项已变化，请重新选择后再发送" :
+        quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) :
         isTask(row) ? "当前事项 · " + task.title + " · " + task.code :
         focus ? "原事项已更新，请重新选择" : detached ? "已退出当前事项" : "会话草稿";
       bar.hidden = false;
       bar.append(label);
-      if (quote) bar.append(button("取消引用", () => { quote = pinned = null; render(); }));
+      if (quote) bar.append(button("取消引用", () => {
+        if (state.turnNeedsReview) focus = null;
+        quote = pinned = null;
+        if (input.value) {
+          if (!focus) detached = true;
+          pin();
+        }
+        render();
+      }));
       else if (isTask(row) || focus) bar.append(button("退出事项", () => change(null, true)));
       if (detached || focus) bar.append(button("返回会话", () => change(null)));
+      if (state.turnNeedsReview && !quote && !focus) {
+        bar.append(button("不关联事项", () => { detached = true; pin(); render(); }));
+      }
     }
-    if (view.viewId && view.viewId !== lastView && view.seen.length) {
-      lastView = view.viewId;
-      const scope = getScope();
-      void api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000,
-        body:{action:"present", expectedRevision:conversation.revision, context:view}})
-        .catch(() => { if (scope.current() && lastView === view.viewId) lastView = null; });
-    }
+    acknowledge(view);
   }
   async function documentCommand(text, source) {
     if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
@@ -186,6 +280,10 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));
     const usage=message.contextUsage;
+    if (usage?.quoteSource) {
+      const seq = usage.quoteSource;
+      group.append(button("已引用第 " + seq + " 条回复", () => older(seq/2+1, seq/2)));
+    }
     if (usage?.memorySkipped || usage?.memoryFields?.length) {
       const note=document.createElement("span");
       note.textContent=usage.memorySkipped?"本轮未使用记忆":"已使用 · "+usage.memoryFields.join("、");
@@ -208,11 +306,12 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     node.append(group);
   }
   function bind() {
+    skip.addEventListener("change", render);
     $("#history-close").addEventListener("click", () => history.close());
     history.addEventListener("close", () => page.replaceChildren());
     input.addEventListener("input", () => {
       if (!latest()?.context) return;
-      if (input.value && !pinned) pinned = snapshot();
+      if (input.value && !pinned) pin();
       if (!input.value && !quote) pinned = null;
       render();
     });
@@ -224,8 +323,9 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     render();
   }
   function selection() {
-    const context=pinned || snapshot();
+    if (state.turnNeedsReview) return null;
+    const context=pinned?.context || snapshot();
     return context && skip.checked ? {...context,skipMemory:true} : context;
   }
-  return {reset, render, actions, bind, sent, previous, selection};
+  return {reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection};
 }

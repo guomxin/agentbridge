@@ -32,6 +32,10 @@ class Followup:
 class Clarify(ValueError):
     """Safe text without model input, card parameters or business data."""
 
+    def __init__(self, message, *, menu=None):
+        super().__init__(message)
+        self.menu = menu
+
 
 _HEAD = r"(?:请|麻烦)?(?:帮我)?"
 _REF = r"(?:(?:刚才|之前|刚刚|上一个|上一条|上次|当前|这个|这条|那条|这张|那张|刚才那条)的?|原)?"
@@ -244,7 +248,7 @@ def parse(message):
         return Followup(
             action, match["code"], family, explicit_resume=text.startswith(("继续原任务", "续办原任务"))
         )
-    if re.fullmatch(_HEAD + r"(继续|续办|继续办理|接着办理|继续处理|继续刚才的|继续上一个)", text):
+    if re.fullmatch(_HEAD + r"(继续|续办|继续办理|接着办理|继续处理|继续刚才的|继续上一个|继续(?:办理)?刚才的?那[个项条])", text):
         return Followup("继续")
     if re.match(
         _HEAD
@@ -297,9 +301,11 @@ def focus(db, row, ref):
     previous = last_reference(db, row)
     if ref.action in ("材料", "拟写", "改写"):
         if not previous or previous["kind"] not in ("single", "batch"):
+            if (row.get("context") or {}).get("selection") == "incomplete":
+                raise Clarify(_SELECT, menu="oa")
             if ref.contextual and (not previous or previous["kind"] != "query"):
                 return None
-            raise Clarify(_SELECT)
+            raise Clarify(_SELECT, menu="oa")
         code = previous["code"]
         if not re.search(r"\n任务编号 " + re.escape(code) + r"(?:。|\n|$)", previous["answer"]):
             raise Clarify(_SELECT)
@@ -315,7 +321,7 @@ def focus(db, row, ref):
         return replace(ref, code=code)
     if ref.detail:
         if not previous:
-            raise Clarify("请先选定本会话中的一项任务，或发送「查看第二条详情」并指定清单。")
+            raise Clarify("请先选定本会话中的一项任务，或发送「查看第二条详情」并指定清单。", menu="task")
         if previous["kind"] == "query":
             return None
         return Followup("查看", previous["code"], detail=True)
@@ -354,7 +360,7 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
 
     ctx = row.get("context")
     if ctx:
-        target = conversation_context.task_for_selection(db, row)
+        target = conversation_context.task_for_selection(db, row, accept_handoff=not (code or day))
         if target:
             query += " AND b.task_id=?"
             params.append(target)
@@ -363,7 +369,7 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
             and not (code or day)
             and ctx["selection"] in ("incomplete", "detached", "unavailable_view")
         ):
-            raise Clarify("请在共享会话中选择原任务，或提供原任务的八位编号。")
+            raise Clarify("请在共享会话中选择原任务，或提供原任务的八位编号。", menu=family or "task")
         query += """ AND EXISTS (SELECT 1 FROM conversation_task_turns x JOIN conversation_turns p ON p.id=x.turn
                       WHERE x.task_id=b.task_id AND p.ticket IN (SELECT value FROM json_each(?))
                       AND p.state='answered' AND p.conversation=b.conversation AND p.epoch=b.epoch)"""
@@ -413,4 +419,5 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
         ("日志 " if r["kind"] in ("fill", "preview") else "OA ") + r["code"] for r in matches[:5]
     )
     more = "等" if len(matches) > 5 else ""
-    raise Clarify(f"有多个候选任务，尚未操作。请先核对{examples}{more}，发送「{action}原任务」并附八位编号。")
+    raise Clarify(f"有多个候选任务，尚未操作。请先核对{examples}{more}，发送「{action}原任务」并附八位编号。",
+                  menu=family or "task")

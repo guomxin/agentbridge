@@ -791,3 +791,167 @@ test("shared files authorize one numbered page, preserve drafts and discard stal
   assert.match(f.warnings.at(-1),/原文件或会话已变化/);
   assert.equal(f.sends.length,3);
 });
+
+function signedTasks(revision=7, version="a1", epoch=1) {
+  const task = (seq,code) => ({...active.messages[1],seq,
+    task:{taskId:code,code,title:"同名审批",kind:"single",status:"waiting_user"}});
+  return {...active, revision, memoryReading:true,
+    conversations:active.conversations.map(c=>({...c,epoch})),
+    messages:[task(2,"ABC12345"),task(4,"DEF12345")],
+    context:{seen:[[1,version],[2,"b1"]], viewId:"signed-"+revision+version}};
+}
+const taskButton = (f, label, i=0) => descendants(f.$("#chat-messages")).filter(el=>
+  el.tag==="button" && el.textContent===label)[i];
+function typeDraft(f,text) {
+  f.input.value=text;
+  f.input.events.input();
+}
+
+test("setting changes keep the selected approval, parked drafts, explicit quote and skip bound to the new signed view", async () => {
+  const f=await fixture(signedTasks());
+  f.ui.render();
+  taskButton(f,"切回此事项",1).events.click();
+  typeDraft(f,"B 稍后");
+  taskButton(f,"引用这条",1).events.click();
+  taskButton(f,"切回此事项").events.click();
+  typeDraft(f,"帮我拟一个审批意见");
+  f.$("#skip-memory").checked=true;
+  f.data=signedTasks(8);
+  assert.equal(await f.ui.savePreference(null),true);
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context, focus:1, skipMemory:true});
+  assert.match(f.$("#composer-context").textContent,/ABC12345/);
+  assert.equal(f.input.value,"帮我拟一个审批意见");
+  taskButton(f,"切回此事项",1).events.click();
+  assert.equal(f.input.value,"B 稍后");
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context, reply:2});
+  taskButton(f,"切回此事项").events.click();
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context, focus:1, skipMemory:true});
+  assert.deepEqual(f.sends,[]);
+});
+
+test("refresh after a cursor conflict can restore the same conversation without dropping selection", async () => {
+  const f=await fixture(signedTasks());
+  f.ui.render();
+  taskButton(f,"切回此事项").events.click();
+  typeDraft(f,"改短一点");
+  f.$("#skip-memory").checked=true;
+  f.data = signedTasks(8);
+  assert.equal(await f.ui.refresh(),false);
+  assert.equal(f.$("#chat-form").inert,true);
+  assert.equal(await f.ui.refresh(),true);
+  assert.equal(f.$("#chat-form").inert,false);
+  assert.match(f.$("#chat-messages").textContent,/同名审批/);
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context,focus:1,skipMemory:true});
+  assert.equal(f.input.value,"改短一点");
+});
+
+test("changed card blocks button and keyboard until the same task is selected again", async () => {
+  const f=await fixture(signedTasks());
+  f.ui.render();
+  taskButton(f,"切回此事项").events.click();
+  typeDraft(f,"帮我拟一个审批意见");
+  f.$("#skip-memory").checked=true;
+  f.data=signedTasks(8,"a2");
+  await f.ui.savePreference(null);
+  assert.match(f.$("#composer-context").textContent,/重新选择/);
+  assert.equal(f.$("#chat-form .send-button").disabled,true);
+  const composer = createComposer({...f, executeChatMessage:assert.fail, toast:()=>{}});
+  await composer.sendChat({preventDefault(){},currentTarget:f.$("#chat-form")});
+  assert.equal(f.input.value,"帮我拟一个审批意见");
+  taskButton(f,"切回此事项").events.click();
+  assert.equal(f.$("#chat-form .send-button").disabled,false);
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context,focus:1,skipMemory:true});
+  assert.equal(f.input.value,"帮我拟一个审批意见");
+});
+
+test("pending tasks remain separate on refresh and never enter a different conversation or cleared epoch", async () => {
+  for (const change of [{activeId:"b"},{epoch:2}]) {
+    const f=await fixture(signedTasks());
+    f.ui.render();
+    taskButton(f,"切回此事项").events.click();
+    typeDraft(f,"只给 A");
+    f.$("#skip-memory").checked=true;
+    taskButton(f,"切回此事项",1).events.click();
+    typeDraft(f,"只给 B");
+    f.state.composerAttachments=[{sharedConversation:"a"}];
+    f.data={...signedTasks(8,"a1",change.epoch||1),activeId:change.activeId||"a"};
+    assert.equal(await f.ui.refresh(),false);
+    assert.equal(await f.ui.refresh(),false);
+    f.approvals.push(false,true);
+    await f.ui.load(f.scope);
+    assert.equal(f.state.conversationBlocked,true);
+    assert.equal(f.input.value,"只给 B");
+    await f.ui.load(f.scope);
+    f.ui.sync();
+    f.ui.render();
+    assert.equal(f.state.conversationBlocked,false);
+    assert.equal(f.input.value,"");
+    assert.deepEqual(f.state.composerAttachments,[]);
+    assert.deepEqual(f.ui.turn.selection(),f.data.context);
+    taskButton(f,"切回此事项").events.click();
+    assert.equal(f.input.value,"");
+    assert.equal(f.$("#skip-memory").checked,false);
+  }
+});
+
+test("when an implicit context cannot be rebound, preserve the text but never choose the new last task", async () => {
+  const f=await fixture(signedTasks());
+  f.ui.render();
+  typeDraft(f,"对 B 的要求");
+  f.data=signedTasks(8);
+  f.data.messages.push({...active.messages[1],seq:6});
+  f.data.context.seen.push([3,"other"]);
+  await f.ui.savePreference(null);
+  assert.equal(f.ui.turn.selection(),null);
+  assert.equal(f.$("#chat-form .send-button").disabled,true);
+  taskButton(f,"切回此事项",1).events.click();
+  assert.equal(f.input.value,"对 B 的要求");
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context,focus:2});
+  const exit=descendants(f.$("#composer-context")).find(el=>el.textContent==="退出事项");
+  exit.events.click();
+  typeDraft(f,"独立问题");
+  f.data=signedTasks(9);
+  await f.ui.savePreference({disabled:true});
+  assert.deepEqual(f.ui.turn.selection(),{...f.data.context,detached:true});
+  assert.equal(f.input.value,"独立问题");
+});
+
+test("rechecking the same web presentation retries only its receipt and stops on stale views or after two retries", async () => {
+  const f=await fixture(signedTasks());
+  const queue=[];
+  f.scope.child=()=> {
+    let active=true;
+    return {current:()=>active,dispose:()=>{active=false;},timeout:fn=>queue.push(fn)};
+  };
+  f.postError=Object.assign(new Error("offline"),{status:503});
+  f.ui.render();
+  await Promise.resolve();
+  assert.equal(queue.length,1);
+  const old=queue.shift();
+  f.data=signedTasks(7,"a2");
+  await f.ui.refresh();
+  await old();
+  assert.equal(f.posts.length,2);
+  await queue.shift()();
+  await queue.shift()();
+  assert.equal(queue.length,0);
+  assert.equal(f.posts.length,4);
+  for(const request of f.posts.slice(1)) {
+    assert.deepEqual(request,{action:"present",expectedRevision:7,context:f.data.context});
+  }
+  f.ui.render();
+  assert.equal(f.posts.length,4);
+  assert.match(f.warnings.at(-1),/展示记录/);
+  assert.deepEqual(f.sends,[]);
+});
+
+test("explicit skill quote offers a lookup of the referenced source without resending the text", async () => {
+  const data=signedTasks();
+  data.messages[1].contextUsage={quoteSource:2};
+  const f=await fixture(data);
+  f.$("#conversation-history").showModal=()=>{};
+  f.ui.render();
+  await taskButton(f,"已引用第 2 条回复").events.click();
+  assert.deepEqual(f.posts.at(-1),{action:"history",conversationId:"a",expectedRevision:7,before:2});
+  assert.deepEqual(f.sends,[]);
+});

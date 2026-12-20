@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from . import conversation_followups as followups
 from . import conversation_worklog as worklog
+from . import conversation_task_choices as choices
 from . import skill_continuity
 from .business_skills import skill_bundle, validate_binding
 from .endpoint_instances import instance_key
@@ -188,6 +189,8 @@ def describe(db, service, row, cache=None):
         return cache[key]
     link = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (row["id"],)).fetchone()
     result = None
+    if not link:
+        choices.validate_projection(db, service, row)
     if link:
         task = db.execute(
             _JOIN + " WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?",
@@ -408,6 +411,8 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
 
 def original_command(question, *, service, claim, disabled):
     try:
+        if claim and claim.row["channel"] == "telegram" and choices.command(question):
+            return True
         follow = followups.parse(question)
         if question.strip().startswith(("回到第", "回到刚才", "切回第", "切回任务", "切回原任务")):
             return True
@@ -441,6 +446,15 @@ def route(
 
     sid = decision.get("id")
     try:
+        if claim.row["channel"] == "telegram" and (command := choices.command(question)):
+            if decision["status"] != "ordinary" or claim.choice:
+                return {"reply": "请单独选择事项，不要指定其他助手。"}
+            _require(_authorized(service, subject, token, host) and still_active())
+            if command == "invalid":
+                return {"reply": "请只发送一个选择码或回复候选消息选择一项。未执行操作。"}
+            if command == "pick":
+                return choices.pick(service, claim)
+            return choices.offer(service, claim, command)
         # Explicit date-based recovery is read-only, including when the
         # referenced authorization just became ready on a different surface.
         target = original_log(question)
@@ -529,6 +543,13 @@ def route(
         pending.PendingError,
         worklog.WorkLogRequestError,
     ) as exc:
+        if (
+            getattr(exc, "menu", None) and claim.row["channel"] == "telegram"
+            and not claim.row.get("context", {}).get("selected")
+            and decision["status"] == "ordinary" and not claim.choice
+            and _authorized(service, subject, token, host) and still_active()
+        ):
+            return choices.offer(service, claim, exc.menu, fallback=str(exc))
         return {"reply": str(exc)}
     except (ValueError, KeyError, PermissionError):
         return {"reply": "无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。"}

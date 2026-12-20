@@ -325,6 +325,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     const form = event.currentTarget;
     const textarea = form.elements.message;
     if (textarea.disabled || form.inert || state.hostChanging || state.hostBlocked || state.conversationBlocked) return;
+    if (state.turnNeedsReview) {
+      toast("草稿的原文或事项已变化，请先重新选择。", true);
+      return;
+    }
     const trial = state.composerSkillTrial;
     const attachments = state.composerAttachments.map((item) => ({ ...item }));
     const message =

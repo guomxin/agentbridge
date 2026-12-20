@@ -268,6 +268,10 @@ def capture(db, turn, route, context=None, *, incoming=None):
             if context["detached"] is not True or selected:
                 conv.changed()
             selection = "detached"
+    if selection in (None, "reply") and seen:
+        from . import conversation_task_choices
+
+        conversation_task_choices.capture(db, row, route, incoming, seen, selected, options)
     db.execute(
         """INSERT INTO conversation_turn_contexts(turn,sources,selected,selection,options)
                   VALUES(?,?,?,?,?)""",
@@ -318,14 +322,20 @@ def source(db, row, ticket, *, require_current=True):
     return r
 
 
-def task_for_selection(db, row):
+def task_for_selection(db, row, *, accept_handoff=False):
     from .conversation_followups import Clarify
 
     ctx = row.get("context")
-    if not ctx or not ctx["selected"]:
+    if not ctx:
         return None
-    selected = source(db, row, ctx["selected"])
-    if not selected or not selected["task_id"]:
+    options = ctx.get("options", {})
+    if accept_handoff and not ctx["selected"] and options.get("awaitingPick"):
+        raise Clarify("请先在发出候选的私聊里选择一项，再另发指令。本次未操作，请重新获取候选。")
+    number = ctx["selected"] or (options.get("priorPick") if accept_handoff else None)
+    if not number:
+        return None
+    selected = source(db, row, number)
+    if not selected or not selected["task_id"] or options.get("stalePick"):
         raise Clarify("所选消息没有可用的原任务，或原卡已变化。请重新选择。")
     return selected["task_id"]
 
@@ -340,7 +350,9 @@ def selected_task(db, row, task, action, *, record=True):
     for n in [selected] if selected else sorted(ctx["seen"], reverse=True):
         r = source(db, row, n, require_current=False)
         if r and r["task_id"] == task["task_id"]:
-            if action not in ("查看", "材料") and not source(db, row, n):
+            options = ctx.get("options", {})
+            stale = options.get("stalePick") and n == options.get("priorPick")
+            if action not in ("查看", "材料") and (stale or not source(db, row, n)):
                 raise Clarify("原卡版本已变化，未覆盖修改。请先查看并重新选择原任务。")
             if record:
                 db.execute(

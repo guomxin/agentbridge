@@ -4,6 +4,8 @@ Run via tests/support/conversation_matrix.sh --six --skills on macOS.
 """
 
 import json
+import os
+import secrets
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -54,14 +56,16 @@ def catalog(user):
     return user.get("/api/skills").raise_for_status().json()
 
 
-def dispatch(user, bots, endpoint, prompt, choice=None, *, replay=False):
+def dispatch(user, bots, endpoint, prompt, choice=None, *, replay=False, quote=None):
     host, channel = endpoint.split("-")
     if channel == "telegram":
         assert not replay
         original = host_message(choice, prompt) if choice else prompt
-        return original, bots[host].send(original)
+        return original, bots[host].send(original, reply_to=quote)
     select_host(user, host)
     body = web_request(prompt, view(user))
+    if quote is not None:
+        body["conversation"]["context"]["reply"] = quote
     if choice:
         body["skillChoice"] = choice
     end = web_receipt(user, body)
@@ -303,6 +307,68 @@ class SkillSuite:
         )
         print("Saved assistant and one-turn overrides passed")
 
+    def writing_quotes(self, user, bots, models):
+        """Compare exact HTTP model inputs with signed Web and native Telegram replies."""
+        def memory(operation="list", **data):
+            current = view(user)
+            body = dict(action="memory", operation=operation, expectedRevision=current["revision"],
+                        conversationId=current["activeId"])
+            if operation != "list":
+                body.update(memoryRevision=memory()["revision"], requestId=secrets.token_hex(16), data=data)
+            return user.post("/api/conversations", json=body).raise_for_status().json()
+
+        # New Web requests may reference another host's private reply via
+        # the shared projection. Bot message IDs stay on their original route.
+        sources = {}
+        for index, end in enumerate(ENDPOINTS):
+            origin = end if end.endswith("telegram") else ENDPOINTS[index + 1]
+            prompt, answer = dispatch(user, bots, origin, f"复述素材 INPUT_Q{index}")
+            assert answer == f"ANSWER_Q{index}"
+            source = view(user)["messages"][-1]["seq"]
+            ref = bots[origin.split("-")[0]].last_receipt if end == origin else source // 2
+            sources[end] = (origin, source, ref, prompt, answer)
+        dispatch(user, bots, "pi-web", "无关素材 INPUT_N0")
+        memory("settings", reading=True, writing=True)
+        saved = memory("save", scope="conversation", field="report", value="first", audience="both", days=1)
+        (item,) = saved["items"]
+        receipts = []
+        for index, end in enumerate(ENDPOINTS):
+            origin, source, ref, prompt, answer = sources[end]
+            host = end.split("-")[0]
+            for skip in (False, True):
+                choice = self.selection(self.weekly) if skip else None
+                text = ("本轮不用记忆，" if skip else "") + f"请写周报，只根据我引用的原文。INPUT_W{index}"
+                before = self.counters(models)
+                actual, reply = dispatch(user, bots, end, text, choice, quote=ref)
+                calls, reads, loads = self.counters(models)
+                # The older context-engine fixture has no confirmed Telegram
+                # delivery callback. A forged or missing receipt must stop here.
+                if end == "openclaw-telegram" and os.environ.get("AB_MATRIX_RUNTIME") != "1":
+                    assert reply.startswith("未能核实这条引用") and (calls, reads, loads) == before
+                    continue
+                assert calls == {k: n + int(k == host) for k, n in before[0].items()}
+                assert reads == before[1] and loads == before[2] + 1 and reply == f"ANSWER_W{index}"
+                body = models[host].calls[-1]
+                rows = body["messages"]
+                assert [r["role"] for r in rows] == ["system", "user", "assistant", "user"]
+                assert [content(r) for r in rows[1:]] == [prompt, answer, actual]
+                system = content(rows[0])
+                assert system.count(self.bundles[self.weekly]["content"]) == 1
+                assert system.count("周报结构 · 先写结论") == int(not skip)
+                assert not marks(system) and not body.get("tools") and not body.get("previous_response_id")
+                latest = view(user)["messages"][-1]
+                usage = latest["contextUsage"]
+                assert latest["skill"]["id"] == self.weekly and usage["quoteSource"] == source
+                assert usage.get("memoryFields", []) == ([] if skip else ["周报结构"])
+                assert bool(usage.get("memorySkipped")) == skip
+                receipts.append(dict(origin=origin, endpoint=end, skip=skip, replySeq=latest["seq"]))
+        memory("delete", id=item["id"])
+        visible = {m["seq"] for m in view(user)["messages"]}
+        assert all((r["replySeq"] in visible) == r["skip"] for r in receipts)
+        memory("settings", reading=False, writing=False)
+        print("Exact skill quotes, preference skips and revocation passed", len(receipts))
+        return receipts
+
     def revoke_and_check(self, user, bots, models):
         # Even summaries produced on a different host may contain material from a revoked source.
         self.turn(user, bots, models, "nanobot-web", "before-revoke", SUMMARY, LOG)
@@ -430,6 +496,8 @@ class SkillSuite:
         self.check_preference(user, bots, models)
         create("只改写与换日期")
         followups = self.log_continuations(user, bots, models, cross)
+        create("按所选原文写周报")
+        writing = self.writing_quotes(user, bots, models)
         create("来源及助手撤权")
         self.revoke_and_check(user, bots, models)
         assert not self.service.denied_business_attempts
@@ -448,6 +516,7 @@ class SkillSuite:
             "cases": [case[0] for case in cases],
             "turns": self.records,
             "logContinuations": followups,
+            "writingQuotes": writing,
             "logQueries": len(self.observer.queries),
             "skillLoads": self.load_count(),
             "catalogAndVersionChecks": True,

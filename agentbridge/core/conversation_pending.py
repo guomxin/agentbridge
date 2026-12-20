@@ -24,6 +24,10 @@ class PendingError(ValueError):
     """A fixed, public explanation suitable for the direct reply."""
 
 
+class ChooseList(PendingError):
+    menu = "query"
+
+
 _CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA 待办。"
 _EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
 _UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
@@ -218,8 +222,8 @@ def _chosen(db, claim, authority, *, fresh=True):
     ctx = row.get("context")
     if ctx:
         if ctx["selection"] in ("incomplete", "unavailable_view") and not code:
-            raise PendingError("清单展示尚未核实，请先在共享会话中查看或引用原清单。")
-        task = conversation_context.task_for_selection(db, row) or task
+            raise ChooseList("清单展示尚未核实，请先在共享会话中查看或引用原清单。")
+        task = conversation_context.task_for_selection(db, row, accept_handoff=not (code or selected.recent)) or task
     visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
@@ -235,7 +239,7 @@ def _chosen(db, claim, authority, *, fresh=True):
     if not sources:
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")
     if len(sources) != 1 and not selected.recent:
-        raise PendingError("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
+        raise ChooseList("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
     if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
         raise PendingError(_CHANGED)

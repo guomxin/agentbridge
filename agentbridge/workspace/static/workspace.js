@@ -564,14 +564,20 @@ async function loadHostChoices(scope = sessionScope) {
   try {
     const [choices] = await Promise.all([scopedApi(scope)("/api/hosts"), conversations.load(scope)]);
     scope.assertCurrent();
-    if (state.conversation?.activeId) {
+    if (state.conversation?.activeId && !state.conversationBlocked) {
       skillPicker.clear();
       clearComposerTrial();
-      clearComposerAttachments();
+      if (state.composerAttachments.some(item => item.sharedConversation !== state.conversation.activeId)) {
+        clearComposerAttachments();
+      }
     }
+    renderComposerAttachments();
     showHostChoices(choices);
   } catch (error) {
-    if (scope.current()) toast(friendlyError(error), true, "host-options");
+    if (scope.current()) {
+      conversations.block("未能核对宿主与会话，请刷新对话后重试。");
+      toast(friendlyError(error), true, "host-options");
+    }
   }
 }
 
@@ -633,8 +639,17 @@ async function reloadHostWorkspace({message, attachments, skillTrial, skillChoic
   const trial = skillTrial ?? state.composerSkillTrial;
   const choice = skillChoice ?? state.composerSkillChoice;
   const conversationId = state.conversation?.activeId;
+  const epoch = state.conversation?.conversations.find(c => c.id === conversationId)?.epoch;
   const account = state.account;
-  const reload = enterWorkspace(account, sharedChoices);
+  // enterWorkspace clears controls synchronously. Retain tab-local context
+  // through that reset only; load() verifies ownership before enabling sends.
+  let reload;
+  state.refreshingWorkspace = true;
+  try {
+    reload = enterWorkspace(account, sharedChoices);
+  } finally {
+    state.refreshingWorkspace = false;
+  }
   const scope = sessionScope;
   // Private views reset synchronously. Restore before waiting for history so
   // later edits cannot be overwritten. Shared switches keep the textarea.
@@ -644,7 +659,9 @@ async function reloadHostWorkspace({message, attachments, skillTrial, skillChoic
   if (input.value !== draft) input.value = draft;
   await reload;
   if (scope.current() && choice && !trial && !state.conversationBlocked &&
-      conversationId === state.conversation?.activeId && !state.composerSkillChoice) {
+      conversationId === state.conversation?.activeId &&
+      epoch === state.conversation?.conversations.find(c => c.id === conversationId)?.epoch &&
+      !state.composerSkillChoice) {
     // Recheck against the newly loaded catalog. A stale choice must not turn
     // into an automatic match when the user switches hosts or refreshes.
     void skillPicker.expand(choice);
@@ -809,6 +826,7 @@ async function selectSkill(item, catalog, example) {
   skillPicker.choose(item, catalog);
   if (example && !input.value.trim()) {
     input.value = example;
+    input.dispatchEvent(new Event("input"));
     const slot = example.indexOf("____");
     if (slot >= 0) input.setSelectionRange(slot, slot + 4);
   } else if (example) toast("已选择助手，保留了输入框中的原文。");
@@ -1309,7 +1327,8 @@ async function executeChatMessage(
   skillChoice,
   contextOverride,
 ) {
-  if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId && (form.inert || state.hostBlocked)) return;
+  if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId &&
+      (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) return;
   const scope = sessionScope;
   const api = scopedApi(scope);
   dismissTerminalLiveMessages();
@@ -1361,7 +1380,7 @@ async function executeChatMessage(
   } catch (error) {
     if (!scope.current() || (isCancellation(error) && !state.conversation?.activeId)) return;
     if (error.code === "HOST_REVISION_CONFLICT" || error.code === "CONVERSATION_CHANGED") {
-      if (await reloadHostWorkspace({message, attachments, skillTrial, skillChoice})) {
+      if (await reloadHostWorkspace(contextOverride ? {} : {message, attachments, skillTrial, skillChoice})) {
         const reason = error.code === "CONVERSATION_CHANGED"
           ? "会话已更新，草稿未发送。请核对会话后再发送。" : friendlyError(error);
         toast(reason, true, "host-default");
@@ -2076,7 +2095,7 @@ async function checkClientVersion() {
     const result = await api("/api/client-version");
     scope.assertCurrent();
     const runActive = state.activeStreams.size > 0;
-    const composing = state.hostChanging || state.composerSkillChoice || state.composerAttachments.length ||
+    const composing = state.hostChanging || state.composerSkillChoice || state.composerAttachments.length || state.hasTurnDraft ||
       $("#chat-form").elements.message.value;
     if (result.version && result.version !== CLIENT_VERSION && !runActive && !composing && canAutoReloadSkillEditor()) {
       location.reload();

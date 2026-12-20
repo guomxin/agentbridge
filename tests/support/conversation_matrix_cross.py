@@ -2,8 +2,31 @@
 
 import json
 import re
+import time
 
 from tests.support.conversation_matrix import view
+from tests.support.conversation_matrix_skills import dispatch
+
+
+def _choose_private(suite, labels, source, a, b, previous, other):
+    """Resolve ambiguity on each private transport, then change Bot for the operation."""
+    bots = [name for name in labels if name.endswith("-telegram")]
+    target = bots[(bots.index(source) + 1) % len(bots)]
+    before = suite.task_ids()
+    time.sleep(1.02 - time.time() % 1)
+    _, menu = dispatch(suite.user, suite.bots, source, "继续刚才那个")
+    assert "只定位" in menu and "补签" not in menu
+    assert all(task["code"] not in menu and task["taskId"] not in menu for task in (a, b))
+    first, second = re.findall(r"选 (\d{4})$", menu, re.MULTILINE)
+    assert first != second and before == suite.task_ids()
+    # A has just been edited. Select the less recent B to rule out latest-task fallback.
+    suite.check_turn(source, "选 " + second, "single", original=b)
+    suite.check_turn(target, "继续原任务", "single", original=b)
+    for task, initial in ((a, previous), (b, other)):
+        with suite.draft(task) as (_, _, current):
+            assert all(current[key] == initial[key] for key in ("draftId", "revision", "values"))
+        assert not suite.resumptions(task)
+    print("Private choice and original task handoff", source, target)
 
 
 def run_opinions(suite, labels):
@@ -54,6 +77,8 @@ def run_opinions(suite, labels):
             assert not suite.resumptions(a) and suite.effects() == (0, 0)
             pairs.append((source, target))
             print("Original card edited with sibling unchanged", source, target)
+        if source.endswith("-telegram"):
+            _choose_private(suite, labels, source, a, b, previous, other)
         result = suite.check_turn(source, "取消原任务 " + a["code"], "single", original=a)
         assert result["status"] == "canceled"
         for target in labels:

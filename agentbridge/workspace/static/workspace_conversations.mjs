@@ -94,7 +94,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   function reset() {
     memory.reset();
-    turn.reset();
+    if (state.refreshingWorkspace) turn.suspend();
+    else turn.reset();
     if (panel.open) panel.close();
     panel.inert = false;
     saving = false;
@@ -129,7 +130,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     form.inert = Boolean(saving || state.conversationBlocked || state.hostChanging);
     state.hostBlocked = Boolean(!state.hostChoices?.default_instance_id || state.hostChoices.default_unavailable ||
       (active && (!member || !active.available)));
-    $("#chat-form .send-button").disabled = state.hostBlocked || Boolean(form.elements.message.disabled);
+    $("#chat-form .send-button").disabled = Boolean(state.hostBlocked || state.turnNeedsReview || form.elements.message.disabled);
     if (state.conversationBlocked) return;
     notice.hidden = !active && open.hidden && !state.conversation?.revision;
     if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请退出共享或关闭会话。";
@@ -143,7 +144,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (panel.open) panel.close();
     state.conversationBlocked = true;
     memory.reset();
-    turn.reset();
+    turn.suspend();
     clearSendError();
     sync();
     chat.replaceChildren();
@@ -156,6 +157,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
     try {
       const result = await request(scope);
       scope.assertCurrent();
+      if (turn.leaving(result) && (turn.hasDraft() || state.composerAttachments.length)
+          && !confirm("会话已切换或清空。继续刷新将丢弃原会话的未发草稿和附件，继续吗？")) {
+        block("已保留原草稿并暂停发送。请在原页面切回原会话，或刷新后放弃草稿。");
+        return;
+      }
+      turn.adopt(result);
       state.conversation = result;
       state.conversationBlocked = false;
     } catch (error) {
@@ -229,7 +236,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function render() {
     if (!selected()?.available) {
       nodes.clear();
-      turn.reset();
+      turn.suspend();
       chat.replaceChildren();
       return;
     }
@@ -240,7 +247,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (message.sharedFiles ? "files:" + message.sharedFiles.map(f=>f.id).join() : "") + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + (message.sharedFiles ? "files:" + state.conversation.revision + ":" + message.sharedFiles.map(f=>f.id).join() : "") + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -267,13 +274,20 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   async function refresh({switchingHost = false} = {}) {
     // Periodic polling must not abort the selector's own cursor check.
-    if ((state.hostChanging && !switchingHost) || saving || state.activeStreams.size || state.conversationBlocked || panel.open) return false;
+    if ((state.hostChanging && !switchingHost) || saving || state.activeStreams.size || panel.open) return false;
+    const recovering = state.conversationBlocked;
+    if (recovering && (!state.conversation?.activeId || !state.hostChoices)) return false;
     const scope = getScope().replace("conversation-read");
     try {
       const result = await request(scope);
       if (!scope.current() || state.activeStreams.size || saving) return false;
       const previous = state.conversation;
-      if (result.revision !== previous.revision || result.activeId !== previous.activeId) {
+      // Another tab may already have returned to this exact conversation.
+      // Never silently enter a different conversation or a cleared epoch.
+      if (recovering) {
+        if (!turn.owns(result) || !result.context) return false;
+        state.conversationBlocked = false;
+      } else if (result.revision !== previous.revision || !turn.owns(result)) {
         block("会话已在其他页面或设备上更改，请刷新对话后核对。");
         return false;
       }
@@ -295,9 +309,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const preference = body.action === "preference";
     const switching = ["create", "select", "leave"].includes(body.action)
       || body.action === "close" && body.conversationId === state.conversation.activeId;
-    const hasDraft = $("#chat-form textarea[name='message']").value.trim() || state.composerAttachments.length
+    const hasDraft = turn.hasDraft() || state.composerAttachments.length
       || state.composerSkillChoice || state.composerSkillTrial;
-    if (switching && hasDraft && !confirm("切换会话将丢弃当前未发送的草稿和附件，继续吗？")) return;
+    if ((switching || body.action === "clear") && hasDraft &&
+        !confirm("当前及其他事项未发送的草稿和附件将丢失，继续吗？")) return;
     const scope = getScope();
     scope.replace("conversation-read").dispose();
     saving = panel.inert = true;
@@ -317,7 +332,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return true;
       }
       // Replace the entire scope to cancel old readers and detach private SSE.
-      await reload(switching);
+      await reload(switching || (body.action === "clear" && Boolean(hasDraft)));
     } catch (error) {
       if (!scope.current()) return;
       if (error.code === "CONVERSATION_CHANGED") block("会话已更改，请刷新对话后核对。");

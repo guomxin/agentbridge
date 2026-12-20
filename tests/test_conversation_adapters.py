@@ -335,3 +335,36 @@ def test_shared_turn_bounds_the_actual_payload_before_the_model(overflow):
     assert run(session, generate=generate) == STOPPED
     generate.assert_not_awaited()
     assert session.actions == ["open", "stop"]
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+@pytest.mark.parametrize("event", ["lost", "offline", "refused", "denied", "incomplete", "deliver", "receive"])
+def test_private_receipt_recovery_cannot_repeat_delivery_or_intake(host, event, tmp_path, monkeypatch):
+    from agentbridge.workspace.gateway import GatewayRequestError
+    from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient, PiGatewayClient
+    import copy
+
+    base = dict(url="http://127.0.0.1:12345", token_file=tmp_path / "unused", instance_id="isolated")
+    client = PiGatewayClient(**base, adapter_version="test") if host == "pi" else NanoBotGatewayClient(**base)
+    intent = dict(kind=event if event in ("receive", "deliver") else "present",
+                  complete=event != "incomplete", messageIds=[17, 18], runId="turn", answerHash="a" * 64)
+    request = dict(messageId=11, binding={"generation": 1}, conversation=intent)
+    calls = []
+
+    def exchange(action, payload, *, timeout):
+        calls.append((action, copy.deepcopy(payload)))
+        if event == "refused":
+            return {"allowed": False}
+        if event == "lost" and len(calls) == 2:
+            return {"allowed": True}
+        code = "GATEWAY_CONNECTION_CLOSED" if event != "denied" else "BINDING_UNAVAILABLE"
+        raise GatewayRequestError(code, "synthetic")
+
+    monkeypatch.setattr(client, "_exchange", exchange)
+    action = "telegram-received-source"
+    if event in ("lost", "refused"):
+        assert client._request(action, request)["allowed"] is (event == "lost")
+    else:
+        with pytest.raises(GatewayRequestError):
+            client._request(action, request)
+    assert calls == [(action, request)] * (2 if event in ("lost", "offline") else 1)

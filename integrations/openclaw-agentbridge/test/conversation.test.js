@@ -25,6 +25,7 @@ function fixture(options = {}) {
     }
     assert.equal(name, "agentbridge_host_conversation");
     calls.push(args);
+    if (args.action === "present" && options.present) return options.present(entry);
     if (args.action === "open") return options.open ?? SHARED;
     if (args.action === "receive") return options.receive ?? {mode:"shared"};
     return {allowed:options.reject !== args.action};
@@ -352,5 +353,28 @@ test("recompute the byte budget before projecting shared input", async () => {
     const result=await openConversation({client,scope:{},message:MESSAGE,active:()=>true});
     assert.equal(result.mode,"stop");
     assert.deepEqual(actions,["open","stop"]);
+  }
+});
+
+test("shared presentation recovery retries only an unchanged confirmed receipt", async () => {
+  for (const mode of ["lost", "offline", "revoked", "declined"]) {
+    let attempts = 0;
+    const f = runtimeTelegram({present(entry) {
+      attempts++;
+      if (mode === "declined") return {allowed:false};
+      if (mode === "revoked") entry.policy = "deny";
+      if (attempts === 1 || mode === "offline") throw Error("receipt transport");
+      return {allowed:true};
+    }});
+    const turn = intake(f.plugin);
+    Object.assign(turn.event, {runId:"dispatch-1",suppressUserDelivery:false,sourceReplyDeliveryMode:"auto"});
+    assert.equal((await turn.dispatch()).queuedFinal, true);
+    assert.equal(f.native.length, 1);
+    assert.equal(attempts, ["lost","offline"].includes(mode) ? 2 : 1);
+    const receipts = f.calls.filter(c => c.action === "present");
+    assert.deepEqual(receipts.at(-1), receipts[0]);
+    assert.deepEqual(receipts[0].data.messageIds, [456]);
+    assert.deepEqual(f.calls.filter(c => c.action !== "present").map(c => c.action),
+      ["receive", "open", "finish", "deliver"]);
   }
 });

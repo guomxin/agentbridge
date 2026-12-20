@@ -338,6 +338,10 @@ def resolve(
         if not selected:
             return {}
         item, profile, scope, optional = selected
+        # A fresh scoped read cannot consume arbitrary quoted history. Only
+        # the dedicated change-of-date path above can validate a prior source.
+        if scope and not follow and claim and claim.row.get("context", {}).get("selection") == "reply":
+            return {"reply": "新查询不能与本次引用合并。请取消引用后单独查询，或引用原日志总结并说明要改查的日期。"}
         source = scope["source_id"] if scope else ""
         _require(_authorized(service, subject, token, host) and still_active())
         binding, bundle = _load(service, subject, host, item, profile, source)
