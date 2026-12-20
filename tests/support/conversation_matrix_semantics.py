@@ -66,6 +66,7 @@ def exercise(suite, user, bots, models, create):
                 edited, wire = send(
                     target, prompt, choice=suite.selection(suite.weekly)
                 )
+                assert edited["text"] == f"ANSWER_EDIT{i}{j} · ANSWER_ROOT{i}"
                 assert edited["document"] == {
                     "id": doc,
                     "version": j + 3,

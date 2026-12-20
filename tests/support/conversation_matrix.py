@@ -48,7 +48,12 @@ class Model:
                 return self.skill_reply(messages), None
             count = sum(row["role"] == "assistant" for row in messages)
             return f"{self.host} 收到消息，当前可见 {count} 轮历史。", None
-        return tags[-1].replace("INPUT_", "ANSWER_"), None
+        reply = tags[-1].replace("INPUT_", "ANSWER_")
+        # In this fixture the whole draft is an opaque identifier. A polished
+        # answer must carry that literal from the actual source provided.
+        if "润色" in content(messages[-1]) and len(messages) >= 2 and messages[-2]["role"] == "assistant":
+            reply += " · " + content(messages[-2])
+        return reply, None
 
 
 def instance_id(host):

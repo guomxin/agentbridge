@@ -123,7 +123,10 @@ def run(users, bots, models, labels, *, cross=False):
         print("Document", index + 1, label)
     assert len(set(pairs)) == 36
     evidence["orderedPairs"] = pairs
-    assert send("openclaw-telegram", "取最初版润色 INPUT_ORIG1") == "ANSWER_ORIG1"
+    assert send("openclaw-telegram", "取最初版润色 INPUT_ORIG1") == "ANSWER_ORIG1 · ANSWER_D0"
+    assert view(user)["messages"][-1]["document"] == {
+        "id": version["id"], "version": len(steps) + 1, "state": "current",
+    }
     assert marks(models["openclaw"].calls[-1]) == ["INPUT_D0", "ANSWER_D0", "INPUT_ORIG1"]
     assert not view(users["b"])["messages"]
     evidence["root"] = True
