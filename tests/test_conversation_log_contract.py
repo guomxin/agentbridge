@@ -88,6 +88,48 @@ def test_switch_back_from_comments_does_not_inherit_comment_mode(lab, chat, read
 
 
 @pytest.mark.parametrize("mode", [None, skills.MODE])
+@pytest.mark.parametrize("query", [
+    "改查日志，不看评论",
+    "请改查原范围的工作日志正文，不再看留言。",
+    "不看评语，改看日志内容",
+    "只看日志正文，不含评论",
+])
+def test_explicit_log_only_recheck_keeps_original_scope(chat, reads, mode, query):
+    # The original grant covers logs only. Excluding comments cannot require
+    # comment access or change the person, day, project, or source.
+    chat(skills.LOGS + "，项目编号32", "原总结标记", choose=mode)
+    result = chat(query, "本轮核实", choose=mode, reply=1)
+    assert len(reads) == 2 and reads[0] == reads[1] and reads[1][0] == LOGS
+    assert not result["history"] and "蓝湾资料" in result["skillSystem"]
+    assert "原总结标记" not in str(result) and "评论独有标记" not in str(result)
+
+
+@pytest.mark.parametrize("mode", [None, skills.MODE])
+def test_excluding_comments_never_overrides_a_read_restriction(lab, chat, reads, mode):
+    flow.grant_comments(lab)
+    question = "改查日志，不看评论"
+    assert chat(question, choose=mode)["directReply"] and not reads
+    chat(skills.LOGS, "原日志摘要", choose=mode)
+    chat("请仅凭评论确认是否完成", "旧评论标记", choose=mode, reply=2)
+    for conflict in (
+        "不要查，" + question, question + "，不要再查", "改查日志，不看评论也不看正文",
+        "不看评论，改查日志，按评论复核", "改查全部人员的日志，不看评论",
+        "改查日志，不看评论，只限标题包含项目的记录", "只用本轮内容，" + question,
+    ):
+        blocked = chat(conflict, choose=mode, reply=3)
+        assert blocked["directReply"] and not blocked["history"] and "skillSystem" not in blocked
+    assert [k for k, _ in reads] == [LOGS, COMMENTS]
+    resumed = chat(question, "仅日志", choose=mode, reply=3)
+    assert not resumed["history"] and "蓝湾资料" in resumed["skillSystem"]
+    assert "评论独有标记" not in str(resumed) and "旧评论标记" not in str(resumed)
+    assert len(reads) == 3 and reads[-1] == reads[0]
+    IndependentDatabase(lab.service.home).grants.set(skills.OWNER, [], source_id=skills.SOURCE)
+    with pytest.raises(WorkspaceConflictError, match="CONVERSATION_CHANGED"):
+        chat(question, choose=mode, reply=2)
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize("mode", [None, skills.MODE])
 def test_new_sibling_log_cannot_supply_its_comments(lab, chat, reads, monkeypatch, mode):
     flow.grant_comments(lab)
     before = scenarios.RECORDS

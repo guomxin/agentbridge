@@ -3,6 +3,7 @@ import json
 import re
 
 from . import conversations as conv
+from . import conversation_document_output as output
 from .conversation_controls import enabled
 
 _KIND = re.compile(r"通知|邮件|周报|报告|备忘录|备忘|函件|公告|方案")
@@ -141,7 +142,8 @@ def directory(db, service, row, cache, *, project=False):
                 break
             sources.append(ref)
         else:
-            if sources and sources[0]["ticket"] == ticket and chain(db, sources[0], cache):
+            if (sources and sources[0]["ticket"] == ticket and chain(db, sources[0], cache)
+                    and not output.blocked(db, sources[0])):
                 if project:
                     lines = row["answer"].splitlines()
                     if len(lines) <= position:

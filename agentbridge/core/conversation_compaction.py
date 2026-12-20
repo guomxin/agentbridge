@@ -154,11 +154,13 @@ def index(db, row, answer):
         return
     if db.execute(
         """SELECT 1 FROM conversation_decisions WHERE turn=? AND (reply_hash IS NOT NULL OR skill IS NOT NULL)
+                     UNION ALL SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+                        AND json_extract(options,'$.decision.reason')='document_no_draft'
                      UNION ALL SELECT 1 FROM conversation_documents WHERE turn=?
                      UNION ALL SELECT 1 FROM conversation_provenance WHERE turn=?
                      UNION ALL SELECT 1 FROM conversation_task_turns WHERE turn=?
                      UNION ALL SELECT 1 FROM conversation_references WHERE turn=?""",
-        (row["id"],) * 5,
+        (row["id"],) * 6,
     ).fetchone():
         return
     try:

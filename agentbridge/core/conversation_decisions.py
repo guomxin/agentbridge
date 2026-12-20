@@ -7,7 +7,7 @@ Raw instructions and database rows exist only in the response to the claiming ad
 from dataclasses import dataclass
 
 from . import conversation_quality as quality, conversation_intent as intents
-from . import conversation_document_evidence as evidence
+from . import conversation_document_evidence as evidence, conversation_document_output
 from .conversation_controls import enabled
 from datetime import datetime
 from hashlib import sha256
@@ -238,11 +238,14 @@ def _prepare(db, service, claim, decision):
             items = memory.projection(db, claim, cache, writing=writing)
         if row.get("context",{}).get("options",{}).get("newDocument"):
             decision = {**decision, "newDocument": True}
+        # A trusted edit binding is charged and hashed like other system text,
+        # without inventing a skill assignment or a new authority dependency.
+        instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""))
         batch = compaction.assemble(db, service, claim, decision, reference,
-                                    payload.get("skillSystem", ""), permitted, cache,items=items)
+                                    instructions, permitted, cache, items=items)
         if batch is None and items:
             batch = compaction.assemble(db, service, claim, decision, reference,
-                                         payload.get("skillSystem",""),permitted,cache)
+                                         instructions, permitted, cache)
         if batch is None:
             # No generative call, clipped quotation or half-created version.
             db.execute("DELETE FROM conversation_documents WHERE turn=? AND state='pending'",(tid,))

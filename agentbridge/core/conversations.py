@@ -322,6 +322,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
     # Direct replies and file operations do not consume the recent text window.
     # Filter before LIMIT, otherwise one confirmation disables early summaries.
     filters = """AND d.reply_hash IS NULL
+        AND declined_document IS NOT 1
         AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
         AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)""" if ordinary else ""
     params = [cid, epoch, before if before is not None else 2**63-1]
@@ -345,7 +346,9 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
         params.append(project_scope.get("project"))
     selected = []
     for row in db.execute(
-        """SELECT t.*,d.skill,d.reply_hash,c.usage FROM conversation_turns t
+        """SELECT t.*,d.skill,d.reply_hash,c.usage,
+        CASE WHEN json_valid(c.options) THEN json_extract(c.options,'$.decision.reason')='document_no_draft'
+        END AS declined_document FROM conversation_turns t
         LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
         WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<? """ + filters + " ORDER BY ticket DESC LIMIT ?",
@@ -400,7 +403,7 @@ def view(db, subject, routes, *, service=None, before=None):
             )
         )
         if valid and cid == status["active"]:
-            from . import conversation_context, conversation_documents
+            from . import conversation_context, conversation_documents, conversation_document_output
             visible = []
             window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before))
             if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
@@ -433,7 +436,10 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"contextUsage":usage} if usage and idx else {}),
                             **({"sharedFiles":attachments} if attachments and not idx else {}),
                             **({"document":document} if document and idx else {}),
-                            **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"] and not decisions.media.restricted(db,turn["id"]) else {}),
+                            **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"]
+                               and not decisions.media.restricted(db,turn["id"])
+                               and not turn["declined_document"]
+                               and not (turn["attempt"] and conversation_document_output.no_draft(turn["answer"])) else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=turn[column],

@@ -343,7 +343,8 @@ def _open(db, row, data, run, service):
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
         for r in conv.recent(db, row["conversation"], row["epoch"])
-        if not r["reply_hash"] and not decisions.media.restricted(db,r["id"]) and decisions.permitted(db, None, r)
+        if not r["reply_hash"] and not r["declined_document"]
+        and not decisions.media.restricted(db,r["id"]) and decisions.permitted(db, None, r)
     ]
     snapshot = conv.digest(row["id"], run, row["epoch"], row["input_hash"], history)
     db.execute(

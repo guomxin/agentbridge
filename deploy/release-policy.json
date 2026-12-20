@@ -1,14 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "6a3489c4e801"
+    "6b7aa361608b"
   ],
-  "dataCompatibility": "reviewed-schema-transition",
-  "reason": "Add immutable delivery batches and page-specific render receipts. Fact policy 4 and guarded document provenance are forward only. Verified idempotent on four schema-only copies. Do not run earlier readers after cutover.",
-  "schemaTransitions": {
-    "agentbridge.db": {
-      "beforeSha256": "3fc83a5f85af62ecbb2911802c41a01651d256303aa10854320a5eb8a9abc291",
-      "afterSha256": "d4f4c67ec593fe73fc5f00b74b81b5cfae0ea7cf7b1c3ef8e6e82a3a4cfb1366"
-    }
-  }
+  "dataCompatibility": "no-migration",
+  "reason": "Keep policy 4, delivery and rendering receipts. Bind document edits to the verified text, guard draft promotion and clarify log scope. No schema change on any of the four databases."
 }

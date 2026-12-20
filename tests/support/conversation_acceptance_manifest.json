@@ -295,7 +295,12 @@
       "conversation_presentation.missing_or_damaged_fragments_are_not_complete_proof",
       "conversation_presentation.late_and_same_second_receipts_do_not_extend_a_cross_surface_snapshot",
       "conversation_boundaries.d04_web_origin_without_delivery_and_q07_supplemental_view",
-      "conversation_boundaries.d04_explicit_read_receipt_points_back_to_its_version"
+      "conversation_boundaries.d04_explicit_read_receipt_points_back_to_its_version",
+      "conversation_document_output.d04_directory_read_edit_refusal_preserves_head_and_allows_explicit_recovery",
+      "conversation_document_output.d04_non_drafts_never_publish_a_root_or_a_revision",
+      "conversation_document_output.d04_request_in_a_real_notice_is_valid_body",
+      "conversation_document_output.d04_provenance_guard_is_hashed_and_charged_with_an_exact_single_source",
+      "conversation_document_output.d04_legacy_refusal_is_quarantined_without_renumbering"
     ],
     "directions": [
       "document"
@@ -696,6 +701,8 @@
     "supplement": [
       "conversation_log_contract.unavailable_or_conflicting_reads_do_not_reuse_quoted_summary",
       "conversation_log_contract.switch_back_from_comments_does_not_inherit_comment_mode",
+      "conversation_log_contract.explicit_log_only_recheck_keeps_original_scope",
+      "conversation_log_contract.excluding_comments_never_overrides_a_read_restriction",
       "conversation_log_contract.followup_requires_the_original_sealed_receipt",
       "conversation_log_contract.cutoff_applies_to_initial_read_and_original_rewrite",
       "conversation_log_contract.legacy_proof_hidden_without_retargeting_and_clear_discards_new_locators",

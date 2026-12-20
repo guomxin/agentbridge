@@ -47,8 +47,14 @@ _COMMENT_EVIDENCE = re.compile(
     r"日志|[这该]条|判断|核实|补查|复核|确认是否|是否完成|办完|做完|办结|落实"
     r"|(?:[这该那][条份篇](?:下的|的)?|依据|根据|凭|结合|参考|[只仅][看用查]|按)(?:评论|留言|评语)"
 )
+_BODY_REQUEST = r"(?:换成|改为|改查|改看|再查|再看|再核实|重查|复核|查|看)(?:原范围的?)?(?:工作)?日志(?:正文|内容|总结)?"
+_EXCLUDE_COMMENTS = r"(?:不(?:要|用)?(?:再)?看|别看|不(?:包)?含)(?:评论|留言|评语)"
+# Match both clauses as a whole. Never strip a negative clause or a filter
+# before checking for a no-read instruction or resolving the original scope.
 _LOG_BODY = re.compile(
-    r"(?:请|帮我)?(?:换成|改为|改查|改看|再查|再看|再核实|重查|复核|查|看)(?:原范围的?)?(?:工作)?日志(?:正文|内容|总结)?[。!?]?"
+    rf"(?:请|帮我)?(?:{_BODY_REQUEST}|"
+    rf"(?:只|仅)?{_BODY_REQUEST}[,;。]{_EXCLUDE_COMMENTS}|"
+    rf"{_EXCLUDE_COMMENTS}[,;。](?:只|仅)?{_BODY_REQUEST})[。!?]?"
 )
 _BY_LOG_DATE = re.compile(r"(?:请)?(?:改)?(?:按|以)日志的?(?:日期|时间)(?:为准)?(?:来)?(?:复核|核实|核对|查询|分析)(?:评论|留言|评语)?[。!?]?")
 _CHANGE = re.compile(
