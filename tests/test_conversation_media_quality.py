@@ -141,7 +141,13 @@ def test_pdf_illustration_fields_are_not_in_text_and_only_confirmed_page_is_sent
         reply = shared.send(chat, n, "核对" + page + "的字段「" + field + "」", host="nanobot")
         text = reply["directReply"]
         assert "仅 PDF 文字层" in text and "遗漏" in text and "冲突" in text
-        assert all(forbidden not in str(reply) for forbidden in ("BLOCKED", "0999", "087"))
+        # A random UUID or snapshot digest may itself contain 087. Check the
+        # envelope separately and permit no second payload or history.
+        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", reply["turnId"])
+        assert re.fullmatch(r"[0-9a-f]{64}", reply["snapshotId"])
+        content = {k: v for k, v in reply.items() if k not in ("turnId", "snapshotId")}
+        assert content == {"mode": "shared", "history": [], "directReply": text}
+        assert all(forbidden not in text for forbidden in ("BLOCKED", "0999", "087"))
         if field == "AMT":
             assert rows(text) == ["AMT 1234"]
         else:
