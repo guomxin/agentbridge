@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "cf6cb080e9e8"
+    "ca7487cae8ac"
   ],
-  "dataCompatibility": "reviewed-forward-only",
-  "reason": "SQLite schemas are unchanged. Policy 3 records supersession, cancellation with a pending date and conflicting facts. The predecessor reads policy 2 and may return an obsolete date after new writes. Keep old proofs for verification and require reviewed recovery after candidate startup."
+  "dataCompatibility": "no-migration",
+  "reason": "Only the log restatement grammar changes. Both releases use policy 3. Pin the audited predecessor so earlier policy 2 implementations cannot serve new records."
 }

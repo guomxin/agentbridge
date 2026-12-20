@@ -433,7 +433,9 @@ class SkillSuite:
             queries = len(self.observer.queries)
             if second.endswith("telegram"):
                 time.sleep(1.02 - time.time() % 1)
-            _, rewrite = dispatch(user, bots, second, "把上面的总结改成三点")
+            # Rotate the compound no-read instruction across every destination.
+            formatting = "不要查，只改写成三点" if offset % 2 else "把上面的总结改成三点"
+            _, rewrite = dispatch(user, bots, second, formatting)
             assert rewrite and len(self.observer.queries) == queries
             actual = models[second.split("-")[0]].calls[-1]["messages"]
             assert len(actual) == 4 and content(actual[-2]) == answer
@@ -441,7 +443,7 @@ class SkillSuite:
             # Require exactly that answer; no copy of the raw query envelope.
             assert not any(r["content"] in str(actual[:2]+actual[3:]) for r in RECORDS)
             assert "database.logs.query" not in content(actual[0]) and "evidence" not in content(actual[0])
-            assert content(actual[-1])=="把上面的总结改成三点"
+            assert content(actual[-1]) == formatting
             assert view(user)["messages"][-1]["contextUsage"]["rewriteSource"] == source["seq"]
             if third.endswith("telegram"):
                 time.sleep(1.02 - time.time() % 1)

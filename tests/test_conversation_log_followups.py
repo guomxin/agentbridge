@@ -290,13 +290,20 @@ def test_comment_basis_switch_and_refresh_keep_the_explicit_filter(lab, chat, re
 @pytest.mark.parametrize(
     "week,start,end", [("上周", "2026-12-21", "2026-12-28"), ("本周", "2026-12-28", "2027-01-02")]
 )
-def test_week_recheck_preserves_both_endpoints_across_midnight_and_rewrite(lab, chat, reads, week, start, end):
+@pytest.mark.parametrize("formatting", [
+    "不要查，只改写", "不要查，只改写成三点", "请不要再查询，仅改写成三条",
+    "不查库，只把上面的总结改成三点", "只改写三条", "请只改写为两句",
+])
+def test_week_recheck_preserves_both_endpoints_across_midnight_and_rewrite(
+    lab, chat, reads, week, start, end, formatting
+):
     grant_comments(lab)
     now = datetime.fromisoformat("2027-01-01T23:59:59+08:00")
     later = now + timedelta(days=3)
     original = f"请总结合成日志库中人员编号17{week}的全部工作日志"
     chat(original, "原周总结", admitted_at=now)
-    chat("不要查，只改写", "三点", admitted_at=later)
+    rewritten = chat(formatting, "三点", admitted_at=later)
+    assert [x["answer"] for x in rewritten["history"]] == ["原周总结"]
     assert len(reads) == 1
     check = chat("再核实一下", "复核结果", admitted_at=later)
     comments = chat("按评论复核", "评论结果", admitted_at=later)
