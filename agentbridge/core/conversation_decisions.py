@@ -366,9 +366,7 @@ def resolve_claim(store, service, host, token, claim):
         # is exposed to the model or saved in a conversation.
         pass
     with store_transaction(store) as db:
-        db.execute(
-            """UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=? AND run=?
-                    AND state='running' AND snapshot IS NULL""",
+        conv.stop_turns(db, "id=? AND run=? AND state='running' AND snapshot IS NULL",
             (claim.row["id"], claim.run),
         )
     return STOP

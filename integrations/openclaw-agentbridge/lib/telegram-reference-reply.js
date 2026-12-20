@@ -186,7 +186,7 @@ export class TelegramReferenceReply {
     const current = () => !context.abortSignal?.aborted && this.current(source) && this.canSend(sdk, pinned);
     if (!current()) return null;
     let used = false;
-    return async (answer, active, onConfirmed) => {
+    return async (answer, active, onConfirmed, onRejected) => {
       if (used || !answer || !current() || !active()) return false;
       used = true;
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
@@ -205,7 +205,14 @@ export class TelegramReferenceReply {
           text, payload: { text }, formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
         }));
         if (!receipt) capture(result);
-      } catch { /* Unknown transport outcomes are never replayed. */ }
+      } catch (error) {
+        // Only a structured Bot API refusal proves the single send failed.
+        // A confirmed callback outranks a later SDK error. Never retry a send.
+        if (!receipt && onRejected && current() && active() &&
+            ["rejected", "retry_after"].includes(sendFailure(error).outcome)) {
+          try { await onRejected(); } catch { /* A lost diagnostic stays unknown. */ }
+        }
+      }
       if (receipt && text === escaped && current() && active() && onConfirmed) {
         // The send is final. Reconcile only the exact confirmed presentation
         // after a transport failure, while both original bindings still hold.

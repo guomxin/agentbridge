@@ -30,7 +30,9 @@ _THIS = re.compile(r"(?:请)?(?:帮我)?(?:办理|处理)(?:刚才的?)?(?:这|�
 _DETAIL = re.compile(r"(?:请|麻烦)?(?:帮我)?(?:查看|看看|看下|看一下|查询)(?:(?:这|该)[条项]的?)?详情")
 
 
-def _number(text):
+def ordinal(text):
+    if not re.fullmatch(_NUM, text):
+        raise ValueError("Unsupported ordinal")
     if text.isascii():
         return int(text)
     if text == "一百":
@@ -58,7 +60,7 @@ def selection(message):
     match = _NUMBERED.fullmatch(text)
     if not match:
         return None
-    numbers = tuple(_number(n) for n in re.findall(_NUM, match["items"]))
+    numbers = tuple(ordinal(n) for n in re.findall(_NUM, match["items"]))
     if match["verb"] in ("办理", "处理"):
         if match["detail"]:
             return None

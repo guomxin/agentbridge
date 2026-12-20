@@ -102,9 +102,7 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
 
 
 def terminal(db, dispatch, event):
-    db.execute(
-        """UPDATE conversation_turns SET state='stopped',prompt='' WHERE dispatch=?
-        AND state IN ('queued','running')""",
+    conv.stop_turns(db, "dispatch=? AND state IN ('queued','running')",
         (dispatch,),
     )
     # Do not put shared text in retained private dispatch events.
@@ -329,17 +327,16 @@ def _open(db, row, data, run, service):
     ).fetchone():
         db.execute("UPDATE conversation_turns SET run=? WHERE id=?", (run, row["id"]))
         return dict(mode="wait")
+    db.execute("""UPDATE conversation_turn_contexts
+        SET options=json_insert(options,'$.startedAt',?) WHERE turn=?""", (time.time(), row["id"]))
     if service is not None:
         if type(data.get("skillProtocol")) is not int or data["skillProtocol"] != 1:
-            db.execute(
-                "UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=? AND state='queued'",
-                (row["id"],),
-            )
+            conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
         budget = data.get("inputBudget", decisions.compaction.INPUT_BYTES)
         protocol = data.get("contextProtocol", 0)
         if type(budget) is not int or budget < 1 or type(protocol) is not int or protocol not in (0,1):
-            db.execute("UPDATE conversation_turns SET state='stopped' WHERE id=? AND state='queued'",(row["id"],))
+            conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
         return decisions.claim(db, row, run, prompt, input_budget=budget, context_protocol=protocol,
                                media_capability=data.get("mediaCapability"))
@@ -361,6 +358,8 @@ def _operate(db, row, action, data, service):
     if not isinstance(run, str) or not 0 < len(run) <= 256:
         return STOP
     if action == "present":
+        if data.get("complete") is False and "deliveryState" in data:
+            return dict(allowed=False, recorded=context_store.presentation.observe_incomplete(db, row, data))
         return dict(allowed=context_store.receipt(db, row, data))
     if action == "deliver":
         if row["run"] == run and (
@@ -388,7 +387,7 @@ def _operate(db, row, action, data, service):
     if action == "open":
         return _open(db, row, data, run, service)
     if action == "stop" and row["state"] == "queued" and row["run"] == run:
-        db.execute("UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=?", (row["id"],))
+        conv.stop_turns(db, "id=?", (row["id"],))
         return dict(allowed=True)
     if (
         not row["snapshot"]
@@ -411,6 +410,8 @@ def _operate(db, row, action, data, service):
         return dict(allowed=False)
     if action == "check" and type(data.get("attempt")) is int and data["attempt"] == row["attempt"] + 1:
         db.execute("UPDATE conversation_turns SET attempt=attempt+1 WHERE id=?", (row["id"],))
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(
+            options,'$.attemptsAt',json_array(),'$.attemptsAt[#]',?) WHERE turn=?""", (time.time(), row["id"]))
     elif (
         action == "finish"
         and public_mirror_text(data.get("answer"), maximum=40000)
@@ -421,7 +422,7 @@ def _operate(db, row, action, data, service):
         )
         context_store.completed(db, row, data["answer"])
     elif action == "stop":
-        db.execute("UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=?", (row["id"],))
+        conv.stop_turns(db, "id=?", (row["id"],))
     else:
         return dict(allowed=False)
     return dict(allowed=True)
@@ -494,7 +495,7 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                 return LEGACY
         if not row or not _current(db, row, routes, service=service):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):
-                db.execute("UPDATE conversation_turns SET state='stopped',prompt='' WHERE id=?", (row["id"],))
+                conv.stop_turns(db, "id=?", (row["id"],))
             return STOP
         if tg and action=="mediaPart":
             db.execute("SAVEPOINT media_part")

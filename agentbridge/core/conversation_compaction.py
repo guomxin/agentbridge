@@ -682,7 +682,8 @@ def _initial(system, items):
 def assemble(db, service, claim, decision, reference, system, permitted, cache, *, items=()):
     row = claim.row
     limit = min(INPUT_BYTES, row.get("input_budget", INPUT_BYTES))
-    stripped = decision.get("clearHistory", False) or only_current(claim.message)
+    stripped = (decision.get("clearHistory", False) or only_current(claim.message)
+                or bool(getattr(claim, "intent", None) and claim.intent.forbid_edit))
     automatic = not stripped and reference is None and not decision
     opts = row.get("context", {}).get("options", {})
     pid = opts.get("project")

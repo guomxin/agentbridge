@@ -371,3 +371,86 @@ def test_retroactive_scope_and_parallel_value_guards():
     for text in ["查一下星桥项目交付日周四", "星桥项目交付日周四还是周五？", "蓝桐项目交付日周四吗？"]:
         assert not list(facts.parse(text))
     assert len(list(facts.parse("更正星桥项目交付日为周五、蓝桐项目交付日周四。"))) == 2
+
+
+@pytest.mark.parametrize("negative", ["不予取消", "不打算立即取消", "未正式撤回", "禁止擅自作废"])
+def test_f03_unresolved_negation_never_publishes_a_withdrawal(chat, projection, negative):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, f"星桥项目{negative}周三交付。", "收到")
+    with chat.store._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_fact_index WHERE ticket=2").fetchone()
+    for step, gap in ((30, 0), (400, 21)):
+        idle(chat, gap)
+        current = content(send(chat, step, NOW, "答", host="nanobot"))
+        assert INITIAL in current and "已取消" not in current and negative not in current
+    send(chat, 410, "星桥项目正式取消周三交付，日期待定。", "好")
+    current = content(send(chat, 420, NOW, "答", host="nanobot"))
+    assert "已取消" in current and "日期待定" in current and INITIAL not in current
+
+
+def test_f03_skip_memory_does_not_negate_an_independent_withdrawal(chat, projection):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, "本轮不用记忆，星桥项目取消原定周三交付，日期待定。", "好")
+    idle(chat, 21)
+    current = content(send(chat, 400, NOW, "答", host="nanobot"))
+    assert "已取消" in current and "待定" in current and INITIAL not in current
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        "请问星桥项目已保存的默认统计周期是什么？",
+        "星桥项目已保存的默认统计周期是多久？",
+        "请问　星桥项目已保存的默认统计周期有多长？",
+    ],
+)
+def test_m05_archive_question_stays_out_of_session_facts(chat, projection, ask):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="星桥")
+    mem.save(chat, "period", "week", "project")
+    send(chat, 10, "星桥项目统计周期改为自然季度。", "好")
+    for n, gap in ((20, 0), (400, 21)):
+        idle(chat, gap)
+        saved = send(chat, n, ask, host="nanobot")
+        assert saved["directReply"] == "项目统计周期 · 自然周" and not saved["history"]
+        assert usage(chat, saved)["memoryFields"] == ["项目统计周期"]
+    skipped = send(chat, 410, "本轮不用记忆，" + ask, host="nanobot")
+    assert "未设置" in skipped["directReply"] and not skipped["history"]
+    assert "自然季度" in content(send(chat, 420, "星桥项目统计周期是什么？", "答"))
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        "星桥项目已保存的默认统计周期按部门划分是什么？",
+        "本轮不用记忆，星桥项目已保存的统计周期和交付日分别是什么？",
+    ],
+)
+def test_m05_unknown_archive_qualifiers_request_clarification_without_history(chat, projection, ask):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="星桥")
+    mem.save(chat, "period", "week", "project")
+    send(chat, 10, "星桥项目统计周期改为自然月。", "好")
+    uncertain = send(chat, 20, ask, host="nanobot")
+    assert "请" in uncertain["directReply"] and not uncertain["history"]
+    assert "自然月" not in str(uncertain) and "自然周" not in str(uncertain)
+    with chat.store._connect() as db:
+        assert not db.execute(
+            "SELECT 1 FROM conversation_memory_sources WHERE turn=?", (uncertain["turnId"],)
+        ).fetchone()
+    assert send(chat, 30, "星桥项目已保存的默认统计周期是什么？")["directReply"] == "项目统计周期 · 自然周"
+
+
+def test_m02_m05_polite_prefix_cannot_hide_a_colliding_project_alias(chat, projection):
+    mem.enable(chat)
+    other = mem.manage(chat, "createProject", label="更正星桥")["currentProject"]
+    mem.save(chat, "period", "month", "project")
+    mem.manage(chat, "createProject", label="星桥")
+    mem.save(chat, "period", "week", "project")
+    for n, field in enumerate(("统计周期", "已保存的默认统计周期"), 1):
+        ambiguous = send(chat, 10 * n, "请问更正星桥项目" + field + "是什么？", host="nanobot")
+        assert "选择项目" in ambiguous["directReply"] and not ambiguous["history"]
+        assert "自然周" not in str(ambiguous) and "自然月" not in str(ambiguous)
+    mem.manage(chat, "attach", id=other)
+    correct = send(chat, 30, "请问更正星桥项目已保存的默认统计周期是什么？")
+    assert correct["directReply"] == "项目统计周期 · 自然月"

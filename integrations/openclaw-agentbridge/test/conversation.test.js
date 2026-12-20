@@ -329,6 +329,24 @@ test("missing or misrouted Telegram receipts never authorize a second transport"
     assert.equal((await turn.dispatch()).queuedFinal,false);
     assert.equal(f.native.length,1);
     assert.deepEqual(turn.sent,[]);
+    assert.equal(f.calls.some(c => c.action === "present"), false);
+  }
+});
+test("shared rejection is diagnostic only, while a native receipt outranks a subsequent error", async () => {
+  for (const confirmed of [false, true]) {
+    const f = runtimeTelegram({send(payload) {
+      if (confirmed) payload.onDeliveryResult({messageId:456,chatId:"501"});
+      throw Object.assign(new Error("refused"), {error_code:403});
+    }});
+    const turn = intake(f.plugin);
+    assert.equal((await turn.dispatch()).queuedFinal, confirmed);
+    assert.equal(f.native.length,1);
+    assert.deepEqual(f.calls.map(c => c.action),["receive","open","finish","deliver","present"]);
+    const report = f.calls.at(-1).data;
+    assert.equal(report.complete,confirmed);
+    assert.deepEqual(report.messageIds,confirmed ? [456] : []);
+    assert.equal(report.deliveryState,confirmed ? undefined : "failed");
+    assert.equal(report.answerHash,f.calls.at(-2).data.answerHash);
   }
 });
 test("shared native quote passes only a consistent same-chat message number, never quoted content", async () => {

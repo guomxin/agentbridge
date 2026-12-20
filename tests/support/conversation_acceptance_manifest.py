@@ -182,6 +182,15 @@ def validate_turns(turns, facts, index):
     require(facts == [[expected[n - 1][0], sources] for n, sources in probes], "fact history and recovery")
 
 
+def validate_wires(wires):
+    expected = {(case, host + "-web") for case in ("negative", "missing")
+                for host in ("pi", "openclaw", "nanobot")}
+    require(len(wires) == 6 and {(r[0], r[1]) for r in wires} == expected
+            and len({r[2] for r in wires}) == 6
+            and all(type(seq) is int and seq > 420 and re.fullmatch("[0-9a-f]{64}", digest)
+                    for _, _, seq, digest in wires), "supplemental wire probes")
+
+
 def continuity(data, log):
     require(data["environment"] == "loopback" and data["restarted"] == "Workspace"
             and data["authorizations"] == data["submissions"] == 0, "continuity environment")
@@ -195,6 +204,7 @@ def continuity(data, log):
     for index, run in enumerate(data["runs"]):
         require(run["expired"] == ("after" if index == 1 else "before"), "expiry order")
         validate_turns(run["turns"], run["facts"], index)
+    validate_wires(data["wires"])
     return starts
 
 

@@ -272,3 +272,152 @@ def test_q07_original_evidence_survives_pairing_change_without_granting_access(c
         assert not evidence._eligible(db, source, "nanobot", "first", 7, time.time())
         after, = conversation_quality.events(db, "owner", as_of=cutoff)
         assert after == before
+
+
+@pytest.mark.parametrize("stop", ["cancel", "switch", "timeout"])
+def test_q07_stopped_turn_is_reproducible_at_each_cutoff(chat, stop):
+    from agentbridge.core import conversation_quality as quality
+
+    assert chat.call("receive")["mode"] == "shared"
+    queued = time.time()
+    claim = chat.call("open")
+    proof = {k: claim[k] for k in ("turnId", "snapshotId")}
+    started = time.time()
+    assert chat.call("check", attempt=1, **proof)["allowed"]
+    first = time.time()
+    assert chat.call("check", attempt=2, **proof)["allowed"]
+    if stop == "switch":
+        with store_transaction(chat.store) as db:
+            conv.point(db, "owner", "pi", None)
+    elif stop == "cancel":
+        assert chat.call("stop", **proof)["allowed"]
+    with chat.store._connect() as db:
+        db.execute("CREATE TEMP TABLE skill_load_events(user_subject, dedupe_key, payload_json)")
+        def event(cutoff):
+            value, = quality.events(db, "owner", as_of=cutoff)
+            return value
+        assert event(queued)["state"] == "queued"
+        assert event(started)["state"] == "running" and event(started)["attempts"] == 0
+        assert event(first)["attempts"] == 1 and event(first)["delivery"] == "waiting"
+        last = event(time.time() + 301)
+        assert last["state"] == ("expired" if stop == "timeout" else "stopped")
+        assert last["attempts"] == 2 and last["delivery"] == "notRequired"
+        assert quality.measure([last])[0]["expectedDelivery"] == 0
+        if stop != "timeout":
+            assert event(None) == event(time.time()) == last
+
+
+@pytest.mark.parametrize("state,ids", [("partial", [4]), ("failed", [])])
+def test_q07_incomplete_never_grants_presentation(chat, state, ids):
+    from agentbridge.core import conversation_context, conversation_quality as quality
+    from agentbridge.workspace.stores import WorkspaceStore
+
+    turn, receipt = _long_answer(chat)
+    report = dict(receipt, presentationVersion=2, partCount=2, complete=False,
+                  deliveryState=state, messageIds=ids)
+    for changed in ({"messageIds": [4, 6]}, {"messageIds": [1]}, {"partCount": 1},
+                    {"deliveryState": "unknown"}, {"answerHash": "0" * 64}, {"runId": "wrong"}):
+        assert not chat.call("present", **(report | changed)).get("recorded")
+    before = time.time()
+    assert chat.call("present", **report) == {"allowed": False, "recorded": True}
+    during = time.time()
+    assert chat.call("present", **report) == {"allowed": False, "recorded": True}
+    with chat.store._connect() as db:
+        db.execute("CREATE TEMP TABLE skill_load_events(user_subject, dedupe_key, payload_json)")
+        assert not db.execute("SELECT 1 FROM conversation_presentations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_delivery_groups").fetchone()
+        assert evidence.origin_status(db, turn, as_of=before) == "unknown"
+        prior, = quality.events(db, "owner", as_of=during)
+        assert prior["delivery"] == state and not prior["anyPresented"] and not prior["presented"]
+        measured, = quality.measure([prior])
+        assert measured["delivery." + state] == measured["expectedDelivery"] == measured["missingDelivery"] == 1
+    assert chat.call("receive", 7, replyTo=4)["mode"] == "shared"
+    chat.store = WorkspaceStore(chat.store.db_path)
+    with chat.store._connect() as db:
+        assert db.execute("SELECT selection FROM conversation_turn_contexts WHERE turn<>?", (turn,)).fetchone()[0] == "unavailable"
+        view = conv.view(db, "owner", chat.routes)
+        assert conversation_context.presented(db, "owner", chat.routes, {
+            "context": view["context"], "expectedRevision": view["revision"]
+        })["recorded"]
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS skill_load_events(user_subject, dedupe_key, payload_json)")
+        after = next(quality.events(db, "owner"))
+        assert after["anyPresented"] and not after["presented"] and after["delivery"] == state
+        assert next(quality.events(db, "owner", as_of=during)) == prior
+    if state == "partial":
+        assert chat.call("present", **receipt)["allowed"]
+        assert not chat.call("present", **report)["recorded"]
+        with chat.store._connect() as db:
+            assert evidence.origin_status(db, turn) == "complete"
+            assert evidence.origin_status(db, turn, as_of=during) == "partial"
+            assert evidence.origin_status(db, turn, as_of=before) == "unknown"
+
+
+@pytest.mark.parametrize("host", ["pi", "nanobot"])
+@pytest.mark.parametrize("outcome", ["complete", "failed", "partial", "unknown"])
+def test_q07_shared_python_hosts_forward_status(chat, host, outcome, tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from tests.support.nanobot_telegram_loopback import TelegramPilot
+    from tests.support.channel_idle import close
+    from nanobot_agentbridge import telegram_reception as reception
+    from nanobot_agentbridge.telegram import TelegramRejected, TelegramUnavailable
+
+    answer = "文" * 4100
+    pin = chat.start(host=host)
+    assert chat.call("check", host=host, attempt=1, **pin)["allowed"]
+    assert chat.call("finish", host=host, answer=answer, **pin)["allowed"]
+    record = {"endpoint_key": chat.routes[host]["key"]}
+    bot = int(record["endpoint_key"].split(":")[1])
+    reports, calls = [], []
+
+    async def scope(*args):
+        return {"conversationVersion": 1, "generationScoped": False}
+
+    async def invoke(name, payload, **options):
+        assert name == "agentbridge_host_conversation"
+        data = payload["data"]
+        if payload["action"] == "present":
+            reports.append(data)
+        result = chat.call(payload["action"], host=host, **data)
+        return SimpleNamespace(isError=False, structuredContent=result)
+
+    @asynccontextmanager
+    async def session(*args, **kwargs):
+        yield SimpleNamespace(call_tool=invoke), {}, "L3"
+
+    monkeypatch.setattr(reception, "scope", scope)
+    monkeypatch.setattr("nanobot_agentbridge.session_pool.open_host_session", session)
+
+    def gateway_call(action, body):
+        assert action == "telegram-received-source"
+        return asyncio.run(reception.receive(gateway, record, body))
+
+    def send(method, **kwargs):
+        assert method == "sendMessage"
+        calls.append(method)
+        if outcome == "failed":
+            raise TelegramRejected(403)
+        if outcome == "unknown" or outcome == "partial" and len(calls) == 2:
+            raise TelegramUnavailable()
+        return {"message_id": 1 + len(calls), "chat": {"id": 7, "type": "private"},
+                "from": {"id": bot}, "reply_to_message": {"message_id": 1}}
+
+    gateway = SimpleNamespace(host_type=host, worker_payload=lambda *args: {}, _request=gateway_call)
+    pilot = TelegramPilot(tmp_path / "channel.db", api=SimpleNamespace(call=send), bot_id=bot,
+                          instance=host, gateway=gateway, bindings={}, sender_subject=lambda _: "owner")
+    try:
+        monkeypatch.setattr(pilot, "_binding", lambda _: (record, "binding"))
+        with pilot.db:
+            pilot.db.execute("INSERT INTO messages VALUES(?,7,1,'owner','binding','working','run1',NULL)", (bot,))
+            pilot.db.execute("INSERT INTO telegram_conversation_messages VALUES(?,7,1)", (bot,))
+        pilot._send_public_reply_parts(7, 1, answer, "binding")
+        assert len(calls) == (2 if outcome in {"partial", "complete"} else 1)
+        assert all(r["complete"] is False for r in reports if "deliveryState" in r)
+        assert [r.get("deliveryState", "complete") for r in reports] == {
+            "complete": ["partial", "complete"], "failed": ["failed"], "partial": ["partial"], "unknown": []
+        }[outcome]
+        with chat.store._connect() as db:
+            assert evidence.origin_status(db, pin["turnId"]) == outcome
+    finally:
+        close(pilot)

@@ -582,12 +582,12 @@ def _setting_query(db, row, text):
 
 
 def command(db, claim):
+    from . import conversation_facts as facts
+
     row = claim.row
     message = unicodedata.normalize("NFKC", claim.message).strip()
     subject = row["subject"]
     if "项目" in message and row["context"]["options"].get("projectNamesVersion"):
-        from . import conversation_facts as facts
-
         aliases = _catalog(db, subject)
         attached = aliases.get(row["context"]["options"].get("project"))
         if facts.ambiguous_name(message, attached, aliases):
@@ -620,6 +620,11 @@ def command(db, claim):
     answer = _setting_query(db, row, message)
     if answer:
         return direct(answer, "continue", "memory_setting", purpose="memory")
+    if facts.archive_question(message):
+        return direct(
+            "请明确要核对的项目和一项已保存的设置，或在网页「记忆与偏好」查看。",
+            "clarify", "memory_choice", purpose="memory",
+        )
     if NO_WRITE.search(message):
         return None
     match = REMEMBER.fullmatch(message)

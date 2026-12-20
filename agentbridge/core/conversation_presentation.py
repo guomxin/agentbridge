@@ -47,11 +47,47 @@ def negotiate(row, data):
     return dict(allowed=True, presentationVersion=2, partCount=parts)
 
 
+def observe_incomplete(db, row, data):
+    """Save the first proven shortfall, never a source, rendering or delivery grant."""
+    ids = data.get("messageIds")
+    state = data.get("deliveryState")
+    if (data.get("complete") is not False or data.get("presentationVersion") != 2
+            or row["state"] != "answered" or row["run"] != data.get("runId")
+            or not row["answer"] or _hash(row["answer"]) != data.get("answerHash")
+            or not negotiate(row, data)["allowed"] or not isinstance(ids, list)
+            or len(ids) >= data["partCount"] or state != ("partial" if ids else "failed")
+            or any(type(n) is not int or not 0 < n < 2**63 for n in ids)
+            or ids != sorted(set(ids)) or ids and ids[0] <= int(row["request_key"].rsplit(":", 1)[1])):
+        return False
+    evidence = db.execute("""SELECT m.generation, json_extract(c.options,'$.deliveryDiagnostic') AS prior
+        FROM conversation_turn_contexts c JOIN conversation_members m
+        ON m.endpoint=? AND m.conversation=? AND m.generation=json_extract(c.options,'$.paired')
+        WHERE c.turn=? AND c.version IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM conversation_delivery_groups WHERE turn=c.turn)
+        AND NOT EXISTS(SELECT 1 FROM conversation_presentations p WHERE p.surface=m.endpoint
+            AND p.generation=m.generation AND p.message_id IN (SELECT value FROM json_each(?)))""",
+        (row["endpoint"], row["conversation"], row["id"], json.dumps(ids))).fetchone()
+    if not evidence:
+        return False
+    # Keep a digest of the first confirmed part, never the native ID. A longer
+    # prefix and duplicate reports cannot move the historical cutoff forward.
+    proof = conv.digest(row["id"], evidence["generation"], data["answerHash"], data["partCount"], ids[:1])
+    if evidence["prior"]:
+        prior = json.loads(evidence["prior"])
+        return prior["state"] == state and prior["proof"] == proof
+    note = dict(state=state, proof=proof, at=time.time())
+    db.execute("""UPDATE conversation_turn_contexts
+        SET options=json_set(options,'$.deliveryDiagnostic',json(?)) WHERE turn=?""",
+        (json.dumps(note), row["id"]))
+    return True
+
+
 def receipt(db, row, data):
     """Persist the approved send and its ordered message set in one transaction."""
     ids = data.get("messageIds")
     if (
         row["channel"] != "telegram"
+        or "deliveryState" in data
         or row["state"] != "answered"
         or row["run"] != data.get("runId")
         or _hash(row["answer"]) != data.get("answerHash")
@@ -136,6 +172,11 @@ def origin_status(db, turn, *, as_of=None):
         FROM conversation_delivery_groups g JOIN conversation_turn_contexts c ON c.turn=g.turn
         WHERE g.turn=? AND g.presented<=?""", (row["id"], cutoff)).fetchone()
     if not group:
+        note = db.execute("""SELECT json_extract(options,'$.deliveryDiagnostic.state')
+            FROM conversation_turn_contexts WHERE turn=?
+            AND json_extract(options,'$.deliveryDiagnostic.at')<=?""", (row["id"], cutoff)).fetchone()
+        if note and note[0] in ("partial", "failed"):
+            return note[0]
         return "unknown"
     return "complete" if _verified(db, row, group, group["paired"]) else "partial"
 

@@ -254,11 +254,24 @@ def point(db, subject, surface, target, source_message=None):
         (subject, surface, target, int(time.time()), source_message),
     )
     # Withdraw unfinished turns immediately. Switching back cannot revive an old run.
-    db.execute(
-        """UPDATE conversation_turns SET state='stopped',prompt='' WHERE subject=?
+    stop_turns(db,
+        """subject=?
         AND state IN ('queued','running') AND (CASE WHEN channel='web' THEN 'web' ELSE endpoint END)=?""",
         (subject, surface),
     )
+
+
+def stop_turns(db, condition, params, *, revoke=False):
+    """Keep the terminal timestamp and the stopped state in the same transaction.
+
+    Conditions here are internal SQL predicates. Bind all request data via params.
+    A later purge must not overwrite an existing completion time.
+    """
+    db.execute(f"""UPDATE conversation_turn_contexts SET completed=?
+        WHERE completed IS NULL AND turn IN (SELECT id FROM conversation_turns WHERE {condition})""",
+        (time.time(), *params))
+    clear = ",answer=NULL" if revoke else ""
+    db.execute(f"UPDATE conversation_turns SET state='stopped',prompt=''{clear} WHERE {condition}", params)
 
 
 def members(db, cid):

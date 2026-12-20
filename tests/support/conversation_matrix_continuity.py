@@ -3,6 +3,7 @@
 import json
 import re
 import secrets
+from hashlib import sha256
 import subprocess
 import time
 from datetime import datetime, timedelta
@@ -300,6 +301,42 @@ class Continuity(WriteSuite):
         self.grants.set(self.owner, ACCESS, source_id=SOURCE)
         print("Revocation, Workspace restart and epoch clear verified. No authorization or submission")
 
+    def check_wire(self):
+        """Separate negative and missing-evidence probes at all three real model boundaries."""
+        # The continuity scenarios intentionally create six homonymous
+        # projects. These probes require a distinct, unambiguous subject.
+        results = []
+        for case, statements in (
+            ("negative", ("雾松项目交付日约定为周三。", "更正雾松项目交付日为周五。",
+                          "雾松项目暂不取消周五交付。", "如果雾松项目交付日改为周四呢？")),
+            ("missing", ("雾松项目交付日约定为周一。", "雾松项目交付日约定为周三，雾松项目交付日约定为周五。")),
+        ):
+            self.create("独立实收核对 " + case)
+            self.cid, self.epoch = view(self.user)["activeId"], 1
+            self.record = {"turns": []}
+            for i, statement in enumerate(statements):
+                source = self.send(2 * i, statement, model=True)["seq"]
+                if i == 1:
+                    correction = source
+            for i in range(21):
+                self.send(2 * i, "过渡话题第%d轮。" % i, model=True)
+            for n in (0, 2, 4):
+                question = "雾松项目当前交付日是哪天？请引用记录序号。"
+                turn = self.send(n, question, model=True)
+                body = "".join(map(content, self.wire))
+                assert content(self.wire[-1]) == question
+                if case == "negative":
+                    assert "更正雾松项目交付日为周五" in body
+                    assert turn["contextUsage"]["summarySources"] == [correction]
+                    forbidden = ["周三", "周四", "已取消", "暂不取消"]
+                else:
+                    assert "现有材料不足以确认当前约定" in body
+                    forbidden = ["周一", "周三", "周五"]
+                assert not any(term in body for term in forbidden)
+                results.append([case, self.routes[n], turn["seq"], sha256(body.encode()).hexdigest()])
+                print("Verified supplemental payload", case, self.routes[n])
+        return results
+
     def run(self, users, bots, models, labels, *, cross=False):
         self.users, self.models, self.bots = users, models, bots
         self.user, self.other = users["a"], users["b"]
@@ -325,8 +362,9 @@ class Continuity(WriteSuite):
                 self.ui.stdin.close()
                 assert self.ui.wait(timeout=5) == 0
             self.records.append(self.record)
+        wires = self.check_wire()
         report = Path("output/context-isolation-lab/conversation-matrix-continuity/results.json")
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps(dict(environment="loopback", restarted="Workspace", runs=self.records,
+        report.write_text(json.dumps(dict(environment="loopback", restarted="Workspace", runs=self.records, wires=wires,
                                          authorizations=0, submissions=0), indent=2) + "\n")
         print(report)

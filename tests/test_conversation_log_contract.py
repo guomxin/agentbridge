@@ -39,11 +39,26 @@ def test_switch_preserves_delimiters_and_timezone(chat, reads, mode):
     assert len(reads) == 2 and reads[-1][1]["start_date"] == "2026-02-28"
     chat("换成人员编号９００７１９９２５４７４０９９２", "大编号", choose=mode)
     assert reads[-1][1]["user_id"] == str(2**53)
+    for stamp, text, start, end in [
+        ("2024-03-01T00:00:01+08:00", "那昨天呢", "2024-02-29", "2024-03-01"),
+        ("2024-03-04T00:00:00+08:00", "换成上周", "2024-02-26", "2024-03-04"),
+        ("2024-03-04T23:59:59+08:00", "换成本周", "2024-03-04", "2024-03-05"),
+    ]:
+        previous = len(reads)
+        chat(text, "按受理日读取", choose=mode, reply=1, admitted_at=datetime.fromisoformat(stamp))
+        assert len(reads) == previous + 1
+        assert (reads[-1][1]["start_date"], reads[-1][1]["end_date_exclusive"]) == (start, end)
 
 
 @pytest.mark.parametrize("mode", [None, skills.MODE])
 @pytest.mark.parametrize("query", [
     "请只根据该条日志下的评论判断是否完成",
+    "请仅凭评论确认是否完成",
+    "只看留言，工作完成了吗？",
+    "只依据评论看下是否做完了",
+    "只看评语，忽略最后一条，再说说办完了吗？",
+    "补充情况" * 30 + "，请仅凭评论确认是否完成",
+    "仅凭评论确认是否完成，但请不要查询",
     "不要查，只补充上周日志的新进展",
     "再核实一下，" + "情况" * 50 + "，不要查",
     "不要查询，只补证新的日志结论",
@@ -56,10 +71,16 @@ def test_unavailable_or_conflicting_reads_do_not_reuse_quoted_summary(chat, read
 
 
 @pytest.mark.parametrize("mode", [None, skills.MODE])
-def test_switch_back_from_comments_does_not_inherit_comment_mode(lab, chat, reads, mode):
+@pytest.mark.parametrize("query", [
+    "按评论复核", "请仅凭评论确认是否完成", "只看留言，工作完成了吗？",
+    "只依据评论看下是否做完了", "仅根据评语，判断工作是否已经办结。",
+])
+def test_switch_back_from_comments_does_not_inherit_comment_mode(lab, chat, reads, mode, query):
     flow.grant_comments(lab)
     chat(skills.LOGS, "原日志", choose=mode)
-    chat("按评论复核", "评论总结", choose=mode)
+    result = chat(query, "评论总结", choose=mode, reply=None if query == "按评论复核" else 1)
+    assert not result["history"] and "评论独有标记" in result["skillSystem"]
+    assert "蓝湾资料" not in str(result) and "原日志" not in str(result)
     chat("换成昨天", "仍查评论", choose=mode)
     result = chat("改查2026-08-30的工作日志总结", "仅日志", choose=mode)
     assert [k for k, _ in reads] == [LOGS, COMMENTS, COMMENTS, LOGS]
@@ -80,7 +101,7 @@ def test_new_sibling_log_cannot_supply_its_comments(lab, chat, reads, monkeypatc
 
 @pytest.mark.parametrize("comment", [True, False])
 @pytest.mark.parametrize("length", [0, 16000])
-@pytest.mark.parametrize("damage", ["missing", "replaced"])
+@pytest.mark.parametrize("damage", ["missing", "replaced", "first", "middle"])
 def test_any_truncated_or_altered_tail_stops_the_whole_read(lab, monkeypatch, comment, length, damage):
     flow.grant_comments(lab)
     content = "已完成" + "甲" * length + "\n更正，尚未完成"
@@ -93,7 +114,12 @@ def test_any_truncated_or_altered_tail_stops_the_whole_read(lab, monkeypatch, co
         page = execute(*args, **kw)
         for row in page["rows"]:
             passages = row["passages"]
-            if passages and "尚未完成" in passages[-1]["text"]:
+            if damage in ("first", "middle") and not faults and passages:
+                text = passages[0]["text"]
+                offset = 0 if damage == "first" else len(text) // 2
+                passages[0]["text"] = text[:offset] + "丙" + text[offset + 1:]
+                faults.append(True)
+            elif damage in ("missing", "replaced") and passages and "尚未完成" in passages[-1]["text"]:
                 if damage == "missing":
                     passages.pop()
                 else:
@@ -106,6 +132,9 @@ def test_any_truncated_or_altered_tail_stops_the_whole_read(lab, monkeypatch, co
     assert faults and set(result) == {"reply"}
     stats = lab.service.skills.load_history(skills.OWNER)[0]["read_summary"]
     assert stats["coverage"] == "invalid" and stats["returned"] == 0
+    monkeypatch.setattr(IndependentDatabase, "execute", execute)
+    recovered = lab.ask(skills.LOGS + ("下的评论，按评论复核" if comment else ""))
+    assert "更正，尚未完成" in recovered["instructions"]
 
 
 def comment(cid, parent, content, *, log_day=scenarios.DAY, posted=scenarios.DAY, log_text=None):
@@ -380,12 +409,18 @@ def test_only_current_rejects_external_evidence_even_with_pinned_skill(lab, chat
     assert "directReply" in result and not reads and not lab.service.skills.load_history(skills.OWNER)
 
 
-def test_disabled_helper_cannot_use_explicit_old_summary_for_new_comments(lab, chat, reads):
+@pytest.mark.parametrize("query", ["只按评论复核", "请仅凭评论确认是否完成", "只看留言，工作完成了吗？"])
+def test_disabled_helper_cannot_use_explicit_old_summary_for_new_comments(lab, chat, reads, query):
     flow.grant_comments(lab)
     chat(skills.LOGS, "已完成旧总结")
-    answer = chat("只按评论复核", choose={"disabled": True}, reply=1)
+    answer = chat(query, choose={"disabled": True}, reply=1)
     assert "不能判断" in answer["directReply"] and "已完成旧总结" not in str(answer)
     assert len(reads) == 1
+
+
+def test_general_writing_question_about_comments_does_not_require_log_evidence(chat, reads):
+    result = chat("请给这篇寓言写一段读者评论。", "读者评论")
+    assert "skillSystem" not in result and not reads
 
 
 def test_scoped_hint_respects_numeric_boundaries_before_date_and_format_parsing():

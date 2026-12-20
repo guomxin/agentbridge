@@ -52,6 +52,7 @@ _NEGATIVE = re.compile(
     "(?:改|更正|变更|调整|确认修改|将|把|取消|撤回|废止|作废)|"
     "不生效|不成立|并未|暂缓|仅供参考"
 )
+_NEGATION = re.compile("不|未|没|别|勿|莫|禁止|严禁|拒绝|否决|否定|非")
 _DEPENDENT = re.compile(
     "根据|依据|照上|按上|上述|上面|刚才|上一条|引用|复述|材料|原单|附件|审批|日志|周报|原文|"
     "(?:你|助手|模型)(?:刚|的|说|答|提|讲|回复|回答|给|上次|之前|前面)|以上(?:仅|只|是|为)|"
@@ -87,13 +88,15 @@ def normalize(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
 
 
-def _name(raw, label):
+def _name(raw, label, *, spellings=None):
     # Consume instructions only at the left boundary. Splitting anywhere in
     # the entity turns “系统更新项目” into an implicit reference to a different ID.
     while raw and raw != label:
         prefix = _PREFIX.match(raw)
         if not prefix:
             break
+        if spellings is not None:
+            spellings.add(raw)
         raw = raw[prefix.end() :]
     return raw
 
@@ -131,9 +134,12 @@ def ambiguous_name(text, attached, catalog):
         match = _PROJECT.search(part[-96:])
         if not match:
             continue
-        raw = match[1]
-        resolved = _name(raw, attached)
-        candidates = [v for v in catalog.values() if v and (v == resolved or v == raw)]
+        # After “请问”, “更正星桥” could itself be the whole project name.
+        # Retain every candidate before consuming another instruction.
+        spellings = set()
+        resolved = _name(match[1], attached, spellings=spellings)
+        spellings.add(resolved)
+        candidates = [v for v in catalog.values() if v and v in spellings]
         # An explicitly attached ID resolves an exact homonym. Other
         # collisions, including an action prefix that is itself a name,
         # cannot safely be assigned to the active project.
@@ -147,7 +153,25 @@ def ambiguous_name(text, attached, catalog):
 
 
 def compare_stored(text):
-    return bool(_ARCHIVE.search(text) and _COMPARE.search(text))
+    # "分别" can refer to several saved fields. Only a comparison with
+    # session facts can justify exposing both sources.
+    text = normalize(text)
+    return bool(
+        _ARCHIVE.search(text)
+        and _COMPARE.search(text)
+        and re.search("会话|对话|约定|当前(?!项目)|现在|目前|最初|更正后|修改后", text)
+    )
+
+
+def archive_question(text):
+    """An unresolved request for a saved value must not use a session correction."""
+    text = normalize(text)
+    return bool(
+        _ARCHIVE.search(text)
+        and not compare_stored(text)
+        and fields(text).intersection(memory.PROJECT)
+        and re.search(r"请问|查询|查看|查一下|告诉我|显示|核对|多少|多久|多长|什么|哪|[?呢]", text)
+    )
 
 
 def stored_field(text, bound_alias, explicit_source=False):
@@ -156,9 +180,9 @@ def stored_field(text, bound_alias, explicit_source=False):
         return text, True
     plain = re.sub("默认(?:的)?", "", _ARCHIVE.sub("", text))
     detail = re.fullmatch(
-        r"(?:请|帮我|请帮我)?(?:告诉我|查看|查询|查一下|显示|核对|给出)?"
+        r"(?:请问|请帮我|请|帮我|麻烦)?(?:告诉我|查看|查询|查一下|显示|核对|给出)?"
         r"(?:(?P<name>[\w·-]{0,32}?)项目(?:的)?)?(?P<field>统计周期|统计口径|例会日|交付日|估算单位)"
-        r"(?:是(?:什么|哪个|哪天|多少|怎样的)|呢)?",
+        r"(?:是(?:什么|哪个|哪天|多少|怎样的)|[是有]?多(?:久|长)|呢)?",
         plain,
     )
     if not detail:
@@ -252,6 +276,19 @@ def dependent(text):
     return bool(_DEPENDENT.search(text) or _CONDITIONAL.search(text) or _QUOTED.search(text))
 
 
+def _negated_withdrawal(text):
+    # Negation can precede an arbitrarily long modifier. Do not require a
+    # dictionary of the words between the negation and the withdrawal.
+    # Only a separate pending-date qualifier may follow a confirmed cancellation.
+    action = _CANCEL.search(text)
+    if not action:
+        return False
+    if _NEGATION.search(memory.SKIP.sub("", text[: action.start()])):
+        return True
+    after = _PENDING.sub("", text[action.end() :])
+    return bool(_NEGATION.search(_CANCEL.sub("", after)))
+
+
 def _attributions(masked, label):
     """Resolve a backward qualifier to a sentence, a named field, or a whole block."""
     if not _RETROACTIVE.search(masked):
@@ -297,7 +334,7 @@ def _clauses(body, label):
                 )
             ):
                 text = text.replace(name + "项目", "项目", 1)
-            if dependent(text) or _TENTATIVE.search(text) or _NEGATIVE.search(text):
+            if dependent(text) or _TENTATIVE.search(text) or _NEGATIVE.search(text) or _negated_withdrawal(text):
                 continue
             prior_name = name
             kind = (

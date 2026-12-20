@@ -331,7 +331,7 @@ def test_pending_menu_survives_an_intervening_turn(lab, chats, editor, position)
     assert current(lab.service, a["task_id"])[1]["canCancel"]
 
 
-@pytest.mark.parametrize("order", ["forward", "reverse", "simultaneous"])
+@pytest.mark.parametrize("order", ["forward", "reverse", "simultaneous", "reopen"])
 def test_two_tabs_force_a_private_choice_until_owner_resolves_it(lab, chats, pair, order):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -355,6 +355,10 @@ def test_two_tabs_force_a_private_choice_until_owner_resolves_it(lab, chats, pai
     else:
         for i, task in enumerate([b, a] if order == "reverse" else [a, b]):
             register(i, task)
+    if order == "reopen":
+        # Neither page refreshes a lease. Reopen and initialize on a separate connection.
+        with lab.service.tasks._connect() as db:
+            conv.initialize(db)
     with store_transaction(lab.service.tasks) as db:
         db.execute("UPDATE conversation_task_focus SET updated=0 WHERE surface!='*'")
     menu = chats("帮我拟意见")

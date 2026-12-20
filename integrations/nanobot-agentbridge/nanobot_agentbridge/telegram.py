@@ -864,7 +864,8 @@ class TelegramPilot:
                 if not binding or digest != binding_digest:
                     self._state(chat, message, "binding_changed")
                     return
-            if self._shared(chat, message):
+            shared = self._shared(chat, message)
+            if shared:
                 try:
                     binding, digest = self._binding(chat)
                     if not binding or digest != binding_digest:
@@ -889,9 +890,17 @@ class TelegramPilot:
             formatted = format_ordinary_telegram_message(text)
             self._state(chat, message, "sending")
             self._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
-            receipt = self._confirmed_send(
-                chat, message, formatted["text"], parse_mode=formatted.get("parse_mode")
-            )
+            try:
+                receipt = self._confirmed_send(
+                    chat, message, formatted["text"], parse_mode=formatted.get("parse_mode"),
+                    preserve_rejections=shared,
+                )
+            except TelegramRejected:
+                self._state(chat, message, "rejected")
+                self._trace(chat, message, failure_stage="delivery_sending", failure_category="rejected",
+                            terminal_state="rejected", delivery_state="rejected", recovery_allowed="none")
+                self._shared_receipt(binding, key, content_digest, len(parts), index)
+                return
             if not receipt or self.db.execute("SELECT 1 FROM telegram_reply_parts WHERE bot=? AND chat=? AND receipt=?",
                                               (self.bot_id, chat, receipt)).fetchone():
                 self._state(chat, message, "delivery_unknown")
@@ -905,23 +914,29 @@ class TelegramPilot:
                 self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
                             delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
 
-                if self._shared(chat, message):
-                    # Report only after all parts have confirmed identities. Loss
-                    # of this acknowledgement must never cause a second send.
-                    ids = [row[0] for row in self.db.execute(
-                        """SELECT receipt FROM telegram_reply_parts
-                           WHERE bot=? AND chat=? AND message=? AND answer_digest=? ORDER BY part""",
-                        (*key, content_digest))]
-                    if len(ids) == len(parts):
-                        try:
-                            self.gateway._request("telegram-received-source", {
-                                "binding": binding, "messageId": message,
-                                "conversation": {"kind": "present", "runId": self._record(chat, message)["run_id"],
-                                                 "answerHash": content_digest, "messageIds": ids, "complete": True,
-                                                 "presentationVersion": 2, "partCount": len(parts)},
-                            })
-                        except (TelegramUnavailable, GatewayRequestError):
-                            pass
+            if shared and (final or not index):
+                # The first confirmed part is diagnostic only. Only the final
+                # receipt with all part identities may establish visibility.
+                self._shared_receipt(binding, key, content_digest, len(parts), index + 1)
+
+    def _shared_receipt(self, binding, key, digest, count, confirmed):
+        _, chat, message = key
+        ids = [row[0] for row in self.db.execute(
+            """SELECT receipt FROM telegram_reply_parts
+               WHERE bot=? AND chat=? AND message=? AND answer_digest=? ORDER BY part""", (*key, digest))]
+        if len(ids) != confirmed:
+            return
+        report = {"kind": "present", "runId": self._record(chat, message)["run_id"],
+                  "answerHash": digest, "messageIds": ids, "complete": confirmed == count,
+                  "presentationVersion": 2, "partCount": count}
+        if confirmed < count:
+            report["deliveryState"] = "partial" if confirmed else "failed"
+        try:
+            self.gateway._request("telegram-received-source", {
+                "binding": binding, "messageId": message, "conversation": report,
+            })
+        except (TelegramUnavailable, GatewayRequestError):
+            pass  # A lost acknowledgement must never cause a second send.
 
     def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
         self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)

@@ -35,10 +35,17 @@ _VERIFY = re.compile(
     r"(?:请|帮我)?(?:再|重新|帮我再)?(?:核实|核对|复查|重查|查|查询|查证|确认|复核)(?:下|一下|一遍)?(?:原范围|日志)?[。!?]?"
 )
 _COMMENTS = re.compile(
-    r"(?:请|请帮我|帮我)?(?:再|补查|查查|改为|改查|改)?(?:只|仅)?(?:依据|根据|按|看|查|用|从|以)?"
+    r"(?:请|请帮我|帮我)?(?:再|补查|查查|改为|改查|改)?(?:只|仅)?(?:依据|根据|凭|按|看|查|用|从|以)?"
     r"(?:(?:这条|该条|这份|这些|这篇|该篇)?(?:工作)?日志|这条|该条|这份|这些)?(?:的|下的)?(?:评论|留言|评语)"
-    r"(?:来|中|里|为准)?(?:判断|核对|复核|核实|分析|确认|总结)?(?:工作|任务|事项)?"
-    r"(?:是否|有没有|有无)?(?:已经|已)?(?:完成|办结|落实)?(?:了|吗)?[。!?]?"
+    r"(?:来|中|里|为准)?[,。:]?(?:判断|核对|复核|核实|分析|确认|总结|看一下|看下|看看)?(?:工作|任务|事项)?"
+    r"(?:是否|有没有|有无)?(?:已经|已)?(?:完成|办结|落实|做完|办完)?(?:了)?(?:吗|么)?[。!?]?"
+)
+# A partially understood request for comment evidence must not be handed to
+# ordinary generation with a quoted log summary. A new owner-scoped log query
+# is checked by scope_for, which validates the entire original request.
+_COMMENT_EVIDENCE = re.compile(
+    r"日志|[这该]条|判断|核实|补查|复核|确认是否|是否完成|办完|做完|办结|落实"
+    r"|(?:[这该那][条份篇](?:下的|的)?|依据|根据|凭|结合|参考|[只仅][看用查]|按)(?:评论|留言|评语)"
 )
 _LOG_BODY = re.compile(
     r"(?:请|帮我)?(?:换成|改为|改查|改看|再查|再看|再核实|重查|复核|查|看)(?:原范围的?)?(?:工作)?日志(?:正文|内容|总结)?[。!?]?"
@@ -92,8 +99,8 @@ def interpret(text):
     if _VERIFY.fullmatch(text):
         return Followup("read")
     if (_SUSPICIOUS.search(text)
-            or (logs.comments(text) and re.search(r"日志|[这该]条|判断|核实|补查|复核", text)
-                and not skill_turn._OWNER.search(text))
+            or (logs.comments(text) and _COMMENT_EVIDENCE.search(text)
+                and not ("日志" in text and skill_turn._OWNER.search(text)))
             or re.search(r"(?:再核实|重新查询|再查一下|再复核|改查).*(?:日志|日期|原范围)", text)):
         return Followup("unresolved")
 

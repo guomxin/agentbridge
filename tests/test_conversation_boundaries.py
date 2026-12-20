@@ -54,13 +54,23 @@ def test_c02_c03_d06_revoke_old_directory_without_hiding_unrelated_draft(chat, p
     assert "核对" in send(chat, 70, f"文稿 {code} 第 1 版润色")["directReply"]
 
 
-@pytest.mark.parametrize("parent", ["missing", None])
+@pytest.mark.parametrize("parent", ["missing", None, "cycle", "other", "digest", "epoch"])
 def test_d05_invalid_chain_not_reclassified_as_ordinary(chat, projection, parent):
     send(chat, 10, "起草一份通知", "第一版")
     send(chat, 20, "润色上一版", "第二版")
     send(chat, 30, "缩短上一版", "第三版")
     with chat.store._connect() as db:
-        db.execute("UPDATE conversation_documents SET parent=? WHERE ordinal=2", (parent,))
+        if parent == "cycle":
+            db.execute("UPDATE conversation_documents SET parent=turn WHERE ordinal=2")
+        elif parent == "other":
+            db.execute("UPDATE conversation_documents SET document='FOREIGN' WHERE ordinal=2")
+        elif parent == "digest":
+            db.execute("UPDATE conversation_documents SET digest='bad' WHERE ordinal=2")
+        elif parent == "epoch":
+            db.execute("UPDATE conversation_turns SET epoch=epoch+1 WHERE id IN "
+                       "(SELECT turn FROM conversation_documents WHERE ordinal=2)")
+        else:
+            db.execute("UPDATE conversation_documents SET parent=? WHERE ordinal=2", (parent,))
     assert "核实" in send(chat, 40, "请润色", reply=31)["directReply"]
     with chat.store._connect() as db:
         assert db.execute("SELECT count(*) FROM conversation_documents").fetchone()[0] == 3
@@ -220,3 +230,41 @@ def test_c02_d06_directory_cannot_swap_content_or_sources(chat, projection, corr
                        (field, *key))
     assert all(m["seq"] not in (5, 6) for m in history(chat))
     assert "文稿版本" in send(chat, 40, "查看文稿版本")["directReply"]
+
+
+@pytest.mark.parametrize("fmt", [
+    "请润色文稿 {code}", "请将文稿 {code} 改为三点", "请润色文稿 {code} 第一版",
+    "文稿{code}的第１版，请改短", "请润色稿件{code}的当前版", "改短文稿编号 {code}",
+])
+def test_d03_explicit_identity_never_falls_back_to_recent(chat, projection, fmt):
+    send(chat, 10, "起草一份通知", "A")
+    send(chat, 20, "写一封邮件", "B")
+    a, b = versions(chat)
+    result = send(chat, 30, fmt.format(code=a["id"]), "A2")
+    assert [item["answer"] for item in result["history"]] == ["A"]
+    assert versions(chat)[2]["id"] == a["id"] and versions(chat)[1] == b
+
+
+@pytest.mark.parametrize("prompt", [
+    "不要润色，解释这个词", "不要修改，解释这个词", "请不要润色，解释这一版的意思",
+    "不用再改短，说明原意", "不要再做任何修改，解释这个词",
+])
+def test_c06_independent_prohibition_does_not_edit_recent(chat, projection, prompt):
+    send(chat, 10, "起草一份通知", "A")
+    send(chat, 20, "写一封邮件", "B")
+    before = versions(chat)
+    result = send(chat, 30, prompt, "词义")
+    assert versions(chat) == before
+    assert result["history"] == []
+
+
+@pytest.mark.parametrize("fmt", [
+    "润色文稿 {a} 和文稿 {b}", "请润色文稿 {a} 第零版", "改短文稿 000000000",
+    "请改短文稿 {a}0", "修改文稿 {a} 第 99999999 版", "文稿 {a} 第三版改短", "请将文稿 {a} 第2版改短",
+])
+def test_d03_unresolved_identifier_never_edits_a_different_version(chat, projection, fmt):
+    send(chat, 10, "起草一份通知", "A")
+    send(chat, 20, "写一封邮件", "B")
+    a, b = versions(chat)
+    assert send(chat, 30, fmt.format(a=a["id"], b=b["id"]))["directReply"]
+    assert versions(chat) == [a, b]

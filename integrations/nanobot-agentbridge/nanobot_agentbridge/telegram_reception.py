@@ -84,7 +84,10 @@ async def receive(host,record,body):
             if reply.isError or not isinstance(decision,dict):
                 raise web.HTTPServiceUnavailable()
             if delivering:
-                return {"allowed":decision.get("allowed") is True, "stopped":decision.get("stopped") is True}
+                status = {"allowed":decision.get("allowed") is True, "stopped":decision.get("stopped") is True}
+                if intent["kind"] == "deliver" and status["allowed"] and "presentationVersion" in decision:
+                    status.update(presentationVersion=decision["presentationVersion"], partCount=decision.get("partCount"))
+                return status
             if decision.get("mode") not in ("legacy","shared","stop"):
                 raise web.HTTPServiceUnavailable()
             resolved={"conversation":decision}

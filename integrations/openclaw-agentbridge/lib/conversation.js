@@ -157,6 +157,12 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
               return conversationCall(route.client, "present", {
                 ...route.scope, answerHash:digest(text.trim()), messageIds:[messageId], complete:true, presentationVersion:2, partCount:1
               }, 1800);
+            }, () => {
+              if (route.mode !== "shared" || route.approvedDigest !== digest(text.trim())) return;
+              return conversationCall(route.client, "present", {
+                ...route.scope, answerHash:digest(text.trim()), messageIds:[], complete:false,
+                deliveryState:"failed", presentationVersion:2, partCount:1
+              }, 1800);
             });
         } else {
           sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&

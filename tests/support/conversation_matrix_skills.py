@@ -42,6 +42,8 @@ SEARCH = f"请在合成日志库中人员编号 17 在 {DAY} 的工作日志里�
 WEEKLY = "只用这两句写周报并逐句核对原文：联调已完成，测试还没补。"
 FOLLOW = "把刚才的答复改成一句话。"
 OPTIONAL = "references/weekly-check.md"
+RESTRICTED = tuple(WEEKLY.replace("只用这两句", phrase)
+                   for phrase in ("只用这两句", "仅用我本轮提供的两句话", "只用如下两句"))
 ENDPOINTS = (
     "openclaw-web",
     "pi-telegram",
@@ -222,10 +224,10 @@ class SkillSuite:
         assert all(bundle["content"] not in system for key, bundle in self.bundles.items() if key != sid)
         if sid not in LOG_SKILLS:
             assert not any(record["content"] in system for record in RECORDS)
-        if prompt == WEEKLY:
+        if prompt in RESTRICTED:
             assert len(messages) == 2 and content(messages[1]) == original
             assert wire.count(original) == 1 and "暮云接口" not in wire and "蓝湾资料" not in wire
-        optional = (prompt == WEEKLY and sid == self.weekly)
+        optional = (prompt in RESTRICTED and sid == self.weekly)
         skill = self.check_load(host, sid, optional, reads, body, system) if sid else None
         assert reply == self.model_reply(messages)
         current = view(user)["messages"]
@@ -518,6 +520,19 @@ class SkillSuite:
                 self.turn(user, bots, models, end, *case, replay=index == 0 and end.endswith("web"))
         assert len({(r["case"], r["endpoint"]) for r in self.records}) == len(cases) * len(ENDPOINTS)
         assert not view(users["b"])["messages"]
+        for i, restricted in enumerate(RESTRICTED[1:], 1):
+            create("仅限本轮文字 " + str(i))
+            self.turn(user, bots, models, "pi-web", "scope-seed", SUMMARY, LOG)
+            modes = (("disabled", None, {"disabled": True}), ("auto", self.weekly, None),
+                     ("explicit", self.weekly, self.selection(self.weekly)),
+                     ("preference", self.weekly, None))
+            for mode, sid, choice in modes:
+                if mode == "preference":
+                    current = view(user)
+                    change(user, current, "preference", conversationId=current["activeId"],
+                           skillChoice=self.selection(self.weekly))
+                for end in ENDPOINTS:
+                    self.turn(user, bots, models, end, f"scope-{i}-{mode}", restricted, sid, choice)
         create("目录及版本验收")
         self.check_commands(user, bots, models)
         create("会话助手偏好")

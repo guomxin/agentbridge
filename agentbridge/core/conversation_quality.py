@@ -145,6 +145,8 @@ def events(db, subject, *, after=0, limit=1000, as_of=None):
     cutoff = time.time() if as_of is None else as_of
     for r in db.execute(
         """SELECT t.*,c.completed,
+              json_extract(c.options,'$.startedAt') AS started,
+              json_extract(c.options,'$.attemptsAt') AS attempts_at,
               c.completed-t.created AS elapsed,json_extract(c.options,'$.decision') AS decision,c.usage,
               (EXISTS(SELECT 1 FROM conversation_presentations p WHERE p.turn=t.id AND p.presented<=?)
                OR EXISTS(SELECT 1 FROM conversation_renderings w WHERE w.turn=t.id AND w.presented<=?)) AS presented,
@@ -156,13 +158,16 @@ def events(db, subject, *, after=0, limit=1000, as_of=None):
            WHERE t.subject=? AND t.ticket>? AND t.created<=? ORDER BY t.ticket LIMIT ?""",
         (cutoff, cutoff, subject, after, cutoff, min(10000, max(1, limit))),
     ):
-        # Only intake and completion have durable timestamps. For an explicit
-        # historical cutoff, never interpolate an attempt or decision from a
-        # mutable live row between these snapshots. Current diagnostics still
-        # expose in-progress and stopped runs.
+        # Until a terminal event, only count attempts observed by the cutoff.
+        # The eventual decision, input usage and completion are still unknown.
         if as_of is not None and (r["completed"] is None or r["completed"] > cutoff):
-            r = dict(r, state="queued", attempt=0, decision=None, usage=None, summary=None,
+            started = r["started"] is not None and r["started"] <= cutoff
+            attempts = sum(at <= cutoff for at in json.loads(r["attempts_at"] or "[]"))
+            r = dict(r, state="running" if started else "queued", attempt=attempts,
+                     decision=None, usage=None, summary=None,
                      completed=None, elapsed=None, presented=False)
+        if r["state"] in ("queued", "running") and r["deadline"] <= cutoff:
+            r = dict(r, state="expired")
         data = json.loads(r["decision"] or "{}")
         usage = json.loads(r["usage"] or "{}")
         read = data.get("read") or json.loads(r["summary"] or "{}")

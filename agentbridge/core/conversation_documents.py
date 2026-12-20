@@ -5,10 +5,9 @@ are durable across hosts. A stale editor produces a choice, never a lost update.
 """
 
 import re
-import unicodedata
 
 from .conversation_quality import direct
-from .conversation_intent import CHANGE, VERSION
+from .conversation_intent import CHANGE, CODE, VERSION, document_text
 from .conversation_controls import enabled
 from . import conversation_document_evidence as evidence
 from . import conversation_context as intake
@@ -171,9 +170,9 @@ def plan(db, service, claim):
     ctx = row.get("context")
     if not ctx:
         return None, None
-    text = unicodedata.normalize("NFKC", claim.message).strip().removesuffix("。")
+    text = document_text(claim.message).strip().removesuffix("。")
     routing = getattr(claim, "intent", None)
-    if routing and routing.forbid_edit:
+    if routing and (routing.forbid_edit or routing.negated_change):
         return None, None
     selected = ctx["selected"]
     if selected:
@@ -224,6 +223,7 @@ def plan(db, service, claim):
             return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         _point(db, row, previous, "quote")
         return None, previous
+    identity = None if title else CODE.search(text)
     first = bool(_ROOT.search(text))
     last = bool(_LAST.search(text))
     named = (
@@ -238,6 +238,7 @@ def plan(db, service, claim):
         or first
         or last
         or named
+        or identity
         or show
         or save
         or edit
@@ -266,14 +267,14 @@ def plan(db, service, claim):
             f"已保留为文稿 {entry['id']} 第 {entry['version']} 版。",
             "continue", "document_saved", purpose="document",
         ), saved
-    if create and not (first or last or named or title) and (not edit or not selected or "另写" in text):
+    if create and not (first or last or named or title or identity) and (not edit or not selected or "另写" in text):
         if not quote:
             ctx["options"]["newDocument"] = True
         _reserve(db, row["id"])
         if quote:
             _point(db, row, quote, "quote")
         return None, quote
-    versions = _versions(db, service, row, doc=named[1].upper() if named and named[1] else None)
+    versions = _versions(db, service, row, doc=identity[1].upper() if identity else None)
     if show or more:
         listed = [v for v in versions if scope.delivered(db, row, v)]
         return scope.page(db, service, row, listed, more), None
@@ -290,7 +291,12 @@ def plan(db, service, claim):
         if pointer:
             base = next((v for v in versions if v["id"] == pointer[0]), None)
     kind = routing and routing.document_kind
-    if edit and kind and not (title or named):
+    if identity and not named:
+        heads = [v for v in versions if v["version_state"] == "current"]
+        if len(heads) != 1 or selected and heads[0]["ticket"] != selected:
+            return direct(_UNAVAILABLE, "reselect", "document_version", purpose="document"), None
+        base = heads[0]
+    if edit and kind and not (title or named or identity):
         candidates = [
             head for head in versions
             if head["ticket"] in visible and (head["ticket"] == selected if selected else head["version_state"] == "current")
@@ -376,9 +382,9 @@ def plan(db, service, claim):
     ):
         return direct(_CHOICE, "clarify", "document_branches", purpose="document"), None
     if (
-        (named or title)
+        (named or title or identity)
         and re.match(r"(?:请)?(?:选择|切回|使用)文稿", text)
-        and (named or title).end() == len(text)
+        and (named or title or identity).end() == len(text)
     ):
         if not expected:
             return direct(scope.RESELECT, "reselect", "document_changed", purpose="document"), None

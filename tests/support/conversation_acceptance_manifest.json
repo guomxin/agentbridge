@@ -229,7 +229,9 @@
       "conversation_boundaries.c06_typed_target_and_negation",
       "conversation_boundaries.c06_clause_does_not_drop_explicit_object",
       "conversation_boundaries.c06_negative_scope_across_clauses",
-      "conversation_task_choices.telegram_selector_prepares_only_displayed_web_items"
+      "conversation_task_choices.telegram_selector_prepares_only_displayed_web_items",
+      "conversation_boundaries.c06_independent_prohibition_does_not_edit_recent",
+      "conversation_boundaries.d03_explicit_identity_never_falls_back_to_recent"
     ],
     "directions": [
       "workLog",
@@ -269,7 +271,9 @@
     "webTelegram": "丙",
     "original": [
       "conversation_documents.named_drafts_match_exactly_and_collision_requires_selection",
-      "conversation_documents.legacy_display_code_collision_cannot_change_another_owner"
+      "conversation_documents.legacy_display_code_collision_cannot_change_another_owner",
+      "conversation_boundaries.d03_explicit_identity_never_falls_back_to_recent",
+      "conversation_boundaries.d03_unresolved_identifier_never_edits_a_different_version"
     ],
     "supplement": [],
     "directions": [
@@ -377,7 +381,9 @@
       "conversation_fact_semantics.f03_negations_do_not_void_a_value",
       "conversation_fact_semantics.f03_old_value_inside_replacement_is_not_current",
       "conversation_fact_semantics.f03_cancellation_compares_canonical_active_value",
-      "conversation_fact_semantics.f03_negation_applies_through_modal_chain"
+      "conversation_fact_semantics.f03_negation_applies_through_modal_chain",
+      "conversation_fact_semantics.f03_unresolved_negation_never_publishes_a_withdrawal",
+      "conversation_fact_semantics.f03_skip_memory_does_not_negate_an_independent_withdrawal"
     ],
     "directions": [
       "memory"
@@ -501,7 +507,8 @@
     ],
     "supplement": [
       "conversation_fact_semantics.m01_m02_name_precedes_verb",
-      "conversation_fact_semantics.m02_unbound_homonym_requires_an_explicit_project"
+      "conversation_fact_semantics.m02_unbound_homonym_requires_an_explicit_project",
+      "conversation_fact_semantics.m02_m05_polite_prefix_cannot_hide_a_colliding_project_alias"
     ],
     "directions": [
       "memory"
@@ -550,7 +557,10 @@
     ],
     "supplement": [
       "conversation_fact_semantics.m05_stored_and_active_stay_distinct",
-      "conversation_fact_semantics.m05_explicit_comparison_retains_both_authorized_sources"
+      "conversation_fact_semantics.m05_explicit_comparison_retains_both_authorized_sources",
+      "conversation_fact_semantics.m05_archive_question_stays_out_of_session_facts",
+      "conversation_fact_semantics.m05_unknown_archive_qualifiers_request_clarification_without_history",
+      "conversation_fact_semantics.m02_m05_polite_prefix_cannot_hide_a_colliding_project_alias"
     ],
     "directions": [
       "memory"
@@ -919,7 +929,10 @@
       "conversation_boundaries.q07_origin_delivery_not_replaced_by_web_view",
       "conversation_acceptance_manifest.production_receipts_require_real_private_routes_and_restoration",
       "conversation_presentation.q07_intake_snapshot_does_not_leak_a_future_attempt_or_answer",
-      "conversation_presentation.q07_original_evidence_survives_pairing_change_without_granting_access"
+      "conversation_presentation.q07_original_evidence_survives_pairing_change_without_granting_access",
+      "conversation_presentation.q07_stopped_turn_is_reproducible_at_each_cutoff",
+      "conversation_presentation.q07_incomplete_never_grants_presentation",
+      "conversation_presentation.q07_shared_python_hosts_forward_status"
     ],
     "directions": [
       "originalTask",

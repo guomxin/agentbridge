@@ -117,3 +117,13 @@ def test_production_receipts_require_real_private_routes_and_restoration():
         with pytest.raises(ValueError):
             gate.real_turns(data, "now")
         target[name] = old
+
+
+def test_three_host_wire_checks_reject_a_substitution():
+    rows = [[key, host, 470 + 2 * n + offset, "a" * 64]
+            for key, offset in (("negative", 0), ("missing", 60))
+            for n, host in enumerate(("nanobot-web", "pi-web", "openclaw-web"))]
+    gate.validate_wires(rows)
+    for damaged in [rows[:5], rows[:5] + rows[:1], rows[:5] + [[*rows[-1][:2], 470, "b" * 64]]]:
+        with pytest.raises(ValueError, match="wire probes"):
+            gate.validate_wires(damaged)

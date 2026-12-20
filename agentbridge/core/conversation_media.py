@@ -113,11 +113,7 @@ def _revoke(db, ref):
     db.execute("UPDATE conversation_media_refs SET name=NULL,state='revoked' WHERE id=?", (ref,))
     # Purge the text of derived turns, including pending confirmations. Never
     # splice a replacement attachment into a pre-existing slot or answer.
-    db.execute(
-        """UPDATE conversation_turns SET prompt='',answer=NULL,state='stopped'
-                  WHERE id IN (SELECT turn FROM conversation_media_uses WHERE ref=?)""",
-        (ref,),
-    )
+    conv.stop_turns(db, "id IN (SELECT turn FROM conversation_media_uses WHERE ref=?)", (ref,), revoke=True)
 
 
 def sweep(db, now=None):
