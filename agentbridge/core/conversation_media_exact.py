@@ -1,0 +1,85 @@
+"""Literal rows from one already selected page. No model, tools or new consent."""
+
+import re
+import unicodedata
+
+from .chat_mirror import public_mirror_text
+
+
+# A label is a literal search term, never a regular expression or an instruction.
+LABEL = r"(?:(?:原文)?字段名?)?[“‘\"'「](?P<label>[\w-]{1,32})[”’\"'」](?:字段)?"
+FIELD = r"(?P<field>金额|总额|合计|日期|时间|编号|单号|发票号码?|数量|单价|税率|税额|标题|名称)(?:字段)?"
+TARGET = rf"(?P<numbers>数字|数值|号码|数字原文)|原文字段|原文|原始文字|字段|{LABEL}|{FIELD}"
+
+
+def pattern(location):
+    return re.compile(
+        rf"(?:请|帮我|请帮我)?(?:准确|精确|精准|逐字|原样)?"
+        rf"(?:核对|核验|查找|读取|查看|提取|读出|识别|抄录|列出|摘录)?(?:一下)?{location}"
+        rf"(?:中|上|里)?(?:的)?(?:准确|精确|精准|逐字|原样)?(?:核对|提取|识别)?"
+        rf"(?:{TARGET})(?:是什么|有哪些|是多少|写的是什么)?[?]?",
+        re.IGNORECASE,
+    )
+
+
+# Screen the complete page before filtering individual rows. OCR can split a
+# credential label and its value into separate regions or use full-width digits.
+_PROTECTED = re.compile(
+    r"验证码|确认码|校验码|配对码|动态口令|密码|密钥|一次性口令|"
+    r"(?<![a-z])(?:otp|passcode|password|verification\s*code|pin(?:\s*code)?)(?![a-z])",
+    re.IGNORECASE,
+)
+
+
+def screened_text(value):
+    plain = public_mirror_text(value, maximum=4000)
+    if not plain:
+        return None
+    normalized = unicodedata.normalize("NFKC", plain)
+    if (
+        not public_mirror_text(" ".join(normalized.split()), maximum=4000)
+        or _PROTECTED.search(normalized)
+        or _PROTECTED.search("".join(normalized.split()))
+        or any(unicodedata.category(c) in {"Cf", "Cs"} for c in normalized)
+    ):
+        return None
+    return plain
+
+
+# A high OCR score cannot resolve a possible letter in the middle of a number.
+# Never silently turn an O into a 0 or strip a sign, unit or leading zero.
+_CONFUSABLE = re.compile(r"(?<![a-zA-Z])[oOiIl|BSZ]+(?=\d)|(?<=\d)[oOiIl|BSZ]+(?![a-zA-Z])")
+MIN_CONFIDENCE = 0.95
+MAX_LINES = 250
+
+
+def excerpt(plain, request, score):
+    label = request["label"] or request["field"]
+    mode = "numbers" if request["numbers"] else "field" if label else "literal"
+    rows = []
+    for number, line in enumerate(plain.split("\n"), 1):
+        if not line.strip() or (mode == "numbers" and not re.search(r"\d", line)):
+            continue
+        if label and label not in unicodedata.normalize("NFKC", line).replace(" ", ""):
+            continue
+        rows.append((number, line))
+
+    # Even a numeric search with zero hits is inconclusive on a blurry scan.
+    evidence = {"selection": mode, "lines": [], "result": "review"}
+    if score is not None and (
+        score < MIN_CONFIDENCE
+        or any(_CONFUSABLE.search(unicodedata.normalize("NFKC", line)) for _, line in rows)
+    ):
+        return "识别置信度不足或字母和数字容易混淆。请查看原页核对，未猜测或补写。", evidence
+    if not rows:
+        what = "含阿拉伯数字的行" if mode == "numbers" else "包含该字段名的行"
+        evidence["result"] = "missing"
+        return f"在提取的文字中未找到{what}，请查看原页核对。", evidence
+    if len(rows) > MAX_LINES:
+        return "命中行数过多，请指定字段名或查看原页。未截取部分结果。", evidence
+
+    evidence.update(lines=[number for number, _ in rows], result="found")
+    kind = {"numbers": "含阿拉伯数字的行", "field": "包含字段名的行", "literal": "逐行文字"}[mode]
+    source = "识别结果" if score is not None else "文字层"
+    lines = "\n".join(f"第 {number} 行　{line}" for number, line in rows)
+    return f"{kind} · 行号按{source}顺序排列，仅供对照原页\n\n{lines}", evidence

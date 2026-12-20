@@ -18,18 +18,28 @@ def text_revision(content):
 
 def source_reference(source_id, row, base_url=''):
     log_id = row.get('work_log_id', row['id'])
-    content = row.get('log_content', row.get('content', ''))
-    revision = text_revision(content)
+    revision = text_revision(row.get('content', ''))
+    log_revision = text_revision(row.get('log_content', '')) if 'work_log_id' in row else revision
     path = f'/database/logs/{quote(source_id, safe="")}/{log_id}'
     anchor = f"#comment-{row['id']}" if 'work_log_id' in row else ''
-    return {'source_url': base_url.rstrip('/') + path + '?revision=' + revision + anchor if base_url else None,
+    # The authenticated viewer always checks the associated log. Fragment
+    # continuity, in contrast, checks the body of the individual comment.
+    return {'source_url': base_url.rstrip('/') + path + '?revision=' + log_revision + anchor if base_url else None,
             'source_label': f"{row.get('fullname') or row.get('username') or '未署名'} · {row.get('log_date', '')} 日志",
+            **({'log_revision_hash': log_revision} if anchor else {}),
             'source_revision_hash': revision}
 
 
 def prepare_evidence_page(result, plan, arguments, base_url=''):
     """Trim by serialized character budget; retain complete pagination metadata."""
+    from agentbridge.database.independent import DatabaseRejected
+
     rows = result['rows']
+    if plan.comments and 'comment_id' in arguments:
+        if (not rows and 'expected_revision' in arguments) or (rows and (
+                len(rows) != 1 or int(rows[0]['id']) != int(arguments['comment_id'])
+                or ('log_id' in arguments and int(rows[0]['work_log_id']) != int(arguments['log_id'])))):
+            raise DatabaseRejected('DATABASE_CONTENT_CHANGED')
     full_scope = result.get('resolved_department_scope')
     scope_fingerprint = hashlib.sha256(json.dumps(full_scope, sort_keys=True).encode()).hexdigest() if full_scope else None
     if not arguments.get('include_diagnostics', False):
@@ -41,16 +51,16 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
                 fingerprint=scope_fingerprint, members_included=False,
                 roots=[d for d in full_scope['departments'] if d['id'] in full_scope['root_ids']],
                 detail_note='完整成员清单省略；可用目录逐级查看（独立请求非冻结快照），或按需 include_diagnostics=true。')
+    selector = 'comment_id=该行 id（非 work_log_id）' if plan.comments else 'log_id=该行 id'
     result['analysis'] = {'status':'evidence_ready', 'mode':plan.mode or 'read', 'performed_by':'calling_agent',
         'instructions':[(COMMENT_MODES if plan.comments else CONTENT_MODES).get(plan.mode, '返回原始正文证据；需要业务归纳时按当前适用的业务助手执行。'),
-                        '记录按 next_cursor 读至 has_more=false；单篇片段按 log_id、text_offset=next_text_offset、expected_revision=source_revision_hash、同一模式续读至 next_text_offset=null，合并后才算全文。']}
+                        f'记录按 next_cursor 读至 has_more=false。长正文保留来源、日期、模式和筛选，移除 after，传 {selector}、text_offset=next_text_offset、expected_revision=source_revision_hash 续读至 next_text_offset=null，连续合并后才算全文。']}
     if plan.comments:
-        result['analysis']['instructions'].append('评论来源链接只定位关联日志，不冒充评论原文；收到不等于完成。')
+        result['analysis']['instructions'].append('source_revision_hash 对应评论正文。链接按 log_revision_hash 核对关联日志并定位评论。收到不等于完成。')
     texts = {str(row['id']): plain_text(row.get('content', '')) for row in rows}
     for row in rows:
         row.update(source_reference(result['source_id'], row, base_url))
         if arguments.get('expected_revision') and arguments['expected_revision'] != row['source_revision_hash']:
-            from agentbridge.database.independent import DatabaseRejected
             raise DatabaseRejected('DATABASE_CONTENT_CHANGED')
         if plan.evidence_format == 'compact':
             # Paragraphs carry the text once; raw/full text remains in the source viewer.
@@ -74,13 +84,16 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
     def fragment(row, offset, length):
         text = texts[str(row['id'])]
         end = min(len(text), offset + length)
-        cursor = 0
         passages = []
-        for i, line in enumerate(text.split('\n'), 1):
-            lo, hi = max(offset, cursor), min(end, cursor + len(line))
-            if hi > lo and line[lo-cursor:hi-cursor].strip():
-                passages.append({'evidence_id': row['evidence_id'] + f':paragraph:{i}', 'text': line[lo-cursor:hi-cursor]})
-            cursor += len(line) + 1
+        number = text.count('\n', 0, offset) + 1
+        lines = text[offset:end].split('\n')
+        for i, line in enumerate(lines, number):
+            # Keep blank lines and boundary whitespace for byte-exact comment
+            # reassembly. Log fragments retain their original paragraph shape.
+            if plan.comments and i < number + len(lines) - 1:
+                line += '\n'
+            if line and (plan.comments or line.strip()):
+                passages.append({'evidence_id': row['evidence_id'] + f':paragraph:{i}', 'text': line})
         row['passages'] = passages
         row.pop('content', None)
         row.pop('plain_text', None)
@@ -92,7 +105,6 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
     if 'text_offset' in arguments and rows:
         offset = arguments['text_offset']
         if offset > len(texts[str(rows[0]['id'])]):
-            from agentbridge.database.independent import DatabaseRejected
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
         fragment(rows[0], offset, 2000)
     def metadata():
@@ -112,6 +124,11 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         result['has_more'] = result['truncated'] = True
         metadata()
     if rows and size() > plan.max_chars and plan.comments:
+        # Full-format rows can contain the associated log twice. Even after
+        # shrinking the context, the raw duplicate would defeat the budget.
+        if rows[0].pop('log_content', None) or rows[0].get('log_matches'):
+            rows[0].pop('log_matches', None)
+            rows[0]['log_context_truncated'] = True
         context_text = rows[0].get('log_plain_text')
         if isinstance(context_text, str) and context_text:
             ctx_len = len(context_text) // 2
@@ -130,7 +147,6 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
                 break
             length //= 2
     if size() > plan.max_chars:
-        from agentbridge.database.independent import DatabaseRejected
         needed = size()
         can_retry = needed <= 14000 or arguments.get('include_diagnostics', False)
         raise DatabaseRejected('DATABASE_EVIDENCE_TOO_LARGE', recovery={

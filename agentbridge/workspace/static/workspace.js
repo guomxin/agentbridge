@@ -966,7 +966,9 @@ function messageElement(message) {
   const text = document.createElement("div");
   if (message.role === "assistant") {
     item.append(replyHostLabel(document, message.source || message));
-    renderMarkdown(text, message.text);
+    // Preserve literal signs, spacing and markup from a local file extraction.
+    if (message.contextUsage?.media?.method) text.textContent = message.text;
+    else renderMarkdown(text, message.text);
   } else text.textContent = message.text;
   item.append(text);
   appendMessageImages({document, container:item, images:message.images, formatTime,

@@ -24,7 +24,7 @@ COMPOSED_TASK_PLANNING_POLICY = {
             "- database_capabilities 默认返回精简清单；选择 source_id 后，传 source_id 和 capability 获取单项 input_schema，目录按 next_after_source_id 翻页。普通查询省略 max_chars 使用12000，不主动降到最小预算；include_diagnostics 按需使用。",
             "- 数据库拒绝按 recovery.action 处理；adjust_transport 只合并 arguments_patch，保持来源、能力、筛选及游标，不反复缩页、不改业务范围、不转自由 SQL。权限问题重新发现授权，不绕过；不支持的结构不重复提交。",
             "- 数据库来源用 source_label 配 source_url 的‘查看原文’链接，后台保留完整 evidence_id，前台不堆内部编号。没有 URL 时不编造链接。原文页沿用 Workspace 登录与当前数据库授权，正文变化会提示。",
-            "- 内容查询默认紧凑证据并按 max_chars 分页；保留 next_cursor，has_more=false 仍须检查 content_complete。单篇长正文按 next_text_offset 和 source_revision_hash 通过 log_id/text_offset/expected_revision 续读，合并全部片段后才算读完。content_complete 只表示本次响应是否含整篇；同版本从0到total_text_chars连续读齐且next_text_offset=null后可说明全文已读，末段仍为false不代表已读片段丢失；漏段或版本变化不能称读全。",
+            "- 内容按 max_chars 分页，保留 next_cursor，has_more=false 仍须检查 content_complete。续读单篇时保留来源、日期、模式和筛选，去掉 after，日志用 log_id，评论用 comment_id=行 id，传 text_offset=next_text_offset 和 expected_revision=source_revision_hash。content_complete 只表示本次响应是否含整篇。同版本从0到total_text_chars连续读齐且next_text_offset=null后可说明全文已读，末段仍为false不代表已读片段丢失。漏段或版本变化不能称读全。",
             "- 根据工作日志归纳进展、问题、主题或统计，优先发现获准日志数据库；用户明确指定业务系统/API时遵从指定来源。缺少数据库授权时说明限制，不静默换源。",
             "- 数据库实体先同源目录消歧：空候选可缩短关键词重查；重名按父级/ID区分，不混用其他系统ID或凭历史对话认定现时层级。部门本级用 department_id，多部门用 department_ids（互斥）；公司/组织整体范围使用 include_descendants=true，在数据库核实下级。依据 resolved_department_scope 说明当前归属、包含范围与限制；未知 status 不作排除条件。目录截断保持条件用 next_after_id 作为 after_id 继续读取。",
             "- 事项复核、连续追踪和案例检索复用现有数据库能力，不创建新能力或持久计划。普通账号用已授权的标准查询及 content_analyze；复杂条件可用获准自由 SQL，但不能因无此权限就拒绝标准查询可完成的分析。先查询完整范围与计数，再按预算分批读取；不可只读首批后承诺整体总结。",

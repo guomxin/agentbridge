@@ -246,8 +246,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const keys = new Set();
     for (const message of state.conversation.messages) {
       const task = taskOf(message);
+      const media = message.role === "assistant" && message.contextUsage?.media;
+      const hasFiles = message.sharedFiles?.length || media?.id;
       // Task status can change on a different client without a new message.
-      const key = "shared:" + message.seq + (message.sharedFiles ? "files:" + state.conversation.revision + ":" + message.sharedFiles.map(f=>f.id).join() : "") + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
+      const key = "shared:" + message.seq + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -257,7 +260,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
         if (task) appendTaskActions(node, task);
-        if (message.sharedFiles?.length) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
+        if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);
         node.dataset.timelineKey = key;
         nodes.set(key, node);

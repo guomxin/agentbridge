@@ -217,13 +217,12 @@ def _prepare(db, service, claim, decision):
     cache = memory.scope(row)
     has_skill = bool(system) and "media" not in payload
     if not reply and "media" not in payload:
-        extra, items = "", []
+        items = []
         if writing or (not decision and reference is None):
-            extra, items = memory.projection(db, claim, cache, writing=writing)
+            items = memory.projection(db, claim, cache, writing=writing)
         batch = compaction.assemble(db, service, claim, decision, reference,
-                                    payload.get("skillSystem", ""), permitted, cache,extra=extra)
+                                    payload.get("skillSystem", ""), permitted, cache,items=items)
         if batch is None and items:
-            items = []
             batch = compaction.assemble(db, service, claim, decision, reference,
                                          payload.get("skillSystem",""),permitted,cache)
         if batch is None:
@@ -241,9 +240,9 @@ def _prepare(db, service, claim, decision):
                 batch.usage["quoteSource"] = reference["ticket"] * 2
             if decision.get("logPrior"):
                 batch.usage["newLogRead"]=True
-            if items:
-                memory.record(db,tid,items)
-                batch.usage["memoryFields"]=[memory.FIELDS[m["field"]][0] for m in items]
+            if batch.items:
+                memory.record(db,tid,batch.items)
+                batch.usage["memoryFields"]=[memory.FIELDS[m["field"]][0] for m in batch.items]
             if cache.get("skipMemory"):
                 batch.usage["memorySkipped"]=True
             if row.get("context_protocol"):

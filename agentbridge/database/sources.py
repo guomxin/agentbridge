@@ -151,6 +151,41 @@ class Sources:
         record = self.get(sid)
         return self.capabilities(record['active'] or record['draft'])
 
+    def active_unchanged(self, sid, original, current):
+        """Prove a continuous, draft-only interval for a completed log summary.
+
+        Older sources may predate the revision ledger. Only changes *after*
+        the pinned revision need evidence. Never expose configuration snapshots.
+        """
+        if type(original) is not int or type(current) is not int or not 0 < original < current:
+            return False
+        try:
+            with sqlite_connection(self.path, timeout=5, row_factory=None) as conn:
+                conn.execute("BEGIN")
+                row = conn.execute("SELECT record FROM sources WHERE id=?", (sid,)).fetchone()
+                record = json.loads(row[0]) if row else {}
+                if (record.get("revision") != current or record.get("state") != "enabled"
+                        or not record.get("active")):
+                    return False
+                revisions = conn.execute(
+                    "SELECT revision, action, snapshot FROM source_revisions "
+                    "WHERE source=? AND revision>? AND revision<=? ORDER BY revision",
+                    (sid, original, current),
+                )
+                last = original
+                for revision, action, data in revisions:
+                    if revision != last + 1 or action not in ("save", "restore_draft", "preflight"):
+                        return False
+                    snapshot = json.loads(data)
+                    if (not isinstance(snapshot, dict) or snapshot.get("source_id") != sid
+                            or snapshot.get("revision") != revision or snapshot.get("state") != "enabled"
+                            or snapshot.get("active") != record["active"]):
+                        return False
+                    last = revision
+                return last == current
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
+
     def _ensure_revisions_table(self, conn):
         conn.execute(
             'CREATE TABLE IF NOT EXISTS source_revisions ('

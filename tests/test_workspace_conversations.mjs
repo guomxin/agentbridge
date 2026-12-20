@@ -737,6 +737,60 @@ test("skip memory applies to the pending text once and never mutates the signed 
   assert.equal(f.$("#memory-skip").hidden,true);
 });
 
+test("local number checks select one page and never request model consent", async () => {
+  const file = {number:3,id:"third",pages:4,bytes:986,name:"notes.pdf",expires:Date.now()/1000+60};
+  const context = {seen:[[1,1]],viewId:"visible"};
+  const f = await fixture({...active,context,messages:[{...active.messages[0],sharedFiles:[file]}]});
+  f.ui.render();
+  const chat=f.$("#chat-messages");
+  const page=descendants(chat).find(n=>n.tag==="select");
+  page.value="4";
+  page.events.change();
+  assert.match(chat.textContent,/提取第 3 个文件第 4 页的字段「金额」/);
+  const button=descendants(chat).find(n=>n.tag==="button" && n.textContent==="核对数字");
+  await button.events.click();
+  assert.equal(f.sends[0][0],"核对第 3 个文件第 4 页的数字");
+  assert.deepEqual(f.sends[0].at(-1),{...context,reply:1,skipMemory:true});
+  assert.ok(f.posts.every(p=>p.action==="present"));
+});
+
+test("file answers recheck their original page with no upload card in view", async () => {
+  for (const detail of [{method:"ocr"},{format:"image",model:"test/fixture"}]) {
+    const media={id:"original",number:4,page:2,expires:Date.now()/1000+120,...detail};
+    const context={seen:[[9,9]],viewId:"visible"};
+    const message={...active.messages[1],seq:18,contextUsage:{media}};
+    const f=await fixture({...active,context,messages:[message]});
+    f.input.value="保留的业务草稿";
+    f.ui.render();
+    const chat=f.$("#chat-messages");
+    const find=fn=>descendants(chat).find(fn);
+    const press=text=>find(n=>n.tag==="button" && n.textContent===text).events.click();
+    assert.equal(find(n=>n.tag==="select"),undefined);
+    assert.equal(find(n=>n.textContent==="移除"),undefined);
+    assert.match(chat.textContent,/第 4 个文件 · 第 2 页/);
+    f.data={page:2,mime:"image/jpeg",content:"JPEG"};
+    await press("回查原页");
+    assert.deepEqual(f.posts.at(-1),{action:"mediaPreview",id:"original",conversationId:"a",expectedRevision:7,page:2});
+    assert.equal(find(n=>n.tag==="img").src,"data:image/jpeg;base64,JPEG");
+    await press("收起预览");
+    assert.equal(f.sends.length,0);
+    if (detail.model) {
+      assert.match(chat.textContent,/模型概括可能省略数字/);
+      await press("核对数字");
+      await press("核对原文");
+      assert.deepEqual(f.sends.map(args=>args[0]),["核对第 4 个文件第 2 页的数字","核对第 4 个文件第 2 页的原文"]);
+      for (const args of f.sends) assert.deepEqual(args.at(-1),{...context,reply:9,skipMemory:true});
+    }
+    assert.equal(f.input.value,"保留的业务草稿");
+    const stale=press("回查原页");
+    f.state.conversation={...f.state.conversation,messages:[]};
+    await stale;
+    assert.equal(find(n=>n.tag==="img"),undefined);
+    await press("回查原页");
+    assert.match(f.warnings.at(-1),/原文件或会话已变化/);
+  }
+});
+
 test("shared files authorize one numbered page, preserve drafts and discard stale previews", async () => {
   const file = {number:2,id:"second",pages:3,bytes:1234,name:"notes.pdf",expires:Math.floor(Date.now()/1000)+120};
   const message = {...active.messages[0],sharedFiles:[file]};

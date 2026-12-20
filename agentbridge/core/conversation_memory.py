@@ -299,13 +299,26 @@ def projection(db, claim, cache, *, writing=None):
     if not writing and re.search("项目|统计|口径|周期|例会|估算|交付|自然[周月]|周报|记忆|约定", text):
         fields.update(PROJECT)
     selected = select(db, claim.row, fields, cache)
-    if not selected:
-        return "", []
-    items = [selected[k] for k in sorted(selected)]
-    notes = ["本人确认的格式偏好，仅在符合本轮要求和助手规则时使用，不改变原文事实或权限。"
+    return [selected[k] for k in sorted(selected)]
+
+
+def project_label(db, items):
+    # These are already scoped to the current owner, attached project and audience.
+    for item in items:
+        if item["scope"] == "project":
+            match = db.execute(
+                "SELECT label FROM conversation_memory_projects WHERE subject=? AND id=?",
+                (item["subject"], item["target"]),
+            ).fetchone()
+            return match[0].removesuffix("项目").strip() if match else None
+    return None
+
+
+def notes(items, *, writing=False):
+    lines = ["本人确认的格式偏好，仅在符合本轮要求和助手规则时使用，不改变原文事实或权限。"
              if writing else "本人确认的偏好和项目背景，仅供参考。本轮明确要求优先，不可改变业务条件或授权。"]
-    notes.extend(FIELDS[m["field"]][0] + " · " + FIELDS[m["field"]][1][m["value"]] for m in items)
-    return "\n".join(notes), items
+    lines.extend(FIELDS[m["field"]][0] + " · " + FIELDS[m["field"]][1][m["value"]] for m in items)
+    return "\n".join(lines)
 
 
 def _put(

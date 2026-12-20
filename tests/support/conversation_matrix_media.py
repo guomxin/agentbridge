@@ -43,7 +43,8 @@ def run(users, bots, models, labels, *, cross=False):
 
     for i, label in enumerate(labels):
         first = attachment(pdf(f"NOT THIS {i}"))
-        second = attachment(pdf("HIDDEN ALPHA", "HIDDEN BETA", f"CORRECT PAGE {i}"))
+        literal = f"CORRECT PAGE {i} AMT -1,23{i}.50"
+        second = attachment(pdf("HIDDEN ALPHA 0298", "HIDDEN BETA 0382", literal))
         files = [first, second] if label.endswith("web") else [second]
         answer = send(label, "合成资料", files)
         assert "尚未提取" in answer and "HIDDEN" not in answer
@@ -62,13 +63,18 @@ def run(users, bots, models, labels, *, cross=False):
         result = user.post("/api/conversations", json=body).raise_for_status().json()
         with Image.open(io.BytesIO(base64.b64decode(result["content"]))) as image:
             assert image.format == "JPEG"
+        question = "提取第 " + str(selected["number"]) + " 个文件第 "
         for target in labels if cross else [labels[(i + 3) % 6]]:
-            question = "提取第 " + str(selected["number"]) + " 个文件第 "
             answer = send(target, question + "3 页")
             assert f"CORRECT PAGE {i}" in answer and "HIDDEN" not in answer and "NOT THIS" not in answer
-            if cross:
-                assert "超出" in send(target, question + "4 页")
-                print("Checked authorized and out-of-range pages", label, target)
+            answer = send(target, question + "3 页的数字")
+            assert literal in answer and "PDF 文字层" in answer and "第 1 行" in answer
+            assert all(token not in answer for token in ("HIDDEN", "NOT THIS", "0298", "0382"))
+            usage = view(user)["messages"][-1]["contextUsage"]["media"]
+            assert usage["id"] == selected["id"] and usage["page"] == 3 and usage["method"] == "pdf"
+            assert "超出" in send(target, question + "4 页的数字")
+            print("Checked one literal page, exact digits and out-of-range rejection", label, target)
+        assert literal in send(labels[(i + 3) % 6], question + "3 页的字段「AMT」")
         assert "重新选择" in send(labels[(i + 4) % 6], "上一页呢？")
         assert not view(users["b"])["messages"]
     assert before == {h: len(m.calls) for h, m in models.items()}
@@ -97,6 +103,11 @@ def run(users, bots, models, labels, *, cross=False):
     )
     for i, label in enumerate(labels):
         host = label.split("-")[0]
+        old = {h: len(m.calls) for h, m in models.items()}
+        digits = send(label, f"核对第 {number} 个文件第 1 页的数字")
+        assert "4628" in digits and "最低置信度" in digits
+        assert "超出" in send(label, f"核对第 {number} 个文件第 2 页的数字")
+        assert old == {h: len(m.calls) for h, m in models.items()}
         for mode in ("image", "text"):
             old = {h: len(m.calls) for h, m in models.items()}
             suffix = "的文字" if mode == "text" else ""
@@ -107,6 +118,8 @@ def run(users, bots, models, labels, *, cross=False):
             assert old == {h: len(m.calls) for h, m in models.items()}
             send(label, code)
             assert len(models[host].calls) == old[host] + 1
+            usage = view(user)["messages"][-1]["contextUsage"]["media"]
+            assert usage["id"] == sample["id"] and usage["page"] == 1 and usage["format"] == mode
             actual = models[host].calls[-1]
             assert not actual.get("tools") and not actual.get("previous_response_id")
             assert all(

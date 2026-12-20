@@ -105,6 +105,9 @@ INPUT_SCHEMAS = {
     'database.comments.analyze': object_schema({
         **{k: v for k, v in FILTER_PROPERTIES.items() if k != 'has_comments'},
         **PAGE_PROPERTIES,
+        'comment_id': {**ID_SCHEMA, 'description': '精确评论标识，传返回行的 id。日期仍必填。log_id 仅筛选关联日志。'},
+        'text_offset': {**PAGE_PROPERTIES['text_offset'], 'description':
+                        '仅 comment_id 续读。保留来源、日期、模式和筛选，移除 after，传 next_text_offset 及对应评论正文版本。'},
         'commenter_id': ID_SCHEMA, 'mode': {'enum': list(COMMENT_MODES), 'default': 'feedback'},
         'date_basis': {'enum': ['comment_created_at', 'log_date'], 'default': 'comment_created_at'},
         'search_in': {'enum': ['comments', 'logs', 'both'], 'default': 'comments'}}, DATES),
@@ -378,6 +381,9 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         if 'log_id' in arguments:
             where += ' AND l.id = %s'
             params.append(positive_id(arguments['log_id']))
+        if comments and 'comment_id' in arguments:
+            where += ' AND m.id = %s'
+            params.append(positive_id(arguments['comment_id']))
         for name, column in (('user_id', 'l.user_id'), ('project_id', 'l.project_id'),
                              ('department_id', 'u.dept_id'), ('commenter_id', 'm.user_id')):
             if name == 'department_id' and prefix:
@@ -584,9 +590,13 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         max_chars = arguments.get('max_chars', 12000)
         if type(arguments.get('include_diagnostics', False)) is not bool:
             raise ValueError()
-        if 'text_offset' in arguments and (not exact_log or type(arguments['text_offset']) is not int or arguments['text_offset'] < 0):
+        exact_comment = comments and 'comment_id' in arguments
+        exact_text = exact_log or exact_comment
+        if exact_comment and 'after' in arguments:
             raise ValueError()
-        if 'expected_revision' in arguments and (not exact_log or not isinstance(arguments['expected_revision'], str) or not re.fullmatch('[0-9a-f]{64}', arguments['expected_revision'])):
+        if 'text_offset' in arguments and (not exact_text or type(arguments['text_offset']) is not int or arguments['text_offset'] < 0):
+            raise ValueError()
+        if 'expected_revision' in arguments and (not exact_text or not isinstance(arguments['expected_revision'], str) or not re.fullmatch('[0-9a-f]{64}', arguments['expected_revision'])):
             raise ValueError()
         if arguments.get('text_offset', 0) > 0 and 'expected_revision' not in arguments:
             raise ValueError()

@@ -236,7 +236,24 @@ def revalidate(service, subject, proof, *, db):
         ):
             return False
         if proof["source_id"]:
-            return source_revision(service.home, subject, proof["source_id"]) == proof["source_revision"]
+            sid = proof["source_id"]
+            pinned = proof["source_revision"]
+            current = source_revision(service.home, subject, sid)
+            if current == pinned:
+                return True
+            # In-flight turns pin the management revision through finish.
+            # Only completed log summaries can cross a draft-only interval.
+            if (binding["skill_id"] != "log-review" or not isinstance(pinned, dict)
+                    or set(pinned) != {"source", "grant"} or current["grant"] != pinned["grant"]):
+                return False
+            if not db.execute(
+                "SELECT 1 FROM conversation_turns WHERE id=? AND subject=? AND state='answered'",
+                (proof["turn_id"], subject),
+            ).fetchone():
+                return False
+            from agentbridge.database.sources import Sources
+
+            return Sources(service.home, initialize=False).active_unchanged(sid, pinned["source"], current["source"])
         return True
     except (KeyError, TypeError, PermissionError, ValueError, DatabaseRejected):
         return False

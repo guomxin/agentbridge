@@ -254,6 +254,15 @@ def test_single_consent_pins_an_actual_input_and_no_retry_or_memory(chat, projec
     assert chat.call("check", 30, **check, attempt=1, mediaProof=proof)["allowed"]
     assert not chat.call("check", 30, **check, attempt=2, mediaProof=proof)["allowed"]
     assert chat.call("finish", 30, **pin, answer="A FILE RESPONSE")["allowed"]
+    assert chat.call(
+        "present", 30, host="pi", answerHash=sha256(b"A FILE RESPONSE").hexdigest(), complete=True, messageIds=[31]
+    )["allowed"]
+    current = visible(chat)[-1]["contextUsage"]["media"]
+    assert current["page"] == 2 and current["format"] == proof["format"]
+    assert current["id"] == visible(chat)[0]["sharedFiles"][0]["id"]
+    verified = send(chat, 35, "核对本页的原文", reply=31)
+    assert "TARGET PAGE" in verified["directReply"] and "DO NOT EXPORT" not in str(verified)
+    assert "media" not in verified and not verified["history"]
     assert "未发送" in media_turn(chat, 40, command)
     assert not send(chat, 50, "普通讲话", "HELLO")["history"]
     assert not any(m.get("canSaveDocument") for m in visible(chat) if m["text"] == "A FILE RESPONSE")
@@ -329,3 +338,109 @@ def test_no_late_result_after_clearing_during_extraction(chat, projection, monke
     with chat.store._connect() as db:
         for table in ("conversation_media_uses", "conversation_media_bytes", "conversation_media_origins"):
             assert not db.execute("SELECT 1 FROM " + table).fetchone()
+
+
+def test_exact_rows_bind_only_one_visible_source_and_never_authorize_a_transfer(chat, projection):
+    import json
+
+    upload(chat, 10, [attachment(pdf("OTHER 0987"))])
+    upload(chat, 20, [attachment(pdf("WRONG 2345", "Amount -1,234.50 ID 0017"))])
+    initial = visible(chat)[-2]["sharedFiles"][0]
+    ask = "核对第 2 个文件第 2 页的数字"
+    assert "文件不一致" in send(chat, 30, ask, reply=11)["directReply"]
+    assert "明确指定" in send(chat, 40, "提取第二份文件的原文")["directReply"]
+    answer = send(chat, 50, ask, host="nanobot")
+    expected = "Amount -1,234.50 ID 0017"
+    assert expected in answer["directReply"] and "PDF 文字层" in answer["directReply"]
+    assert "第 1 行" in answer["directReply"] and "第 2 个文件 · 第 2 页" in answer["directReply"]
+    assert "WRONG" not in str(answer) and "OTHER" not in str(answer)
+    assert answer["history"] == [] and "media" not in answer and "skillSystem" not in answer
+    context = visible(chat)[-1]["contextUsage"]["media"]
+    assert context["id"] == initial["id"] and context["number"] == 2 and context["page"] == 2
+    assert context["expires"] == initial["expires"] and context["method"] == "pdf"
+    assert expected in send(chat, 60, "提取第二个文件第2页的字段「Amount」")["directReply"]
+    assert "未找到" in send(chat, 70, "提取第2个文件第2页的字段“Price”")["directReply"]
+    assert "重新选择" in send(chat, 80, "核对上一页的数字")["directReply"]
+    assert "一次请选择" in send(chat, 90, ask + "并提交审批")["directReply"]
+    assert not projection["calls"]
+    with store_transaction(chat.store) as db:
+        proofs = [
+            json.loads(row[0])
+            for row in db.execute("SELECT proof FROM conversation_media_uses WHERE purpose='local'")
+        ]
+        assert len(proofs) == 3 and expected not in str(proofs) and "Price" not in str(proofs)
+        assert {"selection": "numbers", "lines": [1], "result": "found"} in [p["excerpt"] for p in proofs]
+        assert not db.execute("SELECT 1 FROM conversation_media_consents").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_documents").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_memory_items").fetchone()
+        media._revoke(db, initial["id"])
+    assert expected not in str(visible(chat))
+    assert media.UNAVAILABLE in send(chat, 100, ask)["directReply"]
+
+
+def test_local_exact_image_result_does_not_use_an_open_page_consent(chat, projection):
+    upload(chat, 10, [attachment(picture(), "image.png", "image/png")])
+    offer = media_turn(chat, 20, "把第 1 个文件第 1 页发给模型")
+    assert "概括可能省略数字" in offer and "尚未发送" in offer
+    result = send(chat, 30, "第一张图片上的数字是多少？", host="nanobot")
+    assert "4628" in result["directReply"] and "最低置信度" in result["directReply"]
+    assert not result["history"] and "media" not in result and not projection["calls"]
+    assert media.UNAVAILABLE in send(chat, 40, "核对这页的数字", reply=21)["directReply"]
+    assert "请引用" in send(chat, 50, "核对本页的数字", host="nanobot")["directReply"]
+    assert "未能核实" in send(chat, 60, "核对本页的数字", reply=31)["directReply"]
+    assert "4628" in send(chat, 70, "核对本页的数字", host="nanobot", reply=31)["directReply"]
+    with chat.store._connect() as db:
+        assert db.execute("SELECT consumed FROM conversation_media_consents").fetchall()[0][0] is None
+        assert not db.execute("SELECT 1 FROM conversation_media_uses WHERE purpose='model'").fetchone()
+
+
+def test_literal_rows_do_not_convert_units_round_values_or_pick_one_duplicate():
+    lines = ["说明", "金额 －００１２.３０元", "日期 2026-12-20", "金额 ¥1,234.50", "数量 +23.00%"]
+    result = {"text": "\n".join(lines), "method": "pdf"}
+
+    def extract(how):
+        request = media.EXACT.fullmatch("提取第一个文件第3页的" + how)
+        assert request
+        return media._text_decision({"slot": 1}, 3, result, request)
+
+    matched = extract("数字")
+    assert matched["evidence"][-1]["excerpt"]["lines"] == [2, 3, 4, 5]
+    assert all(line in matched["reply"] for line in lines[1:]) and "说明" not in matched["reply"]
+    field = extract("金额")
+    assert "日期" not in field["reply"] and all(lines[i] in field["reply"] for i in [1, 3])
+    assert field["evidence"][-1]["excerpt"]["lines"] == [2, 4]
+    assert all(line in extract("原文")["reply"] for line in lines)
+    result["text"] = "没有阿拉伯数字"
+    assert "未找到" in extract("数字")["reply"]
+    result["text"] = "12\n" * 251
+    assert "未截取" in extract("数字")["reply"] and "12" not in extract("数字")["reply"]
+
+
+def test_exact_checks_follow_the_extraction_cutoff_even_when_quoted(chat, projection, monkeypatch):
+    from agentbridge.core.conversation_controls import ENV
+
+    upload(chat, 10, [attachment(pdf("TOTAL 0012"))])
+    question = "提取第一个文件的原文字段「TOTAL」"
+    assert "TOTAL 0012" in send(chat, 20, question)["directReply"]
+    monkeypatch.setenv(ENV, "extraction")
+    assert "TOTAL 0012" not in str(visible(chat))
+    assert "暂停" in send(chat, 30, question)["directReply"]
+    assert media.UNAVAILABLE in send(chat, 40, "核对本页的数字", reply=21)["directReply"]
+    assert not projection["calls"]
+
+
+@pytest.mark.parametrize("text,score", [("0007", 0.94), ("0017", 0.1), ("1O07", 0.99), ("O128", 1.0)])
+def test_ocr_uncertainty_never_turns_a_candidate_into_an_exact_value(text, score):
+    request = media.EXACT.fullmatch("核对第一张图片的数字")
+    extracted = {"text": text, "method": "ocr", "confidence": score}
+    value = media._text_decision({"slot": 1}, 1, extracted, request)
+    assert "查看原页" in value["reply"] and text not in value["reply"]
+    assert value["evidence"][-1]["excerpt"]["result"] == "review"
+
+
+@pytest.mark.parametrize("secret", ["验证码\n００１２", "O T P\n9234", "校验码\n2233", "1\u202e23"])
+def test_exact_rows_screen_the_whole_page_before_filtering(secret):
+    request = media.EXACT.fullmatch("核对第一份文件第1页的字段“金额”")
+    extracted = {"text": "金额 001.00\n" + secret, "method": "pdf"}
+    with pytest.raises(media.Refused, match="未在聊天显示"):
+        media._text_decision({"slot": 1}, 1, extracted, request)

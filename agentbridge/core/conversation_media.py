@@ -18,6 +18,7 @@ import unicodedata
 from pathlib import Path
 
 from . import conversation_context as intake
+from . import conversation_media_exact as exact
 from . import conversations as conv
 from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
@@ -553,14 +554,17 @@ def _list(db, row):
     for item in reversed(items[:20]):
         _link(db, row, item, 0, "list", {})
         lines.append(_label(item) + " · " + item["name"])
-    return "\n".join(lines) + "\n请指定编号和页码，例如“提取第 2 个文件第 3 页”。不会自动发给模型。"
+    return "\n".join(lines) + "\n请指定编号和页码，例如“提取第 2 个文件第 3 页”或“核对第 2 个文件第 3 页的数字”。不会自动发给模型。"
 
 
 DIGITS = "一二三四五六七八九"
 NUMBER = rf"(?:[1-9]\d{{0,4}}|[{DIGITS}]?十[{DIGITS}]?|[{DIGITS}两])"
+LOCATION = rf"第?(?P<slot>{NUMBER})(?:个|份|张)?(?:文件|附件|文档|图片|图|PDF)(?:的)?(?:第?(?P<page>{NUMBER})页)?"
+EXACT = exact.pattern(LOCATION)
+QUOTED_PAGE = exact.pattern(r"(?:这页|这一页|本页|原页|该页)")
 PICK = re.compile(
     rf"(?:请|帮我|请帮我)?(?P<op>查看|引用|看看|读取|识别|提取|提取文字|打开|分析|总结|解读|把|将|让模型查看|让模型分析)?(?:一下)?"
-    rf"第?(?P<slot>{NUMBER})(?:个|份|张)?(?:文件|附件|文档|图片|图|PDF)(?:的)?(?:第?(?P<page>{NUMBER})页)?"
+    rf"{LOCATION}"
     rf"(?P<how>的文字|的内容|的文本|提取文字|提取文本|识别文字|发给模型|交给模型分析|发送给模型|让模型分析|的文字发给模型|文字发给模型|的文字交给模型总结)?",
     re.IGNORECASE,
 )
@@ -568,11 +572,14 @@ LIST = re.compile(
     r"(?:请)?(?:列出|打开|查看|看看|显示)?(?:本次|当前|本会话的?)?(?:已上传)?(?:文件|附件|图片)(?:列表|清单|有哪些)?[?]?"
 )
 MORE = re.compile(
-    r"(?:再|请|帮我)?(?:读取|看看|提取|查看|分析|换成|那)?(?:上一页|下一页|前一页|后一页|这页|那一页|这一页)(?:呢|的文字)?[?]?"
+    r"(?:再|请|帮我)?(?:读取|看看|提取|查看|分析|换成|核对|核验|那)?(?:上一页|下一页|前一页|后一页|本页|这页|那一页|这一页)"
+    rf"(?:呢|的文字|(?:的)?(?:{exact.TARGET})(?:是什么|是多少)?)?[?]?"
 )
 CONFIRM = re.compile(r"(?:确认发送本页|确认发送|确认本次发送)([A-Fa-f0-9]{8})")
 RESERVED = re.compile(
-    r"确认发送(?:本页|[a-z0-9]{4})|确认本次发送|(?:第)?(?:[0-9一二三四五六七八九十两]+)(?:个|份|张)?(?:文件|附件|图片|PDF)|(?:提取|发送|识别|上传|读取|查看|分析)(?:附件|文件|图片)",
+    r"确认发送(?:本页|[a-z0-9]{4})|确认本次发送|[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文件|附件|图片|PDF)"
+    r"|第[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文档|图)(?:的)?(?:第|数字|字段|原文)"
+    r"|(?:提取|发送|识别|上传|读取|查看|分析|核对|核验)(?:附件|文件|图片|PDF)",
     re.IGNORECASE,
 )
 
@@ -609,22 +616,49 @@ def _choice(db, row, match):
     return item, page
 
 
-def _text_decision(item, page, result):
-    plain = public_mirror_text(result.get("text"), maximum=4000)
+def _quoted_page(db, row):
+    # A Telegram reply or signed web quote can designate the same page. A
+    # recent answer, an upload receipt or a pending proposal cannot.
+    context = row["context"]
+    if context["selection"] != "reply":
+        raise Refused("请引用已提取或概括的单页回答，或明确写出文件编号和页码。")
+    target = intake.source(db, row, context["selected"])
+    if not target:
+        raise Refused(UNAVAILABLE)
+    pages = db.execute(
+        """SELECT ref,page FROM conversation_media_uses WHERE turn=?
+        AND purpose IN ('local','model') AND page>0""",
+        (target["id"],),
+    ).fetchall()
+    if len(pages) != 1 or not valid(db, target):
+        raise Refused(UNAVAILABLE)
+    return _source(db, row, ref=pages[0]["ref"]), pages[0]["page"]
+
+
+def _text_decision(item, page, result, request=None):
+    plain = exact.screened_text(result.get("text"))
     if not plain:
         raise Refused("提取结果可能含敏感信息，未在聊天显示。请在原文件中核对。")
+    proof = {k: v for k, v in result.items() if k != "text"}
+    score = None
     if result["method"] == "ocr":
         score = result.get("confidence")
-        if score is None or not 0 <= score <= 1:
+        if type(score) not in (float, int) or not 0 <= score <= 1:
             raise Refused(ERRORS["unclear"])
-        label = f"图片识别，最低置信度 {score:.0%}，请对照原件核对"
-        if score < 0.75:
+        label = f"本地图片识别，最低置信度 {score:.1%}，请对照原件核对"
+        if request is None and score < 0.75:
             raise Refused(ERRORS["unclear"])
-    else:
+    elif result["method"] == "pdf":
         label = "PDF 文字层，未识别页面中的插图"
+    else:
+        raise Refused(ERRORS["unclear"])
+    if request is not None:
+        content, proof["excerpt"] = exact.excerpt(plain, request, score)
+    else:
+        content = f"以下为本地提取结果，仅供核对\n\n{plain}"
     return {
-        "reply": f"第 {item['slot']} 个文件 · 第 {page} 页 · {label}\n以下为文件原文，仅供核对\n\n{plain}",
-        "evidence": (item, page, "local", {k: v for k, v in result.items() if k != "text"}),
+        "reply": f"第 {item['slot']} 个文件 · 第 {page} 页 · {label}\n{content}",
+        "evidence": (item, page, "local", proof),
     }
 
 
@@ -632,16 +666,19 @@ def _select(db, claim, question):
     row = claim.row
     if LIST.fullmatch(question):
         return {"reply": _list(db, row)}
-    if MORE.fullmatch(question):
+    quoted = QUOTED_PAGE.fullmatch(question)
+    if not quoted and MORE.fullmatch(question):
         return {"reply": "需要重新选择页面。请明确写出文件编号和页码，例如“提取第二个文件第 3 页”。"}
     if match := CONFIRM.fullmatch(question):
         from . import conversation_media_consent
 
         return conversation_media_consent.confirm(db, claim, match[1].upper())
-    if match := PICK.fullmatch(question):
-        item, page = _choice(db, row, match)
-        if match["op"] in ("分析", "总结", "解读", "让模型查看", "让模型分析", "把", "将") or "模型" in (
-            match["how"] or ""
+    request = quoted or EXACT.fullmatch(question)
+    if match := request or PICK.fullmatch(question):
+        item, page = _quoted_page(db, row) if quoted else _choice(db, row, match)
+        if not request and (
+            match["op"] in ("分析", "总结", "解读", "让模型查看", "让模型分析", "把", "将")
+            or "模型" in (match["how"] or "")
         ):
             from . import conversation_media_consent
 
@@ -649,7 +686,7 @@ def _select(db, claim, question):
             return conversation_media_consent.propose(db, claim, item, page, as_text)
         if not enabled("extraction"):
             raise Refused("文字提取已暂停。仍可在网页预览所选页。")
-        return {"job": ("text", dict(item), page, _read(db, item))}
+        return {"job": ("text", dict(item), page, _read(db, item)), "excerpt": request}
     if RESERVED.search(question):
         return {"reply": "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。"}
     return None
@@ -665,6 +702,8 @@ def resolve(store, claim):
             LIST.fullmatch(question)
             or MORE.fullmatch(question)
             or CONFIRM.fullmatch(question)
+            or QUOTED_PAGE.fullmatch(question)
+            or EXACT.fullmatch(question)
             or PICK.fullmatch(question)
             or RESERVED.search(question)
         ):
@@ -685,7 +724,8 @@ def resolve(store, claim):
         if origin["album"]:
             lines.append("相册按原消息顺序登记，无法确认未到达的部分。请在附件清单核对收到的数量。")
         lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
-        lines.append(f"可说“提取第 {files[0][0]['slot']} 个文件第 1 页”。")
+        location = f"第 {files[0][0]['slot']} 个文件第 1 页"
+        lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
         return {"reply": "已收到\n" + "\n".join(lines), "upload": (files, True)}
     # List/proposal/consent must be written together with the checked turn in
     # _prepare. Work that can take seconds runs without a SQLite writer.
@@ -702,7 +742,7 @@ def resolve(store, claim):
         from . import conversation_media_consent
 
         return conversation_media_consent.material(claim, item, page, extracted, result)
-    return _text_decision(item, page, extracted)
+    return _text_decision(item, page, extracted, result.get("excerpt"))
 
 
 def apply(db, claim, decision):
@@ -717,10 +757,17 @@ def apply(db, claim, decision):
         if current["sha"] != item["sha"] or _hash(_read(db, current)) != item["sha"]:
             raise Refused(UNAVAILABLE)
         _link(db, row, current, page, purpose, proof)
-        if purpose == "local":
-            usage = {"media": {"number": item["slot"], "page": page, "method": proof["method"]}}
+        if purpose in ("local", "model"):
+            # The original upload may already be outside the visible history.
+            # This opaque reference is useful only with an authenticated recheck.
+            source = {"id": item["id"], "number": item["slot"], "page": page, "expires": item["expires"]}
+            if purpose == "local":
+                source["method"] = proof["method"]
+            else:
+                source.update({k: proof["sent"][k] for k in ("model", "bytes", "format")})
             db.execute(
-                "UPDATE conversation_turn_contexts SET usage=? WHERE turn=?", (json.dumps(usage), row["id"])
+                "UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
+                (json.dumps({"media": source}), row["id"]),
             )
     if "proposal" in decision or "consent" in decision:
         from . import conversation_media_consent

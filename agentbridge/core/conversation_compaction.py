@@ -8,6 +8,7 @@ publication and deletion share the same SQLite write boundary.
 import json
 import re
 from dataclasses import dataclass
+from sqlite3 import Row
 
 from . import conversation_memory
 from . import conversations as conv
@@ -192,11 +193,171 @@ def _terms(text):
     return terms
 
 
-def _earlier(db, service, row, question, before, cache, permitted, byte_limit):
+# These hints only rank already verified sentences. They never change stored
+# offsets, bind a conversation to a project or grant access to another source.
+_FIELDS = {
+    "delivery": re.compile("交付|交货|截止日期|截止时间"),
+    "period": re.compile("统计周期|统计口径|周期|自然[周月年季]|滚动七天"),
+    "weekday": re.compile("例会|周会"),
+    "unit": re.compile("估算单位|工作量单位|人[时日月]"),
+    "contact": re.compile("对接人|联系人"),
+    "owner": re.compile("负责人|牵头人"),
+    "code": re.compile("代号|别名"),
+    "limit": re.compile("运输上限|运输限额"),
+}
+_PROJECT = re.compile(r"([\w·-]{1,32})[」”】》]?$")
+_PREFIX = re.compile(
+    "请问|关于|请|梳理|回查|回忆|记得|查一下|查询|说明|列出|比较|根据|总结|一下|现在|目前|当前|最新|"
+    "原定|最初|更正|纠正|调整|更新|修订|确认|补充|约定|记录|确定|撤回|取消原|废止|把|将"
+)
+_INITIAL = re.compile("最初|初始|原定|原来|原先|最早|当初|更正前|修改前")
+_TIMELINE = re.compile("沿革|演变|变更记录|历次|历史|前后|变迁|变化过程")
+_CURRENT = re.compile("现在|目前|当前|后来|最新|最终|更正后|修改后")
+_UNRESOLVED = re.compile("未决|待处理|待核对|还没定|未确定|未确认|不确定")
+_ASSERTED = re.compile("确定|明确|约定|定为|已确认|采用|按.+统计|改成|调整为|更新为|[日人限号期位][为是]")
+_TENTATIVE = re.compile(
+    "请问|回忆|回查|查询|列出|说明|总结|是否|哪天|哪些|几号|什么|如何|怎么|要不要|如果|假如|假设|"
+    "建议|考虑|能否|吗[。！!]?$"
+)
+
+
+def _projects(text):
+    names = set()
+    for i, part in enumerate(text.split("项目")[:-1]):
+        match = _PROJECT.search(part.rstrip()[-33:])
+        if match:
+            name = _PREFIX.split(match[1])[-1]
+            names.add(re.sub("^(?:和|与|以及)", "", name) if i else name)
+    return names - {"", "的", "本", "此", "该", "这个", "那个", "我的", "我们", "我们的", "所有", "各", "相关"}
+
+
+def _fields(text):
+    return {key for key, pattern in _FIELDS.items() if pattern.search(text)}
+
+
+@dataclass
+class _Excerpt:
+    source: Row | None
+    role: int
+    start: int
+    level: int
+    sentence: str
+    keys: set
+    declared: bool
+    pending: bool
+
+    @property
+    def position(self):
+        return self.source["ticket"], self.role, self.start
+
+
+class _Focus:
+    def __init__(self, question, project):
+        self.terms = _terms(question)
+        self.fields = _fields(question)
+        self.projects = _projects(question) or ({project} if project else set())
+        self.project = project
+        self.pending = bool(_PENDING.search(question) or _UNRESOLVED.search(question))
+        self.initial = bool(_INITIAL.search(question))
+        self.timeline = bool(_TIMELINE.search(question) or (self.initial and _CURRENT.search(question)))
+        self.covered = set()
+
+    def _keys(self, sentence):
+        names = _projects(sentence)
+        if not names:
+            names = {name for name in self.projects if name in sentence}
+        if self.projects and not names and self.project in self.projects:
+            names = {self.project}
+        if self.projects and (not names or not names <= self.projects):
+            return None
+        # Only replace a fact with one about an unambiguous project and field.
+        if len(names) > 1:
+            return set()
+        name = next(iter(names), self.project)
+        return {(name, field) for field in _fields(sentence)}
+
+    def describe(self, source, role, start, level, sentence):
+        keys = self._keys(sentence)
+        if keys is None:
+            return None
+        pending = bool(_PENDING.search(sentence) or _UNRESOLVED.search(sentence))
+        declared = bool(
+            not role
+            and not _TENTATIVE.search(sentence)
+            and (pending or _CHANGED.search(sentence) or _ASSERTED.search(sentence))
+        )
+        return _Excerpt(source, role, start, level, sentence, keys, declared, pending)
+
+    def cover(self, body):
+        if _OMIT.search(body):
+            return
+        for match in _DIVIDE.finditer(body):
+            sentence = match[0].strip()
+            if len(sentence) > 320:
+                continue
+            # A user can correct one field before asking about a different one.
+            # Clauses here only suppress defaults, never create new excerpts.
+            mixed = sentence.endswith(("?", "？")) or _TENTATIVE.search(sentence)
+            for clause in re.split("[，,；;]", sentence) if mixed else [sentence]:
+                if clause.endswith(("?", "？")):
+                    continue
+                item = self.describe(None, 0, 0, 0, clause)
+                if item and item.declared:
+                    self.covered.update(item.keys)
+
+    def defaults(self, items):
+        if not self.project:
+            return items
+        same = not self.projects or self.projects == {self.project}
+        return [
+            m for m in items
+            if m["scope"] != "project" or (same and (self.project, m["field"]) not in self.covered)
+        ]
+
+    def ranked(self, excerpts):
+        first, latest = {}, {}
+        for item in sorted(excerpts, key=lambda x: x.position):
+            if item.declared:
+                for key in item.keys:
+                    first.setdefault(key, item)
+                    latest[key] = item
+        for item in excerpts:
+            keys = {k for k in item.keys if k[1] in self.fields}
+            requested = bool(keys)
+            if (
+                self.projects and self.fields and item.keys and not requested
+                and not (self.pending and item.pending)
+            ):
+                continue
+            keys = keys or item.keys
+            if item.role and keys and all(k in latest or k in self.covered for k in keys):
+                continue
+            root = any(first.get(k) is item for k in keys)
+            current = any(latest.get(k) is item and k not in self.covered for k in keys)
+            if keys and not self.timeline:
+                if self.initial:
+                    if not root and keys <= first.keys():
+                        continue
+                elif not current and all(k in latest or k in self.covered for k in keys):
+                    continue
+            hits = len(self.terms.intersection(_terms(item.sentence)))
+            if not hits and not item.level and not requested:
+                continue
+            # An exact but obsolete long match must not displace either endpoint
+            # of an explicitly requested timeline, even after 24+ corrections.
+            endpoint = (requested or not self.fields) and (
+                current or (root and (self.initial or self.timeline))
+            )
+            important = item.declared and (item.pending or item.level == 3)
+            score = min(hits, 15) * 8 + item.level * 2 - item.role
+            ticket, role, start = item.position
+            yield (endpoint, important, score, ticket, -role, -start), item
+
+
+def _earlier(db, service, row, focus, before, cache, permitted, byte_limit):
     if byte_limit < 100:
         return "", []
-    terms = _terms(question)
-    ranked = []
+    excerpts = []
     for t in db.execute(
         """SELECT t.*,s.spans,s.digest AS checksum FROM conversation_turns t
                            JOIN conversation_summaries s ON s.turn=t.id AND s.policy=?
@@ -216,26 +377,27 @@ def _earlier(db, service, row, question, before, cache, permitted, byte_limit):
             continue
         for role, start, end, level in spans:
             sentence = (t["prompt"], t["answer"])[role][start:end].strip()
-            hits = len(terms.intersection(_terms(sentence)))
-            if not hits and not level:
-                continue
-            who = "助手摘录" if role else "本人" + _TAGS[level]
-            text = f"〔{2 * t['ticket'] - 1 + role} · {who}〕{sentence}"
-            ranked.append((min(hits, 15) * 8 + level * 2 - role, t["ticket"], role, start, text, t))
+            item = focus.describe(t, role, start, level, sentence)
+            if item:
+                excerpts.append(item)
     lines = []
     selected = {}
     used = set()
     header = "较早记录的自动摘要（逐句摘录，序号可在共享会话回查）\n"
     remaining = byte_limit - cost(header)
-    for score, ticket, role, start, text, t in sorted(ranked, key=lambda r: (-r[0], -r[1], r[2], r[3])):
+    for _, item in sorted(focus.ranked(excerpts), key=lambda r: r[0], reverse=True):
+        ticket, role, start = item.position
+        who = "助手摘录" if role else "本人" + _TAGS[item.level]
+        text = f"〔{2 * ticket - 1 + role} · {who}〕{item.sentence}"
         size = cost(text) + 1
-        caption = text.split("〕", 1)[1]
-        if size > remaining or caption in used:
+        if size > remaining or item.sentence in used:
             continue
         lines.append((ticket, role, start, text))
         remaining -= size
-        selected[ticket] = t
-        used.add(caption)
+        selected[ticket] = item.source
+        used.add(item.sentence)
+        if item.declared:
+            focus.covered.update(item.keys)
         if len(lines) >= 24:
             break
     if not lines:
@@ -250,17 +412,24 @@ class Assembly:
     sources: list
     summary: list
     usage: dict
+    items: tuple
 
 
-def assemble(db, service, claim, decision, reference, system, permitted, cache, *, extra=""):
+def _initial(system, items):
+    if not items:
+        return system
+    return (system or GUARD) + "\n" + conversation_memory.notes(items, writing=bool(system))
+
+
+def assemble(db, service, claim, decision, reference, system, permitted, cache, *, items=()):
     row = claim.row
     limit = min(INPUT_BYTES, row.get("input_budget", INPUT_BYTES))
     stripped = decision.get("clearHistory", False)
     if stripped:
-        extra = ""
-    initial = system or (GUARD if extra else "")
-    if extra:
-        initial += "\n" + extra
+        items = ()
+    # Reserve the full cost up front. Only charge and record defaults that
+    # survive explicit user corrections in the actual selected evidence.
+    initial = _initial(system, items)
     base = ENVELOPE + cost(initial) + cost(claim.message)
     if base > limit or len(initial) > SYSTEM_CHARS:
         return None
@@ -308,15 +477,25 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         recent.append(source)
         used += n
         chars += width
+    project = conversation_memory.project_label(db, items)
+    if compact or project:
+        focus = _Focus(claim.message, project)
+        focus.cover(claim.message)
+        for r in recent:
+            focus.cover(r["prompt"])
+    excerpt = ""
     if compact:
         before = recent[-1]["ticket"] if recent else row["ticket"]
         header = "" if initial else GUARD
         summary_limit = min(
             remaining - used - cost(header) - 1, 6144, SYSTEM_CHARS - len(initial) - len(header) - 1
         )
-        excerpt, summary = _earlier(db, service, row, claim.message, before, cache, permitted, summary_limit)
-        if excerpt:
-            initial += header + "\n" + excerpt
+        excerpt, summary = _earlier(db, service, row, focus, before, cache, permitted, summary_limit)
+    if project:
+        items = focus.defaults(items)
+        initial = _initial(system, items)
+    if excerpt:
+        initial = (initial or GUARD) + "\n" + excerpt
     recent.reverse()
     count = ENVELOPE + cost(initial) + cost(claim.message) + used
     assert count <= limit and len(initial) <= SYSTEM_CHARS
@@ -327,6 +506,5 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         "summarySources": sorted(2 * t["ticket"] for t in summary),
         "compacted": compact,
     }
-    return Assembly(
-        [{"prompt": r["prompt"], "answer": r["answer"]} for r in recent], initial, recent, summary, usage
-    )
+    history = [{"prompt": r["prompt"], "answer": r["answer"]} for r in recent]
+    return Assembly(history, initial, recent, summary, usage, tuple(items))

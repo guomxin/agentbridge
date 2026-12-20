@@ -74,6 +74,7 @@ def propose(db, claim, item, page, as_text):
     reply = (
         f"尚未发送。仅将第 {item['slot']} 个文件第 {page} 页的{label}交给 {host} · {channel} · {model}，"
         "用于概括本页。不会附带其他页、聊天记录或工具。"
+        f"\n概括可能省略数字。可直接说“核对第 {item['slot']} 个文件第 {page} 页的数字”，也可引用概括回答说“核对本页的数字”。"
         f"\n限本轮一次，最迟 5 分钟内在本入口发送“确认发送本页 {code}”。不发送即不生效。"
     )
     return {
@@ -193,9 +194,6 @@ def apply(db, claim, decision):
         ),
     ).rowcount:
         raise files.Refused(DENIED)
-    proof = decision["material"]["proof"]
-    usage = {"media": {k: proof[k] for k in ("number", "page", "model", "bytes", "format")}}
-    db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?", (json.dumps(usage), row["id"]))
 
 
 def check(db, row, data):
