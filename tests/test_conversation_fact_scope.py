@@ -87,6 +87,22 @@ def test_web_correction_survives_skill_and_revocation(lab, web, mode, distance):
     assert after == before - (set() if mode in ("plain", "notice") else {3, 4})
 
 
+@pytest.mark.parametrize("scope", ["", "星桥"])
+@pytest.mark.parametrize("distance", [0, 21])
+def test_field_timeline_never_adds_another_named_project(lab, web, scope, distance):
+    web(scope + "项目统计周期约定为自然周。", "已知悉")
+    web("请写一份周报", "周报专用标记", choose=writing.weekly(lab))
+    web("更正" + scope + "项目统计周期为自然月，例会是什么时候？", "收到")
+    web("新星桥项目统计周期约定为自然年。", "另一项目")
+    for i in range(distance):
+        web(f"话题交流第{i}轮。", "继续")
+    current = content(web(scope + "项目当前统计周期是什么？", "自然月"))
+    history = content(web(scope + "项目最初和现在统计周期分别是什么，按沿革列出？", "自然周、自然月"))
+    assert "自然月" in current and "自然周" not in current
+    assert "自然月" in history and "自然周" in history
+    assert all(mark not in current + history for mark in ("新星桥", "自然年", "周报专用标记"))
+
+
 @pytest.mark.parametrize("mode", ["auto", "explicit", "default", "disabled"])
 def test_current_only_overrides_history_and_preferences(lab, web, mode):
     web("别处输入", "无关材料")
@@ -187,11 +203,30 @@ def test_long_facts_are_never_clipped(chat, projection, width):
 
 
 def test_old_fact_beyond_general_scan_and_truncated_history(chat, projection):
-    send(chat, 10, INITIAL, "好")
-    for n in range(1, 1222):
-        send(chat, 10 * (n + 1), f"云杉{n}项目交付日约定为周四。", "好")
-        if n in (1219, 1220, 1221):
-            assert INITIAL in content(send(chat, 10 * (n + 1) + 5, NOW, "答"))
+    ids = iter(range(10, 13000, 10))
+    send(chat, next(ids), INITIAL, "好")
+    for count in range(2, 1202):
+        send(chat, next(ids), f"云杉{count}项目交付日约定为周四。", "好")
+        if count < 1199:
+            continue
+        for n in range(20):
+            send(chat, next(ids), f"闲聊{n}", "好")
+        result = send(chat, next(ids), NOW, "答")
+        stats = usage(chat, result)
+        assert stats["historyPairs"] == 20 and stats["summarySources"] == [2]
+        assert INITIAL in content(result) and "云杉" not in content(result)
+        with chat.store._connect() as db:
+            # Count actual earlier rows, not tickets (which include previous lookups).
+            sizes = db.execute(
+                """SELECT count(s.turn),count(f.turn) FROM conversation_turns probe
+                   JOIN conversation_turns t ON t.conversation=probe.conversation AND t.epoch=probe.epoch
+                     AND t.ticket<probe.ticket-20 AND t.state='answered'
+                   LEFT JOIN conversation_summaries s ON s.turn=t.id AND s.policy=1
+                   LEFT JOIN conversation_fact_index f ON f.turn=t.id AND f.policy=?
+                   WHERE probe.id=?""",
+                (facts.POLICY, result["turnId"]),
+            ).fetchone()
+            assert tuple(sizes) == (count, count)
     general = content(send(chat, 13000, "回忆所有项目约定", "答"))
     assert facts.PARTIAL in general
     for n in range(27):
@@ -199,6 +234,70 @@ def test_old_fact_beyond_general_scan_and_truncated_history(chat, projection):
     idle(chat, 20, 14000)
     timeline = content(send(chat, 15000, "星桥项目交付日的沿革？", "答"))
     assert facts.PARTIAL in timeline and INITIAL in timeline and "第26天" in timeline
+
+
+@pytest.mark.parametrize("denied", [None, 4, 8])
+def test_timeline_exposes_only_visible_endpoints_and_rechecks_the_missing_segment(chat, projection, denied):
+    send(chat, 10, INITIAL, "初值")
+    for i in range(27):
+        send(chat, 20 + 10 * i, f"更正星桥项目交付日为第{i}天。", "好")
+    idle(chat, 21, 300)
+    if denied:
+        with chat.store._connect() as db:
+            db.execute("UPDATE conversation_fact_index SET digest='bad' WHERE ticket=?", (denied,))
+    question = "星桥项目交付日的沿革？"
+    first = send(chat, 600, question, "概括")
+    result = content(first)
+    assert facts.PARTIAL in result and INITIAL in result and "第26天" in result
+    assert len(usage(chat, first)["summarySources"]) == 24
+    if denied:
+        assert f"〔{2*denied-1} ·" not in result and f"第{denied-2}天" not in result
+        assert facts.GAP in result and "回查序号" not in result
+        return
+    assert "回查序号1至11之间" in result
+    assert all(f"第{i}天" not in result for i in range(4))
+    followup = question + "回查序号1至11之间"
+    complete = send(chat, 605, followup, "答", host="nanobot")
+    assert usage(chat, complete)["summarySources"] == [4, 6, 8, 10]
+    assert all(f"第{i}天" in content(complete) for i in range(4))
+    assert not complete["history"] and INITIAL not in content(complete) and "第26天" not in content(complete)
+    with chat.store._connect() as db:
+        db.execute("UPDATE conversation_fact_index SET digest='bad' WHERE ticket=4")
+    middle = send(chat, 610, followup, "答")
+    body = content(middle)
+    assert not middle["history"] and usage(chat, middle)["summarySources"] == [4, 6, 10]
+    assert all(f"第{i}天" in body for i in (0, 1, 3))
+    assert all(mark not in body for mark in ("第2天", "〔7 ·", INITIAL, "第26天"))
+    assert facts.GAP in body
+
+
+def test_timeline_does_not_disclose_a_withdrawn_source_as_a_boundary(chat, projection, monkeypatch):
+    send(chat, 10, INITIAL, "初值")
+    for i in range(27):
+        send(chat, 20 + 10 * i, f"更正星桥项目交付日为第{i}天。", "好")
+    _restore_v2(chat, drop=6)
+    idle(chat, 21, 300)
+    permitted = decisions.permitted
+
+    def allow(db, service, row, cache=None):
+        return row["ticket"] != 6 and permitted(db, service, row, cache)
+
+    monkeypatch.setattr(decisions, "permitted", allow)
+    result = content(send(chat, 600, "星桥项目交付日的沿革？", "答"))
+    assert facts.GAP in result and INITIAL in result and "第26天" in result
+    assert all(t not in result for t in ("回查序号", "第4天", "〔11 ·"))
+
+
+@pytest.mark.parametrize("copies", [58, 66, 108])
+def test_long_clauses_leave_room_for_readable_timeline_segments(chat, projection, copies):
+    send(chat, 10, INITIAL, "初值")
+    for i in range(27):
+        send(chat, 20 + 10 * i, f"更正星桥项目交付日为第{i}天" + "合成" * copies + "。", "收到")
+    idle(chat, 21, 300)
+    first = send(chat, 600, "星桥项目交付日的沿革？", "答")
+    result = content(first)
+    assert facts.PARTIAL in result and INITIAL in result and "第26天" in result
+    assert "回查序号1至" in result and len(usage(chat, first)["summarySources"]) < 24
 
 
 def test_deleted_memory_does_not_hide_independent_statement_or_revive_prior(chat, projection):
@@ -293,6 +392,97 @@ def test_legacy_unverifiable_correction_blocks_an_older_confirmed_fact(chat, pro
         assert facts.GAP in body and INITIAL not in body and CHANGED not in body
 
 
+def _restore_v2(chat, *, drop=None, pending=None):
+    # Recreate signed policy-2 offsets, including its unscoped pending marker
+    # and an already completed cursor. Do not use the new parser as an oracle.
+    with chat.store._connect() as db:
+        db.execute("DELETE FROM conversation_fact_index WHERE ticket=?", (drop,))
+        entries = db.execute(
+            """SELECT f.*,t.*,c.options FROM conversation_fact_index f
+               JOIN conversation_turns t ON t.id=f.turn
+               JOIN conversation_turn_contexts c ON c.turn=f.turn"""
+        ).fetchall()
+        for old in entries:
+            kind, key = old["kind"], old["project"]
+            if old["ticket"] == pending:
+                kind, key = "pending", facts.project_key("", None)
+            digest = facts.checksum(
+                old, json.loads(old["options"]), old["scope"], key, old["start"], old["end"],
+                old["field"], kind, old["independent"], policy=2,
+            )
+            db.execute(
+                """UPDATE conversation_fact_index SET policy=2,kind=?,project=?,digest=?
+                   WHERE turn=? AND start=? AND field=?""",
+                (kind, key, digest, old["turn"], old["start"], old["field"]),
+            )
+        db.execute("DELETE FROM conversation_fact_progress")
+        db.execute("INSERT INTO conversation_fact_progress VALUES(?,1,999,999,0)", (chat.cid,))
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_v2_pending_rebuild_stays_closed_until_complete_and_never_revives_old_value(
+    chat, projection, corrupt
+):
+    send(chat, 10, INITIAL, "初值")
+    idle(chat, 101)
+    send(chat, 1200, "取消周三交付，日期待定。", "收到")
+    _restore_v2(chat, pending=103)
+    if corrupt:
+        with chat.store._connect() as db:
+            db.execute("UPDATE conversation_fact_index SET digest='bad' WHERE ticket=103")
+    first = content(send(chat, 1300, NOW, "请确认"))
+    assert facts.GAP in first and INITIAL not in first
+    with chat.store._connect() as db:
+        compact.initialize(db)
+        compact.initialize(db)
+    for step in (1310, 1320):
+        fresh = content(send(chat, step, NOW, "核对", host="nanobot"))
+        assert INITIAL not in fresh
+        if corrupt:
+            assert facts.GAP in fresh and "待定" not in fresh
+        else:
+            assert "已取消" in fresh and "待定" in fresh
+    with chat.store._connect() as db:
+        counts = dict(db.execute("SELECT policy,count(*) FROM conversation_fact_index GROUP BY policy"))
+        assert counts == {2: 2, facts.POLICY: 1 if corrupt else 2}
+    chat.management("clear")
+    with chat.store._connect() as db:
+        for table in ("conversation_fact_progress", "conversation_fact_index"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+
+
+def test_recovered_clause_requires_the_original_whole_turn_permission(chat, projection):
+    mem.enable(chat)
+    send(chat, 10, INITIAL, "初值")
+    item = mem.save(chat)
+    send(chat, 20, CHANGED + "，蓝桐项目交付日不要改成周一。", "依赖偏好")
+    _restore_v2(chat, drop=2)
+    idle(chat, 21)
+    assert CHANGED in content(send(chat, 400, NOW, "答"))
+    with chat.store._connect() as db:
+        assert db.execute(
+            "SELECT independent FROM conversation_fact_index WHERE ticket=2"
+        ).fetchone()[0] == 0
+    mem.manage(chat, "delete", id=item["id"])
+    after = content(send(chat, 410, NOW, "请确认"))
+    assert all(v not in after for v in ("周三", "周五", "依赖偏好")) and facts.GAP in after
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_withdrawal_during_rebuild_waits_for_all_earlier_projects(chat, projection, other):
+    send(chat, 10, INITIAL, "初值")
+    idle(chat, 99)
+    send(chat, 1200, "蓝桐项目交付日约定为周三。" if other else "其他话题", "好")
+    _restore_v2(chat)
+    partial = content(send(chat, 1210, "取消周三交付，日期待定。", "请核对"))
+    assert INITIAL not in partial
+    result = content(send(chat, 1220, NOW, "答"))
+    if other:
+        assert INITIAL in result and "已取消" not in result
+    else:
+        assert "已取消" in result and "待定" in result and INITIAL not in result
+
+
 @pytest.mark.parametrize("gap", [0, 21])
 def test_delivery_milestones_do_not_overwrite_the_whole_project(chat, projection, gap):
     mem.enable(chat)
@@ -323,6 +513,79 @@ def test_bare_cancellation_requires_a_unique_project(chat, projection, other):
         assert INITIAL in result and "取消原定" not in result
     else:
         assert INITIAL not in result and "已取消" in result
+
+
+@pytest.mark.parametrize("gap", [0, 21])
+@pytest.mark.parametrize("other", [False, True])
+def test_bare_withdrawal_and_pending_apply_to_one_project_only(chat, projection, other, gap):
+    send(chat, 10, INITIAL, "初值")
+    if other:
+        send(chat, 20, "蓝桐项目交付日约定为周三。", "另一项目")
+    send(chat, 30, "取消周三交付，日期待定。", "收到")
+    idle(chat, gap)
+    result = content(send(chat, 400, NOW, "答", host="nanobot"))
+    if other:
+        assert INITIAL in result and "取消周三" not in result
+    else:
+        assert INITIAL not in result and "待定" in result and "已取消" in result
+        pending = content(send(chat, 410, "星桥项目还有哪些待确认？", "答"))
+        assert "待定" in pending and INITIAL not in pending
+        send(chat, 420, CHANGED + "。", "好")
+        resolved = content(send(chat, 430, NOW, "答"))
+        assert CHANGED in resolved and "周三" not in resolved and "待定" not in resolved
+
+
+@pytest.mark.parametrize("gap", [0, 21])
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("separator", ["，", "；", "。", "\n"])
+def test_prohibition_cannot_erase_an_independent_correction(chat, projection, separator, order, gap):
+    send(chat, 10, INITIAL, "初值")
+    other = "蓝桐项目交付日约定为周四。"
+    send(chat, 20, other, "初值")
+    clauses = [CHANGED, "蓝桐项目交付日不要改成周一"]
+    send(chat, 30, separator.join(clauses[::order]) + "。", "收到")
+    idle(chat, gap)
+    star = content(send(chat, 400, NOW, "答", host="nanobot"))
+    blue = content(send(chat, 410, "蓝桐项目交付日是哪天？", "答"))
+    assert CHANGED in star and all(v not in star for v in ("周一", "周三", "周四"))
+    assert other in blue and all(v not in blue for v in ("周一", "周三", "周五"))
+
+
+@pytest.mark.parametrize("gap", [0, 21])
+@pytest.mark.parametrize("order", [1, -1])
+def test_clashing_same_turn_assertions_require_confirmation(chat, projection, order, gap):
+    send(chat, 10, INITIAL, "初值")
+    values = ["星桥项目交付日约定为周五", "星桥项目交付日约定为周六"]
+    prompt = "，".join(values[::order]) + "。"
+    send(chat, 20, prompt, "请确认")
+    idle(chat, gap)
+    result = content(send(chat, 400, NOW, "请确认", host="nanobot"))
+    assert facts.GAP in result and all(v not in result for v in ("周三", "周五", "周六"))
+    quote = send(chat, 410, "请引用原话", "答", reply=21)
+    assert quote["history"] == [{"prompt": prompt, "answer": "请确认"}]
+    send(chat, 420, "星桥项目交付日约定为周一，最终更正星桥项目交付日为周二。", "收到")
+    resolved = content(send(chat, 430, NOW, "答"))
+    assert "周二" in resolved and all(v not in resolved for v in ("周一", "周三", "周五", "周六"))
+
+
+@pytest.mark.parametrize("question", ["回忆星桥项目的约定", "回忆所有项目约定"])
+@pytest.mark.parametrize(
+    ("statement", "required", "forbidden"),
+    [
+        ("取消周三交付，日期待定。", "待定", (INITIAL,)),
+        ("取消原定周三。", "已取消", (INITIAL,)),
+        (CHANGED + "，蓝桐项目交付日不要改成周一。", CHANGED, ("周一", INITIAL)),
+        ("星桥项目交付日约定为周五，星桥项目交付日约定为周六。", facts.GAP, ("周三", "周五", "周六")),
+    ],
+)
+def test_open_recall_cannot_restore_obsolete_whole_sentences(
+    chat, projection, question, statement, required, forbidden
+):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, statement, "收到")
+    idle(chat, 21)
+    result = content(send(chat, 400, question, "答"))
+    assert required in result and all(text not in result for text in forbidden)
 
 
 def test_rejected_sources_do_not_consume_the_history_window(chat, projection, monkeypatch):

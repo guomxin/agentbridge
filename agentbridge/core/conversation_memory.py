@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import conversations as common
 from .conversation_controls import enabled
+from .conversation_quality import direct
 
 # A field has one purpose and one controlled vocabulary across all three hosts.
 FIELDS = {
@@ -557,19 +558,20 @@ def command(db, claim):
         status["reading"] &= enabled("memory-read")
         status["writing"] &= enabled("memory-write")
         if status["blocked"]:
-            return "记忆版本未能核实，已停用。请在网页「记忆与偏好」检查。"
-        return (
+            return direct("记忆版本未能核实，已停用。请在网页「记忆与偏好」检查。", "decline", "memory_unverified", purpose="memory")
+        return direct(
             "长期记忆 · 读取"
             + ("已开启" if status["reading"] else "已暂停")
             + " · 新增"
             + ("已开启" if status["writing"] else "已暂停")
-            + "。请在网页「记忆与偏好」查看、修改或删除，聊天不会代为更改开关。"
+            + "。请在网页「记忆与偏好」查看、修改或删除，聊天不会代为更改开关。",
+            "continue", "memory_status", purpose="memory",
         )
     if len(message) < 120 and SKIP.fullmatch(message.rstrip("。！!")):
-        return "本轮已跳过记忆。请在问题前加上「本轮不用记忆」，或到网页「记忆与偏好」暂停后续读取。"
+        return direct("本轮已跳过记忆。请在问题前加上「本轮不用记忆」，或到网页「记忆与偏好」暂停后续读取。", "continue", "memory_skipped", purpose="memory")
     answer = _setting_query(db, row, message)
     if answer:
-        return answer
+        return direct(answer, "continue", "memory_setting", purpose="memory")
     if NO_WRITE.search(message):
         return None
     match = REMEMBER.fullmatch(message)
@@ -577,18 +579,24 @@ def command(db, claim):
     if not match and not by_default:
         return None
     if len(message) > 120:
-        return "未保存。请在网页选择一条简短、明确的偏好或项目口径。"
+        return direct("未保存。请在网页选择一条简短、明确的偏好或项目口径。", "clarify", "memory_choice", purpose="memory")
     status = settings(db, subject)
     if (
         not enabled("memory-write")
         or not status["writing"]
         or not row["context"]["options"].get("mayPropose")
     ):
-        return "没有新增记忆。请先在网页共享会话的「记忆与偏好」允许新增，保存前需要本人确认。"
+        return direct(
+            "没有新增记忆。请先在网页共享会话的「记忆与偏好」允许新增，保存前需要本人确认。",
+            "decline", "memory_write_disabled", purpose="memory",
+        )
     normalized = re.sub(r"[\s，,、。!！:：]+", "", match[1] if match else message)
     candidate = _parse(normalized) if len(normalized) <= 48 else None
     if not candidate:
-        return "未保存。仅支持指定的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。复杂背景可在当前会话说明或引用原稿。"
+        return direct(
+            "未保存。仅支持指定的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。复杂背景可在当前会话说明或引用原稿。",
+            "decline", "memory_unsupported", purpose="memory",
+        )
     field, value = candidate
     kind = "project" if field in PROJECT else "account"
     target = project(db, subject, row["conversation"]) if kind == "project" else ""
@@ -599,7 +607,7 @@ def command(db, claim):
             for k, v in capture_project(db, subject, row["conversation"]).items()
         )
     ):
-        return "请先在网页「记忆与偏好」为本会话选择项目，再提出项目记忆。"
+        return direct("请先在网页「记忆与偏好」为本会话选择项目，再提出项目记忆。", "reselect", "memory_project", purpose="memory")
     old = db.execute(
         """SELECT id,state FROM conversation_memory_items WHERE subject=? AND field=? AND scope=?
                   AND target=? AND state IN ('active','proposed') AND value=? AND expires>?
@@ -607,7 +615,7 @@ def command(db, claim):
         (subject, field, kind, target, value, time.time(), row["channel"]),
     ).fetchone()
     if old:
-        return "已有同样的记忆或待确认建议。请在网页「记忆与偏好」核对。"
+        return direct("已有同样的记忆或待确认建议。请在网页「记忆与偏好」核对。", "continue", "memory_existing", purpose="memory")
     _put(
         db,
         subject,
@@ -622,7 +630,7 @@ def command(db, claim):
         checksum=common.digest(row["input_hash"], claim.message),
     )
     _advance(db, subject, status, "propose", row["id"], common.digest("propose", row["id"]))
-    return "已生成一条待确认建议。请在网页「记忆与偏好」核对使用范围和有效期。确认前不会用于回答。"
+    return direct("已生成一条待确认建议。请在网页「记忆与偏好」核对使用范围和有效期。确认前不会用于回答。", "continue", "memory_proposed", purpose="memory")
 
 
 def describe(db, subject, cid):

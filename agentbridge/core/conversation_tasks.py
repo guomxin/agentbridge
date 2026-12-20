@@ -4,6 +4,7 @@ import json
 import secrets
 from dataclasses import replace
 
+from .conversation_quality import direct
 from . import conversation_followups as followups
 from . import conversation_worklog as worklog
 from . import conversation_task_choices as choices
@@ -235,7 +236,7 @@ def describe(db, service, row, cache=None):
     return result
 
 
-def _reply(service, claim, tid, text=None):
+def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_selected"):
     from .conversation_skills import _hash
 
     subject = claim.row["subject"]
@@ -245,15 +246,17 @@ def _reply(service, claim, tid, text=None):
         _require(task and task["taskId"] == tid)
         binding = service.skills.for_task(subject, tid, connection=db)
     if task["status"] == "outcome_unknown":
+        outcome, reason = "lookup", "task_outcome_unknown"
         text = "本次处理结果尚未核实，请核对原任务，不要重复提交。"
     if not text and task["status"] in ("expired", "canceled"):
+        outcome, reason = "reselect", "card_inactive"
         text = "原核对卡" + _STATUS[task["status"]] + "。"
     if not text:
-        text = (
-            worklog.public_reply(service, subject, tid)
-            if task["kind"] in ("fill", "preview")
-            else "OA 任务" + _STATUS[task["status"]] + "。"
-        )
+        if task["kind"] in ("fill", "preview"):
+            report = worklog.public_decision(service, subject, tid)
+            text, outcome, reason = report["reply"], report["outcome"], report["reason"]
+        else:
+            text = "OA 任务" + _STATUS[task["status"]] + "。"
     code = task["code"]
     text += f"\n任务编号 {code}"
     if text.startswith("待确认取消"):
@@ -267,7 +270,7 @@ def _reply(service, claim, tid, text=None):
         text += f"。在工作台打开原任务，按可信卡提示操作。完成后可发送「继续原任务 {code}」。"
     if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"
-    result = {"reply": text, "outcome": "lookup" if task["status"] == "outcome_unknown" else "continue"}
+    result = direct(text, outcome, reason, purpose="task")
     if binding:
         snap = binding["snapshot"]
         result["skill"] = {
@@ -321,7 +324,9 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
                         (row["id"], prior["task_id"]),
                     )
                     message += "\n任务编号 " + prior["code"]
-                return {"reply": message}
+                if prior["status"] == "outcome_unknown":
+                    return direct(message, "lookup", "task_outcome_unknown", purpose="task")
+                return direct(message, "decline", "worklog_duplicate", purpose="task")
         endpoint = db.execute(
             "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
             (row["endpoint"], subject),
@@ -455,19 +460,19 @@ def route(
     try:
         if command := choices.command(question):
             if decision["status"] != "ordinary" or claim.choice:
-                return {"reply": "请单独选择事项，不要指定其他助手。"}
+                return direct("请单独选择事项，不要指定其他助手。", "clarify", "task_skill_conflict", purpose="task")
             _require(_authorized(service, subject, token, host) and still_active())
             if command == "exit":
                 focus.block(service, claim, exit_task=True)
-                return {"reply": "已退出当前事项。未取消或修改任何任务。"}
+                return direct("已退出当前事项。未取消或修改任何任务。", "continue", "task_exit", purpose="task")
             if claim.row["channel"] != "telegram":
-                return {"reply": "请在网页点选对应消息的「切回此事项」或「引用这条」。私聊选码只能在原私聊使用。"}
+                return direct("请在网页点选对应消息的「切回此事项」或「引用这条」。私聊选码只能在原私聊使用。", "decline", "task_channel", purpose="task")
             if command == "invalid":
                 focus.block(service, claim)
-                return {"reply": "请只发送一个选择码或回复候选消息选择一项。未执行操作。"}
+                return direct("请只发送一个选择码或回复候选消息选择一项。未执行操作。", "clarify", "task_code", purpose="task")
             if command == "pick":
                 picked = choices.pick(service, claim)
-                if picked["reply"] == choices._RETRY:
+                if picked["reason"] == "task_menu_invalid":
                     focus.block(service, claim)
                 return picked
             return choices.offer(service, claim, command)
@@ -497,7 +502,7 @@ def route(
                 if not followups.last_reference(db, claim.row):
                     return None
         if follow and not enabled("task-actions") and follow.action not in ("查看", "材料"):
-            return {"reply": "共享任务操作已暂停。请在工作台核对原任务。"}
+            return direct("共享任务操作已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
         if follow and not follow.code:
             with service.tasks._connect() as db:
                 focus.guard(db, claim.row)
@@ -507,7 +512,7 @@ def route(
                 follow = followups.focus(db, claim.row, follow)
         if follow:
             if decision["status"] != "ordinary" or claim.choice:
-                return {"reply": "请单独发送原任务指令，不要选择其他助手。"}
+                return direct("请单独发送原任务指令，不要选择其他助手。", "clarify", "task_skill_conflict", purpose="task")
             _require(_authorized(service, subject, token, host) and still_active())
             if switch and ctx.get("selected") and (ctx["selection"] == "focus" or switch.family == "oa"):
                 # The verified return refers to a different business turn in
@@ -532,15 +537,15 @@ def route(
         kind = pending.intent(question)
         request = None if kind else worklog.parse(question, decision.get("profile"), today=today)
         if not kind and not request:
-            return {"reply": "请明确要办理的待办序号，或工作日志的日期和 OA 来源。"} if sid else None
+            return direct("请明确要办理的待办序号，或工作日志的日期和 OA 来源。", "clarify", "task_scope", purpose="task") if sid else None
         if kind in ("single", "batch") or request:
             if not enabled("task-actions"):
-                return {"reply": "共享任务操作已暂停。请在工作台核对原任务。"}
+                return direct("共享任务操作已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
             if kind and not pending.selection(question).code:
                 with service.tasks._connect() as db:
                     focus.guard(db, claim.row)
         if ctx.get("selected") and (not kind or kind == "query"):
-            return {"reply": "新建业务与本次引用不能合并，请先取消引用或退出事项。"}
+            return direct("新建业务与本次引用不能合并，请先取消引用或退出事项。", "clarify", "task_reference_conflict", purpose="task")
         expected = "oa-pending" if kind else "oa-work-log"
         _require(not sid or sid == expected)
         profile = kind or request["profile"]
@@ -571,7 +576,10 @@ def route(
                 choice=choice,
                 attach=lambda db, tid, k: _attach(db, service, host, claim, tid, k),
             )
-            return _reply(service, claim, result["taskId"], result["reply"])
+            return _reply(
+                service, claim, result["taskId"], result["reply"],
+                outcome=result.get("outcome", "continue"), reason=result.get("reason", "pending_selected"),
+            )
         return _new_log(service, subject, host, token, claim, request, item, today, still_active)
     except (
         followups.Clarify,
@@ -584,9 +592,12 @@ def route(
             and decision["status"] == "ordinary" and not claim.choice
             and _authorized(service, subject, token, host) and still_active()
         ):
-            return choices.offer(service, claim, exc.menu, fallback=str(exc))
+            menu = choices.offer(service, claim, exc.menu, fallback=str(exc))
+            if exc.outcome == "reselect":
+                menu.update(outcome=exc.outcome, reason=exc.reason)
+            return menu
         if follow and not getattr(exc, "menu", None) and ctx:
             focus.block(service, claim)
-        return {"reply": str(exc)}
+        return exc.decision("task")
     except (ValueError, KeyError, PermissionError):
-        return {"reply": "无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。"}
+        return direct("无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。", "decline", "task_unavailable", purpose="task")

@@ -160,8 +160,8 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
     """Check the exact pending task and read through the controlled OA session."""
     tid = task["task_id"]
 
-    def reply(message):
-        return _reply(service, claim, tid, message)
+    def reply(message, outcome="decline", reason="opinion_unsupported"):
+        return _reply(service, claim, tid, message, outcome=outcome, reason=reason)
 
     if task["kind"] != "single":
         return reply("请打开单项审批的原核对卡。批量办理和其他事项不能在聊天中拟写意见。")
@@ -170,14 +170,14 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
             db.execute("BEGIN")
             card = lifecycle._card(db, task)
         if not card or card[1]:
-            return reply("原任务没有有效的待填写核对卡，未修改意见。")
+            return reply("原任务没有有效的待填写核对卡，未修改意见。", "reselect", "card_inactive")
         source = service.field_submissions.get(card[0]["submission_id"])
         _require(source["state"] == "pending" and still_active())
         profile, scopes, plan = lifecycle._authority(service, task, source)
         if plan or profile.action_kind != "approval" or not confirmation.eligible(source):
             return reply("当前事项不支持审批意见草稿，请打开原任务核对。")
         if action != "材料" and not enabled("opinion", kind=profile.review_kind):
-            return reply("此类事项的意见拟写已暂停，请在原核对卡手工填写。")
+            return reply("此类事项的意见拟写已暂停，请在原核对卡手工填写。", reason="opinion_paused")
         _original(service, claim, task, token, scopes)
         with service.tasks._connect() as db:
             db.execute("BEGIN")
@@ -190,11 +190,11 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
                 options, preferences = _options(db, claim.row, style, request, profile.review_kind)
                 reason = _can_edit(db, claim.row, task, source, action, draft)
                 if reason:
-                    return reply(reason)
+                    return reply(reason, "reselect", "opinion_protected")
         fresh = lifecycle._oa_fields(service, source, profile, still_active)
         _require(still_active())
         if action == "材料":
-            return reply(wording.summary(profile, fresh["review"]))
+            return reply(wording.summary(profile, fresh["review"]), "continue", "opinion_material")
         _require(action in ("拟写", "改写") and options["style"] in _STYLES)
         style = options["style"]
         basis = facts.evidence(profile, fresh["review"], options)
@@ -211,7 +211,8 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
         )
         result = reply(
             f"{OPINION_SAVED}（{_STYLES[style]}版），尚未提交。"
-            "可说“改得简短一点”或“正式一点”。请重新打开原卡核对。"
+            "可说“改得简短一点”或“正式一点”。请重新打开原卡核对。",
+            "continue", "opinion_saved",
         )
         result["opinion"] = _Edit(
             dict(task),
@@ -227,7 +228,7 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
         )
         return result
     except facts.Conflict as conflict:
-        return reply(f"{conflict}，未修改意见。请在原任务核对。")
+        return reply(f"{conflict}，未修改意见。请在原任务核对。", reason="opinion_evidence")
     except (
         BusinessDraftError,
         CapabilityRejected,
@@ -238,7 +239,7 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
         KeyError,
         TypeError,
     ):
-        return reply(_UNVERIFIED)
+        return reply(_UNVERIFIED, reason="opinion_unverified")
 
 
 def apply(db, service, claim, edit):

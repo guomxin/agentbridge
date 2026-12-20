@@ -19,7 +19,7 @@ def evidence():
                   naturalReferencesAndCardRecovery=True, materialOpinionOnOriginalCard=True,
                   wrongAccountBlocked=True, wrongConversationBlocked=True, sharedModelCalls=0,
                   unconfirmedSubmissions=0, duplicateSubmissions=0)
-    skills = dict(**common, writingQuotes=[], logContinuations=[], writeAuthorizations=0,
+    skills = dict(**common, writingQuotes=[], semantics=[], logContinuations=[], writeAuthorizations=0,
                   catalogAndVersionChecks=True, noPrivateReplay=True, grantRevoked=True,
                   assignmentRevoked=True, lateGatewayAnswerBlocked=True)
     layers = dict(environment="loopback", runtime="standard embedded plugin", routes=routes,
@@ -28,16 +28,24 @@ def evidence():
     logs = {key: [] for key in ("writes", "skills", "media", "layers")}
     for i, origin in enumerate(routes):
         if origin.endswith("-telegram"):
+            for other in routes[::2]:
+                if other != origin:
+                    logs["writes"].append(f"Rejected copied choice {origin} {other}")
             logs["writes"].append(f"Private choice and original task handoff {origin} {routes[(i+2)%6]}")
         for skip in (True, False):
             skills["writingQuotes"].append(dict(origin=routes[i-i%2], endpoint=origin, skip=skip, replySeq=2*i+skip+1))
         for j, dest in enumerate(routes):
-            for text in ("Original card edited with sibling unchanged", "Canceled task did not resume",
-                         "Retained log day and material", "Inactive log change refused"):
+            for text in ("Located original row", "Original card edited with sibling unchanged", "Canceled task did not resume",
+                         "Retained log day and material", "Preserved changed material", "Inactive log change refused"):
                 logs["writes"].append(f"{text} {origin} {dest}")
             chain = [origin, dest, routes[(2*j-i)%6], routes[(3*j-2*i)%6]]
             skills["logContinuations"].append(dict(routes=chain, rewriteQueries=0, changedDateQueries=1,
-                                                    commentQueries=1, invalidDateBlocked=True))
+                                                    commentQueries=1, invalidDateBlocked=True, rangeConflictBlocked=True))
+            skills["semantics"].append(dict(routes=[origin,dest],original=2,skill=4,corrected=6,
+                                            parent=1,revision=3+j,current=[6],timeline=[2,6]))
+            for text in ("Verified root switch branch isolation", "Verified skill correction current history scope",
+                         "Blocked conflicting log ranges"):
+                logs["skills"].append(f"{text} {origin} {dest}")
             logs["skills"].append("Verified log scope " + " ".join(chain[:3]))
             logs["layers"].append(f"Checked project memory before and after deletion {origin} {dest}")
             logs["media"].extend(f"File {dest} question reply chars {n}" for n in (128, 160, 20))
@@ -91,6 +99,9 @@ def test_offline_report_reads_all_inputs_with_independent_totals_and_no_raw_log_
     ("writes", "Canceled task did not resume"), ("writes", "Retained log day"),
     ("writes", "Original card edited"), ("writes", "Inactive log change refused"),
     ("layers", "Rejected non-existent version"), ("layers", "Checked project memory"),
+    ("writes", "Located original row"), ("writes", "Rejected copied choice"),
+    ("writes", "Preserved changed material"), ("skills", "Verified root switch branch"),
+    ("skills", "Verified skill correction"), ("skills", "Blocked conflicting log ranges"),
     ("skills", "Verified log scope"), ("media", "Checked one literal page"),
     ("media", "Verified exact single request"),
 ])
@@ -147,5 +158,13 @@ def test_deny_all_or_cross_linked_evidence_cannot_satisfy_positive_and_negative_
     elif fault == "all-pages-denied":
         logs["media"] = [line.replace("chars 128", "chars 20").replace("chars 160", "chars 20")
                          for line in logs["media"]]
+    with pytest.raises(coverage.Incomplete):
+        coverage.verify(*evidence)
+
+@pytest.mark.parametrize("damage", [
+    {"timeline":[6,2]}, {"current":[2]}, {"skill":8}, {"parent":2}, {"revision":1}
+])
+def test_incorrect_correction_or_branch_cannot_pass_with_complete_direction_log(evidence, damage):
+    evidence[0]["skills"]["semantics"][17].update(damage)
     with pytest.raises(coverage.Incomplete):
         coverage.verify(*evidence)

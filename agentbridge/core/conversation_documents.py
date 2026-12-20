@@ -7,6 +7,7 @@ are durable across hosts. A stale editor produces a choice, never a lost update.
 import re
 import unicodedata
 
+from .conversation_quality import direct
 from . import conversation_context as intake
 from . import conversation_document_scope as scope
 from . import conversation_compaction as compaction
@@ -158,7 +159,7 @@ def _point(db, row, original, kind):
 
 
 def plan(db, service, claim):
-    """Resolve a quote/version before admitting any model work. Return fixed text or one exact pair."""
+    """Resolve a quote/version before admitting any model work. Return a direct decision or one exact pair."""
     row = claim.row
     ctx = row.get("context")
     if not ctx:
@@ -168,18 +169,18 @@ def plan(db, service, claim):
     if selected:
         quoted = intake.source(db, row, selected)
         if not quoted:
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         if quoted["task_id"]:
             if ctx["selection"] == "reply":
-                return "这是业务回执。请在原任务查看材料，或单独发送相应的续办指令。", None
+                return direct("这是业务回执。请在原任务查看材料，或单独发送相应的续办指令。", "decline", "task_receipt", purpose="document"), None
             return None, None
     quote = _text(db, service, row, selected) if selected else None
     if selected and not quote:
-        return _UNAVAILABLE, None
+        return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     create, edit = bool(_CREATE.search(text)), bool(_CHANGE.search(text))
     only = compaction.only_current(text)
     if only and selected:
-        return "本轮限定只用当前文字，请取消引用或明确改用所选原文。", None
+        return direct("本轮限定只用当前文字，请取消引用或明确改用所选原文。", "clarify", "reference_conflict", purpose="document"), None
     if only:
         if create:
             _reserve(db, row["id"])
@@ -205,7 +206,7 @@ def plan(db, service, claim):
     ):
         previous = _text(db, service, row, intake.previous_ticket(row))
         if not previous:
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         _point(db, row, previous, "quote")
         return None, previous
     first = bool(_ROOT.search(text))
@@ -235,18 +236,21 @@ def plan(db, service, claim):
         and not named
         and ctx["selection"] in ("incomplete", "unavailable")
     ):
-        return _UNAVAILABLE, None
+        return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     if save:
         saved = quote or _text(db, service, row, intake.previous_ticket(row))
         if not saved:
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         entry = describe(db, saved)
         if not entry:
             _reserve(db, saved["id"])
             completed(db, saved, saved["answer"])
             entry = describe(db, saved)
         _point(db, row, saved, "select")
-        return f"已保留为文稿 {entry['id']} 第 {entry['version']} 版。", saved
+        return direct(
+            f"已保留为文稿 {entry['id']} 第 {entry['version']} 版。",
+            "continue", "document_saved", purpose="document",
+        ), saved
     if create and not (first or last or named or title) and (not edit or not selected or "另写" in text):
         if not quote:
             ctx["options"]["newDocument"] = True
@@ -285,7 +289,7 @@ def plan(db, service, claim):
             ):
                 candidates.append(head)
         if len(candidates) != 1:
-            return "请查看文稿版本，按唯一文稿编号和版本选择。", None
+            return direct("请查看文稿版本，按唯一文稿编号和版本选择。", "clarify", "document_choice", purpose="document"), None
         base = candidates[0]
     if title and not rename:
         matches = [
@@ -297,17 +301,17 @@ def plan(db, service, claim):
             and key["title"] == title[1]
         ]
         if len(matches) != 1 or (selected and selected != matches[0]["ticket"]) or named:
-            return "请查看文稿版本，按唯一文稿编号和版本选择。", None
+            return direct("请查看文稿版本，按唯一文稿编号和版本选择。", "clarify", "document_choice", purpose="document"), None
         base = matches[0]
     if rename:
         if not base or base["ticket"] not in visible or not scope.expected(db, row, base, versions):
-            return scope.RESELECT, None
+            return direct(scope.RESELECT, "reselect", "document_changed", purpose="document"), None
         key = scope.root(db, row, base["document"])
         if not rename[1].strip() or re.search("密码|口令|密钥|验证码|令牌", rename[1]):
-            return "请使用不含敏感信息的简短名称。", None
+            return direct("请使用不含敏感信息的简短名称。", "decline", "document_label", purpose="document"), None
         scope.bump(db, key["turn"], rename[1].strip())
         _point(db, row, base, "select")
-        return "已命名文稿 " + base["document"] + "。", base
+        return direct("已命名文稿 " + base["document"] + "。", "continue", "document_named", purpose="document"), base
     if named:
         code, num = named[1], int(named[2] or named[3])
         rows = [v for v in versions if v["ordinal"] == num and (not code or v["document"] == code.upper())]
@@ -317,16 +321,18 @@ def plan(db, service, claim):
             or selected
             and rows[0]["ticket"] != selected
         ):
-            return "请核对文稿编号和版本，或发送「查看文稿版本」。", None
+            return direct("请核对文稿编号和版本，或发送「查看文稿版本」。", "reselect", "document_version", purpose="document"), None
         base = rows[0]
     elif (first or last) and not base:
         heads = [v for v in versions if v["ticket"] in ctx["seen"] and v["version_state"] == "current"]
         if len(heads) != 1 or quote:
-            return _UNAVAILABLE, None
+            if len(heads) > 1:
+                return direct(_UNAVAILABLE, "clarify", "document_choice", purpose="document"), None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         base = heads[0]
     if not base:
         if text in ("撤回这次修改", "恢复上一版"):
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         if quote:
             _point(db, row, quote, "quote")
             if edit:
@@ -334,39 +340,42 @@ def plan(db, service, claim):
         return None, quote
     key = scope.root(db, row, base["document"])
     if not key:
-        return _UNAVAILABLE, None
+        return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     if first:
         base = next((v for v in versions if v["id"] == key["turn"]), None)
         if not base or not scope.delivered(db, row, base):
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     expected = scope.expected(db, row, base, versions)
     restore = text in ("撤回这次修改", "恢复上一版")
     if restore:
         original = next((v for v in versions if v["id"] == base["parent"]), None)
         if not original or base["version_state"] != "current" or expected != base["id"]:
-            return _UNAVAILABLE, None
+            return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         edit, base = True, original
     explicit = bool(selected or named or first or text in ("撤回这次修改", "恢复上一版"))
     if not explicit and any(
         v["document"] == base["document"] and v["version_state"] == "alternative" for v in versions
     ):
-        return _CHOICE, None
+        return direct(_CHOICE, "clarify", "document_branches", purpose="document"), None
     if (
         (named or title)
         and re.match(r"(?:请)?(?:选择|切回|使用)文稿", text)
         and (named or title).end() == len(text)
     ):
         if not expected:
-            return scope.RESELECT, None
+            return direct(scope.RESELECT, "reselect", "document_changed", purpose="document"), None
         scope.choose(db, row, base)
         _point(db, row, base, "select")
-        return f"已切回文稿 {base['document']} 第 {base['ordinal']} 版。", base
+        return direct(
+            f"已切回文稿 {base['document']} 第 {base['ordinal']} 版。",
+            "continue", "document_selected", purpose="document",
+        ), base
     if restore:
         if len(base["answer"]) > 12000:
-            return "原文较长，请在网页查看原版并明确选择版本。", None
+            return direct("原文较长，请在网页查看原版并明确选择版本。", "decline", "document_budget", purpose="document"), None
         _reserve(db, row["id"], base, expected=expected)
         _point(db, row, base, "restore")
-        return base["answer"], base
+        return direct(base["answer"], "continue", "document_restored", purpose="document"), base
     if create and re.search("另写|另起|作为新稿", text):
         _reserve(db, row["id"])
         _point(db, row, base, "quote")

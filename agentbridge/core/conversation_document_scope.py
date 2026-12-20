@@ -8,6 +8,8 @@ import json
 import re
 import secrets
 
+from .conversation_quality import direct
+
 MORE = re.compile(r"(?:请)?(?:继续查看|下一页)文稿版本(?: *(\d{1,18}))?")
 RENAME = re.compile(r"(?:请)?(?:将|把)?(?:当前|这份|本份)?文稿(?:重?命名|改名)为[「“]([\w ·-]{1,32})[」”]")
 TITLE = re.compile(r"(?:文稿|稿件)[「“]([\w ·-]{1,32})[」”]")
@@ -121,10 +123,11 @@ def page(db, row, versions, more):
         previous = row["context"]["options"].get("documentPage") or {}
         boundary = previous.get("before")
         if not boundary or (more[1] and int(more[1]) != boundary):
-            return "请先查看文稿版本，再按列表提示继续翻页。"
+            return direct("请先查看文稿版本，再按列表提示继续翻页。", "reselect", "document_page", purpose="document")
     rows = [v for v in versions if v["ticket"] < boundary][:31]
     if not rows:
-        return "当前会话还没有可查看的文稿。" if not more else "没有更早的可用版本。"
+        text = "当前会话还没有可查看的文稿。" if not more else "没有更早的可用版本。"
+        return direct(text, "continue", "document_empty", purpose="document")
     labels = {"current": "当前", "alternative": "待选择", "previous": "历史"}
     result = ["文稿版本（从新到旧）"]
     heads = {}
@@ -147,7 +150,7 @@ def page(db, row, versions, more):
     if before:
         result.append("继续查看文稿版本 " + str(before))
     result.append("发送「切回文稿 编号 第 2 版」或引用对应回复。")
-    return "\n".join(result)
+    return direct("\n".join(result), "continue", "document_versions", purpose="document")
 
 
 def choose(db, row, base):

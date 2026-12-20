@@ -70,7 +70,7 @@ def propose(db, claim, item, page, as_text):
     channel = "网页" if row["channel"] == "web" else "Telegram"
     withins = min(time.time() + TTL, item["expires"])
     if withins - time.time() < 30:
-        raise files.Refused(files.UNAVAILABLE)
+        raise files.Refused.source_unavailable()
     reply = (
         f"尚未发送。仅将第 {item['slot']} 个文件第 {page} 页的{label}交给 {host} · {channel} · {model}，"
         "用于概括本页。不会附带其他页、聊天记录或工具。"
@@ -103,7 +103,7 @@ def confirm(db, claim, code):
         ),
     ).fetchall()
     if len(matches) != 1:
-        raise files.Refused(DENIED)
+        raise files.Refused(DENIED, reason="media_consent")
     offer = matches[0]
     text = offer["purpose"] == "text"
     if (
@@ -113,10 +113,10 @@ def confirm(db, claim, code):
         or files._hash(offer["answer"].encode()) != offer["reply_hash"]
         or row["context"]["selected"] not in (None, offer["ticket"])
     ):
-        raise files.Refused(DENIED)
+        raise files.Refused(DENIED, reason="media_consent")
     item = files._source(db, row, ref=offer["ref"])
     if item["sha"] != offer["source_sha"] or not 1 <= offer["page"] <= item["pages"]:
-        raise files.Refused(files.UNAVAILABLE)
+        raise files.Refused.source_unavailable()
     return {
         "job": ("text" if text else "render", dict(item), offer["page"], files._read(db, item)),
         "consent": dict(offer),
@@ -194,7 +194,7 @@ def apply(db, claim, decision):
             time.time(),
         ),
     ).rowcount:
-        raise files.Refused(DENIED)
+        raise files.Refused(DENIED, reason="media_consent")
 
 
 def check(db, row, data):

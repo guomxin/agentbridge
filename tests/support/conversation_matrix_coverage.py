@@ -22,7 +22,7 @@ CHANNELS = ("web", "telegram")
 ROUTES = tuple(f"{host}-{channel}" for host, channel in product(HOSTS, CHANNELS))
 PAIRS = tuple(product(ROUTES, repeat=2))
 TELEGRAM = tuple(route for route in ROUTES if route.endswith("-telegram"))
-SCHEMA = "agentbridge.conversation-matrix-coverage.v1"
+SCHEMA = "agentbridge.conversation-matrix-coverage.v2"
 
 
 class Incomplete(ValueError):
@@ -193,6 +193,47 @@ def media(log):
                                "Selected page and exact digits", "Out-of-range page rejected")}
 
 
+def semantics(paths, result, logs):
+    """Cross-check ordered logs with original receipts, never infer a missing direction."""
+    copied = markers(logs["writes"], "Rejected copied choice ")
+    unique((pair for _, pair in copied), ((a, b) for a, b in product(TELEGRAM, repeat=2) if a != b),
+           "cross-bot selection")
+    rows = result.get("semantics", [])
+    positions = indexed(((n, tuple(row["routes"])) for n, row in enumerate(rows)), "skill continuity")
+    for row in rows:
+        a, b, c = (row[k] for k in ("original", "skill", "corrected"))
+        require(all(type(n) is int and n > 0 and n % 2 == 0 for n in (a, b, c))
+                and a < b < c and row["current"] == [c] and row["timeline"] == [a,c],
+                "post-skill correction sources")
+        require(row["parent"] == 1 and row["revision"] == 3 + result["endpoints"].index(row["routes"][1]),
+                "root branch")
+    for name, suite, marker, meaning in [
+        ("originalTask", "writes", "Located original row ", "Original list row resolves to same card"),
+        ("workLog", "writes", "Preserved changed material ", "Manual edit prevented card replacement"),
+        ("document", "skills", "Verified root switch branch isolation ",
+         "Hidden version rejected, root selected, writing branch and independent draft isolated"),
+        ("memory", "skills", "Verified skill correction current history scope ",
+         "Skill then correction, compacted current and history, other project excluded"),
+        ("logReading", "skills", "Blocked conflicting log ranges ", "Conflicting dates triggered zero reads"),
+    ]:
+        evidence = indexed(markers(logs[suite], marker), name + " additional checks")
+        path_data = paths[name]
+        path_data["additional"] = {"suite": suite, "assertion": meaning}
+        for cell in path_data["cells"]:
+            pair = (cell["source"], cell["target"])
+            cell["additionalLine"] = evidence[pair]
+            if name in {"document","memory"}:
+                cell["semanticIndex"] = positions[pair]
+            elif name == "originalTask":
+                require(evidence[pair] < cell["positiveLine"], "row before edit")
+            elif name == "workLog":
+                require(cell["positiveLine"] < evidence[pair] < cell["negativeLine"], "changed draft order")
+            else:
+                require(evidence[pair] < cell["positiveLine"], "range conflict order")
+                require(result["logContinuations"][cell["resultIndex"]].get("rangeConflictBlocked") is True,
+                        "no query on conflict")
+
+
 def verify(results, logs):
     for suite in ("writes", "skills", "layers", "media"):
         lines = logs[suite]
@@ -210,6 +251,7 @@ def verify(results, logs):
         **writes(results["writes"], logs["writes"]), **layers(results["layers"], logs["layers"]),
         **skills(results["skills"], logs["skills"]), **media(logs["media"]),
     }
+    semantics(paths, results["skills"], logs)
     total = sum(len(p["cells"]) for p in paths.values())
     require(total == 216, "six paths")
     return {"schema": SCHEMA, "environment": "isolated synthetic loopback", "passed": True,

@@ -167,7 +167,7 @@ def _prepare(db, service, claim, decision):
     if not decision or writing:
         notice, reference = conversation_documents.plan(db, service, claim)
         if notice:
-            decision = {"reply":notice}
+            decision = notice
     if "logPrior" in decision:
         prior=log_followups.check(db,service,claim,decision["logPrior"])
         conversation_documents._point(db,row,prior,"log-date")
@@ -180,7 +180,9 @@ def _prepare(db, service, claim, decision):
 
             proof = conversation_opinions.apply(db, service, claim, decision["opinion"])
             if not proof:
-                decision = {"reply": "原核对卡已变化，未覆盖修改。请重新打开原任务核对。"}
+                decision = quality.direct(
+                    "原核对卡已变化，未覆盖修改。请重新打开原任务核对。", "reselect", "card_changed"
+                )
         reply = public_mirror_text(decision["reply"], maximum=12000)
         if not reply:
             raise ValueError("Unsafe reply")
@@ -235,7 +237,10 @@ def _prepare(db, service, claim, decision):
             db.execute("DELETE FROM conversation_references WHERE turn=?", (tid,))
             payload = {"directReply":compaction.TOO_LARGE}
             reply = digest(payload["directReply"])
-            decision,proof,system,has_skill = {"reply":payload["directReply"]},None,None,False
+            decision = quality.direct(payload["directReply"], "decline", "input_budget")
+            if proof and proof.get("capability"):
+                decision["readBinding"] = proof["binding_id"]
+            proof, system, has_skill = None, None, False
         else:
             history = batch.history
             if decision.get("restatement"):
@@ -313,7 +318,7 @@ def resolve_claim(store, service, host, token, claim):
         try:
             selection=media.resolve(store,claim)
         except media.Refused as exc:
-            selection={"reply":str(exc),"outcome":"decline","purpose":"attachment","reason":"media_unavailable"}
+            selection = exc.decision("attachment")
         if selection is not None:
             with store_transaction(store) as db:
                 if _live(db, claim):
@@ -325,7 +330,7 @@ def resolve_claim(store, service, host, token, claim):
                     return STOP
                 notice=memory.command(db,claim)
                 if notice:
-                    return _prepare(db,service,claim,{"reply":notice,"purpose":"memory"})
+                    return _prepare(db, service, claim, notice)
         selection = skills.resolve(
             service,
             row["subject"],

@@ -76,11 +76,11 @@ def guard(db, row):
     frozen = ctx["options"].get("taskGate")
     state = gate and gate["state"]
     if state == "conflict":
-        raise Clarify("不同页面选中了不同事项，未操作。请明确选择原任务。", menu="task")
+        raise Clarify("不同页面选中了不同事项，未操作。请明确选择原任务。", menu="task", outcome="clarify", reason="task_focus_conflict")
     if state == "pending":
         raise Clarify("请在原私聊单独选择一项。选择失效请重新发送「选择事项」或「选择清单」。未操作。")
     if state in ("exited", "reselect") or frozen and frozen[1] != "bound":
-        raise Clarify("上次选择已退出或失效，未操作。请重新选择或核对原任务编号。")
+        raise Clarify("上次选择已退出或失效，未操作。请重新选择或核对原任务编号。", outcome="reselect", reason="task_focus_lost")
 
 
 def complete(db, row, tid):

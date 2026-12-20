@@ -383,10 +383,10 @@ class SkillSuite:
         grants = IndependentDatabase(self.service.home).grants
         # Revoke after the real Gateway's HTTP request arrives and before it can send the answer.
         select_host(user, "openclaw")
-        body = {**web_request(SUMMARY + "（INPUT_V1）", view(user)), "skillChoice": self.selection(LOG)}
+        body = {**web_request(SUMMARY + "，请用三点概括", view(user)), "skillChoice": self.selection(LOG)}
         started, release = Event(), Event()
         model = models["openclaw"]
-        model.gate = ("INPUT_V1", started, release)
+        model.gate = ("请用三点概括", started, release)
         with ThreadPoolExecutor(max_workers=1) as pool:
             inflight = pool.submit(user.post, "/api/chat/send-stream", json=body)
             try:
@@ -474,6 +474,12 @@ class SkillSuite:
                 before=self.counters(models)
                 _,denied=dispatch(user,bots,second,"改查2026-02-30的日志")
                 assert denied and "暮云接口" not in denied and before == self.counters(models)
+                if second.endswith("telegram"):
+                    time.sleep(1.02 - time.time() % 1)
+                _, conflict = dispatch(user, bots, second, "换成昨天和前天")
+                assert "未重新查询" in conflict and before == self.counters(models)
+                receipts[-1]["rangeConflictBlocked"] = True
+                print("Blocked conflicting log ranges", start, second)
             print("Verified log scope", start, second, third)
         if cross:
             for index in (0,1,2):
@@ -489,6 +495,8 @@ class SkillSuite:
         def create(title):
             change(user, view(user), "create", title=title, endpointIds=list(ends.values()))
 
+        from tests.support.conversation_matrix_semantics import exercise
+        semantics = exercise(self, user, bots, models, create) if cross else []
         create("三宿主技能验收")
         # Rotate the starting endpoint so each follow-up changes both channel and host.
         cases = [
@@ -536,6 +544,7 @@ class SkillSuite:
             "cases": [case[0] for case in cases],
             "turns": self.records,
             "logContinuations": followups,
+            "semantics": semantics,
             "writingQuotes": writing,
             "logQueries": len(self.observer.queries),
             "skillLoads": self.load_count(),

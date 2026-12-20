@@ -1,6 +1,6 @@
 """Versioned offsets into ordinary user messages. No body or model output is stored here."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 import unicodedata
@@ -8,7 +8,9 @@ import unicodedata
 from . import conversations as conv
 from . import conversation_memory as memory
 
-POLICY = 2
+POLICY = 3
+CANCELLATIONS = {"cancel", "cancel_pending"}
+PENDING = {"pending", "cancel_pending"}
 GAP = "现有材料不足以确认当前约定，请引用原话或重新确认。"
 PARTIAL = "较早记录仅显示部分来源，请按项目、字段或具体消息范围继续回查。"
 FIELDS = {
@@ -35,7 +37,9 @@ _TENTATIVE = re.compile(
     "建议|考虑|能否|可否|[吗呢么吧][。!？?]?$|[?？]$"
 )
 _CONDITIONAL = re.compile(
-    "假[如设]|如果|要是|若[要是将把有按改我能]|除非|例如|比如|举例|示例|假定|听说|据说|他说|她说|转述|"
+    "假[如设]|如果|要是|若[要是将把有按改我能]|除非|例如|比如|举例|示例|假定|听说|据说|他说|她说|转述"
+)
+_NEGATIVE = re.compile(
     "不要|不应|不宜|不必|不可|不能|不允许|不建议|不需要|拒绝|并非|没有|不对|"
     "(?:未|没|别|勿|禁止|不)(?:再|要|能)?(?:改|更正|变更|调整|确认修改|将|把)|不生效|不成立|并未|暂缓|仅供参考"
 )
@@ -45,7 +49,8 @@ _DEPENDENT = re.compile(
 _QUOTED = re.compile("[“”‘’「」『』\x22\x27`]")
 _END = re.compile(r"[^\n。！？!?]+[。！？!?]*")
 _COMMA = re.compile(r"[,，；;]")
-_AMBIGUOUS = re.compile("或者|二选一|还是|也许|可能|大概|暂拟")
+_AMBIGUOUS = re.compile("或者|二选一|还是|也许|可能|大概|暂拟|周[一二三四五六日]或周")
+_WEEKDAY = re.compile("周[一二三四五六日]")
 _CURRENT = "@"
 _MILESTONE = re.compile(
     r"(?:的)?([^，,。？！!?；;]{0,32}?(?:联调|验收|测试|试产|上线|[一二三四五六七八九十0-9]+期|区|批次))"
@@ -114,7 +119,7 @@ def _segments(line):
         left = normalize(line[offset : sep.start()])
         if not fields(left):
             continue
-        if not (_ASSERTED.search(left) or _CHANGED.search(left) or _PENDING.search(left)):
+        if not (_ASSERTED.search(left) or _CHANGED.search(left) or _PENDING.search(left) or _CANCEL.search(left)):
             continue
         if projects(rest) or _TENTATIVE.search(rest) or _ASSERTED.search(rest) or _CHANGED.search(rest):
             yield offset, sep.start()
@@ -122,7 +127,7 @@ def _segments(line):
     yield offset, len(line)
 
 
-def parse(body, label=None):
+def _clauses(body, label):
     if _QUOTED.search(body) or _DEPENDENT.search(body):
         return
     for match in _END.finditer(body):
@@ -132,7 +137,7 @@ def parse(body, label=None):
         prior_name = None
         for a, b in _segments(line):
             text = normalize(line[a:b])
-            if not text or _TENTATIVE.search(text):
+            if not text or _TENTATIVE.search(text) or _NEGATIVE.search(text):
                 continue
             names = projects(text)
             if len(names) > 1:
@@ -142,6 +147,8 @@ def parse(body, label=None):
             kind = (
                 "uncertain"
                 if _AMBIGUOUS.search(text)
+                else "cancel_pending"
+                if _CANCEL.search(text) and _PENDING.search(text)
                 else "pending"
                 if _PENDING.search(text)
                 else "change"
@@ -155,10 +162,36 @@ def parse(body, label=None):
             if not kind:
                 continue
             keys = fields(text)
-            if not keys and kind == "cancel" and re.search("周[一二三四五六日]", text):
+            if not keys and kind in CANCELLATIONS and _WEEKDAY.search(text):
                 keys = {"delivery"}
             for field in sorted(keys):
                 yield Fact(match.start() + a, match.start() + b, name, field, kind)
+
+
+def parse(body, label=None):
+    # A single message is one version. Unordered assertions about the same
+    # field cannot resolve each other simply by appearing later in the text.
+    clauses = list(_clauses(body, label))
+    if len(clauses) < 2:
+        yield from clauses
+        return
+    groups, conflicts = {}, set()
+    for index, fact in enumerate(clauses):
+        key = (fact.name, fact.field)
+        text = normalize(body[fact.start : fact.end]).rstrip("。!?")
+        if fact.kind != "assert" or "重新确认" in text:
+            groups.pop(key, None)
+        if fact.kind not in ("assert", "change"):
+            continue
+        value = re.split("[为是]", text)[-1]
+        first, indices = groups.setdefault(key, (value, []))
+        if indices and (value != first or indices[-1] in conflicts):
+            conflicts.update(indices)
+            indices.clear()
+            conflicts.add(index)
+        indices.append(index)
+    for i, fact in enumerate(clauses):
+        yield replace(fact, kind="uncertain") if i in conflicts else fact
 
 
 def initialize(db):
@@ -177,8 +210,14 @@ def initialize(db):
     """)
 
 
+def _progress_key(cid):
+    # v2 progress is keyed by the bare conversation ID. Never mistake its
+    # completed cursor for a completed scan under the current parser.
+    return f"v{POLICY}:{cid}"
+
+
 def erase(db, cid):
-    db.execute("DELETE FROM conversation_fact_progress WHERE conversation=?", (cid,))
+    db.execute("DELETE FROM conversation_fact_progress WHERE conversation IN (?,?)", (cid, _progress_key(cid)))
     db.execute(
         """DELETE FROM conversation_fact_index WHERE turn IN
                (SELECT id FROM conversation_turns WHERE conversation=?)""",
@@ -200,15 +239,31 @@ def options(db, row):
     return json.loads(item[0]) if item else {}
 
 
-def record(db, row, opts, *, legacy=False):
+def record(db, row, opts):
     if "project" not in opts:
+        return
+    # A second project or a superseding appointment may still be on the
+    # next migration page. Revisit this withdrawal in ticket order, using
+    # the original whole-turn proof, rather than guessing from a partial set.
+    if _CANCEL.search(normalize(row["prompt"])) and db.execute(
+        """UPDATE conversation_fact_progress SET target=?
+           WHERE conversation=? AND epoch=? AND through<target AND target<?""",
+        (row["ticket"], _progress_key(row["conversation"]), row["epoch"], row["ticket"]),
+    ).rowcount:
         return
     pid = opts["project"]
     label = memory.bound_label(db, row["subject"], pid)
-    identity = scope(row, pid)
-    for fact in parse(row["prompt"], label):
-        key = project_key(fact.name, label)
-        if not fact.name and fact.kind == "cancel":
+    entries = (
+        (fact, project_key(fact.name, label), int("projectRevision" in opts))
+        for fact in parse(row["prompt"], label)
+    )
+    _store(db, row, opts, entries)
+
+
+def _store(db, row, opts, entries):
+    identity = scope(row, opts["project"])
+    for fact, key, independent in entries:
+        if not opts["project"] and not fact.name and fact.kind in CANCELLATIONS:
             # A bare withdrawal ("取消原定周三") may only displace an
             # unambiguous earlier appointment, never two different projects.
             choices = db.execute(
@@ -226,8 +281,8 @@ def record(db, row, opts, *, legacy=False):
                ORDER BY ticket DESC,start DESC LIMIT 1""",
             (identity, POLICY, key, fact.field, row["ticket"], fact.start),
         ).fetchone()
-        if before and fact.kind == "cancel":
-            day = re.search("周[一二三四五六日]", normalize(row["prompt"][fact.start : fact.end]))
+        if before and fact.kind in CANCELLATIONS:
+            day = _WEEKDAY.search(normalize(row["prompt"][fact.start : fact.end]))
             if day:
                 message = db.execute(
                     "SELECT prompt FROM conversation_turns WHERE id=? AND subject=? AND conversation=? AND epoch=?",
@@ -237,7 +292,6 @@ def record(db, row, opts, *, legacy=False):
                     # Cancelling an earlier date cannot cancel its replacement.
                     continue
         prior = (before["ticket"], before["start"]) if before else (None, None)
-        independent = int(not legacy and "projectRevision" in opts)
         stamp = checksum(row, opts, identity, key, fact.start, fact.end, fact.field, fact.kind, independent)
         db.execute(
             """INSERT OR IGNORE INTO conversation_fact_index
@@ -260,9 +314,9 @@ def record(db, row, opts, *, legacy=False):
         )
 
 
-def checksum(row, opts, identity, key, start, end, field, kind, independent):
+def checksum(row, opts, identity, key, start, end, field, kind, independent, *, policy=POLICY):
     return conv.digest(
-        POLICY,
+        policy,
         row["id"],
         row["ticket"],
         identity,
@@ -279,11 +333,54 @@ def checksum(row, opts, identity, key, start, end, field, kind, independent):
     )
 
 
+def _reindex(db, source, eligible):
+    """Re-parse only verified text. A new clause cannot inherit a sibling's standalone grant."""
+    clauses = list(parse(source["prompt"]))
+    previous = db.execute(
+        "SELECT * FROM conversation_fact_index WHERE turn=? AND policy=2", (source["id"],)
+    ).fetchall()
+    if not clauses and not previous:
+        return True
+    try:
+        opts = json.loads(source["options"] or "{}")
+        pid = opts["project"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    origins = {}
+    for old in previous:
+        proof = {**source, **old, "source_ticket": source["ticket"]}
+        if not verified(proof, pid, policy=2):
+            return False
+        origins[old["start"], old["end"], old["field"]] = old
+    entries = []
+    whole_readable = None
+    for fact in clauses:
+        old = origins.get((fact.start, fact.end, fact.field))
+        if old and old["independent"]:
+            entries.append((fact, old["project"], 1))
+            continue
+        if whole_readable is None:
+            whole_readable = source["spans"] and eligible(source)
+        if not whole_readable:
+            return False
+        if old:
+            key = old["project"]
+        elif pid and fact.name:
+            # The present label cannot prove the name of a binding at intake.
+            return False
+        else:
+            key = conv.digest(_CURRENT) if pid else project_key(fact.name, None)
+        entries.append((fact, key, 0))
+    _store(db, source, opts, entries)
+    return True
+
+
 def rebuild(db, row, eligible):
-    """One bounded, idempotent migration slice per ordinary claim. Preserve v1 proofs."""
+    """One bounded, idempotent migration slice per ordinary claim. Preserve v1/v2 proofs."""
     cid = row["conversation"]
+    progress_key = _progress_key(cid)
     progress = db.execute(
-        "SELECT * FROM conversation_fact_progress WHERE conversation=? AND epoch=?", (cid, row["epoch"])
+        "SELECT * FROM conversation_fact_progress WHERE conversation=? AND epoch=?", (progress_key, row["epoch"])
     ).fetchone()
     if progress:
         through, target, incomplete = progress["through"], progress["target"], progress["incomplete"]
@@ -301,32 +398,47 @@ def rebuild(db, row, eligible):
              AND NOT EXISTS (SELECT 1 FROM conversation_provenance p WHERE p.turn=t.id)
              AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)
              AND NOT EXISTS (SELECT 1 FROM conversation_references r WHERE r.turn=t.id)
-             AND t.state='answered' ORDER BY t.ticket LIMIT 100""",
-        (row["subject"], cid, row["epoch"], through, target),
+             AND NOT EXISTS (SELECT 1 FROM conversation_task_turns a WHERE a.turn=t.id)
+             AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)
+             AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
+             AND NOT EXISTS (SELECT 1 FROM conversation_fact_index n WHERE n.turn=t.id AND n.policy=?)
+             AND (t.state='answered' OR EXISTS (
+                 SELECT 1 FROM conversation_fact_index f WHERE f.turn=t.id AND f.policy=2))
+           ORDER BY t.ticket LIMIT 100""",
+        (row["subject"], cid, row["epoch"], through, target, POLICY),
     ).fetchall()
     for source in page:
-        try:
-            opts = json.loads(source["options"] or "{}")
-        except (TypeError, ValueError):
-            opts = {}
-        if "projectRevision" in opts:
-            continue
-        if not fields(normalize(source["prompt"])):
-            continue
-        if "project" not in opts or not source["spans"] or not eligible(source):
+        if not _reindex(db, source, eligible):
             incomplete = source["ticket"]
-            continue
-        record(db, source, opts, legacy=True)
     through = target if len(page) < 100 else page[-1]["ticket"]
     db.execute(
         """INSERT OR REPLACE INTO conversation_fact_progress(conversation,epoch,through,target,incomplete)
            VALUES(?,?,?,?,?)""",
-        (cid, row["epoch"], through, target, incomplete),
+        (progress_key, row["epoch"], through, target, incomplete),
     )
     return target if through < target else incomplete
 
 
-def search(db, row, pid, label, names, requested, initial, timeline):
+def _targets(db, identity, before, label, names, requested):
+    if requested:
+        for name in sorted(names or {label or ""}):
+            for field in sorted(requested):
+                yield name or None, project_key(name, label), field
+        return
+    # Open recall has no field list. Find candidate keys from metadata only,
+    # then verify the same temporal endpoints used by an explicit question.
+    named = {project_key(name, label): name for name in names}
+    for project, field in db.execute(
+        """SELECT project,field FROM conversation_fact_index
+           WHERE scope=? AND policy=? AND ticket<?
+             AND (?=0 OR project IN (SELECT value FROM json_each(?)))
+           GROUP BY project,field ORDER BY max(ticket) DESC,project,field LIMIT 25""",
+        (identity, POLICY, before, len(named), json.dumps(list(named))),
+    ):
+        yield named.get(project, project), project, field
+
+
+def search(db, row, pid, label, names, requested, initial, timeline, interval=None):
     """Select temporal endpoints before evaluating text permissions or display budgets.
 
     A denied latest row still displaces its predecessor. Never find an earlier
@@ -339,37 +451,31 @@ def search(db, row, pid, label, names, requested, initial, timeline):
              LEFT JOIN conversation_summaries s ON s.turn=t.id AND s.policy=1
              WHERE f.scope=? AND f.policy=? AND f.project=? AND f.field=?
                AND f.ticket<? AND t.subject=? AND t.conversation=? AND t.epoch=?"""
-    for name in sorted(names or {label or ""}):
-        key = project_key(name, label)
-        for field in sorted(requested):
-            params = (
-                identity,
-                POLICY,
-                key,
-                field,
-                row["ticket"],
-                row["subject"],
-                row["conversation"],
-                row["epoch"],
-            )
-            part = []
-            if initial or timeline:
-                source = db.execute(sql + " ORDER BY f.ticket,f.start LIMIT 1", params).fetchone()
-                if source:
-                    part.append(source)
-            if not initial or timeline:
-                part += db.execute(
-                    sql + " ORDER BY f.ticket DESC,f.start DESC LIMIT ?", (*params, 25 if timeline else 1)
-                ).fetchall()
-            if part:
-                yield (name or None, field), part
+    if interval:
+        sql += " AND f.ticket>? AND f.ticket<?"
+    for name, key, field in _targets(db, identity, row["ticket"], label, names, requested):
+        params = (identity, POLICY, key, field, row["ticket"], row["subject"], row["conversation"], row["epoch"])
+        if interval:
+            params += interval
+        part = []
+        if initial or timeline:
+            source = db.execute(sql + " ORDER BY f.ticket,f.start LIMIT 1", params).fetchone()
+            if source:
+                part.append(source)
+        if not initial or timeline:
+            part += db.execute(
+                sql + " ORDER BY f.ticket DESC,f.start DESC LIMIT ?", (*params, 25 if timeline else 1)
+            ).fetchall()
+        if part:
+            yield (name, field), part
 
 
-def verified(source, pid):
+def verified(source, pid, *, policy=POLICY):
     try:
         opts = json.loads(source["options"])
         return bool(
             source["state"] == "answered"
+            and source["policy"] == policy
             and source["source_ticket"] == source["ticket"]
             and "project" in opts
             and opts["project"] == pid
@@ -385,6 +491,7 @@ def verified(source, pid):
                 source["field"],
                 source["kind"],
                 source["independent"],
+                policy=policy,
             )
         )
     except (TypeError, ValueError):

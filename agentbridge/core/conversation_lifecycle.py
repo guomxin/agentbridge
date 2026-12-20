@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext
 from datetime import datetime, timezone
 
+from .conversation_quality import direct
 from . import actionable_results as actions
 from . import conversation_worklog, conversations
 from .business_content_identity import principal_binding, read_content_identity, validated_identity
@@ -353,13 +354,13 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
     source = service.field_submissions.get(row["submission_id"])
     expired = source["state"] == "expired"
     if expired and action != "恢复":
-        return "核对卡已过期，未提交。"
+        return direct("核对卡已过期，未提交。", "reselect", "card_expired")
     if not expired and action == "恢复":
-        return "核对卡仍有效，请在原任务中继续核对。"
+        return direct("核对卡仍有效，请在原任务中继续核对。", "decline", "card_active")
     if action == "修改" and hours is None:
-        return "请在原任务的核对卡上修改，尚未提交。"
+        return direct("请在原任务的核对卡上修改，尚未提交。", "decline", "card_edit_required")
     if action == "修改" and row["edited"]:
-        return "核对卡已有本人保存的修改。请在原卡调整工时，未替换原卡。"
+        return direct("核对卡已有本人保存的修改。请在原卡调整工时，未替换原卡。", "decline", "card_protected")
     if action not in {"取消", "恢复", "修改"}:
         return None
     _require(source["state"] in {"pending", "expired"} and still_active())
@@ -417,12 +418,14 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
         if action == "取消":
             from .conversation_task_cancellation import issue
 
-            return issue(db, claim.row, task, source)
+            return direct(issue(db, claim.row, task, source), "continue", "cancel_requested")
         _replace(db, service, task, source, schema, plan, hours)
     saved = "旧卡修改未自动带入。请在新卡核对可恢复的保留内容。" if row["edited"] else ""
-    return (
+    return direct(
         "原任务已"
         + ("修改工时" if hours is not None else "恢复")
         + "，请使用新核对卡。旧卡已失效，未提交。"
-        + saved
+        + saved,
+        "continue",
+        "hours_changed" if hours is not None else "card_restored",
     )

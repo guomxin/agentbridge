@@ -9,6 +9,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
+from .conversation_quality import SelectionError
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
 
@@ -30,12 +31,8 @@ class Followup:
     named_hours: bool = False
 
 
-class Clarify(ValueError):
+class Clarify(SelectionError):
     """Safe text without model input, card parameters or business data."""
-
-    def __init__(self, message, *, menu=None):
-        super().__init__(message)
-        self.menu = menu
 
 
 _HEAD = r"(?:请|麻烦)?(?:帮我)?"
@@ -296,7 +293,7 @@ def last_reference(db, row):
         or sha256(previous["answer"].encode()).hexdigest() != previous["reply_hash"]
         or sha256(previous["prompt"].strip().encode()).hexdigest() != previous["input_hash"]
     ):
-        raise Clarify("上一次回复尚未核实，请打开原任务核对。")
+        raise Clarify("上一次回复尚未核实，请打开原任务核对。", outcome="reselect", reason="task_receipt")
     return previous
 
 
@@ -416,17 +413,21 @@ def choose(db, service, row, action, *, family=None, code=None, day=None, named_
             if (previous and previous["task_id"] != task["task_id"]
                     or ctx and not previous and action != "查看"
                     and not (named_hours and _unique_log(db, row, task))):
-                raise Clarify("未核实原事项，未改动其他任务。请重新选择原任务。", menu=family or "task")
+                raise Clarify(
+                    "未核实原事项，未改动其他任务。请重新选择原任务。",
+                    menu=family or "task", outcome="reselect", reason="task_changed",
+                )
             state = cards.describe(db, task)
             allowed = {"修改": "canModify", "恢复": "canRestore", "取消": "canCancel"}.get(action)
             if (allowed and not state.get(allowed)
                     or not allowed and action != "查看" and state["status"] == "expired"):
-                raise Clarify("所选核对卡已过期或不符合操作条件。请重新选择或使用原编号核对。")
+                raise Clarify("所选核对卡已过期或不符合操作条件。请重新选择或使用原编号核对。", outcome="reselect", reason="card_changed")
         conversation_context.selected_task(db, row, task, action)
         return task
     if not matches:
         raise Clarify(
-            "未找到唯一可用的原任务。请核对本会话中的任务编号。过期卡可发送「恢复原任务」和八位编号。"
+            "未找到唯一可用的原任务。请核对本会话中的任务编号。过期卡可发送「恢复原任务」和八位编号。",
+            outcome="reselect", reason="task_unavailable",
         )
     examples = "、".join(
         ("日志 " if r["kind"] in ("fill", "preview") else "OA ") + r["code"] for r in matches[:5]

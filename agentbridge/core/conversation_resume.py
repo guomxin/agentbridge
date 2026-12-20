@@ -134,11 +134,15 @@ def resume(
         return conversation_opinions.prepare(
             service, token, claim, task, action, style, still_active, request=wording
         )
-    message = conversation_lifecycle.handle(
+    decision = conversation_lifecycle.handle(
         service, subject, token, claim, task, action, still_active, hours=hours
     )
-    if message is not None or action in ("取消", "恢复", "修改"):
-        return _reply(service, claim, tid, message or "当前任务不支持该操作，请核对原任务。")
+    if decision:
+        return _reply(service, claim, tid, decision["reply"], outcome=decision["outcome"], reason=decision["reason"])
+    if action in ("取消", "恢复", "修改"):
+        return _reply(
+            service, claim, tid, "当前任务不支持该操作，请核对原任务。", outcome="decline", reason="card_unsupported"
+        )
     iid = task["current_interaction_id"]
     if action == "查看" or task["status"] not in ACTIVE_TASK_STATUSES or task["kind"] == "query":
         return _reply(service, claim, tid)

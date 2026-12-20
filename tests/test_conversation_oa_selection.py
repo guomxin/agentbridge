@@ -204,6 +204,31 @@ def test_shared_router_keeps_detail_and_selection_out_of_the_model(lab, shared_o
     _assert_prepared(lab, {"taskId": task}, source, 1)
 
 
+def test_quality_distinguishes_linked_refusal_exit_and_reselection(lab, shared_oa):
+    from agentbridge.core import conversation_quality
+
+    shared_oa(QUERY)
+    _, task = shared_oa("办理第二条")
+    text, linked = shared_oa("帮我拟一个审批意见")
+    assert linked == task and "不支持审批意见" in text
+    assert "已退出" in shared_oa("退出当前事项")[0]
+    text, linked = shared_oa("办理第一条")
+    assert not linked and "重新选择" in text
+    with lab.service.tasks._connect() as db:
+        rows = list(conversation_quality.events(db, OWNER))
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM business_draft_decisions").fetchone()
+    assert [(r["outcome"], r["reason"]) for r in rows] == [
+        ("continue", "pending_list"),
+        ("continue", "pending_selected"),
+        ("decline", "opinion_unsupported"),
+        ("continue", "task_exit"),
+        ("reselect", "task_focus_lost"),
+    ]
+    assert all(r["intent"] == "task" and not r["attempts"] for r in rows)
+    assert not lab.oa.writes
+
+
 @pytest.mark.parametrize("fault", ["expired", "unrelated", "forged", "epoch", "other", "revoked", "stopped"])
 def test_references_cannot_outlive_their_evidence(lab, monkeypatch, fault):
     source = lab.ask(QUERY)["taskId"]

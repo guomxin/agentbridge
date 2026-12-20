@@ -1,7 +1,7 @@
 """One selection policy and one controlled read path for shared skill turns."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 
 import pytest
@@ -76,7 +76,17 @@ def test_approved_skill_resources_and_assignment(lab):
         assert not revalidate(lab.service, OWNER, first["proof"], db=db)
 
 
-def test_automatic_explicit_web_and_telegram_are_identical(lab):
+def test_automatic_explicit_web_and_telegram_are_identical(lab, monkeypatch):
+    # Freeze the observation clock so the complete instructions, including
+    # the L07 read interval, can still be compared byte-for-byte.
+    from agentbridge.core import conversation_skill_logs
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 8, 31, 3, tzinfo=tz)
+
+    monkeypatch.setattr(conversation_skill_logs, "datetime", Clock)
     results = [
         lab.ask(LOGS),
         lab.ask("请总结昨天的工作日志，人员编号 17", MODE),

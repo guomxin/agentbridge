@@ -29,6 +29,7 @@ from .conversation_media_worker import (
     MAX_RENDER,
     VERSION,
 )
+from .conversation_quality import SelectionError, direct
 from .timeline_attachments import _prepared_attachment
 
 TTL = 24 * 3600
@@ -59,8 +60,13 @@ ERRORS = {
 }
 
 
-class Refused(ValueError):
-    pass
+class Refused(SelectionError):
+    def __init__(self, message, *, outcome="decline", reason="media_unavailable"):
+        super().__init__(message, outcome=outcome, reason=reason)
+
+    @classmethod
+    def source_unavailable(cls):
+        return cls(UNAVAILABLE, outcome="reselect", reason="media_source_unavailable")
 
 
 def initialize(db):
@@ -241,7 +247,7 @@ def _reserve(db, row, ordinal, mime, body, name):
     ).fetchone()
     if existing:
         if existing["sha"] != digest or existing["name"] != name or existing["mime"] != mime:
-            raise Refused(UNAVAILABLE)
+            raise Refused.source_unavailable()
         return
     now = db.execute("SELECT received FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()[
         0
@@ -312,7 +318,7 @@ def telegram_receive(db, turn, route, data):
         and (not isinstance(album, str) or not re.fullmatch(r"[0-9a-f]{64}", album))
         or time.time() >= data["receivedAt"] + TTL
     ):
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     db.execute(
         "INSERT INTO conversation_media_origins VALUES(?,?,?,?,?,?,?)",
         (
@@ -422,14 +428,14 @@ def _source(db, row, *, slot=None, ref=None, pending=False):
         ),
     ).fetchone()
     if not source:
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     return source
 
 
 def _read(db, source):
     data = db.execute("SELECT body FROM conversation_media_bytes WHERE ref=?", (source["id"],)).fetchone()
     if not data or len(data[0]) != source["size"] or _hash(data[0]) != source["sha"]:
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     return data[0]
 
 
@@ -547,7 +553,7 @@ def _commit_upload(db, row, files, ready):
     for ref, raw in files:
         current = _source(db, row, ref=ref["id"], pending=True)
         if current["sha"] != _hash(raw) or _read(db, current) != raw:
-            raise Refused(UNAVAILABLE)
+            raise Refused.source_unavailable()
     if not ready:
         for ref, _ in files:
             _revoke(db, ref["id"])
@@ -636,7 +642,7 @@ def _int(raw):
 def _choice(db, row, match):
     item = _source(db, row, slot=_int(match["slot"]))
     if not _visible(db, row, item):
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     selected = row["context"]["selected"]
     if selected:
         target = intake.source(db, row, selected)
@@ -648,17 +654,17 @@ def _choice(db, row, match):
                 (item["id"], item["sha"], target["id"]),
             ).fetchone()
         ):
-            raise Refused("引用的消息与文件不一致，请先取消引用并重新选择。")
+            raise Refused("引用的消息与文件不一致，请先取消引用并重新选择。", outcome="clarify", reason="media_conflict")
     if not match["page"] and item["pages"] != 1:
-        raise Refused(_label(item) + "。请明确指定其中一页。")
+        raise Refused(_label(item) + "。请明确指定其中一页。", outcome="clarify", reason="media_page_required")
     page = _int(match["page"] or "1")
     if page > item["pages"]:
-        raise Refused(ERRORS["page"])
+        raise Refused(ERRORS["page"], outcome="decline", reason="media_page_invalid")
     if selected and db.execute(
         "SELECT 1 FROM conversation_media_uses WHERE ref=? AND turn=? AND page>0 AND page!=?",
         (item["id"], target["id"], page),
     ).fetchone():
-        raise Refused("引用的页码与请求不一致，请先取消引用并重新选择。")
+        raise Refused("引用的页码与请求不一致，请先取消引用并重新选择。", outcome="clarify", reason="media_conflict")
     return item, page
 
 
@@ -667,17 +673,17 @@ def _quoted_page(db, row):
     # recent answer, an upload receipt or a pending proposal cannot.
     context = row["context"]
     if context["selection"] != "reply":
-        raise Refused("请引用已提取或概括的单页回答，或明确写出文件编号和页码。")
+        raise Refused("请引用已提取或概括的单页回答，或明确写出文件编号和页码。", outcome="reselect", reason="media_reference")
     target = intake.source(db, row, context["selected"])
     if not target:
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     pages = db.execute(
         """SELECT ref,page FROM conversation_media_uses WHERE turn=?
         AND purpose IN ('local','model') AND page>0""",
         (target["id"],),
     ).fetchall()
     if len(pages) != 1 or not valid(db, target):
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     return _source(db, row, ref=pages[0]["ref"]), pages[0]["page"]
 
 
@@ -705,16 +711,16 @@ def _text_decision(item, page, result, request=None):
             )
             or score != min(region["score"] for region in regions)
         ):
-            raise Refused(ERRORS["unclear"])
+            raise Refused(ERRORS["unclear"], outcome="decline", reason="media_uncertain")
         review = any(region["review"] for region in regions)
         display = "低于 95%" if score < exact.MIN_CONFIDENCE else f"{score:.1%}"
         label = f"本地图片识别，仅含识别区域，可能遗漏内容。最低置信度 {display}，请对照原件核对"
         if request is None and (review or score < 0.75):
-            raise Refused(ERRORS["unclear"])
+            raise Refused(ERRORS["unclear"], outcome="decline", reason="media_uncertain")
     elif result["method"] == "pdf":
         label = "仅 PDF 文字层，未识别插图。图中字段可能遗漏或与文字冲突，请核对原页"
     else:
-        raise Refused(ERRORS["unclear"])
+        raise Refused(ERRORS["unclear"], outcome="decline", reason="media_uncertain")
     if request is not None:
         content, proof["excerpt"] = exact.excerpt(plain, request, score, review)
     else:
@@ -728,12 +734,15 @@ def _text_decision(item, page, result, request=None):
 def _select(db, claim, question):
     row = claim.row
     if LIST.fullmatch(question):
-        return {"reply": _list(db, row)}
+        return direct(_list(db, row), "continue", "media_list", purpose="attachment")
     quoted = QUOTED_PAGE.fullmatch(question)
     if THIS_PAGE.fullmatch(question) and row["context"]["selection"] == "reply":
         quoted = QUOTED_PAGE.fullmatch("核对这页的原文")
     if not quoted and (MORE.fullmatch(question) or THIS_PAGE.fullmatch(question)):
-        return {"reply": "需要重新选择页面。请明确写出文件编号和页码，例如“提取第二个文件第 3 页”。"}
+        return direct(
+            "需要重新选择页面。请明确写出文件编号和页码，例如“提取第二个文件第 3 页”。",
+            "reselect", "media_reference", purpose="attachment",
+        )
     if match := CONFIRM.fullmatch(question):
         from . import conversation_media_consent
 
@@ -753,7 +762,10 @@ def _select(db, claim, question):
             raise Refused("文字提取已暂停。仍可在网页预览所选页。")
         return {"job": ("text", dict(item), page, _read(db, item)), "excerpt": request}
     if RESERVED.search(question):
-        return {"reply": "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。"}
+        return direct(
+            "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。",
+            "clarify", "media_page_required", purpose="attachment",
+        )
     return None
 
 
@@ -778,7 +790,7 @@ def resolve(store, claim):
         if not enabled("files"):
             raise Refused("共享附件已暂停。")
         if claim.choice:
-            return {"reply": "请单独处理附件，暂不支持与助手调用合并。"}
+            return direct("请单独处理附件，暂不支持与助手调用合并。", "clarify", "media_skill_conflict", purpose="attachment")
         if origin:
             received = 0
             if origin["album"]:
@@ -797,14 +809,20 @@ def resolve(store, claim):
                 item["pages"] = _run(raw, item["mime"], 1, "inspect")["pages"]
         except Refused as exc:
             note = _album_note(received) if origin["album"] else ""
-            return {"reply": str(exc) + " 本次附件均未保留。" + note, "upload": (files, False)}
+            return direct(
+                str(exc) + " 本次附件均未保留。" + note,
+                "decline", "media_rejected", purpose="attachment", upload=(files, False),
+            )
         lines = [_label(f) for f, _ in files]
         if origin["album"]:
             lines.append(_album_note(received + len(files)) + "可查看附件清单核对原消息顺序。")
         lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
         location = f"第 {files[0][0]['slot']} 个文件第 1 页"
         lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
-        return {"reply": "已收到\n" + "\n".join(lines), "upload": (files, True)}
+        return direct(
+            "已收到\n" + "\n".join(lines),
+            "continue", "media_received", purpose="attachment", upload=(files, True),
+        )
     # List/proposal/consent must be written together with the checked turn in
     # _prepare. Work that can take seconds runs without a SQLite writer.
     with store._connect() as db:
@@ -829,13 +847,20 @@ def apply(db, claim, decision):
         _commit_upload(db, row, *decision.pop("upload"))
     if decision.pop("listFiles", False):
         note = "无法按相册位置确定文件，请选择会话文件编号。\n" if decision.pop("albumPick", False) else ""
-        decision["reply"] = note + _list(db, row)
+        decision.update(direct(
+            note + _list(db, row),
+            "clarify" if note else "continue",
+            "media_album_order" if note else "media_list",
+            purpose="attachment",
+        ))
     if "evidence" in decision:
         item, page, purpose, proof = decision.pop("evidence")
         current = _source(db, row, ref=item["id"])
         if current["sha"] != item["sha"] or _hash(_read(db, current)) != item["sha"]:
-            raise Refused(UNAVAILABLE)
+            raise Refused.source_unavailable()
         _link(db, row, current, page, purpose, proof)
+        if purpose in ("local", "proposal"):
+            decision.update(outcome="continue", reason="media_local" if purpose == "local" else "media_proposal")
         if purpose in ("local", "model"):
             # The original upload may already be outside the visible history.
             # This opaque reference is useful only with an authenticated recheck.
@@ -905,14 +930,14 @@ def _access(db, subject, routes, body):
         conv.changed()
     item = _source(db, owner, ref=body["id"])
     if type(body["page"]) is not int or not 1 <= body["page"] <= item["pages"]:
-        raise Refused(ERRORS["page"])
+        raise Refused(ERRORS["page"], outcome="decline", reason="media_page_invalid")
     return item
 
 
 def preview(store, account, body):
     def read():
         if not enabled("files"):
-            raise Refused(UNAVAILABLE)
+            raise Refused.source_unavailable()
         with store._connect() as db:
             db.execute("BEGIN")
             subject = account["user_subject"]
@@ -927,7 +952,7 @@ def preview(store, account, body):
     item, raw = read()
     image = _run(raw, item["mime"], body["page"], "render")
     if read() != (item, raw):
-        raise Refused(UNAVAILABLE)
+        raise Refused.source_unavailable()
     return {"page": body["page"], "mime": "image/jpeg", "content": image["content"]}
 
 

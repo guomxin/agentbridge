@@ -340,13 +340,13 @@ def task_for_selection(db, row, *, accept_handoff=False):
         return None
     options = ctx.get("options", {})
     if accept_handoff and not ctx["selected"] and options.get("awaitingPick"):
-        raise Clarify("请先在发出候选的私聊里选择一项，再另发指令。本次未操作，请重新获取候选。")
+        raise Clarify("请先在发出候选的私聊里选择一项，再另发指令。本次未操作，请重新获取候选。", outcome="reselect", reason="task_menu")
     number = ctx["selected"] or (options.get("priorPick") if accept_handoff else None)
     if not number:
         return None
     selected = source(db, row, number)
     if not selected or not selected["task_id"] or options.get("stalePick"):
-        raise Clarify("所选消息没有可用的原任务，或原卡已变化。请重新选择。")
+        raise Clarify("所选消息没有可用的原任务，或原卡已变化。请重新选择。", outcome="reselect", reason="task_changed")
     return selected["task_id"]
 
 
@@ -363,11 +363,11 @@ def selected_task(db, row, task, action, *, record=True):
             options = ctx.get("options", {})
             stale = options.get("stalePick") and n == options.get("priorPick")
             if action not in ("查看", "材料") and (stale or not source(db, row, n)):
-                raise Clarify("原卡版本已变化，未覆盖修改。请先查看并重新选择原任务。")
+                raise Clarify("原卡版本已变化，未覆盖修改。请先查看并重新选择原任务。", outcome="reselect", reason="card_changed")
             if record:
                 db.execute(
                     "UPDATE conversation_turn_contexts SET resolved_task=? WHERE turn=?",
                     (task["task_id"], row["id"]),
                 )
             return
-    raise Clarify("未核实原任务的展示记录，请在共享会话查看并选择原任务。")
+    raise Clarify("未核实原任务的展示记录，请在共享会话查看并选择原任务。", outcome="reselect", reason="task_unseen")

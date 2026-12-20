@@ -63,7 +63,7 @@ def _usable(state, source_id=None):
 
 def _selected(item, pin):
     if pin.get("version") and pin["version"] != item["version"]:
-        return {"status": "stop", "message": "指定的助手版本已变化，请刷新目录后重新选择。已停止。"}
+        return {"status": "stop", "reason": "skill_changed", "message": "指定的助手版本已变化，请刷新目录后重新选择。已停止。"}
     profiles = item.get("profiles") or {}
     if item.get("status") == "disabled" or not any(
         _usable(state, pin.get("source_id")) for key, state in profiles.items()
@@ -78,6 +78,13 @@ def _selected(item, pin):
 
 
 def exclusive_selection(request, catalog):
+    """Public selection protocol. Internal audit codes stay with the central router."""
+    decision = selection_details(request, catalog)
+    decision.pop("reason", None)
+    return decision
+
+
+def selection_details(request, catalog):
     text = unicodedata.normalize("NFKC", request.strip())
     pin = {}
     if _DISABLED.match(text):
@@ -122,9 +129,9 @@ def exclusive_selection(request, catalog):
     if not items:
         if quoted_material:
             return {"status": "ordinary"}
-        return {"status": "stop", "message": "当前账号未分配你点名的助手。已按要求停止。"}
+        return {"status": "stop", "reason": "skill_unassigned", "message": "当前账号未分配你点名的助手。已按要求停止。"}
     if len(items) != 1:
-        return {"status": "stop", "message": "当前账号有多个同名助手，请指定目录中的技能 ID。已停止。"}
+        return {"status": "stop", "reason": "skill_ambiguous", "message": "当前账号有多个同名助手，请指定目录中的技能 ID。已停止。"}
     return _selected(items[0], pin)
 
 

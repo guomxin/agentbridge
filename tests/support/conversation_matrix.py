@@ -39,7 +39,7 @@ class Model:
         self.calls.append(body)
         if tags and tags[-1] == self.reject:
             raise ValueError("synthetic_gateway_rejection")
-        if self.gate and tags and tags[-1] == self.gate[0]:
+        if self.gate and (tags and tags[-1] == self.gate[0] or content(messages[-1]).endswith(self.gate[0])):
             _, started, release = self.gate
             started.set()
             assert release.wait(16)

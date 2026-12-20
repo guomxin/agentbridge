@@ -39,7 +39,7 @@ def chat(lab, monkeypatch):
         conv.point(db, OWNER, "web", cid)
         conv.point(db, OWNER, "lab", cid)
 
-    def ask(text, answer=None, *, choose=None, reply=None):
+    def ask(text, answer=None, *, choose=None, reply=None, admitted_at=None):
         run = uuid4().hex
         with store_transaction(service.tasks) as db:
             view = conv.view(db, OWNER, routes, service=service)
@@ -49,6 +49,8 @@ def chat(lab, monkeypatch):
             tid = turns._enqueue(
                 db, OWNER, cid, routes, "lab", run, turns._hash(text), text, context=selected
             )
+            if admitted_at:
+                db.execute("UPDATE conversation_turns SET created=? WHERE id=?", (admitted_at.timestamp(), tid))
             if choose:
                 db.execute(
                     "INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)", (tid, json.dumps(choose))
@@ -228,3 +230,150 @@ def test_comment_mode_does_not_lose_explicit_day_basis_or_project(lab):
     assert "comment_created_at" in result["instructions"]
     assert "评论独有标记" in result["instructions"]
     assert "关联日志禁入标记" not in str(result)
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """Observe actual arguments at the synthetic database boundary."""
+    execute = IndependentDatabase.execute
+    seen = []
+
+    def check(runtime, subject, capability, args, sid):
+        assert subject == OWNER and sid == skills.SOURCE
+        seen.append((capability, dict(args)))
+        return execute(runtime, subject, capability, args, sid)
+
+    monkeypatch.setattr(IndependentDatabase, "execute", check)
+    return seen
+
+
+@pytest.mark.parametrize("mode", [None, skills.MODE])
+def test_filters_require_complete_recognition_before_read_or_load(lab, chat, reads, mode):
+    grant_comments(lab)
+    for suffix in (
+        "，项目编号32、33",
+        "，项目ＩＤ：３２，３３",
+        "，项目编号32和33",
+        "，项目编号32、项目编号33",
+        "，项目编号32，标题包含考勤",
+        "，仅限标题包含考勤的记录",
+        "，只要进度大于一半的记录",
+        "，上午九点以后",
+        "下的评论，仅限评论人编号18",
+        "下的评论，按日志日期和评论发表日期复核",
+    ):
+        denied = chat(skills.LOGS + suffix, choose=mode)
+        assert "directReply" in denied and "skillSystem" not in denied
+    assert not reads and not lab.queries and not lab.service.skills.load_history(OWNER)
+    result = chat(skills.LOGS + "，项目编号32，请用三点概括", "新总结", choose=mode)
+    assert "蓝湾资料" in result["skillSystem"]
+    assert len(reads) == 1 and reads[0][1]["project_id"] == "32"
+    assert lab.service.skills.load_history(OWNER)[0]["read_summary"]["coverage"] == "complete"
+
+
+@pytest.mark.parametrize("wording", ["评论发表日期", "评论发布日期", "评论创建时间", "评论的发表时间"])
+def test_comment_basis_switch_and_refresh_keep_the_explicit_filter(lab, chat, reads, wording):
+    grant_comments(lab)
+    first = chat(skills.LOGS + f"下的评论，项目编号32，按{wording}复核", "初读")
+    assert "comment_created_at" in first["skillSystem"]
+    chat("改三条", "改写")
+    chat("再核实一下", "按发表日期重查")
+    chat("改按日志日期复核评论", "改按日志日期")
+    chat("再核实一下", "按日志日期重查")
+    chat("按评论发表日期复核", "再次切换")
+    assert [p["date_basis"] for _, p in reads] == [
+        "comment_created_at", "comment_created_at", "log_date", "log_date", "comment_created_at"
+    ]
+    assert all(c == COMMENTS and p["project_id"] == "32" for c, p in reads)
+
+
+@pytest.mark.parametrize(
+    "week,start,end", [("上周", "2026-12-21", "2026-12-28"), ("本周", "2026-12-28", "2027-01-02")]
+)
+def test_week_recheck_preserves_both_endpoints_across_midnight_and_rewrite(lab, chat, reads, week, start, end):
+    grant_comments(lab)
+    now = datetime.fromisoformat("2027-01-01T23:59:59+08:00")
+    later = now + timedelta(days=3)
+    original = f"请总结合成日志库中人员编号17{week}的全部工作日志"
+    chat(original, "原周总结", admitted_at=now)
+    chat("不要查，只改写", "三点", admitted_at=later)
+    assert len(reads) == 1
+    check = chat("再核实一下", "复核结果", admitted_at=later)
+    comments = chat("按评论复核", "评论结果", admitted_at=later)
+    assert not check["history"] and not comments["history"]
+    assert "原周总结" not in str(check) and "评论独有标记" in comments["skillSystem"]
+    assert [c for c, _ in reads] == ["database.logs.query", "database.logs.query", COMMENTS]
+    assert all((p["start_date"], p["end_date_exclusive"], p["user_id"]) == (start, end, 17) for _, p in reads)
+    assert reads[-1][1]["date_basis"] == "log_date"
+    chat("换成昨天", "新日期", admitted_at=later)
+    assert (reads[-1][1]["start_date"], reads[-1][1]["end_date_exclusive"]) == ("2027-01-03", "2027-01-04")
+    chat("换成上周", "新周", admitted_at=later)
+    assert (reads[-1][1]["start_date"], reads[-1][1]["end_date_exclusive"]) == ("2026-12-28", "2027-01-04")
+
+
+def test_switch_one_selector_keeps_the_other_and_rejects_ambiguous_ranges(lab, chat, reads):
+    chat(skills.LOGS + "，项目编号32", "原总结")
+    for prompt in ("换成项目编号32、33", "换成项目编号32，标题包含考勤", "换成上周五", "换成人员编号18、19"):
+        assert "未重新查询" in chat(prompt, reply=1)["directReply"]
+    assert "未重新查询" in chat("改查2026-02-30的日志", reply=1)["directReply"]
+    assert "未重新查询" in chat("换成昨天和前天")["directReply"]
+    assert len(reads) == 1
+    chat("换成人员编号18", "换人", reply=1)
+    chat("换成项目编号33", "换项目")
+    chat("再核实一下", "复核")
+    assert [(p["user_id"], p["project_id"]) for _, p in reads] == [
+        (17, "32"), (18, "32"), (18, "33"), (18, "33")
+    ]
+
+
+@pytest.mark.parametrize("fault", ["earlier_filter", "receipt", "proof"])
+def test_previous_inconsistent_selector_or_window_cannot_trigger_another_read(lab, chat, reads, fault):
+    chat(skills.LOGS, "合成总结")
+    with store_transaction(lab.service.tasks) as db:
+        if fault == "earlier_filter":
+            db.execute("UPDATE conversation_turns SET prompt=prompt||'，仅限标题包含考勤的记录' WHERE ticket=1")
+        elif fault == "receipt":
+            db.execute("""UPDATE skill_load_events SET payload_json=json_set(
+                          payload_json,'$.last_read.end_date_exclusive','2026-09-02')""")
+        else:
+            db.execute("""UPDATE conversation_decisions SET proof=json_set(
+                          proof,'$.end_date_exclusive','2026-09-02')""")
+    assert "未重新查询" in chat("再核实一下", reply=1)["directReply"]
+    assert len(reads) == 1
+
+
+def test_explicit_private_selector_and_natural_query_shapes_remain_usable(chat, reads):
+    selected = f"只使用技能 ID：log-review@{skills.VERSION}，模式：review，来源：synthetic_logs，请求："
+    chat(selected + skills.LOGS, "授权范围")
+    chat("把上面的总结改成三点", "三点")
+    chat("再核实一下", "重查")
+    assert len(reads) == 2 and reads[0] == reads[1]
+    chat(skills.LOGS + "，请用三点概括", "概括")
+    chat("请帮忙总结人员编号17在2026年8月30日的日志，仅限项目编号32", "限定项目")
+    chat("请根据合成日志库中人员编号17在2026-08-30的工作日志，追踪暮云接口的进展。", "跟进")
+    assert len(reads) == 5 and reads[3][1]["project_id"] == "32"
+    assert all(p["start_date"] == "2026-08-30" and p["user_id"] == 17 for _, p in reads)
+
+
+@pytest.mark.parametrize("suffix", ["", "下的评论，按评论发表日期复核"])
+def test_evidence_exposes_only_the_receipt_window_without_snapshot_claims(lab, monkeypatch, suffix):
+    from agentbridge.core import conversation_skill_logs
+
+    grant_comments(lab)
+    expected = {"started": "2026-08-30T23:59:59+00:00", "finished": "2026-08-31T00:00:02+00:00"}
+    stamps = iter(expected.values())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls.fromisoformat(next(stamps)).astimezone(tz)
+
+    monkeypatch.setattr(conversation_skill_logs, "datetime", Clock)
+    response = lab.ask(skills.LOGS + suffix)
+    evidence = json.loads(response["instructions"].splitlines()[-1])
+    receipt = lab.service.skills.load_history(OWNER)[0]["read_summary"]
+    assert evidence["read_window_utc"] == expected == {k: receipt[k] for k in expected}
+    assert evidence["start_date"] == "2026-08-30" and evidence["end_date_exclusive"] == "2026-08-31"
+    assert "同一时点快照" in response["instructions"]
+    assert response["proof"]["binding_id"] not in response["instructions"]
+    assert not {"read_summary", "source_revision", "comment_scope"}.intersection(evidence)

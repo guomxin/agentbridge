@@ -9,6 +9,7 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .conversation_quality import SelectionError, direct
 from .endpoint_instances import endpoint_instances, instance_key
 from .work_log_outcome import empty_work_log_outcome
 
@@ -35,7 +36,7 @@ _PROJECT = re.compile(r"项目(?:名称|编码)?\s*[:=为是]\s*([^,。;!?\n]+)"
 _HOURS = re.compile(r"(?:工时[:=为是]?([0-9]{1,2}(?:\.[05])?)(?:小时)?|([0-9]{1,2}(?:\.[05])?)小时)")
 
 
-class WorkLogRequestError(ValueError):
+class WorkLogRequestError(SelectionError):
     """A fixed, safe clarification for the shared transcript."""
 
 
@@ -278,6 +279,10 @@ def start(
 
 
 def public_reply(service, subject, task_id):
+    return public_decision(service, subject, task_id)["reply"]
+
+
+def public_decision(service, subject, task_id):
     """Report only facts attested by this task. The private draft belongs on the task detail."""
     binding = _binding(service, subject, task_id)
     service.require_task_result_access(user_subject=subject, task_id=task_id)
@@ -291,9 +296,9 @@ def public_reply(service, subject, task_id):
         plan = service.task_plans.get(rows[0]["plan_id"], user_subject=subject, connection=db)
     empty = empty_work_log_outcome(plan)
     if empty and empty["profile"] == binding["profile"]:
-        return empty["message"]
+        return direct(empty["message"], "decline" if binding["profile"] == "fill" else "continue", "worklog_empty")
     if plan["effect_outcome"] == "source_incomplete" and not plan.get("commit_operation_id"):
-        return "OA 来源不完整，已停止准备工作日志，未提交。"
+        return direct("OA 来源不完整，已停止准备工作日志，未提交。", "decline", "worklog_source_incomplete")
     steps = plan["steps"]
     if plan["state"] == "succeeded" and steps and all(step["state"] == "succeeded" for step in steps):
         last = steps[-1]
@@ -313,7 +318,7 @@ def public_reply(service, subject, task_id):
                 and result.get("status") == "created"
                 and (result.get("verification") or {}).get("matched") is True
             ):
-                return "工作日志已提交，中央已回读核验。"
+                return direct("工作日志已提交，中央已回读核验。", "continue", "worklog_verified")
         projection = plan.get("result_projection") or {}
         if (
             binding["profile"] == "preview"
@@ -330,13 +335,13 @@ def public_reply(service, subject, task_id):
         ):
             result = projection["result"]
             if result.get("source_incomplete") or (result.get("coverage") or {}).get("status") != "complete":
-                return "OA 来源不完整，原任务中的工作日志草稿仅供参考。未提交。"
-            return "工作日志草稿已生成，可在原任务中核对。未提交。"
+                return direct("OA 来源不完整，原任务中的工作日志草稿仅供参考。未提交。", "decline", "worklog_source_incomplete")
+            return direct("工作日志草稿已生成，可在原任务中核对。未提交。", "continue", "worklog_preview")
     if plan["state"] == "waiting_user":
-        return "工作日志正在等待本人操作，请在原任务中继续核对。"
+        return direct("工作日志正在等待本人操作，请在原任务中继续核对。", "continue", "worklog_waiting")
     if plan["state"] == "outcome_unknown" or plan.get("commit_operation_id"):
-        return "工作日志提交结果尚未核实，请核对原任务，勿重复提交。"
-    return "工作日志尚未核实完成，请查看原任务状态。"
+        return direct("工作日志提交结果尚未核实，请核对原任务，勿重复提交。", "lookup", "task_outcome_unknown")
+    return direct("工作日志尚未核实完成，请查看原任务状态。", "decline", "worklog_unverified")
 
 
 def _source_evidence(service, subject, step):
@@ -427,7 +432,7 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
         )
         _require(result["status"] == "succeeded")
         if _checked_rows(result["result"], collection, day) != previous:
-            raise WorkLogRequestError("OA 来源已变化，未换卡。请核对原任务和最新材料。")
+            raise WorkLogRequestError("OA 来源已变化，未换卡。请核对原任务和最新材料。", outcome="reselect", reason="worklog_source_changed")
     return schema
 
 
@@ -462,7 +467,7 @@ def apply_refresh(db, task, submission, form_schema, *, hours=None):
         (subject, day, tid, signature),
     ).fetchone()
     if conflict:
-        raise WorkLogRequestError("同日已有相同日志或结果待核实。未换卡，请先核对已有任务。")
+        raise WorkLogRequestError("同日已有相同日志或结果待核实。未换卡，请先核对已有任务。", outcome="decline", reason="worklog_duplicate")
     _require(
         db.execute(
             """UPDATE conversation_business_tasks SET request_hash=?

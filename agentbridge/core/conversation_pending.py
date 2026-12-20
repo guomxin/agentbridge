@@ -14,14 +14,23 @@ from . import actionable_results as actions
 from .business_skills import SkillRejected, validate_skill_bundle
 from .chat_mirror import public_mirror_text
 from .conversation_oa_selection import selection
+from .conversation_quality import SelectionError, direct
 from .endpoint_instances import endpoint_instances, instance_key
 from .pending_query_intent import is_current_own_pending_query
 from .quick_queries import CAPABILITY
 from .store_transactions import store_transaction
 
 
-class PendingError(ValueError):
+class PendingError(SelectionError):
     """A fixed, public explanation suitable for the direct reply."""
+
+    @classmethod
+    def changed(cls):
+        return cls(_CHANGED, outcome="reselect", reason="pending_changed")
+
+    @classmethod
+    def denied(cls):
+        return cls(_UNAVAILABLE, outcome="decline", reason="pending_unavailable")
 
 
 class ChooseList(PendingError):
@@ -61,17 +70,17 @@ def _authority(service, db, subject):
     session = actions._oa_session(db, subject)
     identity = actions._oa_identity(session)
     if not identity or session.get("state") != "active":
-        raise PendingError("请先在工作台核实本人的 OA 登录，再查询待办。")
+        raise PendingError("请先在工作台核实本人的 OA 登录，再查询待办。", outcome="decline", reason="oa_login")
     grant = service.user_grants.get(subject)
     if not grant:
-        raise PendingError(_UNAVAILABLE)
+        raise PendingError.denied()
     return actions._hash([identity, grant["revision"]])
 
 
 def _rows(db, source, *, fresh):
     _, pending = actions._source(db, source["subject"], source["task"], source["operation"], fresh=fresh)
     if actions._hash(pending) != source["source_hash"]:
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     return pending["items"]
 
 
@@ -107,7 +116,7 @@ def _workspace(db, subject, host, row):
         or (row["host"], row["instance"]) != scope
         or endpoint_instances(db, subject).get(eid) != scope
     ):
-        raise PendingError(_UNAVAILABLE)
+        raise PendingError.denied()
     if row["channel"] == "telegram":
         endpoint = actions._telegram_endpoint(db, subject, eid)
         extra = {"_telegram": True, "_binding_hash": endpoint["_binding_hash"], "_request_scope": eid}
@@ -117,7 +126,7 @@ def _workspace(db, subject, host, row):
             (subject, eid),
         ).fetchone()
         if not endpoint or row["channel"] != "web":
-            raise PendingError(_UNAVAILABLE)
+            raise PendingError.denied()
         extra = {"account_id": endpoint["account_id"]}
     return dict(
         extra,
@@ -168,7 +177,7 @@ def _visible(source, items):
         not (answer == shown or answer.startswith(shown + "\n"))
         or source["reply_hash"] != sha256(answer.encode()).hexdigest()
     ):
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     return visible
 
 
@@ -222,7 +231,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
     ctx = row.get("context")
     if ctx:
         if ctx["selection"] in ("incomplete", "unavailable_view") and not code:
-            raise ChooseList("清单展示尚未核实，请先在共享会话中查看或引用原清单。")
+            raise ChooseList("清单展示尚未核实，请先在共享会话中查看或引用原清单。", outcome="reselect", reason="pending_unseen")
         task = conversation_context.task_for_selection(db, row, accept_handoff=True) or task
         if switching and task:
             # An explicit return may replace a tab focus, never a conflicting quote.
@@ -230,7 +239,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
                 WHERE task=? AND subject=? AND conversation=? AND epoch=? AND authority=?""",
                 (task, row["subject"], row["conversation"], row["epoch"], authority)).fetchone()
             if not original:
-                raise PendingError(_CHANGED)
+                raise PendingError.changed()
             if original["profile"] != "query":
                 _, origin = actions._load_command(db, row["subject"], task, original["command"])
                 task = origin["sourceTaskId"]
@@ -250,14 +259,14 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
     if not sources:
         if task and code:
             raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
-        raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")
+        raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。", outcome="reselect", reason="pending_unavailable")
     if len(sources) != 1 and not selected.recent:
         raise ChooseList("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
     if task and task != source["task"]:
         raise PendingError("所选消息与最近清单不同，请明确选择同一份清单。")
     if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     items = _rows(db, source, fresh=fresh)
     visible = _visible(source, items)
     if numbers and ctx and ctx["selection"] == "reply":
@@ -280,7 +289,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
             if len(numbers) != 1:
                 raise PendingError(_CLARIFY)
     if set(numbers) - visible:
-        raise PendingError("只能选择这份清单中已显示标题的待办编号。")
+        raise PendingError("只能选择这份清单中已显示标题的待办编号。", outcome="decline", reason="pending_not_visible")
     return source, items, numbers
 
 
@@ -308,7 +317,7 @@ def previous_item(service, claim, question):
     command = (match[2] or "").strip()
     next_action = follow.parse(command) if command else follow.Followup("查看")
     if not next_action or next_action.action not in ("查看", "材料", "拟写", "改写") or next_action.code:
-        raise PendingError("请先切回一个事项，再单独发送查看或拟写意见的指令。")
+        raise PendingError("请先切回一个事项，再单独发送查看或拟写意见的指令。", outcome="reselect", reason="task_unavailable")
     row = claim.row
     with service.tasks._connect() as db:
         db.execute("BEGIN")
@@ -329,7 +338,7 @@ def previous_item(service, claim, question):
             if original["sourceTaskId"] == source["task"] and original["affairIds"] == [target]:
                 candidates.append(r["code"])
     if not candidates:
-        raise PendingError("这项尚未准备核对卡，未发起新办理。请查看原清单。")
+        raise PendingError("这项尚未准备核对卡，未发起新办理。请查看原清单。", outcome="reselect", reason="card_unavailable")
     if len(candidates) != 1:
         raise PendingError("这项有多笔办理记录，请选择原任务编号。")
     return replace(next_action, code=candidates[0], family="oa", contextual=False)
@@ -359,7 +368,7 @@ def _check_choice(service, db, subject, kind, choice):
             current["content_hash"] != actions.REVIEWED_SKILL_HASH
             or choice.get("version") != current["manifest"]["version"]
         ):
-            raise PendingError("所选待办助手已变化，请重新选择。")
+            raise PendingError("所选待办助手已变化，请重新选择。", outcome="reselect", reason="skill_changed")
         if profile:
             service.skills._allowed(subject, actions.SKILL_ID, profile, db)
 
@@ -380,7 +389,7 @@ def _show_detail(service, db, subject, claim, authority):
         (subject, row["conversation"], row["epoch"], source["task"], source["turn"]),
     ).fetchone()
     if not original:
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     tasks._check(db, service, original)
     db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], source["task"]))
     reply = _detail(source["code"], numbers[0], items[numbers[0] - 1])
@@ -399,7 +408,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
             connection=db,
         )
         if reused:
-            raise PendingError(_CHANGED)
+            raise PendingError.changed()
         service.host_contract.acquire_coordinator_lease(
             task_id=task["task_id"],
             user_subject=subject,
@@ -411,7 +420,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
     source, body = _targets(db, claim, authority)
     receipt = actions._queue_preparation(service, subject, source, body, workspace, db)
     if receipt["status"] != "queued":
-        raise PendingError(_EXISTING)
+        raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate")
     task_id = receipt["taskId"]
     _, command = actions._load_command(db, subject, task_id, receipt["commandKey"])
     binding = actions._binding(service, subject, task_id, command, db)
@@ -422,7 +431,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
         or validate_skill_bundle(snapshot["manifest"], snapshot["resources"])["content_hash"]
         != actions.REVIEWED_SKILL_HASH
     ):
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     return task_id, command, binding
 
 
@@ -441,8 +450,8 @@ def _read(service, subject, host, claim, task_id, authority, code):
     )
     if result["status"] != "succeeded":
         if result["status"] == "requires_user_action":
-            return "请先恢复本人的 OA 登录，再重新查询待办。"
-        return "未取得完整待办清单，请检查登录状态后重新查询。"
+            return direct("请先恢复本人的 OA 登录，再重新查询待办。", "decline", "oa_login")
+        return direct("未取得完整待办清单，请检查登录状态后重新查询。", "decline", "pending_incomplete")
     service.finish_host_task(
         user_subject=subject,
         task_id=task_id,
@@ -452,18 +461,18 @@ def _read(service, subject, host, claim, task_id, authority, code):
     )
     with store_transaction(service.tasks) as db:
         if authority != _authority(service, db, subject):
-            raise PendingError(_CHANGED)
+            raise PendingError.changed()
         _, pending = actions._source(db, subject, task_id, result["operationId"])
         if not db.execute(
             "UPDATE conversation_pending SET operation=?,source_hash=? WHERE task=? AND subject=? AND code=?",
             (result["operationId"], actions._hash(pending), task_id, subject, code),
         ).rowcount:
-            raise PendingError(_CHANGED)
+            raise PendingError.changed()
     shown, visible = _list(code, pending["items"])
     if visible:
         # Preserve the signed list prefix used by earlier ten-minute selections.
         shown += f"\n查看清单记录可发送「查看最近清单第 {min(visible)} 项详情」。"
-    return shown
+    return direct(shown, "continue", "pending_list")
 
 
 def _skill(service, subject, host, binding, command):
@@ -512,7 +521,7 @@ def _prepare(service, subject, registration, task_id, command, workspace, lease_
         },
     )
     if result["status"] not in {"succeeded", "requires_user_action"}:
-        raise PendingError("本次准备未完成，请查看原任务，未提交办理。")
+        raise PendingError("本次准备未完成，请查看原任务，未提交办理。", outcome="decline", reason="pending_incomplete")
     return f"已为所选 {len(command['selectedItems'])} 项 OA 待办发起核对，尚未提交。"
 
 
@@ -521,7 +530,7 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
     kind = intent(claim.message)
     row = claim.row
     if not kind or not still_active():
-        raise PendingError(_UNAVAILABLE)
+        raise PendingError.denied()
     try:
         registration = service.require_host_registration(
             user_subject=subject,
@@ -559,16 +568,16 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
                 (task_id, subject, workspace["instance_id"], workspace["agent_host"]),
             ).fetchone()
             if not lease:
-                raise PendingError(_UNAVAILABLE)
+                raise PendingError.denied()
             attach(db, task_id, kind)
         if not still_active():
-            raise PendingError(_UNAVAILABLE)
+            raise PendingError.denied()
         with service.tasks._connect() as db:
             db.execute("BEGIN")
             if not permitted(service, db, subject, task_id) or workspace != _workspace(
                 db, subject, registration, row
             ):
-                raise PendingError(_CHANGED)
+                raise PendingError.changed()
         if kind == "query":
             service.validate_host_call_context(
                 user_subject=subject,
@@ -578,8 +587,8 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
                 require_coordinator_lease=True,
                 expected_lease_version=lease["version"],
             )
-            reply = _read(service, subject, registration, claim, task_id, authority, code)
-            skill = None
+            result = _read(service, subject, registration, claim, task_id, authority, code)
+            return {"taskId": task_id, "profile": kind, "skill": None, **result}
         else:
             skill = _skill(service, subject, registration, binding, command)
             reply = _prepare(
@@ -596,12 +605,12 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
         return {"taskId": task_id, "profile": kind, "reply": reply, "skill": skill}
     except actions.ActionableResultError as exc:
         if exc.code == "ACTION_TARGET_ALREADY_PREPARED":
-            raise PendingError(_EXISTING) from exc
+            raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate") from exc
         if exc.code == "ACTION_SOURCE_EXPIRED":
-            raise PendingError("这份清单已超过 10 分钟，请重新查询。") from exc
-        raise PendingError("原待办清单不完整、已变化或暂不支持所选事项，请重新核对。") from exc
+            raise PendingError("这份清单已超过 10 分钟，请重新查询。", outcome="reselect", reason="pending_expired") from exc
+        raise PendingError("原待办清单不完整、已变化或暂不支持所选事项，请重新核对。", outcome="reselect", reason="pending_changed") from exc
     except (PermissionError, SkillRejected) as exc:
-        raise PendingError(_UNAVAILABLE) from exc
+        raise PendingError.denied() from exc
 
 
 def _untouched(db, task, command, turn):
@@ -660,7 +669,7 @@ def _original_selection(service, db, row, command):
         ),
     ).fetchone()
     if not source:
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     operation, pending = actions._source(db, row["subject"], source["task"], source["operation"], fresh=False)
     items = pending["items"]
     visible = _visible(source, items)
@@ -687,10 +696,10 @@ def _original_selection(service, db, row, command):
         or command["capabilityName"] != capability
         or command["arguments"] != arguments
     ):
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     finished = actions._date(operation["finished_at"])
     if finished > actions._now() + timedelta(seconds=60):
-        raise PendingError(_CHANGED)
+        raise PendingError.changed()
     return finished + timedelta(seconds=actions.SOURCE_TTL_SECONDS) > actions._now()
 
 

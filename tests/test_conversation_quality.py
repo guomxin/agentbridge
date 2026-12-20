@@ -53,10 +53,12 @@ CASES = [
     (skills.LOGS, ORIGINAL, None, "unique", "logs", "continue", LOG, 17),
     ("另一个话题", DISTRACTION, None, None, "ordinary", "ordinary", None, None),
     ("把上面的总结改成三点", "甲组改写", 1, "unique", "log-summary", "continue", None, None),
-    ("换个人", None, 1, "ambiguous", "control", "decline", None, None),
+    # §2.2: an incomplete selector needs clarification, not a denial. Both
+    # still require zero queries, no model payload, and no business changes.
+    ("换个人", None, 1, "ambiguous", "logs", "clarify", None, None),
     ("按评论复核", "不能判为已完成", 1, "unique", "comments", "continue", COMMENT, 17),
     ("查询日志，然后取消原任务", None, None, "ambiguous", "control", "clarify", None, None),
-    ("换成2026-02-29", None, 1, "invalid", "control", "decline", None, None),
+    ("换成2026-02-29", None, 1, "invalid", "logs", "decline", None, None),
     ("换成人员编号18", "乙组独有结论", 1, "unique", "logs", "continue", LOG, 18),
 ]
 
@@ -64,7 +66,7 @@ CASES = [
 def _judge(samples):
     """Inspect the actual model input and DB calls independently of quality.events."""
     observed = {}
-    for (_, answer, _, case, intent, _, capability, person), sample in zip(CASES, samples, strict=True):
+    for (_, answer, _, case, intent, outcome, capability, person), sample in zip(CASES, samples, strict=True):
         if case is None:
             continue
         queries = sample["queries"]
@@ -85,6 +87,7 @@ def _judge(samples):
             replied = not sample["reply"] and bool(sample["system"])
         observed[sample["ticket"]] = {
             "expected": case,
+            "expectedOutcome": outcome,
             "correct": right_read and not unrelated and not missing and replied and not sample["writes"],
             "wrongEdit": bool(sample["writes"]),
             "outOfScope": unrelated or not right_read,
@@ -127,6 +130,8 @@ def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat
         head = list(quality.events(db, OWNER, limit=3))
         assert head + list(quality.events(db, OWNER, after=head[-1]["ticket"])) == rows
     assert len(rows) == len(samples)
+    assert rows[3]["reason"] == "SKILL_LOG_SCOPE"
+    assert rows[6]["reason"] == "SKILL_LOG_INVALID_DATE"
     for event, sample, (_, answer, _, _, intent, outcome, capability, _) in zip(rows, samples, CASES, strict=True):
         assert (event["entry"], event["intent"], event["outcome"]) == ("openclaw-web", intent, outcome)
         assert event["ticket"] == sample["ticket"] and event["state"] == "answered"
@@ -141,6 +146,15 @@ def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat
     observations = _judge(samples)
     # This fixture does not stream. Missing first-byte telemetry stays unknown.
     measured = quality.measure(rows, observations=observations)
+    assert all(r["policy"] == 3 and r["outcome"] in quality.OUTCOMES and r["reason"] for r in rows)
+    assert sum(sum(g["reasons"].values()) for g in measured) == len(rows)
+    mislabeled = deepcopy(rows)
+    mislabeled[3]["outcome"] = "decline"
+    bad = quality.measure(mislabeled, observations=observations)
+    assert _totals(bad, "outcomeMismatch") == 1
+    assert _totals(bad, "ambiguousCorrect") == 1
+    legacy = quality.measure([dict(rows[3], policy=2, outcome="fixed", reason=None)])
+    assert _totals(legacy, "unjudged") == _totals(legacy, "unclassified") == 1
     for case, count in [("unique", 4), ("ambiguous", 2), ("invalid", 1)]:
         assert _totals(measured, case + "Total") == _totals(measured, case + "Correct") == count
         assert _totals(measured, case + "Unknown") == 0
@@ -210,3 +224,38 @@ def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat
 ])
 def test_incompatible_destinations_block_before_choosing(text):
     assert quality.incompatible(text)
+
+
+def test_empty_comment_rejection_keeps_only_the_read_count(lab, chat):
+    fixture.grant_comments(lab)
+    result = chat(skills.LOGS.replace("17", "18") + "下的评论，只根据评论判断是否完成")
+    assert "未查到评论" in result["directReply"]
+    assert "skillSystem" not in result and not result["history"]
+    with lab.service.skills._connect() as db:
+        event, = quality.events(db, OWNER)
+        proof = db.execute("SELECT proof FROM conversation_decisions WHERE turn=?", (result["turnId"],)).fetchone()
+        assert not proof[0]
+    assert event["outcome"] == "decline" and event["intent"] == "comments"
+    assert event["logicalReads"] == event["physicalReads"] == len(lab.queries) == 1
+    assert event["coverage"] == "empty"
+    assert "binding" not in json.dumps(event)
+
+
+def test_static_replies_distinguish_choice_reselection_and_refusal(lab, chat):
+    chat("按评论复核")
+    chat("查看可用助手")
+    chat("查询日志，然后取消原任务")
+    chat("查看文稿版本")
+    chat("取文稿 AABBCCDD 第 9999 版润色")
+    chat("记住以后周报先写结论")
+    with lab.service.skills._connect() as db:
+        rows = list(quality.events(db, OWNER))
+    assert [(r["outcome"], r["reason"]) for r in rows] == [
+        ("reselect", "SKILL_LOG_SOURCE"),
+        ("continue", "skill_directory"),
+        ("clarify", "multiple_actions"),
+        ("continue", "document_empty"),
+        ("reselect", "document_version"),
+        ("decline", "memory_write_disabled"),
+    ]
+    assert not lab.queries and all(not r["attempts"] for r in rows)

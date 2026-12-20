@@ -14,6 +14,7 @@ import unicodedata
 from . import conversation_context as context
 from . import conversation_task_focus as focus
 from . import conversations as conv
+from .conversation_quality import direct
 from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
@@ -225,7 +226,10 @@ def offer(service, claim, family, *, fallback=None):
         if not choices:
             # Preserve any existing barrier. An empty initial conversation
             # has neither an invalid selection nor a menu to acknowledge.
-            return {"reply": fallback or "没有可核实的候选，请先在共享会话查看原任务或原清单。"}
+            return direct(
+                fallback or "没有可核实的候选，请先在共享会话查看原任务或原清单。",
+                "reselect", "task_menu_empty", purpose="task",
+            )
         focus.set_state(db, row, "pending")
         lines.append(f"最多列出最近 5 项。请在本私聊 5 分钟内发送对应选择码，例如「选 {example}」，"
                      "或直接回复本条「选第一项」。仅本会话下一条消息有效，选中后再发指令。")
@@ -235,7 +239,7 @@ def offer(service, claim, family, *, fallback=None):
                     expires=time.time() + _TTL, answer=conv.digest(answer))
         db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.taskMenu',json(?)) WHERE turn=?",
                    (json.dumps(menu), row["id"]))
-    return {"reply": answer}
+    return direct(answer, "clarify", "task_menu", purpose="task")
 
 
 def validate_projection(db, service, row):
@@ -255,7 +259,7 @@ def pick(service, claim):
     ctx = row["context"]
     parent = ctx["options"].get("menuParent")
     if not parent:
-        return {"reply": _RETRY}
+        return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
     with store_transaction(service.tasks) as db:
         tasks._active(db, claim)
         entry = db.execute(
@@ -269,13 +273,13 @@ def pick(service, claim):
              row["cursor_revision"], row["ticket"], row["ticket"]),
         ).fetchone()
         if not entry or not entry["menu"] or not focus.waiting_for(db, row, parent):
-            return {"reply": _RETRY}
+            return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
         menu = json.loads(entry["menu"])
         route = conv.endpoints(db, row["subject"])[row["endpoint"]]
         if (menu.get("protocol") != 2 or menu["expires"] <= time.time() or menu["generation"] != route["generation"]
                 or menu["answer"] != conv.digest(entry["answer"])
                 or not context.source(db, row, entry["ticket"])):
-            return {"reply": _RETRY}
+            return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
         entries = menu["entries"]
         text = unicodedata.normalize("NFKC", claim.message).strip().replace(" ", "").removesuffix("。")
         if match := _CODE.fullmatch(text):
@@ -287,14 +291,14 @@ def pick(service, claim):
         else:
             code = None
         if code not in entries:
-            return {"reply": _RETRY}
+            return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
         ticket, expected = entries[code]
         try:
             tid, version, label = _item(db, service, row, ticket)
         except (ValueError, KeyError, PermissionError):
-            return {"reply": _RETRY}
+            return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
         if expected != version:
-            return {"reply": _RETRY}
+            return direct(_RETRY, "reselect", "task_menu_invalid", purpose="task")
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
         db.execute("""UPDATE conversation_turn_contexts
                       SET resolved_task=?,options=json_set(options,'$.taskPick',?)

@@ -224,6 +224,8 @@ _projects = facts.projects
 _fields = facts.fields
 _INITIAL = re.compile("最初|初始|原定|原来|原先|最早|当初|更正前|修改前")
 _TIMELINE = re.compile("沿革|演变|变更记录|历次|历史|前后|变迁|变化过程")
+_INTERVAL = re.compile(r"序号([1-9]\d{0,16})(?:至|到)([1-9]\d{0,16})之间")
+_SEGMENT = "沿革中间段未完整展示，请在原沿革问题后加“回查序号{}至{}之间”。"
 _CURRENT = re.compile("现在|目前|当前|后来|最新|最终|更正后|修改后")
 _UNRESOLVED = re.compile("未决|待处理|待核对|还没定|未确定|未确认|不确定")
 _ASSERTED = re.compile("确定|明确|约定|定为|已确认|采用|按.+统计|改成|调整为|更新为|[日人限号期位][为是]")
@@ -258,12 +260,19 @@ class _Focus:
         self.pending = bool(_PENDING.search(question) or _UNRESOLVED.search(question))
         self.initial = bool(_INITIAL.search(question))
         self.timeline = bool(_TIMELINE.search(question) or (self.initial and _CURRENT.search(question)))
+        self.interval = None
+        self.clipped = False
+        if self.timeline and len(self.fields) == 1 and len(self.projects) <= 1 and not self.pending:
+            bounds = _INTERVAL.search(facts.normalize(question))
+            if bounds:
+                self.interval = tuple((int(seq) + 1) // 2 for seq in bounds.groups())
         self.covered = set()
         self.indexed = set()
         self.exact = {}
         self.selected = set()
         self.notices = set()
         self.broad = not self.fields or (not self.projects and self.timeline)
+        self.open_timeline = self.timeline and not self.projects and "项目" not in question
         self.lookup = bool(self.fields or self.pending)
         self.recall = bool(
             self.lookup
@@ -272,6 +281,19 @@ class _Focus:
             or _AGREED.search(question)
             or re.search("回忆|回查|之前|上次|早期|最早|说过|记得|约定", question)
         )
+        self.overview = not self.lookup and self.recall and bool(
+            self.initial or self.timeline or re.search("回忆|回查|列出|记得|哪些约定|什么约定|约定[?？]?$", question)
+        )
+
+    def _outside_scope(self, names, text):
+        if self.projects:
+            return not names <= self.projects
+        # A field lookup on an unbound thread addresses its unnamed scope.
+        # A general history can also ask about other agreements, but cannot
+        # substitute a named project's value for one of the requested fields.
+        return bool(names and self.fields and (
+            not self.open_timeline or self.fields.intersection(_fields(facts.normalize(text)))
+        ))
 
     def _keys(self, sentence):
         names = _projects(sentence)
@@ -279,7 +301,7 @@ class _Focus:
             names = {name for name in self.projects if name in sentence}
         if self.projects and not names and self.project in self.projects:
             names = {self.project}
-        if self.projects and (not names or not names <= self.projects):
+        if (self.projects and not names) or self._outside_scope(names, sentence):
             return None
         # Only replace a fact with one about an unambiguous project and field.
         if len(names) > 1:
@@ -299,25 +321,32 @@ class _Focus:
         )
         return _Excerpt(source, role, start, level, sentence, keys, declared, pending)
 
-    def cover(self, body):
+    def cover(self, body, *, current=False):
         if not _OMIT.search(body):
             for fact in facts.parse(body, self.project):
                 self.covered.add((fact.name or None, fact.field))
+                if current and fact.kind == "uncertain":
+                    self.notices.add(facts.GAP)
 
     def load(self, db, row, pid, readable, incomplete):
-        if not self.lookup:
+        if not self.lookup and not self.overview:
             return
         requested = set(facts.FIELDS) | self.fields if self.pending else self.fields
         for key, rows in facts.search(
-            db, row, pid, self.project, self.projects, requested, self.initial, self.timeline
+            db, row, pid, self.project, self.projects, requested, self.initial, self.timeline, self.interval
         ):
-            if key[1] not in self.fields and rows[-1 if not self.timeline else 1]["kind"] != "pending":
+            if self.overview and len(self.indexed) >= 24:
+                self.notices.add(facts.PARTIAL)
+                break
+            latest = rows[1 if self.timeline else 0]
+            if self.pending and key[1] not in self.fields and latest["kind"] not in facts.PENDING:
                 continue
             self.indexed.add(key)
             if key in self.covered:
                 continue
             self.covered.add(key)
-            if self.timeline and len(rows) > 25:
+            if self.timeline and len(rows) > 25 and rows[0] != rows[-1]:
+                self.clipped = True
                 self.notices.add(facts.PARTIAL)
             for item in rows:
                 if (
@@ -329,27 +358,50 @@ class _Focus:
                 ):
                     self.notices.add(facts.GAP)
                     continue
-                if self.initial and item is rows[0] and item["kind"] in ("change", "cancel"):
+                if not self.interval and self.initial and item is rows[0] and item["kind"] in facts.CANCELLATIONS | {"change"}:
                     self.notices.add("缺少可核实的最初约定，请引用原话。")
                     if not self.timeline:
                         continue
-                if item["kind"] == "cancel":
+                if not self.interval and item["kind"] in facts.CANCELLATIONS and item is latest:
                     self.notices.add("已取消的原约定不再有效。新的值须由本人确认。")
                 slot = (item["ticket"], item["start"])
                 self.exact[slot] = item
-                if item is rows[0] or self.timeline and item is rows[1]:
+                if not self.overview and (item is rows[0] or item is latest):
                     self.selected.add(slot)
         if incomplete and not self.exact:
             self.notices.add(facts.GAP)
+        if self.interval:
+            self.notices.add("仅回查指定区间内可核实的历史原话，不据此推断当前值。")
+            if not self.exact:
+                self.notices.add(facts.GAP)
+
+    def segment_hint(self, shown, readable):
+        # Only name two already supplied and readable endpoints. Never emit
+        # a count, text, or sequence number taken from a withheld source.
+        if not self.timeline or len(self.indexed) != 1 or facts.GAP in self.notices:
+            return
+        records = {ticket: item for (ticket, _), item in self.exact.items()}
+        visible = sorted(records.keys() & shown)
+        if len(visible) < 2:
+            return
+        omitted = records.keys() - shown
+        if not omitted and not self.clipped:
+            return
+        start = visible[0] if self.clipped else max((t for t in visible if t < min(omitted)), default=None)
+        end = next((t for t in visible if t > max(omitted, default=visible[0])), None)
+        if start and end and end > start + 1 and readable(records[start]) and readable(records[end]):
+            return _SEGMENT.format(2 * start - 1, 2 * end - 1)
 
     def include(self, source):
-        if not self.lookup:
+        if not self.lookup and not self.overview:
             return True
         prompt = source["prompt"]
         names = _projects(prompt)
-        if names and self.projects and not names <= self.projects:
+        if self._outside_scope(names, prompt):
             return False
         keys = _fields(facts.normalize(prompt))
+        if not keys and "取消" in prompt:
+            keys = {fact.field for fact in facts.parse(prompt, self.project)}
         if not keys and self.fields.intersection(_fields(facts.normalize(source["answer"]))):
             return False
         if not keys:
@@ -456,6 +508,10 @@ def _general(db, row, focus, pid, before, readable):
             continue
         for role, start, end, level in json.loads(t["spans"]):
             sentence = (t["prompt"], t["answer"])[role][start:end].strip()
+            if focus.overview and (_fields(facts.normalize(sentence)) or "取消" in sentence):
+                # Version-1 excerpts are whole sentences. Project facts must
+                # come from the checked spans, never an older unsplit copy.
+                continue
             item = focus.describe(t, role, start, level, sentence)
             if item and not item.keys.intersection(focus.indexed):
                 if item.keys and (role or not list(facts.parse(sentence, focus.project))):
@@ -464,7 +520,7 @@ def _general(db, row, focus, pid, before, readable):
     return sorted(focus.ranked(excerpts), key=lambda r: r[0], reverse=True)
 
 
-def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact):
+def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact, *, reserve=0):
     lines, selected, used = [], {}, set()
     header = "较早记录的自动摘要（逐句摘录，序号可在共享会话回查）"
     remaining = byte_limit - cost(header) - 1
@@ -473,10 +529,14 @@ def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact)
         if ticket in recent:
             continue
         item = focus.exact[slot]
-        label = {"assert": "约定", "change": "更正", "cancel": "废止", "pending": "待核对"}[item["kind"]]
+        label = {
+            "assert": "约定", "change": "更正", "cancel": "废止",
+            "pending": "待核对", "cancel_pending": "废止并待定",
+        }[item["kind"]]
         sentence = item["prompt"][start : item["end"]].strip()
         text = f"〔{2 * ticket - 1} · 本人{label}〕{sentence}"
-        if len(lines) >= 24 or cost(text) + 1 > remaining:
+        allowance = remaining if slot in focus.selected else remaining - reserve
+        if len(lines) >= 24 or cost(text) + 1 > allowance:
             if slot in focus.selected:
                 return None, []
             focus.notices.add(facts.PARTIAL)
@@ -485,13 +545,14 @@ def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact)
         remaining -= cost(text) + 1
         selected[ticket] = item
         used.add(sentence)
-    if compact and focus.broad and focus.recall and facts.GAP not in focus.notices:
+    hint = focus.segment_hint(selected.keys() | recent, readable) if facts.PARTIAL in focus.notices else None
+    if compact and not focus.interval and focus.broad and focus.recall and facts.GAP not in focus.notices:
         for _, item in _general(db, row, focus, pid, before, readable):
             ticket, role, start = item.position
             who = "助手摘录" if role else "本人" + _TAGS[item.level]
             text = f"〔{2 * ticket - 1 + role} · {who}〕{item.sentence}"
             size = cost(text) + 1
-            if size > remaining or len(lines) >= 24:
+            if size > remaining - reserve or len(lines) >= 24:
                 focus.notices.add(facts.PARTIAL)
                 break
             if item.sentence in used:
@@ -504,13 +565,24 @@ def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact)
                 focus.covered.update(item.keys)
     if not lines and not focus.notices:
         return "", []
-    result = "\n".join([header, *(x[-1] for x in sorted(lines)), *sorted(focus.notices)])
+    notices = sorted(focus.notices)
+    if hint:
+        notices.append(hint)
+    result = "\n".join([header, *(x[-1] for x in sorted(lines)), *notices])
     if cost(result) > byte_limit:
+        if focus.timeline and not reserve and facts.PARTIAL in focus.notices:
+            # Keep required endpoints and the navigation hint together, even
+            # when a long optional revision used the last few available bytes.
+            end = row["ticket"] * 2
+            needed = sum(cost(n) + 1 for n in focus.notices) + cost(_SEGMENT.format(end, end)) + 1
+            return _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact, reserve=needed)
         return None, []
     return result, list(selected.values())
 
 
 def _recent(db, row, opts, focus, readable, items):
+    if focus.interval:
+        return []
     before = row["ticket"]
     sources = []
     while len(sources) <= PAIRS:
@@ -591,10 +663,12 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         if reference is not None:
             incoming = [reference]
         elif automatic:
-            focus.cover(claim.message)
+            focus.cover(claim.message, current=True)
             if enabled("summary-read"):
                 incomplete = (
-                    facts.rebuild(db, row, lambda t: _verified_v1(t) and readable(t))
+                    facts.rebuild(db, row, lambda t: (
+                        not only_current(t["prompt"]) and _verified_v1(t) and readable(t)
+                    ))
                     if enabled("summary-index")
                     else 0
                 )

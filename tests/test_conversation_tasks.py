@@ -210,6 +210,8 @@ def test_preflight_failure_is_retryable_without_consuming_authority(shared, monk
 
 
 def test_uncertain_resume_is_never_reissued_or_reported_successful(shared, monkeypatch):
+    from agentbridge.core import conversation_quality
+
     task = shared.ask(FILL)["task"]
     tid = task["taskId"]
     submit_input(shared, tid)
@@ -225,6 +227,9 @@ def test_uncertain_resume_is_never_reissued_or_reported_successful(shared, monke
         assert "不要重复提交" in reply["text"] and "继续原任务" not in reply["text"]
         assert "private" not in reply["text"] and reply["task"]["status"] == "outcome_unknown"
     assert len(attempts) == 1
+    with shared.service.tasks._connect() as db:
+        rows = list(conversation_quality.events(db, OWNER))
+    assert [(r["outcome"], r["reason"]) for r in rows[-3:]] == [("lookup", "task_outcome_unknown")] * 3
 
 
 def test_uncreated_plan_does_not_block_later_explicit_request(shared, monkeypatch):

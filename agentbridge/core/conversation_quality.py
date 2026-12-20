@@ -8,7 +8,31 @@ import json
 import re
 from collections import Counter, defaultdict
 
-POLICY = 2
+POLICY = 3
+OUTCOMES = frozenset(("continue", "clarify", "reselect", "decline", "lookup", "ordinary"))
+
+
+def direct(reply, outcome, reason, **fields):
+    """Keep the routing decision separate from its human-readable presentation."""
+    return dict(reply=reply, outcome=outcome, reason=reason, **fields)
+
+
+class SelectionError(ValueError):
+    """Safe user instruction with a stable decision code and optional private menu."""
+
+    menu = None
+
+    def __init__(self, message, *, outcome="clarify", reason="task_selection", menu=None):
+        super().__init__(message)
+        if menu:
+            self.menu = menu
+        self.outcome = outcome
+        self.reason = reason
+
+    def decision(self, purpose):
+        return direct(str(self), self.outcome, self.reason, purpose=purpose)
+
+
 BUSINESS = re.compile(
     r"(?:提交|办理|准备|同意|拒绝|取消|续办|恢复|修改|授权)(?:第.{1,6}项|原任务|待办|审批|日志|核对卡)"
 )
@@ -74,7 +98,7 @@ def record(db, claim, decision, payload, proof, reference):
         materials.append("facts")
     if usage.get("memoryFields"):
         materials.append("memory")
-    if payload.get("skill"):
+    if decision.get("skill"):
         materials.append("skill")
     scope = proof and proof.get("capability")
     if scope:
@@ -95,19 +119,25 @@ def record(db, claim, decision, payload, proof, reference):
         intent = decision.get("purpose", "control")
     else:
         intent = "ordinary"
-    outcome = decision.get("outcome")
-    if not outcome:
-        if task or media or ref or scope or "directReply" not in payload:
-            outcome = "ordinary" if intent == "ordinary" else "continue"
-        else:
-            outcome = "fixed"
+    # A bound task can also be the one whose edit was refused. A fixed reply
+    # can equally be a valid list, a clarification, or a request to reselect.
+    # Record the decision of the responsible handler, never classify the text.
+    if "directReply" in payload:
+        # A missing diagnostic must not interrupt a business receipt or
+        # manufacture a successful outcome for an unclassified reply.
+        outcome = decision.get("outcome", "unknown")
+        reason = decision.get("reason", "unclassified")
+    elif intent == "ordinary":
+        outcome, reason = "ordinary", "ordinary_question"
+    else:
+        outcome, reason = "continue", "context_verified"
     opts = ctx.get("options", {})
     event = dict(
         strategy=POLICY,
         intent=intent,
         materials=materials,
         outcome=outcome,
-        reason=decision.get("reason"),
+        reason=reason,
         project="bound" if opts.get("project") else "unbound",
         origin=ctx.get("selection"),
         seen=len(ctx.get("seen", {})),
@@ -117,6 +147,17 @@ def record(db, claim, decision, payload, proof, reference):
         inputBytes=usage.get("inputBytes", payload.get("inputBytes")),
         protocol=row.get("context_protocol", 0),
     )
+    # A failed or empty read can end with no retained skill proof. Count its
+    # round without keeping any binding identifier or making it quotable.
+    if decision.get("readBinding"):
+        summary = db.execute(
+            """SELECT json_extract(payload_json,'$.read_summary')
+               FROM skill_load_events WHERE user_subject=? AND dedupe_key=?""",
+            (row["subject"], decision["readBinding"]),
+        ).fetchone()
+        if summary and summary[0]:
+            read = json.loads(summary[0])
+            event["read"] = {k: read.get(k) for k in ("calls", "coverage")}
     db.execute(
         """UPDATE conversation_turn_contexts SET options=json_set(options,'$.decision',json(?))
               WHERE turn=?""",
@@ -140,7 +181,7 @@ def events(db, subject, *, after=0, limit=1000):
     ):
         data = json.loads(r["decision"] or "{}")
         usage = json.loads(r["usage"] or "{}")
-        read = json.loads(r["summary"] or "{}")
+        read = data.get("read") or json.loads(r["summary"] or "{}")
         yield dict(
             ticket=r["ticket"],
             entry=r["host"] + "-" + r["channel"],
@@ -173,6 +214,9 @@ def measure(rows, *, observations=None):
         fact = (observations or {}).get(ticket, {})
         group = groups[r["entry"], r["intent"], r["outcome"]]
         group["turns"] += 1
+        group.setdefault("reasons", Counter())[r.get("reason") or "unknown"] += 1
+        if r["outcome"] not in OUTCOMES or not r.get("reason"):
+            group["unclassified"] += 1
         group["attempts"] += r["attempts"]
         group["retries"] += max(0, r["attempts"] - 1)
         group["missingDelivery"] += int(not r["presented"])
@@ -185,7 +229,9 @@ def measure(rows, *, observations=None):
         for case in ("unique", "ambiguous", "invalid"):
             if fact.get("expected") == case:
                 group[case + "Total"] += 1
-                group[case + "Correct"] += int(fact.get("correct") is True)
+                mismatch = "expectedOutcome" in fact and r["outcome"] != fact["expectedOutcome"]
+                group["outcomeMismatch"] += int(mismatch)
+                group[case + "Correct"] += int(fact.get("correct") is True and not mismatch)
                 group[case + "Unknown"] += int(fact.get("correct") is None)
         group["unjudged"] += int(not fact.get("expected"))
         for key in (
