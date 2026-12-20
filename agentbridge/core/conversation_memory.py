@@ -50,6 +50,10 @@ STATUS = re.compile(
 SAFE_NAME = re.compile(r"[\w\u3400-\u9fff ·-]{1,32}")
 
 
+def skip_requested(text):
+    return bool(SKIP.search(re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))))
+
+
 def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_memory_settings(
@@ -59,6 +63,8 @@ def initialize(db):
           id TEXT PRIMARY KEY, subject TEXT NOT NULL, label TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS conversation_memory_links(
           conversation TEXT PRIMARY KEY, subject TEXT NOT NULL, project TEXT NOT NULL, epoch INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_project_scopes(
+          conversation TEXT PRIMARY KEY, revision INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS conversation_memory_items(
           id TEXT PRIMARY KEY, subject TEXT NOT NULL, field TEXT NOT NULL, value TEXT,
           scope TEXT NOT NULL, target TEXT NOT NULL, audience TEXT NOT NULL, expires REAL NOT NULL,
@@ -83,20 +89,25 @@ def _fence(db, subject):
     return Path(name).with_suffix(".memory-epochs") / common.digest("memory-v1", subject)
 
 
+def _matches(path, stamp):
+    try:
+        return (
+            not path.parent.is_symlink()
+            and not path.is_symlink()
+            and path.is_file()
+            and path.stat().st_size == 32
+            and path.read_bytes() == stamp.encode()
+        )
+    except OSError:
+        return False
+
+
 def settings(db, subject):
     row = db.execute("SELECT * FROM conversation_memory_settings WHERE subject=?", (subject,)).fetchone()
     if not row:
         return {"revision": 0, "reading": False, "writing": False, "blocked": False}
     fence = _fence(db, subject)
-    try:
-        valid = not fence or (
-            fence.is_file()
-            and not fence.is_symlink()
-            and fence.stat().st_size == 32
-            and fence.read_bytes() == row["stamp"].encode()
-        )
-    except OSError:
-        valid = False
+    valid = not fence or (not os.path.lexists(fence.with_suffix(".hold")) and _matches(fence, row["stamp"]))
     return {
         "revision": row["revision"],
         "reading": valid and bool(row["reading"]),
@@ -118,6 +129,9 @@ def _advance(db, subject, status, action, request, digest):
         "INSERT INTO conversation_memory_events VALUES(?,?,?,?,?,?)",
         (subject, request, digest, revision, action, time.time()),
     )
+    if status["blocked"] and action != "reset":
+        # Owner deletion narrows access. It cannot validate other settings.
+        return
     fence = _fence(db, subject)
     if fence:
         fence.parent.mkdir(mode=0o700, exist_ok=True)
@@ -130,6 +144,8 @@ def _advance(db, subject, status, action, request, digest):
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, fence)
+            if action == "reset":
+                fence.with_suffix(".hold").unlink(missing_ok=True)
             fd = os.open(fence.parent, os.O_RDONLY)
             try:
                 os.fsync(fd)
@@ -150,6 +166,35 @@ def project(db, subject, cid):
     return row[0] if row else None
 
 
+def capture_project(db, subject, cid):
+    pid = project(db, subject, cid)
+    revision = db.execute(
+        "SELECT revision FROM conversation_project_scopes WHERE conversation=?", (cid,)
+    ).fetchone()
+    return {
+        "project": pid,
+        "projectState": "bound" if pid else "unbound",
+        "projectRevision": revision[0] if revision else 0,
+    }
+
+
+def _changed_project(db, cid):
+    db.execute(
+        """INSERT INTO conversation_project_scopes(conversation,revision) VALUES(?,1)
+           ON CONFLICT(conversation) DO UPDATE SET revision=revision+1""",
+        (cid,),
+    )
+
+
+def bound_label(db, subject, pid):
+    if not pid:
+        return None
+    match = db.execute(
+        "SELECT label FROM conversation_memory_projects WHERE subject=? AND id=?", (subject, pid)
+    ).fetchone()
+    return match[0].removesuffix("项目").strip() if match else None
+
+
 def _revoke(db, subject, where, params):
     db.execute(
         f"""UPDATE conversation_memory_items SET state='revoked',value=NULL,checksum=NULL,
@@ -167,6 +212,7 @@ def erase(db, cid):
     previous = db.total_changes
     _revoke(db, subject, where, args)
     db.execute("DELETE FROM conversation_memory_links WHERE conversation=?", (cid,))
+    db.execute("DELETE FROM conversation_project_scopes WHERE conversation=?", (cid,))
     if db.total_changes != previous:
         state = settings(db, subject)
         if not state["blocked"]:
@@ -291,10 +337,14 @@ def projection(db, claim, cache, *, writing=None):
     """Writing assistants may use output preferences, never project facts or approval settings."""
     text = claim.message
     fields = set()
-    if not re.search("简短|详细|精简|简洁|缩短|详尽|短一点|不要展开|简要|篇幅|字数|[0-9一二三四五六七八九十百千]字", text):
+    if not re.search(
+        "简短|详细|精简|简洁|缩短|详尽|短一点|不要展开|简要|篇幅|字数|[0-9一二三四五六七八九十百千]字", text
+    ):
         fields.add("length")
     report = re.search("周报|周小结|周总结|汇报", text) or (writing and "周报" in writing.get("name", ""))
-    if report and not re.search("先写|分点|分条|按时间|按日期|按天|结论先行|保留原格式|[0-9一二三四五六七八九十]点", text):
+    if report and not re.search(
+        "先写|分点|分条|按时间|按日期|按天|结论先行|保留原格式|[0-9一二三四五六七八九十]点", text
+    ):
         fields.add("report")
     if not writing and re.search("项目|统计|口径|周期|例会|估算|交付|自然[周月]|周报|记忆|约定", text):
         fields.update(PROJECT)
@@ -306,17 +356,16 @@ def project_label(db, items):
     # These are already scoped to the current owner, attached project and audience.
     for item in items:
         if item["scope"] == "project":
-            match = db.execute(
-                "SELECT label FROM conversation_memory_projects WHERE subject=? AND id=?",
-                (item["subject"], item["target"]),
-            ).fetchone()
-            return match[0].removesuffix("项目").strip() if match else None
+            return bound_label(db, item["subject"], item["target"])
     return None
 
 
 def notes(items, *, writing=False):
-    lines = ["本人确认的格式偏好，仅在符合本轮要求和助手规则时使用，不改变原文事实或权限。"
-             if writing else "本人确认的偏好和项目背景，仅供参考。本轮明确要求优先，不可改变业务条件或授权。"]
+    lines = [
+        "本人确认的格式偏好，仅在符合本轮要求和助手规则时使用，不改变原文事实或权限。"
+        if writing
+        else "本人确认的偏好和项目背景，仅供参考。本轮明确要求优先，不可改变业务条件或授权。"
+    ]
     lines.extend(FIELDS[m["field"]][0] + " · " + FIELDS[m["field"]][1][m["value"]] for m in items)
     return "\n".join(lines)
 
@@ -463,12 +512,16 @@ def _setting_query(db, row, text):
     first = parts.pop(0)
     source = _SETTING_SOURCE.match(first)
     if source:
-        first = first[source.end():]
+        first = first[source.end() :]
     question = _SETTING_QUESTION.fullmatch(first)
     if not question:
         return None
-    if not (source or question["kind"] or question["scope"].endswith("的")
-            or question["verb"] in ("查看", "查询", "查一下")):
+    if not (
+        source
+        or question["kind"]
+        or question["scope"].endswith("的")
+        or question["verb"] in ("查看", "查询", "查一下")
+    ):
         return None
     if parts and _SETTING_FORMAT.fullmatch(parts[0]):
         parts.pop(0)
@@ -487,8 +540,9 @@ def _setting_query(db, row, text):
         record(db, row["id"], [item])
         usage["memoryFields"] = [label]
     if usage:
-        db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
-                   (json.dumps(usage), row["id"]))
+        db.execute(
+            "UPDATE conversation_turn_contexts SET usage=? WHERE turn=?", (json.dumps(usage), row["id"])
+        )
     if not item:
         return "未设置" if missing_only else label + " · 未设置或本轮不可用。"
     return label + " · " + values[item["value"]]
@@ -534,16 +588,23 @@ def command(db, claim):
     normalized = re.sub(r"[\s，,、。!！:：]+", "", match[1] if match else message)
     candidate = _parse(normalized) if len(normalized) <= 48 else None
     if not candidate:
-        return "未保存。仅支持有限的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。请在网页选择。"
+        return "未保存。仅支持指定的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。复杂背景可在当前会话说明或引用原稿。"
     field, value = candidate
     kind = "project" if field in PROJECT else "account"
     target = project(db, subject, row["conversation"]) if kind == "project" else ""
-    if kind == "project" and (not target or target != row["context"]["options"].get("project")):
+    if kind == "project" and (
+        not target
+        or any(
+            row["context"]["options"].get(k) != v
+            for k, v in capture_project(db, subject, row["conversation"]).items()
+        )
+    ):
         return "请先在网页「记忆与偏好」为本会话选择项目，再提出项目记忆。"
     old = db.execute(
         """SELECT id,state FROM conversation_memory_items WHERE subject=? AND field=? AND scope=?
-                  AND target=? AND state IN ('active','proposed') AND value=? AND expires>?""",
-        (subject, field, kind, target, value, time.time()),
+                  AND target=? AND state IN ('active','proposed') AND value=? AND expires>?
+                  AND audience IN ('both',?)""",
+        (subject, field, kind, target, value, time.time(), row["channel"]),
     ).fetchone()
     if old:
         return "已有同样的记忆或待确认建议。请在网页「记忆与偏好」核对。"
@@ -572,7 +633,16 @@ def describe(db, subject, cid):
     if suspended:
         status["suspended"] = suspended
     if status["blocked"]:
-        return {**status, "items": [], "projects": []}
+        blocked = [
+            {"id": item["id"], "label": FIELDS[item["field"]][0], "revision": item["revision"]}
+            for item in db.execute(
+                """SELECT id,field,revision FROM conversation_memory_items
+                   WHERE subject=? AND state!='revoked'""",
+                (subject,),
+            )
+            if item["field"] in FIELDS
+        ]
+        return {**status, "items": [], "projects": [], "blockedItems": blocked}
     projects = [
         dict(r)
         for r in db.execute(
@@ -592,6 +662,8 @@ def describe(db, subject, cid):
     ):
         field = item["field"]
         state = "expired" if item["expires"] <= time.time() else item["state"]
+        if state == "expired" and item["state"] == "proposed":
+            state = "expiredProposal"
         if not _origin(db, item, cache):
             items.append({"id": item["id"], "state": "unavailable"})
             continue
@@ -643,6 +715,7 @@ def _unlink(db, subject, cid):
             (cid,),
         )
         db.execute("DELETE FROM conversation_memory_links WHERE subject=? AND conversation=?", (subject, cid))
+        _changed_project(db, cid)
 
 
 def _change(db, subject, cid, status, action, data):
@@ -652,12 +725,16 @@ def _change(db, subject, cid, status, action, data):
 
     if action == "reset":
         require([])
+        for link in db.execute(
+            "SELECT conversation FROM conversation_memory_links WHERE subject=?", (subject,)
+        ):
+            _changed_project(db, link[0])
         _revoke(db, subject, "1", ())
         for table in ("conversation_memory_projects", "conversation_memory_links"):
             db.execute(f"DELETE FROM {table} WHERE subject=?", (subject,))
         status.update(reading=False, writing=False)
         return
-    if status["blocked"]:
+    if status["blocked"] and action != "delete":
         common.changed()
     if action == "settings":
         require(["reading", "writing"])
@@ -707,6 +784,11 @@ def _change(db, subject, cid, status, action, data):
         ):
             common.changed()
         if action == "deleteProject":
+            for link in db.execute(
+                "SELECT conversation FROM conversation_memory_links WHERE subject=? AND project=?",
+                (subject, uid),
+            ):
+                _changed_project(db, link[0])
             _revoke(db, subject, "scope='project' AND target=?", (uid,))
             db.execute("DELETE FROM conversation_memory_links WHERE subject=? AND project=?", (subject, uid))
             db.execute("DELETE FROM conversation_memory_projects WHERE subject=? AND id=?", (subject, uid))
@@ -715,6 +797,8 @@ def _change(db, subject, cid, status, action, data):
             common.changed()
         if pid != uid:
             _unlink(db, subject, cid)
+            if not pid:
+                _changed_project(db, cid)
             db.execute(
                 """INSERT INTO conversation_memory_links SELECT id,subject,?,epoch FROM conversations
               WHERE subject=? AND id=?""",
@@ -731,9 +815,9 @@ def _change(db, subject, cid, status, action, data):
             raise ValueError("请先选择会话和项目。")
         _put(db, subject, data["field"], data["value"], kind, target, data["audience"], data["days"])
         return
-    if action not in ("delete", "pause", "confirm", "edit"):
+    if action not in ("delete", "pause", "confirm", "edit", "repropose"):
         raise ValueError("未知操作。")
-    require(["id"] if action in ("delete", "pause") else ["id", "value", "audience", "days"])
+    require(["id"] if action in ("delete", "pause", "repropose") else ["id", "value", "audience", "days"])
     if not isinstance(data["id"], str):
         common.changed()
     item = db.execute(
@@ -754,6 +838,24 @@ def _change(db, subject, cid, status, action, data):
     else:
         if not _origin(db, item, {}):
             common.changed()
+        if action == "repropose":
+            if item["state"] != "proposed" or item["expires"] > time.time():
+                common.changed()
+            _revoke(db, subject, "id=?", (item["id"],))
+            _put(
+                db,
+                subject,
+                item["field"],
+                item["value"],
+                item["scope"],
+                item["target"],
+                "web",
+                7,
+                source=item["source"],
+                checksum=item["checksum"],
+                state="proposed",
+            )
+            return
         if action == "confirm":
             if (
                 item["state"] != "proposed"
@@ -786,7 +888,7 @@ def manage(db, subject, routes, body):
         or (
             cid
             and not common.available(db, cid, routes)
-            and body.get("operation") in ("createProject", "attach", "save", "confirm", "edit")
+            and body.get("operation") in ("createProject", "attach", "save", "confirm", "edit", "repropose")
         )
     ):
         common.changed()

@@ -53,9 +53,15 @@ MIN_CONFIDENCE = 0.95
 MAX_LINES = 250
 
 
-def excerpt(plain, request, score):
+def excerpt(plain, request, score, review=False):
     label = request["label"] or request["field"]
     mode = "numbers" if request["numbers"] else "field" if label else "literal"
+    # A risky region elsewhere on the page can hide a second matching field.
+    evidence = {"selection": mode, "lines": [], "result": "review"}
+    if score is not None and (
+        review or score < MIN_CONFIDENCE or _CONFUSABLE.search(unicodedata.normalize("NFKC", plain))
+    ):
+        return "识别置信度不足、图像不清或字符容易混淆。请查看原页人工核对，未猜测或补写。", evidence
     rows = []
     for number, line in enumerate(plain.split("\n"), 1):
         if not line.strip() or (mode == "numbers" and not re.search(r"\d", line)):
@@ -64,13 +70,6 @@ def excerpt(plain, request, score):
             continue
         rows.append((number, line))
 
-    # Even a numeric search with zero hits is inconclusive on a blurry scan.
-    evidence = {"selection": mode, "lines": [], "result": "review"}
-    if score is not None and (
-        score < MIN_CONFIDENCE
-        or any(_CONFUSABLE.search(unicodedata.normalize("NFKC", line)) for _, line in rows)
-    ):
-        return "识别置信度不足或字母和数字容易混淆。请查看原页核对，未猜测或补写。", evidence
     if not rows:
         what = "含阿拉伯数字的行" if mode == "numbers" else "包含该字段名的行"
         evidence["result"] = "missing"
@@ -82,4 +81,5 @@ def excerpt(plain, request, score):
     kind = {"numbers": "含阿拉伯数字的行", "field": "包含字段名的行", "literal": "逐行文字"}[mode]
     source = "识别结果" if score is not None else "文字层"
     lines = "\n".join(f"第 {number} 行　{line}" for number, line in rows)
-    return f"{kind} · 行号按{source}顺序排列，仅供对照原页\n\n{lines}", evidence
+    note = "。同名字段出现多次，请逐行人工核对" if label and len(rows) > 1 else ""
+    return f"{kind} · 行号按{source}顺序排列，仅供对照原页{note}\n\n{lines}", evidence

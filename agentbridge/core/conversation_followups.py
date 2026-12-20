@@ -27,6 +27,7 @@ class Followup:
     reminder: str | None = None
     personal: bool = False
     keep_time: bool = False
+    named_hours: bool = False
 
 
 class Clarify(ValueError):
@@ -124,6 +125,8 @@ def _approval(text):
         code = choice[1].upper()
         text = text[: choice.start()] + "原任务" + text[choice.end() :]
     text = text.replace(" ", "")
+    if re.fullmatch(_HEAD + r"(?:拟|拟写|起草)(?:一?[个份条段版])?意见", text):
+        return Followup("拟写", code, "oa", style="standard")
     if _CURRENT.fullmatch(text):
         return Followup("材料", code, "oa", contextual=not code)
     if match := _MATERIAL.fullmatch(text):
@@ -238,7 +241,10 @@ def parse(message):
         return None
     text = re.sub(" +", "", text)
     if match := _EDIT.fullmatch(text):
-        return Followup("修改", match["code"], "log", _duration(match["hours"], match["half"]))
+        return Followup(
+            "修改", match["code"], "log", _duration(match["hours"], match["half"]),
+            named_hours=bool(re.match(_HEAD + r"(?:把|将)?(?:工作)?日志", text)),
+        )
     if match := _COMMAND.fullmatch(text):
         obj = match["object"]
         family = "log" if "日志" in obj or obj == "填报" else "oa" if "办理" in obj or "待办" in obj else None
@@ -332,7 +338,22 @@ def focus(db, row, ref):
     return ref
 
 
-def choose(db, service, row, action, *, family=None, code=None, day=None):
+def _unique_log(db, row, task):
+    """A named hours edit may cross ordinary chat, never a choice or a competing card."""
+    ctx = row["context"]
+    if task["kind"] != "fill" or ctx["selection"] or ctx["options"].get("priorPick"):
+        return False
+    scope = row["subject"], row["conversation"], row["epoch"], task["task_id"]
+    return not db.execute(
+        """SELECT 1 FROM conversation_business_tasks
+             WHERE subject=? AND conversation=? AND epoch=? AND task_id<>? AND kind IN ('fill','preview')
+           UNION ALL SELECT 1 FROM conversation_task_focus
+             WHERE subject=? AND conversation=? AND epoch=? AND (task_id IS NOT ? OR state NOT IN ('bound','intent'))
+           LIMIT 1""", scope * 2,
+    ).fetchone()
+
+
+def choose(db, service, row, action, *, family=None, code=None, day=None, named_hours=False):
     from . import conversation_lifecycle as cards
     from .conversation_tasks import _JOIN, _check
 
@@ -376,41 +397,33 @@ def choose(db, service, row, action, *, family=None, code=None, day=None):
         import json
 
         params.append(json.dumps(list(ctx["seen"])))
+    # Resolve identity independently of the requested action. A second
+    # restorable card is still a distinct candidate for "continue" or "cancel".
     rows = db.execute(query + " ORDER BY t.rowid DESC", params)
     matches = []
     for task in rows:
-        if not (code or day):
-            state = cards.describe(db, task)
-            if action == "查看" and state.get("canRestore"):
-                eligible = True
-            elif action == "恢复":
-                eligible = state.get("canRestore")
-            elif action == "取消":
-                eligible = state.get("canCancel")
-            elif action == "修改":
-                eligible = state.get("canModify")
-            else:
-                eligible = state.get("status", task["status"]) in ACTIVE_TASK_STATUSES | {"outcome_unknown"}
-            if not eligible:
+        if not (code or day) and task["status"] not in ACTIVE_TASK_STATUSES | {"outcome_unknown"}:
+            if not cards.describe(db, task).get("canRestore"):
                 continue
         _check(db, service, task)
         matches.append(task)
         if len(matches) == 6:
             break
     if len(matches) == 1:
-        if not (code or day) and action in ("修改", "恢复", "取消"):
+        task = matches[0]
+        if not (code or day):
             previous = last_reference(db, row)
-            if (
-                previous
-                and previous["task_id"] != matches[0]["task_id"]
-                and (
-                    not family
-                    or previous["kind"] in (("fill", "preview") if family == "log" else ("single", "batch"))
-                )
-            ):
-                raise Clarify("上一项任务不符合操作条件，未改动其他任务。请核对原任务编号后重试。")
-        conversation_context.selected_task(db, row, matches[0], action)
-        return matches[0]
+            if (previous and previous["task_id"] != task["task_id"]
+                    or ctx and not previous and action != "查看"
+                    and not (named_hours and _unique_log(db, row, task))):
+                raise Clarify("未核实原事项，未改动其他任务。请重新选择原任务。", menu=family or "task")
+            state = cards.describe(db, task)
+            allowed = {"修改": "canModify", "恢复": "canRestore", "取消": "canCancel"}.get(action)
+            if (allowed and not state.get(allowed)
+                    or not allowed and action != "查看" and state["status"] == "expired"):
+                raise Clarify("所选核对卡已过期或不符合操作条件。请重新选择或使用原编号核对。")
+        conversation_context.selected_task(db, row, task, action)
+        return task
     if not matches:
         raise Clarify(
             "未找到唯一可用的原任务。请核对本会话中的任务编号。过期卡可发送「恢复原任务」和八位编号。"

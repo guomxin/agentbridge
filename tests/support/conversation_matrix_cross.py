@@ -79,15 +79,13 @@ def run_opinions(suite, labels):
             print("Original card edited with sibling unchanged", source, target)
         if source.endswith("-telegram"):
             _choose_private(suite, labels, source, a, b, previous, other)
-        result = suite.check_turn(source, "取消原任务 " + a["code"], "single", original=a)
+        result = suite.cancel_card(source, a)
         assert result["status"] == "canceled"
         for target in labels:
             result = suite.check_turn(target, "恢复原任务 " + a["code"], "single", original=a)
             assert result["status"] == "canceled" and not result["canRestore"]
             print("Canceled task did not resume", source, target)
-        assert (
-            suite.check_turn(source, "取消原任务 " + b["code"], "single", original=b)["status"] == "canceled"
-        )
+        assert suite.cancel_card(source, b)["status"] == "canceled"
         for key in keys:
             del suite.oa.data["affairs"][key]
         suite.oa.persist()
@@ -96,4 +94,41 @@ def run_opinions(suite, labels):
     with suite.service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
         assert not db.execute("SELECT 1 FROM business_draft_decisions").fetchone()
+    return pairs
+
+
+def run_logs(suite, labels):
+    """New log on each origin, committed only to a synthetic draft. Never authorize."""
+    pairs = []
+    before = suite.effects()
+    for i, source in enumerate(labels):
+        suite.create(f"工时范围{i}")
+        day = f"2026-08-{10+i}"
+        task = suite.check_turn(source, f"把我在 {day} 的 OA 已办和已发填成 1 小时工作日志，先给我填写卡核对，不提交。", "fill")
+        assert sorted(suite.oa.history[-2:]) == [("getDoneList", day), ("getSentList", day)]
+        with suite.draft(task) as (_, _, state):
+            assert state["values"]["log_date"] == day and float(state["values"]["hours"]) == 1
+            assert all(t in state["values"]["content"] for t in ("合成联调验收","合成回归安排"))
+        for j, target in enumerate(labels):
+            selected = suite.check_turn(target, "查看原任务 "+task["code"], "fill", original=task)
+            assert selected["canModify"]
+            edited = suite.check_turn(target, f"工时改为{j+2}小时", "fill", original=task)
+            assert edited["cardRevision"] != selected["cardRevision"]
+            with suite.draft(edited) as (_, _, updated):
+                values=updated["values"]
+                assert values["log_date"] == day and float(values["hours"]) == j+2
+                assert values["content"]==state["values"]["content"]
+            assert not suite.resumptions(task) and suite.effects() == before
+            print("Retained log day and material",source,target)
+        assert suite.cancel_card(source,task)["status"]=="canceled"
+        for target in labels:
+            prior=suite.task_ids()
+            _, reply=dispatch(suite.user,suite.bots,target,"把日志 "+task["code"]+" 改为三小时")
+            assert reply and "已修改" not in reply
+            assert suite.task_ids()==prior and suite.effects()==before
+            current=suite.check_turn(target,"查看原任务 "+task["code"],"fill",original=task)
+            assert current["status"]=="canceled" and not current["canModify"]
+            pairs.append((source,target))
+            print("Inactive log change refused",source,target)
+    assert len(set(pairs))==36
     return pairs

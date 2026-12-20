@@ -305,24 +305,32 @@ def test_open_is_single_use_and_requires_actual_skill_digest(chat, projection):
 
 
 def test_revocation_hides_transitive_paraphrases_but_not_unrelated_history(chat, projection):
-    _answer(chat, 1, *_project(chat, 1), "public")
+    from tests.test_conversation_documents import send
+
+    send(chat, 10, "text1", "public")
     projection["selection"] = dict(
         skill={"id": "review"}, proof={"binding_id": "receipt"}, instructions="material", clearHistory=True
     )
-    result, pin = _project(chat, 2)
+    result = send(chat, 20, "查记录", "restricted")
     assert not result["history"]
-    _answer(chat, 2, result, pin, "restricted")
     projection["selection"] = {}
-    result, pin = _project(chat, 3, "nanobot")
-    assert result["history"][-1]["answer"] == "restricted" and "material" not in str(result)
-    _answer(chat, 3, result, pin, "derived", host="nanobot")
-    result, pin = _project(chat, 4)
-    assert len(result["history"]) == 3
-    projection["granted"] = False
-    assert not chat.call("check", 4, attempt=1, **pin).get("allowed")
-    assert not chat.call("deliver", 3, host="nanobot", answerHash=sha256(b"derived").hexdigest()).get("allowed")
-    result, _ = _project(chat, 5)
+    result = send(chat, 30, "解释这一条", "derived", reply=21)
+    assert result["history"] == [{"prompt": "查记录", "answer": "restricted"}]
+    assert "material" not in str(result)
+    result = send(chat, 40, "复述这一条", "second", reply=31)
+    assert result["history"] == [{"prompt": "解释这一条", "answer": "derived"}]
+    result = send(chat, 50, "另一个问题", "ordinary", host="nanobot")
     assert result["history"] == [{"prompt": "text1", "answer": "public"}]
+    assert chat.call("receive", 60, replyTo=41)["mode"] == "shared"
+    result = chat.call("open", 60, skillProtocol=1)
+    pin = {k: result[k] for k in ("turnId", "snapshotId")}
+    assert result["history"][-1]["answer"] == "second"
+    projection["granted"] = False
+    assert not chat.call("check", 60, attempt=1, **pin).get("allowed")
+    for n, answer in [(20, b"restricted"), (30, b"derived"), (40, b"second")]:
+        assert not chat.call("deliver", n, answerHash=sha256(answer).hexdigest()).get("allowed")
+    result, _ = _project(chat, 70)
+    assert [r["answer"] for r in result["history"]] == ["public", "ordinary"]
     chat.management("clear")
     with chat.store._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_decisions").fetchone()

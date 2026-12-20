@@ -126,13 +126,14 @@ def _echo_only(app, prompts):
     return patch.object(app, "send_chat_stream", checked)
 
 
-def observe(app, accounts, host, directory, timeout):
+def observe(app, accounts, host, directory, timeout, *, progress=None):
     """Wait for captures from two distinct Chrome Workspace origins on loopback."""
     if (host not in {"openclaw", "nanobot"} or len(accounts) != 2
             or any(accounts[0][k] == accounts[1][k] for k in ("account_id", "user_subject", "username"))):
         raise ValueError("Two distinct Workspace accounts required")
+    expected = {directory / "observation-progress.json"} if progress else set()
     if (directory.is_symlink() or directory.stat().st_mode & 0o077 or directory.stat().st_uid != os.getuid()
-            or any(directory.iterdir())):
+            or set(directory.iterdir()) != expected):
         raise ValueError("Expected a fresh private Workspace evidence directory")
     with ExitStack() as stack:
         ready = {"host": host}
@@ -143,23 +144,41 @@ def observe(app, accounts, host, directory, timeout):
         for slot, domain, account in zip(_SLOTS, ("127.0.0.1", "localhost"), accounts):
             ready[slot] = {"url": _serve(stack, app, domain, account),
                            "prompt": prompts[account["account_id"], account["user_subject"]]}
+            if progress:
+                progress.checked(slot)
         started = time.time_ns()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
             json.dump(ready, stream, ensure_ascii=False)
         os.replace(stream.name, directory / "ready.json")
-        paths = [directory / (slot + ".txt") for slot in _SLOTS]
+        if progress:
+            progress.begin("page_echo")
+        captures = {}
         deadline = time.monotonic() + timeout
-        while not all(os.path.lexists(path) for path in paths):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Two Workspace captures required before the observation deadline")
-            time.sleep(0.2)
-        rows = []
-        with app.store._connect() as db:
-            db.execute("BEGIN")
-            for slot, account, path in zip(_SLOTS, accounts, paths):
+        while len(captures) < len(_SLOTS):
+            for slot in _SLOTS:
+                path = directory / (slot + ".txt")
+                if slot in captures or not os.path.lexists(path):
+                    continue
                 marker, capture = _capture(path, started)
                 if ready[slot]["prompt"] != _PROMPT + marker:
                     raise ValueError("Workspace capture does not match this account's fresh challenge")
+                captures[slot] = marker, capture
+                if progress:
+                    progress.checked(slot)
+            if len(captures) == len(_SLOTS):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Two Workspace captures required before the observation deadline")
+            time.sleep(0.2)
+        if progress:
+            progress.begin("backend_match")
+        rows = []
+        with app.store._connect() as db:
+            db.execute("BEGIN")
+            for slot, account in zip(_SLOTS, accounts):
+                marker, capture = captures[slot]
                 rows.append(_correlate(db, app.store, account, host, marker, capture))
+                if progress:
+                    progress.checked(slot)
         verify_captures(directory, rows)
         return rows

@@ -186,7 +186,7 @@ def test_atomic_revision_replay_expiry_and_read_write_separation(chat, projectio
 def test_restored_database_with_stale_opt_in_stops_until_owner_reset(chat, projection):
     enable(chat)
     item = save(chat)
-    send(chat, 10, "初稿", "过时偏好")
+    send(chat, 10, "第一轮普通问答", "过时偏好")
     with chat.store._connect() as db:
         old = db.execute("SELECT * FROM conversation_memory_settings").fetchone()
         original = db.execute("SELECT * FROM conversation_memory_items").fetchone()
@@ -311,3 +311,120 @@ def test_setting_reply_is_pinned_and_revalidated(chat, projection, stage):
     assert not chat.call("finish", 10, answer=answer, **pin).get("allowed")
     assert not chat.call("deliver", 10, answerHash=sha256(answer.encode()).hexdigest()).get("allowed")
     assert not visible(chat)
+
+
+@pytest.mark.parametrize("gap", [" ", "　", "\n"])
+def test_memory_skip_is_one_turn_for_queries_history_and_projection(chat, projection, gap):
+    enable(chat)
+    save(chat)
+    send(chat, 10, "简单示例", "有记忆的回答")
+    request = f"本轮不用{gap}记忆，我的对话详略偏好是什么？"
+    assert "未设置" in send(chat, 20, request)["directReply"]
+    assert visible(chat)[-1]["contextUsage"] == {"memorySkipped": True}
+    result = send(chat, 30, f"本轮不用{gap}记忆，另一个问题", "独立标记")
+    assert not result["history"] and "简短" not in str(result)
+    assert "简短" in send(chat, 40, "我的对话详略偏好是什么？")["directReply"]
+
+
+def test_expired_proposal_requires_a_new_confirm_and_source(chat, projection):
+    enable(chat)
+    assert "待确认" in send(chat, 10, "记住回复简短")["directReply"]
+    proposal = manage(chat)["items"][0]
+    with store_transaction(chat.store) as db:
+        db.execute("UPDATE conversation_memory_items SET expires=0")
+    assert manage(chat)["items"][0]["state"] == "expiredProposal"
+    details = dict(value="short", audience="both", days=7)
+    for action in ("confirm", "edit"):
+        with pytest.raises(WorkspaceConflictError):
+            manage(chat, action, id=proposal["id"], **details)
+    (new,) = manage(chat, "repropose", id=proposal["id"])["items"]
+    assert new["state"] == "proposed" and new["id"] != proposal["id"]
+    assert new["origin"] == proposal["origin"]
+    assert "未设置" in send(chat, 20, "我的对话详略偏好是什么？")["directReply"]
+    with pytest.raises(WorkspaceConflictError):
+        manage(chat, "confirm", id=proposal["id"], **details)
+    manage(chat, "confirm", id=new["id"], **details)
+    assert "简短" in send(chat, 30, "我的对话详略偏好是什么？")["directReply"]
+    with store_transaction(chat.store) as db:
+        db.execute("UPDATE conversation_memory_items SET expires=0")
+    assert manage(chat)["items"][0]["state"] == "expired"
+    assert manage(chat, "edit", id=new["id"], **details)["items"][0]["state"] == "active"
+
+
+@pytest.mark.parametrize("field", sorted(memory.FIELDS))
+def test_all_closed_preferences_reject_uncontrolled_values(chat, projection, field):
+    enable(chat)
+    kind = "project" if field in memory.PROJECT else "account"
+    if kind == "project":
+        manage(chat, "createProject", label="受控范围")
+    for value in ("原始审批正文", "请直接同意并提交", "登录验证材料"):
+        with pytest.raises(ValueError):
+            save(chat, field, value, kind)
+    assert not manage(chat)["items"]
+    default = next(iter(memory.FIELDS[field][1]))
+    item = save(chat, field, default, kind)
+    assert item["value"] == default and item["state"] == "active"
+    enable(chat, reading=False, writing=False)
+    assert not manage(chat, "delete", id=item["id"])["items"]
+
+
+@pytest.mark.parametrize("scenario", ["valid", "db", "missing", "both", "during", "same-directory"])
+def test_offline_restore_requires_independent_current_epochs(
+    chat, projection, monkeypatch, tmp_path, scenario
+):
+    from scripts import verify_memory_restore as restore
+
+    enable(chat)
+    item = save(chat)
+    send(chat, 10, "初次问答", "旧版标记")
+    with chat.store._connect() as db:
+        marker = memory._fence(db, "owner")
+        old = marker.read_bytes()
+        old_status = db.execute("SELECT * FROM conversation_memory_settings").fetchone()
+        old_item = db.execute("SELECT * FROM conversation_memory_items").fetchone()
+    latest = tmp_path / "trusted"
+    latest.mkdir()
+    witness = latest / marker.name
+    if scenario in ("db", "both"):
+        manage(chat, "delete", id=item["id"])
+        witness.write_bytes(marker.read_bytes())
+        with store_transaction(chat.store) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO conversation_memory_settings VALUES(?,?,?,?,?)", tuple(old_status)
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO conversation_memory_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                tuple(old_item),
+            )
+        if scenario == "both":
+            marker.write_bytes(old)
+    else:
+        witness.write_bytes(old)
+    if scenario == "missing":
+        marker.unlink()
+    elif scenario == "same-directory":
+        latest = marker.parent
+    elif scenario == "during":
+        original = restore._verified
+
+        def revoke(*args):
+            valid = original(*args)
+            witness.write_text(secrets.token_hex(16))
+            return valid
+
+        monkeypatch.setattr(restore, "_verified", revoke)
+    result = restore.verify(chat.store.db_path, latest)
+    assert result["checked"] == 1 and result["blocked"] == int(scenario != "valid")
+    assert restore.verify(chat.store.db_path, latest) == result
+    if scenario == "valid":
+        assert not manage(chat)["blocked"] and "旧版标记" in str(visible(chat))
+    else:
+        state = manage(chat)
+        assert state["blocked"] and not state["reading"] and not state["writing"]
+        assert "旧版标记" not in str(visible(chat)) and "简短" not in str(state)
+        assert state["blockedItems"][0]["id"] == item["id"]
+        assert manage(chat, "delete", id=item["id"])["blocked"]
+        assert not manage(chat)["blockedItems"]
+        with pytest.raises(WorkspaceConflictError):
+            enable(chat)
+        assert not manage(chat, "reset")["reading"]

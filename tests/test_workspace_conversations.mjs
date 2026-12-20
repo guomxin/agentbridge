@@ -646,7 +646,7 @@ test("OpenClaw messages preserve the native host and distinguish Web from Telegr
   assert.doesNotMatch(chat,/NanoBot/);
 });
 
-test("cancel confirms only the current unsubmitted card, restore is scoped to expired tasks", async () => {
+test("cancel asks Central for a challenge only on the current card, restore is scoped to expired tasks", async () => {
   const card = {taskId:"original",code:"CAFE1234",kind:"fill",status:"waiting_user",canCancel:true};
   const data = patch => ({...active,messages:[{...active.messages[1],task:{...card,...patch}}]});
   const f = await fixture(data({cardRevision:"initial"}));
@@ -654,9 +654,6 @@ test("cancel confirms only the current unsubmitted card, restore is scoped to ex
   const buttons = () => descendants(f.$("#chat-messages")).filter(n => n.tag === "button");
   assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务","继续原任务","取消原任务"]);
   const cancel = buttons()[2];
-  f.approvals.push(false,true);
-  await cancel.events.click();
-  assert.deepEqual(f.sends,[]);
   f.data = data({cardRevision:"new"});
   await f.ui.refresh();
   await cancel.events.click();
@@ -666,6 +663,9 @@ test("cancel confirms only the current unsubmitted card, restore is scoped to ex
   f.data = data({status:"expired",canRestore:true,canCancel:false,cardRevision:"new"});
   await f.ui.refresh();
   assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务","恢复原任务"]);
+  f.approvals.push(false,true);
+  await buttons()[1].events.click();
+  assert.equal(f.sends.length,1);
   await buttons()[1].events.click();
   assert.deepEqual(f.sends.at(-1),["恢复原任务 CAFE1234"]);
   f.data = data({status:"canceled",canRestore:false,canCancel:false});
@@ -689,7 +689,8 @@ test("a tab freezes its signed view on input, keeps drafts separate per task and
   assert.match(f.$("#composer-context").textContent,/A1234567/);
   const switchTo = i => descendants(f.$("#chat-messages")).filter(el => el.tag === "button" && el.textContent === "切回此事项")[i].events.click();
   switchTo(0);
-  assert.equal(f.input.value, "");
+  assert.equal(f.input.value, "稍后再说");
+  assert.equal(f.ui.turn.selection().focus, 1);
   f.input.value = "任务 A 的草稿";
   f.input.events.input();
   switchTo(1);
@@ -755,7 +756,7 @@ test("local number checks select one page and never request model consent", asyn
 });
 
 test("file answers recheck their original page with no upload card in view", async () => {
-  for (const detail of [{method:"ocr"},{format:"image",model:"test/fixture"}]) {
+  for (const detail of [{method:"ocr",coverage:"ocr-regions"},{format:"image",model:"test/fixture",coverage:"rendered-page"}]) {
     const media={id:"original",number:4,page:2,expires:Date.now()/1000+120,...detail};
     const context={seen:[[9,9]],viewId:"visible"};
     const message={...active.messages[1],seq:18,contextUsage:{media}};
@@ -768,6 +769,7 @@ test("file answers recheck their original page with no upload card in view", asy
     assert.equal(find(n=>n.tag==="select"),undefined);
     assert.equal(find(n=>n.textContent==="移除"),undefined);
     assert.match(chat.textContent,/第 4 个文件 · 第 2 页/);
+    assert.match(chat.textContent, detail.model ? /整页静态渲染图/ : /仅本地识别区域/);
     f.data={page:2,mime:"image/jpeg",content:"JPEG"};
     await press("回查原页");
     assert.deepEqual(f.posts.at(-1),{action:"mediaPreview",id:"original",conversationId:"a",expectedRevision:7,page:2});
@@ -792,7 +794,8 @@ test("file answers recheck their original page with no upload card in view", asy
 });
 
 test("shared files authorize one numbered page, preserve drafts and discard stale previews", async () => {
-  const file = {number:2,id:"second",pages:3,bytes:1234,name:"notes.pdf",expires:Math.floor(Date.now()/1000)+120};
+  const file = {number:2,id:"second",pages:3,bytes:1234,name:"notes.pdf",expires:Math.floor(Date.now()/1000)+120,
+    album:"abcde",order:13,part:1,receivedPosition:2,albumReceived:2};
   const message = {...active.messages[0],sharedFiles:[file]};
   const context = {seen:[[1,1]],viewId:"visible"};
   const f = await fixture({...active, context, messages:[message,active.messages[1]]});
@@ -803,6 +806,7 @@ test("shared files authorize one numbered page, preserve drafts and discard stal
   const click = text => find("button",text).events.click();
   const page = find("select");
   assert.equal(page.attributes["aria-label"],"第 2 个文件的页码");
+  assert.match(chat.textContent,/原消息 13 的第 1 件 · 按已收原序第 2 件（已收 2 件，总数未知）/);
   assert.equal(page.children.length,3);
   page.value="3";
   const before=f.posts.length;
@@ -860,6 +864,68 @@ function typeDraft(f,text) {
   f.input.value=text;
   f.input.events.input();
 }
+
+test("only server-issued cancellation can be confirmed, declined or abandoned", async () => {
+  for (const accept of [true,false]) {
+    const data=signedTasks();
+    data.messages[0].task.canCancel=true;
+    data.messages[0].cancelConfirmation={proof:"opaque",version:"v-test",expires:Date.now()/1000+60};
+    const f=await fixture(data);
+    f.ui.render();
+    typeDraft(f,"留在 B 的文字");
+    const button=taskButton(f,accept?"确认取消原任务":"保留原任务");
+    const submitted=()=>f.posts.filter(p=>p.action==="taskCancel");
+    if (accept) {
+      f.approvals.push(false,true);
+      await button.events.click();
+      assert.deepEqual(submitted(),[]);
+    }
+    await button.events.click();
+    await button.events.click();
+    assert.deepEqual(submitted(),[{action:"taskCancel",conversationId:"a",expectedRevision:7,
+      ticket:1,proof:"opaque",confirm:accept}]);
+    assert.equal(f.input.value,"留在 B 的文字");
+    assert.deepEqual(f.sends,[]);
+  }
+});
+
+test("typing on B parks the draft on B and cannot quote A or clear a stale version", async () => {
+  for (const explicit of [false,true]) for (const stale of [false,true]) {
+    const f=await fixture(signedTasks());
+    f.ui.render();
+    if (explicit) taskButton(f,"切回此事项",1).events.click();
+    typeDraft(f,"请修改 B");
+    f.$("#skip-memory").checked=true;
+    if (stale) {
+      f.data=signedTasks(8);
+      f.data.context.seen[1][1]="b2";
+      await f.ui.savePreference(null);
+    }
+    const previous=f.ui.turn.selection();
+    taskButton(f,"引用这条",0).events.click();
+    assert.match(f.warnings.at(-1),/当前事项不同/);
+    assert.deepEqual(f.ui.turn.selection(),previous);
+    assert.equal(f.$("#chat-form .send-button").disabled,stale);
+    assert.equal(f.input.value,"请修改 B");
+    taskButton(f,"切回此事项",0).events.click();
+    assert.equal(f.input.value,"");
+    assert.equal(f.$("#skip-memory").checked,false);
+    typeDraft(f,"A 自己的文字");
+    taskButton(f,"切回此事项",1).events.click();
+    assert.equal(f.input.value,"请修改 B");
+    if(stale) {
+      assert.equal(f.ui.turn.selection(),null);
+      taskButton(f,"切回此事项",1).events.click();
+    }
+    assert.deepEqual(f.ui.turn.selection(),{...f.data.context,focus:2,skipMemory:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    const intents=f.posts.filter(p=>p.action==="taskFocus");
+    assert.equal(new Set(intents.map(i=>i.page)).size,1);
+    assert.ok(intents.length>=2);
+    assert.ok(!JSON.stringify(intents).includes("请修改 B"));
+    assert.deepEqual(f.sends,[]);
+  }
+});
 
 test("setting changes keep the selected approval, parked drafts, explicit quote and skip bound to the new signed view", async () => {
   const f=await fixture(signedTasks());
@@ -1008,4 +1074,25 @@ test("explicit skill quote offers a lookup of the referenced source without rese
   await taskButton(f,"已引用第 2 条回复").events.click();
   assert.deepEqual(f.posts.at(-1),{action:"history",conversationId:"a",expectedRevision:7,before:2});
   assert.deepEqual(f.sends,[]);
+});
+
+test("only the matching Central receipt can move a focused tab to the requested original row", async () => {
+  const f = await fixture(signedTasks());
+  f.ui.render();
+  taskButton(f, "切回此事项", 1).events.click();
+  await f.ui.turn.sent("attempt-1");
+  const state = signedTasks();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode('["attempt-1"]'));
+  const wanted = Buffer.from(digest).toString("hex");
+  function receipt(taskSwitch) {
+    return {...state, context:{viewId:"changed",seen:[...state.context.seen,[3,"a3"]]},
+      messages:[...state.messages,{...state.messages[0],seq:6,contextUsage:{taskSwitch}}]};
+  }
+  f.data = receipt("a different request");
+  await f.ui.refresh();
+  assert.equal(f.ui.turn.selection().focus, 2);
+  f.data = receipt(wanted);
+  await f.ui.refresh();
+  assert.equal(f.ui.turn.selection().focus, 3);
+  assert.equal(f.input.value,"");
 });

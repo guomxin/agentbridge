@@ -73,7 +73,8 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     }
     if (used) {
       const note=document.createElement("small");
-      note.textContent=label+" · 第 "+file.page+" 页"+(file.model ? " · 模型概括可能省略数字" : "");
+      const scope={"text-layer":"仅 PDF 文字层，未核对插图","ocr-regions":"仅本地识别区域","rendered-page":"整页静态渲染图"}[file.coverage];
+      note.textContent=label+" · 第 "+file.page+" 页"+(scope ? " · "+scope : "")+(file.model ? " · 模型概括可能省略数字" : "");
       actions.append(note,button("回查原页",()=>manage("mediaPreview")));
       if (file.model) actions.append(button("核对数字",()=>command("numbers")),button("核对原文",()=>command("literal")));
       box.append(actions,preview);
@@ -85,7 +86,10 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     const meta = document.createElement("span");
     const expiry = new Date(file.expires*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
     meta.textContent = file.pages + " 页 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
-    if (file.album) meta.textContent += " · 相册 " + file.album.slice(0,4) + " · 原消息 " + file.order + " · 第 " + file.part + " 项";
+    if (file.album) {
+      meta.textContent += " · 相册 " + file.album.slice(0,4) + " · 原消息 " + file.order + " 的第 " + file.part + " 件";
+      if (file.albumReceived) meta.textContent += " · 按已收原序第 " + file.receivedPosition + " 件（已收 " + file.albumReceived + " 件，总数未知）";
+    }
     page.setAttribute("aria-label",label+"的页码");
     for (let i=1; i<=file.pages; i++) {
       const option = document.createElement("option");

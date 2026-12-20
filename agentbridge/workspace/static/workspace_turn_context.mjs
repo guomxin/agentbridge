@@ -6,6 +6,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const skip = $("#skip-memory");
   const history = $("#conversation-history");
   const page = $("#history-page");
+  const tab = globalThis.crypto.randomUUID();
+  let intents = Promise.resolve(), switching;
   let focus, quote, pinned, owner, receipt, detached = false;
 
   const latest = () => state.conversation;
@@ -61,13 +63,14 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     skip.checked=false;
     state.turnNeedsReview = state.hasTurnDraft = false;
     detached = false;
-    focus = quote = pinned = owner = null;
+    focus = quote = pinned = owner = switching = null;
   }
   function hasDraft() {
     return Boolean(input.value || drafts.size || quote || skip.checked);
   }
   function pin(context = snapshot(), historyPage = false) {
-    pinned = context && {context, historyPage, revision:latest().revision, taskId:(quote || current())?.task?.taskId};
+    const row = quote || current();
+    pinned = context && {context, historyPage, revision:latest().revision, taskId:isTask(row) ? row.task.taskId : null};
   }
   function verified(view) {
     if (!pinned) return !focus || Boolean(current());
@@ -119,12 +122,25 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     el.addEventListener("click", click);
     return el;
   }
+  // Intent can cause a cross-tab conflict. It never acknowledges a delivery.
+  function intent(next, releaseOnly = false) {
+    const scope = getScope();
+    const context = {...latest().context, ...(next ? {focus:ticket(next)} : {detached:true})};
+    const body = {action:"taskFocus", page:tab, expectedRevision:latest().revision, context, releaseOnly};
+    intents = intents.then(async () => {
+      if (scope.current()) await api("/api/conversations", {scope, method:"POST", csrf:true, timeoutMs:10000, body});
+    }).catch(() => {
+      if (scope.current()) toast("未能同步当前事项。跨端操作请明确选择原任务。", true);
+    });
+  }
   function change(next, exit = false) {
     if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
     if (state.composerSkillChoice || state.composerAttachments.length) {
       return toast("请先移除本轮助手或附件，再切换事项。", true);
     }
-    const from = scopeKey();
+    switching = null;
+    intent(next, !next && !exit);
+    const from = pinned?.taskId || scopeKey();
     const reselected = state.turnNeedsReview && next && !quote && next.task.taskId === pinned?.taskId;
     const implicit = reselected && !focus && !drafts.has(next.task.taskId);
     if (!implicit && (input.value || quote || skip.checked)) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked});
@@ -137,19 +153,25 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       input.focus?.();
       return;
     }
-    const saved = drafts.get(scopeKey());
-    drafts.delete(scopeKey());
+    const key = !next && !exit && !drafts.has("conversation") && current() ? current().task.taskId : scopeKey();
+    const saved = drafts.get(key);
+    drafts.delete(key);
     input.value = saved?.value || "";
     pinned = saved?.pinned;
     quote = saved?.quote;
     skip.checked=Boolean(saved?.skip);
     if (next && !quote && (!saved || reselected)) pin();
+    else if (next && !quote && pinned?.taskId === next.task.taskId && !pinned.context.focus) {
+      // Promote the original signed anchor, never a newer revision seen on return.
+      pinned.context = {...pinned.context,focus:pinned.context.seen.at(-1)[0]};
+    }
     render();
     input.focus?.();
   }
   function reply(message, source) {
     if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
-    if (focus && message.task?.taskId !== focus.task.taskId) {
+    const ownerTask = focus?.task?.taskId || pinned?.taskId;
+    if (ownerTask && message.task?.taskId !== ownerTask) {
       return toast("这条消息与当前事项不同，请先退出当前事项或切回对应任务。", true);
     }
     quote = message;
@@ -163,6 +185,10 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const conversation = latest();
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     adopt(conversation);
+    if (switching && !pinned && !input.value && !state.activeStreams.size) {
+      const target = conversation.messages.find(m => m.contextUsage?.taskSwitch === switching);
+      if (isTask(target)) return change(target);
+    }
     $("#memory-skip").hidden=!conversation.memoryReading && !skip.checked;
     const view = conversation.context;
     state.turnNeedsReview = !verified(view);
@@ -176,7 +202,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (state.turnNeedsReview || quote || isTask(row) || focus || detached || drafts.size) {
       const label = document.createElement("span");
       label.textContent = state.turnNeedsReview ? "原文或事项已变化，请重新选择后再发送" :
-        quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) :
+        quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) + (task ? " · " + task.code : "") :
         isTask(row) ? "当前事项 · " + task.title + " · " + task.code :
         focus ? "原事项已更新，请重新选择" : detached ? "已退出当前事项" : "会话草稿";
       bar.hidden = false;
@@ -193,7 +219,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       else if (isTask(row) || focus) bar.append(button("退出事项", () => change(null, true)));
       if (detached || focus) bar.append(button("返回会话", () => change(null)));
       if (state.turnNeedsReview && !quote && !focus) {
-        bar.append(button("不关联事项", () => { detached = true; pin(); render(); }));
+        bar.append(button("不关联事项", () => { detached = true; intent(null); pin(); render(); }));
       }
     }
     acknowledge(view);
@@ -220,6 +246,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       const entries = latest().messages.filter(m => m.document?.id === version.id);
       const list = document.createElement("div");
       list.className = "shared-versions";
+      list.append(button("查看全部版本", () => documentCommand("查看文稿版本",message)));
       for (const item of entries.reverse()) {
         const row = document.createElement("div");
         const v = item.document;
@@ -311,15 +338,25 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     history.addEventListener("close", () => page.replaceChildren());
     input.addEventListener("input", () => {
       if (!latest()?.context) return;
-      if (input.value && !pinned) pin();
+      if (input.value && !pinned) {
+        pin();
+        if (!focus && !quote && pinned?.taskId) intent(current());
+      }
       if (!input.value && !quote) pinned = null;
       render();
     });
   }
-  function sent() {
-    drafts.delete(scopeKey());
+  async function sent(key) {
+    drafts.delete(pinned?.taskId || scopeKey());
     skip.checked=false;
     pinned = quote = null;
+    if (focus && key && globalThis.crypto.subtle) {
+      const scope = getScope();
+      const bytes = new TextEncoder().encode(JSON.stringify([key]));
+      const digest = await globalThis.crypto.subtle.digest("SHA-256",bytes);
+      if (!scope.current()) return;
+      switching = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
+    }
     render();
   }
   function selection() {

@@ -102,6 +102,7 @@ def run(users, bots, models, labels, *, cross=False):
             steps.extend([i, j])
     steps.append(0)
     pairs = []
+    version = None
     for index, i in enumerate(steps):
         label = labels[i]
         verb = "起草一份周报" if not index else "把上一版改短"

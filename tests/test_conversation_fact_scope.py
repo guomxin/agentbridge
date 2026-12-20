@@ -1,0 +1,426 @@
+"""Regression boundaries for private and web projection. All inputs are synthetic."""
+
+import json
+from copy import copy
+from functools import partial
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+
+from agentbridge.core import conversation_compaction as compact
+from agentbridge.core import conversation_decisions as decisions
+from agentbridge.core import conversation_facts as facts
+from agentbridge.core.store_transactions import store_transaction
+from agentbridge.database.independent import IndependentDatabase
+from tests import test_conversation_compaction as threads
+from tests import test_conversation_log_followups as logs
+from tests import test_conversation_skill_context as writing
+
+chat, projection, send, mem, usage = (
+    threads.chat,
+    threads.projection,
+    threads.send,
+    threads.memory,
+    threads.usage,
+)
+lab, web = logs.lab, logs.chat
+INITIAL = "星桥项目交付日约定为周三。"
+CHANGED = "更正星桥项目交付日为周五"
+NOW = "星桥项目交付日是哪天？"
+
+
+def content(turn):
+    return str((turn["history"], turn.get("skillSystem", "")))
+
+
+def idle(chat, n, offset=100):
+    for i in range(n):
+        send(chat, offset + 10 * i, f"闲聊{i}", "好")
+
+
+def web_sequences(lab):
+    with lab.service.tasks._connect() as db:
+        seen, before = set(), None
+        while True:
+            page = logs.conv.view(
+                db, logs.OWNER, logs.conv.endpoints(db, logs.OWNER), service=lab.service, before=before
+            )
+            seen.update(m["seq"] for m in page["messages"])
+            if "earlier" not in page:
+                return seen
+            before = page["earlier"]
+
+
+@pytest.mark.parametrize("distance", [19, 20, 21, 40, 200])
+@pytest.mark.parametrize("mode", ["plain", "notice", "logs", "logs-auto", "weekly", "weekly-auto"])
+def test_web_correction_survives_skill_and_revocation(lab, web, mode, distance):
+    web("星桥项目周期约定为自然周。", "约定")
+    if mode.startswith("logs"):
+        web(logs.skills.LOGS, "日志专用标记", choose=logs.skills.MODE if mode == "logs" else None)
+    elif mode.startswith("weekly"):
+        web("请写周报", "周报专用标记", choose=writing.weekly(lab) if mode == "weekly" else None)
+    else:
+        web("起草一份通知" if mode == "notice" else "普通问答", "闲谈")
+    inserted = writing.messages(lab)[-1]
+    assert bool(inserted.get("skill")) == (mode not in ("plain", "notice"))
+    assert len(lab.queries) == int(mode.startswith("logs"))
+    change = web("更正星桥项目周期为自然月。", "已知悉")
+    assert "专用标记" not in content(change)
+    for i in range(distance):
+        web(f"普通话题{i}", f"闲聊答复{i}")
+    result = web("星桥项目统计周期是什么？", "结果")
+    assert "自然月" in content(result) and "自然周" not in content(result)
+    assert "专用标记" not in content(result)
+    history = content(web("星桥项目统计周期的沿革是什么？", "沿革"))
+    assert "自然周" in history and "自然月" in history and "专用标记" not in history
+    first = content(web("星桥项目最初的统计周期是什么？", "初值"))
+    assert "自然周" in first and "自然月" not in first and "专用标记" not in first
+    assert len(lab.queries) == int(mode.startswith("logs"))
+    before = web_sequences(lab)
+    assert before == set(range(1, (distance + 6) * 2 + 1))
+    if mode.startswith("logs"):
+        IndependentDatabase(lab.service.home).grants.set(logs.OWNER, [], source_id=logs.skills.SOURCE)
+    if mode.startswith("weekly"):
+        lab.select({"unassigned": True})
+    after = web_sequences(lab)
+    assert after == before - (set() if mode in ("plain", "notice") else {3, 4})
+
+
+@pytest.mark.parametrize("mode", ["auto", "explicit", "default", "disabled"])
+def test_current_only_overrides_history_and_preferences(lab, web, mode):
+    web("别处输入", "无关材料")
+    writing.memory(lab, "settings", reading=True, writing=True)
+    writing.memory(lab, "save", field="report", value="first", days=1, scope="account", audience="both")
+    if mode == "default":
+        with store_transaction(lab.service.tasks) as db:
+            cid = logs.conv.cursor(db, logs.OWNER)["active"]
+            decisions.set_preference(db, logs.OWNER, cid, writing.weekly(lab))
+    choice = {"disabled": True} if mode == "disabled" else writing.weekly(lab) if mode == "explicit" else None
+    out = web("请写周报，只用本轮这两句。联调已完成。测试已通过。", "新材料", choose=choice)
+    assert (
+        out["history"] == [] and "无关材料" not in content(out) and "周报结构 · 先写结论" not in content(out)
+    )
+    assert not lab.queries
+    last = writing.messages(lab)[-1]
+    assert bool(last.get("skill")) == (mode != "disabled") and not last["contextUsage"].get("memoryFields")
+
+
+@pytest.mark.parametrize("distance", [19, 20, 21, 40, 200])
+@pytest.mark.parametrize("sep", ["，", "。", "\n"])
+def test_mixed_correction_window(chat, projection, distance, sep):
+    send(chat, 10, INITIAL, "好")
+    projection["selection"] = dict(
+        skill={"id": "weekly"}, proof={"binding_id": "weekly"}, instructions="写法"
+    )
+    send(chat, 20, "帮我写一份周报", "受限标记")
+    projection["selection"] = {}
+    send(chat, 30, CHANGED + sep + "例会日是哪天？", "收到")
+    idle(chat, distance)
+    current = send(chat, 3000, NOW, "答", host="nanobot")
+    assert CHANGED in content(current) and "周三" not in content(current)
+    assert "受限标记" not in content(current)
+    if distance >= 20:
+        assert "例会日是哪天" not in content(current)
+    history = content(send(chat, 3010, "星桥项目交付日的沿革？", "答"))
+    assert INITIAL in history and CHANGED in history
+    first = content(send(chat, 3020, "星桥项目最初交付日？", "答"))
+    assert INITIAL in first and CHANGED not in first
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "不要把星桥项目交付日改为周五。",
+        "如果把星桥项目交付日改为周五。",
+        "星桥项目交付日改成周五了吗",
+        "他说“星桥项目交付日改为周五”。",
+        "例如，星桥项目交付日改为周五。",
+        "假如明年开工，星桥项目交付日改为周五。",
+    ],
+)
+def test_no_change_when_not_asserted(chat, projection, sentence):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, sentence, "结论：更正星桥项目交付日为周五。")
+    idle(chat, 20)
+    current = content(send(chat, 300, NOW, "答"))
+    assert INITIAL in current and "周五" not in current
+    send(chat, 310, "取消星桥项目原定周三交付，交付日待定。", "收到")
+    idle(chat, 20, 320)
+    result = content(send(chat, 540, NOW, "答"))
+    assert "待定" in result and INITIAL not in result
+
+
+@pytest.mark.parametrize("n", [4, 5, 23, 24, 25])
+@pytest.mark.parametrize("sep", ["，", "；", "。"])
+def test_exact_field_does_not_depend_on_excerpt_count(chat, projection, n, sep):
+    lines = [f"更正星桥{i}项目交付日为第{i}天" for i in range(n)]
+    send(chat, 10, "星桥0项目交付日定为周日。", "好")
+    send(chat, 20, sep.join(lines[::-1]) + "。", "好")
+    idle(chat, 20)
+    for i in (0, n // 2, n - 1):
+        text = content(send(chat, 300 + i * 10, f"星桥{i}项目交付日是哪天？", "答"))
+        assert lines[i] in text and "周日" not in text
+        assert all(line not in text for j, line in enumerate(lines) if j != i)
+    with chat.store._connect() as db:
+        assert db.execute("SELECT count(*) FROM conversation_fact_index WHERE ticket=2").fetchone()[0] == n
+        assert (
+            db.execute(
+                "SELECT prior_ticket FROM conversation_fact_index WHERE ticket=2 AND prior_ticket IS NOT NULL"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+@pytest.mark.parametrize("width", [319, 320, 321, 2400])
+def test_long_facts_are_never_clipped(chat, projection, width):
+    send(chat, 10, INITIAL, "好")
+    line = CHANGED + "甲" * (width - len(CHANGED) - 1) + "。"
+    send(chat, 20, line, "收到")
+    send(chat, 30, CHANGED + "乙" * 321 + "，不要改为周六。", "收到")
+    idle(chat, 20)
+    out = send(chat, 400, NOW, None if width > 2000 else "答")
+    if width > 2000:
+        assert out["directReply"] == compact.TOO_LARGE and not out["history"]
+    else:
+        assert line in content(out) and INITIAL not in content(out) and "周六" not in content(out)
+
+
+def test_old_fact_beyond_general_scan_and_truncated_history(chat, projection):
+    send(chat, 10, INITIAL, "好")
+    for n in range(1, 1222):
+        send(chat, 10 * (n + 1), f"云杉{n}项目交付日约定为周四。", "好")
+        if n in (1219, 1220, 1221):
+            assert INITIAL in content(send(chat, 10 * (n + 1) + 5, NOW, "答"))
+    general = content(send(chat, 13000, "回忆所有项目约定", "答"))
+    assert facts.PARTIAL in general
+    for n in range(27):
+        send(chat, 13010 + n * 10, f"更正星桥项目交付日为第{n}天。", "好")
+    idle(chat, 20, 14000)
+    timeline = content(send(chat, 15000, "星桥项目交付日的沿革？", "答"))
+    assert facts.PARTIAL in timeline and INITIAL in timeline and "第26天" in timeline
+
+
+def test_deleted_memory_does_not_hide_independent_statement_or_revive_prior(chat, projection):
+    mem.enable(chat)
+    send(chat, 10, INITIAL, "答")
+    item = mem.save(chat)
+    send(chat, 20, CHANGED + "。", "依赖偏好")
+    idle(chat, 23)
+    mem.manage(chat, "delete", id=item["id"])
+    mem.save(chat)
+    turn = send(chat, 400, NOW, "好", host="nanobot")
+    assert CHANGED in content(turn) and "周三" not in content(turn) and "依赖偏好" not in content(turn)
+    assert "依赖偏好" not in str(mem.visible(chat))
+    with chat.store._connect() as db:
+        db.execute("UPDATE conversation_turns SET answer='失效' WHERE ticket=2")
+    missing = content(send(chat, 410, NOW, "请核对"))
+    assert "周三" not in missing and "周五" not in missing and facts.GAP in missing
+
+
+@pytest.mark.parametrize("label", ["蓝桐", "星桥"])
+@pytest.mark.parametrize("distance", [0, 20])
+def test_old_project_never_interpreted_as_new_owner(chat, projection, label, distance):
+    mem.enable(chat)
+    a = mem.manage(chat, "createProject", label="星桥")["currentProject"]
+    mem.save(chat, "period", "week", "project")
+    mem.enable(chat, writing=False)
+    send(chat, 10, "更正当前项目统计周期为自然季度。", "好")
+    mem.enable(chat)
+    b = mem.manage(chat, "createProject", label=label)["currentProject"]
+    assert a != b
+    mem.save(chat, "period", "month", "project")
+    idle(chat, distance)
+    now = send(chat, 400, label + "项目统计周期是什么？", "答")
+    assert "自然月" in content(now) and "自然季度" not in content(now)
+    mem.manage(chat, "attach", id=a)
+    original = send(chat, 410, "星桥项目统计周期是什么？", "答")
+    assert (
+        "自然季度" in content(original)
+        and "自然月" not in content(original)
+        and "自然周" not in content(original)
+    )
+    assert "自然周" in send(chat, 420, "我保存的项目统计周期是什么？")["directReply"]
+
+
+def test_rebind_between_receive_and_open_never_retargets(chat, projection):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="甲")
+    mem.save(chat, "period", "month", "project")
+    question = "当前项目的统计周期是什么？"
+    assert chat.call("receive", 10, inputHash=sha256(question.encode()).hexdigest())["mode"] == "shared"
+    mem.manage(chat, "createProject", label="乙")
+    mem.save(chat, "period", "year", "project")
+    result = chat.call("open", 10, message=question, skillProtocol=1)
+    assert "自然月" not in content(result) and "自然年" not in content(result)
+
+
+def test_legacy_known_scope_is_rechecked_unknown_is_not_guessed(chat, projection):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, CHANGED + "。", "好")
+    with chat.store._connect() as db:
+        db.execute("DELETE FROM conversation_fact_index")
+        db.execute("DELETE FROM conversation_fact_progress")
+        db.execute("UPDATE conversation_turn_contexts SET options=?", (json.dumps({"project": None}),))
+        db.execute(
+            "UPDATE conversation_turn_contexts SET options='{}' WHERE turn IN (SELECT id FROM conversation_turns WHERE ticket=1)"
+        )
+        compact.initialize(db)
+        compact.initialize(db)
+    idle(chat, 20)
+    now = send(chat, 410, NOW, "好")
+    assert CHANGED in content(now) and INITIAL not in content(now)
+    with chat.store._connect() as db:
+        assert [tuple(r) for r in db.execute("SELECT ticket,independent FROM conversation_fact_index")] == [
+            (2, 0)
+        ]
+        assert db.execute("SELECT incomplete FROM conversation_fact_progress").fetchone()[0] == 1
+
+
+def test_legacy_unverifiable_correction_blocks_an_older_confirmed_fact(chat, projection):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, CHANGED + "。", "好")
+    with chat.store._connect() as db:
+        db.execute("DELETE FROM conversation_fact_index")
+        db.execute("DELETE FROM conversation_fact_progress")
+        db.execute("UPDATE conversation_turn_contexts SET options=?", (json.dumps({"project": None}),))
+        db.execute(
+            "UPDATE conversation_turn_contexts SET options='{}' WHERE turn IN (SELECT id FROM conversation_turns WHERE ticket=2)"
+        )
+    for n in [0, 20]:
+        idle(chat, n, 110)
+        body = content(send(chat, 100 + n * 20, NOW, "请回查"))
+        assert facts.GAP in body and INITIAL not in body and CHANGED not in body
+
+
+@pytest.mark.parametrize("gap", [0, 21])
+def test_delivery_milestones_do_not_overwrite_the_whole_project(chat, projection, gap):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="星桥")
+    mem.save(chat, "delivery", "7", "project")
+    send(chat, 10, "星桥项目北区二期联调交付截止日期约定为周三。", "好")
+    send(chat, 20, "星桥项目北区二期联调交付截止日期更正为周四。", "好")
+    send(chat, 30, CHANGED + "。", "好")
+    send(chat, 40, "星桥项目南区二期联调交付日定为周一。", "好")
+    idle(chat, gap)
+    result = content(send(chat, 400, "星桥项目北区二期联调交付日是哪天？", "答"))
+    assert "周四" in result and all(v not in result for v in ("周三", "周五", "周一", "周日"))
+    overall = content(send(chat, 410, NOW, "答"))
+    assert "周五" in overall and all(v not in overall for v in ("周三", "周四", "周一", "周日"))
+    timeline = content(send(chat, 420, "星桥项目北区二期联调交付日沿革？", "答"))
+    assert "周三" in timeline and "周四" in timeline and "周五" not in timeline
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_bare_cancellation_requires_a_unique_project(chat, projection, other):
+    send(chat, 10, INITIAL, "好")
+    if other:
+        send(chat, 20, "白鹭项目交付日约定为周三。", "好")
+    send(chat, 30, "取消原定周三。", "好")
+    idle(chat, 20)
+    result = content(send(chat, 400, NOW, "答"))
+    if other:
+        assert INITIAL in result and "取消原定" not in result
+    else:
+        assert INITIAL not in result and "已取消" in result
+
+
+def test_rejected_sources_do_not_consume_the_history_window(chat, projection, monkeypatch):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, CHANGED + "。", "好")
+    idle(chat, 20)
+    for i in range(25):
+        send(chat, 300 + 10 * i, f"受限标记{i}", "受限答复")
+    permitted = decisions.permitted
+
+    def allowed(db, service, row, cache=None):
+        return not (row["prompt"] or "").startswith("受限") and permitted(db, service, row, cache)
+
+    monkeypatch.setattr(decisions, "permitted", allowed)
+    result = send(chat, 600, NOW, "答")
+    assert len(result["history"]) == 20 and usage(chat, result)["compacted"]
+    assert CHANGED in content(result) and INITIAL not in content(result) and "受限" not in content(result)
+
+
+def test_cancelling_superseded_date_does_not_cancel_its_replacement(chat, projection):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, CHANGED + "。", "好")
+    send(chat, 30, "取消原定周三。", "好")
+    idle(chat, 20)
+    body = content(send(chat, 400, NOW, "好"))
+    assert CHANGED in body and "周三" not in body and "已取消" not in body
+
+
+def test_rejoining_same_id_under_a_new_label_preserves_current_value_and_saved_default(chat, projection):
+    mem.enable(chat)
+    pid = mem.manage(chat, "createProject", label="星 桥项目")["currentProject"]
+    mem.save(chat, "period", "week", "project")
+    send(chat, 10, "更正星桥项目统计周期为自然月。", "好")
+    mem.manage(chat, "detach")
+    with chat.store._connect() as db:
+        db.execute("UPDATE conversation_memory_projects SET label='蓝 桐' WHERE id=?", (pid,))
+    mem.manage(chat, "attach", id=pid)
+    idle(chat, 20)
+    body = content(send(chat, 400, "蓝桐项目统计周期如何约定？", "好"))
+    assert "自然月" in body and "自然周" not in body
+    assert "自然周" in send(chat, 410, "我保存的项目统计周期是什么？")["directReply"]
+
+
+def test_identically_named_projects_of_two_people_share_neither_defaults_nor_corrections(
+    chat, projection, monkeypatch
+):
+    from agentbridge.core import conversation_skills as skills
+
+    # Both users are in the same store. Only route discovery and skill selection are synthetic.
+    other = copy(chat)
+    other.routes = {
+        k: dict(v, key=v["key"].replace(":7", ":8"), generation="other-first")
+        for k, v in chat.routes.items()
+    }
+    other.call = partial(other.call, owner="other")
+    routes = {"owner": chat.routes, "other": other.routes}
+    monkeypatch.setattr(mem.conv, "endpoints", lambda db, subject: routes.get(subject, {}))
+    monkeypatch.setattr(skills, "resolve", lambda *args, **kwargs: {})
+    with store_transaction(chat.store) as db:
+        other.cid = mem.conv.create(db, "other", "shared", other.routes, list(other.routes))
+        mem.conv.point(db, "other", "web", other.cid)
+        db.execute("UPDATE conversation_cursors SET changed=changed-2 WHERE subject='other'")
+
+    def change(op, **data):
+        with store_transaction(chat.store) as db:
+            return mem.memory.manage(
+                db,
+                "other",
+                other.routes,
+                dict(
+                    action="memory",
+                    operation=op,
+                    conversationId=other.cid,
+                    expectedRevision=mem.conv.cursor(db, "other")["revision"],
+                    memoryRevision=mem.memory.settings(db, "other")["revision"],
+                    requestId=uuid4().hex,
+                    data=data,
+                ),
+            )
+
+    mem.enable(chat)
+    pid = mem.manage(chat, "createProject", label="星桥")["currentProject"]
+    mem.save(chat, "period", "week", "project")
+    change("settings", reading=True, writing=True)
+    second = change("createProject", label="星桥")["currentProject"]
+    assert pid != second
+    change("save", field="period", value="month", scope="project", days=30, audience="both")
+    with pytest.raises(mem.WorkspaceConflictError):
+        change("attach", id=pid)
+    with pytest.raises(mem.WorkspaceConflictError):
+        mem.manage(chat, "attach", id=second)
+    send(chat, 10, "更正当前项目统计周期为自然季度。", "好")
+    send(other, 10, "更正当前项目统计周期为自然年。", "好")
+    for client, own, foreign, saved in (
+        (chat, "自然季度", "自然年", "自然周"),
+        (other, "自然年", "自然季度", "自然月"),
+    ):
+        idle(client, 20)
+        answer = content(send(client, 400, "星桥项目统计周期如何约定？", "好", host="nanobot"))
+        assert own in answer and foreign not in answer and "自然周" not in answer and "自然月" not in answer
+        assert send(client, 410, "我保存的项目统计周期是什么？")["directReply"] == "项目统计周期 · " + saved

@@ -207,7 +207,7 @@ def _previous(db, row):
     return previous
 
 
-def _chosen(db, claim, authority, *, fresh=True):
+def _chosen(db, claim, authority, *, fresh=True, switching=False):
     selected = selection(claim.message)
     if not selected:
         raise PendingError(_CLARIFY)
@@ -223,7 +223,17 @@ def _chosen(db, claim, authority, *, fresh=True):
     if ctx:
         if ctx["selection"] in ("incomplete", "unavailable_view") and not code:
             raise ChooseList("清单展示尚未核实，请先在共享会话中查看或引用原清单。")
-        task = conversation_context.task_for_selection(db, row, accept_handoff=not (code or selected.recent)) or task
+        task = conversation_context.task_for_selection(db, row, accept_handoff=True) or task
+        if switching and task:
+            # An explicit return may replace a tab focus, never a conflicting quote.
+            original = db.execute("""SELECT command,profile FROM conversation_pending
+                WHERE task=? AND subject=? AND conversation=? AND epoch=? AND authority=?""",
+                (task, row["subject"], row["conversation"], row["epoch"], authority)).fetchone()
+            if not original:
+                raise PendingError(_CHANGED)
+            if original["profile"] != "query":
+                _, origin = actions._load_command(db, row["subject"], task, original["command"])
+                task = origin["sourceTaskId"]
     visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
@@ -233,18 +243,30 @@ def _chosen(db, claim, authority, *, fresh=True):
            AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
            AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
            ORDER BY t.ticket DESC LIMIT 2""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code, task, task,
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code,
+         None if selected.recent else task, task,
          visible_turns, visible_turns),
     ).fetchall()
     if not sources:
+        if task and code:
+            raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。")
     if len(sources) != 1 and not selected.recent:
         raise ChooseList("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
+    if task and task != source["task"]:
+        raise PendingError("所选消息与最近清单不同，请明确选择同一份清单。")
     if source["state"] != "answered" or source["authority"] != authority or not source["operation"]:
         raise PendingError(_CHANGED)
     items = _rows(db, source, fresh=fresh)
     visible = _visible(source, items)
+    if numbers and ctx and ctx["selection"] == "reply":
+        quoted = _previous(db, row)
+        if quoted["id"] != source["turn"]:
+            shown = quoted["answer"].partition("\n任务编号 ")[0]
+            rows = tuple(n for n in visible if _detail(source["code"], n, items[n - 1]) == shown)
+            if rows != numbers:
+                raise PendingError("引用的详情与指定行不一致，请重新选择同一项。")
     if previous:
         if previous["id"] == source["turn"]:
             if len(items) != 1:
@@ -291,7 +313,7 @@ def previous_item(service, claim, question):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         authority = _authority(service, db, row["subject"])
-        source, items, numbers = _chosen(db, replace(claim, message=query), authority, fresh=False)
+        source, items, numbers = _chosen(db, replace(claim, message=query), authority, fresh=False, switching=True)
         if len(numbers) != 1:
             raise PendingError(_CLARIFY)
         target = items[numbers[0] - 1]["affair_id"]

@@ -5,6 +5,8 @@ Raw instructions and database rows exist only in the response to the claiming ad
 """
 
 from dataclasses import dataclass
+
+from . import conversation_quality as quality
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -131,7 +133,7 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
     context = conversation_context.at_head(db, row)
-    if memory.SKIP.search(message):
+    if memory.skip_requested(message) or compaction.only_current(message):
         context["options"]["skipMemory"] = True
     return Claim(
         dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol,
@@ -220,6 +222,8 @@ def _prepare(db, service, claim, decision):
         items = []
         if writing or (not decision and reference is None):
             items = memory.projection(db, claim, cache, writing=writing)
+        if row.get("context",{}).get("options",{}).get("newDocument"):
+            decision = {**decision, "newDocument": True}
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     payload.get("skillSystem", ""), permitted, cache,items=items)
         if batch is None and items:
@@ -277,6 +281,7 @@ def _prepare(db, service, claim, decision):
         db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
     if not permitted(db, service, row, cache):
         raise PermissionError("Skill changed")
+    quality.record(db, claim, decision, payload, proof, reference)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
     if "media" in payload:
         snapshot=conv.digest(snapshot,payload["media"]["proof"])
@@ -294,15 +299,21 @@ def resolve_claim(store, service, host, token, claim):
 
     try:
         row = claim.row
+        if quality.incompatible(claim.message):
+            with store_transaction(store) as db:
+                if _live(db,claim):
+                    return _prepare(db,service,claim,{"reply": quality.SEPARATE, "outcome":"clarify",
+                                                      "reason":"multiple_actions"})
+            return STOP
         if row.get("context", {}).get("selection") == "unavailable":
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。"})
+                    return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。","outcome":"reselect","reason":"reference_unavailable"})
             return STOP
         try:
             selection=media.resolve(store,claim)
         except media.Refused as exc:
-            selection={"reply":str(exc)}
+            selection={"reply":str(exc),"outcome":"decline","purpose":"attachment","reason":"media_unavailable"}
         if selection is not None:
             with store_transaction(store) as db:
                 if _live(db, claim):
@@ -314,7 +325,7 @@ def resolve_claim(store, service, host, token, claim):
                     return STOP
                 notice=memory.command(db,claim)
                 if notice:
-                    return _prepare(db,service,claim,{"reply":notice})
+                    return _prepare(db,service,claim,{"reply":notice,"purpose":"memory"})
         selection = skills.resolve(
             service,
             row["subject"],

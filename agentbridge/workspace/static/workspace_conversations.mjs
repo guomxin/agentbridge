@@ -197,8 +197,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     button.disabled = true;
     try {
       if (!allowed()) return toast("当前无法操作，请刷新共享会话并核对原任务。", true);
-      if (action === "取消原任务" && !confirm("取消原任务 " + task.code +
-          "？核对卡将失效，取消后无法恢复。不会提交业务。")) return;
+      if (action === "恢复原任务" && !confirm("核对材料后为原任务 " + task.code +
+          " 换一张核对卡？旧卡失效，个人修改不会自动复制，请在新卡上重新核对并录入。")) return;
       if (await switchView(chatAction ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
       // Leave any unsent draft and its one-turn skill selection in the composer.
       if (chatAction && state.conversation.context) {
@@ -213,7 +213,42 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
   }
 
-  function appendTaskActions(node, task) {
+  function cancellation(group, message) {
+    const {seq, task, cancelConfirmation:request} = message;
+    const label = document.createElement("span");
+    label.textContent = "任务 " + task.code + " · 版本 " + request.version + " · 取消后原卡失效，不可恢复，不会提交业务。";
+    group.append(label);
+    const buttons = [];
+    for (const accept of [true,false]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = accept ? "确认取消原任务" : "保留原任务";
+      buttons.push(button);
+      group.append(button);
+      button.addEventListener("click", async () => {
+        const {activeId,revision,messages} = state.conversation;
+        if (button.disabled || saving || state.activeStreams.size || state.hostChanging || state.conversationBlocked) return;
+        if (!messages.some(m => m.seq === seq && m.cancelConfirmation?.proof === request.proof)
+            || Date.now() >= request.expires * 1000) return toast("该确认已失效，请重新核对原任务。",true);
+        if (accept && !confirm("确认取消原任务 " + task.code + "（版本 " + request.version +
+            "）？原核对卡将失效，取消后无法恢复。不会提交业务。")) return;
+        buttons.forEach(b => { b.disabled = true; });
+        const scope = getScope();
+        try {
+          const result = await api(path, {method:"POST",scope,csrf:true,timeoutMs:10000,body:{
+            action:"taskCancel",conversationId:activeId,expectedRevision:revision,
+            ticket:seq/2,proof:request.proof,confirm:accept}});
+          if (scope.current() && result.canceled === accept) toast(accept ? "原任务已取消。" : "已保留原任务。");
+        } catch {
+          if (scope.current()) toast("未能确认处理结果，请核对原任务状态，勿重复操作。",true);
+        }
+        if (scope.current()) await refresh();
+      });
+    }
+  }
+
+  function appendTaskActions(node, task, message) {
     const group = document.createElement("div");
     group.className = "shared-task-actions";
     const label = document.createElement("span");
@@ -221,6 +256,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       task.hostType && "原任务宿主 " + hostName(task)].filter(Boolean).join(" · ");
     group.append(label);
     for (const action of taskActions(task)) {
+      if (message.cancelConfirmation && action === "取消原任务") continue;
       const button = document.createElement("button");
       button.type = "button";
       button.className = "secondary";
@@ -228,6 +264,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       button.addEventListener("click", () => taskAction(task.taskId, button, action, task));
       group.append(button);
     }
+    if (message.cancelConfirmation) cancellation(group,message);
     node.append(group);
   }
 
@@ -250,7 +287,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const hasFiles = message.sharedFiles?.length || media?.id;
       // Task status can change on a different client without a new message.
       const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
-      const key = "shared:" + message.seq + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
+      const key = "shared:" + message.seq + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -259,7 +297,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
           ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
-        if (task) appendTaskActions(node, task);
+        if (task) appendTaskActions(node, task, message);
         if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);
         node.dataset.timelineKey = key;

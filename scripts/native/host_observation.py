@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 from common import ROOT, external, private_file, read, run, save, timestamp
 from pi_release import file_digest
@@ -17,6 +18,60 @@ if __name__ == '__main__':
     sys.path.insert(0, str(ROOT))
 
 HOSTS = ('openclaw', 'nanobot')
+
+
+class ObservationFailure(RuntimeError):
+    """Safe to display. Only fixed stage and reason codes reach this exception."""
+
+
+class _Progress:
+    """Private diagnostics only. Never use these events as a release receipt."""
+
+    def __init__(self, directory):
+        self.path = directory / 'observation-progress.json'
+        self.started = time.monotonic_ns()
+        self.stage = None
+        self.events = []
+
+    def _record(self, status, **details):
+        self.events.append({'stage': self.stage, 'status': status,
+                            'elapsedMs': (time.monotonic_ns() - self.started) // 1_000_000, **details})
+        record = {'schema': 'agentbridge.nanobot-workspace-progress.v1', 'events': self.events}
+        save(self.path, record)
+        if read(private_file(self.path)) != record:
+            raise ValueError('Incomplete Workspace diagnostic record')
+
+    def begin(self, stage):
+        if stage not in ('account_preparation', 'page_echo', 'backend_match', 'persistence'):
+            raise ValueError('Invalid observation stage')
+        if self.stage:
+            self._record('passed')
+        self.stage = stage
+        self._record('started')
+
+    def checked(self, slot):
+        if slot not in ('first', 'second'):
+            raise ValueError('Invalid account slot')
+        self._record('checked', slot=slot)
+
+    def finish(self):
+        self._record('passed')
+        self.stage = 'collection_end'
+        self._record('passed')
+
+    def failure(self, error):
+        kind = ('timeout' if isinstance(error, TimeoutError) else
+                'missing' if isinstance(error, FileNotFoundError) else
+                'io_error' if isinstance(error, OSError) else
+                'mismatch' if isinstance(error, ValueError) else 'unconfirmed')
+        stage = self.stage
+        try:
+            self._record('failed', reason=kind)
+            self.stage = 'collection_end'
+            self._record('failed', failedStage=stage, reason=kind)
+        except Exception:
+            kind = 'diagnostics_unavailable'
+        return ObservationFailure(f'Isolated NanoBot Workspace observation failed ({stage}, {kind}).')
 
 
 def inputs(host, spec):
@@ -73,6 +128,28 @@ def profile(host, path):
 
 
 def collect(options):
+    if options.host != 'nanobot':
+        return _collect(options)
+    directory = external(options.directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    progress = _Progress(directory)
+    try:
+        progress.begin('account_preparation')
+        result = _collect(options, progress=progress)
+        progress.finish()
+        return result
+    except Exception as exc:
+        # Only this new observation directory is ever touched. A failed read
+        # back must not leave an apparently usable credential for later reuse.
+        if progress.stage in ('persistence', 'collection_end'):
+            try:
+                (directory / 'observation.json').unlink(missing_ok=True)
+            except OSError as cleanup:
+                exc = cleanup
+        raise progress.failure(exc) from None
+
+
+def _collect(options, *, progress=None):
     from tests.support.host_release_echo import observe, verify_captures
     if options.host == 'openclaw':
         from tests.support.openclaw_release_workspace import workspace
@@ -81,21 +158,32 @@ def collect(options):
     options.commit, options.wheel, options.wheel_sha256 = candidate()
     spec = profile(options.host, options.profile)
     original = header(options.host, spec, options.commit, options.wheel_sha256)
-    directory = external(options.directory)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if progress:
+        directory = progress.path.parent
+    else:
+        directory = external(options.directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     with TemporaryDirectory(prefix='workspace-echo-') as temp:
         with workspace(Path(temp).resolve(), spec, options) as (app, accounts, model):
             if model != original['model']:
                 raise ValueError('Workspace fixture selected an unexpected model')
-            rows = observe(app, accounts, options.host, directory, options.timeout)
+            extra = {'progress': progress} if progress is not None else {}
+            rows = observe(app, accounts, options.host, directory, options.timeout, **extra)
     # Both host adapters make final assertions on context exit. Never write
     # an observation before those checks, or if the release changed mid-run.
     if (candidate() != (options.commit, options.wheel, options.wheel_sha256)
             or header(options.host, profile(options.host, options.profile), options.commit, options.wheel_sha256) != original):
         raise ValueError('Release or runtime changed during observation')
     verify_captures(directory, rows)
+    if progress is not None:
+        progress.begin('persistence')
     receipt = directory / 'observation.json'
-    save(receipt, {**original, 'observedAt': timestamp(), 'accounts': rows})
+    expected = {**original, 'observedAt': timestamp(), 'accounts': rows}
+    save(receipt, expected)
+    if not os.path.lexists(receipt):
+        raise FileNotFoundError('Missing Workspace observation')
+    if read(private_file(receipt)) != expected:
+        raise ValueError('Workspace observation read-back mismatch')
     return {'path': str(receipt), 'sha256': file_digest(receipt)}
 
 
@@ -121,6 +209,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except ObservationFailure as exc:
+        raise SystemExit(str(exc)) from None
     except Exception as exc:
         # Child errors can contain private model or Gateway configuration.
         raise SystemExit('Isolated Workspace observation failed (' + type(exc).__name__ + ').') from None

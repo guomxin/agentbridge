@@ -790,7 +790,21 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     card.append(heading, status, description, time);
     const note = document.createElement("p");
     card.append(note);
-    card.updateLastRead = read => {
+    const whole = document.createElement("p");
+    card.append(whole);
+    card.updateLastRead = (read, round) => {
+      whole.hidden = !round;
+      whole.textContent = "";
+      if (round) {
+        const state = {
+          complete: "已取全匹配记录", empty: "未匹配到记录", partial: "未读完",
+          invalid: "读取失效，无法核实完整范围", unknown: "结果待核实"
+        }[round.coverage] || "结果待核实";
+        const type = round.capability === "database.comments.analyze" ? "评论" : "日志";
+        const count = Number.isInteger(round.matching) ? round.matching : "未知";
+        whole.textContent = "本轮" + type + " · " + state + " · 已核实 " + round.returned + " / 匹配 " + count
+          + " 条 · " + round.pages + " 页，续读 " + round.fragments + " 次。多次读取不代表同一时点。";
+      }
       note.hidden = !read;
       if (!read) { note.textContent = ""; return; }
       const period = read.start_date && read.end_date_exclusive
@@ -798,7 +812,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       const coverage = {empty:"未匹配到记录", complete:"本页已取全匹配记录", partial:"仅能核实部分内容"}[read.coverage];
       note.textContent = `最近一次读取 · ${period} · 本页 ${read.returned} / 匹配 ${read.matching} 条。${coverage || "覆盖范围待核实"}。读取范围不代表分析结论已经核实。`;
     };
-    card.updateLastRead(event.last_read);
+    card.updateLastRead(event.last_read, event.read_summary);
     if (event.feedback && submitSkillFeedback) {
       const key = `skill-load:${event.event_id}`;
       const view = createFeedbackView(key, (_key, payload) => submitSkillFeedback(event.event_id, payload));

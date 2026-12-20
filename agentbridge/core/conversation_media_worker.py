@@ -9,6 +9,7 @@ import ctypes
 import io
 import json
 import math
+import numbers
 import os
 import resource
 import socket
@@ -25,7 +26,7 @@ MAX_RENDER = 1_048_576
 MAX_CHARS = 4000
 MAX_REGIONS = 250
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "application/pdf": "PDF"}
-VERSION = "local-page/1:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
+VERSION = "local-page/2:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
 
 
 class Refuse(Exception):
@@ -200,6 +201,34 @@ def _picture(raw, mime):
             raise Refuse("pixels") from None
 
 
+def _review_region(image, box, text):
+    # Conservative review gates on the actual raster passed to the detector.
+    # A small or skewed box can still get a near-perfect recognition score.
+    if len(box) != 4 or any(not 0 <= x <= image.width or not 0 <= y <= image.height for x, y in box):
+        raise Refuse("unclear")
+    (x1, y1), (x2, y2), (x3, y3), (x4, y4) = box
+    if min(y4 - y1, y3 - y2) < 24 or min(x2 - x1, x3 - x4) < 1:
+        return True
+    if abs(y2 - y1) > 0.08 * (x2 - x1) or abs(y3 - y4) > 0.08 * (x3 - x4):
+        return True
+    # The recognizer can report O as 0 or I as 1 with score 1.0. For an
+    # isolated numeric region, reject ambiguous glyph shapes and lost glyphs.
+    # Never use segmentation to infer a replacement digit.
+    if not text.isascii() or not text.isdecimal() or not ("0" in text or "1" in text):
+        return False
+    import cv2
+    import numpy as np
+
+    crop = image.crop((min(x1, x4), min(y1, y2), max(x2, x3), max(y3, y4))).convert("L")
+    _, mask = cv2.threshold(np.asarray(crop), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    glyphs = sorted((x, width / height) for x, _, width, height, _ in stats[1:] if height >= crop.height / 4)
+    return len(glyphs) != len(text) or any(
+        (ch == "0" and ratio > 0.85) or (ch == "1" and ratio < 0.25)
+        for ch, (_, ratio) in zip(text, glyphs, strict=True)
+    )
+
+
 def _ocr(image):
     import onnxruntime
 
@@ -218,19 +247,32 @@ def _ocr(image):
         }
     )
     result = detector(np.asarray(image)[:, :, ::-1].copy())
-    if not result.txts or result.boxes is None or not result.scores:
+    if not result.txts:
         raise Refuse("empty")
+    if (getattr(result, "boxes", None) is None or getattr(result, "scores", None) is None
+            or not len(result.txts) == len(result.scores) == len(result.boxes)):
+        raise Refuse("unclear")
     if len(result.txts) > MAX_REGIONS:
         raise Refuse("length")
     lines = []
     for content, score, box in zip(result.txts, result.scores, result.boxes, strict=True):
-        if not math.isfinite(float(score)) or not 0 <= score <= 1:
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, numbers.Real)
+            or not 0 <= score <= 1
+            or not math.isfinite(score)
+            or not isinstance(content, str)
+            or not content.strip()
+            or len(content.splitlines()) != 1
+        ):
             raise Refuse("unclear")
+        points = [[round(float(x)), round(float(y))] for x, y in box]
         lines.append(
             {
-                "box": [[round(float(x)), round(float(y))] for x, y in box],
-                "score": round(float(score), 3),
+                "box": points,
+                "score": float(score),
                 "characters": len(content),
+                "review": _review_region(image, points, content),
             }
         )
     return _text("\n".join(result.txts), "ocr", lines, image.size)
@@ -246,6 +288,7 @@ def _text(value, method, lines, size):
         raise Refuse("unclear")
     return {
         "method": method,
+        "coverage": "text-layer" if method == "pdf" else "ocr-regions",
         "text": value,
         "regions": lines,
         "size": size,
@@ -312,6 +355,7 @@ def _process(raw, mime, page, operation):
     return {
         "pages": count,
         "method": "jpeg",
+        "coverage": "rendered-page",
         "size": image.size,
         "content": base64.b64encode(output.getvalue()).decode("ascii"),
     }

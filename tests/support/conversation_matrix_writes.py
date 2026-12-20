@@ -248,6 +248,23 @@ class WriteSuite:
             assert messages[-1]["skill"]["content_hash"] == binding["snapshot"]["content_hash"]
         return task
 
+    def cancel_card(self, endpoint, task):
+        """Ask through either surface and consume only the Workspace challenge."""
+        before = self.effects()
+        issued = self.check_turn(endpoint, "取消原任务 " + task["code"], task["kind"], original=task)
+        assert issued["status"] == "waiting_user"
+        current = view(self.user)
+        message = current["messages"][-1]
+        body = dict(action="taskCancel", conversationId=current["activeId"],
+                    expectedRevision=current["revision"], ticket=message["seq"] // 2, confirm=True,
+                    proof=message["cancelConfirmation"]["proof"])
+        assert self.user.post("/api/conversations", json=body).raise_for_status().json() == {"canceled": True}
+        assert self.user.post("/api/conversations", json=body).status_code == 409
+        final = view(self.user)["messages"][-1]
+        assert final["task"]["taskId"] == task["taskId"] and final["task"]["status"] == "canceled"
+        assert not final.get("cancelConfirmation") and self.effects() == before
+        return final["task"]
+
     @contextmanager
     def draft(self, task):
         """Open only the owner-projected link and use the real HTTP draft endpoints."""
@@ -421,7 +438,7 @@ class WriteSuite:
         oa = self.check_turn("nanobot-web", "办理这条", "single")
         assert oa["canCancel"] and oa["status"] == "waiting_user"
         self.check_turn("openclaw-telegram", "继续刚才的办理", "single", original=oa)
-        canceled = self.check_turn("pi-web", "取消刚才的办理", "single", original=oa)
+        canceled = self.cancel_card("pi-web", oa)
         assert canceled["status"] == "canceled" and not canceled["canRestore"]
         canceled = self.check_turn("nanobot-telegram", "恢复原任务 " + oa["code"], "single", original=oa)
         assert canceled["status"] == "canceled"
@@ -528,7 +545,8 @@ class WriteSuite:
         calls = {name: len(model.calls) for name, model in models.items()}
         directed=[]
         if cross:
-            from tests.support.conversation_matrix_cross import run_opinions
+            from tests.support.conversation_matrix_cross import run_logs, run_opinions
+            log_pairs=run_logs(self,labels)
             directed=run_opinions(self, labels)
         self.preview()
         for i in range(len(ENDPOINTS)):
@@ -553,6 +571,7 @@ class WriteSuite:
             "versionSource": "working-tree",
             "endpoints": list(ENDPOINTS),
             "directedOriginals":directed,
+            "directedLogs":log_pairs if cross else [],
             "decisions": self.records,
             "oaSubmissions": len(self.oa.writes),
             "taihuaSubmissions": self.taihua.write_calls,

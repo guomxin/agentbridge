@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from sqlite3 import Row
 
 from . import conversation_memory
+from . import conversation_facts as facts
 from . import conversations as conv
 from .conversation_controls import enabled
 
@@ -46,7 +47,19 @@ _TAGS = ("摘录", "约定", "待核对", "更正")
 _STOP = set("的是在和与请问什么怎么多少上次我们我的之前这里有了吧")
 
 
+def only_current(message):
+    return bool(
+        re.search(
+            r"(?:只|仅)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:提供|写|发)的)?"
+            r"(?:这(?:两|几|一|[0-9]+)(?:句|段|行|条)|本轮|这次|本次|以下|下[面列])|"
+            r"(?:不要|不用|别|禁止|不)(?:再)?(?:参考|带入|使用|看|读|用)(?:之前的|对话|聊天)?历史",
+            facts.normalize(message),
+        )
+    )
+
+
 def initialize(db):
+    facts.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_summaries(
             turn TEXT PRIMARY KEY, policy INTEGER NOT NULL, digest TEXT NOT NULL, spans TEXT NOT NULL);
@@ -60,6 +73,7 @@ def initialize(db):
 
 
 def erase(db, cid):
+    facts.erase(db, cid)
     for table in ("conversation_summaries", "conversation_dependencies", "conversation_summary_reads"):
         db.execute(
             f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)",
@@ -116,12 +130,15 @@ def index(db, row, answer):
         """SELECT 1 FROM conversation_decisions WHERE turn=? AND (reply_hash IS NOT NULL OR skill IS NOT NULL)
                      UNION ALL SELECT 1 FROM conversation_documents WHERE turn=?
                      UNION ALL SELECT 1 FROM conversation_provenance WHERE turn=?
-                     UNION ALL SELECT 1 FROM conversation_task_turns WHERE turn=?""",
-        (row["id"],) * 4,
+                     UNION ALL SELECT 1 FROM conversation_task_turns WHERE turn=?
+                     UNION ALL SELECT 1 FROM conversation_references WHERE turn=?""",
+        (row["id"],) * 5,
     ).fetchone():
         return
     try:
         spans = _positions(row["prompt"], answer)
+        if not _OMIT.search(row["prompt"]) and not only_current(row["prompt"]):
+            facts.record(db, dict(row, answer=answer), facts.options(db, row))
     except (ValueError, TypeError, TimeoutError):
         return
     if spans:
@@ -133,6 +150,14 @@ def index(db, row, answer):
 
 def inherit(db, turn, source, *, exact=False):
     """Preserve the original sources of every excerpt, including second-order restatements."""
+    if exact and "independent" in source.keys() and source["independent"]:
+        # Only an authenticated standalone user span was supplied. No answer
+        # or other model input from that turn crossed this boundary.
+        db.execute(
+            "INSERT OR IGNORE INTO conversation_dependencies VALUES(?,?,?)",
+            (turn, source["id"], _hash(source)),
+        )
+        return
     conversation_memory.inherit(db, turn, source["id"])
     db.execute(
         """INSERT OR IGNORE INTO conversation_summary_reads
@@ -195,21 +220,8 @@ def _terms(text):
 
 # These hints only rank already verified sentences. They never change stored
 # offsets, bind a conversation to a project or grant access to another source.
-_FIELDS = {
-    "delivery": re.compile("交付|交货|截止日期|截止时间"),
-    "period": re.compile("统计周期|统计口径|周期|自然[周月年季]|滚动七天"),
-    "weekday": re.compile("例会|周会"),
-    "unit": re.compile("估算单位|工作量单位|人[时日月]"),
-    "contact": re.compile("对接人|联系人"),
-    "owner": re.compile("负责人|牵头人"),
-    "code": re.compile("代号|别名"),
-    "limit": re.compile("运输上限|运输限额"),
-}
-_PROJECT = re.compile(r"([\w·-]{1,32})[」”】》]?$")
-_PREFIX = re.compile(
-    "请问|关于|请|梳理|回查|回忆|记得|查一下|查询|说明|列出|比较|根据|总结|一下|现在|目前|当前|最新|"
-    "原定|最初|更正|纠正|调整|更新|修订|确认|补充|约定|记录|确定|撤回|取消原|废止|把|将"
-)
+_projects = facts.projects
+_fields = facts.fields
 _INITIAL = re.compile("最初|初始|原定|原来|原先|最早|当初|更正前|修改前")
 _TIMELINE = re.compile("沿革|演变|变更记录|历次|历史|前后|变迁|变化过程")
 _CURRENT = re.compile("现在|目前|当前|后来|最新|最终|更正后|修改后")
@@ -219,20 +231,6 @@ _TENTATIVE = re.compile(
     "请问|回忆|回查|查询|列出|说明|总结|是否|哪天|哪些|几号|什么|如何|怎么|要不要|如果|假如|假设|"
     "建议|考虑|能否|吗[。！!]?$"
 )
-
-
-def _projects(text):
-    names = set()
-    for i, part in enumerate(text.split("项目")[:-1]):
-        match = _PROJECT.search(part.rstrip()[-33:])
-        if match:
-            name = _PREFIX.split(match[1])[-1]
-            names.add(re.sub("^(?:和|与|以及)", "", name) if i else name)
-    return names - {"", "的", "本", "此", "该", "这个", "那个", "我的", "我们", "我们的", "所有", "各", "相关"}
-
-
-def _fields(text):
-    return {key for key, pattern in _FIELDS.items() if pattern.search(text)}
 
 
 @dataclass
@@ -254,13 +252,26 @@ class _Excerpt:
 class _Focus:
     def __init__(self, question, project):
         self.terms = _terms(question)
-        self.fields = _fields(question)
+        self.fields = _fields(facts.normalize(question))
         self.projects = _projects(question) or ({project} if project else set())
         self.project = project
         self.pending = bool(_PENDING.search(question) or _UNRESOLVED.search(question))
         self.initial = bool(_INITIAL.search(question))
         self.timeline = bool(_TIMELINE.search(question) or (self.initial and _CURRENT.search(question)))
         self.covered = set()
+        self.indexed = set()
+        self.exact = {}
+        self.selected = set()
+        self.notices = set()
+        self.broad = not self.fields or (not self.projects and self.timeline)
+        self.lookup = bool(self.fields or self.pending)
+        self.recall = bool(
+            self.lookup
+            or self.initial
+            or self.timeline
+            or _AGREED.search(question)
+            or re.search("回忆|回查|之前|上次|早期|最早|说过|记得|约定", question)
+        )
 
     def _keys(self, sentence):
         names = _projects(sentence)
@@ -289,29 +300,81 @@ class _Focus:
         return _Excerpt(source, role, start, level, sentence, keys, declared, pending)
 
     def cover(self, body):
-        if _OMIT.search(body):
+        if not _OMIT.search(body):
+            for fact in facts.parse(body, self.project):
+                self.covered.add((fact.name or None, fact.field))
+
+    def load(self, db, row, pid, readable, incomplete):
+        if not self.lookup:
             return
-        for match in _DIVIDE.finditer(body):
-            sentence = match[0].strip()
-            if len(sentence) > 320:
+        requested = set(facts.FIELDS) | self.fields if self.pending else self.fields
+        for key, rows in facts.search(
+            db, row, pid, self.project, self.projects, requested, self.initial, self.timeline
+        ):
+            if key[1] not in self.fields and rows[-1 if not self.timeline else 1]["kind"] != "pending":
                 continue
-            # A user can correct one field before asking about a different one.
-            # Clauses here only suppress defaults, never create new excerpts.
-            mixed = sentence.endswith(("?", "？")) or _TENTATIVE.search(sentence)
-            for clause in re.split("[，,；;]", sentence) if mixed else [sentence]:
-                if clause.endswith(("?", "？")):
+            self.indexed.add(key)
+            if key in self.covered:
+                continue
+            self.covered.add(key)
+            if self.timeline and len(rows) > 25:
+                self.notices.add(facts.PARTIAL)
+            for item in rows:
+                if (
+                    not facts.verified(item, pid)
+                    or item["kind"] == "uncertain"
+                    or item["ticket"] <= incomplete
+                    or not item["independent"]
+                    and (not _verified_v1(item) or not readable(item))
+                ):
+                    self.notices.add(facts.GAP)
                     continue
-                item = self.describe(None, 0, 0, 0, clause)
-                if item and item.declared:
-                    self.covered.update(item.keys)
+                if self.initial and item is rows[0] and item["kind"] in ("change", "cancel"):
+                    self.notices.add("缺少可核实的最初约定，请引用原话。")
+                    if not self.timeline:
+                        continue
+                if item["kind"] == "cancel":
+                    self.notices.add("已取消的原约定不再有效。新的值须由本人确认。")
+                slot = (item["ticket"], item["start"])
+                self.exact[slot] = item
+                if item is rows[0] or self.timeline and item is rows[1]:
+                    self.selected.add(slot)
+        if incomplete and not self.exact:
+            self.notices.add(facts.GAP)
+
+    def include(self, source):
+        if not self.lookup:
+            return True
+        prompt = source["prompt"]
+        names = _projects(prompt)
+        if names and self.projects and not names <= self.projects:
+            return False
+        keys = _fields(facts.normalize(prompt))
+        if not keys and self.fields.intersection(_fields(facts.normalize(source["answer"]))):
+            return False
+        if not keys:
+            return True
+        if not self.indexed:
+            return facts.GAP not in self.notices and (not self.fields or bool(keys & self.fields))
+        local = list(facts.parse(prompt, self.project))
+        if not local:
+            return False
+        return all((source["ticket"], f.start) in self.exact for f in local)
 
     def defaults(self, items):
         if not self.project:
             return items
         same = not self.projects or self.projects == {self.project}
         return [
-            m for m in items
-            if m["scope"] != "project" or (same and (self.project, m["field"]) not in self.covered)
+            m
+            for m in items
+            if m["scope"] != "project"
+            or (
+                same
+                and (self.project, m["field"]) not in self.covered
+                and facts.GAP not in self.notices
+                and not (m["field"] == "delivery" and any(f.startswith("delivery/") for f in self.fields))
+            )
         ]
 
     def ranked(self, excerpts):
@@ -325,7 +388,10 @@ class _Focus:
             keys = {k for k in item.keys if k[1] in self.fields}
             requested = bool(keys)
             if (
-                self.projects and self.fields and item.keys and not requested
+                self.projects
+                and self.fields
+                and item.keys
+                and not requested
                 and not (self.pending and item.pending)
             ):
                 continue
@@ -354,55 +420,123 @@ class _Focus:
             yield (endpoint, important, score, ticket, -role, -start), item
 
 
-def _earlier(db, service, row, focus, before, cache, permitted, byte_limit):
-    if byte_limit < 100:
-        return "", []
+def _verified_v1(row):
+    if _hash(row) != row["checksum"]:
+        return False
+    try:
+        return json.loads(row["spans"]) == [list(p) for p in _positions(row["prompt"], row["answer"])]
+    except (ValueError, TypeError, TimeoutError):
+        return False
+
+
+def _general(db, row, focus, pid, before, readable):
     excerpts = []
-    for t in db.execute(
-        """SELECT t.*,s.spans,s.digest AS checksum FROM conversation_turns t
-                           JOIN conversation_summaries s ON s.turn=t.id AND s.policy=?
-                           LEFT JOIN conversation_documents v ON v.turn=t.id
-                           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
-                              AND t.state='answered' AND v.turn IS NULL
-                           ORDER BY t.ticket DESC LIMIT 1200""",
-        (POLICY, row["subject"], row["conversation"], row["epoch"], before),
+    for i, t in enumerate(
+        db.execute(
+            """SELECT t.*,s.spans,s.digest AS checksum FROM conversation_turns t
+           JOIN conversation_summaries s ON s.turn=t.id AND s.policy=?
+           JOIN conversation_turn_contexts c ON c.turn=t.id
+           WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
+           AND t.state='answered' AND CASE WHEN json_valid(c.options) THEN
+               json_type(c.options,'$.project') IS NOT NULL AND json_extract(c.options,'$.project') IS ?
+               ELSE 0 END
+             AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)
+             AND NOT EXISTS (SELECT 1 FROM conversation_provenance p WHERE p.turn=t.id)
+           AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads u WHERE u.turn=t.id)
+           AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources m WHERE m.turn=t.id)
+           AND NOT EXISTS (SELECT 1 FROM conversation_references r WHERE r.turn=t.id)
+           ORDER BY t.ticket DESC LIMIT 1201""",
+            (POLICY, row["subject"], row["conversation"], row["epoch"], before, pid),
+        )
     ):
-        if _hash(t) != t["checksum"] or not permitted(db, service, t, cache):
+        if i == 1200:
+            focus.notices.add(facts.PARTIAL)
+            break
+        if not _verified_v1(t) or not readable(t):
             continue
-        try:
-            spans = json.loads(t["spans"])
-            if spans != [list(p) for p in _positions(t["prompt"], t["answer"])]:
-                continue
-        except (ValueError, TypeError, TimeoutError):
-            continue
-        for role, start, end, level in spans:
+        for role, start, end, level in json.loads(t["spans"]):
             sentence = (t["prompt"], t["answer"])[role][start:end].strip()
             item = focus.describe(t, role, start, level, sentence)
-            if item:
+            if item and not item.keys.intersection(focus.indexed):
+                if item.keys and (role or not list(facts.parse(sentence, focus.project))):
+                    continue
                 excerpts.append(item)
-    lines = []
-    selected = {}
-    used = set()
-    header = "较早记录的自动摘要（逐句摘录，序号可在共享会话回查）\n"
-    remaining = byte_limit - cost(header)
-    for _, item in sorted(focus.ranked(excerpts), key=lambda r: r[0], reverse=True):
-        ticket, role, start = item.position
-        who = "助手摘录" if role else "本人" + _TAGS[item.level]
-        text = f"〔{2 * ticket - 1 + role} · {who}〕{item.sentence}"
-        size = cost(text) + 1
-        if size > remaining or item.sentence in used:
+    return sorted(focus.ranked(excerpts), key=lambda r: r[0], reverse=True)
+
+
+def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact):
+    lines, selected, used = [], {}, set()
+    header = "较早记录的自动摘要（逐句摘录，序号可在共享会话回查）"
+    remaining = byte_limit - cost(header) - 1
+    for slot in sorted(focus.exact, key=lambda x: (x in focus.selected, x), reverse=True):
+        ticket, start = slot
+        if ticket in recent:
             continue
-        lines.append((ticket, role, start, text))
-        remaining -= size
-        selected[ticket] = item.source
-        used.add(item.sentence)
-        if item.declared:
-            focus.covered.update(item.keys)
-        if len(lines) >= 24:
-            break
-    if not lines:
+        item = focus.exact[slot]
+        label = {"assert": "约定", "change": "更正", "cancel": "废止", "pending": "待核对"}[item["kind"]]
+        sentence = item["prompt"][start : item["end"]].strip()
+        text = f"〔{2 * ticket - 1} · 本人{label}〕{sentence}"
+        if len(lines) >= 24 or cost(text) + 1 > remaining:
+            if slot in focus.selected:
+                return None, []
+            focus.notices.add(facts.PARTIAL)
+            continue
+        lines.append((ticket, 0, start, text))
+        remaining -= cost(text) + 1
+        selected[ticket] = item
+        used.add(sentence)
+    if compact and focus.broad and focus.recall and facts.GAP not in focus.notices:
+        for _, item in _general(db, row, focus, pid, before, readable):
+            ticket, role, start = item.position
+            who = "助手摘录" if role else "本人" + _TAGS[item.level]
+            text = f"〔{2 * ticket - 1 + role} · {who}〕{item.sentence}"
+            size = cost(text) + 1
+            if size > remaining or len(lines) >= 24:
+                focus.notices.add(facts.PARTIAL)
+                break
+            if item.sentence in used:
+                continue
+            lines.append((ticket, role, start, text))
+            remaining -= size
+            selected[ticket] = item.source
+            used.add(item.sentence)
+            if item.declared:
+                focus.covered.update(item.keys)
+    if not lines and not focus.notices:
         return "", []
-    return header + "\n".join(x[-1] for x in sorted(lines)), list(selected.values())
+    result = "\n".join([header, *(x[-1] for x in sorted(lines)), *sorted(focus.notices)])
+    if cost(result) > byte_limit:
+        return None, []
+    return result, list(selected.values())
+
+
+def _recent(db, row, opts, focus, readable, items):
+    before = row["ticket"]
+    sources = []
+    while len(sources) <= PAIRS:
+        page = list(
+            conv.recent(
+                db,
+                row["conversation"],
+                row["epoch"],
+                before=before,
+                limit=PAIRS + 1,
+                budget=10**7,
+                ordinary=True,
+                ordinary_sources=True,
+                project_scope=opts,
+                selected_memory=items,
+            )
+        )
+        for item in reversed(page):
+            if readable(item) and focus.include(item):
+                sources.append(item)
+                if len(sources) > PAIRS:
+                    break
+        if len(page) <= PAIRS:
+            break
+        before = page[0]["ticket"]
+    return sources[::-1]
 
 
 @dataclass
@@ -424,7 +558,23 @@ def _initial(system, items):
 def assemble(db, service, claim, decision, reference, system, permitted, cache, *, items=()):
     row = claim.row
     limit = min(INPUT_BYTES, row.get("input_budget", INPUT_BYTES))
-    stripped = decision.get("clearHistory", False)
+    stripped = decision.get("clearHistory", False) or only_current(claim.message)
+    automatic = not stripped and reference is None and not decision
+    opts = row.get("context", {}).get("options", {})
+    pid = opts.get("project")
+    project = conversation_memory.bound_label(db, row["subject"], pid)
+    if project:
+        project = facts.normalize(project)
+    if "projectRevision" in opts:
+        current = conversation_memory.capture_project(db, row["subject"], row["conversation"])
+        if any(opts.get(key) != value for key, value in current.items()):
+            automatic = False
+            items = [m for m in items if m["scope"] != "project"]
+    focus = _Focus(claim.message, project)
+
+    def readable(item):
+        return permitted(db, service, item, cache)
+
     if stripped:
         items = ()
     # Reserve the full cost up front. Only charge and record defaults that
@@ -440,25 +590,21 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
     if not stripped:
         if reference is not None:
             incoming = [reference]
-        else:
-            incoming = [
-                r
-                for r in conv.recent(
-                    db,
-                    row["conversation"],
-                    row["epoch"],
-                    before=row["ticket"],
-                    limit=PAIRS + 1,
-                    budget=10**7,
-                    ordinary=True,
+        elif automatic:
+            focus.cover(claim.message)
+            if enabled("summary-read"):
+                incomplete = (
+                    facts.rebuild(db, row, lambda t: _verified_v1(t) and readable(t))
+                    if enabled("summary-index")
+                    else 0
                 )
-                if permitted(db, service, r, cache)
-            ]
+                focus.load(db, row, pid, readable, incomplete)
+            incoming = _recent(db, row, opts, focus, readable, focus.defaults(items))
 
     def size(r):
         return cost(r["prompt"]) + cost(r["answer"]) + 96
 
-    if reference is None and not stripped and enabled("summary-read"):
+    if automatic and enabled("summary-read"):
         compact = (
             len(incoming) > PAIRS
             or sum(size(r) for r in incoming) + base >= limit * 4 // 5
@@ -477,20 +623,27 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         recent.append(source)
         used += n
         chars += width
-    project = conversation_memory.project_label(db, items)
-    if compact or project:
-        focus = _Focus(claim.message, project)
-        focus.cover(claim.message)
+    if project:
         for r in recent:
             focus.cover(r["prompt"])
     excerpt = ""
-    if compact:
-        before = recent[-1]["ticket"] if recent else row["ticket"]
+    if compact or focus.exact or focus.notices:
         header = "" if initial else GUARD
-        summary_limit = min(
-            remaining - used - cost(header) - 1, 6144, SYSTEM_CHARS - len(initial) - len(header) - 1
-        )
-        excerpt, summary = _earlier(db, service, row, focus, before, cache, permitted, summary_limit)
+        # A necessary complete fact has priority over optional recent pairs.
+        while True:
+            before = recent[-1]["ticket"] if recent else row["ticket"]
+            summary_limit = min(
+                remaining - used - cost(header) - 1, 6144, SYSTEM_CHARS - len(initial) - len(header) - 1
+            )
+            excerpt, summary = _earlier(
+                db, row, focus, pid, before, readable, summary_limit, {r["ticket"] for r in recent}, compact
+            )
+            if excerpt is not None:
+                break
+            if not recent:
+                return None
+            used -= size(recent.pop())
+            compact = True
     if project:
         items = focus.defaults(items)
         initial = _initial(system, items)

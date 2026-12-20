@@ -265,6 +265,9 @@ def test_continuation_pages_cannot_replay_a_duplicate(lab, monkeypatch):
     proof = lab.ask(LOGS)
     assert "蓝湾资料" in proof["instructions"] and "暮云接口" in proof["instructions"]
     assert len(lab.queries) == 2
+    event=lab.service.skills.load_history(OWNER)[0]
+    assert event["last_read"]["coverage"]=="partial"
+    assert event["read_summary"]["coverage"]=="complete" and event["read_summary"]["pages"]==2
 
     def replay(runtime, subject, name, arguments, source_id):
         return one_at_a_time(
@@ -274,6 +277,8 @@ def test_continuation_pages_cannot_replay_a_duplicate(lab, monkeypatch):
     monkeypatch.setattr(IndependentDatabase, "execute", replay)
     assert set(lab.ask(LOGS)) == {"reply"}
     assert len(lab.queries) == 4
+    event=lab.service.skills.load_history(OWNER)[0]
+    assert event["read_summary"]["coverage"]=="invalid" and event["read_summary"]["returned"]==1
 
 
 def test_log_fragments_pin_the_original_revision(lab, monkeypatch):
@@ -300,3 +305,33 @@ def test_log_fragments_pin_the_original_revision(lab, monkeypatch):
 
     monkeypatch.setattr(IndependentDatabase, "execute", swap)
     assert set(lab.ask(LOGS)) == {"reply"}
+
+
+@pytest.mark.parametrize("fault",["missing","cursor","drift","over_limit"])
+def test_round_stops_on_page_failure_or_excessive_fetches(lab,monkeypatch,fault):
+    execute=IndependentDatabase.execute
+    calls=[]
+    def changed(runtime,subject,name,args,source_id):
+        if fault!="over_limit":
+            page=execute(runtime,subject,name,{**args,"page_size":1},source_id)
+        calls.append(1)
+        if fault=="over_limit":
+            page=execute(runtime,subject,name,{k:v for k,v in {**args,"page_size":1}.items() if k!="after"},source_id)
+            row=page["rows"][0]
+            row["id"]=100-len(calls)
+            row["evidence_id"]=f"fixture-{row['id']}"
+            page["next_cursor"]["id"]=str(row["id"])
+            page["total_matching"]=20
+        elif "after" in args:
+            if fault=="missing":
+                page.update(rows=[],returned=0)
+            elif fault=="cursor":
+                page.update(has_more=True,truncated=True,next_cursor=args["after"])
+            else:
+                page["total_matching"]+=1
+        return page
+    monkeypatch.setattr(IndependentDatabase,"execute",changed)
+    assert "未能核实" in lab.ask(LOGS)["reply"]
+    summary=lab.service.skills.load_history(OWNER)[0]["read_summary"]
+    assert summary["calls"]==len(calls)==(16 if fault=="over_limit" else 2)
+    assert summary["coverage"]==("partial" if fault=="over_limit" else "invalid")

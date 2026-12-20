@@ -118,9 +118,16 @@ def resume(
     with store_transaction(service.tasks) as db:
         _active(db, claim)
         _require(row["subject"] == subject)
-        task = conversation_followups.choose(db, service, row, action, family=family, code=code, day=day)
+        task = conversation_followups.choose(
+            db, service, row, action, family=family, code=code, day=day,
+            named_hours=wording and wording.named_hours,
+        )
         tid = task["task_id"]
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+        if (row.get("context", {}).get("selection") == "switch" and row["channel"] == "web"
+                and row["request_key"].startswith("shared:")):
+            db.execute("""UPDATE conversation_turn_contexts SET usage=json_object('taskSwitch', ?)
+                WHERE turn=?""", (row["request_key"][7:], row["id"]))
     if action in ("材料", "拟写", "改写"):
         from . import conversation_opinions
 

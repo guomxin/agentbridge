@@ -304,19 +304,39 @@ def require(db, subject, cid, routes, eid):
     return row
 
 
-def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=False):
+def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=False,
+           ordinary_sources=False, project_scope=None, selected_memory=()):
     # Direct replies and file operations do not consume the recent text window.
     # Filter before LIMIT, otherwise one confirmation disables early summaries.
     filters = """AND d.reply_hash IS NULL
         AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
         AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)""" if ordinary else ""
+    params = [cid, epoch, before if before is not None else 2**63-1]
+    if ordinary_sources:
+        # An unrelated question must not transitively import every earlier
+        # material, preference or summary. A deliberate quote is resolved and
+        # checked separately; this filter never removes its dependencies.
+        filters += """ AND d.skill IS NULL
+            AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id)
+            AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources ms WHERE ms.turn=t.id
+                AND NOT EXISTS (SELECT 1 FROM json_each(?) m WHERE m.key=ms.item AND m.value=ms.revision))
+            AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads sr WHERE sr.turn=t.id)
+            AND NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)
+            AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)"""
+        params.append(json.dumps({m["id"]: m["revision"] for m in selected_memory}))
+    if project_scope is not None:
+        # Missing project keys on older turns do not attest an unbound project.
+        filters += """ AND CASE WHEN json_valid(c.options) THEN
+            json_type(c.options,'$.project') IS NOT NULL AND json_extract(c.options,'$.project') IS ?
+            ELSE 0 END"""
+        params.append(project_scope.get("project"))
     selected = []
     for row in db.execute(
         """SELECT t.*,d.skill,d.reply_hash,c.usage FROM conversation_turns t
         LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
         WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<? """ + filters + " ORDER BY ticket DESC LIMIT ?",
-        (cid, epoch, before if before is not None else 2**63-1, limit),
+        (*params, limit),
     ):
         budget -= len(row["prompt"]) + len(row["answer"])
         if budget < 0:
@@ -327,6 +347,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
 
 def view(db, subject, routes, *, service=None, before=None):
     from . import conversation_decisions as decisions
+    from . import conversation_task_cancellation as cancellation
 
     cache = {"audience":"web"}
     catalog = None
@@ -377,6 +398,7 @@ def view(db, subject, routes, *, service=None, before=None):
                 if not decisions.permitted(db, service, turn, cache):
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
+                cancel = task and cancellation.projection(db, turn, task, status["revision"])
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
@@ -386,6 +408,7 @@ def view(db, subject, routes, *, service=None, before=None):
                     messages.append(
                         dict(
                             role=role,
+                            **({"cancelConfirmation":cancel} if idx and cancel else {}),
                             **({"contextUsage":usage} if usage and idx else {}),
                             **({"sharedFiles":attachments} if attachments and not idx else {}),
                             **({"document":document} if document and idx else {}),
@@ -467,6 +490,12 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body, dict) and body.get("action") == "taskFocus":
+            from . import conversation_task_focus
+            return conversation_task_focus.workspace(db,subject,routes,body,service)
+        if isinstance(body, dict) and body.get("action") == "taskCancel":
+            from . import conversation_task_cancellation
+            return conversation_task_cancellation.decide(db,subject,routes,body,service)
         if isinstance(body,dict) and body.get("action")=="mediaDelete":
             return conversation_media.delete(db,subject,routes,body)
         if isinstance(body,dict) and body.get("action")=="memory":

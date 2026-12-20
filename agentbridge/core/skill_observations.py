@@ -40,6 +40,20 @@ def record_page(store, owner, binding_id, capability, arguments, result):
                    (json.dumps(page), owner, binding_id))
 
 
+def record_round(store, owner, binding_id, summary):
+    """One terminal result per immutable load, even if a later page failed."""
+    if summary["capability"] not in READS:
+        raise ValueError("invalid read")
+    with store._connect() as db:
+        db.execute("""UPDATE skill_load_events SET payload_json=json_set(payload_json,
+                     '$.read_summary',json(?)) WHERE user_subject=? AND dedupe_key=?
+                     AND json_extract(payload_json,'$.status')='succeeded'
+                     AND json_type(payload_json,'$.read_summary') IS NULL
+                     AND EXISTS (SELECT 1 FROM skill_bindings WHERE binding_id=dedupe_key
+                         AND user_subject=skill_load_events.user_subject)""",
+                   (json.dumps(summary), owner, binding_id))
+
+
 def observed_usage(db, owner, *, limit=1000):
     """Bounded sample, no raw rejected skill labels, prompts or subject identifiers."""
     scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())
@@ -71,8 +85,8 @@ def observed_usage(db, owner, *, limit=1000):
             group['seen'].add(row['event'])
             group['loads'] += 1
             group['rejected'] += int(payload.get('status') == 'rejected')
-            coverage = (payload.get('last_read') or {}).get('coverage')
-            group['partial_reads'] += int(coverage == 'partial')
+            coverage = (payload.get('read_summary') or payload.get('last_read') or {}).get('coverage')
+            group['partial_reads'] += int(coverage in ('partial', 'invalid', 'unknown'))
             group['empty_reads'] += int(coverage == 'empty')
             group['optional_reads'] += len(payload.get('optional_resources_read') or [])
         if row['task_id']:

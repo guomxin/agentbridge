@@ -124,19 +124,71 @@ def test_source_changes_invalidate_history_and_never_select_a_same_named_replace
 def test_repeat_reorder_missing_fragment_album_and_old_generation(chat, projection, monkeypatch):
     monkeypatch.setattr(media, "PART", 80)
     album = sha256(b"one").hexdigest()
-    source = [attachment(pdf("A"))]
-    assert "未完整" in upload(chat, 11, source, album=album, missing=True)
-    assert "相册" in upload(chat, 13, source, album=album)
-    assert "相册" in upload(chat, 12, source, album=album)
+    source = [attachment(pdf("FIRST 7713"))]
+    partial = upload(chat, 11, [attachment(pdf("UNREAD 7711"))], album=album, missing=True)
+    assert "未完整" in partial and "已收 0 件" in partial
+    receipt = upload(chat, 13, source, album=album)
+    assert "已收 1 件" in receipt and "第 2 个文件" in receipt and "无法确认总数" in receipt
+    assert "已收 2 件" in upload(chat, 12, [attachment(pdf("LATE 7712"))], album=album)
     entries = [f for message in visible(chat) for f in message.get("sharedFiles", ())]
-    assert len(entries) == 2 and {e["order"] for e in entries} == {12, 13}
-    assert all(e["album"] == album[:12] for e in entries)
-    part = enqueue(chat, 17, source)[0]
-    assert chat.call("mediaPart", 17, **part)["allowed"]
-    assert not chat.call("mediaPart", 17, **dict(part, fileName="renamed.pdf"))["allowed"]
+    assert [(e["number"], e["order"], e["receivedPosition"]) for e in entries] == [(2, 13, 2), (3, 12, 1)]
+    assert all(e["album"] == album[:12] and e["albumReceived"] == 2 for e in entries)
+    for n, prompt in [(20, "附件清单"), (30, "提取相册第二张图片的数字"), (40, "相册第二张")]:
+        result = send(chat, n, prompt, host="nanobot")
+        text = result["directReply"]
+        assert "已收 2 件" in text and "无法确认总数" in text and "会话文件编号" in text
+        assert text.index("原消息 12 · 第 3 个文件") < text.index("原消息 13 · 第 2 个文件")
+        assert "771" not in text and "media" not in result and not result["history"]
+        if n > 20:
+            assert "无法按相册位置" in text
+    first = send(chat, 50, "核对第2个文件的原文", host="nanobot")["directReply"]
+    second = send(chat, 60, "核对第3个文件的原文", host="nanobot")["directReply"]
+    assert "FIRST 7713" in first and "7712" not in first and "7711" not in first
+    assert "LATE 7712" in second and "7713" not in second and "7711" not in second
+    assert not projection["calls"]
+    part = enqueue(chat, 70, source)[0]
+    assert chat.call("mediaPart", 70, **part)["allowed"]
+    assert not chat.call("mediaPart", 70, **dict(part, fileName="renamed.pdf"))["allowed"]
     chat.routes["pi"]["generation"] = "next"
-    assert chat.call("mediaPart", 17, **part)["mode"] == "stop"
+    assert chat.call("mediaPart", 70, **part)["mode"] == "stop"
     assert not visible(chat)
+
+
+def test_same_album_identifier_on_other_bot_never_joins_original_group(chat, projection):
+    album = sha256(b"duplicate").hexdigest()
+    for n, host in [(10, "pi"), (20, "nanobot")]:
+        receipt = upload(chat, n, [attachment(pdf(host))], host=host, album=album)
+        assert "已收 1 件" in receipt
+    listing = send(chat, 30, "查看附件清单")["directReply"]
+    assert listing.count("已收 1 件") == 2 and "已收 2 件" not in listing
+
+
+@pytest.mark.parametrize("fault", ["expired", "revoked", "replaced"])
+def test_same_named_same_page_late_reply_is_bound_to_original_version(chat, projection, fault):
+    upload(chat, 10, [attachment(pdf("OTHER 8888", "EARLY 1111"))])
+    assert "EARLY 1111" in send(chat, 20, "核对第1个文件第2页的数字", host="nanobot")["directReply"]
+    upload(chat, 30, [attachment(pdf("OTHER 9999", "LATER 2222"))])
+    assert "LATER 2222" in send(chat, 40, "核对第2个文件第2页的数字")["directReply"]
+    for n, prompt in [(50, "核对same.pdf第2页的数字"), (60, "同名附件第2页"), (70, "这页")]:
+        reply = send(chat, n, prompt)["directReply"]
+        assert "选择" in reply and "1111" not in reply and "2222" not in reply
+    mismatch = send(chat, 80, "第1个文件第1页", host="nanobot", reply=21)["directReply"]
+    assert "页码与请求不一致" in mismatch and "8888" not in mismatch
+    delayed = send(chat, 90, "这页", host="nanobot", reply=21)["directReply"]
+    assert "EARLY 1111" in delayed and "2222" not in delayed and "OTHER" not in delayed
+    with store_transaction(chat.store) as db:
+        ref = db.execute("SELECT id FROM conversation_media_refs WHERE slot=1").fetchone()[0]
+        if fault == "expired":
+            db.execute("UPDATE conversation_media_refs SET expires=0 WHERE id=?", (ref,))
+        elif fault == "revoked":
+            media._revoke(db, ref)
+        else:
+            db.execute("UPDATE conversation_media_bytes SET body=? WHERE ref=?", (pdf("FORGED"), ref))
+    refused = send(chat, 100, "核对本页的数字", host="nanobot", reply=21)
+    assert all(mark not in str(refused) for mark in ("1111", "2222", "FORGED", "OTHER"))
+    assert "未能核实" in refused["directReply"] or media.UNAVAILABLE in refused["directReply"]
+    assert "LATER 2222" in send(chat, 110, "核对第2个文件第2页的数字", host="nanobot")["directReply"]
+    assert not projection["calls"]
 
 
 def test_sandbox_static_images_and_scanned_pdf():
@@ -432,7 +484,8 @@ def test_exact_checks_follow_the_extraction_cutoff_even_when_quoted(chat, projec
 @pytest.mark.parametrize("text,score", [("0007", 0.94), ("0017", 0.1), ("1O07", 0.99), ("O128", 1.0)])
 def test_ocr_uncertainty_never_turns_a_candidate_into_an_exact_value(text, score):
     request = media.EXACT.fullmatch("核对第一张图片的数字")
-    extracted = {"text": text, "method": "ocr", "confidence": score}
+    extracted = {"text": text, "method": "ocr", "confidence": score,
+                 "regions": [{"score": score, "review": False}]}
     value = media._text_decision({"slot": 1}, 1, extracted, request)
     assert "查看原页" in value["reply"] and text not in value["reply"]
     assert value["evidence"][-1]["excerpt"]["result"] == "review"

@@ -4,7 +4,10 @@ import base64
 import io
 
 
-def pdf(*labels):
+def pdf(*labels, images=None):
+    """Use plain text rows and optional independent 800x200 JPEG illustrations."""
+    images = images or {}
+    assert all(0 <= index < len(labels) for index in images)
     sections = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Count {len(labels)} /Kids [{' '.join(str(4 + i * 2) + ' 0 R' for i in range(len(labels)))}] >>".encode(),
@@ -12,13 +15,29 @@ def pdf(*labels):
     ]
     for index, label in enumerate(labels):
         assert label.isascii() and not any(ch in label for ch in "()\\")
-        content = f"BT /F1 32 Tf 28 95 Td ({label}) Tj ET".encode("ascii")
+        content = b"".join(
+            f"BT /F1 32 Tf 28 {190 - 48 * pos} Td ({row}) Tj ET\n".encode("ascii")
+            for pos, row in enumerate(label.splitlines())
+        )
+        resource = b""
+        if index in images:
+            ref = 4 + len(labels) * 2 + sorted(images).index(index)
+            resource = f"/XObject << /Graphic {ref} 0 R >> ".encode()
+            content += b"q 520 0 0 130 28 8 cm /Graphic Do Q\n"
         sections.extend(
             [
-                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 760 240] /Resources << /Font << /F1 3 0 R >> >> "
-                + f"/Contents {5 + 2 * index} 0 R >>".encode(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 760 240] /Resources << /Font << /F1 3 0 R >> "
+                + resource + f">> /Contents {5 + 2 * index} 0 R >>".encode(),
                 f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
             ]
+        )
+    for index in sorted(images):
+        body = images[index]
+        sections.append(
+            b"<< /Type /XObject /Subtype /Image /Width 800 /Height 200 "
+            b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
+            + f"/Length {len(body)} >>\nstream\n".encode()
+            + body + b"\nendstream"
         )
     result = b"%PDF-1.4\n"
     offsets = b"0000000000 65535 f \n"
@@ -34,11 +53,15 @@ def pdf(*labels):
     )
 
 
-def picture(label="ZEBRA 4628", fmt="PNG", **params):
+def picture(label="ZEBRA 4628", fmt="PNG", *, angle=0, bounds=None, **params):
     from PIL import Image, ImageDraw, ImageFont
 
     image = Image.new("RGB", (800, 200), "white")
     ImageDraw.Draw(image).text((45, 45), label, font=ImageFont.load_default(size=76), fill="black")
+    if angle:
+        image = image.rotate(angle, expand=True, fillcolor="white")
+    if bounds:
+        image.thumbnail(bounds)
     result = io.BytesIO()
     image.save(result, format=fmt, **params)
     return result.getvalue()

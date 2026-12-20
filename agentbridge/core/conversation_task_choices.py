@@ -4,6 +4,7 @@ The menu lives on its issuing turn. Only the immediately following ticket in
 this epoch can spend it, using a complete receipt frozen before that intake.
 Neither a shared Web render nor a different Bot can attest to that delivery.
 """
+import hmac
 import json
 import re
 import secrets
@@ -11,6 +12,7 @@ import time
 import unicodedata
 
 from . import conversation_context as context
+from . import conversation_task_focus as focus
 from . import conversations as conv
 from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
@@ -32,6 +34,8 @@ def command(text):
     text = unicodedata.normalize("NFKC", text).strip().replace(" ", "").removesuffix("。")
     if text in _MENU:
         return _MENU[text]
+    if text in {"退出事项", "退出当前事项", "退出选择"}:
+        return "exit"
     if _ORDINAL.fullmatch(text) or _CODE.fullmatch(text):
         return "pick"
     if re.match(r"(?:我)?(?:选|选择)(?:第?[一二两三四五六七八九0-9]|码)", text):
@@ -179,6 +183,11 @@ def _tickets(db, row, family):
     )
 
 
+def _key(db, row, code):
+    key = db.execute("SELECT secret FROM conversation_context_keys WHERE singleton=1").fetchone()[0]
+    return hmac.digest(key, conv.digest("task-choice", row["subject"], code).encode(), "sha256").hex()
+
+
 def _codes(db, row):
     # Avoid reissuing a live code even in another chat of the same owner.
     reserved = {key for key, in db.execute(
@@ -187,8 +196,8 @@ def _codes(db, row):
            WHERE t.subject=? AND t.created>? AND json_extract(c.options,'$.taskMenu.expires')>?""",
         (row["subject"], time.time() - 2 * _TTL, time.time()),
     )}
-    numbers = [str(n) for n in range(1000, 10000) if str(n) not in reserved]
-    return secrets.SystemRandom().sample(numbers, min(5, len(numbers)))
+    numbers = secrets.SystemRandom().sample(range(1000, 10000), min(9000, 5 + len(reserved)))
+    return [str(n) for n in numbers if str(n) not in reserved and _key(db, row, str(n)) not in reserved][:5]
 
 
 def offer(service, claim, family, *, fallback=None):
@@ -209,14 +218,20 @@ def offer(service, claim, family, *, fallback=None):
             except (ValueError, KeyError, PermissionError):
                 continue
             code = available.pop()
-            choices[code] = [ticket, version]
+            if not choices:
+                example = code
+            choices[_key(db, row, code)] = [ticket, version]
             lines.append(f"{len(choices)}. {label}　选 {code}")
         if not choices:
+            # Preserve any existing barrier. An empty initial conversation
+            # has neither an invalid selection nor a menu to acknowledge.
             return {"reply": fallback or "没有可核实的候选，请先在共享会话查看原任务或原清单。"}
-        lines.append(f"最多列出最近 5 项。请在本私聊 5 分钟内发送对应选择码，例如「选 {next(iter(choices))}」，"
+        focus.set_state(db, row, "pending")
+        lines.append(f"最多列出最近 5 项。请在本私聊 5 分钟内发送对应选择码，例如「选 {example}」，"
                      "或直接回复本条「选第一项」。仅本会话下一条消息有效，选中后再发指令。")
         answer = "\n".join(lines)
         menu = dict(entries=choices, generation=conv.endpoints(db, row["subject"])[row["endpoint"]]["generation"],
+                    protocol=2,
                     expires=time.time() + _TTL, answer=conv.digest(answer))
         db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.taskMenu',json(?)) WHERE turn=?",
                    (json.dumps(menu), row["id"]))
@@ -253,18 +268,18 @@ def pick(service, claim):
             (parent, row["subject"], row["conversation"], row["epoch"], row["endpoint"],
              row["cursor_revision"], row["ticket"], row["ticket"]),
         ).fetchone()
-        if not entry or not entry["menu"]:
+        if not entry or not entry["menu"] or not focus.waiting_for(db, row, parent):
             return {"reply": _RETRY}
         menu = json.loads(entry["menu"])
         route = conv.endpoints(db, row["subject"])[row["endpoint"]]
-        if (menu["expires"] <= time.time() or menu["generation"] != route["generation"]
+        if (menu.get("protocol") != 2 or menu["expires"] <= time.time() or menu["generation"] != route["generation"]
                 or menu["answer"] != conv.digest(entry["answer"])
                 or not context.source(db, row, entry["ticket"])):
             return {"reply": _RETRY}
         entries = menu["entries"]
         text = unicodedata.normalize("NFKC", claim.message).strip().replace(" ", "").removesuffix("。")
         if match := _CODE.fullmatch(text):
-            code = match[1]
+            code = _key(db, row, match[1])
         elif (ordinal := _ORDINAL.fullmatch(text)) and ctx["selected"] == entry["ticket"]:
             raw = ordinal[1].replace("两", "二")
             n = int(raw) if raw.isascii() else "一二三四五".index(raw) + 1

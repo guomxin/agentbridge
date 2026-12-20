@@ -30,12 +30,15 @@ def test_summary_kill_switches_are_independent_and_derived_answers_are_filtered(
     with chat.store._connect() as db:
         assert not db.execute("""SELECT 1 FROM conversation_summaries s JOIN conversation_turns t ON s.turn=t.id
                               WHERE t.answer='标记青色'""").fetchone()
-    send(chat, 240, "另一个问题", "标记蓝色")
+    send(chat, 240, "复述刚才回答", "标记蓝色", reply=231)
+    unrelated = send(chat, 245, "另一个问题", "独立回答")
+    assert "标记青色" not in str(unrelated) and "标记蓝色" not in str(unrelated)
     monkeypatch.setenv(ENV, "summary-read")
     result = send(chat, 250, "运输上限", "没找到")
     assert not any(t in str(result) for t in ["标记青色", "标记蓝色", "六箱"])
     view = str(memory.visible(chat))
     assert "标记青色" not in view and "标记蓝色" not in view and "原文保留" in view
+    assert "独立回答" in view
     chat.management("clear")
     with chat.store._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_summary_reads").fetchone()

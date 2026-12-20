@@ -506,14 +506,16 @@ class SkillWorkbench:
             for item in items:
                 item['feedback'] = {'available': False, 'receipt': None}
                 page = item.pop("last_read", None)
+                summary = item.pop("read_summary", None)
                 try: context = self._load_feedback_context(db, owner, item['event_id'])
                 except KeyError: continue
-                if page:
+                if page or summary:
                     from .business_skills import SkillRejected, validate_binding
                     try:
                         binding = self.store.binding(owner, context["binding_id"])
-                        validate_binding(self.authoring.service, owner, binding, capability=page["capability"])
-                        item["last_read"] = page
+                        validate_binding(self.authoring.service, owner, binding, capability=(summary or page)["capability"])
+                        if page: item["last_read"] = page
+                        if summary: item["read_summary"] = summary
                     except (KeyError, SkillRejected, PermissionError):
                         pass
                 fid = str(uuid5(NAMESPACE_URL, _json(['agentbridge.load-feedback.v1', owner, item['event_id']])))

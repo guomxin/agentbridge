@@ -3,6 +3,8 @@ import hashlib
 import json
 from urllib.parse import quote
 
+from agentbridge.core.conversation_controls import enabled
+from agentbridge.core.session_secrets import SessionSecretError, _default_protector
 from agentbridge.database.content import plain_text, CONTENT_MODES, COMMENT_MODES
 
 
@@ -30,6 +32,34 @@ def source_reference(source_id, row, base_url=''):
             'source_revision_hash': revision}
 
 
+def _context(plan, source, comment, revision, offset):
+    return json.dumps(['database.comment-fragment.v1', plan.comment_scope, source, int(comment), revision, offset]).encode()
+
+
+def verify_comment_scope(plan, source, arguments):
+    """Check the exact authorization, filters and next offset before contacting the source."""
+    from agentbridge.database.independent import DatabaseRejected
+
+    if not plan.comments or 'expected_revision' not in arguments:
+        return None
+    if not enabled('comment-continuation'):
+        raise DatabaseRejected('DATABASE_COMMENT_CONTINUATION_DISABLED')
+    context = _context(plan, source, arguments['comment_id'], arguments['expected_revision'],
+                       arguments.get('text_offset', 0))
+    try:
+        return _default_protector().unprotect(bytes.fromhex(arguments['comment_scope']), context=context)
+    except (SessionSecretError, KeyError, ValueError):
+        raise DatabaseRejected('DATABASE_COMMENT_SCOPE_CHANGED') from None
+
+
+def _identity(row, departments):
+    # Log content has a separate revision. Reparenting a comment, replacing
+    # its author or changing the actual department tree invalidates the chain.
+    keys = ('id', 'work_log_id', 'created_at', 'commenter_id', 'log_date', 'user_id')
+    values = [departments, *(str(row.get(k)) for k in keys)]
+    return hashlib.sha256(json.dumps(values).encode()).digest()
+
+
 def prepare_evidence_page(result, plan, arguments, base_url=''):
     """Trim by serialized character budget; retain complete pagination metadata."""
     from agentbridge.database.independent import DatabaseRejected
@@ -51,7 +81,14 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
                 fingerprint=scope_fingerprint, members_included=False,
                 roots=[d for d in full_scope['departments'] if d['id'] in full_scope['root_ids']],
                 detail_note='完整成员清单省略；可用目录逐级查看（独立请求非冻结快照），或按需 include_diagnostics=true。')
-    selector = 'comment_id=该行 id（非 work_log_id）' if plan.comments else 'log_id=该行 id'
+    expected_identity = verify_comment_scope(plan, result['source_id'], arguments)
+    protector = _default_protector() if plan.comments and enabled('comment-continuation') else None
+    def issue(row, offset):
+        if protector is not None:
+            context = _context(plan, result['source_id'], row['id'], row['source_revision_hash'], offset)
+            row['comment_scope'] = protector.protect(_identity(row, scope_fingerprint), context=context).hex()
+
+    selector = 'comment_id=该行 id（非 work_log_id）、该行最新的 comment_scope' if plan.comments else 'log_id=该行 id'
     result['analysis'] = {'status':'evidence_ready', 'mode':plan.mode or 'read', 'performed_by':'calling_agent',
         'instructions':[(COMMENT_MODES if plan.comments else CONTENT_MODES).get(plan.mode, '返回原始正文证据；需要业务归纳时按当前适用的业务助手执行。'),
                         f'记录按 next_cursor 读至 has_more=false。长正文保留来源、日期、模式和筛选，移除 after，传 {selector}、text_offset=next_text_offset、expected_revision=source_revision_hash 续读至 next_text_offset=null，连续合并后才算全文。']}
@@ -62,6 +99,10 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         row.update(source_reference(result['source_id'], row, base_url))
         if arguments.get('expected_revision') and arguments['expected_revision'] != row['source_revision_hash']:
             raise DatabaseRejected('DATABASE_CONTENT_CHANGED')
+        if expected_identity is not None and _identity(row, scope_fingerprint) != expected_identity:
+            raise DatabaseRejected('DATABASE_COMMENT_SCOPE_CHANGED')
+        # A compact, complete row may be re-read verbatim at offset zero.
+        issue(row, 0)
         if plan.evidence_format == 'compact':
             # Paragraphs carry the text once; raw/full text remains in the source viewer.
             if not row.get('passages'):
@@ -100,6 +141,10 @@ def prepare_evidence_page(result, plan, arguments, base_url=''):
         row.pop('matches', None)
         row['text_offset'] = offset
         row['next_text_offset'] = end if end < len(text) else None
+        if plan.comments and end < len(text):
+            if protector is None:
+                raise DatabaseRejected('DATABASE_COMMENT_CONTINUATION_DISABLED')
+            issue(row, end)
         row['content_complete'] = offset == 0 and end == len(text)
         row['total_text_chars'] = len(text)
     if 'text_offset' in arguments and rows:

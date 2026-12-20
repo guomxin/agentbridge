@@ -113,3 +113,118 @@ def test_choice_cannot_change_original_person_or_database(lab, chat):
     chat(skills.LOGS, "总结")
     assert "未重新查询" in chat("换成昨天的日志", choose={**skills.MODE, "source_id": "other"})["directReply"]
     assert len(lab.queries) == 1
+
+
+@pytest.mark.parametrize("question", ["那昨天呢？", "换成昨天", "昨天的呢", "再核实一下", "改查2026-09-01"])
+def test_refresh_and_rewrite_do_not_leak_previous_material(lab, chat, question):
+    chat(skills.LOGS, "旧总结")
+    assert chat("改三条", "三条旧证据")["history"][0]["answer"] == "旧总结"
+    assert chat("不要查，只改写", "保留不确定")["history"]
+    assert len(lab.queries) == 1
+    answer = chat(question, "结果")
+    assert not answer["history"] and len(lab.queries) == 2
+    assert "旧证据" not in str(answer) and "保留不确定" not in str(answer)
+    expected = (
+        "2026-08-30"
+        if "核实" in question
+        else "2026-09-01"
+        if "09-01" in question
+        else str(datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1))
+    )
+    assert lab.queries[-1]["arguments"]["start_date"] == expected
+
+
+def test_switch_and_clarification_require_unambiguous_parameters(lab, chat):
+    chat(skills.LOGS, "原范围")
+    for prompt in [
+        "换个人",
+        "换成项目蓝湾",
+        "换成昨天和前天",
+        "换成2026-02-29",
+        "不要查，只根据评论判断是否完成",
+    ]:
+        assert "未重新查询" in chat(prompt, reply=1)["directReply"]
+    assert len(lab.queries) == 1
+    chat("换成人员编号18", "换人", reply=1)
+    assert lab.queries[-1]["arguments"]["user_id"] == 18
+    chat("换成昨天", "新日期")
+    assert lab.queries[-1]["arguments"]["user_id"] == 18
+    chat("换成项目编号32", "项目范围", reply=1)
+    assert "蓝湾资料" in chat("再核实一下", "项目再读")["skillSystem"]
+
+
+def test_comment_followup_has_separate_read_and_evidence(lab, chat):
+    grant_comments(lab)
+    chat(skills.LOGS, "日志总结")
+    result = chat("按评论复核", "不能判断")
+    assert not result["history"] and "评论独有标记" in result["skillSystem"]
+    assert "关联日志禁入标记" not in str(result) and "蓝湾资料" not in str(result)
+    assert [r["capability"] for r in lab.queries] == ["database.logs.query", COMMENTS]
+    assert "未重新查询" in chat("按这条的评论判断是否完成", reply=1)["directReply"]
+    assert len(lab.queries) == 2
+
+
+COMMENTS = "database.comments.analyze"
+
+
+def grant_comments(lab):
+    IndependentDatabase(lab.service.home).grants.set(
+        OWNER, ["database.directory", "database.logs.query", COMMENTS], source_id=skills.SOURCE
+    )
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_direct_comment_authorization_and_empty_evidence(lab, manual):
+    prompt = skills.LOGS + "下的评论，只根据评论判断是否完成"
+    mode = skills.MODE if manual else None
+    assert "不能判断" in lab.ask(prompt, mode)["reply"]
+    assert not lab.queries
+    grant_comments(lab)
+    result = lab.ask(prompt, mode)
+    assert "评论独有标记" in result["instructions"] and "关联日志禁入标记" not in str(result)
+    assert "未查到评论" in lab.ask(prompt.replace("17", "18"), mode)["reply"]
+    assert all(q["capability"] == COMMENTS for q in lab.queries)
+    assert {
+        event["read_summary"]["coverage"]
+        for event in lab.service.skills.load_history(OWNER)
+        if "read_summary" in event
+    } == {"complete", "empty"}
+
+
+def test_round_receipt_covers_fragments_and_rejects_missing_tail(lab, monkeypatch):
+    from tests.support import skill_three_host_scenarios as scenarios
+
+    grant_comments(lab)
+    prompt = skills.LOGS + "下的评论，只根据评论判断是否完成"
+    text = "开头" + "甲" * 16000 + "仅尾部更正"
+    monkeypatch.setattr(scenarios, "COMMENT_TEXT", text)
+    assert text in lab.ask(prompt)["instructions"]
+    receipt = lab.service.skills.load_history(OWNER)[0]["read_summary"]
+    assert receipt["coverage"] == "complete" and receipt["pages"] == 1 and receipt["fragments"] > 0
+    original = IndependentDatabase.execute
+
+    def corrupt(runtime, subject, capability, args, sid):
+        page = original(runtime, subject, capability, args, sid)
+        if "text_offset" in args:
+            page["rows"][0]["passages"][0]["text"] = "缺失"
+        return page
+
+    monkeypatch.setattr(IndependentDatabase, "execute", corrupt)
+    assert "不能判断" in lab.ask(prompt)["reply"]
+    receipt = lab.service.skills.load_history(OWNER)[0]["read_summary"]
+    assert receipt["coverage"] == "invalid" and receipt["returned"] == 0
+
+
+@pytest.mark.parametrize("suffix", ["，北桥项目", "，要求严格同一时点的结论", "，不要查，只根据评论判断"])
+def test_unsupported_filters_do_not_widen_scope(lab,suffix):
+    assert "reply" in lab.ask(skills.LOGS+suffix,skills.MODE)
+    assert not lab.queries
+
+
+def test_comment_mode_does_not_lose_explicit_day_basis_or_project(lab):
+    grant_comments(lab)
+    prompt=skills.LOGS+"下的评论，项目编号32，按评论日期复核"
+    result=lab.ask(prompt)
+    assert "comment_created_at" in result["instructions"]
+    assert "评论独有标记" in result["instructions"]
+    assert "关联日志禁入标记" not in str(result)

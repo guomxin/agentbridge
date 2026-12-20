@@ -7,6 +7,8 @@ from dataclasses import replace
 from . import conversation_followups as followups
 from . import conversation_worklog as worklog
 from . import conversation_task_choices as choices
+from . import conversation_task_focus as focus
+from .conversation_controls import enabled
 from . import skill_continuity
 from .business_skills import skill_bundle, validate_binding
 from .endpoint_instances import instance_key
@@ -254,15 +256,18 @@ def _reply(service, claim, tid, text=None):
         )
     code = task["code"]
     text += f"\n任务编号 {code}"
-    if task["status"] == "outcome_unknown":
+    if text.startswith("待确认取消"):
+        text += "。"
+    elif task["status"] == "outcome_unknown":
         text += f"。仅查看进度可发送「查看原任务 {code}」。"
     elif task.get("canRestore"):
-        text += f"。原卡已失效。请发送「恢复原任务 {code}」重新核对材料。"
+        text += (f"。原卡已失效。原卡个人修改不会自动带入，恢复后请在工作台核对可恢复内容。"
+                 f"请发送「恢复原任务 {code}」重新核对材料。")
     elif task["status"] in ACTIVE_TASK_STATUSES:
         text += f"。在工作台打开原任务，按可信卡提示操作。完成后可发送「继续原任务 {code}」。"
-    if task.get("canModify"):
+    if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"
-    result = {"reply": text}
+    result = {"reply": text, "outcome": "lookup" if task["status"] == "outcome_unknown" else "continue"}
     if binding:
         snap = binding["snapshot"]
         result["skill"] = {
@@ -411,7 +416,7 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
 
 def original_command(question, *, service, claim, disabled):
     try:
-        if claim and claim.row["channel"] == "telegram" and choices.command(question):
+        if claim and choices.command(question):
             return True
         follow = followups.parse(question)
         if question.strip().startswith(("回到第", "回到刚才", "切回第", "切回任务", "切回原任务")):
@@ -445,15 +450,26 @@ def route(
     from .conversation_skills import _authorized
 
     sid = decision.get("id")
+    follow = None
+    ctx = claim.row.get("context") or {}
     try:
-        if claim.row["channel"] == "telegram" and (command := choices.command(question)):
+        if command := choices.command(question):
             if decision["status"] != "ordinary" or claim.choice:
                 return {"reply": "请单独选择事项，不要指定其他助手。"}
             _require(_authorized(service, subject, token, host) and still_active())
+            if command == "exit":
+                focus.block(service, claim, exit_task=True)
+                return {"reply": "已退出当前事项。未取消或修改任何任务。"}
+            if claim.row["channel"] != "telegram":
+                return {"reply": "请在网页点选对应消息的「切回此事项」或「引用这条」。私聊选码只能在原私聊使用。"}
             if command == "invalid":
+                focus.block(service, claim)
                 return {"reply": "请只发送一个选择码或回复候选消息选择一项。未执行操作。"}
             if command == "pick":
-                return choices.pick(service, claim)
+                picked = choices.pick(service, claim)
+                if picked["reply"] == choices._RETRY:
+                    focus.block(service, claim)
+                return picked
             return choices.offer(service, claim, command)
         # Explicit date-based recovery is read-only, including when the
         # referenced authorization just became ready on a different surface.
@@ -474,7 +490,17 @@ def route(
                 still_active,
                 day=target[0],
             )
-        follow = pending.previous_item(service, claim, question) or followups.parse(question)
+        switch = pending.previous_item(service, claim, question)
+        follow = switch or followups.parse(question)
+        if follow and follow.contextual:
+            with service.tasks._connect() as db:
+                if not followups.last_reference(db, claim.row):
+                    return None
+        if follow and not enabled("task-actions") and follow.action not in ("查看", "材料"):
+            return {"reply": "共享任务操作已暂停。请在工作台核对原任务。"}
+        if follow and not follow.code:
+            with service.tasks._connect() as db:
+                focus.guard(db, claim.row)
         if follow and (follow.detail or follow.hours and not follow.code or follow.action in ("材料", "拟写", "改写")):
             with service.tasks._connect() as db:
                 db.execute("BEGIN")
@@ -483,6 +509,10 @@ def route(
             if decision["status"] != "ordinary" or claim.choice:
                 return {"reply": "请单独发送原任务指令，不要选择其他助手。"}
             _require(_authorized(service, subject, token, host) and still_active())
+            if switch and ctx.get("selected") and (ctx["selection"] == "focus" or switch.family == "oa"):
+                # The verified return refers to a different business turn in
+                # the same frozen view. Keep all version and receipt checks.
+                claim = replace(claim, row=dict(claim.row, context=dict(ctx, selected=None, selection="switch")))
             return resume(
                 service,
                 subject,
@@ -503,7 +533,12 @@ def route(
         request = None if kind else worklog.parse(question, decision.get("profile"), today=today)
         if not kind and not request:
             return {"reply": "请明确要办理的待办序号，或工作日志的日期和 OA 来源。"} if sid else None
-        ctx = claim.row.get("context") or {}
+        if kind in ("single", "batch") or request:
+            if not enabled("task-actions"):
+                return {"reply": "共享任务操作已暂停。请在工作台核对原任务。"}
+            if kind and not pending.selection(question).code:
+                with service.tasks._connect() as db:
+                    focus.guard(db, claim.row)
         if ctx.get("selected") and (not kind or kind == "query"):
             return {"reply": "新建业务与本次引用不能合并，请先取消引用或退出事项。"}
         expected = "oa-pending" if kind else "oa-work-log"
@@ -550,6 +585,8 @@ def route(
             and _authorized(service, subject, token, host) and still_active()
         ):
             return choices.offer(service, claim, exc.menu, fallback=str(exc))
+        if follow and not getattr(exc, "menu", None) and ctx:
+            focus.block(service, claim)
         return {"reply": str(exc)}
     except (ValueError, KeyError, PermissionError):
         return {"reply": "无法核实本次业务请求、原任务或权限。请在工作台查看原任务，勿重复提交。"}

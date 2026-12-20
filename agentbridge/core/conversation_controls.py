@@ -17,6 +17,8 @@ FEATURES = frozenset(
         "memory-read",
         "memory-write",
         "skill-upgrade",
+        "task-actions",
+        "comment-continuation",
         "opinion",
         "opinion-preferences",
         "files",

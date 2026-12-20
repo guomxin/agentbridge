@@ -52,6 +52,9 @@ _LOG_SCOPE_KEYS = frozenset({"user_id", "start_date", "end_date_exclusive"})
 _LOG_CHUNK_KEYS = frozenset({"log_id", "text_offset", "expected_revision"})
 
 
+COMMENT_TEXT = "评论独有标记，收到。"
+
+
 def _unnarrowed_day_log_query(args):
     """Require full-day owner scope with zero narrowing filters (matching skill_observations)."""
     if not isinstance(args, dict):
@@ -212,6 +215,7 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
     def execute_db(_db, subject, capability, arguments, grant, source_id, **opts):
         if (subject, source_id) != (owner, SOURCE) or capability not in (
             "database.logs.query",
+            "database.comments.analyze",
             "database.directory",
         ):
             raise PermissionError("Only the synthetic records are available")
@@ -265,8 +269,20 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
                 ]
         else:
             plan = compile_query(capability, arguments)
+            if capability == "database.comments.analyze":
+                from agentbridge.database.content import add_evidence
+                from agentbridge.database.evidence import prepare_evidence_page
+
+                day = arguments["start_date"]
+                rows = [dict(id=92, user_id=17, log_date=day, created_at=day+" 10:10:00",
+                             work_log_id=71, commenter_id=18, log_content="关联日志禁入标记",
+                             content=COMMENT_TEXT,project_id=32)] if (str(arguments["user_id"])=="17"
+                            and str(arguments.get("project_id",32))=="32") else []
+                page = dict(source_id=source_id, capability=capability, rows=rows, truncated=False, query_id='synthetic',sql_sha256='fixture')
+                add_evidence(page, plan, len(rows))
+                return prepare_evidence_page(page, plan, arguments)
             candidates = [
-                {**row, "user_id": 17, "fullname": "郑平"} for row in RECORDS
+                {**row, "user_id": 17, "fullname": "郑平", "project_id":32} for row in RECORDS
             ] + [
                 {
                     "log_id": 73,
@@ -295,6 +311,7 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
                 if arguments.get("start_date", "")
                 <= r["log_date"]
                 < arguments.get("end_date_exclusive", "9999-12-31")
+                and str(arguments.get("project_id",r.get("project_id"))) == str(r.get("project_id"))
                 and arguments.get("log_type", "DAILY") == "DAILY"
                 and str(arguments.get("user_id", r["user_id"])) == str(r["user_id"])
                 and str(arguments.get("log_id", r["log_id"])) == str(r["log_id"])

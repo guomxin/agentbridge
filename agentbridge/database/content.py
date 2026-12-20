@@ -106,8 +106,10 @@ INPUT_SCHEMAS = {
         **{k: v for k, v in FILTER_PROPERTIES.items() if k != 'has_comments'},
         **PAGE_PROPERTIES,
         'comment_id': {**ID_SCHEMA, 'description': '精确评论标识，传返回行的 id。日期仍必填。log_id 仅筛选关联日志。'},
+        'comment_scope': {'type': 'string', 'pattern': '^[0-9a-f]{64,256}$',
+                          'description': '按版本核对或续读评论时必填。原样传该行最新的 comment_scope，缺少凭证或范围变化时从头核对。'},
         'text_offset': {**PAGE_PROPERTIES['text_offset'], 'description':
-                        '仅 comment_id 续读。保留来源、日期、模式和筛选，移除 after，传 next_text_offset 及对应评论正文版本。'},
+                        '仅 comment_id 续读。保留来源、日期、模式和筛选，移除 after，传 next_text_offset、comment_scope 及对应评论正文版本。'},
         'commenter_id': ID_SCHEMA, 'mode': {'enum': list(COMMENT_MODES), 'default': 'feedback'},
         'date_basis': {'enum': ['comment_created_at', 'log_date'], 'default': 'comment_created_at'},
         'search_in': {'enum': ['comments', 'logs', 'both'], 'default': 'comments'}}, DATES),
@@ -141,6 +143,7 @@ class QueryPlan:
     include_descendants: bool = False
     max_chars: int = 12000
     evidence_format: str = 'compact'
+    comment_scope: str | None = None
 
 
 def department_scope_sql(descendants):
@@ -378,12 +381,9 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                 else:
                     where += ' AND l.type_code = %s'
                     params.append(types[0])
-        if 'log_id' in arguments:
+        if not comments and 'log_id' in arguments:
             where += ' AND l.id = %s'
             params.append(positive_id(arguments['log_id']))
-        if comments and 'comment_id' in arguments:
-            where += ' AND m.id = %s'
-            params.append(positive_id(arguments['comment_id']))
         for name, column in (('user_id', 'l.user_id'), ('project_id', 'l.project_id'),
                              ('department_id', 'u.dept_id'), ('commenter_id', 'm.user_id')):
             if name == 'department_id' and prefix:
@@ -600,6 +600,11 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
             raise ValueError()
         if arguments.get('text_offset', 0) > 0 and 'expected_revision' not in arguments:
             raise ValueError()
+        if 'comment_scope' in arguments:
+            stamp = arguments['comment_scope']
+            if ('expected_revision' not in arguments or not isinstance(stamp, str)
+                    or not re.fullmatch(schema['properties']['comment_scope']['pattern'], stamp)):
+                raise ValueError()
         evidence_format = arguments.get('evidence_format', 'compact')
         if type(max_chars) is not int or not 4000 <= max_chars <= 14000 or evidence_format not in ('compact', 'full'):
             raise ValueError()
@@ -608,6 +613,18 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         order = arguments.get('order', 'desc' if capability == 'database.logs.query' else 'asc')
         if order not in ('asc', 'desc'):
             raise ValueError()
+        comment_scope = None
+        if comments:
+            # Switching from a list to one comment adds a row selector. Bind
+            # that row and its parent separately from the original filters.
+            filters = [source_scope, capability, mode, order, search_in, operator, prefix + base, params]
+            comment_scope = hashlib.sha256(json.dumps(filters, default=str).encode()).hexdigest()
+            if 'log_id' in arguments:
+                base += ' AND l.id = %s'
+                params.append(positive_id(arguments['log_id']))
+            if exact_comment:
+                base += ' AND m.id = %s'
+                params.append(positive_id(arguments['comment_id']))
         count_statement = prefix + 'SELECT count(*) AS total_matching' + base
         count_params = list(params)
         scope = hashlib.sha256((source_scope + capability + str(mode) + order + count_statement + json.dumps(count_params, default=str, ensure_ascii=True)).encode()).hexdigest()
@@ -633,7 +650,8 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                 select += ",to_jsonb(l)->>'updated_at' AS updated_at"
         return QueryPlan(prefix + select + base + f' ORDER BY {ordering_date} {order.upper()},{ordering_id} {order.upper()}', params, page_size,
                          count_statement, count_params, scope, 'created_at' if comments else 'log_date',
-                         tuple(words), mode, comments, date_basis, order, roots, descendants, max_chars, evidence_format)
+                         tuple(words), mode, comments, date_basis, order, roots, descendants, max_chars, evidence_format,
+                         comment_scope)
     except (KeyError, ValueError, TypeError, OverflowError):
         raise ValueError('INVALID_DATABASE_ARGUMENTS') from None
 

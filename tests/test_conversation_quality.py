@@ -1,0 +1,212 @@
+"""Oracles are only available to controlled tests, never inferred from success."""
+
+from copy import deepcopy
+import json
+
+import pytest
+
+from agentbridge.core import conversation_quality as quality
+from tests import test_conversation_log_followups as fixture
+
+chat, lab, skills, OWNER = fixture.chat, fixture.lab, fixture.skills, fixture.OWNER
+
+
+def test_observed_turns_and_unknown_denominators(lab, chat):
+    chat(skills.LOGS, "不把合成回答写进指标")
+    chat("改三条", "保持原意")
+    chat("查询日志，然后取消原任务")
+    assert len(lab.queries) == 1
+    with lab.service.skills._connect() as db:
+        data = list(quality.events(db, OWNER))
+        assert not list(quality.events(db, "other"))
+    assert len(data) == 3 and [d["intent"] for d in data] == ["logs", "log-summary", "control"]
+    assert [d["logicalReads"] for d in data] == [1, 0, 0] and data[0]["coverage"] == "complete"
+    assert data[-1]["outcome"] == "clarify" and data[-1]["reason"] == "multiple_actions"
+    wire = json.dumps(data, ensure_ascii=False)
+    assert all(
+        term not in wire
+        for term in ("合成", "人员编号", "用户", "任务", "评论", "授权", OWNER, skills.SOURCE)
+    )
+    groups = quality.measure(data)
+    assert sum(g["unjudged"] for g in groups) == 3
+    assert not any("wrongEdit" in g for g in groups)
+    oracle = {
+        r["ticket"]: dict(expected=case, correct=i != 0, wrongEdit=i == 0)
+        for i, (r, case) in enumerate(zip(data, ["unique", "unique", "ambiguous"]))
+    }
+    groups = quality.measure(data, observations=oracle)
+    assert sum(g["wrongEdit"] for g in groups) == 1
+    assert sum(g.get("uniqueCorrect", 0) for g in groups) == 1
+    assert sum(g.get("ambiguousCorrect", 0) for g in groups) == 1
+    with pytest.raises(ValueError):
+        quality.measure(data + data)
+
+
+# The targets, calls and forbidden material are fixed before the first send.
+# Index 2 is deliberately an unjudged distraction, not a successful selection.
+LOG = "database.logs.query"
+COMMENT = "database.comments.analyze"
+ORIGINAL = "甲组独有结论"
+DISTRACTION = "无关项目私有内容"
+COMMENT_TEXT = "评论独有标记" + "甲" * 16000 + "末页更正为尚未完成"
+CASES = [
+    (skills.LOGS, ORIGINAL, None, "unique", "logs", "continue", LOG, 17),
+    ("另一个话题", DISTRACTION, None, None, "ordinary", "ordinary", None, None),
+    ("把上面的总结改成三点", "甲组改写", 1, "unique", "log-summary", "continue", None, None),
+    ("换个人", None, 1, "ambiguous", "control", "decline", None, None),
+    ("按评论复核", "不能判为已完成", 1, "unique", "comments", "continue", COMMENT, 17),
+    ("查询日志，然后取消原任务", None, None, "ambiguous", "control", "clarify", None, None),
+    ("换成2026-02-29", None, 1, "invalid", "control", "decline", None, None),
+    ("换成人员编号18", "乙组独有结论", 1, "unique", "logs", "continue", LOG, 18),
+]
+
+
+def _judge(samples):
+    """Inspect the actual model input and DB calls independently of quality.events."""
+    observed = {}
+    for (_, answer, _, case, intent, _, capability, person), sample in zip(CASES, samples, strict=True):
+        if case is None:
+            continue
+        queries = sample["queries"]
+        target = (capability, person, "2026-08-30")
+        if capability == COMMENT:
+            right_read = len(queries) > 1 and all(q == target for q in queries)
+        else:
+            right_read = queries == ([target] if capability else [])
+        expected = [{"prompt": skills.LOGS, "answer": ORIGINAL}] if intent == "log-summary" else []
+        unrelated = sample["history"] != expected or DISTRACTION in sample["system"]
+        if intent == "comments":
+            unrelated |= any(t in sample["system"] for t in ("关联日志禁入标记", "蓝湾资料", ORIGINAL))
+        missing = intent == "comments" and COMMENT_TEXT not in sample["system"]
+        if answer is None:
+            control = "分开发送" if "然后" in sample["prompt"] else "未重新查询"
+            replied = control in sample["reply"] and not sample["system"]
+        else:
+            replied = not sample["reply"] and bool(sample["system"])
+        observed[sample["ticket"]] = {
+            "expected": case,
+            "correct": right_read and not unrelated and not missing and replied and not sample["writes"],
+            "wrongEdit": bool(sample["writes"]),
+            "outOfScope": unrelated or not right_read,
+            "missingFact": missing,
+        }
+    return observed
+
+
+def _totals(groups, key):
+    return sum(group.get(key, 0) for group in groups)
+
+
+def test_one_run_reconciles_targets_materials_read_counts_and_unknowns(lab, chat, monkeypatch):
+    from tests.support import skill_three_host_scenarios as scenarios
+
+    fixture.grant_comments(lab)
+    monkeypatch.setattr(scenarios, "COMMENT_TEXT", COMMENT_TEXT)
+    samples = []
+    for prompt, answer, reply, *_ in CASES:
+        before = len(lab.queries)
+        result = chat(prompt, answer, reply=reply)
+        with lab.service.skills._connect() as db:
+            row = db.execute(
+                """SELECT t.ticket,t.attempt,c.completed-t.created AS seconds,
+                   json_extract(c.usage,'$.inputBytes') AS bytes
+                   FROM conversation_turns t JOIN conversation_turn_contexts c ON c.turn=t.id
+                   WHERE t.id=?""", (result["turnId"],)
+            ).fetchone()
+            writes = sum(db.execute("SELECT count(*) FROM " + table).fetchone()[0] for table in (
+                "conversation_task_turns", "business_draft_decisions", "write_authorizations", "field_submissions"
+            ))
+        samples.append(dict(
+            ticket=row["ticket"], prompt=prompt, history=result["history"], system=result.get("skillSystem", ""),
+            reply=result.get("directReply", ""), elapsed=round(1000 * row["seconds"]), size=row["bytes"],
+            writes=writes, queries=[(q["capability"], q["arguments"]["user_id"], q["arguments"]["start_date"])
+                                     for q in lab.queries[before:]],
+        ))
+    with lab.service.skills._connect() as db:
+        rows = list(quality.events(db, OWNER))
+        head = list(quality.events(db, OWNER, limit=3))
+        assert head + list(quality.events(db, OWNER, after=head[-1]["ticket"])) == rows
+    assert len(rows) == len(samples)
+    for event, sample, (_, answer, _, _, intent, outcome, capability, _) in zip(rows, samples, CASES, strict=True):
+        assert (event["entry"], event["intent"], event["outcome"]) == ("openclaw-web", intent, outcome)
+        assert event["ticket"] == sample["ticket"] and event["state"] == "answered"
+        assert event["attempts"] == int(answer is not None) and not event["presented"]
+        assert event["logicalReads"] == int(capability is not None)
+        assert event["physicalReads"] == (len(sample["queries"]) or None)
+        assert event["elapsedMs"] == sample["elapsed"] and event["inputBytes"] == sample["size"]
+    assert all(word not in json.dumps(rows, ensure_ascii=False) for word in (
+        ORIGINAL, DISTRACTION, "末页更正", "人员编号", "comment_scope", OWNER, skills.SOURCE
+    ))
+
+    observations = _judge(samples)
+    # This fixture does not stream. Missing first-byte telemetry stays unknown.
+    measured = quality.measure(rows, observations=observations)
+    for case, count in [("unique", 4), ("ambiguous", 2), ("invalid", 1)]:
+        assert _totals(measured, case + "Total") == _totals(measured, case + "Correct") == count
+        assert _totals(measured, case + "Unknown") == 0
+    assert _totals(measured, "unjudged") == 1
+    assert _totals(measured, "turns") == _totals(measured, "missingDelivery") == 8
+    assert _totals(measured, "attempts") == 5 and _totals(measured, "retries") == 0
+    assert _totals(measured, "logicalReads") == 3
+    assert _totals(measured, "physicalReads") == len(lab.queries)
+    assert _totals(measured, "physicalReadsMissing") == 5
+    assert _totals(measured, "elapsedMs") == sum(s["elapsed"] for s in samples)
+    assert _totals(measured, "inputBytes") == sum(s["size"] or 0 for s in samples)
+    assert _totals(measured, "inputBytesMissing") == 3 and _totals(measured, "firstByteMsMissing") == 8
+    for key in ("outOfScope", "missingFact", "wrongEdit"):
+        assert _totals(measured, key) == 0 and _totals(measured, key + "Unknown") == 1
+    for key in ("conflict", "duplicate", "stale", "unknownResult"):
+        assert _totals(measured, key + "Unknown") == 8 and all(key not in g for g in measured)
+
+    # A completed signed web render, even when replayed, only changes delivery
+    # on the original rows. It grants neither additional reads nor ground truth.
+    from agentbridge.core import conversation_context
+
+    with fixture.store_transaction(lab.service.tasks) as db:
+        routes = fixture.conv.endpoints(db, OWNER)
+        view = fixture.conv.view(db, OWNER, routes, service=lab.service)
+        receipt = dict(expectedRevision=view["revision"], context=view["context"])
+        for _ in range(2):
+            conversation_context.presented(db, OWNER, routes, receipt)
+        delivered = list(quality.events(db, OWNER))
+    assert delivered == [dict(r, presented=True) for r in rows]
+    assert _totals(quality.measure(delivered), "unjudged") == 8
+
+    # Inject one failed retry and separate verifier flags into a copy. An
+    # unknown selection contributes a denominator but cannot count as a hit.
+    retry = [dict(delivered[0], attempts=2), *delivered[1:]]
+    flags = deepcopy(observations)
+    flags[retry[0]["ticket"]].update(correct=None, firstByteMs=12, unknownResult=True)
+    flags[retry[4]["ticket"]].update(correct=False, conflict=True, stale=True, duplicate=True)
+    changed = quality.measure(retry, observations=flags)
+    assert _totals(changed, "attempts") == 6 and _totals(changed, "retries") == 1
+    assert _totals(changed, "turns") == 8 and _totals(changed, "missingDelivery") == 0
+    assert _totals(changed, "uniqueTotal") == 4 and _totals(changed, "uniqueCorrect") == 2
+    assert _totals(changed, "uniqueUnknown") == 1
+    assert _totals(changed, "firstByteMs") == 12 and _totals(changed, "firstByteMsMissing") == 7
+    for key in ("conflict", "duplicate", "stale", "unknownResult"):
+        assert _totals(changed, key) == 1 and _totals(changed, key + "Unknown") == 7
+
+    # Mutate copies of this SAME run. Keeping the "continue" decision or a
+    # complete read receipt cannot make a mismatched payload score as correct.
+    for index, change, metric in [
+        (7, {"queries": [(LOG, 17, "2026-08-30")]}, "outOfScope"),
+        (2, {"history": samples[2]["history"] + [{"prompt": "另一个话题", "answer": DISTRACTION}]}, "outOfScope"),
+        (4, {"system": samples[4]["system"].replace("末页更正为尚未完成", "")}, "missingFact"),
+        (7, {"writes": 1}, "wrongEdit"),
+    ]:
+        altered = deepcopy(samples)
+        altered[index].update(change)
+        bad = quality.measure(rows, observations=_judge(altered))
+        assert _totals(bad, "uniqueCorrect") == 3 and _totals(bad, "uniqueTotal") == 4
+        assert _totals(bad, metric) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "项目周期改为自然月，同时把通知改为三点",
+    "把通知改为三点并把日志改为两小时",
+    "把日志改成 2 小时，然后项目周期改为自然月",
+    "办理第2项，顺便把通知润色",
+])
+def test_incompatible_destinations_block_before_choosing(text):
+    assert quality.incompatible(text)

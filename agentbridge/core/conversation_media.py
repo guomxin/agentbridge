@@ -53,8 +53,8 @@ ERRORS = {
     "length": "本页文字或区域过多，请缩小范围后再试。未截取部分内容。",
     "render_size": "本页图像超过传输限额，未发送给模型。",
     "busy": "当前文件处理繁忙，请稍后再试。",
-    "empty": "本页没有可识别的文字，请核对原件。",
-    "unclear": "无法可靠识别本页，需本人查看原件。",
+    "empty": "本页没有可识别的文字，请查看原页人工核对。",
+    "unclear": "无法可靠识别本页，请查看原页人工核对。",
     "timeout": "本页处理超时，未保留部分结果。",
 }
 
@@ -512,6 +512,30 @@ def _set(db, row, turn):
     )
 
 
+def _album_status(db, item, endpoint, *, before=None):
+    """Count only accepted files from the same bot and pairing, never fragments."""
+    return db.execute(
+        """SELECT count(*),sum((o.platform_message,r.ordinal) <= (?,?))
+             FROM conversation_media_refs r
+             JOIN conversation_media_origins o ON o.turn=r.turn
+             JOIN conversation_turns t ON t.id=r.turn
+             JOIN conversation_members m ON m.conversation=t.conversation AND m.endpoint=t.endpoint
+             WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.endpoint=?
+             AND r.subject=t.subject AND r.conversation=t.conversation AND r.epoch=t.epoch
+             AND o.album=? AND o.generation=? AND m.generation=o.generation
+             AND r.state='ready' AND t.state='answered' AND r.expires>?
+             AND (? IS NULL OR t.ticket<?)""",
+        (
+            item["platform_message"], item.get("ordinal", 0), item["subject"], item["conversation"],
+            item["epoch"], endpoint, item["album"], item["generation"], time.time(), before, before,
+        ),
+    ).fetchone()
+
+
+def _album_note(received):
+    return f"相册目前已收 {received} 件，无法确认总数或是否收齐。请按会话文件编号选择。"
+
+
 def _upload(db, row, origin):
     pending = _set(db, row, row["id"])
     if len(pending) != origin["count"] or any(i != f["ordinal"] for i, f in enumerate(pending)):
@@ -551,9 +575,21 @@ def _list(db, row):
     if not items:
         return "本会话没有可用附件。"
     lines = ["最近 20 份附件" if len(items) > 20 else "本会话的可用附件"]
+    groups = {}
     for item in reversed(items[:20]):
-        _link(db, row, item, 0, "list", {})
-        lines.append(_label(item) + " · " + item["name"])
+        # Group only the displayed window, leaving admission slots untouched.
+        key = (item["endpoint"], item["generation"], item["album"]) if item["album"] else item["id"]
+        groups.setdefault(key, []).append(item)
+    for group in groups.values():
+        first = group[0]
+        if first["album"]:
+            count, _ = _album_status(db, dict(first), first["endpoint"], before=row["ticket"])
+            lines.append(_album_note(count) + " 以下按已收原消息顺序排列。")
+            group.sort(key=lambda f: (f["platform_message"], f["ordinal"]))
+        for item in group:
+            _link(db, row, item, 0, "list", {})
+            order = f"原消息 {item['platform_message']} · " if item["album"] else ""
+            lines.append(order + _label(item) + " · " + item["name"])
     return "\n".join(lines) + "\n请指定编号和页码，例如“提取第 2 个文件第 3 页”或“核对第 2 个文件第 3 页的数字”。不会自动发给模型。"
 
 
@@ -562,6 +598,8 @@ NUMBER = rf"(?:[1-9]\d{{0,4}}|[{DIGITS}]?十[{DIGITS}]?|[{DIGITS}两])"
 LOCATION = rf"第?(?P<slot>{NUMBER})(?:个|份|张)?(?:文件|附件|文档|图片|图|PDF)(?:的)?(?:第?(?P<page>{NUMBER})页)?"
 EXACT = exact.pattern(LOCATION)
 QUOTED_PAGE = exact.pattern(r"(?:这页|这一页|本页|原页|该页)")
+THIS_PAGE = re.compile(r"(?:请|帮我)?(?:提取|读取|查看|核对|核验)?(?:这页|这一页|本页|原页|该页)(?:呢|的文字)?[?]?")
+ALBUM_PICK = re.compile(r"相册(?:中|里|内)?的?(?:第?[0-9一二三四五六七八九十两]+|首|最后|那|这)(?:个|张|份|件)?")
 PICK = re.compile(
     rf"(?:请|帮我|请帮我)?(?P<op>查看|引用|看看|读取|识别|提取|提取文字|打开|分析|总结|解读|把|将|让模型查看|让模型分析)?(?:一下)?"
     rf"{LOCATION}"
@@ -579,7 +617,9 @@ CONFIRM = re.compile(r"(?:确认发送本页|确认发送|确认本次发送)([A
 RESERVED = re.compile(
     r"确认发送(?:本页|[a-z0-9]{4})|确认本次发送|[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文件|附件|图片|PDF)"
     r"|第[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文档|图)(?:的)?(?:第|数字|字段|原文)"
-    r"|(?:提取|发送|识别|上传|读取|查看|分析|核对|核验)(?:附件|文件|图片|PDF)",
+    r"|(?:提取|发送|识别|上传|读取|查看|分析|核对|核验)(?:附件|文件|图片|PDF)"
+    r"|同名(?:附件|文件|图片|PDF)|\.(?:pdf|png|jpe?g)(?=$|[^\w]|第|的|中|上|里)"
+    r"|(?:这页|这一页|该页)(?:的|上|中|里)?(?:数字|字段|原文)",
     re.IGNORECASE,
 )
 
@@ -604,7 +644,8 @@ def _choice(db, row, match):
             not target
             or target["id"] != item["turn"]
             and not db.execute(
-                "SELECT 1 FROM conversation_media_uses WHERE ref=? AND turn=?", (item["id"], target["id"])
+                "SELECT 1 FROM conversation_media_uses WHERE ref=? AND source_sha=? AND turn=?",
+                (item["id"], item["sha"], target["id"]),
             ).fetchone()
         ):
             raise Refused("引用的消息与文件不一致，请先取消引用并重新选择。")
@@ -613,6 +654,11 @@ def _choice(db, row, match):
     page = _int(match["page"] or "1")
     if page > item["pages"]:
         raise Refused(ERRORS["page"])
+    if selected and db.execute(
+        "SELECT 1 FROM conversation_media_uses WHERE ref=? AND turn=? AND page>0 AND page!=?",
+        (item["id"], target["id"], page),
+    ).fetchone():
+        raise Refused("引用的页码与请求不一致，请先取消引用并重新选择。")
     return item, page
 
 
@@ -641,19 +687,36 @@ def _text_decision(item, page, result, request=None):
         raise Refused("提取结果可能含敏感信息，未在聊天显示。请在原文件中核对。")
     proof = {k: v for k, v in result.items() if k != "text"}
     score = None
+    review = False
     if result["method"] == "ocr":
         score = result.get("confidence")
-        if type(score) not in (float, int) or not 0 <= score <= 1:
+        regions = result.get("regions")
+        if (
+            type(score) not in (float, int)
+            or not 0 <= score <= 1
+            or not isinstance(regions, list)
+            or len(regions) != len(plain.split("\n"))
+            or any(
+                not isinstance(region, dict)
+                or type(region.get("score")) not in (float, int)
+                or not 0 <= region["score"] <= 1
+                or type(region.get("review")) is not bool
+                for region in regions
+            )
+            or score != min(region["score"] for region in regions)
+        ):
             raise Refused(ERRORS["unclear"])
-        label = f"本地图片识别，最低置信度 {score:.1%}，请对照原件核对"
-        if request is None and score < 0.75:
+        review = any(region["review"] for region in regions)
+        display = "低于 95%" if score < exact.MIN_CONFIDENCE else f"{score:.1%}"
+        label = f"本地图片识别，仅含识别区域，可能遗漏内容。最低置信度 {display}，请对照原件核对"
+        if request is None and (review or score < 0.75):
             raise Refused(ERRORS["unclear"])
     elif result["method"] == "pdf":
-        label = "PDF 文字层，未识别页面中的插图"
+        label = "仅 PDF 文字层，未识别插图。图中字段可能遗漏或与文字冲突，请核对原页"
     else:
         raise Refused(ERRORS["unclear"])
     if request is not None:
-        content, proof["excerpt"] = exact.excerpt(plain, request, score)
+        content, proof["excerpt"] = exact.excerpt(plain, request, score, review)
     else:
         content = f"以下为本地提取结果，仅供核对\n\n{plain}"
     return {
@@ -667,7 +730,9 @@ def _select(db, claim, question):
     if LIST.fullmatch(question):
         return {"reply": _list(db, row)}
     quoted = QUOTED_PAGE.fullmatch(question)
-    if not quoted and MORE.fullmatch(question):
+    if THIS_PAGE.fullmatch(question) and row["context"]["selection"] == "reply":
+        quoted = QUOTED_PAGE.fullmatch("核对这页的原文")
+    if not quoted and (MORE.fullmatch(question) or THIS_PAGE.fullmatch(question)):
         return {"reply": "需要重新选择页面。请明确写出文件编号和页码，例如“提取第二个文件第 3 页”。"}
     if match := CONFIRM.fullmatch(question):
         from . import conversation_media_consent
@@ -700,6 +765,8 @@ def resolve(store, claim):
         origin = db.execute("SELECT * FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()
         if not origin and not (
             LIST.fullmatch(question)
+            or ALBUM_PICK.search(question)
+            or THIS_PAGE.fullmatch(question)
             or MORE.fullmatch(question)
             or CONFIRM.fullmatch(question)
             or QUOTED_PAGE.fullmatch(question)
@@ -713,16 +780,27 @@ def resolve(store, claim):
         if claim.choice:
             return {"reply": "请单独处理附件，暂不支持与助手调用合并。"}
         if origin:
-            files = _upload(db, row, origin)
+            received = 0
+            if origin["album"]:
+                received, _ = _album_status(db, {**row, **origin}, row["endpoint"], before=row["ticket"])
+            try:
+                files = _upload(db, row, origin)
+            except Refused as exc:
+                if origin["album"]:
+                    raise Refused(str(exc) + _album_note(received)) from None
+                raise
+        elif ALBUM_PICK.search(question):
+            return {"listFiles": True, "albumPick": True}
     if origin:
         try:
             for item, raw in files:
                 item["pages"] = _run(raw, item["mime"], 1, "inspect")["pages"]
         except Refused as exc:
-            return {"reply": str(exc) + " 本次附件均未保留。", "upload": (files, False)}
+            note = _album_note(received) if origin["album"] else ""
+            return {"reply": str(exc) + " 本次附件均未保留。" + note, "upload": (files, False)}
         lines = [_label(f) for f, _ in files]
         if origin["album"]:
-            lines.append("相册按原消息顺序登记，无法确认未到达的部分。请在附件清单核对收到的数量。")
+            lines.append(_album_note(received + len(files)) + "可查看附件清单核对原消息顺序。")
         lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
         location = f"第 {files[0][0]['slot']} 个文件第 1 页"
         lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
@@ -750,7 +828,8 @@ def apply(db, claim, decision):
     if "upload" in decision:
         _commit_upload(db, row, *decision.pop("upload"))
     if decision.pop("listFiles", False):
-        decision["reply"] = _list(db, row)
+        note = "无法按相册位置确定文件，请选择会话文件编号。\n" if decision.pop("albumPick", False) else ""
+        decision["reply"] = note + _list(db, row)
     if "evidence" in decision:
         item, page, purpose, proof = decision.pop("evidence")
         current = _source(db, row, ref=item["id"])
@@ -761,6 +840,7 @@ def apply(db, claim, decision):
             # The original upload may already be outside the visible history.
             # This opaque reference is useful only with an authenticated recheck.
             source = {"id": item["id"], "number": item["slot"], "page": page, "expires": item["expires"]}
+            source["coverage"] = proof["coverage"]
             if purpose == "local":
                 source["method"] = proof["method"]
             else:
@@ -798,7 +878,9 @@ def describe(db, turn):
             "expires": item["expires"],
         }
         if item["album"]:
-            value.update(album=item["album"][:12], order=item["platform_message"], part=item["ordinal"] + 1)
+            count, position = _album_status(db, dict(item), item["endpoint"])
+            value.update(album=item["album"][:12], order=item["platform_message"], part=item["ordinal"] + 1,
+                         albumReceived=count, receivedPosition=position)
         items.append(value)
     return items
 

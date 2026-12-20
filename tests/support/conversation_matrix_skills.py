@@ -213,14 +213,19 @@ class SkillSuite:
         assert messages[0]["role"] == "system"
         if case in ("follow","before-revoke-follow"):
             assert "只改写上一条已公开的日志总结" in content(messages[0])
-        history = [] if sid in LOG_SKILLS else previous[-2:] if case == "follow" else previous[-40:]
+        # C01/C04. Only an explicit restatement may use this business reply.
+        history = previous[-2:] if case in ("follow", "before-revoke-follow") else (
+            previous[-40:] if case=="after-revoke" else [])
         expected = [(row["role"], row["text"]) for row in history] + [("user", original)]
         assert [(row["role"], content(row)) for row in messages[1:]] == expected
         system = content(messages[0])
         assert all(bundle["content"] not in system for key, bundle in self.bundles.items() if key != sid)
         if sid not in LOG_SKILLS:
             assert not any(record["content"] in system for record in RECORDS)
-        optional = case == "weekly-auto-check"
+        if prompt == WEEKLY:
+            assert len(messages) == 2 and content(messages[1]) == original
+            assert wire.count(original) == 1 and "暮云接口" not in wire and "蓝湾资料" not in wire
+        optional = (prompt == WEEKLY and sid == self.weekly)
         skill = self.check_load(host, sid, optional, reads, body, system) if sid else None
         assert reply == self.model_reply(messages)
         current = view(user)["messages"]
@@ -297,6 +302,7 @@ class SkillSuite:
         assert current["skillChoice"] == choice
         for end in ENDPOINTS:
             self.turn(user, bots, models, end, "preference", "联调已完成，测试待补。", self.weekly)
+            self.turn(user, bots, models, end, "only-preference", WEEKLY, self.weekly)
         self.turn(user, bots, models, "openclaw-telegram", "override", FOLLOW, choice={"disabled": True})
         self.turn(user, bots, models, "pi-web", "override", SUMMARY, LOG, self.selection(LOG))
         assert (
@@ -439,7 +445,8 @@ class SkillSuite:
             assert view(user)["messages"][-1]["contextUsage"]["rewriteSource"] == source["seq"]
             if third.endswith("telegram"):
                 time.sleep(1.02 - time.time() % 1)
-            _, daily = dispatch(user, bots, third, "换成昨天的日志")
+            refresh = ("那昨天呢？","换成昨天","换成昨天的日志")[n%3]
+            _, daily = dispatch(user, bots, third, refresh)
             assert daily and len(self.observer.queries) == queries + 1
             updated = view(user)["messages"][-1]
             date = datetime.fromisoformat(updated["createdAt"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -449,8 +456,18 @@ class SkillSuite:
             assert updated["contextUsage"]["newLogRead"] and updated["skill"]["source_id"] == SOURCE
             actual = models[third.split("-")[0]].calls[-1]["messages"]
             assert len(actual) == 2 and "暮云接口" not in content(actual[0])
-            assert content(actual[-1]) == "换成昨天的日志"
-            receipts.append({"routes": [start, second, third], "rewriteQueries": 0, "changedDateQueries": 1})
+            assert content(actual[-1]) == refresh
+            fourth = ENDPOINTS[(i+3*offset)%6]
+            if fourth.endswith("telegram"):
+                time.sleep(1.02-time.time()%1)
+            _, answer = dispatch(user,bots,fourth,"按评论复核")
+            assert answer and len(self.observer.queries)==queries+2
+            assert self.observer.queries[-1]["capability"]=="database.comments.analyze"
+            actual = models[fourth.split("-")[0]].calls[-1]["messages"]
+            assert len(actual)==2 and "评论独有标记" in content(actual[0])
+            assert not any(word in str(actual) for word in ("关联日志禁入标记","蓝湾资料","暮云接口"))
+            receipts.append({"routes": [start, second, third,fourth], "rewriteQueries": 0, "changedDateQueries": 1,
+                             "commentQueries":1, "invalidDateBlocked":cross})
             if cross:
                 if second.endswith("telegram"):
                     time.sleep(1.02-time.time()%1)
@@ -459,7 +476,7 @@ class SkillSuite:
                 assert denied and "暮云接口" not in denied and before == self.counters(models)
             print("Verified log scope", start, second, third)
         if cross:
-            for index in (0,1):
+            for index in (0,1,2):
                 assert len({tuple(r["routes"][index:index+2]) for r in receipts})==36
         return receipts
 
@@ -480,6 +497,7 @@ class SkillSuite:
             ("log-auto", SUMMARY, LOG, None),
             ("follow", FOLLOW, None, None),
             ("weekly-auto-check", WEEKLY, self.weekly, None),
+            ("only-explicit", WEEKLY, self.weekly, self.selection(self.weekly)),
             ("weekly-explicit", "请写周报：需求已确认，文档待补。", self.weekly, self.selection(self.weekly)),
             ("tracking-auto", TRACKING, TRACK, None),
             ("search-auto", SEARCH, SIMILAR, None),
@@ -495,6 +513,8 @@ class SkillSuite:
         create("会话助手偏好")
         self.check_preference(user, bots, models)
         create("只改写与换日期")
+        IndependentDatabase(self.service.home).grants.set(
+            self.owner, ["database.directory","database.logs.query","database.comments.analyze"], source_id=SOURCE)
         followups = self.log_continuations(user, bots, models, cross)
         create("按所选原文写周报")
         writing = self.writing_quotes(user, bots, models)

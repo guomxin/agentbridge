@@ -343,7 +343,6 @@ def handle(service, subject, token, claim, task, action, still_active, *, hours=
 
 
 def _handle(service, subject, token, claim, task, action, still_active, hours):
-    tid = task["task_id"]
     _require(subject == task["subject"] == claim.row["subject"])
     with service.tasks._connect() as db:
         db.execute("BEGIN")
@@ -416,21 +415,9 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
         selected_task(db, claim.row, task, action, record=False)
         _require(original == _verify(db, service, task, source, profile, token, scopes, plan))
         if action == "取消":
-            if plan:
-                service.task_plans.cancel(
-                    plan["plan_id"], user_subject=subject, reason="user_canceled", connection=db
-                )
-            service.field_submissions.supersede(
-                source["submission_id"], user_subject=subject, pending_only=True, connection=db
-            )
-            service.tasks.cancel_task(
-                task_id=tid,
-                user_subject=subject,
-                reason="user_canceled_unsubmitted_task",
-                causation_ref=task["current_interaction_id"],
-                connection=db,
-            )
-            return "原任务已取消，旧核对卡已失效。取消不可撤销，未提交。"
+            from .conversation_task_cancellation import issue
+
+            return issue(db, claim.row, task, source)
         _replace(db, service, task, source, schema, plan, hours)
     saved = "旧卡修改未自动带入。请在新卡核对可恢复的保留内容。" if row["edited"] else ""
     return (

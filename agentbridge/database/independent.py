@@ -85,6 +85,8 @@ def rejection_result(exc):
         'DATABASE_HIERARCHY_UNAVAILABLE': '此数据源未提供可读取的部门父子关系，无法核实下属范围；不能按名称猜测。',
         'DATABASE_SCOPE_TOO_LARGE': '组织范围超过 1000 个部门，请缩小范围；未返回部分范围冒充完整结果。',
         'DATABASE_SCOPE_CHANGED': '分页期间组织范围已变化，请从第一页重新查询并说明变化，不能拼接为完整结果。',
+        'DATABASE_COMMENT_SCOPE_CHANGED': '评论来源、授权、范围或续读位置无法核对，未读完，不能合并旧片段。',
+        'DATABASE_COMMENT_CONTINUATION_DISABLED': '评论续读已暂停，未核实全文。不能用部分内容作完整判断。',
         'DATABASE_EVIDENCE_TOO_LARGE': '响应容量不足，请按 recovery 调整容量参数；保持查询范围，减少 page_size 不一定有效。',
         'DATABASE_CATALOG_TOO_LARGE': '单项能力说明超过传输上限，请由管理员检查能力定义；本次未返回截断的参数结构。',
         'DATABASE_CONTENT_CHANGED': '原正文已变化或不在查询范围内，请从头核对，不能拼接不同版本。',
@@ -107,6 +109,9 @@ def rejection_result(exc):
         'DATABASE_SOURCE_SELECTION_REQUIRED': {'action':'select_source', 'retry_same_request':False, 'instruction':'用 database_capabilities 查看可用来源；按用户指定或已确认的来源传 source_id，来源不明确时请用户选择。'},
         'DATABASE_AUTHORIZATION_CHANGED': {'action':'check_authorization', 'retry_same_request':False},
         'DATABASE_SCOPE_CHANGED': {'action':'restart_pagination', 'retry_same_request':False, 'instruction':'保留范围，从第一页重新核验；不拼接变化前后的页。'},
+        'DATABASE_COMMENT_SCOPE_CHANGED': {'action':'restart_document', 'retry_same_request':False,
+            'instruction':'核对来源和权限，保留原日期、模式和筛选，移除 after、comment_scope、text_offset 和 expected_revision 后按原 comment_id 从头读取。'},
+        'DATABASE_COMMENT_CONTINUATION_DISABLED': {'action':'stop', 'retry_same_request':False},
         'DATABASE_CONTENT_CHANGED': {'action':'restart_document', 'retry_same_request':False, 'instruction':'保留来源、日期和筛选条件，按原 log_id 或原 comment_id 从头读取。找不到原文时报告未读完。'},
         'DATABASE_CATALOG_TOO_LARGE': {'action':'capacity_limit', 'retry_same_request':False},
         'DATABASE_SOURCE_UNAVAILABLE': {'action':'inspect_source', 'retry_same_request':False, 'instruction':'数据源暂不可用，请管理员核对连接与状态；不要将不可达当作空结果。'},
@@ -543,6 +548,9 @@ class IndependentDatabase:
             try:
                 plan=compile_query(capability,arguments,source_scope=f"{source_id}:{record['revision']}:{subject}:{grant['revision']}:")
             except ValueError: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS') from None
+            if plan.comments:
+                from agentbridge.database.evidence import verify_comment_scope
+                verify_comment_scope(plan, source_id, arguments)
             statement,params=plan.statement,plan.params
         elif capability=='database.directory':
             allowed_dir_keys = {'entity','keyword','parent_id','dept_id','include_descendants','after_id'}
@@ -779,7 +787,7 @@ class IndependentDatabase:
                 for k in ('evidence_id','log_evidence_id'):
                     if k in row: row[k]=source_id+':'+row[k]
                 for passage in row.get('passages',[]): passage['evidence_id']=source_id+':'+passage['evidence_id']
-            result['query_scope']={k:v for k,v in arguments.items() if k not in {'after','page_size'}}
+            result['query_scope']={k:v for k,v in arguments.items() if k not in {'after','page_size','comment_scope'}}
             result['columns']=list(result['rows'][0]) if result['rows'] else columns
             from agentbridge.database.evidence import prepare_evidence_page
             result=prepare_evidence_page(result,plan,arguments,getattr(self,'original_base_url',''))

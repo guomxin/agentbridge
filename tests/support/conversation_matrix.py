@@ -483,6 +483,7 @@ def main():
     parser.add_argument("nano")
     parser.add_argument("--six", action="store_true", help="Include the installed OpenClaw Gateway")
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--continuity", action="store_true", help="One continuous six-route thread per host")
     suite.add_argument("--media",action="store_true",help="Verify selected pages and explicit model consent")
     suite.add_argument("--layers", action="store_true", help="Exercise document references and context layers")
     suite.add_argument(
@@ -504,7 +505,9 @@ def main():
     if "AB_FIXTURE_PAGE_PIPE" in os.environ:
         from tests.support.conversation_matrix_extractor import connect
         connect()
-    if args.runtime or args.layers or args.media or args.cross:
+    if args.continuity and not args.six:
+        parser.error("--continuity requires --six")
+    if args.runtime or args.layers or args.media or args.cross or args.continuity:
         if not args.six:
             parser.error("--runtime requires --six")
         os.environ["AB_MATRIX_RUNTIME"] = "1"
@@ -528,7 +531,8 @@ def main():
             models["openclaw"] = Model("openclaw")
             labels += ("openclaw-web", "openclaw-telegram")
         with fixture(
-            directory, args.node, args.sdk, args.nano, models, skills=args.skills, writes=args.writes
+            directory, args.node, args.sdk, args.nano, models, skills=args.skills,
+            writes=args.writes or args.continuity, continuity=args.continuity
         ) as (url, users, bots, skills):
             print("Telegram ready", sorted(bots))
             if skills:

@@ -14,7 +14,8 @@ def verify_comment(row, query, read):
         f"/{row['work_log_id']}?revision={row['log_revision_hash']}#comment-{row['id']}"
     )
     filters = {k: v for k, v in query.items() if k != 'after'}
-    filters.update(comment_id=row['id'], log_id=row['work_log_id'], expected_revision=revision)
+    filters.update(comment_id=row['id'], log_id=row['work_log_id'], expected_revision=revision,
+                   comment_scope=row['comment_scope'])
     digest = hashlib.sha256()
     offset = 0
     # A compact, complete row omits blank paragraphs. Request the exact
@@ -34,6 +35,7 @@ def verify_comment(row, query, read):
             assert offset == page['total_text_chars'] and digest.hexdigest() == revision
             return
         assert text and offset == page['next_text_offset'] < page['total_text_chars']
+        filters['comment_scope'] = page['comment_scope']
         page = None
 
 

@@ -64,7 +64,7 @@ def propose(db, claim, item, page, as_text):
     dest = _target(row, as_text)
     code = secrets.token_hex(4).upper()
     purpose = "text" if as_text else "image"
-    label = "文字提取结果" if as_text else "一张静态页图"
+    label = "文字提取结果（仅文字层或识别区域，可能遗漏图中字段）" if as_text else "一张整页渲染的静态图"
     model = row["media_capability"]["model"]
     host = {"openclaw": "OpenClaw", "nanobot": "NanoBot", "pi": "Pi"}[row["host"]]
     channel = "网页" if row["channel"] == "web" else "Telegram"
@@ -133,7 +133,8 @@ def material(claim, item, page, extracted, result):
         files._text_decision(item, page, extracted)
         text = extracted["text"]
         raw = text.encode()
-        transfer["prompt"] += "\n以下为本地提取结果，请核对识别误差\n" + text
+        scope = "仅 PDF 文字层，未读取插图" if extracted["method"] == "pdf" else "仅本地识别区域"
+        transfer["prompt"] += f"\n以下为本地提取结果（{scope}），可能遗漏或有误\n" + text
     else:
         raw = base64.b64decode(extracted["content"], validate=True)
         w, h = extracted["size"]

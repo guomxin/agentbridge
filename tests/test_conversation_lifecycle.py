@@ -6,15 +6,28 @@ from unittest.mock import patch
 import pytest
 
 from agentbridge.core import conversation_lifecycle as lifecycle
-from agentbridge.core import conversation_tasks, conversation_worklog
+from agentbridge.core import conversation_tasks, conversation_worklog, conversations
 from agentbridge.core.business_drafts import BusinessDraftError, BusinessDraftService
 from agentbridge.core.field_submissions import FieldSubmissionStateError
 from tests import test_conversation_pending as oa
 from tests import test_conversation_tasks as logs
+from tests.test_conversation_oa_selection import shared_oa
 
 lab = oa.lab
 case = logs.case
 shared = logs.shared
+
+
+def cancellation(lab, accept=True):
+    view = conversations.workspace(lab.service.workspace, lab.account, service=lab.service)
+    message = view["messages"][-1]
+    assert message["task"]["status"] == "waiting_user"
+    return dict(action="taskCancel", conversationId=view["activeId"], expectedRevision=view["revision"],
+                ticket=message["seq"] // 2, proof=message["cancelConfirmation"]["proof"], confirm=accept)
+
+
+def decide(lab, body):
+    return conversations.workspace(lab.service.workspace, lab.account, body, service=lab.service)
 
 
 def current(service, tid):
@@ -135,11 +148,13 @@ def test_restored_oa_can_follow_the_trusted_synthetic_approval_only_once(lab, te
 
 
 @pytest.mark.parametrize("text", [oa.ONE, oa.TWO])
-def test_oa_cancel_is_terminal_and_does_not_create_authority(lab, text):
-    service, tid = lab.service, prepare_oa(lab, text)
+def test_oa_cancel_is_terminal_and_does_not_create_authority(lab, text, shared_oa):
+    shared_oa(oa.QUERY)
+    service, tid = lab.service, shared_oa(text)[1]
     task, _, sid = current(service, tid)
-    assert "取消不可撤销" in lab.ask("取消原任务 " + task["code"])["reply"]
-    lab.ask("恢复原任务 " + task["code"])
+    assert "取消不可撤销" in shared_oa("取消原任务 " + task["code"])[0]
+    assert decide(lab, cancellation(lab)) == {"canceled": True}
+    shared_oa("恢复原任务 " + task["code"])
     _, state, old = current(service, tid)
     assert old == sid and state["status"] == "canceled" and not state["canRestore"]
     assert service.field_submissions.get(sid)["state"] == "superseded"
@@ -235,6 +250,7 @@ def test_worklog_cancel_prevents_restart_and_closes_the_original_plan(shared):
     task = shared.ask(logs.FILL)["task"]
     tid, code = task["taskId"], task["code"]
     assert "取消不可撤销" in shared.ask("取消原任务 " + code)["text"]
+    assert decide(shared, cancellation(shared)) == {"canceled": True}
     assert shared.ask("恢复原任务 " + code)["task"]["status"] == "canceled"
     assert (
         shared.service.task_plans.get_for_task(parent_task_id=tid, user_subject=logs.OWNER)["state"]

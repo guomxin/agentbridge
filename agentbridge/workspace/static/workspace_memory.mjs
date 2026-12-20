@@ -1,6 +1,8 @@
 // All text comes from the authenticated central projection. No local storage.
 const audiences = {web:"仅网页", telegram:"仅 Telegram 私聊", both:"网页和 Telegram 私聊"};
-const labels = {active:"生效中", proposed:"待确认", paused:"已暂停", expired:"已到期", unavailable:"来源不可用"};
+const labels = {active:"生效中", proposed:"待确认", paused:"已暂停", expired:"已到期",
+  expiredProposal:"建议已过期", unavailable:"来源不可用"};
+const proposal = item => ["proposed","expiredProposal"].includes(item.state);
 const tabs = {settings:"我的设置", project:"项目记忆", proposed:"待确认"};
 
 export function createMemory({document, $, state, api, getScope, refresh}) {
@@ -154,7 +156,10 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
       row.append(make("p",scopeName(item.scope,item.target)+" · "+audiences[item.audience]+" · "+
         new Date(item.expires*1000).toLocaleDateString("zh-CN")+" 到期\n"+text));
       if (item.state==="active") row.append(button("暂停",()=>request("pause",{id:item.id})));
-      if (data.writing) {
+      if (item.state==="expiredProposal") {
+        if (data.writing) row.append(button("重新提出",()=>
+          review("重新提出后仍需本人确认，旧建议将失效。","repropose",{id:item.id},"确认重新提出")));
+      } else if (data.writing) {
         const details=make("details");
         details.append(make("summary",item.state==="proposed"?"选择使用范围并确认":"编辑、恢复或续期"));
         editor(details,item);
@@ -196,8 +201,13 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
     panel.scrollTop=0;
     content.replaceChildren();
     if (data.blocked) {
-      content.append(make("p","无法核实最新撤销记录。已停止读取和新增，重置将删除所有旧设置及项目。"),
-        button("重置记忆",()=>review("确认永久删除全部旧设置和项目关联，保留停读和停止新增状态？","reset",{},"确认重置")));
+      content.append(make("p","无法核实最新撤销记录。已停止读取和新增。删除单项不会恢复读取，重置将删除全部设置和项目。"));
+      for (const item of data.blockedItems || []) {
+        const label=item.label+" · "+item.id.slice(-5)+" · 修订 "+item.revision;
+        content.append(make("p",label),button("删除此项",()=>
+          review("确认删除「"+label+"」？该操作不能恢复。","delete",{id:item.id},"确认删除")));
+      }
+      content.append(button("重置记忆",()=>review("确认永久删除全部旧设置和项目关联，保留停读和停止新增状态？","reset",{},"确认重置")));
       return;
     }
     if (data.suspended?.length) content.append(make("p","系统已暂停"+data.suspended.join("和")+"。下方为你的原设置，仍可暂停或删除。"));
@@ -223,8 +233,8 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
     }
     content.append(nav);
     if (tab==="project") projectPanel();
-    const list=data.items.filter(m=>tab==="proposed"?m.state==="proposed":
-      m.state!=="proposed" && (tab==="project" ? m.scope==="project" : m.scope!=="project"));
+    const list=data.items.filter(m=>tab==="proposed"?proposal(m):
+      !proposal(m) && (tab==="project" ? m.scope==="project" : m.scope!=="project"));
     if (!list.length) content.append(make("p",tab==="proposed"?"目前没有建议。发消息说「记住这个项目采用自然周统计」可提出建议。":"还没有保存的条目。"));
     for (const m of list) entry(m);
     if (tab!=="proposed" && data.writing && (tab!=="project" || data.currentProject)) {

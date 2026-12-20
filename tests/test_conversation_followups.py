@@ -285,7 +285,9 @@ def test_adjacent_explicit_edit_can_name_one_of_two_logs(shared):
     edited = shared.ask("换成两个小时")["task"]
     assert first["taskId"] == edited["taskId"] and first["cardRevision"] != edited["cardRevision"]
     assert shared.ask("查看详情")["task"] == edited
-    assert shared.ask("取消原任务 " + first["code"])["task"]["status"] == "canceled"
+    from tests.test_conversation_lifecycle import cancellation, decide
+    assert shared.ask("取消原任务 " + first["code"])["task"]["status"] == "waiting_user"
+    assert decide(shared, cancellation(shared))["canceled"]
     assert "task" not in shared.ask("取消刚才的任务")
     assert shared.ask("查看原任务 " + second["code"])["task"] == second
 

@@ -24,8 +24,8 @@ def usage(chat, result):
 
 def test_dense_projects_follow_the_user_correction_and_pending_issue_in_200_turns(chat, projection):
     original = "星桥项目北区二期联调交付截止日期约定为周三。"
-    earlier = "星桥项目交付时间改为周四。"
-    current = "更正星桥项目交付日为周五。"
+    earlier = "星桥项目北区二期联调交付时间改为周四。"
+    current = "更正星桥项目北区二期联调交付日为周五。"
     pending = "星桥项目对接人待确认。"
     facts = {
         1: original,
@@ -49,11 +49,11 @@ def test_dense_projects_follow_the_user_correction_and_pending_issue_in_200_turn
     assert all(now["skillSystem"].count(text) == 1 for text in (current, pending))
     assert all(text not in str(now) for text in (original, earlier, "星桥30", "周日", "周六"))
 
-    history = send(chat, 2010, "星桥项目最初和现在交付日分别是什么，按沿革列出。", "沿革")
+    history = send(chat, 2010, "星桥项目北区二期联调交付日最初和现在分别是什么，按沿革列出。", "沿革")
     assert usage(chat, history)["summarySources"] == [2, 40, 300]
     text = history["skillSystem"]
     assert text.index(original) < text.index(earlier) < text.index(current)
-    first = send(chat, 2020, "星桥项目最初交付日是什么？", "最初")
+    first = send(chat, 2020, "星桥项目北区二期联调交付日最初是什么？", "最初")
     assert usage(chat, first)["summarySources"] == [2]
     assert original in first["skillSystem"]
     quote = send(chat, 2030, "请仅引用这条原话", "原话", reply=11)
@@ -63,7 +63,7 @@ def test_dense_projects_follow_the_user_correction_and_pending_issue_in_200_turn
     assert not chat.call(
         "deliver", 2000, host="nanobot", answerHash=sha256("现状".encode()).hexdigest()
     ).get("allowed")
-    assert current not in str(send(chat, 2040, "星桥项目交付日是哪天？", "请核实"))
+    assert current not in str(send(chat, 2040, "星桥项目北区二期联调交付日是哪天？", "请核实"))
 
 
 def test_recent_user_correction_and_resolved_pending_item_override_older_summary(chat, projection):
@@ -111,10 +111,10 @@ def test_attached_project_defaults_ignore_similar_project_changes(chat, projecti
 
 
 def test_many_revisions_reserve_the_original_and_latest_even_when_both_are_short(chat, projection):
-    send(chat, 10, "白鹭项目交付日是周一。", "好")
+    send(chat, 10, "白鹭项目北区联调交付日是周一。", "好")
     for n in range(2, 30):
         send(chat, n * 10, f"白鹭项目北区联调交付截止日期更正为第{n}周。", "好")
-    send(chat, 300, "更正白鹭项目交付日为周五。", "好")
+    send(chat, 300, "更正白鹭项目北区联调交付日为周五。", "好")
     for n in range(31, 51):
         send(chat, n * 10, f"闲聊{n}", "好")
     result = send(chat, 510, "白鹭项目北区联调交付截止日期的沿革？", "沿革")

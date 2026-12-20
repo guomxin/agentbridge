@@ -249,3 +249,218 @@ def test_batch_menu_preserves_verified_numbers_without_copying_titles(lab, chats
     assert "OA 批量核对" in menu.text and "原清单第 1、2 项" in menu.text
     assert chats("选 " + codes(menu)[0]).task == batch
     assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("target", ["one", "two", "web"])
+def test_expiry_latches_reselection_through_retries_and_allows_explicit_pick(
+        lab, pair, chats, shared_oa, when, target):
+    from tests.test_conversation_lifecycle import cancellation, decide, expire
+
+    app, a, sid, b, _ = pair
+    menu = chats("选择事项")
+    if when == "before":
+        expire(lab.service, b["task_id"])
+        assert "失效" in chats("选 " + codes(menu)[0]).text
+    else:
+        assert chats("选 " + codes(menu)[0]).task == b["task_id"]
+        expire(lab.service, b["task_id"])
+        assert not chats("取消原任务").task
+    old = app.open(sid)["state"]
+    for text in ("取消原任务", "继续刚才的办理", "帮我拟一个审批意见", "取消原任务"):
+        tid = shared_oa(text)[1] if target == "web" else chats(text, target).task
+        assert tid is None
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_task_cancellations").fetchone()
+    assert current(lab.service, a["task_id"])[1]["canCancel"]
+    assert app.open(sid)["state"]["revision"] == old["revision"]
+    menu = chats("选择事项")
+    assert chats("选 " + codes(menu)[1]).task == a["task_id"]
+    assert chats("取消原任务", "two").task == a["task_id"]
+    assert decide(lab, cancellation(lab)) == {"canceled": True}
+    assert current(lab.service, b["task_id"])[1]["canRestore"]
+
+
+@pytest.mark.parametrize("position", ["queued", "running", "undelivered"])
+def test_pending_menu_survives_an_intervening_turn(lab, chats, editor, position):
+    from agentbridge.core import conversation_decisions as decisions
+
+    app, a, sid = editor
+    displayed(lab)
+    menu = chats("选择事项")
+    assert len(codes(menu)) == 1
+    tid = cases.queued(lab, "查询我的 OA 待办")
+    if position == "running":
+        with store_transaction(lab.service.tasks) as db:
+            row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+            decisions.claim(db, row, tid, row["prompt"])
+    elif position == "undelivered":
+        cases.run(lab, tid)
+    request = cases.queued(lab, "取消原任务")
+    if position != "undelivered":
+        cases.run(lab, request, wait=True)
+        with store_transaction(lab.service.tasks) as db:
+            db.execute("UPDATE conversation_turns SET state='stopped' WHERE id=?", (tid,))
+    assert not cases.run(lab, request)[1]
+    assert not chats("取消原任务", "two").task
+    assert current(lab.service, a["task_id"])[1]["canCancel"]
+
+
+@pytest.mark.parametrize("order", ["forward", "reverse", "simultaneous"])
+def test_two_tabs_force_a_private_choice_until_owner_resolves_it(lab, chats, pair, order):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    app, a, sid, b, sid_b = pair
+    view = cases.view(lab)
+    barrier = Barrier(2) if order == "simultaneous" else None
+
+    def register(i, task):
+        ref = next(m["seq"] // 2 for m in view["messages"] if m["role"] == "assistant"
+                   and m["task"]["taskId"] == task["task_id"])
+        body = dict(action="taskFocus", page=str(i) * 32, expectedRevision=view["revision"],
+                    context=dict(view["context"], focus=ref))
+        if barrier:
+            barrier.wait(timeout=5)
+        assert conv.workspace(lab.service.workspace, lab.account, body, service=lab.service)["recorded"]
+
+    if barrier:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(register, [0, 1], [a, b]))
+    else:
+        for i, task in enumerate([b, a] if order == "reverse" else [a, b]):
+            register(i, task)
+    with store_transaction(lab.service.tasks) as db:
+        db.execute("UPDATE conversation_task_focus SET updated=0 WHERE surface!='*'")
+    menu = chats("帮我拟意见")
+    assert len(codes(menu)) == 2
+    assert app.open(sid)["state"]["revision"] == app.open(sid_b)["state"]["revision"] == 1
+    assert chats("选 " + codes(menu)[1]).task == a["task_id"]
+    assert chats("帮我拟意见", "two").task == a["task_id"]
+    assert app.open(sid)["state"]["revision"] == 2
+    assert app.open(sid_b)["state"]["revision"] == 1
+
+
+@pytest.mark.parametrize("target", ["one", "two", "web"])
+def test_original_ordinal_replaces_focus_without_replacing_the_card(lab, chats, pair, shared_oa, target):
+    app, a, sid, b, sid_b = pair
+    assert shared_oa("帮我拟一个审批意见 " + a["code"])[1] == a["task_id"]
+    shared_oa("查看原任务 " + b["code"])
+    displayed(lab)
+    before = len(lab.service.tasks.list_tasks(user_subject=OWNER))
+    text = "回到刚才第三条，把审批意见改短一点"
+    if target == "web":
+        view = cases.view(lab)
+        ctx = dict(view["context"], focus=view["messages"][-1]["seq"] // 2)
+        with store_transaction(lab.service.tasks) as db:
+            turn = turns._enqueue(db, OWNER, lab.cid, conv.endpoints(db, OWNER), lab.account["endpoint_id"],
+                                  turns.web_key("attempt-1"), turns._hash(text), text, context=ctx)
+        answer, tid = cases.run(lab, turn)
+        assert cases.view(lab)["messages"][-1]["contextUsage"]["taskSwitch"] == conv.digest("attempt-1")
+    else:
+        assert chats("选 " + codes(chats("选择事项"))[0]).task == b["task_id"]
+        result = chats(text, target)
+        answer, tid = result.text, result.task
+    assert tid == a["task_id"] and answer.startswith(cases.OPINION_SAVED)
+    assert app.open(sid)["state"]["revision"] == 3 and app.open(sid_b)["state"]["revision"] == 1
+    assert len(lab.service.tasks.list_tasks(user_subject=OWNER)) == before
+
+
+@pytest.mark.parametrize("fault", ["expired", "decline", "replay", "draft", "superseded",
+                                    "owner", "proof", "authority", "generation", "disabled", "restored"])
+def test_cancel_requires_current_one_time_workspace_confirmation(lab, chats, editor, fault, monkeypatch):
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.test_conversation_lifecycle import cancellation, decide, expire
+
+    app, task, sid = editor
+    displayed(lab)
+    response = chats("取消原任务")
+    assert response.task == task["task_id"] and "尚未取消" in response.text
+    challenge = cancellation(lab)
+    assert challenge["proof"] not in response.text
+    if fault in ("decline", "replay"):
+        accept = fault == "replay"
+        assert decide(lab, dict(challenge, confirm=accept)) == {"canceled": accept}
+    elif fault == "draft":
+        save_page(app, sid, app.open(sid), "个人内容")
+    elif fault == "superseded":
+        chats("取消原任务 " + task["code"])
+    elif fault == "owner":
+        lab.account = {**lab.account, "user_subject": "other"}
+    elif fault == "proof":
+        challenge["proof"] = "invalid"
+    elif fault == "disabled":
+        monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "task-actions")
+    elif fault == "restored":
+        expire(lab.service, task["task_id"])
+        assert "已恢复" in chats("恢复原任务 " + task["code"]).text
+        assert current(lab.service, task["task_id"])[2] != sid
+    else:
+        with store_transaction(lab.service.tasks) as db:
+            if fault == "expired":
+                db.execute("UPDATE conversation_task_cancellations SET expires=0")
+            elif fault == "generation":
+                endpoint = db.execute("SELECT endpoint FROM conversation_turns WHERE id=?", (response.turn,)).fetchone()[0]
+                conv.endpoints(db, OWNER)[endpoint]["generation"] = "new"
+            else:
+                db.execute("UPDATE sessions SET authority_generation=authority_generation+1 WHERE system_id='oa'")
+    with pytest.raises(WorkspaceConflictError):
+        decide(lab, challenge)
+    state = current(lab.service, task["task_id"])[1]
+    assert state["status"] == ("canceled" if fault == "replay" else "waiting_user")
+
+
+def test_disabled_actions_never_choose_an_older_path(lab, editor, shared_oa, monkeypatch):
+    app, task, sid = editor
+    monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "task-actions")
+    for prompt in ("取消原任务", "帮我拟一个审批意见", "办理第一条", "继续原任务"):
+        text, tid = shared_oa(prompt)
+        assert tid is None and "暂停" in text
+    assert shared_oa("查看原任务 " + task["code"])[1] == task["task_id"]
+    assert app.open(sid)["state"]["revision"] == 1
+
+
+def test_workspace_exit_invalidates_a_live_menu_without_creating_another_ticket(lab, pair, chats):
+    menu = chats("选择事项")
+    view = cases.view(lab)
+    body = dict(action="taskFocus", page="a" * 32, expectedRevision=view["revision"],
+                context=dict(view["context"], detached=True))
+    assert conv.workspace(lab.service.workspace, lab.account, body, service=lab.service)["recorded"]
+    assert "失效" in chats("选 " + codes(menu)[0]).text
+    assert not chats("继续原任务", "two").task
+    assert chats("选 " + codes(chats("选择事项"))[0]).task == pair[3]["task_id"]
+
+
+def test_independent_latest_and_quoted_detail_must_agree_with_the_requested_row(lab, shared_oa):
+    from tests.test_conversation_oa_selection import _assert_prepared, _items
+
+    _, first = shared_oa("查询我的 OA 待办")
+    first_ticket = cases.view(lab)["messages"][-1]["seq"] // 2
+    del lab.oa.data["affairs"]["synthetic-attendance-choice"]
+    lab.oa.add_affair("synthetic-new-approval", profile="missed_punch")
+    _, second = shared_oa("查询我的 OA 待办")
+    assert _items(lab, first)[1]["affair_id"] != _items(lab, second)[1]["affair_id"]
+    before = len(lab.service.tasks.list_tasks(user_subject=OWNER))
+
+    def quote(ticket, text):
+        ctx = dict(cases.view(lab)["context"], reply=ticket)
+        return cases.run(lab, cases.queued(lab, text, context=ctx))
+
+    answer, task = quote(first_ticket, "办理最近清单第 2 项")
+    assert not task and "最近清单不同" in answer
+    assert shared_oa("查看最近清单第一条详情")[1] == second
+    detail = cases.view(lab)["messages"][-1]["seq"] // 2
+    answer, task = quote(detail, "办理第二条")
+    assert not task and "详情与指定行不一致" in answer
+    assert len(lab.service.tasks.list_tasks(user_subject=OWNER)) == before
+    _, task = quote(detail, "办理第一条")
+    _assert_prepared(lab, {"taskId":task}, second, 0)
+    assert len(lab.service.tasks.list_tasks(user_subject=OWNER)) == before + 1
+
+
+def test_empty_menu_does_not_require_a_reselection_before_the_first_card(lab, chats, shared_oa):
+    assert "没有可核实" in chats("选择事项").text
+    assert shared_oa("查询我的 OA 待办")[1]
+    displayed(lab)
+    card = chats("办理第一条", "two")
+    assert card.task and current(lab.service, card.task)[1]["canCancel"]

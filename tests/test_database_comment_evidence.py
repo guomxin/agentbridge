@@ -3,7 +3,7 @@
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -35,7 +35,7 @@ def render(args, rows):
 
 def next_slice(row):
     return dict(comment_id=row["id"], text_offset=row["next_text_offset"],
-                expected_revision=row["source_revision_hash"])
+                expected_revision=row["source_revision_hash"], comment_scope=row["comment_scope"])
 
 
 @pytest.mark.parametrize("budget", [4000, 12000])
@@ -111,7 +111,8 @@ def test_query_requires_exact_comment_and_retains_filters_dates_and_capability()
         compile_query(CAP, dict(comment_id=99, text_offset=0))
     with pytest.raises(ValueError):
         compile_query("database.logs.query", dict(WINDOW, comment_id=99))
-    with pytest.raises(DatabaseRejected, match="INVALID_DATABASE_ARGUMENTS"):
+    # Legacy offsets without a proof cannot be combined with a previous page.
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
         render(dict(WINDOW, comment_id=99, text_offset=100, expected_revision=text_revision("短评")),
                [comment(99, "短评")])
 
@@ -167,6 +168,7 @@ def test_mcp_and_cli_resume_the_same_evidence_under_the_same_grant(
     request = dict(source_id=SOURCE, capability=CAP)
     schema = call("database_capabilities", request)["structuredContent"]
     assert "comment_id" in schema["capability"]["input_schema"]["properties"]
+    assert "comment_scope" in schema["capability"]["input_schema"]["properties"]
 
     def execute(arguments, subject="reader"):
         return call("database_execute", dict(request, arguments=arguments), subject=subject)["structuredContent"]
@@ -235,3 +237,84 @@ def test_command_verifies_both_comments_independently_without_leaking_text(reade
     result = json.loads(report)
     assert result["comments"] == result["fragmented_comments"] == result["comment_revisions_verified"] == 2
     assert result["pages"] == 2 and result["max_response_chars"] <= budget
+
+
+@pytest.mark.parametrize("event", [
+    "mode", "basis", "date", "order", "person", "keyword", "source", "reader", "comment",
+    "tamper", "missing", "offset", "skip", "grant", "activation", "draft",
+])
+def test_comment_cursor_rejected_before_contacting_different_scope(reader, event):
+    runtime, rows, connect = reader
+    first = runtime.execute("reader", CAP, WINDOW, SOURCE)["rows"][0]
+    args = dict(WINDOW, **next_slice(first))
+    who, source = "reader", SOURCE
+    if event == "draft" or event == "activation":
+        store = sources.Sources(runtime.home)
+        with patch.object(sources, "preflight", return_value=[]):
+            for action in (["save"] if event == "draft" else ["disable", "preflight", "enable"]):
+                params = {"config": store.public(store.get(SOURCE))["draft"]} if event == "draft" else {}
+                store.write(SOURCE, action, revision=store.get(SOURCE)["revision"],
+                            actor="test", reason="synthetic", **params)
+    elif event == "grant":
+        runtime.grants.set(who, [], source_id=source)
+        runtime.grants.set(who, [CAP], source_id=source)
+    elif event in ("reader", "source"):
+        if event == "reader":
+            who = "another"
+        else:
+            source = "another"
+            configured_source(runtime.home, source)
+        runtime.grants.set(who, [CAP], source_id=source)
+    elif event == "missing":
+        del args["comment_scope"]
+    else:
+        stamp = args["comment_scope"]
+        args.update({
+            "mode": {"mode": "followup"}, "basis": {"date_basis": "log_date"},
+            "date": {"end_date_exclusive": "2026-10-03"}, "order": {"order": "desc"},
+            "person": {"user_id": 17}, "keyword": {"keyword": "联调"}, "comment": {"comment_id": 100},
+            "tamper": {"comment_scope": stamp[:-1] + ("1" if stamp[-1] == "0" else "0")},
+            "offset": {"text_offset": 0}, "skip": {"text_offset": args["text_offset"]+1},
+        }[event])
+    calls = connect.call_count
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED") as exc:
+        runtime.execute(who, CAP, args, source)
+    assert rejection_result(exc.value)["recovery"]["action"] == "restart_document"
+    assert connect.call_count == calls
+
+
+def test_comment_cursor_advances_and_checks_row_even_without_log_id(reader, monkeypatch):
+    from agentbridge.core.conversation_controls import ENV
+
+    runtime, rows, connect = reader
+    first = runtime.execute("reader", CAP, WINDOW, SOURCE)["rows"][0]
+    args = dict(WINDOW, **next_slice(first))
+    second = runtime.execute("reader", CAP, dict(args, max_chars=4000, page_size=1), SOURCE)["rows"][0]
+    assert second["comment_scope"] != first["comment_scope"]
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
+        runtime.execute("reader", CAP, dict(args, text_offset=second["next_text_offset"]), SOURCE)
+    for update in (dict(work_log_id=43), dict(commenter_id=88), dict(log_date="2026-10-02")):
+        with patch.dict(rows[0], update), pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
+            runtime.execute("reader", CAP, args, SOURCE)
+    monkeypatch.setenv(ENV, "comment-continuation")
+    calls = connect.call_count
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_CONTINUATION_DISABLED"):
+        runtime.execute("reader", CAP, args, SOURCE)
+    assert calls == connect.call_count
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_CONTINUATION_DISABLED"):
+        runtime.execute("reader", CAP, WINDOW, SOURCE)
+
+
+def test_comment_cursor_pins_resolved_departments_including_unreturned_members():
+    scope = dict(WINDOW, department_id=1, include_descendants=True)
+
+    def load(args, count):
+        plan = compile_query(CAP, args)
+        data = add_evidence(dict(source_id=SOURCE, rows=[comment(99, LONG)], truncated=False), plan, 1)
+        data["resolved_department_scope"] = {"root_ids": [1], "departments": [{"id": i} for i in range(count)]}
+        return prepare_evidence_page(data, plan, args, BASE)["rows"][0]
+
+    args = dict(scope, **next_slice(load(scope, 24)))
+    assert load(args, 24)["text_offset"] == args["text_offset"]
+    with pytest.raises(DatabaseRejected, match="DATABASE_COMMENT_SCOPE_CHANGED"):
+        load(args, 25)

@@ -10,9 +10,11 @@ import json
 import time
 
 from . import conversations as conv
+from . import conversation_task_focus as task_focus
 
 
 def initialize(db):
+    task_focus.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_context_keys(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), secret BLOB NOT NULL);
@@ -31,6 +33,7 @@ def initialize(db):
 
 
 def erase(db, cid):
+    task_focus.erase(db, cid)
     for table in ("conversation_presentations", "conversation_turn_contexts"):
         db.execute(
             f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)",
@@ -125,7 +128,9 @@ def completed(db, row, answer):
     conversation_documents.completed(db, row, answer)
     conversation_compaction.index(db, row, answer)
     current = dict(row, answer=answer)
-    version = _version(db, current, _link(db, row["id"]))
+    tid = _link(db, row["id"])
+    task_focus.complete(db, row, tid)
+    version = _version(db, current, tid)
     db.execute(
         "UPDATE conversation_turn_contexts SET completed=?,version=? WHERE turn=?",
         (time.time(), version, row["id"]),
@@ -238,11 +243,13 @@ def capture(db, turn, route, context=None, *, incoming=None):
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
     selection = selected = None
     from . import conversation_memory as memory
-    options = {"memory":memory.intake(db,row)}
-    if memory.settings(db,row["subject"])["writing"]:
-        options.update(mayPropose=True,project=memory.project(db,row["subject"],row["conversation"]))
+    options = {"memory": memory.intake(db, row),
+               **memory.capture_project(db, row["subject"], row["conversation"])}
+    if memory.settings(db, row["subject"])["writing"]:
+        options["mayPropose"] = True
     if incoming is not None:
         seen, selected, selection = _private(db, row, incoming, route)
+        options["presentedBefore"] = min(row["created"], incoming["receivedAt"])
     elif context is None:
         # An older web client can still send new questions. It cannot attest
         # which previous item an implicit business action refers to.
@@ -268,10 +275,13 @@ def capture(db, turn, route, context=None, *, incoming=None):
             if context["detached"] is not True or selected:
                 conv.changed()
             selection = "detached"
+    task_focus.capture(db, row, options)
     if selection in (None, "reply") and seen:
         from . import conversation_task_choices
 
         conversation_task_choices.capture(db, row, route, incoming, seen, selected, options)
+    from . import conversation_document_scope
+    conversation_document_scope.capture(db, row, options, seen)
     db.execute(
         """INSERT INTO conversation_turn_contexts(turn,sources,selected,selection,options)
                   VALUES(?,?,?,?,?)""",

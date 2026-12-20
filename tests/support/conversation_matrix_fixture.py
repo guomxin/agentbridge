@@ -312,7 +312,7 @@ def start_nano(stack, directory, python, gateway, route, url, bindings, files, o
 
 
 @contextmanager
-def fixture(directory, node, sdk, nano, models, *, skills=False, writes=False):
+def fixture(directory, node, sdk, nano, models, *, skills=False, writes=False, continuity=False):
     with ExitStack() as stack:
         gateway_host = None
         if "openclaw" in models:
@@ -337,7 +337,11 @@ def fixture(directory, node, sdk, nano, models, *, skills=False, writes=False):
             **options,
         )
         stack.callback(central.close)
-        suite = WriteSuite(stack, central, card_port) if writes else None
+        if continuity:
+            from tests.support.conversation_matrix_continuity import Continuity
+            suite = Continuity(stack, central, card_port, node)
+        else:
+            suite = WriteSuite(stack, central, card_port) if writes else None
         if skills:
             from tests.support.conversation_matrix_skills import SkillSuite
 
@@ -410,17 +414,27 @@ def fixture(directory, node, sdk, nano, models, *, skills=False, writes=False):
                     models[host],
                 )
         native = gateway_host.start(stack, central, models["openclaw"]) if gateway_host else None
-        app = WorkspaceApplication(service=central.service, gateway=legacy, host_routes=gateways)
-        stack.callback(app.close)
-        port = free_port()
-        base = f"http://127.0.0.1:{port}"
-        settings = validate_workspace_server_config(
-            host="127.0.0.1", port=port, public_base_url=base, tls_cert=None, tls_key=None
-        )
-        web = create_workspace_http_server(config=settings, application=app)
-        add_fixture_signin(web, base, {"pilota": PASSWORD, "pilotb": PASSWORD})
-        serve(stack, web)
-        users = {who: stack.enter_context(login(base, "pilot" + who)) for who in central.subjects}
+        workspace = stack.enter_context(ExitStack())
+        users = {}
+
+        def start_workspace():
+            workspace.close()
+            app = WorkspaceApplication(service=central.service, gateway=legacy, host_routes=gateways)
+            workspace.callback(app.close)
+            port = free_port()
+            base = f"http://127.0.0.1:{port}"
+            settings = validate_workspace_server_config(
+                host="127.0.0.1", port=port, public_base_url=base, tls_cert=None, tls_key=None
+            )
+            web = create_workspace_http_server(config=settings, application=app)
+            add_fixture_signin(web, base, {"pilota": PASSWORD, "pilotb": PASSWORD})
+            serve(workspace, web)
+            users.update({who: workspace.enter_context(login(base, "pilot" + who)) for who in central.subjects})
+            return app, base
+
+        app, base = start_workspace()
+        if continuity:
+            suite.restart_workspace = start_workspace
         bots = {}
         for host, bot in BOTS.items():
             instance = host + "-office"
