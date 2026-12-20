@@ -16,6 +16,9 @@ function metadata(label, value) {
 async function load() {
   $('#record').hidden = true; $('#auth').hidden = true; $('#retry').hidden = true;
   $('#metadata').replaceChildren(); $('#paragraphs').replaceChildren();
+  const commentsSection = $('#comments-section'); const commentsNode = $('#comments');
+  if (commentsSection) commentsSection.hidden = true;
+  if (commentsNode) commentsNode.replaceChildren();
   $('#title').textContent = '日志原文'; document.title = '日志原文 · AgentBridge';
   status('正在读取日志……');
   if (!target) { status('原文链接无效。'); return; }
@@ -29,6 +32,7 @@ async function load() {
     document.title = `${data.author || '未署名'} · ${data.log_date} · 日志原文`;
     $('#metadata').replaceChildren();
     metadata('日志日期', data.log_date); metadata('作者', data.author); metadata('当前部门', data.department);
+    metadata('所属项目', data.project || '未关联项目'); metadata('登记工时', data.hours != null ? `${data.hours} 小时` : '未提供');
     metadata('来源', data.source_name || '日志数据库'); metadata('更新时间', data.updated_at); metadata('读取时间', new Date(data.queried_at).toLocaleString('zh-CN'));
     const changed = expectedRevision && expectedRevision !== data.revision;
     $('#changed').hidden = !changed;
@@ -39,8 +43,24 @@ async function load() {
       element.id = `paragraph-${paragraph.number}`; element.textContent = paragraph.text || '\u00a0';
       $('#paragraphs').append(element);
     }
+    if (commentsSection && commentsNode && data.comments_visible && Array.isArray(data.comments) && data.comments.length) {
+      for (const comment of data.comments) {
+        const item = document.createElement('div');
+        item.className = 'comment-item';
+        item.id = `comment-${comment.id}`;
+        const meta = document.createElement('div');
+        meta.className = 'comment-meta';
+        meta.textContent = [comment.author || '未署名', comment.created_at].filter(Boolean).join(' · ');
+        const body = document.createElement('p');
+        body.className = 'comment-body';
+        body.textContent = comment.text || '';
+        item.append(meta, body);
+        commentsNode.append(item);
+      }
+      commentsSection.hidden = false;
+    }
     $('#record').hidden = false;
-    if (!changed && /^#paragraph-\d+$/.test(location.hash)) {
+    if (/^#comment-\d+$/.test(location.hash) || (!changed && /^#paragraph-\d+$/.test(location.hash))) {
       const focus = document.getElementById(location.hash.slice(1));
       if (focus) { focus.classList.add('highlight'); focus.scrollIntoView({block:'center'}); }
     }

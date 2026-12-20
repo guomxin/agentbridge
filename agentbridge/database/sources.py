@@ -1,21 +1,27 @@
 """Versioned PostgreSQL sources. No business-system identity or credentials in catalogs."""
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from uuid import uuid4
 
 from agentbridge.core.data_source_secrets import DataSourceSecretStore
 from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
+from agentbridge.database.registry import (
+    COMMON_CAPABILITIES as COMMON,
+    TAIHUA_CAPABILITIES as TAIHUA,
+    TAIHUA_RELATIONS,
+    capabilities_for_pack,
+)
 
 LEGACY = 'taihua_primary'
-TAIHUA_RELATIONS = ['analysis.' + n for n in ('users', 'departments', 'projects', 'work_logs', 'work_log_comments')]
-COMMON = ['database.schema', 'database.free.read', 'database.report.export']
-TAIHUA = ['database.directory', 'database.logs.query', 'database.logs.analyze',
-          'database.logs.content_analyze', 'database.comments.analyze']
 
 
 class SourceConflict(ValueError):
@@ -31,7 +37,8 @@ def source_id(value):
 def validate(value):
     keys = {'source_id','name','description','engine','host','port','dbname','username','sslmode',
             'allowed_relations','template_pack','statement_timeout_ms','export_rows','export_bytes'}
-    if not isinstance(value, dict) or set(value) != keys:
+    optional_keys = {'max_concurrency', 'semantic_notes'}
+    if not isinstance(value, dict) or not keys.issubset(value) or (set(value) - keys - optional_keys):
         raise ValueError('数据源配置字段无效')
     source_id(value['source_id'])
     for key in ('name','host','dbname','username'):
@@ -54,7 +61,20 @@ def validate(value):
         raise ValueError('请填写完整限定的开放表或视图（schema.table）')
     if value['template_pack']=='taihua_logs' and not set(TAIHUA_RELATIONS).issubset(relations):
         raise ValueError('日志系统能力包需要五个 analysis 视图')
-    return {**value, 'allowed_relations':sorted(set(relations))}
+    normalized = {**value, 'allowed_relations': sorted(set(relations))}
+    if 'max_concurrency' in value:
+        mc = value['max_concurrency']
+        if type(mc) is not int or not 1 <= mc <= 4:
+            raise ValueError('单源并发上限须为 1 至 4 的整数')
+        normalized['max_concurrency'] = mc
+    if 'semantic_notes' in value:
+        notes = value['semantic_notes']
+        if not isinstance(notes, list) or len(notes) > 10 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 300 for item in notes
+        ):
+            raise ValueError('语义说明须为最多 10 条、每条不超过 300 字的文本列表')
+        normalized['semantic_notes'] = [item.strip() for item in notes]
+    return normalized
 
 
 class Sources:
@@ -124,14 +144,52 @@ class Sources:
 
     @staticmethod
     def capabilities(config):
-        return COMMON + (TAIHUA if config['template_pack']=='taihua_logs' else [])
+        return capabilities_for_pack(config['template_pack'])
 
     def grantable_capabilities(self, sid):
         self.migrate()
         record = self.get(sid)
         return self.capabilities(record['active'] or record['draft'])
 
-    def write(self, sid, action, *, revision, actor, reason, config=None, password=None):
+    def _ensure_revisions_table(self, conn):
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS source_revisions ('
+            'source TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, '
+            'reason TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL, '
+            'snapshot TEXT NOT NULL, PRIMARY KEY(source, revision))'
+        )
+
+    def revisions(self, sid, *, limit=30):
+        from agentbridge.core.sqlite_pool import sqlite_connection
+
+        source_id(sid)
+        self.get(sid)
+        bounded = max(1, min(100, int(limit)))
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            self._ensure_revisions_table(c)
+            rows = c.execute(
+                'SELECT revision, actor, reason, action, at, snapshot '
+                'FROM source_revisions WHERE source=? ORDER BY revision DESC LIMIT ?',
+                (sid, bounded),
+            ).fetchall()
+        items = []
+        for rev, actor, reason, action, at, raw_snap in rows:
+            snap = json.loads(raw_snap)
+            pub = self.public(snap)
+            items.append({
+                'revision': rev,
+                'actor': actor,
+                'reason': reason,
+                'action': action,
+                'at': at,
+                'state': pub.get('state'),
+                'draft_revision': pub.get('draft_revision'),
+                'preflight_status': (pub.get('preflight') or {}).get('status'),
+                'config': pub.get('draft') or pub.get('active'),
+            })
+        return items
+
+    def write(self, sid, action, *, revision, actor, reason, config=None, password=None, target_revision=None):
         source_id(sid)
         if type(revision) is not int or revision<0 or not isinstance(reason,str) or not reason.strip():
             raise ValueError('请提供版本与变更原因')
@@ -146,17 +204,50 @@ class Sources:
                 if not isinstance(password,str) or not password or len(password)>4096: raise ValueError('凭据无效')
                 ref=f'{sid}:{uuid4().hex}'
                 self.secrets.save(ref,{'password':password})
+                new['credential_updated_at']=datetime.now(timezone.utc).isoformat()
             if not ref: raise ValueError('请安全配置只读数据库密码')
             new.update(draft={**config,'credential_ref':ref},draft_revision=revision+1,preflight={'status':'pending'})
+        elif action=='restore_draft':
+            if not old: raise ValueError('数据源不存在')
+            if type(target_revision) is not int or target_revision<1:
+                raise ValueError('请提供有效的目标历史版本')
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+                self._ensure_revisions_table(c)
+                snap_row=c.execute('SELECT snapshot FROM source_revisions WHERE source=? AND revision=?',(sid,target_revision)).fetchone()
+            if not snap_row:
+                raise ValueError('历史版本不存在')
+            snap=json.loads(snap_row[0])
+            snap_cfg=dict(snap.get('draft') or snap.get('active') or {})
+            snap_ref=snap_cfg.pop('credential_ref',None)
+            restored_cfg=validate(snap_cfg)
+            ref=None
+            if snap_ref:
+                try:
+                    self.secrets.load(snap_ref)
+                    ref=snap_ref
+                except Exception:
+                    ref=None
+            if not ref:
+                ref=(new.get('draft') or {}).get('credential_ref')
+            if not ref:
+                raise ValueError('目标版本凭据不可用，请重新配置密码')
+            new.update(draft={**restored_cfg,'credential_ref':ref},draft_revision=revision+1,preflight={'status':'pending'})
         elif action=='preflight':
             if not old: raise ValueError('请先保存草稿')
+            checked_at=datetime.now(timezone.utc).isoformat()
             try:
                 metadata=preflight(self,old['draft'])
-                new['preflight']={'status':'passed','revision':old['draft_revision'],'objects':metadata}
+                new['preflight']={'status':'passed','revision':old['draft_revision'],'checked_at':checked_at,'objects':metadata}
             except Exception as exc:
                 from agentbridge.database.independent import DatabaseRejected
-                new['preflight']={'status':'failed','revision':old['draft_revision'],
-                                  'code':str(exc) if isinstance(exc,DatabaseRejected) else 'DATABASE_PREFLIGHT_FAILED'}
+                import psycopg
+                if isinstance(exc, DatabaseRejected):
+                    code = str(exc)
+                elif isinstance(exc, psycopg.Error):
+                    code = classify_pg_error(exc)
+                else:
+                    code = 'DATABASE_PREFLIGHT_FAILED'
+                new['preflight']={'status':'failed','revision':old['draft_revision'],'checked_at':checked_at,'code':code}
         elif action=='enable':
             if not old or old['preflight'].get('status')!='passed' or old['preflight'].get('revision')!=old['draft_revision']:
                 raise ValueError('当前草稿尚未通过只读预检')
@@ -166,21 +257,239 @@ class Sources:
             new['state']='disabled'
         else: raise ValueError('数据源操作无效')
         new['revision']=revision+1
+        now_iso=datetime.now(timezone.utc).isoformat()
         with sqlite_connection(self.path, row_factory=None) as c:
             c.execute('BEGIN IMMEDIATE')
+            self._ensure_revisions_table(c)
             row=c.execute('SELECT record FROM sources WHERE id=?',(sid,)).fetchone()
             if (json.loads(row[0]) if row else {}).get('revision',0)!=revision: raise SourceConflict('数据源已变化，请刷新后重试')
-            c.execute('INSERT INTO sources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',(sid,json.dumps(new)))
-            c.execute('INSERT INTO source_audit VALUES (?,?,?,?,?,?,?)',(uuid4().hex,sid,actor,reason,action,datetime.now(timezone.utc).isoformat(),new['revision']))
+            serialized=json.dumps(new)
+            c.execute('INSERT INTO sources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',(sid,serialized))
+            c.execute('INSERT INTO source_audit VALUES (?,?,?,?,?,?,?)',(uuid4().hex,sid,actor,reason,action,now_iso,new['revision']))
+            c.execute('INSERT OR REPLACE INTO source_revisions VALUES (?,?,?,?,?,?,?)',(sid,new['revision'],actor,reason,action,now_iso,serialized))
+        if action in ('save', 'enable', 'disable', 'restore_draft'):
+            evict_source_connections(self.home, sid)
         return self.public(new)
 
 
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: OrderedDict[tuple, list] = OrderedDict()
+_PG_TOTAL_IDLE = 0
+_PG_MAX_IDLE_PER_KEY = 2
+_PG_MAX_TOTAL_IDLE = 8
+_ORIGINAL_PSYCOPG_CONNECT = None
+_HIERARCHY_CACHE: dict[tuple[str, str, int], bool] = {}
+
+
+def _safe_close_pg(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _pg_pool_enabled(psycopg_module) -> bool:
+    if os.environ.get('AGENTBRIDGE_PG_POOL', '1').strip().lower() in {'0', 'false', 'off'}:
+        return False
+    return _ORIGINAL_PSYCOPG_CONNECT is not None and psycopg_module.connect is _ORIGINAL_PSYCOPG_CONNECT
+
+
+def _pg_conn_healthy(conn) -> bool:
+    return not getattr(conn, 'closed', False) and not getattr(conn, 'broken', False)
+
+
+def _pg_pool_key(home: Path, config: dict) -> tuple:
+    return (
+        str(Path(home).resolve()),
+        config['source_id'],
+        config['credential_ref'],
+        config['host'],
+        config['port'],
+        config['dbname'],
+        config['username'],
+        config['sslmode'],
+        config['statement_timeout_ms'],
+    )
+
+
+def _pop_pg_idle(key: tuple):
+    global _PG_TOTAL_IDLE
+    stale = []
+    chosen = None
+    with _PG_POOL_LOCK:
+        bucket = _PG_POOLS.get(key)
+        if bucket:
+            while bucket:
+                candidate = bucket.pop()
+                _PG_TOTAL_IDLE -= 1
+                if chosen is None and _pg_conn_healthy(candidate):
+                    chosen = candidate
+                else:
+                    stale.append(candidate)
+            if bucket:
+                _PG_POOLS.move_to_end(key)
+            else:
+                _PG_POOLS.pop(key, None)
+    for conn in stale:
+        _safe_close_pg(conn)
+    return chosen
+
+
+def _return_pg_idle(key: tuple, conn) -> None:
+    global _PG_TOTAL_IDLE
+    evicted = []
+    if not _pg_conn_healthy(conn):
+        _safe_close_pg(conn)
+        return
+    with _PG_POOL_LOCK:
+        bucket = _PG_POOLS.get(key)
+        if bucket is None:
+            bucket = []
+            _PG_POOLS[key] = bucket
+        else:
+            _PG_POOLS.move_to_end(key)
+        if len(bucket) >= _PG_MAX_IDLE_PER_KEY:
+            evicted.append(conn)
+        else:
+            bucket.append(conn)
+            _PG_TOTAL_IDLE += 1
+            while _PG_TOTAL_IDLE > _PG_MAX_TOTAL_IDLE and _PG_POOLS:
+                oldest_key, oldest_bucket = next(iter(_PG_POOLS.items()))
+                if oldest_key == key and len(oldest_bucket) <= 1:
+                    break
+                popped = oldest_bucket.pop(0)
+                _PG_TOTAL_IDLE -= 1
+                evicted.append(popped)
+                if not oldest_bucket:
+                    _PG_POOLS.pop(oldest_key, None)
+    for stale in evicted:
+        _safe_close_pg(stale)
+
+
+def evict_source_connections(home: Path | str, sid: str) -> int:
+    """Close pooled connections and clear metadata caches for one source."""
+    global _PG_TOTAL_IDLE
+    resolved_home = str(Path(home).resolve())
+    to_close = []
+    with _PG_POOL_LOCK:
+        for key in list(_PG_POOLS):
+            if key[0] == resolved_home and key[1] == sid:
+                bucket = _PG_POOLS.pop(key)
+                _PG_TOTAL_IDLE -= len(bucket)
+                to_close.extend(bucket)
+        for cache_key in list(_HIERARCHY_CACHE):
+            if cache_key[0] == resolved_home and cache_key[1] == sid:
+                _HIERARCHY_CACHE.pop(cache_key, None)
+    for conn in to_close:
+        _safe_close_pg(conn)
+    return len(to_close)
+
+
+def close_all_pg_connections() -> int:
+    global _PG_TOTAL_IDLE
+    to_close = []
+    with _PG_POOL_LOCK:
+        for bucket in _PG_POOLS.values():
+            to_close.extend(bucket)
+        _PG_POOLS.clear()
+        _PG_TOTAL_IDLE = 0
+        _HIERARCHY_CACHE.clear()
+    for conn in to_close:
+        _safe_close_pg(conn)
+    return len(to_close)
+
+
+atexit.register(close_all_pg_connections)
+
+
+def get_cached_hierarchy(home: Path | str, sid: str, revision: int) -> bool | None:
+    key = (str(Path(home).resolve()), sid, revision)
+    with _PG_POOL_LOCK:
+        return _HIERARCHY_CACHE.get(key)
+
+
+def set_cached_hierarchy(home: Path | str, sid: str, revision: int, available: bool) -> None:
+    key = (str(Path(home).resolve()), sid, revision)
+    with _PG_POOL_LOCK:
+        if len(_HIERARCHY_CACHE) >= 256:
+            _HIERARCHY_CACHE.clear()
+        _HIERARCHY_CACHE[key] = bool(available)
+
+
+def classify_pg_error(exc) -> str:
+    """Map psycopg exceptions to stable, sanitized database error codes."""
+    import psycopg
+    from psycopg import errors as pg_errors
+
+    sqlstate = getattr(exc, 'sqlstate', None)
+    if isinstance(exc, pg_errors.QueryCanceled) or sqlstate == '57014':
+        return 'DATABASE_QUERY_TIMEOUT'
+    if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+        return 'DATABASE_SOURCE_UNAVAILABLE'
+    if isinstance(exc, (pg_errors.UndefinedTable, pg_errors.UndefinedColumn)) or sqlstate in ('42P01', '42703'):
+        return 'DATABASE_SCHEMA_CHANGED'
+    if isinstance(exc, pg_errors.InsufficientPrivilege) or sqlstate == '42501':
+        return 'DATABASE_ROLE_REJECTED'
+    return 'DATABASE_QUERY_FAILED'
+
+
+class _PooledPgConnection:
+    def __init__(self, conn, pool_key: tuple | None):
+        self._conn = conn
+        self._pool_key = pool_key
+        self._released = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._released:
+            return False
+        self._released = True
+        if not getattr(self._conn, 'closed', False):
+            try:
+                self._conn.rollback()
+            except Exception:
+                exc_type = exc_type or RuntimeError
+        if self._pool_key is not None and exc_type is None and _pg_conn_healthy(self._conn):
+            _return_pg_idle(self._pool_key, self._conn)
+        else:
+            _safe_close_pg(self._conn)
+        return False
+
+
 def connect(sources, config):
+    global _ORIGINAL_PSYCOPG_CONNECT
     import psycopg
     from psycopg.rows import dict_row
-    return psycopg.connect(host=config['host'],port=config['port'],dbname=config['dbname'],user=config['username'],
-        password=sources.secrets.load(config['credential_ref'])['password'],sslmode=config['sslmode'],connect_timeout=5,
-        options=f"-c default_transaction_read_only=on -c statement_timeout={config['statement_timeout_ms']} -c lock_timeout=1000 -c idle_in_transaction_session_timeout=10000 -c work_mem=4096 -c search_path=pg_catalog -c timezone=Asia/Shanghai",row_factory=dict_row)
+
+    if _ORIGINAL_PSYCOPG_CONNECT is None:
+        _ORIGINAL_PSYCOPG_CONNECT = psycopg.connect
+    pool_key = _pg_pool_key(sources.home, config) if _pg_pool_enabled(psycopg) else None
+    if pool_key is not None:
+        reused = _pop_pg_idle(pool_key)
+        if reused is not None:
+            return _PooledPgConnection(reused, pool_key)
+    conn = psycopg.connect(
+        host=config['host'],
+        port=config['port'],
+        dbname=config['dbname'],
+        user=config['username'],
+        password=sources.secrets.load(config['credential_ref'])['password'],
+        sslmode=config['sslmode'],
+        connect_timeout=5,
+        options=f"-c default_transaction_read_only=on -c statement_timeout={config['statement_timeout_ms']} -c lock_timeout=1000 -c idle_in_transaction_session_timeout=10000 -c work_mem=4096 -c search_path=pg_catalog -c timezone=Asia/Shanghai",
+        row_factory=dict_row,
+    )
+    if pool_key is not None:
+        return _PooledPgConnection(conn, pool_key)
+    return conn
+
+
+_REAL_CONNECT = connect
 
 
 def check_role(conn):

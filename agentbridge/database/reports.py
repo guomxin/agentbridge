@@ -1,5 +1,4 @@
 """Short-lived, owner/source-bound CSV delivery; no historical result API."""
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import base64
@@ -9,11 +8,12 @@ import io
 import json
 import math
 import re
-import sqlite3
 from uuid import uuid4
 
 from agentbridge.core.data_source_secrets import ProtectedJsonStore
-from agentbridge.database.independent import DatabaseRejected, _SLOTS, _SOURCE_LOCK, _SOURCE_SLOTS
+from agentbridge.core.sqlite_pool import is_schema_initialized, mark_schema_initialized, sqlite_connection
+from agentbridge.database.independent import DatabaseRejected, _SLOTS, acquire_source_slot
+from agentbridge.database.registry import EXPORTABLE_CAPABILITIES
 import threading
 import time
 from agentbridge.database.report_lease import report_lease
@@ -35,20 +35,76 @@ class Reports:
         self.check_query=check_query
         self.path=runtime.home/'database'/'reports.sqlite3'
         self.payloads=ProtectedJsonStore(runtime.home/'database'/'reports',purpose='agentbridge.database-csv.v1')
-        with closing(sqlite3.connect(self.path)) as c,c:
-            c.execute('CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, owner TEXT, source TEXT, request_key TEXT, fingerprint TEXT, status TEXT, expires TEXT, UNIQUE(owner,source,request_key))')
+        if not is_schema_initialized(self.path, 'database_reports'):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+                c.execute('CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, owner TEXT, source TEXT, request_key TEXT, fingerprint TEXT, status TEXT, expires TEXT, UNIQUE(owner,source,request_key))')
+            mark_schema_initialized(self.path, 'database_reports')
+
+    def stats(self):
+        """Read-only retention counts and disk footprint; never reads report payloads."""
+        now=datetime.now(timezone.utc).isoformat()
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+            rows=c.execute('SELECT source, status, expires FROM reports').fetchall()
+        total_rows=len(rows)
+        active_ready=expired_ready=running=failed=expired=0
+        by_source={}
+        for sid, status, expires in rows:
+            entry=by_source.setdefault(sid, {'active_ready':0, 'expired_or_failed':0})
+            if status=='ready':
+                if expires>now:
+                    active_ready+=1
+                    entry['active_ready']+=1
+                else:
+                    expired_ready+=1
+                    entry['expired_or_failed']+=1
+            elif status=='running':
+                running+=1
+            elif status=='failed':
+                failed+=1
+                entry['expired_or_failed']+=1
+            elif status=='expired':
+                expired+=1
+                entry['expired_or_failed']+=1
+        payload_files=0
+        payload_bytes=0
+        if self.payloads.root.exists():
+            for path in self.payloads.root.glob('*'):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    payload_bytes+=path.stat().st_size
+                    payload_files+=1
+                except FileNotFoundError:
+                    pass
+        return {
+            'checked_at': now,
+            'total_rows': total_rows,
+            'active_ready': active_ready,
+            'expired_ready': expired_ready,
+            'running': running,
+            'failed': failed,
+            'expired': expired,
+            'payload_files': payload_files,
+            'payload_bytes': payload_bytes,
+            'by_source': by_source,
+        }
 
     def cleanup(self):
         now=datetime.now(timezone.utc).isoformat()
-        with closing(sqlite3.connect(self.path)) as c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             candidates=c.execute("SELECT id FROM reports WHERE status IN ('running','failed','expired') OR expires<?",(now,)).fetchall()
         active=False
+        cleaned_reports=0
+        removed_orphans=0
+        skipped_active=0
         for (rid,) in candidates:
             with report_lease(self._lease_path(rid)) as acquired:
                 if not acquired:
                     active=True
+                    skipped_active+=1
                     continue
-                with closing(sqlite3.connect(self.path)) as c,c:
+                with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
                     c.execute('BEGIN IMMEDIATE')
                     status,expires=c.execute('SELECT status,expires FROM reports WHERE id=?',(rid,)).fetchone()
                     if expires<now or status in ('running','failed','expired'):
@@ -58,16 +114,24 @@ class Reports:
                         self.payloads.delete(rid)
                         c.execute('UPDATE reports SET status=? WHERE id=?',
                                   ('expired' if expires<now or status=='expired' else 'failed',rid))
-        with closing(sqlite3.connect(self.path)) as c:
+                        cleaned_reports+=1
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             known={self.payloads.path(rid).name for (rid,) in c.execute('SELECT id FROM reports')}
         cutoff=time.time()-3600
         for path in self.payloads.root.glob('*'):
             if path.is_symlink() or not path.is_file(): continue
             orphan=(path.suffix=='.bin' and path.name not in known) or (path.suffix=='.tmp' and not active)
             try:
-                if orphan and path.stat().st_mtime<cutoff: path.unlink(missing_ok=True)
+                if orphan and path.stat().st_mtime<cutoff:
+                    path.unlink(missing_ok=True)
+                    removed_orphans+=1
             except FileNotFoundError:
                 pass  # Another cleanup cycle already removed the orphan.
+        return {
+            'cleaned_reports': cleaned_reports,
+            'removed_orphans': removed_orphans,
+            'skipped_active': skipped_active,
+        }
 
     def _lease_path(self, rid):
         return self.path.parent/'report-leases'/(self.payloads.path(rid).stem+'.lock')
@@ -80,7 +144,7 @@ class Reports:
             with report_lease(self._lease_path(rid),blocking=True):
                 return self._export(owner,sid,args,rid)
         finally:
-            with closing(sqlite3.connect(self.path)) as c:
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
                 published=c.execute('SELECT 1 FROM reports WHERE id=?',(rid,)).fetchone()
             if not published:
                 self._lease_path(rid).unlink(missing_ok=True)
@@ -89,15 +153,17 @@ class Reports:
         if not isinstance(args,dict) or set(args)-{'query_capability','query_arguments','request_key','format'} or args.get('format','csv')!='csv':
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
         cap=args.get('query_capability'); query=args.get('query_arguments'); key=args.get('request_key')
-        if cap not in ('database.free.read','database.logs.query','database.logs.analyze') or not isinstance(query,dict) or not isinstance(key,str) or not 1<=len(key)<=128:
+        if cap not in EXPORTABLE_CAPABILITIES or not isinstance(query,dict) or not isinstance(key,str) or not 1<=len(key)<=128:
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-        if set(query)&{'after','page_size'}: raise DatabaseRejected('DATABASE_EXPORT_FILTERS_ONLY')
+        if set(query)&{'after','page_size','after_id','text_offset','expected_revision'}: raise DatabaseRejected('DATABASE_EXPORT_FILTERS_ONLY')
+        if cap == 'database.free.read' and query.get('dry_run') is True:
+            raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
         grant,record=self.runtime.snapshot(owner,cap,sid)
         export_grant,_=self.runtime.snapshot(owner,'database.report.export',sid)
         fingerprint=hashlib.sha256(json.dumps(args,sort_keys=True,ensure_ascii=True).encode()).hexdigest()
         now=datetime.now(timezone.utc)
         expires=(now+timedelta(hours=24)).isoformat()
-        with closing(sqlite3.connect(self.path)) as c,c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             c.execute('BEGIN IMMEDIATE')
             old=c.execute('SELECT id,fingerprint,status FROM reports WHERE owner=? AND source=? AND request_key=?',(owner,sid,key)).fetchone()
             if old:
@@ -109,16 +175,24 @@ class Reports:
         try:
             global_slot=_SLOTS.acquire(blocking=False)
             if not global_slot: raise DatabaseRejected('DATABASE_BUSY')
-            with _SOURCE_LOCK: slot=_SOURCE_SLOTS.setdefault(sid,threading.BoundedSemaphore(2))
-            local_slot=slot.acquire(blocking=False)
+            slot = acquire_source_slot(sid, (record.get('active') or {}).get('max_concurrency', 2))
+            local_slot = slot is not None
             if not local_slot: raise DatabaseRejected('DATABASE_BUSY')
             result=self.runtime._execute(owner,cap,query,grant,sid,export=True)
-            stream=io.StringIO(newline='')
-            writer=csv.writer(stream)
+            export_bytes=record['active']['export_bytes']
+            buf=bytearray(b'\xef\xbb\xbf')
+            scratch=io.StringIO(newline='')
+            writer=csv.writer(scratch)
             writer.writerow([_csv_cell(k) for k in result['columns']])
-            for row in result['rows']: writer.writerow([_csv_cell(row.get(k)) for k in result['columns']])
-            data=stream.getvalue().encode('utf-8-sig')
-            if len(data)>record['active']['export_bytes']: raise DatabaseRejected('DATABASE_EXPORT_LIMIT_EXCEEDED')
+            buf.extend(scratch.getvalue().encode('utf-8'))
+            if len(buf)>export_bytes: raise DatabaseRejected('DATABASE_EXPORT_LIMIT_EXCEEDED')
+            for row in result['rows']:
+                scratch.seek(0)
+                scratch.truncate(0)
+                writer.writerow([_csv_cell(row.get(k)) for k in result['columns']])
+                buf.extend(scratch.getvalue().encode('utf-8'))
+                if len(buf)>export_bytes: raise DatabaseRejected('DATABASE_EXPORT_LIMIT_EXCEEDED')
+            data=bytes(buf)
             self.runtime.unchanged(owner,cap,sid,grant,record)
             self.runtime.unchanged(owner,'database.report.export',sid,export_grant,record)
             payload={'report_id':rid,'owner':owner,'source_id':sid,'source_revision':record['revision'],
@@ -127,12 +201,14 @@ class Reports:
                 'content_base64':base64.b64encode(data).decode(),'byte_size':len(data),'row_count':len(result['rows']),
                 'sha256':hashlib.sha256(data).hexdigest(),'queried_at':result['queried_at']}
             self.payloads.save(rid,payload)
-            with closing(sqlite3.connect(self.path)) as c,c: c.execute("UPDATE reports SET status='ready' WHERE id=?",(rid,))
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+                c.execute("UPDATE reports SET status='ready' WHERE id=?",(rid,))
             self.runtime.grants.audit(owner,'database.report.export','succeeded',{'source_id':sid,'report_id':rid,'row_count':payload['row_count'],'sql_sha256':result['sql_sha256']})
             return self._public(payload)
         except Exception:
             self.payloads.delete(rid)
-            with closing(sqlite3.connect(self.path)) as c,c: c.execute("UPDATE reports SET status='failed' WHERE id=?",(rid,))
+            with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
+                c.execute("UPDATE reports SET status='failed' WHERE id=?",(rid,))
             raise
         finally:
             if local_slot: slot.release()
@@ -140,7 +216,7 @@ class Reports:
 
     def _load(self,owner,sid,rid):
         if not isinstance(rid,str) or not re.fullmatch('[0-9a-f]{32}',rid): raise DatabaseRejected('DATABASE_REPORT_DENIED')
-        with closing(sqlite3.connect(self.path)) as c:
+        with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
             row=c.execute('SELECT status,expires FROM reports WHERE id=? AND owner=? AND source=?',(rid,owner,sid)).fetchone()
         if not row or row[0]!='ready' or row[1]<=datetime.now(timezone.utc).isoformat(): raise DatabaseRejected('DATABASE_REPORT_UNAVAILABLE')
         try: value=self.payloads.load(rid)

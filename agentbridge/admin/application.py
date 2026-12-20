@@ -588,33 +588,89 @@ class AdminControlPlane:
             tokens=self.identity_store.list(limit=1000),
             sessions=self.service.sessions.list(limit=1000),
         )
-        return [{**user, 'database_grants': self.database_grants.get(user['user_subject'])} for user in users]
+        summaries = self.database_grants.summary_by_subject()
+        return [
+            {
+                **user,
+                'database_grants': self.database_grants.get(user['user_subject']),
+                'database_grants_summary': summaries.get(
+                    user['user_subject'],
+                    {'total_capabilities': 0, 'source_count': 0, 'by_source': {}},
+                ),
+            }
+            for user in users
+        ]
 
     def database_sources(self):
+        from agentbridge.database.registry import pack_display_name
         from agentbridge.database.sources import Sources
-        sources=Sources(self.service.home)
-        return {'items':[sources.public(r) for r in sources.list()]}
+        sources = Sources(self.service.home)
+        counts = self.database_grants.counts_by_source()
+        items = []
+        for record in sources.list():
+            public = sources.public(record)
+            cfg = public.get('active') or public.get('draft') or {}
+            sid = public['source_id']
+            objects = (public.get('preflight') or {}).get('objects') or []
+            public['granted_user_count'] = counts.get(sid, 0)
+            public['template_pack_label'] = pack_display_name(cfg.get('template_pack', 'generic'))
+            public['preflight_object_count'] = len({
+                f"{o.get('table_schema')}.{o.get('table_name')}" for o in objects if isinstance(o, dict)
+            })
+            items.append(public)
+        return {'items': items}
+
+    def database_audit(self, *, source_id: str | None = None, limit: int = 100) -> dict:
+        return self.database_grants.audit_summary(source_id=source_id, limit=limit)
 
     def save_database_source(self, *, actor, request_ip, body):
         from agentbridge.database.sources import Sources
         _require_admin(actor)
-        allowed={'source_id','action','expected_revision','reason','config','password'}
+        allowed={'source_id','action','expected_revision','reason','config','password','target_revision'}
         if set(body)-allowed: raise ValueError('数据源请求字段无效')
         sources=Sources(self.service.home)
         sources.migrate()
         result=sources.write(body.get('source_id'),body.get('action'),revision=body.get('expected_revision'),
-            actor=actor['username'],reason=body.get('reason'),config=body.get('config'),password=body.get('password'))
+            actor=actor['username'],reason=body.get('reason'),config=body.get('config'),
+            password=body.get('password'),target_revision=body.get('target_revision'))
         self.audit.append(actor=actor,action='database.source.'+body['action'],target_type='database_source',
             target_id=body['source_id'],request_ip=request_ip,reason=body['reason'],result='succeeded',after={'revision':result['revision'],'state':result['state'],'preflight':result.get('preflight',{}).get('status')})
         return result
 
+    def database_source_revisions(self, source_id: str, *, limit: int = 30) -> dict:
+        from agentbridge.database.sources import Sources
+        items = Sources(self.service.home).revisions(source_id, limit=limit)
+        return {'source_id': source_id, 'items': items}
+
+    def database_reports_status(self) -> dict:
+        from agentbridge.database.independent import IndependentDatabase
+        from agentbridge.database.reports import Reports
+        return Reports(IndependentDatabase(self.service.home)).stats()
+
+    def cleanup_database_reports(self, *, actor: dict, request_ip: str, reason: str) -> dict:
+        from agentbridge.database.independent import IndependentDatabase
+        from agentbridge.database.reports import Reports
+        _require_admin(actor)
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+            raise ValueError('请填写不超过 1000 字的清理原因')
+        reports = Reports(IndependentDatabase(self.service.home))
+        summary = reports.cleanup()
+        stats = reports.stats()
+        self.audit.append(
+            actor=actor, action='database.reports.cleanup', target_type='database_reports',
+            target_id='all', request_ip=request_ip, reason=reason.strip(), result='succeeded',
+            after={'cleanup': summary, 'stats': stats},
+        )
+        return {'cleanup': summary, 'stats': stats}
+
     def database_grant_config(self, user_subject: str, source_id='taihua_primary') -> dict:
         if not isinstance(user_subject, str) or not any(user['user_subject'] == user_subject for user in self.users()):
             raise KeyError('中央账号不存在')
+        from agentbridge.database.registry import CAPABILITY_LABELS, is_advanced_capability
         from agentbridge.database.sources import Sources
         available = Sources(self.service.home).grantable_capabilities(source_id)
         return {'user_subject': user_subject, 'source_id':source_id, **self.database_grants.get(user_subject,source_id),
-                'available': [{'name':name,'description':description,'advanced':name == 'database.free.read'}
+                'available': [{'name':name,'label':CAPABILITY_LABELS.get(name, name),'description':description,'advanced':is_advanced_capability(name)}
                               for name,description in DATABASE_CAPABILITIES.items() if name in available],
                 'effective': 'next_call', 'token_reissue_required': False, 'gateway_restart_required': False}
 

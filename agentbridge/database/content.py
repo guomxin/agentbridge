@@ -37,16 +37,25 @@ FILTER_PROPERTIES = {
     'log_id': ID_SCHEMA,
     'start_date': {'type': 'string', 'format': 'date'},
     'end_date_exclusive': {'type': 'string', 'format': 'date'},
-    'user_id': {'anyOf': [ID_SCHEMA, {'type': 'null'}]}, 'department_id': ID_SCHEMA,
+    'user_id': {'anyOf': [ID_SCHEMA, {'type': 'null'}]},
+    'user_ids': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': ID_SCHEMA},
+    'department_id': ID_SCHEMA,
     'department_ids': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': ID_SCHEMA},
     'include_descendants': {'type': 'boolean', 'default': False,
                             'description': '须指定 department_id 或 department_ids；包含数据库当前组织树下级，不按未知 status 排除。'},
     'project_id': {'anyOf': [ID_SCHEMA, {'type': 'null'}]},
+    'project_ids': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': ID_SCHEMA},
+    'project_scope': {'enum': ['any', 'assigned', 'unassigned'], 'default': 'any',
+                      'description': 'unassigned 仅查未关联项目；assigned 仅查已关联项目；any 不限制。'},
     'log_type': {'enum': ['DAILY', 'WEEKLY'], 'default': 'DAILY'},
+    'log_types': {'type': 'array', 'minItems': 1, 'maxItems': 2, 'items': {'enum': ['DAILY', 'WEEKLY']}},
     'keyword': {'type': 'string', 'minLength': 1, 'maxLength': 100},
     'keywords': {'type': 'array', 'minItems': 1, 'maxItems': 8,
                  'items': {'type': 'string', 'minLength': 1, 'maxLength': 100}},
     'keyword_mode': {'enum': ['any', 'all'], 'default': 'any'},
+    'exclude_keywords': {'type': 'array', 'minItems': 1, 'maxItems': 8,
+                         'items': {'type': 'string', 'minLength': 1, 'maxLength': 100}},
+    'has_comments': {'type': 'boolean', 'description': '仅筛选有或无评论的日志。'},
 }
 PAGE_PROPERTIES = {
     'include_diagnostics': {'type':'boolean', 'default':False, 'description':'按需返回 SQL、字段和完整组织清单；仍受容量限制，普通查询省略。'},
@@ -70,27 +79,41 @@ LOG_METRICS = {
     'unassigned_project_hours': 'COALESCE(sum(l.hours) FILTER(WHERE l.project_id IS NULL),0)',
 }
 INPUT_SCHEMAS = {
-    'database.schema': object_schema({}),
+    'database.schema': object_schema({'include_freshness': {'type': 'boolean', 'default': False,
+                                                            'description': '可选返回核心日志表的时间范围与总量估算。'}}),
     'database.directory': object_schema({'entity': {'enum': ['users', 'departments', 'projects']},
                                           'keyword': {'type': 'string', 'maxLength': 100},
                                           'parent_id': ID_SCHEMA,
+                                          'dept_id': ID_SCHEMA,
+                                          'include_descendants': {'type': 'boolean', 'default': False},
                                           'after_id': ID_SCHEMA}, ('entity',)),
     'database.logs.query': object_schema({**FILTER_PROPERTIES, **PAGE_PROPERTIES,
         'page_size': {**PAGE_PROPERTIES['page_size'], 'default': 200},
         'order': {'enum': ['asc', 'desc'], 'default': 'desc'}}, DATES),
     'database.logs.analyze': object_schema({**FILTER_PROPERTIES,
         'baseline_start_date': {'type': 'string', 'format': 'date',
-                                'description': '双周比较的基期开始日期。基期、本期各七天，基期须在本期之前且不重叠。输出两个窗口、各指标两期值、本期减基期的差值和变化百分比（基期为零时为空）。'},
-        'group_by': {'enum': ['none', 'day', 'month', 'person', 'department', 'project', 'project_hours_top10'],
-                     'description': '普通统计省略时按日分组。project_hours_top10 对筛选范围内全部项目按登记工时降序取前十，同工时按项目 ID 升序，未关联项目另列、不占名次。双周比较省略或指定 none，返回两期汇总。'}}, DATES),
+                                'description': '双窗口比较基期开始。未指定 baseline_end_date_exclusive 时为两期各七天且 group_by=none。'},
+        'baseline_end_date_exclusive': {'type': 'string', 'format': 'date',
+                                        'description': '泛化双窗口比较基期结束（不含），须与 baseline_start_date 同传且不晚于 start_date；支持 group_by=none/person/department/project。'},
+        'group_by': {'enum': ['none', 'day', 'week', 'month', 'person', 'department', 'project', 'project_hours_top10', 'person_coverage'],
+                     'description': '省略时按日分组。project_hours_top10 取登记工时前十（未关联单列）；person_coverage 列出指定部门/人员全部成员（含未填报及工时异常提示，需指定范围）。'},
+        'sort_by': {'enum': ['group', 'registered_hours', 'log_count', 'logged_person_days', 'people', 'hours_delta']},
+        'sort_order': {'enum': ['asc', 'desc']},
+        'top_n': {'type': 'integer', 'minimum': 1, 'maximum': 200}}, DATES),
     'database.logs.content_analyze': object_schema({**FILTER_PROPERTIES, **PAGE_PROPERTIES,
         'mode': {'enum': list(CONTENT_MODES), 'default': 'summary'}}, DATES),
-    'database.comments.analyze': object_schema({**FILTER_PROPERTIES, **PAGE_PROPERTIES,
+    'database.comments.analyze': object_schema({
+        **{k: v for k, v in FILTER_PROPERTIES.items() if k != 'has_comments'},
+        **PAGE_PROPERTIES,
         'commenter_id': ID_SCHEMA, 'mode': {'enum': list(COMMENT_MODES), 'default': 'feedback'},
         'date_basis': {'enum': ['comment_created_at', 'log_date'], 'default': 'comment_created_at'},
         'search_in': {'enum': ['comments', 'logs', 'both'], 'default': 'comments'}}, DATES),
-    'database.free.read': object_schema({'sql': {'type': 'string', 'minLength': 1, 'maxLength': 16000,
-        'description': '单条获准对象上的只读 SELECT/CTE；函数受白名单限制，不支持 strpos 或递归 CTE。文本可用 LIKE/ILIKE，但 % 和 _ 是通配符；字面关键词优先标准日志 keywords。检查 truncated；需要段落引用时按返回的日志 ID 调用现有日志查询，不能编造来源链接。'}}, ('sql',)),
+    'database.free.read': object_schema({
+        'sql': {'type': 'string', 'minLength': 1, 'maxLength': 16000,
+                'description': '单条获准对象上的只读 SELECT/CTE；函数受白名单限制，不支持 strpos 或递归 CTE。文本可用 LIKE/ILIKE，但 % 和 _ 是通配符；字面关键词优先标准日志 keywords。检查 truncated；需要段落引用时按返回的日志 ID 调用现有日志查询，不能编造来源链接。'},
+        'dry_run': {'type': 'boolean', 'default': False,
+                    'description': '为 true 时仅执行 EXPLAIN (FORMAT JSON) 返回预估代价摘要，不读取业务行（不执行 ANALYZE）。'},
+    }, ('sql',)),
 }
 for _cap in ('database.logs.query', 'database.logs.content_analyze'):
     INPUT_SCHEMAS[_cap]['required'] = []
@@ -136,44 +159,150 @@ def positive_id(raw):
 
 def compile_query(capability, arguments, *, source_scope=''):
     """Only SQL identifiers below are interpolated; all user values are bound."""
-    if capability == 'database.logs.analyze' and isinstance(arguments, dict) and 'baseline_start_date' in arguments:
-        return _compile_week_comparison(arguments)
+    if capability == 'database.logs.analyze' and isinstance(arguments, dict):
+        if 'baseline_end_date_exclusive' in arguments and 'baseline_start_date' not in arguments:
+            raise ValueError('INVALID_DATABASE_ARGUMENTS')
+        if 'baseline_start_date' in arguments:
+            return _compile_week_comparison(arguments)
     return _compile_single_window(capability, arguments, source_scope=source_scope)
 
 
+def _validate_id_list(raw):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    return tuple(sorted(set(positive_id(x) for x in raw)))
+
+
+def _validate_keyword_list(raw):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    if any(not isinstance(w, str) or not w.strip() or len(w) > 100 or '\x00' in w for w in raw):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    return list(dict.fromkeys(w.strip() for w in raw))
+
+
+def _resolve_log_types(arguments, *, dated):
+    if 'log_type' in arguments and 'log_types' in arguments:
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    if 'log_types' in arguments:
+        raw = arguments['log_types']
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 2 or any(t not in ('DAILY', 'WEEKLY') for t in raw):
+            raise ValueError('INVALID_DATABASE_ARGUMENTS')
+        return list(dict.fromkeys(raw)), True
+    kind = arguments.get('log_type', 'DAILY')
+    if kind not in ('DAILY', 'WEEKLY'):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    if not dated and 'log_type' not in arguments:
+        return None, False
+    return [kind], False
+
+
 def _compile_week_comparison(arguments):
+    if not isinstance(arguments, dict) or set(arguments) - set(INPUT_SCHEMAS['database.logs.analyze']['properties']):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
     week = timedelta(days=7)
+    generalized = 'baseline_end_date_exclusive' in arguments
     try:
         baseline_start = date.fromisoformat(arguments['baseline_start_date'])
-        baseline_end = baseline_start + week
         start, end = (date.fromisoformat(arguments[name]) for name in DATES)
-        if end - start != week or baseline_end > start or arguments.get('group_by', 'none') != 'none':
-            raise ValueError()
+        if generalized:
+            baseline_end = date.fromisoformat(arguments['baseline_end_date_exclusive'])
+            if not (1 <= (baseline_end - baseline_start).days <= 3660 and 1 <= (end - start).days <= 3660):
+                raise ValueError()
+            if baseline_end > start:
+                raise ValueError()
+        else:
+            baseline_end = baseline_start + week
+            if end - start != week or baseline_end > start:
+                raise ValueError()
     except (KeyError, ValueError, TypeError, OverflowError):
         raise ValueError('INVALID_DATABASE_ARGUMENTS') from None
 
+    group = arguments.get('group_by', 'none')
+    if generalized:
+        if group not in ('none', 'person', 'department', 'project'):
+            raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    elif group != 'none':
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+
+    sort_by = arguments.get('sort_by')
+    sort_order = arguments.get('sort_order')
+    top_n = arguments.get('top_n')
+    if group == 'none' and (sort_by is not None or sort_order is not None or top_n is not None):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+
     filters = arguments.copy()
-    del filters['baseline_start_date']
-    filters['group_by'] = 'none'
+    filters.pop('baseline_start_date', None)
+    filters.pop('baseline_end_date_exclusive', None)
+    filters.pop('sort_by', None)
+    filters.pop('sort_order', None)
+    filters.pop('top_n', None)
+    filters['group_by'] = group
     current = _compile_single_window('database.logs.analyze', filters)
     baseline = _compile_single_window('database.logs.analyze', {
         **filters, 'start_date': baseline_start.isoformat(), 'end_date_exclusive': baseline_end.isoformat(),
     })
-    # Both ordinary summaries always produce one row, including for an empty window.
-    metric_rows = ' UNION ALL '.join(
-        f"SELECT {position} AS position, '{name}' AS metric, CAST(b.{name} AS numeric) AS baseline_value, "
-        f"CAST(c.{name} AS numeric) AS current_value FROM baseline b CROSS JOIN current_week c"
-        for position, name in enumerate(LOG_METRICS)
-    )
-    statement = f'''WITH baseline AS ({baseline.statement}), current_week AS ({current.statement}),
-        metrics AS ({metric_rows})
-        SELECT CAST(%s AS text) AS baseline_start_date, CAST(%s AS text) AS baseline_end_date_exclusive,
-               CAST(%s AS text) AS start_date, CAST(%s AS text) AS end_date_exclusive,
-               metric, baseline_value, current_value, current_value - baseline_value AS delta,
-               round((current_value - baseline_value) * 100.0 / NULLIF(baseline_value, 0), 2) AS change_percent
-        FROM metrics ORDER BY position'''
     bounds = [value.isoformat() for value in (baseline_start, baseline_end, start, end)]
-    return QueryPlan(statement, baseline.params + current.params + bounds,
+    if group == 'none':
+        # Both ordinary summaries always produce one row, including for an empty window.
+        metric_rows = ' UNION ALL '.join(
+            f"SELECT {position} AS position, '{name}' AS metric, CAST(b.{name} AS numeric) AS baseline_value, "
+            f"CAST(c.{name} AS numeric) AS current_value FROM baseline b CROSS JOIN current_week c"
+            for position, name in enumerate(LOG_METRICS)
+        )
+        statement = f'''WITH baseline AS ({baseline.statement}), current_week AS ({current.statement}),
+            metrics AS ({metric_rows})
+            SELECT CAST(%s AS text) AS baseline_start_date, CAST(%s AS text) AS baseline_end_date_exclusive,
+                   CAST(%s AS text) AS start_date, CAST(%s AS text) AS end_date_exclusive,
+                   metric, baseline_value, current_value, current_value - baseline_value AS delta,
+                   round((current_value - baseline_value) * 100.0 / NULLIF(baseline_value, 0), 2) AS change_percent
+            FROM metrics ORDER BY position'''
+        return QueryPlan(statement, baseline.params + current.params + bounds,
+                         department_roots=current.department_roots, include_descendants=current.include_descendants)
+
+    if sort_by is not None and sort_by not in ('group', 'registered_hours', 'log_count', 'logged_person_days', 'hours_delta'):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    if sort_order is not None and sort_order not in ('asc', 'desc'):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    if top_n is not None and (type(top_n) is not int or not 1 <= top_n <= 200):
+        raise ValueError('INVALID_DATABASE_ARGUMENTS')
+    sort_col = {
+        None: 'hours_delta',
+        'group': 'group_id',
+        'registered_hours': 'current_registered_hours',
+        'log_count': 'current_log_count',
+        'logged_person_days': 'current_logged_person_days',
+        'hours_delta': 'hours_delta',
+    }[sort_by]
+    direction = (sort_order or ('asc' if sort_by == 'group' else 'desc')).upper()
+    b_sql = baseline.statement.rsplit(' ORDER BY ', 1)[0]
+    c_sql = current.statement.rsplit(' ORDER BY ', 1)[0]
+    statement = f'''WITH baseline AS ({b_sql}), current_week AS ({c_sql}),
+        joined AS (
+            SELECT CAST(%s AS text) AS baseline_start_date, CAST(%s AS text) AS baseline_end_date_exclusive,
+                   CAST(%s AS text) AS start_date, CAST(%s AS text) AS end_date_exclusive,
+                   COALESCE(c.group_id, b.group_id) AS group_id,
+                   COALESCE(c.group_label, b.group_label) AS group_label,
+                   COALESCE(b.log_count, 0) AS baseline_log_count,
+                   COALESCE(c.log_count, 0) AS current_log_count,
+                   COALESCE(c.log_count, 0) - COALESCE(b.log_count, 0) AS log_count_delta,
+                   CAST(COALESCE(b.registered_hours, 0) AS numeric) AS baseline_registered_hours,
+                   CAST(COALESCE(c.registered_hours, 0) AS numeric) AS current_registered_hours,
+                   CAST(COALESCE(c.registered_hours, 0) - COALESCE(b.registered_hours, 0) AS numeric) AS hours_delta,
+                   round((COALESCE(c.registered_hours, 0) - COALESCE(b.registered_hours, 0)) * 100.0 / NULLIF(COALESCE(b.registered_hours, 0), 0), 2) AS hours_change_percent,
+                   COALESCE(b.logged_person_days, 0) AS baseline_logged_person_days,
+                   COALESCE(c.logged_person_days, 0) AS current_logged_person_days,
+                   COALESCE(c.logged_person_days, 0) - COALESCE(b.logged_person_days, 0) AS person_days_delta
+            FROM baseline b FULL OUTER JOIN current_week c ON b.group_id IS NOT DISTINCT FROM c.group_id
+        )
+        SELECT * FROM joined ORDER BY {sort_col} {direction}, group_id ASC NULLS LAST'''
+    params = baseline.params + current.params + bounds
+    limit = 200
+    if top_n is not None:
+        statement += ' LIMIT %s'
+        params.append(top_n)
+        limit = top_n
+    return QueryPlan(statement, params, limit=limit,
                      department_roots=current.department_roots, include_descendants=current.include_descendants)
 
 
@@ -188,9 +317,7 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
             start, end = (date.fromisoformat(arguments[k]) for k in DATES)
             if not 1 <= (end-start).days <= 3660:
                 raise ValueError()
-        kind = arguments.get('log_type', 'DAILY')
-        if kind not in ('DAILY', 'WEEKLY'):
-            raise ValueError()
+        types, multi_types = _resolve_log_types(arguments, dated=dated)
         comments = capability == 'database.comments.analyze'
         aggregate = capability == 'database.logs.analyze'
         mode = None
@@ -202,27 +329,52 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         if date_basis not in ('comment_created_at', 'log_date'):
             raise ValueError()
         date_column = 'm.created_at' if date_basis == 'comment_created_at' else 'l.log_date'
-        params = [start, end, kind] if dated else []
+        params = []
         roots = ()
         descendants = arguments.get('include_descendants', False)
         if type(descendants) is not bool or ('department_id' in arguments and 'department_ids' in arguments):
             raise ValueError()
         if 'department_ids' in arguments:
-            ids = arguments['department_ids']
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 200:
-                raise ValueError()
-            roots = tuple(sorted(set(positive_id(x) for x in ids)))
+            roots = _validate_id_list(arguments['department_ids'])
         elif 'department_id' in arguments:
             roots = (positive_id(arguments['department_id']),)
         if descendants and not roots:
             raise ValueError()
+        if 'user_ids' in arguments and arguments.get('user_id') is not None:
+            raise ValueError()
+        user_ids = _validate_id_list(arguments['user_ids']) if 'user_ids' in arguments else None
+        if 'project_ids' in arguments and arguments.get('project_id') is not None:
+            raise ValueError()
+        project_ids = _validate_id_list(arguments['project_ids']) if 'project_ids' in arguments else None
+        project_scope = arguments.get('project_scope', 'any')
+        if project_scope not in ('any', 'assigned', 'unassigned'):
+            raise ValueError()
+        if project_scope == 'unassigned' and (project_ids is not None or arguments.get('project_id') is not None):
+            raise ValueError()
+        if 'has_comments' in arguments:
+            if comments or type(arguments['has_comments']) is not bool:
+                raise ValueError()
+
         prefix = department_scope_sql(descendants) if roots and ('department_ids' in arguments or descendants) else ''
         if prefix:
-            params.insert(0, list(roots))
-        where = f'{date_column} >= %s AND {date_column} < %s AND l.type_code = %s' if dated else 'TRUE'
-        if not dated and 'log_type' in arguments:
-            where += ' AND l.type_code = %s'
-            params.append(kind)
+            params.append(list(roots))
+        if dated:
+            params.extend([start, end])
+            if multi_types:
+                where = f'{date_column} >= %s AND {date_column} < %s AND l.type_code = ANY(%s)'
+                params.append(types)
+            else:
+                where = f'{date_column} >= %s AND {date_column} < %s AND l.type_code = %s'
+                params.append(types[0])
+        else:
+            where = 'TRUE'
+            if types is not None:
+                if multi_types:
+                    where += ' AND l.type_code = ANY(%s)'
+                    params.append(types)
+                else:
+                    where += ' AND l.type_code = %s'
+                    params.append(types[0])
         if 'log_id' in arguments:
             where += ' AND l.id = %s'
             params.append(positive_id(arguments['log_id']))
@@ -233,6 +385,16 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
             if name in arguments and not (name in ('user_id', 'project_id') and arguments[name] is None):
                 where += f' AND {column} = %s'
                 params.append(positive_id(arguments[name]))
+        if user_ids is not None:
+            where += ' AND l.user_id = ANY(%s)'
+            params.append(list(user_ids))
+        if project_ids is not None:
+            where += ' AND l.project_id = ANY(%s)'
+            params.append(list(project_ids))
+        if project_scope == 'assigned':
+            where += ' AND l.project_id IS NOT NULL'
+        elif project_scope == 'unassigned':
+            where += ' AND l.project_id IS NULL'
         if prefix:
             where += ' AND u.dept_id IN (SELECT id FROM selected_departments)'
         if 'keyword' in arguments and 'keywords' in arguments:
@@ -243,6 +405,7 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
         if any(not isinstance(w, str) or not w.strip() or len(w) > 100 or '\x00' in w for w in words):
             raise ValueError()
         words = list(dict.fromkeys(w.strip() for w in words))
+        exclude_words = _validate_keyword_list(arguments['exclude_keywords']) if 'exclude_keywords' in arguments else []
         operator = arguments.get('keyword_mode', 'any')
         if operator not in ('any', 'all'):
             raise ValueError()
@@ -256,6 +419,12 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
             params.extend([word] * len(columns))
         if terms:
             where += ' AND (' + (' OR ' if operator == 'any' else ' AND ').join(terms) + ')'
+        for ex_word in exclude_words:
+            where += ' AND NOT (' + ' OR '.join(f'strpos(lower({col}),lower(%s))>0' for col in columns) + ')'
+            params.extend([ex_word] * len(columns))
+        if 'has_comments' in arguments:
+            exists = 'EXISTS' if arguments['has_comments'] else 'NOT EXISTS'
+            where += f' AND {exists} (SELECT 1 FROM analysis.work_log_comments mc WHERE mc.work_log_id = l.id)'
         base = (' FROM analysis.work_log_comments m JOIN analysis.work_logs l ON l.id=m.work_log_id'
                 if comments else ' FROM analysis.work_logs l')
         base += ''' LEFT JOIN analysis.users u ON u.id=l.user_id
@@ -264,18 +433,129 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
             base += ' LEFT JOIN analysis.users cu ON cu.id=m.user_id'
         base += ' WHERE ' + where
         if aggregate:
+            group = arguments.get('group_by', 'day')
+            sort_by = arguments.get('sort_by')
+            sort_order = arguments.get('sort_order')
+            top_n = arguments.get('top_n')
+            if group in ('none', 'project_hours_top10') and (sort_by is not None or sort_order is not None or top_n is not None):
+                raise ValueError()
+            if sort_order is not None and sort_order not in ('asc', 'desc'):
+                raise ValueError()
+            if top_n is not None and (type(top_n) is not int or not 1 <= top_n <= 200):
+                raise ValueError()
+            if group == 'person_coverage':
+                if not (roots or user_ids is not None or arguments.get('user_id') is not None):
+                    raise ValueError()
+                if sort_by is not None and sort_by not in ('group', 'registered_hours', 'log_count', 'logged_person_days'):
+                    raise ValueError()
+                cov_params = []
+                if prefix:
+                    cov_params.append(list(roots))
+                user_clauses = []
+                if prefix:
+                    user_clauses.append('u.dept_id IN (SELECT id FROM selected_departments)')
+                elif roots:
+                    user_clauses.append('u.dept_id = %s')
+                    cov_params.append(roots[0])
+                if user_ids is not None:
+                    user_clauses.append('u.id = ANY(%s)')
+                    cov_params.append(list(user_ids))
+                elif arguments.get('user_id') is not None:
+                    user_clauses.append('u.id = %s')
+                    cov_params.append(positive_id(arguments['user_id']))
+                log_clauses = ['l.log_date >= %s', 'l.log_date < %s']
+                cov_params.extend([start, end])
+                if multi_types:
+                    log_clauses.append('l.type_code = ANY(%s)')
+                    cov_params.append(types)
+                else:
+                    log_clauses.append('l.type_code = %s')
+                    cov_params.append(types[0])
+                if 'log_id' in arguments:
+                    log_clauses.append('l.id = %s')
+                    cov_params.append(positive_id(arguments['log_id']))
+                if project_ids is not None:
+                    log_clauses.append('l.project_id = ANY(%s)')
+                    cov_params.append(list(project_ids))
+                elif arguments.get('project_id') is not None:
+                    log_clauses.append('l.project_id = %s')
+                    cov_params.append(positive_id(arguments['project_id']))
+                if project_scope == 'assigned':
+                    log_clauses.append('l.project_id IS NOT NULL')
+                elif project_scope == 'unassigned':
+                    log_clauses.append('l.project_id IS NULL')
+                log_terms = []
+                for word in words:
+                    log_terms.append('strpos(lower(l.content),lower(%s))>0')
+                    cov_params.append(word)
+                if log_terms:
+                    log_clauses.append('(' + (' OR ' if operator == 'any' else ' AND ').join(log_terms) + ')')
+                for ex_word in exclude_words:
+                    log_clauses.append('NOT (strpos(lower(l.content),lower(%s))>0)')
+                    cov_params.append(ex_word)
+                if 'has_comments' in arguments:
+                    exists = 'EXISTS' if arguments['has_comments'] else 'NOT EXISTS'
+                    log_clauses.append(f'{exists} (SELECT 1 FROM analysis.work_log_comments mc WHERE mc.work_log_id = l.id)')
+                cte_head = (prefix.rstrip() + ', ') if prefix else 'WITH '
+                if sort_by is None:
+                    order_sql = 'has_logs ASC, registered_hours ASC, group_id ASC'
+                else:
+                    col_map = {'group': 'group_id', 'registered_hours': 'registered_hours',
+                               'log_count': 'log_count', 'logged_person_days': 'logged_person_days'}
+                    direction = (sort_order or ('asc' if sort_by == 'group' else 'desc')).upper()
+                    order_sql = f'{col_map[sort_by]} {direction}, group_id ASC'
+                sql = (
+                    f"{cte_head}scoped_users AS ("
+                    f"SELECT u.id, u.username, u.fullname, u.dept_id, d.name AS current_department, u.status AS user_status "
+                    f"FROM analysis.users u LEFT JOIN analysis.departments d ON d.id = u.dept_id "
+                    f"WHERE {' AND '.join(user_clauses)}), "
+                    f"filtered_logs AS ("
+                    f"SELECT l.id, l.user_id, l.log_date, l.hours, l.project_id "
+                    f"FROM analysis.work_logs l JOIN scoped_users su ON su.id = l.user_id "
+                    f"WHERE {' AND '.join(log_clauses)}), "
+                    f"user_daily AS ("
+                    f"SELECT user_id, log_date, COALESCE(sum(hours), 0) AS day_hours "
+                    f"FROM filtered_logs GROUP BY 1, 2), "
+                    f"user_over_24h AS ("
+                    f"SELECT user_id, count(*) FILTER (WHERE day_hours > 24) AS over_24h_days "
+                    f"FROM user_daily GROUP BY 1), "
+                    f"user_last_log AS ("
+                    f"SELECT l.user_id, max(l.log_date) AS last_log_date "
+                    f"FROM analysis.work_logs l JOIN scoped_users su ON su.id = l.user_id GROUP BY 1) "
+                    f"SELECT su.id AS group_id, su.fullname AS group_label, su.username, "
+                    f"su.dept_id AS department_id, su.current_department, su.user_status, "
+                    f"count(fl.id) AS log_count, COALESCE(sum(fl.hours), 0) AS registered_hours, "
+                    f"count(DISTINCT (fl.user_id,fl.log_date)) FILTER (WHERE fl.id IS NOT NULL) AS logged_person_days, "
+                    f"count(*) FILTER (WHERE fl.id IS NOT NULL AND fl.hours = 0) AS zero_hour_logs, "
+                    f"COALESCE(o.over_24h_days, 0) AS over_24h_days, "
+                    f"(count(fl.id) > 0) AS has_logs, ul.last_log_date "
+                    f"FROM scoped_users su "
+                    f"LEFT JOIN filtered_logs fl ON fl.user_id = su.id "
+                    f"LEFT JOIN user_over_24h o ON o.user_id = su.id "
+                    f"LEFT JOIN user_last_log ul ON ul.user_id = su.id "
+                    f"GROUP BY su.id, su.fullname, su.username, su.dept_id, su.current_department, su.user_status, o.over_24h_days, ul.last_log_date "
+                    f"ORDER BY {order_sql}"
+                )
+                limit = 200
+                if top_n is not None:
+                    sql += ' LIMIT %s'
+                    cov_params.append(top_n)
+                    limit = top_n
+                return QueryPlan(sql, cov_params, limit=limit,
+                                 department_roots=roots, include_descendants=descendants)
             groups = {'day': ('l.log_date', 'l.log_date'),
+                      'week': ("date_trunc('week',l.log_date)::date", "date_trunc('week',l.log_date)::date"),
                       'month': ("date_trunc('month',l.log_date)::date", "date_trunc('month',l.log_date)::date"),
                       'person': ('l.user_id', 'u.fullname'), 'department': ('u.dept_id', 'd.name'),
                       'project': ('l.project_id', 'p.name'),
                       'project_hours_top10': ('l.project_id', "CASE WHEN l.project_id IS NULL THEN '未关联项目' ELSE p.name END"),
                       'none': ('NULL::text', 'NULL::text')}
-            group = arguments.get('group_by', 'day')
             key, label = groups[group]
             metrics = ', '.join(f'{expression} AS {name}' for name, expression in LOG_METRICS.items())
             sql = f'SELECT {key} AS group_id,{label} AS group_label,{metrics}' + base
             if group != 'none':
                 sql += ' GROUP BY 1,2'
+            limit = 200
             if group == 'project_hours_top10':
                 sql = f'''SELECT * FROM (
                     SELECT grouped.*, CASE WHEN group_id IS NOT NULL THEN row_number() OVER (
@@ -284,8 +564,21 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                     FROM ({sql}) grouped
                 ) ranked WHERE project_rank <= 10 OR group_id IS NULL ORDER BY project_rank NULLS LAST'''
             elif group != 'none':
-                sql += ' ORDER BY 1 NULLS LAST'
-            return QueryPlan(prefix + sql, params,
+                if sort_by is not None:
+                    if sort_by not in ('group', 'registered_hours', 'log_count', 'logged_person_days', 'people'):
+                        raise ValueError()
+                    sort_col = {'group': '1', 'registered_hours': 'registered_hours',
+                                'log_count': 'log_count', 'logged_person_days': 'logged_person_days',
+                                'people': 'people'}[sort_by]
+                    direction = (sort_order or ('asc' if sort_by == 'group' else 'desc')).upper()
+                    sql += f' ORDER BY {sort_col} {direction}, 1 ASC NULLS LAST'
+                else:
+                    sql += ' ORDER BY 1 NULLS LAST'
+                if top_n is not None:
+                    sql += ' LIMIT %s'
+                    params.append(top_n)
+                    limit = top_n
+            return QueryPlan(prefix + sql, params, limit=limit,
                              department_roots=roots, include_descendants=descendants)
         page_size = arguments.get('page_size', 200 if capability == 'database.logs.query' else 50)
         max_chars = arguments.get('max_chars', 12000)
