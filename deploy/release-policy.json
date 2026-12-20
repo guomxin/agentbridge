@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "6b7aa361608b"
+    "e8b054513771"
   ],
   "dataCompatibility": "no-migration",
-  "reason": "Keep policy 4, delivery and rendering receipts. Bind document edits to the verified text, guard draft promotion and clarify log scope. No schema change on any of the four databases."
+  "reason": "Continue from the confirmed central release after local host rollback. Verify stable process generations and channel owners across launchd startup delays. No service or database schema changes."
 }

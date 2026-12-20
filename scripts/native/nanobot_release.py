@@ -719,19 +719,40 @@ def owns_runtime_resources(current, spec):
 
 
 def wait_for_running_jobs(labels, spec):
+    # A KeepAlive job can spend the original ten-second window waiting for
+    # launchd after an early exit. Observe recovery without bootstrapping it
+    # again. Require the same owners throughout a fresh stabilization window.
+    deadline = time.monotonic() + 35
     previous = {}
-    for _ in range(20):
+    stable = 0
+    reason = "startup"
+    for _ in range(60):
         current = {}
+        missing = []
         for label in labels:
             info = launchd_info(label)
             pid = job_pid(info)
             if pid and re.search(r"(?m)^\s*state = running\s*$", info):
                 current[label] = pid
-        if len(current) == len(labels) and current == previous and owns_runtime_resources(current, spec):
-            return
+            else:
+                role = label.rsplit(".", 1)[-1]
+                missing.append(role if role in {"worker", "tunnel", "telegram"} else "job")
+        if missing or not current:
+            reason = "not running: " + ", ".join(missing)
+            stable = 0
+        elif not owns_runtime_resources(current, spec):
+            reason = "listener or poll lock owner mismatch"
+            stable = 0
+        else:
+            stable = stable + 1 if current == previous else 1
+            reason = "process generation not stable"
+            if stable >= 5 and time.monotonic() <= deadline:
+                return
+        if time.monotonic() >= deadline:
+            break
         previous = current
         time.sleep(0.5)
-    raise RuntimeError("NanoBot jobs did not maintain stable processes and channel ownership")
+    raise RuntimeError(f"Host jobs did not maintain stable processes and channel ownership ({reason})")
 
 
 def set_current(root, target):

@@ -461,6 +461,35 @@ def test_synthetic_launch_verification_observes_stable_pids_and_channel_lock(
             host.wait_for_running_jobs(labels, spec)
 
 
+def test_launchd_backoff_then_new_generation_requires_consecutive_ownership(monkeypatch):
+    samples = iter([10, 10] + [None] * 21 + [11] * 4 + [12] * 10)
+    owners = []
+
+    def info(label):
+        pid = next(samples)
+        return f"state = running\npid = {pid}" if pid else "state = spawn scheduled"
+
+    def owns(current, spec):
+        owners.append(current["telegram"])
+        return owners.count(12) != 4
+
+    monkeypatch.setattr(host.time, "sleep", lambda _: None)
+    monkeypatch.setattr(host, "launchd_info", info)
+    monkeypatch.setattr(host, "owns_runtime_resources", owns)
+    host.wait_for_running_jobs(["telegram"], {})
+    assert owners == [10] * 2 + [11] * 4 + [12] * 9
+
+
+def test_repeated_early_exit_never_passes_or_prints_private_job_name(monkeypatch):
+    samples = iter([10, 11] * 30)
+    monkeypatch.setattr(host.time, "sleep", lambda _: None)
+    monkeypatch.setattr(host, "launchd_info", lambda _: f"state = running\npid = {next(samples)}")
+    monkeypatch.setattr(host, "owns_runtime_resources", lambda *_: True)
+    with pytest.raises(RuntimeError, match="generation not stable") as error:
+        host.wait_for_running_jobs(["private.telegram"], {})
+    assert "private" not in str(error.value)
+
+
 def test_archive_reuses_exact_reviewed_sources_wheel_and_coordinator(
     tmp_path, monkeypatch
 ):
