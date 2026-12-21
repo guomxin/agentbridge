@@ -1637,6 +1637,7 @@ class WorkspaceApplication:
             instance_id=instance_id, expected_revision=expected_revision, continuation_task_id=continuation_task_id,
             skill_trial=skill_trial,
             conversation=conversation,
+            login_id=account.get('session_id'),
             skill_choice=skill_choice,
             validate_skill_choice=lambda choice: (
                 verify_shared_choice if shared else verify_choice

@@ -141,6 +141,20 @@ def handle(db, subject, routes, body, service):
     if type(body.get("desktop")) is not int or body["desktop"] != 1 or not enabled("directory"):
         conv.changed()
     action = body.get("action")
+    if action == "birthReceipt":
+        from .conversation_turns import web_key
+        from .conversation_pages import surface
+        request=body.get("requestKey")
+        if not isinstance(request,str) or len(request)>128:
+            conv.changed()
+        row=db.execute("""SELECT t.conversation,t.state FROM conversation_births b
+            JOIN conversation_turns t ON t.conversation=b.conversation AND t.request_key=b.request
+            JOIN conversation_bound_turns p ON p.turn=t.id JOIN conversations c ON c.id=b.conversation
+            WHERE b.subject=? AND b.request=? AND p.surface=? AND t.epoch=c.epoch""",
+            (subject,web_key(request),surface())).fetchone()
+        if row and conv.available(db,row[0],routes) and conv.cursor(db,subject)["active"]==row[0]:
+            return dict(id=row[0],state=row[1])
+        return {}
     if action == "directory":
         return directory(db, subject, routes, body, service)
     if action in ("rename", "suggest"):

@@ -111,7 +111,7 @@ const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope
   openResult:async taskId => { if (await switchView('tasks') !== false) await loadTaskDetail(taskId); },
 });
 const { api, fetchChatStreamResponse } = createWorkspaceRequests({
-  document, getScope: () => sessionScope, getViewInstance: () => state.hostChoices?.default_instance_id,
+  document, getScope: () => sessionScope, getPage:()=>state.webPage, getViewInstance: () => state.hostChoices?.default_instance_id,
   addLiveProgress: (...args) => addLiveProgress(...args),
 });
 const conversations = createConversations({
@@ -546,6 +546,13 @@ async function completeEnrollment(event) {
 
 function showHostChoices(choices) {
   if (state.hostChoices?.default_instance_id !== choices.default_instance_id) state.hostCapabilities = null;
+  if (state.webPage && state.conversation?.activeId) {
+    const members=state.conversation.conversations.find(c=>c.id===state.conversation.activeId)?.endpointIds||[];
+    const web=state.conversation.endpoints.filter(e=>e.channel==="web" && members.includes(e.id));
+    const match=web.find(e=>e.instanceId===state.pageHost)||web.find(e=>e.instanceId===choices.default_instance_id)||web[0];
+    if (match && choices.items.some(i=>i.instance_id===match.instanceId && i.selectable))
+      choices={...choices,default_instance_id:match.instanceId,default_unavailable:false};
+  }
   state.hostChoices = choices;
   const select = $("#workspace-host");
   select.replaceChildren();
@@ -598,7 +605,10 @@ async function changeDefaultHost() {
   select.disabled = true;
   conversations.sync();
   try {
-    const choices = await scopedApi(scope)("/api/hosts/default", {method:"POST", csrf:true, timeoutMs:15000,
+    const local=state.webPage && state.conversation?.activeId;
+    if (local) state.pageHost=target;
+    const choices = local ? {...state.hostChoices,default_instance_id:target,default_unavailable:false} :
+      await scopedApi(scope)("/api/hosts/default", {method:"POST", csrf:true, timeoutMs:15000,
       body:{instanceId:target, expectedRevision:state.hostChoices.revision}});
     scope.assertCurrent();
     if (state.conversation?.activeId && !state.conversationBlocked && choices?.default_instance_id === target) {
@@ -675,7 +685,7 @@ async function enterWorkspace(account, sharedChoices) {
   // transcript, reading position and textarea (including its selection) intact.
   const keepShared = Boolean(sharedChoices && state.account === account && state.conversation?.activeId);
   const reading = keepShared ? readingScroll?.snapshot() : null;
-  if (state.account !== account) state.hostChanging = null;
+  if (state.account !== account) state.hostChanging = state.webPage = state.pageHost = null;
   stopWorkspaceObservers();
   sessionScope.dispose();
   sessionScope = lifecycle.scope();
@@ -719,6 +729,7 @@ async function logout() {
   sessionScope.dispose();
   sessionScope = lifecycle.scope();
   viewScope = sessionScope.child();
+  state.webPage=state.pageHost=null;
   state.account = null;
   $("#credential-notice").hidden = true;
   $("#credential-notice").textContent = "";
@@ -1391,6 +1402,17 @@ async function executeChatMessage(
     } else scheduleChatRefresh(500, 1);
   } catch (error) {
     if (!scope.current() || (isCancellation(error) && !state.conversation?.activeId)) return;
+    if (state.webPage && state.conversation?.create) {
+      const receipt=await api("/api/conversations",{method:"POST",csrf:true,
+        body:{desktop:1,action:"birthReceipt",requestKey:idempotencyKey}}).catch(()=>null);
+      if (!scope.current()) return;
+      if (receipt?.id) {
+        conversations.directory.created();
+        await enterWorkspace(state.account);
+        if (receipt.state==="stopped") toast("会话已建立，首轮已停止。请核对后再发送。",true);
+        return;
+      }
+    }
     if (error.code === "HOST_REVISION_CONFLICT" || error.code === "CONVERSATION_CHANGED") {
       if (await reloadHostWorkspace(contextOverride ? {} : {message, attachments, skillTrial, skillChoice})) {
         const reason = error.code === "CONVERSATION_CHANGED"

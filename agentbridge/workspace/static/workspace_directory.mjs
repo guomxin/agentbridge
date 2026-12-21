@@ -102,11 +102,17 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     if (!state.conversation?.capabilities?.directory || state.conversationBlocked) {rail.hidden=true; return;}
     const view=state.conversation;
     const next=JSON.stringify([view.activeId,view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
-    if (stamp!==next) {stamp=next; void read();}
+    if (stamp!==next) {
+      stamp=next;
+      if (state.webPage && view.activeId && !view.create && globalThis.history?.state?.workspaceThread!==view.activeId)
+        globalThis.history?.replaceState({...globalThis.history.state,workspaceThread:view.activeId},"");
+      void read();
+    }
   }
   async function navigate(item) {
     if (busy || state.conversationBlocked || state.hostChanging) return;
-    if (state.activeStreams.size || input.disabled) return toast("请等待本轮结束。",true);
+    const detachable=state.webPage && !blank && state.activeStreams.size && [...state.activeStreams.values()].every(s=>s.durable);
+    if (!detachable && (state.activeStreams.size || input.disabled)) return toast("请等待本轮结束。",true);
     if (state.composerSkillTrial) return toast("请先退出助手试用。",true);
     const scope=getScope(), old=state.conversation;
     if (old.activeId===item?.id || (!item && blank)) {

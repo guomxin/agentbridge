@@ -878,6 +878,7 @@ class WorkspaceStore:
         continuation_task_id: str | None = None,
         validate_skill_trial: Callable[[sqlite3.Connection, dict], dict] | None = None,
         conversation: dict | None = None,
+        login_id: str | None = None,
     ) -> tuple[dict, bool]:
         """Atomically accept the message, media references, outbox and dispatch.
 
@@ -907,94 +908,100 @@ class WorkspaceStore:
                 ).fetchone()
                 if account is None:
                     raise WorkspaceLinkError("workspace dispatch identity is not active")
-                if skill_trial is not None and conversation is None:
-                    from agentbridge.core.conversations import cursor
-                    conversation = {"id": None, "revision": cursor(connection, user_subject)["revision"]}
-                if isinstance(conversation, dict) and "create" in conversation:
-                    from agentbridge.core import conversation_directory
-                    initial = hosts.resolve(connection, account_id, expected_revision=expected_revision,
-                                            instance_id=instance_id)
-                    cid = conversation_directory.birth(connection,user_subject,conversation,
-                                                       shared_key,initial["endpoint_id"])
-                else:
-                    cid = conversation_turns.web_selection(connection, user_subject, conversation)
-                previous = connection.execute(
-                    "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
-                    (user_subject, idempotency_key, shared_key),
-                ).fetchall()
-                shared_files=[]
-                if cid:
-                    if skill_trial or continuation_task_id:
-                        raise ValueError("共享会话暂不支持试用或独立任务续办，请先返回独立会话。")
-                    if attachments:
-                        if skill_choice:
-                            raise ValueError("请单独上传共享附件。")
-                        from agentbridge.core import conversation_media
-                        shared_files=conversation_media.prepare(attachments)
-                        # The host receives only a text receipt request. No private
-                        # timeline URL, mirrored upload or SDK attachment is created.
-                        attachments=[]
-                    idempotency_key = shared_key
-                    message_key = "conversation:" + shared_key
-                if previous and previous[0]["idempotency_key"] != idempotency_key:
-                    raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
-                if len(previous) > 1 or previous and previous[0]["account_id"] != account_id:
-                    raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
-                if previous:
-                    original = previous[0]
-                    host = dict(instance_id=original["instance_id"], host_type=original["agent_host"],
-                                endpoint_id=original["origin_endpoint_id"], endpoint_key=original["host_binding_ref"],
-                                session_key=original["conversation_ref"])
-                elif continuation_task_id:
-                    host = self._task_host(connection, account_id, user_subject, continuation_task_id)
-                    selected = connection.execute("""SELECT c.expires_at, t.title, t.status FROM task_continuations c
-                        JOIN agent_tasks t ON t.task_id=c.selected_task_id AND t.user_subject=c.user_subject
-                        WHERE c.endpoint_id=? AND c.user_subject=? AND c.state='selected' AND c.selected_task_id=?""",
-                        (host["endpoint_id"], user_subject, continuation_task_id)).fetchone()
-                    if (not selected or _parse_time(selected["expires_at"]) <= self._now()
-                            or selected["status"] == "outcome_unknown" or attachments or skill_trial
-                            or message != f"继续刚才选择的“{selected['title']}”任务。"):
-                        raise WorkspaceConflictError("原任务的继续操作已变更，请重新选择。")
-                else:
-                    host = hosts.resolve(connection, account_id, expected_revision=expected_revision,
-                                              instance_id=instance_id)
-                stored_attachments = attachment_store._create_many_in_connection(
-                    connection,
-                    user_subject=user_subject,
-                    message_key=message_key,
-                    attachments=attachments,
-                    media_base_url=media_base_url,
-                    created_paths=created_paths,
-                )
-                dispatch, reused = self._create_host_dispatch_in_connection(
-                    connection,
-                    account_id=account_id,
-                    user_subject=user_subject,
-                    agent_host=host["host_type"],
-                    instance_id=host["instance_id"],
-                    host_binding_ref=host["endpoint_key"],
-                    origin_endpoint_id=host["endpoint_id"],
-                    conversation_ref=host["session_key"],
-                    message_key=message_key,
-                    payload_hash=_host_dispatch_payload_hash(
-                        message, shared_files or stored_attachments, skill_trial, continuation_task_id, skill_choice,
-                        conversation if cid else None),
-                    idempotency_key=idempotency_key,
-                    attachment_refs=[item["attachment_id"] for item in stored_attachments],
-                    deadline_seconds=60,
-                )
-                # An accepted retry must remain reusable even after attachment
-                # expiration or while a different request fills the queue.
-                if reused:
-                    return dispatch, True
-                if cid:
-                    if skill_choice is not None:
-                        if validate_skill_choice is None:
-                            raise ValueError("助手选择未核验。")
-                        validate_skill_choice(skill_choice)
-                    conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
-                                                   context=conversation.get("context"),files=shared_files)
-                    return dispatch, False
+                from agentbridge.core import conversation_pages
+                page = conversation.get("webPage") if isinstance(conversation,dict) else None
+                if page is not None:
+                    conversation = {k:v for k,v in conversation.items() if k!="webPage"}
+                page_host=bool(page and instance_id and (conversation.get("id") or "create" in conversation))
+                with conversation_pages.activate(connection,user_subject,login_id,page):
+                    if skill_trial is not None and conversation is None:
+                        from agentbridge.core.conversations import cursor
+                        conversation = {"id": None, "revision": cursor(connection, user_subject)["revision"]}
+                    if isinstance(conversation, dict) and "create" in conversation:
+                        from agentbridge.core import conversation_directory
+                        initial = hosts.resolve(connection, account_id, expected_revision=expected_revision,
+                                                instance_id=instance_id, existing=page_host)
+                        cid = conversation_directory.birth(connection,user_subject,conversation,
+                                                           shared_key,initial["endpoint_id"])
+                    else:
+                        cid = conversation_turns.web_selection(connection, user_subject, conversation)
+                    previous = connection.execute(
+                        "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
+                        (user_subject, idempotency_key, shared_key),
+                    ).fetchall()
+                    shared_files=[]
+                    if cid:
+                        if skill_trial or continuation_task_id:
+                            raise ValueError("共享会话暂不支持试用或独立任务续办，请先返回独立会话。")
+                        if attachments:
+                            if skill_choice:
+                                raise ValueError("请单独上传共享附件。")
+                            from agentbridge.core import conversation_media
+                            shared_files=conversation_media.prepare(attachments)
+                            # The host receives only a text receipt request. No private
+                            # timeline URL, mirrored upload or SDK attachment is created.
+                            attachments=[]
+                        idempotency_key = shared_key
+                        message_key = "conversation:" + shared_key
+                    if previous and previous[0]["idempotency_key"] != idempotency_key:
+                        raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
+                    if len(previous) > 1 or previous and previous[0]["account_id"] != account_id:
+                        raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
+                    if previous:
+                        original = previous[0]
+                        host = dict(instance_id=original["instance_id"], host_type=original["agent_host"],
+                                    endpoint_id=original["origin_endpoint_id"], endpoint_key=original["host_binding_ref"],
+                                    session_key=original["conversation_ref"])
+                    elif continuation_task_id:
+                        host = self._task_host(connection, account_id, user_subject, continuation_task_id)
+                        selected = connection.execute("""SELECT c.expires_at, t.title, t.status FROM task_continuations c
+                            JOIN agent_tasks t ON t.task_id=c.selected_task_id AND t.user_subject=c.user_subject
+                            WHERE c.endpoint_id=? AND c.user_subject=? AND c.state='selected' AND c.selected_task_id=?""",
+                            (host["endpoint_id"], user_subject, continuation_task_id)).fetchone()
+                        if (not selected or _parse_time(selected["expires_at"]) <= self._now()
+                                or selected["status"] == "outcome_unknown" or attachments or skill_trial
+                                or message != f"继续刚才选择的“{selected['title']}”任务。"):
+                            raise WorkspaceConflictError("原任务的继续操作已变更，请重新选择。")
+                    else:
+                        host = hosts.resolve(connection, account_id, expected_revision=expected_revision,
+                                                  instance_id=instance_id, existing=page_host)
+                    stored_attachments = attachment_store._create_many_in_connection(
+                        connection,
+                        user_subject=user_subject,
+                        message_key=message_key,
+                        attachments=attachments,
+                        media_base_url=media_base_url,
+                        created_paths=created_paths,
+                    )
+                    dispatch, reused = self._create_host_dispatch_in_connection(
+                        connection,
+                        account_id=account_id,
+                        user_subject=user_subject,
+                        agent_host=host["host_type"],
+                        instance_id=host["instance_id"],
+                        host_binding_ref=host["endpoint_key"],
+                        origin_endpoint_id=host["endpoint_id"],
+                        conversation_ref=host["session_key"],
+                        message_key=message_key,
+                        payload_hash=_host_dispatch_payload_hash(
+                            message, shared_files or stored_attachments, skill_trial, continuation_task_id, skill_choice,
+                            conversation if cid else None),
+                        idempotency_key=idempotency_key,
+                        attachment_refs=[item["attachment_id"] for item in stored_attachments],
+                        deadline_seconds=60,
+                    )
+                    # An accepted retry must remain reusable even after attachment
+                    # expiration or while a different request fills the queue.
+                    if reused:
+                        return dispatch, True
+                    if cid:
+                        if skill_choice is not None:
+                            if validate_skill_choice is None:
+                                raise ValueError("助手选择未核验。")
+                            validate_skill_choice(skill_choice)
+                        conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
+                                                       context=conversation.get("context"),files=shared_files)
+                        return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:
                         raise ValueError("不能在试用或续办时更换助手。")

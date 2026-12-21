@@ -238,6 +238,8 @@ def _generations(row, subject, end, proof, previous):
 
 
 def cursor(db, subject, surface="web"):
+    from .conversation_pages import surface as resolve
+    surface = resolve(surface)
     row = db.execute(
         "SELECT * FROM conversation_cursors WHERE subject=? AND surface=?", (subject, surface)
     ).fetchone()
@@ -250,6 +252,8 @@ def telegram_active(store, subject, eid):
 
 
 def point(db, subject, surface, target, source_message=None):
+    from .conversation_pages import surface as resolve
+    surface = resolve(surface)
     db.execute(
         """INSERT INTO conversation_cursors VALUES(?,?,?,1,?,?)
         ON CONFLICT(subject,surface) DO UPDATE SET active=excluded.active,
@@ -259,6 +263,7 @@ def point(db, subject, surface, target, source_message=None):
     # Withdraw unfinished turns immediately. Switching back cannot revive an old run.
     stop_turns(db,
         """subject=?
+        AND NOT EXISTS(SELECT 1 FROM conversation_bound_turns b WHERE b.turn=conversation_turns.id)
         AND state IN ('queued','running') AND (CASE WHEN channel='web' THEN 'web' ELSE endpoint END)=?""",
         (subject, surface),
     )
@@ -455,11 +460,14 @@ def view(db, subject, routes, *, service=None, before=None):
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
     from .conversation_directory import capabilities
+    from .conversation_pages import pending as active_turns, surface
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
     return dict(
         capabilities=capabilities(),
+        **({"pendingTurns":active_turns(db,subject,status["active"])} if surface()!="web"
+           and any(i["id"]==status["active"] and i["available"] for i in items) else {}),
         **({"memoryReading":True} if memory["reading"] else {}),
         **({"memoryPending":True} if pending else {}),
         **({"context": context} if context else {}),
@@ -509,6 +517,25 @@ def create(db, subject, title, routes, ids, source_message=None, *, activate_pri
 
 
 def workspace(store, account, body=None, *, service=None):
+    from . import conversation_pages
+    if isinstance(body,dict) and "webPage" in body:
+        body=dict(body)
+        page=body.pop("webPage")
+        if not page:
+            changed()
+        action=body.get("action")
+        if action in ("page","read") and set(body)-{"action","resume"}:
+            changed()
+        with store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            with conversation_pages.activate(db,account["user_subject"],account.get("session_id"),page,
+                    register=action=="page",resume=body.get("resume")):
+                db.commit()
+                return _workspace(store,account,None if action in ("read","page") else body,service=service)
+    return _workspace(store,account,body,service=service)
+
+
+def _workspace(store,account,body,*,service=None):
     from . import conversation_media
     if isinstance(body,dict) and body.get("action")=="mediaPreview":
         return conversation_media.preview(store,account,body)
@@ -571,9 +598,16 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     if set(body) != fields | {"action", "expectedRevision"}:
         raise ValueError("会话参数不正确。")
     if action in ("create", "select"):
-        eid = hosts.resolve(db, account)["endpoint_id"]
+        from .conversation_pages import surface
+        modern=surface()!="web"
+        if modern and action=="select":
+            if not isinstance(cid,str):
+                changed()
+            eid=next((e for e in members(db,cid) if routes.get(e,{}).get("channel")=="web"),None)
+        else:
+            eid = hosts.resolve(db, account)["endpoint_id"]
         if action == "create":
-            cid = create(db, subject, body["title"], routes, body["endpointIds"])
+            cid = create(db, subject, body["title"], routes, body["endpointIds"],activate_private=not modern)
         if not isinstance(cid, str):
             changed()
         require(db, subject, cid, routes, eid)

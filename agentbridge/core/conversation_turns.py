@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 from . import conversations as conv, conversation_context as context_store
-from . import conversation_decisions as decisions
+from . import conversation_decisions as decisions, conversation_pages as pages
 from .chat_mirror import public_mirror_text
 from .endpoint_instances import instance_key
 from .store_transactions import store_transaction
@@ -97,6 +97,8 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
             pointer["revision"],
         ),
     )
+    if dispatch and pages.surface()!="web":
+        db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)",(turn,pages.surface()))
     context_store.capture(db, turn, route, context, incoming=incoming)
     if prompt:
         from .conversation_directory import name_first
@@ -121,8 +123,7 @@ def _current(db, row, routes, *, service=None):
     surface = "web" if row["channel"] == "web" else row["endpoint"]
     pointer = conv.cursor(db, row["subject"], surface)
     return (
-        pointer["active"] == row["conversation"]
-        and pointer["revision"] == row["cursor_revision"]
+        pages.live(db,row,pointer)
         and conv.available(db, row["conversation"], routes)
         and decisions.permitted(db, service, row)
         and db.execute(

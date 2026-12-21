@@ -65,7 +65,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   async function request(scope, body) {
     const result = await api(path, {scope, timeoutMs:15000,
-      ...(body ? {method:"POST", csrf:true, body:{...body, expectedRevision:state.conversation.revision}} : {})});
+      ...(body ? {method:"POST", csrf:true, body:{...body, expectedRevision:state.conversation?.revision}} : {})});
     scope.assertCurrent();
     if (!Number.isSafeInteger(result?.revision) || !Array.isArray(result.endpoints)
         || !Array.isArray(result.messages) || !Array.isArray(result.conversations)
@@ -167,7 +167,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   async function load(scope) {
     try {
-      const result = await request(scope);
+      let result = await request(scope);
+      if (!state.webPage && result.capabilities?.pages && directory) {
+        state.webPage=crypto.randomUUID();
+        result=await request(scope,{action:"page",resume:globalThis.history?.state?.workspaceThread});
+      }
       scope.assertCurrent();
       if (turn.leaving(result) && (turn.hasDraft() || state.composerAttachments.length)
           && !confirm("会话已切换或清空。继续刷新将丢弃原会话的未发草稿和附件，继续吗？")) {
@@ -319,6 +323,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
       rows.push(nodes.get(key));
     }
     for (const key of nodes.keys()) if (!keys.has(key)) nodes.delete(key);
+    if (!state.activeStreams.size) for (const item of state.conversation.pendingTurns||[]) {
+      rows.push(messageElement({role:"system",text:item.instance+" · "+(item.state==="queued"?"已受理，等待宿主处理":"正在后台处理")}));
+    }
     rows.push(...state.localMessages.values());
     for (const live of state.liveMessages.values()) rows.push(live.item);
     if (!rows.length) rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始共享会话。"}));

@@ -9,7 +9,8 @@ from . import conversations as conv
 
 def _seal(db, subject, cid, epoch, revision, view):
     key = db.execute("SELECT secret FROM conversation_context_keys WHERE singleton=1").fetchone()[0]
-    scope = conv.digest("web:2", subject, cid, epoch, revision, view["window"], view["seen"],
+    from .conversation_pages import surface
+    scope = conv.digest("web:2" if surface()=="web" else surface(), subject, cid, epoch, revision, view["window"], view["seen"],
                         view.get("page"), view.get("sequence"), view["taskRevision"])
     return hmac.digest(key, scope.encode(), "sha256").hex()
 

@@ -19,7 +19,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
     };
     registerActiveStream(activeStream, idempotencyKey);
     let runId = idempotencyKey;
-    const shared = Boolean(hostSelection?.conversation?.id);
+    const shared = Boolean(hostSelection?.conversation?.id || hostSelection?.conversation?.create);
     let hadToolActivity = false;
     let terminalFailure = null;
     let streamFailure = null;
@@ -55,7 +55,10 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         error.code = "STREAM_UNAVAILABLE";
         throw error;
       }
+      activeStream.durable = shared;
       reader = response.body.getReader();
+      // Headers arrive only after the dispatch and its new conversation commit.
+      if (state.webPage && hostSelection?.conversation?.create) return;
       const decoder = new TextDecoder();
       let buffer = "";
       let stopReading = false;

@@ -15,8 +15,11 @@ export function workspaceViewPath(path, instanceId) {
 }
 
 export function createWorkspaceRequests({ fetch = globalThis.fetch, document, getScope, getViewInstance = () => null,
-  addLiveProgress, timers = globalThis }) {
+  addLiveProgress, getPage=()=>null, timers = globalThis }) {
   async function api(path, options = {}) {
+    if (path==="/api/conversations" && getPage()) {
+      options={...options,method:"POST",csrf:true,body:{...(options.body||{action:"read"}),webPage:getPage()}};
+    }
     const scope = options.scope || getScope();
     const { controller, release } = scope.controller();
     let timeout, timedOut = false;
@@ -113,6 +116,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
         message,
         idempotencyKey,
         ...hostSelection,
+        ...(hostSelection?.conversation && getPage() ? {conversation:{...hostSelection.conversation,webPage:getPage()}}:{}),
         ...(skillTrial ? {skillTrial: skillTrialBinding(skillTrial)} : {}),
         ...(skillChoice ? {skillChoice: skillChoiceBinding(skillChoice)} : {}),
         attachments: attachments.map((item) => ({
