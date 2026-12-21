@@ -1,8 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": [
-    "e8b054513771"
+    "e74d51818590"
   ],
-  "dataCompatibility": "no-migration",
-  "reason": "Continue from the confirmed central release after local host rollback. Verify stable process generations and channel owners across launchd startup delays. No service or database schema changes."
+  "dataCompatibility": "reviewed-schema-transition",
+  "reason": "Add owner-scoped directory, page and request bindings, shared delivery settings and OA candidate receipts. Existing titles remain manual, mirror defaults off. Preserve all prior rows, tasks, delivery evidence and authorizations. Recover forward after the first new dispatch.",
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "d4f4c67ec593fe73fc5f00b74b81b5cfae0ea7cf7b1c3ef8e6e82a3a4cfb1366",
+      "afterSha256": "4e9afe8710129bc5066464f74b4cd947ffef457d6de95a2099e0324be7a5a8db"
+    }
+  }
 }
