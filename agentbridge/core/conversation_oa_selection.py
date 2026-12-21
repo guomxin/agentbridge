@@ -70,3 +70,38 @@ def selection(message):
     else:
         return None
     return Selection(kind, numbers, (match["code"] or "").lower(), bool(match["recent"]))
+
+
+# A scope is only a request to inspect possible rows. Never make it a
+# Selection: the latter is also used to reconstruct an executable command.
+_TYPES = {"补签": "missed_punch", "请假": "leave", "加班": "overtime",
+          "出差": "business_trip", "差旅报销": "travel_expense", "周报": "weekly_report"}
+_SCOPE = re.compile(
+    r"(?:请|麻烦)?(?:帮我)?(?:(?P<start>处理|办理|只看|查看|筛选)|把|将)?"
+    r"(?:上面|刚才|最近|最新|刚刚|这份|我的)?的?(?:OA)?(?:待办)?(?:清单|列表)?(?:中|里)?的?"
+    r"(?P<all>全部|所有|全部的|所有的)?(?P<type>" + "|".join(_TYPES) + r")?"
+    r"(?:申请单?|审批单?)?(?:待办)?(?:都|全部)?(?P<end>处理|办理)?(?:一下)?", re.I)
+_EXCEPT = re.compile(rf"(?:请)?除了?第(?P<n>{_NUM})[项条](?:待办)?,?(?:其他|其余|剩下的)(?:都|全部)?(?:办|办理|处理)")
+
+
+@dataclass(frozen=True)
+class Scope:
+    workflow: str | None = None
+    exclude: int | None = None
+    read_only: bool = False
+
+
+def scope_request(message):
+    if not isinstance(message, str) or len(message) > 128:
+        return None
+    text = unicodedata.normalize("NFKC", message).strip()
+    if re.search(r"[0-9][ \t]+[0-9]", text):
+        return None
+    text = re.sub(r"[。.!]$", "", text.replace(" ", "").replace("\t", ""))
+    if match := _EXCEPT.fullmatch(text):
+        return Scope(exclude=ordinal(match["n"]))
+    match = _SCOPE.fullmatch(text)
+    if (match and bool(match["start"]) != bool(match["end"])
+            and (match["type"] or match["all"] and re.search("待办|清单|上面|刚才", text))):
+        return Scope(_TYPES.get(match["type"]), read_only=match["start"] in ("只看", "查看", "筛选"))
+    return None

@@ -216,15 +216,15 @@ def _previous(db, row):
     return previous
 
 
-def _chosen(db, claim, authority, *, fresh=True, switching=False):
+def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=False):
     selected = selection(claim.message)
-    if not selected:
+    if not selected and not list_only:
         raise PendingError(_CLARIFY)
-    code, numbers = selected.code, selected.numbers
+    code, numbers = ("", ()) if list_only else (selected.code, selected.numbers)
     row = claim.row
     if len(numbers) != len(set(numbers)):
         raise PendingError("待办编号重复，请只选择不同的事项。")
-    previous = _previous(db, row) if not numbers else None
+    previous = _previous(db, row) if not numbers and not list_only else None
     task = previous["task_id"] if previous else None
     import json
     from . import conversation_context
@@ -254,14 +254,14 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False):
            AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
            ORDER BY t.ticket DESC LIMIT 2""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code,
-         None if selected.recent else task, task,
+         None if not list_only and selected.recent else task, task,
          visible_turns, visible_turns),
     ).fetchall()
     if not sources:
         if task and code:
             raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。", outcome="reselect", reason="pending_unavailable")
-    if len(sources) != 1 and not selected.recent:
+    if len(sources) != 1 and (list_only or not selected.recent):
         raise ChooseList("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
     if task and task != source["task"]:
@@ -802,3 +802,30 @@ def recover(service, subject, task_id, registration, lease_version, *, still_act
         return _prepare(
             service, subject, live, task_id, command, workspace, lease_version, row["id"], row["run"]
         )
+
+
+def clarify_scope(service, claim):
+    """Never ask the user to paste private forms if an ordinal is missing."""
+    from . import conversation_task_focus as focus
+
+    row = claim.row
+    try:
+        with service.tasks._connect() as db:
+            db.execute("BEGIN")
+            focus.guard(db, row)
+            authority = _authority(service, db, row["subject"])
+            # Resolve an original list without selecting any object for execution.
+            source, items, _ = _chosen(db, claim, authority, list_only=True)
+            return direct(
+                f"请在原清单 {source['code']}（{len(items)} 项）核对范围，引用清单并按序号选择待办。"
+                "多项用顿号分隔。尚未准备或提交。", "clarify", "pending_scope", purpose="task")
+    except ChooseList as exc:
+        return direct(str(exc), "clarify", "pending_ambiguous", purpose="task")
+    except SelectionError as exc:
+        return exc.decision("task")
+    except actions.ActionableResultError as exc:
+        if exc.code == "ACTION_SOURCE_EXPIRED":
+            return direct("原清单已过期，请重新查询 OA 待办。", "reselect", "pending_expired", purpose="task")
+        return PendingError.changed().decision("task")
+    except (ValueError, PermissionError, SkillRejected):
+        return PendingError.denied().decision("task")
