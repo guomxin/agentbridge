@@ -9,8 +9,14 @@ export async function loadTelegramLinks({container, api, scope, document, onErro
   async function render() {
     const {items} = await api("/api/hosts/telegram");
     scope.assertCurrent();
+    display(items);
+  }
+  function display(items, adding=false) {
+    scope.assertCurrent();
     container.replaceChildren();
+    const configured = item => item.state === "linked" || item.challenge_id;
     for (const item of items) {
+      if (!adding && !configured(item)) continue;
       const section = element("section");
       section.className = "telegram-host-binding";
       section.append(element("h3", item.display_name + " · Telegram"));
@@ -72,6 +78,16 @@ export async function loadTelegramLinks({container, api, scope, document, onErro
         if (item.challenge_id) control("查看绑定进度", render);
       }
       container.append(section);
+    }
+    if (items.some(item => !configured(item))) {
+      const toggle = element("button", adding ? "收起可添加的端点" : "添加端点");
+      toggle.type = "button";
+      toggle.className = "secondary";
+      toggle.setAttribute("aria-expanded", String(adding));
+      toggle.addEventListener("click", () => {
+        if (scope.current()) display(items, !adding);
+      });
+      container.append(toggle);
     }
   }
   try { await render(); } catch (error) { if (scope.current()) onError(error); }

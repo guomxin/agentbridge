@@ -2859,6 +2859,7 @@ td {
   gap: 12px;
   margin-bottom: 16px;
 }
+#telegram-links > button {grid-column:1/-1;justify-self:start}
 .telegram-host-binding {
   min-width: 0;
   display: flex;
