@@ -213,6 +213,11 @@ class WriteSuite:
             self.user, self.bots, endpoint, prompt, choice, replay=not original and endpoint.endswith("-web")
         )
         messages = view(self.user)["messages"]
+        if original:
+            # The transport accepts legacy locators, the transcript hides them.
+            code = original["code"]
+            text = text.removesuffix(" 原任务 " + code).removesuffix(" " + code)
+            assert code not in messages[-2]["text"]
         for row, role, expected in zip(messages[-2:], ("user", "assistant"), (text, reply), strict=True):
             assert row["role"] == role and row["text"] == expected
             assert row["hostType"] + "-" + row["channel"] == endpoint

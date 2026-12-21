@@ -458,7 +458,7 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=(conversation_cards.public_answer(turn[column], task) if idx else
-                                  conversation_cards.public_prompt(turn[column])),
+                                  conversation_cards.public_prompt(turn[column], task)),
                             instanceId=turn["instance"],
                             hostType=turn["host"],
                             channel=turn["channel"],

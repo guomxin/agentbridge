@@ -7,11 +7,17 @@ from .conversation_controls import enabled
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
 
-def public_prompt(text):
+def public_prompt(text, task=None):
     # Button commands remain exact in the signed transcript and audit trail.
     match = re.fullmatch(r"(办理|同步)(?:清单 [0-9a-f]{8}|候选 [0-9a-f]{16}) (第 [0-9、]+ 项待办)", text)
     if match:
         return match[1] + match[2]
+    if task:
+        # Follow-ups can pin one card inside a longer instruction. Only remove
+        # that exact reference, never a business number or another task's code.
+        code = re.escape(task["code"])
+        text = re.sub(r" +原任务 +" + code + r"$", "", text, flags=re.I)
+        text = re.sub(r"((?:原)?任务(?:编号)?|日志) +" + code + r"(?=的| |$)", r"\1", text, flags=re.I)
     return re.sub(r"^((?:查看|恢复|继续|取消)原任务) [A-Fa-f0-9]{8}$", r"\1", text)
 
 

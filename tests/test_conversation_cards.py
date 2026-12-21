@@ -81,6 +81,17 @@ def batch(lab, tid):
     return b["state"], b["current_ordinal"], b["succeeded_count"], b["failed_count"]
 
 
+def test_visible_followup_hides_only_the_bound_locator():
+    from agentbridge.core.conversation_cards import public_prompt
+
+    task = {"code": "AC123456"}
+    assert public_prompt("查看原任务 AC123456", task) == "查看原任务"
+    assert public_prompt("拟一版审批意见，提醒核对时间 原任务 ac123456", task) == "拟一版审批意见，提醒核对时间"
+    assert public_prompt("把日志 AC123456 改为三小时", task) == "把日志 改为三小时"
+    for text in ("发票 AC123456", "拟一版审批意见 原任务 12345678", "查看日志 AC1234567"):
+        assert public_prompt(text, task) == text
+
+
 def test_each_authorization_advances_just_one_item(lab, shared_oa):
     tid, _ = start(lab, shared_oa)
     for n in range(1, 8):
