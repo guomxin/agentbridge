@@ -103,7 +103,12 @@
           </button>
         </nav>
         <section id="thread-directory" hidden aria-label="会话目录">
-          <button id="thread-new" type="button">＋ 新对话</button>
+          <div class="thread-start">
+            <button id="thread-new" type="button">＋ 新对话</button>
+            <button type="button" id="thread-settings" aria-label="新对话默认设置" title="新对话默认设置" aria-haspopup="dialog" aria-controls="thread-defaults">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 2-.6 2.5-2 .95-2.4-.7L2 9l1.9 1.8v2.4L2 15l2.5 4.25 2.4-.7 2 .95.6 2.5h5l.6-2.5 2-.95 2.4.7L22 15l-1.9-1.8v-2.4L22 9l-2.5-4.25-2.4.7-2-.95-.6-2.5Z"/><circle cx="12" cy="12" r="3.5"/></svg>
+            </button>
+          </div>
           <input id="thread-query" type="search" maxlength="100" placeholder="搜索会话和原文" aria-label="搜索会话和原文">
           <div class="thread-tools"><strong id="thread-label">最近会话</strong><button id="thread-archive" type="button">已归档</button></div>
           <button type="button" id="thread-batch" hidden></button>
@@ -111,22 +116,49 @@
           <div id="thread-pages" hidden><button id="thread-prev" type="button">上一页</button><button id="thread-next" type="button">下一页</button></div>
         </section>
       </aside>
-      <dialog id="thread-edit" aria-labelledby="thread-edit-label">
-        <form id="thread-form">
-          <label id="thread-edit-label">会话名称<input id="thread-name" required maxlength="48" autocomplete="off"></label>
-          <div id="thread-options">
-            <button type="button" class="secondary" id="thread-auto">恢复自动命名</button>
-            <button type="button" class="secondary" id="thread-pin">置顶</button>
-            <button type="button" class="secondary" id="thread-move">归档</button>
-          </div>
-          <div id="thread-sync" hidden>同实例 Telegram 同步
-            <select hidden id="thread-mode"><option value="off">关闭</option><option value="results">仅回复</option><option value="all">提问和回复</option></select>
-            <span id="thread-targets"></span>
-            <button class="secondary" type="button" id="thread-apply">保存同步偏好</button>
-          </div>
-          <p id="thread-error" role="status"></p>
-          <div class="thread-tools"><button type="button" id="thread-back" class="secondary">取消</button><button type="submit" class="primary">保存名称</button></div>
+      <dialog id="thread-defaults" class="thread-dialog" aria-labelledby="thread-defaults-title">
+        <form id="thread-scope">
+          <header><h2 id="thread-defaults-title">新对话默认设置</h2>
+            <button type="button" class="icon-command" id="thread-dismiss" aria-label="关闭新对话设置">×</button>
+          </header>
+          <p id="thread-scope-info"></p>
+          <fieldset id="thread-participants"><legend>参与的网页宿主</legend><div id="thread-web"></div></fieldset>
+          <fieldset id="thread-telegram" hidden><legend>已配对的 Telegram 私聊</legend>
+            <div id="thread-private"></div>
+            <label id="thread-policy">新对话默认同步
+              <select id="template-mode"><option value="off">关闭</option><option value="results">仅回复</option><option value="all">提问和回复</option></select>
+            </label>
+            <p id="thread-policy-help"></p>
+          </fieldset>
+          <p id="thread-scope-error" role="status"></p>
+          <footer><button type="button" class="secondary" id="thread-reset">仅当前网页</button>
+            <button type="submit" class="primary" id="template-save">保存默认设置</button></footer>
         </form>
+      </dialog>
+      <dialog id="thread-edit" class="thread-dialog" aria-labelledby="thread-edit-label">
+        <header><h2 id="thread-edit-label">管理会话</h2>
+          <button type="button" id="thread-back" class="icon-command" aria-label="关闭会话管理">×</button>
+        </header>
+        <form id="thread-form">
+          <label for="thread-name">会话名称</label>
+          <div class="thread-line"><input id="thread-name" required maxlength="48" autocomplete="off">
+            <button type="submit" class="primary">保存名称</button></div>
+        </form>
+        <div id="thread-options">
+          <button type="button" class="secondary" id="thread-auto">恢复自动命名</button>
+          <button type="button" class="secondary" id="thread-pin">置顶</button>
+          <button type="button" class="secondary" id="thread-move">归档</button>
+        </div>
+        <section><h3>共享成员</h3><ul id="thread-members"></ul>
+          <p>成员在创建时确定。更换范围会另开空白对话，原记录仍保留在这里。</p>
+          <button class="secondary" type="button" id="thread-fork">按其他范围新建</button>
+        </section>
+        <section class="thread-actions">
+          <button class="secondary" type="button" id="thread-leave">网页退出共享</button>
+          <button class="secondary" type="button" id="thread-clear">清空记录</button>
+          <button class="secondary" type="button" id="thread-close">永久关闭</button>
+        </section>
+        <p id="thread-error" role="status"></p>
       </dialog>
       <header class="topbar">
         <div class="brand-lockup compact"><span class="brand-mark" aria-hidden="true"></span><strong>Agent Workspace</strong></div>
@@ -181,17 +213,12 @@
           <h2 id="conversation-heading">共享会话</h2>
           <button type="button" class="icon-command" id="conversation-dismiss" aria-label="关闭会话管理" autofocus>×</button>
         </header>
-        <p>OpenClaw、Pi 和 NanoBot 可共享会话并续办 OA 和工作日志。请在工作台打开原任务，核对可信卡并授权。已有会话保留原设置，不补发历史。点会话旁的「⋯」单独设置同步。网页切换或退出不影响 Telegram。在私聊中发 <code>/threads</code> 查看会话，发 <code>/private</code> 退出共享。</p>
+        <p>选择本人的可用入口。请在工作台打开原任务，核对可信卡并授权。</p>
         <form id="conversation-create">
           <label>直接创建时填写会话名称
             <input id="conversation-title" type="text" maxlength="48" placeholder="会话名称，最多 48 字" required>
           </label>
           <fieldset id="conversation-endpoints"></fieldset>
-          <div id="thread-template" hidden>
-            <label>新对话默认同步<select id="template-mode"><option value="off">关闭</option><option value="results">仅回复</option><option value="all">提问和回复</option></select></label>
-            <button type="button" class="secondary" id="template-save">保存为新对话的默认范围</button>
-          </div>
-          <p>保存默认范围后，点侧栏「新对话」即可使用。下方「创建并进入」只会立即创建当前命名的会话，默认关闭同步。使用新版工作台时，TG 仍留在原会话。宿主按预算读取最近至多 20 轮获准问答，长会话可带入更早记录的原句摘要。查询日志只使用本轮指定的人员、日期和来源。原有私有历史不会导入。</p>
           <button type="submit" class="primary">创建并进入</button>
         </form>
         <div id="conversation-list"></div>
@@ -201,18 +228,28 @@
       <main class="workspace-main">
         <aside id="credential-notice" role="status" hidden></aside>
         <section id="view-chat" class="workspace-view chat-view">
-          <header class="view-header">
-            <div>
+          <header class="view-header thread-header">
+            <div class="thread-heading">
               <p class="eyebrow">当前会话</p>
-              <h2 id="chat-title">与智能体协作</h2>
+              <h2 id="thread-heading"><span id="chat-title">与智能体协作</span>
+                <button type="button" id="thread-rename" title="改名" hidden><span></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4 16-1 5 5-1L21 7l-4-4ZM14 6l4 4"/></svg></button>
+              </h2>
+              <form id="thread-inline" hidden>
+                <input id="thread-inline-name" aria-label="修改会话名称" maxlength="48" required autocomplete="off">
+                <button id="thread-inline-save" class="secondary" type="submit">保存</button><button type="button" class="secondary" id="thread-inline-back">取消</button>
+              </form>
             </div>
-            <button id="refresh-chat" class="secondary" type="button" title="刷新对话">刷新</button>
+            <div class="thread-header-tools">
+              <select hidden id="thread-sync-state" aria-label="当前会话的 TG 同步" title="仅更改当前宿主，不补发历史">
+                <option value="off">TG 同步关闭</option><option value="results">TG 仅回复</option><option value="all">TG 提问和回复</option>
+              </select>
+              <span id="thread-pause" hidden></span>
+              <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>共享会话</button>
+              <button type="button" class="secondary" id="memory-open" aria-haspopup="dialog" aria-controls="memory-panel" hidden>记忆与偏好</button>
+              <button id="refresh-chat" class="secondary" type="button" title="刷新对话">刷新</button>
+            </div>
           </header>
           <div class="conversation-bar">
-            <button id="thread-sync-state" class="secondary" type="button" hidden>同步设置</button>
-            <button id="thread-rename" class="secondary" type="button" hidden>改名</button>
-            <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>会话设置</button>
-            <button type="button" class="secondary" id="memory-open" aria-haspopup="dialog" aria-controls="memory-panel" hidden>记忆与偏好</button>
             <p id="conversation-notice" role="status" hidden></p>
           </div>
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
@@ -236,7 +273,7 @@
                   <select id="composer-skill" aria-label="本轮业务助手"></select>
                   <select id="composer-skill-mode" aria-label="本轮助手模式" hidden></select>
                   <select id="composer-skill-source" aria-label="本轮数据源" hidden></select>
-                  <button type="button" id="composer-skill-default" class="secondary" title="应用到这个会话的所有网页和 Telegram 私聊" hidden>设为会话默认</button>
+                  <button type="button" id="composer-skill-default" class="secondary" title="应用到此会话的所有成员" hidden>设为会话默认</button>
                   <button type="button" id="composer-skill-cancel" class="secondary">取消选择</button>
                 </div>
                 <span id="composer-skill-notice" role="status"></span>
@@ -283,7 +320,7 @@
                     <fieldset>
                       <legend>接收渠道</legend>
                       <label class="business-watch-check"><input id="log-reminder-workspace" type="checkbox"> 本人工作台</label>
-                      <label>本人 Telegram 私聊
+                      <label hidden>本人 Telegram 私聊
                         <select id="log-reminder-telegram" aria-describedby="log-reminder-telegram-note"></select>
                       </label>
                       <p id="log-reminder-telegram-note" hidden></p>
@@ -359,7 +396,7 @@
                     <fieldset class="oa-digest-channels">
                       <legend>接收渠道</legend>
                       <label class="business-watch-check"><input id="oa-digest-workspace" type="checkbox"> 本人 Workspace</label>
-                      <label>Telegram 私聊
+                      <label hidden>Telegram 私聊
                         <select id="oa-digest-telegram" aria-describedby="oa-digest-telegram-note"></select>
                       </label>
                       <p id="oa-digest-telegram-note" class="oa-digest-note" hidden></p>

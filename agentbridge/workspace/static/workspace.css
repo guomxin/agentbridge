@@ -3188,9 +3188,46 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 .thread-row input {width:14px;height:14px;margin:0;padding:0}
 .thread-row button:nth-child(2) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
 .thread-row small {display:block;margin-top:4px;font-size:.72rem;color:var(--muted)}
-#thread-edit {width:min(390px,94vw);background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:22px}
-#thread-name {display:block;width:100%;margin:10px 0 16px}
-#thread-error {color:var(--red)}
+.thread-start {display:grid;grid-template-columns:minmax(0,1fr) 38px;gap:6px}
+#thread-directory #thread-settings {display:grid;place-items:center;border:1px solid var(--line)}
+#thread-heading,#chat-title {display:block;min-width:0;margin:0}
+#thread-rename {display:inline-flex;align-items:center;gap:8px;max-width:100%;border:0;background:none;color:inherit;font:inherit;letter-spacing:inherit;padding:0;cursor:pointer}
+#thread-rename span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#thread-rename svg {flex:none;color:var(--muted)}
+#thread-rename:hover svg {color:var(--accent-dark)}
+.thread-header-tools,#thread-inline,.thread-line,.thread-dialog header,.thread-dialog footer,
+#thread-options,.thread-actions {display:flex;gap:8px;align-items:center}
+.thread-header-tools {justify-content:flex-end;flex-wrap:wrap;flex-shrink:0;max-width:60%}
+#thread-inline input,.thread-line input {min-width:0;flex:1}
+#thread-inline button,.thread-line button {flex:none}
+#thread-sync-state {width:auto;min-height:34px;max-width:100%;padding:6px 10px;font-size:13px;color:var(--ink);background:var(--surface);border:1px solid var(--line-strong);border-radius:10px;cursor:pointer}
+#thread-sync-state:disabled {cursor:default}
+#thread-pause {font-size:.8rem;color:var(--muted)}
+.thread-dialog {width:min(460px,94vw);max-height:90dvh;overflow:auto;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:var(--float-shadow)}
+.thread-dialog::backdrop {background:rgb(8 18 32 / .36)}
+.thread-dialog header,.thread-dialog footer {justify-content:space-between}
+.thread-dialog h2 {font-size:1.15rem;margin:0}
+.thread-dialog p {color:var(--muted);font-size:.87rem;line-height:1.55;margin:8px 0 14px}
+.thread-dialog p:empty {display:none}
+.thread-dialog fieldset,.thread-dialog section {border:0;border-top:1px solid var(--line);margin:16px 0 0;padding:12px 0 0;min-width:0}
+.thread-dialog legend,.thread-dialog h3 {font-size:.9rem;font-weight:650;margin:0 0 4px;padding:0 8px 0 0}
+.thread-dialog label {display:flex;gap:8px;align-items:center;font-size:.9rem;padding:6px 0}
+.thread-dialog input[type=checkbox] {flex:none;width:16px;height:16px;margin:0}
+#thread-policy {justify-content:space-between;margin-top:6px}
+#template-mode {width:auto}
+.thread-dialog footer,#thread-options {margin-top:14px}
+#thread-options,.thread-actions,.thread-dialog footer {flex-wrap:wrap}
+.thread-dialog ul {padding-left:18px;font-size:.9rem;line-height:1.7;margin:8px 0;overflow-wrap:anywhere}
+#thread-close,#thread-clear,#thread-error,#thread-scope-error {color:var(--red)}
+#thread-error,#thread-scope-error {margin:12px 0 0}
+@media (max-width:820px) {
+  .thread-header {flex-wrap:wrap}
+  .thread-heading,.thread-header-tools {max-width:100%}
+  .thread-header-tools {justify-content:flex-start;gap:6px}
+  .thread-start {grid-template-columns:auto 34px;gap:4px}
+  #thread-query {min-width:0}
+  #thread-batch {grid-column:1/-1}
+}
 @media (max-width:820px) {
   #thread-directory:not([hidden]) {display:grid;grid-template-columns:auto 1fr auto;gap:5px;padding:6px 12px;order:-1}
   #thread-label {display:none}

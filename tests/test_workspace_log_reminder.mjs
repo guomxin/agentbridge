@@ -134,6 +134,8 @@ test('an expired authorization can be renewed explicitly without another read', 
     telegramOptions:[], lastCheckedAt:'2026-12-11T09:34:00Z'});
   const h = harness(t, ({body}) => body ? active({version:4, telegramOptions:[]}) : remote);
   await h.open();
+  assert.equal(h.node('telegram').hidden, true);
+  assert.equal(h.node('telegram-note').hidden, true);
   assert.equal(h.node('enabled').checked, true);
   assert.equal(h.node('allowed').checked, false);
   assert.match(h.node('summary').textContent, /已暂停.*重新授权/);

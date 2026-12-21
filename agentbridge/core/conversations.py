@@ -466,7 +466,7 @@ def view(db, subject, routes, *, service=None, before=None):
                         )
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
-    from .conversation_directory import capabilities,template
+    from .conversation_directory import active_entry, capabilities, template
     from .conversation_pages import pending as active_turns, surface
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
@@ -474,6 +474,7 @@ def view(db, subject, routes, *, service=None, before=None):
     return dict(
         capabilities=capabilities(),
         defaultScope=template(db,subject,routes),
+        activeDirectory=active_entry(db, subject, status["active"], routes, items),
         **({"pendingTurns":active_turns(db,subject,status["active"])} if surface()!="web"
            and any(i["id"]==status["active"] and i["available"] for i in items) else {}),
         **({"memoryReading":True} if memory["reading"] else {}),

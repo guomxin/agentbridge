@@ -55,7 +55,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const path = "/api/conversations";
   const memory = createMemory({document,$,state,api,getScope,refresh});
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
-  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync});
+  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   let inputs = [];
   let saving = false;
@@ -122,7 +122,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const active = selected();
     const web = currentWeb();
     const member = active?.endpointIds.includes(web?.id);
-    open.hidden = !state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web");
+    // Unavailable entries are excluded from the directory. Keep their exit path.
+    open.hidden = Boolean(directory && state.conversation?.capabilities?.directory && active?.available!==false)
+      || (!state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web"));
     open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
     memory.sync();
     directory?.update();
@@ -140,8 +142,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (state.conversation?.create) {
       notice.hidden=false;
       const saved=state.conversation.defaultScope;
-      notice.textContent=state.conversation.create.template && saved ? "新对话 · "+state.conversation.endpoints.filter(e=>saved.endpointIds.includes(e.id)).map(e=>e.label).join("、")+
-          " · "+({off:"同步关闭",results:"仅同步回复",all:"同步提问和回复"})[saved.mode] : "首条发送时创建，仅当前网页宿主可见。";
+      const {create,endpoints}=state.conversation;
+      const members=endpoints.filter(e=>create.endpointIds?.includes(e.id));
+      const mode=create.template && saved ? saved.mode : "off";
+      const delivery=members.some(e=>e.channel==="telegram") ?
+        " · "+({off:"TG 同步关闭",results:"TG 仅回复",all:"TG 提问和回复"})[mode] : "";
+      notice.textContent=members.length ? "新对话 · "+members.map(e=>e.label).join("、")+delivery :
+        "首条发送时创建，仅当前网页宿主可见。";
       open.disabled=true;
       return;
     }
@@ -436,7 +443,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         }
         state.conversation = result;
         render();
-        toast("已更新此会话所有网页和 Telegram 私聊的默认助手设置。");
+        toast("已更新此会话所有成员的默认助手设置。");
         return true;
       }
       // Replace the entire scope to cancel old readers and detach private SSE.
@@ -446,7 +453,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (error.code === "CONVERSATION_CHANGED") block("会话已更改，请刷新对话后核对。");
       else if (preference && error.code === "INVALID_REQUEST") toast("默认助手未保存，请核对版本、模式和数据源。", true);
       else if (preference) block("未能确认会话设置，请刷新对话后核对。");
-      else status.textContent = error.message;
+      else if (panel.open) status.textContent = error.message;
+      else toast("操作未完成，请刷新核对会话状态。",true);
     } finally {
       if (scope.current()) {
         saving = panel.inert = false;
@@ -508,10 +516,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const close = action("close", "永久关闭", "永久关闭「" + item.title + "」？所有成员将退出，中央历史将被清除。");
       close.classList.add("conversation-danger");
       list.append(row);
-    }
-    if (directory) {
-      $("#thread-template").hidden=!state.conversation.capabilities?.directory;
-      $("#template-mode").value=state.conversation.defaultScope?.mode||"off";
     }
     create.hidden = !web;
     status.textContent = web ? "" : "请先将默认宿主切换到支持共享会话的实例。";

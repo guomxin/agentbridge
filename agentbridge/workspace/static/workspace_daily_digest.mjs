@@ -45,7 +45,11 @@ export function createDailyDigestSettings({document, $, getScope, request}) {
     telegramNote.textContent = telegram.value === unavailable
       ? '此前选择的私聊不可用，请重新选择，或取消发送到 Telegram。'
       : !saved?.telegramOptions.length ? '当前没有已绑定的 Telegram 私聊。' : '';
-    telegramNote.hidden = !telegramNote.textContent;
+    const destination = telegram.closest?.("label");
+    const hidden = !saved?.telegramOptions?.length && !telegram.value;
+    if (destination) destination.hidden = hidden;
+    telegram.hidden = hidden;
+    telegramNote.hidden = hidden || !telegramNote.textContent;
   }
 
   function message(value, {retry = false} = {}) {

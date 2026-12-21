@@ -130,6 +130,34 @@ def _match(db, service, row, query, cache):
             return turn["ticket"]
 
 
+def entry(db, row):
+    """Metadata for one already authorized web conversation, independent of list filters."""
+    return dict(
+        id=row["id"],
+        title=row["title"],
+        source=row["source"],
+        epoch=row["epoch"],
+        titleRevision=row["title_revision"],
+        revision=row["revision"],
+        pinned=bool(row["pinned"]),
+        archived=bool(row["archived"]),
+        sync=row["sync"],
+        modes=dict(db.execute(
+            "SELECT instance,mode FROM conversation_mirror_settings WHERE conversation=?", (row["id"],)
+        )),
+        syncRevision=row["sync_revision"],
+    )
+
+
+def active_entry(db, subject, cid, routes, items):
+    if not enabled("directory") or not cid:
+        return None
+    item = next((i for i in items if i["id"] == cid and i["available"]), None)
+    if not item or not any(routes[e]["channel"] == "web" for e in item["endpointIds"]):
+        return None
+    return entry(db, owner(db, subject, routes, item))
+
+
 def directory(db, subject, routes, body, service):
     query, offset = body.get("query", ""), body.get("offset", 0)
     if (
@@ -160,27 +188,7 @@ def directory(db, subject, routes, body, service):
             ticket = _match(db, service, row, query, cache)
             if not ticket:
                 continue
-        result.append(
-            dict(
-                id=cid,
-                title=row["title"],
-                source=row["source"],
-                epoch=row["epoch"],
-                titleRevision=row["title_revision"],
-                revision=row["revision"],
-                activity=row["activity"],
-                pinned=bool(row["pinned"]),
-                archived=bool(row["archived"]),
-                sync=row["sync"],
-                modes=dict(
-                    db.execute(
-                        "SELECT instance,mode FROM conversation_mirror_settings WHERE conversation=?", (cid,)
-                    )
-                ),
-                syncRevision=row["sync_revision"],
-                ticket=ticket,
-            )
-        )
+        result.append({**entry(db, row), "activity": row["activity"], "ticket": ticket})
     return dict(
         items=result[offset : offset + 20], more=len(result) > offset + 20, capabilities=capabilities()
     )
@@ -230,7 +238,9 @@ def handle(db, subject, routes, body, service):
         return {}
     if action == "directory":
         return directory(db, subject, routes, body, service)
-    if action == "template":
+    if action == "resetTemplate":
+        db.execute("DELETE FROM conversation_templates WHERE subject=?", (subject,))
+    elif action == "template":
         ids, mode = body.get("endpointIds"), body.get("mode")
         if (
             type(ids) is not list

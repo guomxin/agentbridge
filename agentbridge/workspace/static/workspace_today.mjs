@@ -57,7 +57,7 @@ export function createToday({document, $, getScope, selection, request, queryPen
     const choice = selection();
     $("#today-title").textContent = data.today + " · 今日清单";
     const host = choice?.items?.find(row => row.instance_id === choice.default_instance_id)?.display_name;
-    summary.textContent = [host, "当前宿主的工作台与已配对私聊任务，含往日未结事项", "更新于 " + stamp(data.observedAt)].filter(Boolean).join(" · ");
+    summary.textContent = [host, "当前宿主的任务，含往日未结事项", "更新于 " + stamp(data.observedAt)].filter(Boolean).join(" · ");
     groups.replaceChildren();
     function section(title, kind, rows, note, more, empty, incomplete = false) {
       const box = el("section", "today-box " + kind);

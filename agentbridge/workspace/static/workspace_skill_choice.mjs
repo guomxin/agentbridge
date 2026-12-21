@@ -329,7 +329,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     catalog = null;
     list.textContent = "正在加载助手…";
     $("#skill-library-scope").textContent = state.conversation?.activeId
-      ? "OA 办理和工作日志助手仅供本轮选择。可在网页或 Telegram 续办原任务，提交前需本人核对和授权。"
+      ? "OA 办理和工作日志助手仅供本轮选择。可在共享会话中续办原任务，提交前需本人核对和授权。"
       : "选择助手后描述需求，业务操作仍按你的权限执行。";
     if (state.conversation?.activeId) personalMethods?.reset();
     else personalMethods?.load();

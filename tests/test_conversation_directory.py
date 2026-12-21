@@ -99,3 +99,37 @@ def test_first_message_is_atomic_and_does_not_switch_private(gateway):
     with store._connect() as db:
         assert db.execute("SELECT count(*) FROM conversation_turns").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM conversation_births").fetchone()[0] == 1
+
+
+def test_personal_defaults_and_active_controls_are_independent(gateway, monkeypatch):
+    service, account, _, initial = gateway
+
+    def request(action=None, **kwargs):
+        body = dict(desktop=1, action=action, **kwargs) if action else None
+        return conv.workspace(service.workspace, account, body, service=service)
+
+    ids = [e["id"] for e in initial["endpoints"]]
+    item = initial["activeDirectory"]
+    assert item["id"] == initial["activeId"]
+    assert not request("directory", query="unrelated")["items"]
+    assert request()["activeDirectory"] == item
+    request("template", endpointIds=ids, mode="results")
+    assert request()["defaultScope"]["mode"] == "results"
+    assert request()["activeDirectory"]["sync"] == "off"
+    host = initial["endpoints"][0]["instanceId"]
+    change = dict(id=item["id"], epoch=item["epoch"], syncRevision=item["syncRevision"],
+                  mode="off", modes={host: "all"})
+    request("sync", **change)
+    with pytest.raises(WorkspaceConflictError):
+        request("sync", **change)
+    request("resetTemplate")
+    reread = request()
+    assert reread["defaultScope"] is None
+    assert reread["activeDirectory"]["modes"] == {host: "all"}
+    assert reread["activeId"] == item["id"]
+    with pytest.raises(WorkspaceConflictError):
+        request("template", endpointIds=[account["endpoint_id"]], mode="all")
+    monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "directory")
+    assert request()["activeDirectory"] is None
+    with pytest.raises(WorkspaceConflictError):
+        request("resetTemplate")

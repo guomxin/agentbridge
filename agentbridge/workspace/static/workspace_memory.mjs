@@ -6,6 +6,7 @@ const proposal = item => ["proposed","expiredProposal"].includes(item.state);
 const tabs = {settings:"我的设置", project:"项目记忆", proposed:"待确认"};
 
 export function createMemory({document, $, state, api, getScope, refresh}) {
+  const hasPrivate = () => state.conversation?.endpoints?.some(e=>e.channel==="telegram");
   const open = $("#memory-open"), panel = $("#memory-panel");
   const content = $("#memory-content"), status = $("#memory-status");
   const notice = $("#memory-confirm");
@@ -56,7 +57,7 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
     if (panel.open) panel.close();
   }
   function sync() {
-    open.hidden = $("#conversation-open").hidden;
+    open.hidden = $("#conversation-open").hidden && !state.conversation?.capabilities?.directory;
     open.disabled = state.hostChanging || state.conversationBlocked;
     const current = state.conversation;
     open.textContent = "记忆与偏好" + (current?.memoryPending ? " · 待确认" : "");
@@ -123,11 +124,13 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
     if (!data.conversationId) delete scopes.conversation;
     if (data.currentProject) scopes.project="本项目的关联会话";
     const target=select("范围",scopes,project ? "project" : undefined);
-    const audience=select("可用入口",audiences,item?.audience || "web");
+    const audience=select("可用入口",hasPrivate() ? audiences : {web:audiences.web},
+      hasPrivate() ? item?.audience || "web" : "web");
     const days=select("有效期",Object.fromEntries(data.days.map(d=>[d,d+" 天"])), "30");
     box.append(named("用途",field),valueSlot);
     if (!item && !project) box.append(named("会话范围",target));
-    box.append(named("可用入口",audience),named("有效期",days));
+    if (hasPrivate()) box.append(named("可用入口",audience));
+    box.append(named("有效期",days));
     parent.append(box,button(proposed ? "核对建议" : item ? "修改或续期" : "核对新设置",()=>{
       const f=data.fields[field.value];
       const audienceId=audience.value;
@@ -224,7 +227,7 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
       toggles.append(control);
     }
     content.append(toggles,make("p","读取"+(data.reading?"已开启":"已暂停")+" · 新增"+(data.writing?"已开启":"已暂停")+
-      "。暂停后可继续管理和删除。已发送给模型或 Telegram 的内容无法收回。"));
+      "。暂停后可继续管理和删除。已发送的内容无法收回。"));
     const nav=make("nav");
     for (const [id,label] of Object.entries(tabs)) {
       const b=button(label,()=>{ tab=id; render(); },tab===id?"primary":"secondary");

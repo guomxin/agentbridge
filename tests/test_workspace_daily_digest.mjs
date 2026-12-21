@@ -106,7 +106,8 @@ test('an account without a Telegram binding can enable only Workspace and must p
   const h = harness(call=>call.method ? {...remote,...call.body,version:1} : remote);
   await h.controller.activate();
   assert.equal(h.field('telegram').disabled,true);
-  assert.match(h.field('telegram-note').textContent,/没有已绑定/);
+  assert.equal(h.field('telegram-note').hidden,true);
+  assert.equal(h.field('telegram').hidden,true);
   h.edit('enabled',true);
   await h.submit();
   assert.equal(h.calls.length,1);

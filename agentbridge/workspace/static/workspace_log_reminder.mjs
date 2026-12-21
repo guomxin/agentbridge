@@ -50,7 +50,11 @@ export function createLogReminder({document, $, request}) {
     note.textContent = saved && telegram.value && !available(telegram.value)
       ? '原私聊已不可用。请重新选择，或取消发送到 Telegram。'
       : saved && !saved.telegramOptions.length ? '当前没有已绑定的本人 Telegram 私聊。' : '';
-    note.hidden = !note.textContent;
+    const destination = telegram.closest?.("label");
+    const hidden = !saved?.telegramOptions?.length && !telegram.value;
+    if (destination) destination.hidden = hidden;
+    telegram.hidden = hidden;
+    note.hidden = hidden || !note.textContent;
   }
 
   function option(id, label, disabled = false) {

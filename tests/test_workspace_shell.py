@@ -43,9 +43,19 @@ class _WorkspaceShell(HTMLParser):
 
 
 class WorkspaceShellTests(unittest.TestCase):
-    def test_general_conversation_header_retains_only_refresh(self):
+    def test_header_keeps_current_actions_separate_from_defaults(self):
         shell = _WorkspaceShell((_STATIC / "index.html").read_text(encoding="utf-8"))
-        self.assertEqual(shell.chat_header_buttons, ["refresh-chat"])
+        self.assertEqual(shell.chat_header_buttons, [
+            "thread-rename", "thread-inline-save", "thread-inline-back", "conversation-open",
+            "memory-open", "refresh-chat",
+        ])
+        self.assertTrue({"thread-settings", "thread-defaults", "thread-sync-state", "thread-edit"} <= shell.ids)
+        page = (_STATIC / "index.html").read_text(encoding="utf-8")
+        menu = page.split('id="thread-edit"', 1)[1].split("</dialog>", 1)[0]
+        self.assertNotIn("同步", menu)
+        self.assertNotIn("template-mode", menu)
+        self.assertIn('id="thread-telegram" hidden', page)
+        self.assertIn('id="thread-settings"', page.split('id="thread-new"', 1)[1].split('</aside>', 1)[0])
         self.assertEqual(shell.host_selectors, [("chat-form", "选择宿主")])
         self.assertTrue({"chat-form", "chat-messages", "attach-image", "refresh-chat"} <= shell.ids)
 
