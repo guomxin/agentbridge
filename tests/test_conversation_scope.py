@@ -47,3 +47,57 @@ def test_not_scope(text):
 def test_scope_without_query(lab, shared_oa):
     assert "查询" in shared_oa(ALL)[0]
     assert not lab.oa.writes
+
+
+def confirm_text(answer):
+    import re
+    match=re.search(r"「(办理候选 [0-9a-f]{16} 第 .+? 项待办)」",answer)
+    assert match, answer
+    return match[1]
+
+
+@pytest.mark.parametrize("direction",["web","tg"])
+def test_scope_verified_selection(lab, shared_oa, chats, direction):
+    seed(lab)
+    _,task=shared_oa(QUERY)
+    cases.displayed(lab)
+    first=shared_oa(ALL)[0]
+    assert "匹配 3 项" in first
+    old=confirm_text(first)
+    cases.displayed(lab)
+    newer=chats(QUERY)
+    preview=chats(ALL+"单")
+    assert "匹配 3 项" in preview.text
+    command=confirm_text(preview.text)
+    assert "2、3、4" in command
+    assert shared_oa(old)[1] is None
+    assert shared_oa(command.replace("2、3、4","1、2"))[1] is None
+    cases.displayed(lab)
+    shortened=command.replace("2、3、4","2、4")
+    if direction=="tg":
+        r=chats(shortened)
+        answer,batch=r.text,r.task
+    else:
+        answer,batch=shared_oa(shortened)
+    assert batch and batch!=task, answer
+    created=lab.service.tasks.get_task(batch,user_subject=cases.OWNER)
+    assert created["status"]=="waiting_user"
+    assert created["summary"]["command"]["sourceTaskId"]==newer.task
+    assert created["summary"]["command"]["affairIds"]==["synthetic-2","synthetic-4"]
+    cases.displayed(lab)
+    chats(shortened)
+    with lab.service.tasks._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM conversation_pending WHERE profile!='query'").fetchone()[0]==1
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    assert not lab.oa.writes
+
+
+def test_changed_and_read_only(lab,shared_oa,chats):
+    seed(lab)
+    shared_oa(QUERY)
+    cases.displayed(lab)
+    assert "办理候选" not in chats("只看补签申请").text
+    lab.oa.add_affair("different",profile="missed_punch")
+    chats(QUERY)
+    assert "多份" in chats(ALL).text
+    assert not lab.oa.writes

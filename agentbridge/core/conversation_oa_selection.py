@@ -11,6 +11,7 @@ class Selection:
     numbers: tuple[int, ...]
     code: str = ""
     recent: bool = False
+    candidate: str = ""
 
 
 _DIGITS = "一二三四五六七八九"
@@ -57,6 +58,9 @@ def selection(message):
         return Selection("single", ())
     if _DETAIL.fullmatch(text):
         return Selection("detail", ())
+    candidate = re.fullmatch(r"办理候选([0-9a-f]{16})(第.+)",text)
+    if candidate:
+        text = "办理清单"+candidate[1][:8]+candidate[2]
     match = _NUMBERED.fullmatch(text)
     if not match:
         return None
@@ -69,7 +73,7 @@ def selection(message):
         kind = "detail"
     else:
         return None
-    return Selection(kind, numbers, (match["code"] or "").lower(), bool(match["recent"]))
+    return Selection(kind, numbers, (match["code"] or "").lower(), bool(match["recent"]),candidate[1] if candidate and kind!="detail" else "")
 
 
 # A scope is only a request to inspect possible rows. Never make it a

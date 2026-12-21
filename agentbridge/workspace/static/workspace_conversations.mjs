@@ -264,6 +264,46 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
   }
 
+  function appendSelection(node, selection) {
+    const panel=document.createElement("details");
+    const summary=document.createElement("summary");
+    panel.className="oa-choices";
+    panel.open=Boolean(selection.preview);
+    summary.textContent=selection.reason || (selection.preview ? "核对候选范围" : "选择待办");
+    panel.append(summary);
+    node.append(panel);
+    if (selection.reason) return;
+    const checks=[], button=document.createElement("button");
+    button.type="button";
+    button.className="secondary";
+    const chosen=()=>checks.filter(c=>c.checked&&!c.disabled).map(c=>c.value);
+    function update() {
+      button.textContent="准备核对（"+chosen().length+" 项）";
+      button.disabled=!chosen().length;
+    }
+    for (const item of selection.rows) {
+      const label=document.createElement("label"),check=document.createElement("input");
+      check.type="checkbox";
+      check.value=String(item.number);
+      check.disabled=Boolean(item.reason);
+      check.checked=selection.preview&&!item.reason;
+      check.addEventListener("change",update);
+      checks.push(check);
+      label.append(check,"第 "+item.number+" 项 · "+item.title+(item.reason?"（"+item.reason+"）":""));
+      panel.append(label);
+    }
+    update();
+    button.addEventListener("click",async()=>{
+      if (!chosen().length || state.activeStreams.size || state.conversationBlocked) return;
+      if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
+        return toast("请先处理草稿或取消引用，再确认所选范围。",true);
+      button.disabled=true;
+      try {await executeChatMessage(selection.prefix+" 第 "+chosen().join("、")+" 项待办");}
+      finally {update();}
+    });
+    panel.append(button," 仅准备核对，不提交审批");
+  }
+
   function appendTaskActions(node, task, message) {
     const group = document.createElement("div");
     group.className = "shared-task-actions";
@@ -305,7 +345,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       // Task status can change on a different client without a new message.
       const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
       const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
-      const key = "shared:" + message.seq + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + ":" + JSON.stringify(message.oaRows||null) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -314,6 +354,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
           ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
         ].filter(Boolean).join(" · ");
         const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
+        if (message.oaRows) appendSelection(node,message.oaRows);
         if (task) appendTaskActions(node, task, message);
         if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);

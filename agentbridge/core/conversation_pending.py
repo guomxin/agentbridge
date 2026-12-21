@@ -6,6 +6,7 @@ operation, never from the text of a message or the requesting host.
 """
 
 import re
+import json
 import secrets
 from datetime import timedelta
 from hashlib import sha256
@@ -44,6 +45,9 @@ _CLARIFY = "请说明要查看或办理哪一项，例如「查看第 2 条详�
 
 
 def initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS conversation_candidates(
+        turn TEXT PRIMARY KEY, conversation TEXT NOT NULL, epoch INTEGER NOT NULL, source TEXT NOT NULL,
+        code TEXT UNIQUE NOT NULL, numbers TEXT NOT NULL, consumed TEXT)""")
     db.execute("""
         CREATE TABLE IF NOT EXISTS conversation_pending(
             task TEXT PRIMARY KEY, turn TEXT UNIQUE NOT NULL, subject TEXT NOT NULL,
@@ -54,6 +58,7 @@ def initialize(db):
 
 
 def erase(db, cid):
+    db.execute("DELETE FROM conversation_candidates WHERE conversation=?", (cid,))
     db.execute("DELETE FROM conversation_pending WHERE conversation=?", (cid,))
 
 
@@ -252,7 +257,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
            AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
            AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
-           ORDER BY t.ticket DESC LIMIT 2""",
+           ORDER BY t.ticket DESC""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code,
          None if not list_only and selected.recent else task, task,
          visible_turns, visible_turns),
@@ -261,7 +266,24 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
         if task and code:
             raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。", outcome="reselect", reason="pending_unavailable")
-    if len(sources) != 1 and (list_only or not selected.recent):
+    if not list_only and selected.recent and ctx:
+        newest=db.execute("""SELECT p.task FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
+            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+            AND t.ticket<? AND t.state='answered' ORDER BY t.ticket DESC LIMIT 1""",
+            (row["subject"],row["conversation"],row["epoch"],row["ticket"])).fetchone()
+        if not newest or newest[0]!=sources[0]["task"]:
+            raise PendingError("引用与最近清单不同，请重新查看最近清单。")
+    if list_only and len(sources)>1:
+        rows=_rows(db,sources[0],fresh=fresh)
+        def identity(items):
+            return [tuple(i.get(k) for k in ("affair_id","title","sender","category","date")) for i in items]
+        for other in sources[1:]:
+            if other["authority"]!=authority or other["state"]!="answered":
+                raise PendingError.changed()
+            before=_rows(db,other,fresh=fresh)
+            if identity(before)!=identity(rows) or _visible(other,before)!=_visible(sources[0],rows):
+                raise ChooseList("本会话有多份不同清单，请引用要处理的原清单再选择。")
+    if len(sources) != 1 and not list_only and not selected.recent:
         raise ChooseList("本会话有多份清单，请带上清单编号，或明确说明「最近清单」和序号。")
     source = sources[0]
     if task and task != source["task"]:
@@ -270,7 +292,9 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
         raise PendingError.changed()
     items = _rows(db, source, fresh=fresh)
     visible = _visible(source, items)
-    if numbers and ctx and ctx["selection"] == "reply":
+    if not list_only and selected.candidate:
+        _validate_candidate(db,claim,source,selected)
+    elif numbers and ctx and ctx["selection"] == "reply":
         quoted = _previous(db, row)
         if quoted["id"] != source["turn"]:
             shown = quoted["answer"].partition("\n任务编号 ")[0]
@@ -419,6 +443,10 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
         )
         return task["task_id"], None, None
     source, body = _targets(db, claim, authority)
+    candidate=selection(claim.message).candidate
+    if candidate and not db.execute("""UPDATE conversation_candidates SET consumed=?
+        WHERE code=? AND consumed IS NULL""",(claim.row["id"],candidate)).rowcount:
+        raise PendingError(_EXISTING)
     receipt = actions._queue_preparation(service, subject, source, body, workspace, db)
     if receipt["status"] != "queued":
         raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate")
@@ -810,12 +838,16 @@ def clarify_scope(service, claim):
 
     row = claim.row
     try:
-        with service.tasks._connect() as db:
-            db.execute("BEGIN")
+        with store_transaction(service.tasks) as db:
+            from . import conversation_tasks
+            from .conversation_controls import enabled
+            conversation_tasks._active(db,claim)
             focus.guard(db, row)
             authority = _authority(service, db, row["subject"])
             # Resolve an original list without selecting any object for execution.
             source, items, _ = _chosen(db, claim, authority, list_only=True)
+            if enabled("scope-preview"):
+                return _preview(service,db,claim,source,items)
             return direct(
                 f"请在原清单 {source['code']}（{len(items)} 项）核对范围，引用清单并按序号选择待办。"
                 "多项用顿号分隔。尚未准备或提交。", "clarify", "pending_scope", purpose="task")
@@ -829,3 +861,100 @@ def clarify_scope(service, claim):
         return PendingError.changed().decision("task")
     except (ValueError, PermissionError, SkillRejected):
         return PendingError.denied().decision("task")
+
+
+def _validate_candidate(db,claim,source,selected):
+    from .conversation_controls import enabled
+    from .conversation_context import source as seen_source
+    row=claim.row
+    candidate=db.execute("""SELECT c.*,t.ticket FROM conversation_candidates c
+        JOIN conversation_turns t ON t.id=c.turn WHERE c.conversation=? AND c.epoch=?
+        AND t.subject=? AND t.ticket<? ORDER BY t.ticket DESC LIMIT 1""",
+        (row["conversation"],row["epoch"],row["subject"],row["ticket"])).fetchone()
+    if (not enabled("scope-preview") or not candidate or candidate["source"]!=source["task"] or candidate["code"]!=selected.candidate
+            or not row.get("context") or not seen_source(db,row,candidate["ticket"])
+            or row["context"]["selected"] not in (None,candidate["ticket"])
+            or not set(selected.numbers)<=set(json.loads(candidate["numbers"]))):
+        raise PendingError("候选已变化或所选范围不符，请重新查看原清单。")
+    if candidate["consumed"]:
+        raise PendingError(_EXISTING)
+
+
+def _preview(service,db,claim,source,items):
+    from .conversation_oa_selection import scope_request
+    from .conversation_controls import enabled
+    request=scope_request(claim.message)
+    row=claim.row
+    visible=_visible(source,items)
+    if len(visible)!=len(items) or request.exclude is not None and request.exclude not in visible:
+        raise PendingError("清单有未显示的项目或排除序号无效，请查看原清单并明确选择。")
+    _,pending=actions._source(db,row["subject"],source["task"],source["operation"])
+    criteria={"max_items":100}
+    if request.workflow:
+        criteria["workflow_types"]=[request.workflow]
+    if request.exclude:
+        criteria["affair_ids"]=[i["affair_id"] for n,i in enumerate(items,1) if n!=request.exclude]
+        if not criteria["affair_ids"]:
+            raise PendingError("排除后清单中没有可选项。")
+    matches=actions.select_pending_batch_items(pending,criteria,service.registry)
+    ids={i["resource_ref"] for i in matches}
+    numbers=[i for i,r in enumerate(items,1) if r["affair_id"] in ids]
+    if not numbers:
+        return direct("原清单中没有符合条件的事项，未准备或提交。","lookup","pending_empty",purpose="task")
+    db.execute("INSERT INTO conversation_task_turns VALUES(?,?)",(row["id"],source["task"]))
+    lines=[f"清单 {source['code']} · 匹配 {len(numbers)} 项（共 {len(items)} 项）"]
+    for n in numbers:
+        lines.append(f"第 {n} 项　{_public_label(items[n-1]['title'])[:48]}")
+    suffix="仅供查看，尚未准备或提交。"
+    if not request.read_only and enabled("task-actions"):
+        actions._require_grants(service,row["subject"],matches)
+        _check_choice(service,db,row["subject"],"single" if len(numbers)==1 else "batch",None)
+        conflicts=actions._cross_source_preparations(service,db,row["subject"],pending,source["operation"])
+        blocked=[n for n in numbers if actions._target_key(source["operation"],items[n-1]) in conflicts]
+        if blocked:
+            suffix="第 "+"、".join(map(str,blocked))+" 项已有任务，请核对原任务。未重复准备。"
+        else:
+            code=source["code"]+secrets.token_hex(4)
+            db.execute("INSERT INTO conversation_candidates VALUES(?,?,?,?,?,?,NULL)",
+                       (row["id"],row["conversation"],row["epoch"],source["task"],code,json.dumps(numbers)))
+            suffix=f"可删去不需要的序号，发送「办理候选 {code} 第 "+"、".join(map(str,numbers))+" 项待办」准备核对。尚未准备或提交。"
+    return direct("\n".join([*lines,suffix]),"lookup","pending_preview",purpose="task")
+
+
+def row_choices(db,service,turn):
+    """Return only safe row labels, never private target keys or action URLs."""
+    from .conversation_controls import enabled
+    if not service or not enabled("scope-preview") or not enabled("task-actions"):
+        return
+    candidate=db.execute("SELECT * FROM conversation_candidates WHERE turn=?",(turn["id"],)).fetchone()
+    source=db.execute("""SELECT p.*,t.answer,d.reply_hash FROM conversation_pending p
+        JOIN conversation_turns t ON t.id=p.turn JOIN conversation_decisions d ON d.turn=t.id
+        WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query' AND
+        (p.turn=? OR p.task=?)""",(turn["subject"],turn["conversation"],turn["epoch"],turn["id"],
+                                  candidate["source"] if candidate else None)).fetchone()
+    if not source:
+        return
+    if candidate and (candidate["consumed"] or db.execute("""SELECT 1 FROM conversation_candidates c JOIN
+            conversation_turns t ON c.turn=t.id WHERE c.conversation=? AND c.epoch=? AND t.ticket>?""",
+            (turn["conversation"],turn["epoch"],turn["ticket"])).fetchone()):
+        return dict(reason="候选已更新或已使用，请查看最新范围或原任务。")
+    try:
+        items=_rows(db,source,fresh=True)
+        visible=_visible(source,items)
+        if candidate:
+            visible &= set(json.loads(candidate["numbers"]))
+        _, pending=actions._source(db,source["subject"],source["task"],source["operation"])
+        rows=[]
+        for n in sorted(visible):
+            item=items[n-1]
+            entry=dict(number=n,title=_public_label(item["title"])[:60])
+            try:
+                chosen=actions._select(service,pending,[item["affair_id"]])
+                actions._require_grants(service,source["subject"],chosen)
+            except (actions.ActionableResultError, PermissionError, ValueError):
+                entry["reason"]="类型或权限不支持"
+            rows.append(entry)
+        return dict(prefix="办理候选 "+candidate["code"] if candidate else "办理清单 "+source["code"],
+                    rows=rows,preview=bool(candidate))
+    except (actions.ActionableResultError,ValueError):
+        return dict(reason="原清单已过期或不可用，请重新查询。")

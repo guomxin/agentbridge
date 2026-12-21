@@ -3198,3 +3198,7 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
   .thread-row {min-width:170px;max-width:190px}
   #thread-pages {grid-column:1/-1}
 }
+.oa-choices {margin:10px 0;padding:12px;border:1px solid var(--line-strong);border-radius:12px;font-size:.9rem}
+.oa-choices summary {font-weight:600;cursor:pointer}
+.oa-choices label {display:flex;align-items:center;gap:8px;padding:8px 0}
+.oa-choices input {width:16px;height:16px;flex:none;margin:0}

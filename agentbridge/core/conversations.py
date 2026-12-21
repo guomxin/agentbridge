@@ -430,6 +430,10 @@ def view(db, subject, routes, *, service=None, before=None):
                             createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat()))
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
+                choices=None
+                if task and task.get("kind")=="query":
+                    from .conversation_pending import row_choices
+                    choices=row_choices(db,service,turn)
                 cancel = task and cancellation.projection(db, turn, task, status["revision"])
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
@@ -448,6 +452,7 @@ def view(db, subject, routes, *, service=None, before=None):
                                and not decisions.media.restricted(db,turn["id"])
                                and not turn["declined_document"]
                                and not (turn["attempt"] and conversation_document_output.no_draft(turn["answer"])) else {}),
+                            **({"oaRows":choices} if idx and choices else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=turn[column],
