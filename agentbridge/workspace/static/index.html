@@ -181,10 +181,9 @@
           <h2 id="conversation-heading">共享会话</h2>
           <button type="button" class="icon-command" id="conversation-dismiss" aria-label="关闭会话管理" autofocus>×</button>
         </header>
-        <p>OpenClaw、Pi 和 NanoBot 可共享会话并续办 OA 和工作日志。请在工作台打开原任务，核对可信卡并授权。网页切换或退出不影响 Telegram。在私聊中发 <code>/threads</code> 查看会话，发 <code>/private</code> 退出共享。</p>
-        <div id="conversation-list"></div>
+        <p>OpenClaw、Pi 和 NanoBot 可共享会话并续办 OA 和工作日志。请在工作台打开原任务，核对可信卡并授权。点会话旁的「⋯」单独设置同步。网页切换或退出不影响 Telegram。在私聊中发 <code>/threads</code> 查看会话，发 <code>/private</code> 退出共享。</p>
         <form id="conversation-create">
-          <label>新建共享会话
+          <label>直接创建时填写会话名称
             <input id="conversation-title" type="text" maxlength="48" placeholder="会话名称，最多 48 字" required>
           </label>
           <fieldset id="conversation-endpoints"></fieldset>
@@ -192,9 +191,10 @@
             <label>新对话默认同步<select id="template-mode"><option value="off">关闭</option><option value="results">仅回复</option><option value="all">提问和回复</option></select></label>
             <button type="button" class="secondary" id="template-save">保存为新对话的默认范围</button>
           </div>
-          <p>创建后网页和勾选的 Telegram 私聊将切入新会话。宿主按预算读取最近至多 20 轮获准问答，长会话可带入更早记录的原句摘要。查询日志只使用本轮指定的人员、日期和来源。原有私有历史不会导入。</p>
+          <p>保存默认范围后，点侧栏「新对话」即可使用。下方「创建并进入」只会立即创建当前命名的会话，默认关闭同步。使用新版工作台时，TG 仍留在原会话。宿主按预算读取最近至多 20 轮获准问答，长会话可带入更早记录的原句摘要。查询日志只使用本轮指定的人员、日期和来源。原有私有历史不会导入。</p>
           <button type="submit" class="primary">创建并进入</button>
         </form>
+        <div id="conversation-list"></div>
         <p id="conversation-status" role="status"></p>
       </dialog>
 

@@ -404,7 +404,7 @@ def view(db, subject, routes, *, service=None, before=None):
         items.append(
             dict(
                 id=cid,
-                title=row["title"],
+                title=row["title"] if valid else "成员已失效",
                 endpointIds=list(members(db, cid)),
                 epoch=row["epoch"],
                 available=valid,
@@ -510,8 +510,9 @@ def create(db, subject, title, routes, ids, source_message=None, *, activate_pri
         or len(set(ids)) != len(ids)
     ):
         changed()
-    if db.execute("SELECT COUNT(*) FROM conversations WHERE subject=?", (subject,)).fetchone()[0] >= 50:
-        raise ValueError("请先关闭不再使用的会话。")
+    if db.execute("""SELECT COUNT(*) FROM conversations c JOIN conversation_directory d ON d.conversation=c.id
+                     WHERE c.subject=? AND d.archived=0""", (subject,)).fetchone()[0] >= 50:
+        raise ValueError("活跃会话已达 50 个，请先归档不常用的会话。")
     cid = str(uuid4())
     db.execute(
         "INSERT INTO conversations(id,subject,title,created) VALUES(?,?,?,?)",
@@ -615,6 +616,9 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
         else:
             eid = hosts.resolve(db, account)["endpoint_id"]
         if action == "create":
+            if modern:
+                from .conversation_directory import title
+                title(body["title"])
             cid = create(db, subject, body["title"], routes, body["endpointIds"],activate_private=not modern)
         if not isinstance(cid, str):
             changed()

@@ -213,7 +213,8 @@ def _command(db, subject, routes, eid, text, message_id):
         db.execute("DELETE FROM conversation_choices WHERE endpoint=? AND subject=?", (eid, subject))
         rows = db.execute(
             """SELECT c.* FROM conversations c JOIN conversation_members m ON c.id=m.conversation
-            WHERE subject=? AND endpoint=? ORDER BY created DESC""",
+            JOIN conversation_directory d ON d.conversation=c.id
+            WHERE subject=? AND endpoint=? AND d.archived=0 ORDER BY created DESC""",
             (subject, eid),
         )
         lines = ["可用会话（选择码 5 分钟内有效）"]
@@ -227,7 +228,8 @@ def _command(db, subject, routes, eid, text, message_id):
             )
             prefix = "当前 · " if status["active"] == row["id"] else ""
             lines.append(prefix + row["title"] + "  /use " + code)
-        lines.append("/newchat 名称 创建本私聊会话，/private 返回独立模式。")
+        lines.append("/newchat 名称 创建本私聊会话，/private 返回独立模式并暂停镜像。收到其他会话的消息，请先切换再回复。")
+        lines.append("选中会话后可回复原待办清单，发送「处理上面的所有补签申请」先看候选。准备核对后仍需单独授权。")
         return "\n".join(lines)
     if text == "/private":
         conv.point(db, subject, eid, None, message_id)
@@ -243,6 +245,7 @@ def _command(db, subject, routes, eid, text, message_id):
     target = db.execute(
         """SELECT c.* FROM conversation_choices t JOIN conversations c
         ON c.id=t.conversation AND c.subject=t.subject AND c.epoch=t.epoch
+        JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
         WHERE t.endpoint=? AND t.subject=? AND t.code=? AND t.generation=? AND t.expires>?""",
         (eid, subject, text.removeprefix("/use "), generation, time.time()),
     ).fetchone()

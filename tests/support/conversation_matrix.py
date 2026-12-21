@@ -504,7 +504,10 @@ def main():
     mode.add_argument("--smoke", action="store_true")
     parser.add_argument("--runtime", action="store_true", help="Use native plugin LLM for the Gateway")
     parser.add_argument("--cross", action="store_true", help="Exercise all 36 directed shared turn combinations")
+    parser.add_argument("--scopes", action="store_true",help="Verify the 36 read-only OA handoffs")
     args = parser.parse_args()
+    if args.scopes and not (args.cross and args.writes):
+        parser.error("--scopes requires --six --writes --cross")
     if args.cross and not (args.writes or args.skills or args.layers or args.media):
         parser.error("--cross selects extended coverage for a suite")
     if "AB_FIXTURE_PAGE_PIPE" in os.environ:
@@ -553,7 +556,10 @@ def main():
                 return serve(url, bots)
             for index, end in enumerate(labels):
                 send(users["a"], bots, models, end, "L" + str(index))
-            if args.media:
+            if args.scopes:
+                from tests.support.conversation_matrix_scopes import run
+                run(skills,users,bots,models,labels)
+            elif args.media:
                 from tests.support.conversation_matrix_media import run
                 run(users,bots,models,labels,cross=args.cross)
             elif args.layers:

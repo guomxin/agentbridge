@@ -275,13 +275,16 @@ export function createConversations({document, $, state, api, getScope, reload, 
     panel.append(summary);
     node.append(panel);
     if (selection.reason) return;
-    const checks=[], button=document.createElement("button");
+    const checks=[], button=document.createElement("button"), share=document.createElement("button");
+    share.type="button";
+    share.className="secondary";
+    share.textContent="同步选择";
     button.type="button";
     button.className="secondary";
     const chosen=()=>checks.filter(c=>c.checked&&!c.disabled).map(c=>c.value);
     function update() {
       button.textContent="准备核对（"+chosen().length+" 项）";
-      button.disabled=!chosen().length;
+      button.disabled=share.disabled=!chosen().length;
     }
     for (const item of selection.rows) {
       const label=document.createElement("label"),check=document.createElement("input");
@@ -295,15 +298,16 @@ export function createConversations({document, $, state, api, getScope, reload, 
       panel.append(label);
     }
     update();
-    button.addEventListener("click",async()=>{
+    for (const action of [button,share]) action.addEventListener("click",async()=>{
       if (!chosen().length || state.activeStreams.size || state.conversationBlocked) return;
       if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
         return toast("请先处理草稿或取消引用，再确认所选范围。",true);
-      button.disabled=true;
-      try {await executeChatMessage(selection.prefix+" 第 "+chosen().join("、")+" 项待办");}
+      button.disabled=share.disabled=true;
+      const prefix=action===share?selection.prefix.replace(/^办理/,"同步"):selection.prefix;
+      try {await executeChatMessage(prefix+" 第 "+chosen().join("、")+" 项待办");}
       finally {update();}
     });
-    panel.append(button," 仅准备核对，不提交审批");
+    panel.append(share," ",button," 仅准备核对，不提交审批");
   }
 
   function appendTaskActions(node, task, message) {

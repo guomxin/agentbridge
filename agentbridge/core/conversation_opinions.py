@@ -247,7 +247,12 @@ def apply(db, service, claim, edit):
     task = edit.task
     row = claim.row
     from .conversation_task_focus import check_revision
-    check_revision(db, row)
+    from .conversation_followups import Clarify
+
+    try:
+        check_revision(db, row)
+    except Clarify:
+        return None
     _validate(db, service, claim, task)
     current = lifecycle._card(db, task)
     if not current or current[1] or current[0]["submission_id"] != edit.submission:

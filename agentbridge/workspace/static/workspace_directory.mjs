@@ -18,6 +18,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   const input=$("#chat-form").elements.message;
   const list=$("#thread-list"), query=$("#thread-query"), menu=$("#thread-edit");
   const drafts=new Map(), checks=new Map();
+  let walking=false;
   let archived=false, offset=0, account, editing, blank, timer, serial=0, busy=false, current, stamp;
   const post=async body=>{
     const scope=getScope();
@@ -30,6 +31,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     clearTimeout(timer);
     rail.hidden=true;
     if (menu.open) menu.close();
+    $("#thread-rename").hidden=true;
+    $("#thread-name").value="";
+    $("#thread-targets").replaceChildren();
     list.replaceChildren();
     editing=current=stamp=null;
     if (!state.account || account!==state.account) {
@@ -106,8 +110,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const next=JSON.stringify([view.activeId,view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
-      if (state.webPage && view.activeId && !view.create && globalThis.history?.state?.workspaceThread!==view.activeId)
-        globalThis.history?.replaceState({...globalThis.history.state,workspaceThread:view.activeId},"");
+      if (state.webPage && view.activeId && !view.create && globalThis.history?.state?.workspaceThread!==view.activeId) {
+        const h=globalThis.history, next={...h.state,workspaceThread:view.activeId};
+        if (!walking && h.state?.workspaceThread) h.pushState(next,"");
+        else h.replaceState(next,"");
+      }
       void read();
     }
   }
@@ -127,7 +134,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     try {
       if (item) await request(scope,{action:"select",conversationId:item.id});
       scope.assertCurrent();
-      if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
+      if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice || old.create?.title)
         drafts.set(draftKey(old),{value:input.value,files:state.composerAttachments,choice:state.composerSkillChoice,
           context:turn.saveDraft(),blank:old.create});
       blank=item?null:drafts.get("draft/0")?.blank || {...old.defaultScope};
@@ -152,6 +159,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const field=$("#thread-name");
     field.value=item.title;
     $("#thread-options").hidden=item.id==="draft";
+    $("#thread-auto").hidden=!state.conversation.capabilities?.["auto-title"];
     $("#thread-pin").textContent=item.pinned?"取消置顶":"置顶";
     $("#thread-move").textContent=item.archived?"恢复":"归档";
     $("#thread-error").textContent="";
@@ -177,7 +185,12 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     busy=true;
     try {
       if (editing?.id==="draft") {
+        if (!payload.title || /[\p{C}]|:\/\/|www\.|@|密码|口令|密钥|验证码|token|cookie|secret|password|[0-9]{7}/iu.test(payload.title)) {
+          $("#thread-error").textContent="请输入可公开显示的名称，请勿包含链接或凭据。";
+          return;
+        }
         blank.title=payload.title;
+        state.conversation.create.title=payload.title;
         state.conversation.conversations[0].title=payload.title;
       } else {
         await post(payload);
@@ -191,7 +204,15 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       await read();
     } catch {
       const msg="未保存。请检查名称或重新打开以核对最新版本。";
-      if (menu.open) $("#thread-error").textContent=msg;
+      if (menu.open) {
+        $("#thread-error").textContent=msg;
+        const latest=await post({action:"directory",query:query.value,archived,offset}).catch(()=>null);
+        const row=latest?.items.find(r=>r.id===editing?.id);
+        if (row && row.titleRevision!==editing.titleRevision && payload.action==="rename") {
+          $("#thread-error").textContent="现名为「"+row.title+"」。保留现名请取消，确认覆盖请再次保存。";
+          editing=row;
+        }
+      }
       else toast(msg,true);
       await read();
     } finally {busy=false;}
@@ -234,6 +255,13 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       } catch {$("#thread-error").textContent="无法恢复，请刷新后重试。";}
     };
     query.oninput=()=>{offset=0;clearTimeout(timer);timer=setTimeout(read,180);};
+    globalThis.addEventListener("popstate",async e=>{
+      if (!state.webPage || !state.conversation) return;
+      const item=state.conversation.conversations.find(c=>c.id===e.state?.workspaceThread && c.available);
+      if (!item) return;
+      walking=true;
+      try {await navigate(item);} finally {walking=false;}
+    });
     globalThis.addEventListener("beforeunload",e=>{
       if (drafts.size||turn.hasDraft()||state.composerAttachments.length) {e.preventDefault();e.returnValue=true;}
     });
