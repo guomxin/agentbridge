@@ -11,7 +11,7 @@ from agentbridge.workspace.telegram_pair_migration import grant_generation, perm
 
 from . import actionable_results as actions
 from . import telegram_interaction_closures as closures
-from .endpoint_instances import endpoint_instances, instance_key
+from .endpoint_instances import LEGACY_OPENCLAW, endpoint_instances, instance_key
 from .store_transactions import store_transaction
 from .conversation_task_scope import managed
 from .workspace_query_delivery import pair, registered, settle
@@ -60,6 +60,24 @@ def initialize(db):
     closures.initialize(db)
 
 
+def _gateway_workspace_pairs(db, subject, token, destination, pairs):
+    """A historical gateway web session can share the host without owning Workspace."""
+    from .conversations import endpoints
+
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_hosts'").fetchone():
+        return []
+    routes = endpoints(db, subject)
+
+    def matches(eid, channel):
+        route = routes.get(eid)
+        return (route and route["channel"] == channel and route["credential"] == token
+                and (route["hostType"], route["instanceId"]) == LEGACY_OPENCLAW)
+
+    if not matches(destination, "telegram"):
+        return []
+    return [(source, proof) for source, proof in pairs if matches(source, "web")]
+
+
 def activate(service, subject, host, instance, endpoint_key, token, *, pairing_protocol=None):
     """Only a currently qualified original consumer can select future v2 events."""
     scope = instance_key(host, instance)
@@ -77,6 +95,8 @@ def activate(service, subject, host, instance, endpoint_key, token, *, pairing_p
                       if ownership.get(row[0]) == scope]
         pairs = [(source, pair(db, subject, source, endpoint["endpoint_id"], ownership)) for source in candidates]
         pairs = [(source, identity) for source, identity in pairs if identity]
+        if len(pairs) > 1 and scope == LEGACY_OPENCLAW:
+            pairs = _gateway_workspace_pairs(db, subject, token, endpoint["endpoint_id"], pairs)
         if len(pairs) != 1:
             return None
         source, (target, proof) = pairs[0]

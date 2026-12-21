@@ -234,6 +234,39 @@ def paired(lab, chats, monkeypatch):
     return claim, call, endpoint
 
 
+@pytest.mark.parametrize("revoke", [False, True])
+def test_gateway_claim_distinguishes_workspace_from_legacy_web(lab, shared_oa, chats, paired, revoke):
+    claim, call, key = paired
+    svc = lab.service
+    with svc.tasks._connect() as db:
+        routes = conversations.endpoints(db, OWNER)
+        token = routes[lab.account["endpoint_id"]]["credential"]
+        db.execute("DELETE FROM telegram_notification_consumers WHERE subject=?", (OWNER,))
+    legacy, _ = svc.tasks.ensure_endpoint(
+        user_subject=OWNER, agent_host="openclaw", token_id=token,
+        client_type="web", endpoint_key="web:legacy:isolated", external_subject=OWNER,
+        conversation_ref="legacy-web-isolated",
+    )
+    with svc.tasks._connect() as db:
+        assert legacy["endpoint_id"] not in conversations.endpoints(db, OWNER)
+        if revoke:
+            routes.pop(next(eid for eid, route in routes.items() if route["key"] == key))
+    svc.claim_host_notifications(
+        user_subject=OWNER, agent_host="openclaw", host_instance_id="openclaw-gateway",
+        endpoint_key=key, notification_token_id=token,
+    )
+    with svc.tasks._connect() as db:
+        rows = db.execute("SELECT source FROM telegram_notification_consumers WHERE subject=?", (OWNER,)).fetchall()
+        assert [r[0] for r in rows] == ([] if revoke else [lab.account["endpoint_id"]])
+    if not revoke:
+        tid, _ = start(lab, shared_oa)
+        (item,) = claim()
+        assert item["sourceTaskId"] == tid and item["notificationKind"] == "trusted_interaction"
+        assert call(item, "issue")["interaction"]["presentation"]["individualized"]
+        assert call(item, "begin")["allowed"]
+        assert not call(item, "begin")["allowed"] and not lab.oa.writes
+
+
 @pytest.mark.parametrize("channel", ["web", "telegram"])
 def test_private_delivery_issue_and_revocation(lab, shared_oa, chats, paired, channel):
     claim, call, endpoint = paired

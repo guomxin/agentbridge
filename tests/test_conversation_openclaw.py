@@ -72,6 +72,25 @@ def gateway(tmp_path, monkeypatch):
     return svc, account, token, view
 
 
+@pytest.mark.parametrize("revoked", [False, True])
+def test_notification_registration_uses_only_the_account_owned_gateway_route(gateway, revoked):
+    svc, account, token, _ = gateway
+    svc.tasks.ensure_endpoint(
+        user_subject=OWNER, token_id=token, agent_host="openclaw", endpoint_key="web:legacy:other",
+        client_type="web", external_subject=OWNER, conversation_ref="other-web",
+    )
+    if revoked:
+        with svc.tasks._connect() as db:
+            db.execute("DELETE FROM conversation_gateway_routes WHERE subject=?", (OWNER,))
+    svc.claim_host_notifications(
+        user_subject=OWNER, agent_host="openclaw", host_instance_id=HOST["hostInstanceId"],
+        endpoint_key=TG, notification_token_id=token,
+    )
+    with svc.tasks._connect() as db:
+        registered = db.execute("SELECT source FROM telegram_notification_consumers WHERE subject=?", (OWNER,))
+        assert [row[0] for row in registered] == ([] if revoked else [account["endpoint_id"]])
+
+
 def test_native_telegram_is_pinned_to_real_bot_and_owner(gateway):
     service, account, token, view = gateway
     store = service.workspace
