@@ -46,9 +46,20 @@ def _lists(db, service, subject, routes, eid, incoming, *, reply=None, before=No
         ):
             continue
         try:
-            visible = pending._visible(row, pending._rows(db, row, fresh=False))
+            items = pending._rows(db, row, fresh=False)
+            visible = pending._visible(row, items)
             if not visible:
                 continue
+            if reply is None:
+                # A closed list cannot compete with a new selection. Quoting it
+                # explicitly still resolves to the original task and receipt.
+                prior = actions._source_preparations(db, subject, row["task"], row["operation"])
+                if all(
+                    prior.get(actions._target_key(row["operation"], items[n - 1]), {}).get("state")
+                    in {"canceled", "succeeded", "verified_complete"}
+                    for n in visible
+                ):
+                    continue
             pending._rows(db, row, fresh=True)
             fresh = True
         except actions.ActionableResultError as exc:

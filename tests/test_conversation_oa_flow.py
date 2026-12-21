@@ -308,3 +308,48 @@ def test_closed_login_intents(text, expected):
     from agentbridge.core import conversation_login
 
     assert conversation_login.intent(text) == expected
+
+
+@pytest.mark.parametrize("used", [True, False])
+def test_closed_private_list_does_not_mask_new_web_list(lab, shared_oa, chats, used):
+    from agentbridge.core import conversations as conv
+
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-old", profile="business_settlement")
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        eid = next(e for e, r in routes.items() if r.get("routeRef") == "one")
+        conv.create(db, OWNER, "Older", routes, [eid])
+    old = chats(QUERY)
+    assert old.task
+    if used:
+        first = chats("办理第1项")
+        assert first.task
+        from tests.test_conversation_lifecycle import current
+
+        from agentbridge.core.store_transactions import store_transaction
+
+        task, _, sid = current(lab.service, first.task)
+        with store_transaction(lab.service.tasks) as db:
+            lab.service.field_submissions.supersede(sid, user_subject=OWNER, pending_only=True, connection=db)
+            lab.service.tasks.cancel_task(
+                task_id=first.task,
+                user_subject=OWNER,
+                reason="user_canceled_unsubmitted_task",
+                causation_ref=task["current_interaction_id"],
+                connection=db,
+            )
+    with lab.service.tasks._connect() as db:
+        conv.point(db, OWNER, eid, lab.cid)
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-current", profile="missed_punch")
+    _, source = shared_oa(QUERY)
+    displayed(lab)
+    result = chats("办理第1项")
+    if used:
+        assert result.task, result.text
+        task = lab.service.tasks.get_task(result.task, user_subject=OWNER)
+        assert task["summary"]["command"]["sourceTaskId"] == source
+    else:
+        assert not result.task and "清单" in result.text
+    assert not lab.oa.writes
