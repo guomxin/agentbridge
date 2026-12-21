@@ -132,7 +132,7 @@ def test_only_explicit_recency_disambiguates_two_lists(lab, recent):
 
 def test_detail_code_wins_even_when_a_newer_list_exists(lab):
     first = lab.ask(QUERY)
-    code = first["reply"].split("清单 ", 1)[1][:8]
+    code = lab.list_code(first)
     lab.ask(QUERY)
     assert lab.ask(f"查看清单 {code.upper()} 第2条详情")["taskId"] == first["taskId"]
     _assert_prepared(lab, lab.ask("办理这条"), first["taskId"], 1)
@@ -150,7 +150,7 @@ def test_most_recent_list_cannot_fall_back_to_an_older_answer(lab, request_text)
         )
     with pytest.raises(pending.PendingError, match="已变化"):
         lab.ask(request_text)
-    code = first["reply"].split("清单 ", 1)[1][:8]
+    code = lab.list_code(first)
     assert lab.ask(f"查看清单 {code} 第2项详情")["taskId"] == first["taskId"]
     assert not lab.oa.writes
 

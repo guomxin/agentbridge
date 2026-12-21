@@ -1,3 +1,4 @@
+import { batchViewForInteraction } from "./interaction-business-view.js";
 import { buildPresentation, normalizeInteraction } from "./interaction.js";
 
 export const taskNotificationMode = "host_notification_v2";
@@ -24,7 +25,11 @@ export async function taskNotificationPayload({ issued, record, adapter, allowed
       typeof adapter.renderPresentation !== "function") return null;
   const presentation = buildPresentation([interaction], "telegram");
   if (!presentation?.blocks.some(block => block.type === "buttons" && block.buttons.length)) return null;
-  const text = "请在原任务的安全卡片中核对。";
+  const batch = batchViewForInteraction(interaction);
+  const text = batch
+    ? "第 " + batch.currentIndex + "/" + batch.totalCount + " 项 · 已核验成功 " + batch.succeededCount +
+      " 项。请打开下方安全卡片，本次只办理当前项。"
+    : "请点击下方按钮打开安全卡片。";
   const payload = { text, presentation };
   const rendered = await adapter.renderPresentation({ payload, presentation,
     ctx: { cfg: runtimeConfig, to: route.to, accountId: route.accountId, payload } });

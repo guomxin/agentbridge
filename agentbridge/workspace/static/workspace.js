@@ -8,7 +8,7 @@ import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
 import { createChatStream } from "./workspace_stream.mjs";
 import { createComposer } from "./workspace_forms.mjs";
-import { createConversations, conversationSelection } from "./workspace_conversations.mjs";
+import { createConversations, conversationSelection, publicCommand } from "./workspace_conversations.mjs";
 import { createPersonalMethods } from "./workspace_personal_methods.mjs";
 import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.mjs";
 import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
@@ -1355,7 +1355,7 @@ async function executeChatMessage(
   markWorkspaceTiming("send", {requestId:idempotencyKey});
   const local = messageElement({
     role: "user",
-    text: message,
+    text: state.conversation?.activeId ? publicCommand(message) : message,
     images: state.conversation?.activeId ? [] : attachments,
     skillChoice,
   });

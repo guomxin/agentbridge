@@ -5123,9 +5123,11 @@ class TaskHubStore:
                 created_at,
             ),
         )
-        # Shared tasks have their own authenticated replies and original-task
-        # detail. Do not republish interaction events into a private conversation.
+        # Shared cards may reach only the original, currently paired destination.
+        # Keep them out of the private timeline and subscription outbox.
         if managed(connection, user_subject, task_id):
+            from . import conversation_notifications
+            conversation_notifications.publish(connection, task_id, event_id, event_type, payload, created_at)
             mark_transaction_change(connection, user_subject=user_subject)
             return event_id
         connection.execute(

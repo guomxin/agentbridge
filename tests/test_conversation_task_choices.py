@@ -134,7 +134,7 @@ def test_choice_only_locates_then_hands_off_by_receipt(lab, pair, chats, shared_
     assert app.open(sid)["state"]["revision"] == old_a["revision"]
     if target == "web":
         answer, origin = shared_oa("继续原任务")
-        assert a["code"] in answer and origin == a["task_id"]
+        assert a["code"] not in answer and origin == a["task_id"]
         displayed(lab)
     else:
         assert chats("继续原任务", target).task == a["task_id"]
@@ -206,7 +206,7 @@ def test_ambiguous_lists_require_the_real_list_and_a_separate_request(lab, chats
     _, second = shared_oa("查询我的 OA 待办")
     displayed(lab)
     menu = chats("查看第二条详情")
-    assert "清单尾号" in menu.text and first != second
+    assert "清单尾号" not in menu.text and "OA 待办清单" in menu.text and first != second
     _, code = codes(menu)
     picked = chats("选 " + code)
     assert picked.task == first and "请另发指令" in picked.text

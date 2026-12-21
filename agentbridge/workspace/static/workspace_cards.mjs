@@ -721,7 +721,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     updateFacts(view.facts, [["来源", task.host_name || task.agent_host], ["创建时间", formatTime(task.created_at)],
       ["更新时间", formatTime(task.updated_at)], ["业务助手", result.skill
         ? `${result.skill.name} · ${skillProfileLabel(result.skill.profile)} · ${result.skill.version}${result.skill.revoked ? "（已撤销）" : ""}` : "未关联 Skill"],
-      ["任务编号", task.task_id], ["办理阶段", recovered?.label || execution?.phase], ["提交观察", recovered?.completed || recovered?.recoveryTaskId ? null : execution?.submission],
+      ["办理阶段", recovered?.label || execution?.phase], ["提交观察", recovered?.completed || recovered?.recoveryTaskId ? null : execution?.submission],
       ["最近核验", recovered?.observedAt ? formatTime(recovered.observedAt) : execution?.observedAt ? formatTime(execution.observedAt) : null],
       ["状态记录更新", execution?.updatedAt ? formatTime(execution.updatedAt) : null],
       ["批量结果", task.summary?.batch ? taskCardStatusMessage(task.status, task.summary) : null]]);

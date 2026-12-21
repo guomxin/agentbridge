@@ -18,6 +18,7 @@ import sys
 import threading
 from time import perf_counter
 from typing import (
+    Any,
     Callable,
     Iterator,
 )
@@ -308,6 +309,9 @@ class CentralCapabilityService:
             envelope = build_interaction_envelope(record, authorization)
             self.tasks.link_interaction(task_id=row["task_id"], user_subject=authorization["user_subject"],
                 interaction_record=record, interaction=envelope, connection=connection)
+            if authorization["state"] == "approved":
+                from .conversation_execution import enqueue
+                enqueue(connection, authorization["user_subject"], row["task_id"], record["interaction_id"])
 
     def prepare_host_task(self, *, user_subject, task_id, command_key, session_key, endpoint_key, registration, runtime_context=None):
         """The coordinator may prepare only its exact source-bound private task."""

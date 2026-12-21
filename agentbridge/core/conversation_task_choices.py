@@ -150,7 +150,7 @@ def _item(db, service, row, ticket):
         if not original or not pending._visible(original, pending._rows(db, original, fresh=True)):
             raise ValueError(_RETRY)
         version = conv.digest(version, original["operation"], original["source_hash"])
-        label += " · 清单尾号 " + original["code"][-4:]
+        label += " · " + str(len(pending._rows(db, original, fresh=True))) + " 项"
     else:
         if task["status"] not in ACTIVE_TASK_STATUSES | {"outcome_unknown"} and not task.get("canRestore"):
             raise ValueError(_RETRY)
@@ -159,8 +159,14 @@ def _item(db, service, row, ticket):
             version = conv.digest(version, source)
             shown = "、".join(str(n) for n in numbers[:5])
             label += f" · 原清单第 {shown} 项" + (f"等 {len(numbers)} 项" if len(numbers) > 5 else "")
-        label += " · " + _STATUS[task["status"]] + " · 任务尾号 " + task["code"][-4:]
-    return task["taskId"], version, f"{label} · 消息 {2 * ticket}"
+        progress = (task.get("card") or {}).get("progress")
+        if kind == "batch" and progress:
+            label += " · " + progress.split(" · ", 1)[0]
+        label += " · " + _STATUS[task["status"]]
+    from datetime import datetime, timezone, timedelta
+    created = db.execute("SELECT created FROM conversation_turns WHERE ticket=?", (ticket,)).fetchone()[0]
+    stamp = datetime.fromtimestamp(created, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+    return task["taskId"], version, f"{label} · {stamp}"
 
 
 def _tickets(db, row, family):

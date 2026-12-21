@@ -166,7 +166,23 @@ class TrustedFlowReader:
             operation = self._resumed_operation(context) if resource_state == "approved" else None
             if operation and operation["status"] in {"failed", "unknown"}:
                 return self._view(context, operation["status"], operation_id=operation["operation_id"])
-            return self._view(context, "authorized" if resource_state == "approved" else "review_ready")
+            if resource_state == "approved":
+                from .conversation_task_scope import managed
+
+                with self.service.tasks._connect() as db:
+                    if managed(db, resource["user_subject"], context.task_id):
+                        claim = db.execute("""SELECT state FROM conversation_resumptions
+                            WHERE task_id=? AND interaction=?""",
+                            (context.task_id, context.interaction["interaction_id"])).fetchone()
+                        if not claim or claim[0] == "blocked":
+                            return dict(self._view(context, "authorized"), title="已授权，尚未提交",
+                                        message="请在原会话核对最新办理状态和权限，确认后再提交当前事项。")
+                        if claim[0] == "uncertain":
+                            return self._view(context, "unknown")
+                        if claim[0] in ("started", "observed"):
+                            return self._view(context, "processing")
+                return self._view(context, "authorized")
+            return self._view(context, "review_ready")
         operation = self.service.operations.get(operation_id)
         if any(operation[key] != resource[key] for key in ("user_subject", "capability_name", "capability_version")):
             raise TrustedFlowDenied("commit operation binding differs")

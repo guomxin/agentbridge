@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {createConversations, conversationSelection} from "../agentbridge/workspace/static/workspace_conversations.mjs";
+import {createConversations, conversationSelection, publicCommand} from "../agentbridge/workspace/static/workspace_conversations.mjs";
 import {createComposer} from "../agentbridge/workspace/static/workspace_forms.mjs";
 import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
 import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
@@ -591,7 +591,7 @@ async function sharedSend(events) {
     setTimelineNode() {}, setBusy() {}, renderComposerTrial() {}, renderSkillTrialStatus() {},
     scopedApi() {}, markWorkspaceTiming() {}, dismissTerminalLiveMessages() {},
     crypto:{randomUUID:() => "browser-key"}, isCancellation:() => false, friendlyError:error => error.message,
-    lifecycle:{clearTimer() {}}, conversationSelection, conversations:f.ui, renderChatTimeline:f.ui.render,
+    lifecycle:{clearTimer() {}}, conversationSelection, publicCommand, conversations:f.ui, renderChatTimeline:f.ui.render,
     messageElement:message => Object.assign(newNode("article"), {textContent:message.text})};
   const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
   const code = source.slice(source.indexOf("async function executeChatMessage("), source.indexOf("function scheduleChatRefresh("));
@@ -940,7 +940,8 @@ test("setting changes keep the selected approval, parked drafts, explicit quote 
   f.data=signedTasks(8);
   assert.equal(await f.ui.savePreference(null),true);
   assert.deepEqual(f.ui.turn.selection(),{...f.data.context, focus:1, skipMemory:true});
-  assert.match(f.$("#composer-context").textContent,/ABC12345/);
+  assert.match(f.$("#composer-context").textContent,/同名审批/);
+  assert.doesNotMatch(f.$("#composer-context").textContent,/ABC12345/);
   assert.equal(f.input.value,"帮我拟一个审批意见");
   taskButton(f,"切回此事项",1).events.click();
   assert.equal(f.input.value,"B 稍后");
@@ -1128,4 +1129,35 @@ test("quoting a single historical record binds both rendered windows without ext
   assert.deepEqual(selected.quotation.seen,[[10,"quoted"]]);
   assert.equal(selected.page,selected.quotation.page);
   assert.deepEqual(f.posts.filter(r=>r.action==="present").map(r=>r.render.visible),[[1,2],[10]]);
+});
+
+test("shared business cards open the latest verified item directly and never replay a stale selection", async t => {
+  const data = signedTasks();
+  const task = {...data.messages[0].task, cardRevision:"v1",
+    card:{action:"open", label:"核对请假申请", progress:"第 1/2 项 · 原清单第 3 项"}};
+  data.messages = data.messages.map(m => ({...m, task:{...task}}));
+  const f = await fixture(data);
+  const opened = [], closed = [];
+  const originalOpen = globalThis.open;
+  t.after(() => { globalThis.open = originalOpen; });
+  globalThis.open = () => ({location:{replace:value=>opened.push(value)}, close:()=>closed.push(true)});
+  f.ui.render();
+  const button = taskButton(f, "核对请假申请");
+  assert.ok(button && !taskButton(f, "核对请假申请", 1));
+  assert.ok(taskButton(f,"查看详情") && !taskButton(f,"继续原任务"));
+  assert.doesNotMatch(f.$("#chat-messages").textContent,/ABC12345|DEF12345/);
+  f.respond = () => ({url:"https://fixture.invalid/card"});
+  await button.events.click();
+  assert.deepEqual(f.posts.at(-1),{action:"openCard",expectedRevision:7,conversationId:"a",ticket:2,context:data.context});
+  assert.deepEqual(opened,["https://fixture.invalid/card"]);
+  assert.deepEqual(f.sends,[]);
+  f.respond = () => {
+    f.state.conversation.messages.at(-1).task.cardRevision = "v2";
+    return {url:"https://fixture.invalid/obsolete"};
+  };
+  await button.events.click();
+  assert.equal(opened.length,1);
+  assert.equal(closed.length,1);
+  assert.equal(publicCommand("办理清单 abc12345 第 2、4 项待办"),"办理第 2、4 项待办");
+  assert.equal(publicCommand("继续原任务 ABC12345"),"继续原任务");
 });

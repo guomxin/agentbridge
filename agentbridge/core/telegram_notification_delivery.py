@@ -13,6 +13,7 @@ from . import actionable_results as actions
 from . import telegram_interaction_closures as closures
 from .endpoint_instances import endpoint_instances, instance_key
 from .store_transactions import store_transaction
+from .conversation_task_scope import managed
 from .workspace_query_delivery import pair, registered, settle
 
 MODE = "host_notification_v2"
@@ -165,17 +166,22 @@ def enqueue(db, *, subject, source, endpoint, event, ownership, created_at):
     return True
 
 
-def _current(db,row):
+def _current(service,db,row):
     subject = row["subject"]
     ownership = endpoint_instances(db,subject)
     identity = pair(db,subject,row["source"],row["endpoint_id"],ownership)
     if (not identity or identity[1] != row["pair_proof"] or identity[0]["_binding_hash"] != row["endpoint_hash"]
             or ownership.get(row["source"]) != (row["host"],row["instance"])):
         return False
+    shared = managed(db, subject, row["task_id"])
+    if shared:
+        from . import conversation_notifications
+        if not conversation_notifications.allowed(db, service, row):
+            return False
     event = db.execute("""SELECT e.*,t.created_at AS task_created_at FROM task_events e JOIN agent_tasks t USING(task_id)
         WHERE e.event_id=? AND e.task_id=? AND e.user_subject=? AND t.user_subject=e.user_subject
-          AND t.origin_endpoint_id=? AND t.agent_host=?""",
-        (row["event_id"],row["task_id"],subject,row["source"],row["host"])).fetchone()
+          AND t.origin_endpoint_id IN (?,?) AND t.agent_host=?""",
+        (row["event_id"],row["task_id"],subject,row["source"],row["endpoint_id"] if shared else row["source"],row["host"])).fetchone()
     if not event:
         return False
     envelope = {"eventId": event["event_id"], "taskId": event["task_id"],
@@ -317,7 +323,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
                     and closures.metadata(db, row["delivery_id"])):
                 expires = now + timedelta(hours=24)
             state = "expired" if row["attempt"] >= 5 or now >= expires else (
-                None if _current(db,row) else "revoked")
+                None if _current(service,db,row) else "revoked")
             if state:
                 db.execute("UPDATE telegram_notification_deliveries SET state=? WHERE delivery_id=?",(state,row["delivery_id"]))
                 continue
@@ -330,11 +336,11 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
         return result
 
 
-def _eligible(db,row,pairing_protocol):
+def _eligible(service,db,row,pairing_protocol):
     now=actions._now()
     return (row["state"] == "leased" and now < actions._date(row["due"]) and now < actions._date(row["expires_at"])
             and permits_delivery(db, row["host"], row["subject"], row["instance"], row["endpoint_key"], row["token_id"], pairing_protocol)
-            and registered(db,row["subject"],row["host"],(row["host"],row["instance"]),row["token_id"]) and _current(db,row))
+            and registered(db,row["subject"],row["host"],(row["host"],row["instance"]),row["token_id"]) and _current(service,db,row))
 
 
 def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_ref, delivery_id, attempt_count,
@@ -356,13 +362,14 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
             if recorded and row["kind"] == "trusted_interaction":
                 closures.receipt_recorded(db,row)
             return {"recorded":recorded}
-        if any(x is not None for x in (outcome,receipt,retry_after_seconds)) or not _eligible(db,row,pairing_protocol):
+        if any(x is not None for x in (outcome,receipt,retry_after_seconds)) or not _eligible(service,db,row,pairing_protocol):
             return denied
         if _mark_covered(service,db,row):
             return denied
         if action == "begin" and not row["issued"]:
             return denied
         snapshot=dict(row)
+        shared = managed(db, subject, row["task_id"])
     reply={"available":True,"leaseExpiresAt":snapshot["due"],"sourceEventId":snapshot["event_id"],
            "sourceTaskId":snapshot["task_id"],"notificationKind":snapshot["kind"]}
     if snapshot["kind"] == "public_status":
@@ -376,12 +383,12 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
             if "trusted_interaction" not in endpoint["capabilities"] or interaction["state"] not in {"pending","processing"}:
                 return denied
             if action == "issue":
-                reply["interaction"]=service._present_interaction_for_endpoint(record=record,resource=resource,interaction=interaction,endpoint=endpoint)
+                reply["interaction"]=service._present_interaction_for_endpoint(record=record,resource=resource,interaction=interaction,endpoint=endpoint,continuous_flow=shared)
         except (KeyError,PermissionError,InteractionIntegrityError):
             return denied
     with store_transaction(service.tasks) as db:
         current=db.execute("SELECT * FROM telegram_notification_deliveries WHERE delivery_id=?",(delivery_id,)).fetchone()
-        if current["attempt"] != attempt_count or current["due"] != snapshot["due"] or not _eligible(db,current,pairing_protocol):
+        if current["attempt"] != attempt_count or current["due"] != snapshot["due"] or not _eligible(service,db,current,pairing_protocol):
             return denied
         if _mark_covered(service,db,current):
             return denied
@@ -390,7 +397,7 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
                 return denied
             due = max(actions._date(current["due"]), actions._now() + timedelta(seconds=SENDING_GRACE_SECONDS)).isoformat()
             db.execute("UPDATE telegram_notification_deliveries SET state='sending', due=? WHERE delivery_id=?",(due,delivery_id))
-            if current["kind"] == "trusted_interaction":
+            if current["kind"] == "trusted_interaction" and not shared:
                 closures.arm(db,current)
             return {"allowed":True}
         db.execute("UPDATE telegram_notification_deliveries SET issued=1 WHERE delivery_id=?",(delivery_id,))

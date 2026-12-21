@@ -1,7 +1,7 @@
 import { createDirectory } from "./workspace_directory.mjs";
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { profileLabel } from "./workspace_skills.mjs";
-import { statusLabel } from "./workspace_results.mjs";
+import { statusLabel, trustedInteractionUrl } from "./workspace_results.mjs";
 import { hostName } from "./workspace_hosts.mjs";
 
 import { sharedFiles } from "./workspace_shared_files.mjs";
@@ -23,6 +23,11 @@ function taskOf(message) {
     typeof task.code === "string" && /^[A-F0-9]{8}$/i.test(task.code) ? task : null;
 }
 
+export function publicCommand(text) {
+  return text.replace(/^(办理|同步)(?:清单 [0-9a-f]{8}|候选 [0-9a-f]{16}) (第 [0-9、]+ 项待办)$/,"$1$2")
+    .replace(/^((?:查看|恢复|继续|取消)原任务) [A-Fa-f0-9]{8}$/, "$1");
+}
+
 const resumable = status => ["active", "running", "waiting_user"].includes(status);
 
 export function linkedTask(conversation, taskId) {
@@ -32,7 +37,19 @@ export function linkedTask(conversation, taskId) {
 }
 
 export function canContinueSharedTask(conversation, task) {
-  return resumable(task.status) && resumable(linkedTask(conversation, task.task_id)?.status);
+  const linked = linkedTask(conversation, task.task_id);
+  return resumable(task.status) && resumable(linked?.status) &&
+    (!linked.card || linked.card.action === "continue");
+}
+
+// The stored reply describes the original instant. Only the live card should
+// supply the current batch position or suggest an action on a later item.
+function cardMessage(message, task) {
+  if (!task?.card) return message;
+  const first = message.text.match(/^已为所选 (\d+) 项 OA 待办发起核对，尚未提交。/);
+  if (first) return {...message, text:"已选 " + first[1] + " 项 OA 待办。" +
+    (task.kind === "batch" ? "请逐项核对，每次确认只提交当前一项。" : "")};
+  return message;
 }
 
 function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
@@ -86,7 +103,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     state.liveMessages.delete(error.runId || key);
     render();
     const input = $("#chat-form textarea[name='message']");
-    if (!input.value) input.value = message;
+    if (!input.value && publicCommand(message) === message) input.value = message;
     if (error.code === "INVALID_REQUEST") reason = "请核对助手版本、模式和数据源，并检查消息长度及敏感信息。";
     if (!reason || error instanceof TypeError || error.code === "WORKSPACE_STREAM_INCOMPLETE") {
       reason = "未能确认发送结果，请先刷新对话核对。系统不会自动重发。";
@@ -197,10 +214,48 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   function taskActions(task) {
     const actions = ["打开原任务"];
-    if (resumable(task.status)) actions.push("继续原任务");
+    if (resumable(task.status) && (!task.card || ["continue","submit"].includes(task.card.action)))
+      actions.push("继续原任务");
     if (task.status === "expired" && task.canRestore === true) actions.push("恢复原任务");
     if (task.status === "waiting_user" && task.canCancel === true) actions.push("取消原任务");
     return actions;
+  }
+
+  async function openCard(message, button) {
+    const scope = getScope();
+    const {activeId, revision, context} = state.conversation;
+    const {task:{taskId, cardRevision}, seq} = message;
+    const current = () => {
+      const page = state.conversation;
+      const latest = page?.messages.findLast(m => taskOf(m)?.taskId === taskId);
+      return scope.current() && selected()?.available && !saving && !state.hostChanging &&
+        !state.conversationBlocked && page.activeId === activeId && page.revision === revision &&
+        latest?.seq === seq && latest.task.cardRevision === cardRevision &&
+        latest.task.card?.action === "open" && page.context?.viewId === context?.viewId;
+    };
+    if (button.disabled || !current()) return;
+    const target = globalThis.open("about:blank", "_blank");
+    if (!target) return toast("请允许此站点打开安全卡片后重试。", true);
+    target.opener = null;
+    button.disabled = true;
+    try {
+      const rendered = await turn.prepare(context);
+      if (!current() || target.closed) return target.close();
+      const result = await api(path, {method:"POST", scope, csrf:true, timeoutMs:15000,
+        body:{action:"openCard", expectedRevision:revision, conversationId:activeId,
+          ticket:seq/2, context:rendered}});
+      const url = trustedInteractionUrl(result?.url);
+      if (!current() || !url || target.closed) throw new Error();
+      target.location.replace(url);
+    } catch {
+      target.close();
+      if (scope.current()) {
+        toast("卡片已变化或暂时无法打开，请核对最新状态。", true);
+        await refresh();
+      }
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function taskAction(taskId, button, action, source) {
@@ -222,8 +277,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
     button.disabled = true;
     try {
       if (!allowed()) return toast("当前无法操作，请刷新共享会话并核对原任务。", true);
-      if (action === "恢复原任务" && !confirm("核对材料后为原任务 " + task.code +
-          " 换一张核对卡？旧卡失效，个人修改不会自动复制，请在新卡上重新核对并录入。")) return;
+      if (action === "继续原任务" && task.card?.action === "submit" &&
+          !confirm("确认提交「" + task.title + "」中已授权的当前事项？")) return;
+      if (action === "恢复原任务" && !confirm("核对材料后为「" + task.title +
+          "」换一张核对卡？旧卡失效，个人修改不会自动复制，请在新卡上重新核对并录入。")) return;
       if (await switchView(chatAction ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
       // Leave any unsent draft and its one-turn skill selection in the composer.
       if (chatAction && state.conversation.context) {
@@ -241,7 +298,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function cancellation(group, message) {
     const {seq, task, cancelConfirmation:request} = message;
     const label = document.createElement("span");
-    label.textContent = "任务 " + task.code + " · 版本 " + request.version + " · 取消后原卡失效，不可恢复，不会提交业务。";
+    label.textContent = task.title + " · 版本 " + request.version + " · 取消后原卡失效，不可恢复，不会提交业务。";
     group.append(label);
     const buttons = [];
     for (const accept of [true,false]) {
@@ -256,7 +313,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         if (button.disabled || saving || state.activeStreams.size || state.hostChanging || state.conversationBlocked) return;
         if (!messages.some(m => m.seq === seq && m.cancelConfirmation?.proof === request.proof)
             || Date.now() >= request.expires * 1000) return toast("该确认已失效，请重新核对原任务。",true);
-        if (accept && !confirm("确认取消原任务 " + task.code + "（版本 " + request.version +
+        if (accept && !confirm("确认取消「" + task.title + "」（版本 " + request.version +
             "）？原核对卡将失效，取消后无法恢复。不会提交业务。")) return;
         buttons.forEach(b => { b.disabled = true; });
         const scope = getScope();
@@ -321,15 +378,27 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const group = document.createElement("div");
     group.className = "shared-task-actions";
     const label = document.createElement("span");
-    label.textContent = [task.title, statusLabel(task.status),
+    if (task.kind === "query" && task.status === "succeeded" && message.oaRows?.rows) return;
+    if (task.card) {
+      group.className += " shared-business-card";
+      label.textContent = [task.title, task.card.progress, task.card.action !== "open" && task.card.label].filter(Boolean).join(" · ");
+    } else label.textContent = [task.title, statusLabel(task.status),
       task.hostType && "原任务宿主 " + hostName(task)].filter(Boolean).join(" · ");
     group.append(label);
+    if (task.card?.action === "open" && !message.cancelConfirmation) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = task.card.label;
+      button.addEventListener("click", () => openCard(message, button));
+      group.append(button);
+    }
     for (const action of taskActions(task)) {
       if (message.cancelConfirmation && action === "取消原任务") continue;
       const button = document.createElement("button");
       button.type = "button";
       button.className = "secondary";
-      button.textContent = action;
+      button.textContent = task.card && action === "打开原任务" ? "查看详情" :
+        action === "继续原任务" && task.card?.action === "submit" ? "提交已授权事项" : action;
       button.addEventListener("click", () => taskAction(task.taskId, button, action, task));
       group.append(button);
     }
@@ -352,13 +421,14 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const keys = new Set();
     const versions = new Map(state.conversation.context?.seen || []);
     for (const message of state.conversation.messages) {
-      const task = taskOf(message);
+      const linked = taskOf(message);
+      const task = linked?.card && linkedTask(state.conversation, linked.taskId) !== linked ? null : linked;
       const media = message.role === "assistant" && message.contextUsage?.media;
       const hasFiles = message.sharedFiles?.length || media?.id;
       // Task status can change on a different client without a new message.
       const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
       const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
-      const key = "shared:" + message.seq + ":" + JSON.stringify(message.oaRows||null) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + message.seq + ":" + JSON.stringify(message.oaRows||null) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -366,7 +436,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const sourceLabel = [message.role === "user" && hostName(message), channel,
           ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
         ].filter(Boolean).join(" · ");
-        const node = messageElement({...message, timestamp:message.createdAt, sourceLabel});
+        const node = messageElement({...cardMessage(message, linked), timestamp:message.createdAt, sourceLabel});
         if (message.oaRows) appendSelection(node,message.oaRows);
         if (task) appendTaskActions(node, task, message);
         if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});

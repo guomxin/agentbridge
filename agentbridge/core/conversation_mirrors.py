@@ -111,6 +111,20 @@ def _source(db, turn):
     ).fetchone()
 
 
+def _stamp(db, tid, status):
+    from .task_state_rules import ACTIVE_TASK_STATUSES
+    if status not in ACTIVE_TASK_STATUSES:
+        return status
+    # Store only a version. Card text is recomputed at each send check.
+    row = db.execute("""SELECT t.current_interaction_id,b.current_ordinal,b.succeeded_count,b.failed_count,
+            l.last_state,r.state FROM agent_tasks t
+        LEFT JOIN task_batches b ON b.parent_task_id=t.task_id
+        LEFT JOIN task_interactions l ON l.task_id=t.task_id AND l.interaction_id=t.current_interaction_id
+        LEFT JOIN conversation_resumptions r ON r.task_id=t.task_id AND r.interaction=t.current_interaction_id
+        WHERE t.task_id=?""", (tid,)).fetchone()
+    return status + "|" + conv.digest(*row)
+
+
 def _content(db, source, kind):
     from . import conversation_media as media
 
@@ -120,14 +134,20 @@ def _content(db, source, kind):
         from .conversation_tasks import _STATUS
 
         task = db.execute(
-            """SELECT w.status,b.code FROM conversation_mirror_tasks w
-            JOIN agent_tasks a ON a.task_id=w.task AND a.status=w.status
+            """SELECT w.status AS stamp,a.status,w.task FROM conversation_mirror_tasks w
+            JOIN agent_tasks a ON a.task_id=w.task
             JOIN conversation_business_tasks b ON b.task_id=w.task AND b.subject=? AND b.conversation=?
             WHERE w.turn=?""",
             (source["subject"], source["conversation"], source["id"]),
         ).fetchone()
-        if task and task["status"] in _STATUS:
-            return "原任务 " + task["code"] + " · " + _STATUS[task["status"]] + "。请在工作台查看原任务。"
+        if task and task["status"] in _STATUS and task["stamp"] == _stamp(db, task["task"], task["status"]):
+            from . import conversation_cards
+            from .conversation_tasks import _JOIN
+            original = db.execute(_JOIN + " WHERE b.task_id=?", (task["task"],)).fetchone()
+            if not original:
+                return
+            card = conversation_cards.describe(db, original, task["status"])
+            return " · ".join(filter(None, ("办理进度", card["progress"], card["label"]))) + "。"
         return
     if source["state"] != "answered" or media.restricted(db, source["id"]):
         return None
@@ -162,6 +182,10 @@ def project(db, turn):
             WHERE l.turn=? AND b.kind!='query' AND b.endpoint=? AND a.status IN ('active','waiting_user')""",
             (turn, source["endpoint"]),
         )
+        entry = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?", (turn,)).fetchone()
+        if entry and "|" not in entry["status"]:
+            db.execute("UPDATE conversation_mirror_tasks SET status=? WHERE turn=?",
+                       (_stamp(db, entry["task"], entry["status"]), turn))
     pin = {"question_id": turn}
     for kind in ("user", "assistant", "status"):
         value = _content(db, source, kind)
@@ -314,14 +338,18 @@ def changes(db, subject, endpoint):
     for item in db.execute(
         """SELECT w.*,a.status latest FROM conversation_mirror_tasks w
         JOIN workspace_query_destinations p ON w.turn=p.question_id
-        JOIN agent_tasks a ON w.task=a.task_id WHERE a.status!=w.status AND p.subject=? AND p.endpoint_key=?""",
+        JOIN agent_tasks a ON w.task=a.task_id
+        WHERE a.status!=w.status AND p.subject=? AND p.endpoint_key=?""",
         (subject, endpoint),
     ).fetchall():
+        latest = _stamp(db, item["task"], item["latest"])
+        if latest == item["status"]:
+            continue
         revision = str(uuid4())
         if not db.execute(
             """UPDATE conversation_mirror_tasks SET status=?,revision=?
             WHERE task=? AND status=?""",
-            (item["latest"], revision, item["task"], item["status"]),
+            (latest, revision, item["task"], item["status"]),
         ).rowcount:
             continue
         source = _source(db, item["turn"])

@@ -114,6 +114,13 @@ def lab(tmp_path, monkeypatch):
             assert not pending.permitted(service, db, "another-person", result["taskId"])
         return result
 
+    def list_code(result):
+        with service.tasks._connect() as db:
+            code = db.execute("SELECT code FROM conversation_pending WHERE task=?", (result["taskId"],)).fetchone()[0]
+        assert code not in result["reply"]
+        return code
+
+    fixture.list_code = list_code
     fixture.ask = ask
     try:
         yield fixture
@@ -295,7 +302,7 @@ def test_no_inference_from_other_conversations_or_conflicting_lists(lab):
     second = lab.ask(QUERY)
     with pytest.raises(pending.PendingError, match="多份"):
         lab.ask(ONE)
-    code = first["reply"].split("清单 ", 1)[1][:8]
+    code = lab.list_code(first)
     with pytest.raises(pending.PendingError, match="没有匹配"):
         lab.ask(f"办理清单 {code} 第 1 项待办", cid="other")
     result = lab.ask(f"办理清单 {code.upper()} 第 1 项待办")
@@ -585,7 +592,7 @@ def test_recovery_only_expires_a_proven_unstarted_task(lab, monkeypatch):
     assert task["status"] == task["summary"]["command"]["state"] == "failed"
     assert not task["current_operation_id"] and not task["current_interaction_id"]
     assert pending.recover(service, OWNER, **args) is None
-    code = lab.ask(QUERY)["reply"].split("清单 ", 1)[1][:8]
+    code = lab.list_code(lab.ask(QUERY))
     replacement = lab.ask(f"办理清单 {code} 第 1 项待办")
     assert replacement["taskId"] != tid
     assert service.tasks.get_task(replacement["taskId"], user_subject=OWNER)["status"] == "waiting_user"
@@ -603,10 +610,10 @@ def test_explicit_resume_renews_the_original_lease_and_view_does_not_prepare(lab
             "UPDATE agent_task_coordinator_leases SET expires_at=? WHERE task_id=?",
             ((actions._now() - timedelta(seconds=10)).isoformat(), tid),
         )
-    assert code in lab.ask(f"查看原任务 {code}")["reply"]
+    assert code not in lab.ask(f"查看原任务 {code}")["reply"]
     assert service.tasks.get_task(tid, user_subject=OWNER)["current_interaction_id"] is None
     reply = lab.ask(f"继续原任务 {code}")["reply"]
-    assert "尚未提交" in reply and code in reply
+    assert "尚未提交" in reply and code not in reply
     assert service.tasks.get_task(tid, user_subject=OWNER)["status"] == "waiting_user"
     assert not lab.oa.writes
 

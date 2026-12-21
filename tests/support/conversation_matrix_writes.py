@@ -231,7 +231,7 @@ class WriteSuite:
         )
         task = messages[-1]["task"]
         assert task["kind"] == kind and re.fullmatch(r"[A-F0-9]{8}", task["code"])
-        assert "任务编号 " + task["code"] in reply and task["taskId"] not in reply
+        assert "任务编号" not in reply and task["code"] not in reply and task["taskId"] not in reply
         after = self.task_ids()
         if original:
             assert all(task[k] == original[k] for k in ("taskId", "code", "kind", "title"))
@@ -376,7 +376,7 @@ class WriteSuite:
             # Even with an approved interaction, a lookup is not a resume request.
             observed = self.check_turn(chain[2], "查看原任务 " + code, kind, original=task)
             assert observed["status"] in {"active", "waiting_user", "running"} and self.effects() == before
-            assert self.resumptions(task) == ["observed"] * i
+            assert self.resumptions(task) == ["observed"] * i + ["queued"]
             dest = chain[-1 - i]
             result = self.check_turn(dest, resume, kind, original=task)
             status = "outcome_unknown" if unknown else "succeeded" if i + 1 == count else "waiting_user"

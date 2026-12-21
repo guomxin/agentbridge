@@ -1,0 +1,174 @@
+"""Route new shared cards to the initiating private chat or its pinned Web mirror."""
+
+import json
+
+from . import conversation_mirrors as mirrors
+from . import conversations as conv
+from . import telegram_notification_delivery as delivery
+from .conversation_controls import enabled
+from .endpoint_instances import endpoint_instances, instance_key
+
+WAITING = "task.interaction.waiting"
+TERMINAL = {
+    "task.completed",
+    "task.failed",
+    "task.canceled",
+    "task.operation.outcome_unknown",
+    "task.interaction.expired",
+}
+
+
+def _destination(db, tid):
+    if not enabled("presentation-use") or not enabled("task-actions"):
+        return
+    # Later references (including a different host) cannot move or reissue this card.
+    origin = db.execute(
+        """SELECT t.*,a.created_at task_created FROM conversation_task_turns l
+        JOIN conversation_business_tasks b ON l.task_id=b.task_id
+        JOIN agent_tasks a ON a.task_id=b.task_id AND a.user_subject=b.subject
+            AND a.origin_endpoint_id=b.endpoint AND a.agent_host=b.host
+        JOIN conversations c ON c.id=b.conversation AND c.subject=b.subject AND c.epoch=b.epoch
+        JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
+        JOIN conversation_turns t ON t.id=l.turn AND t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
+        WHERE l.task_id=? AND b.kind IN ('single','batch','fill')
+        ORDER BY t.ticket LIMIT 1""",
+        (tid,),
+    ).fetchone()
+    if not origin or origin["state"] != "answered":
+        return
+    subject, eid = origin["subject"], origin["endpoint"]
+    members = conv.members(db, origin["conversation"])
+    if eid not in members:
+        return
+    if origin["channel"] == "web":
+        source = mirrors._source(db, origin["id"]) if enabled("shared-mirror") else None
+        if not source or members.get(source["destination"]) != source["generation"]:
+            return
+        eid = source["destination"]
+    elif origin["channel"] != "telegram" or conv.cursor(db, subject, eid)["active"] != origin["conversation"]:
+        return
+    consumer = db.execute(
+        """SELECT * FROM telegram_notification_consumers
+        WHERE endpoint_id=? AND subject=? AND protocol=? AND julianday(activated_at)<=julianday(?)""",
+        (eid, subject, delivery.MODE, origin["task_created"]),
+    ).fetchone()
+    if not consumer or (consumer["host"], consumer["instance"]) != instance_key(
+        origin["host"], origin["instance"]
+    ):
+        return
+    if (
+        origin["channel"] == "web"
+        and not db.execute(
+            """SELECT 1 FROM workspace_query_destinations
+        WHERE question_id=? AND source=? AND endpoint_id=? AND token_id=? AND pair_proof=? AND endpoint_hash=?""",
+            (
+                origin["id"],
+                consumer["source"],
+                eid,
+                consumer["token_id"],
+                consumer["pair_proof"],
+                consumer["endpoint_hash"],
+            ),
+        ).fetchone()
+    ):
+        return
+    return origin, consumer
+
+
+def live_chat(db, subject, tid, endpoint, *, web=None):
+    destination = _destination(db, tid)
+    if not destination:
+        return False
+    origin, consumer = destination
+    if (
+        endpoint != consumer["endpoint_id"]
+        or subject != origin["subject"]
+        or web is not None
+        and web != consumer["source"]
+    ):
+        return False
+    pair = delivery.pair(db, subject, consumer["source"], endpoint, endpoint_instances(db, subject))
+    return bool(
+        pair and pair[1] == consumer["pair_proof"] and pair[0]["_binding_hash"] == consumer["endpoint_hash"]
+    )
+
+
+def allowed(db, service, row):
+    from . import conversation_decisions as decisions
+
+    pair = _destination(db, row["task_id"])
+    if not pair:
+        return False
+    origin, consumer = pair
+    if any(
+        row[k] != consumer[k]
+        for k in (
+            "subject",
+            "host",
+            "instance",
+            "source",
+            "endpoint_id",
+            "token_id",
+            "pair_proof",
+            "endpoint_hash",
+        )
+    ):
+        return False
+    routes = conv.endpoints(db, row["subject"])
+    return (
+        conv.available(db, origin["conversation"], routes)
+        and routes[row["endpoint_id"]]["credential"] == row["token_id"]
+        and decisions.permitted(db, service, origin, {"audience": "telegram"})
+    )
+
+
+def answered(db, turn):
+    """The first wait is emitted during preparation, before an answer is committed."""
+    if not db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=?", (turn,)).fetchone():
+        return
+    event = db.execute(
+        """SELECT e.* FROM conversation_task_turns l
+        JOIN agent_tasks a ON a.task_id=l.task_id JOIN task_events e ON e.task_id=l.task_id
+        WHERE l.turn=? AND e.event_type=? AND json_extract(e.payload_json,'$.interactionId')=a.current_interaction_id
+        ORDER BY e.rowid DESC LIMIT 1""",
+        (turn, WAITING),
+    ).fetchone()
+    if event:
+        publish(
+            db,
+            event["task_id"],
+            event["event_id"],
+            WAITING,
+            json.loads(event["payload_json"]),
+            event["created_at"],
+            turn=turn,
+        )
+
+
+def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
+    if kind != WAITING and kind not in TERMINAL:
+        return
+    pair = _destination(db, tid)
+    if not pair:
+        return
+    origin, consumer = pair
+    if (turn and origin["id"] != turn) or (kind != WAITING and origin["channel"] == "web"):
+        return  # The web mirror already tracks terminal changes.
+    subject, eid = origin["subject"], consumer["endpoint_id"]
+    event = dict(taskId=tid, eventId=event_id, eventType=kind, payload=payload)
+    if consumer["host"] == "nanobot":
+        target = db.execute(
+            "SELECT account_id,external_subject FROM client_endpoints WHERE endpoint_id=?", (eid,)
+        ).fetchone()
+        grant = delivery.grant_generation(db, subject, consumer["instance"], *target)
+        if grant:
+            event["pairGeneration"] = grant["generation"]
+    delivery.enqueue(
+        db,
+        subject=subject,
+        source=consumer["source"],
+        endpoint=eid,
+        event=event,
+        ownership=endpoint_instances(db, subject),
+        created_at=created_at,
+    )

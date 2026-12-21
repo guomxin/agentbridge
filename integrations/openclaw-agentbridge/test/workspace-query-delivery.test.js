@@ -426,6 +426,15 @@ test("private interactions use the original endpoint's card and keep links out o
     presentation: { owner: "agentbridge", modelMustNotCollectValues: true,
       endpointId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", url: "https://cards.example.test/flow/input/fixture" },
   };
+  const active = { ...card, type: "business_input", display: {
+    batch: { schemaVersion: "agentbridge.batch-view.v1", currentIndex: 2, totalCount: 7, succeededCount: 1, state: "waiting_user" },
+    businessView: { schemaVersion: "agentbridge.business-view.v1", profileVersion: "1", profileId: "oa.business_settlement.approval", viewKind: "approval" },
+  }};
+  const batch = harness(t, { kind: "trusted_interaction", issued: { publicText: null, interaction: active } });
+  await batch.consumer().deliver(batch.context);
+  assert.match(batch.sends[0].text, /第 2\/7 项 · 已核验成功 1 项/);
+  assert.doesNotMatch(batch.sends[0].text, /任务编号|https:|原任务/);
+  assert.ok(batch.sends[0].payload.channelData.telegram.buttons.some(button => button.webApp?.url === card.presentation.url));
   for (const invalid of [null, { presentation: { ...card.presentation, endpointId: "other" } },
     { presentation: { ...card.presentation, url: "https://invalid.example/fixture" } },
     { expiresAt: "2000-01-01T00:00:00Z" }]) {

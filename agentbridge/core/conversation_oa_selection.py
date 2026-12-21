@@ -58,9 +58,9 @@ def selection(message):
         return Selection("single", ())
     if _DETAIL.fullmatch(text):
         return Selection("detail", ())
-    candidate = re.fullmatch(r"办理候选([0-9a-f]{16})(第.+)", text)
+    candidate = re.fullmatch(r"办理候选([0-9a-f]{16})?(第.+)", text)
     if candidate:
-        text = "办理清单" + candidate[1][:8] + candidate[2]
+        text = ("办理清单" + candidate[1][:8] if candidate[1] else "办理") + candidate[2]
     match = _NUMBERED.fullmatch(text)
     if not match:
         return None
@@ -78,7 +78,7 @@ def selection(message):
         numbers,
         (match["code"] or "").lower(),
         bool(match["recent"]),
-        candidate[1] if candidate and kind != "detail" else "",
+        (candidate[1] or "reply") if candidate and kind != "detail" else "",
     )
 
 

@@ -413,7 +413,7 @@ def view(db, subject, routes, *, service=None, before=None):
             )
         )
         if valid and cid == status["active"]:
-            from . import conversation_context, conversation_documents, conversation_document_output
+            from . import conversation_context, conversation_documents, conversation_document_output, conversation_cards
             visible = []
             window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before))
             if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
@@ -457,7 +457,8 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"oaRows":choices} if idx and choices else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
-                            text=turn[column],
+                            text=(conversation_cards.public_answer(turn[column], task) if idx else
+                                  conversation_cards.public_prompt(turn[column])),
                             instanceId=turn["instance"],
                             hostType=turn["host"],
                             channel=turn["channel"],
@@ -547,7 +548,9 @@ def workspace(store, account, body=None, *, service=None):
 
 
 def _workspace(store,account,body,*,service=None):
-    from . import conversation_media
+    from . import conversation_media, conversation_cards
+    if isinstance(body, dict) and body.get("action") == "openCard":
+        return conversation_cards.open_card(store, service, account, body)
     if isinstance(body,dict) and body.get("action")=="mediaPreview":
         return conversation_media.preview(store,account,body)
     subject = account["user_subject"]

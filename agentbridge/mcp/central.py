@@ -7472,6 +7472,8 @@ def serve_central_mcp(
     login_stop = threading.Event()
     login_worker = threading.Thread(target=workspace_oa_login.observe_until_stopped,
         args=(service, identity_store, login_stop), name="workspace-oa-login", daemon=True)
+    from agentbridge.core.conversation_execution import Worker as SharedInteractionWorker
+    shared_interactions = SharedInteractionWorker(service)
     login_worker.start()
     auth_thread.start()
     if admin_thread is not None:
@@ -7493,6 +7495,7 @@ def serve_central_mcp(
             auth_card_base_url=auth_config.public_base_url,
             workspace_base_url=workspace_config.public_base_url if workspace_config else '',
         )
+        shared_interactions.start()
         uvicorn.run(
             bounded_mcp_app(mcp, identity_store),
             http=BoundedMcpProtocol,
@@ -7507,6 +7510,8 @@ def serve_central_mcp(
             timeout_keep_alive=5,
         )
     finally:
+        if shared_interactions.thread.is_alive():
+            shared_interactions.stop()
         login_stop.set()
         login_worker.join(timeout=10)
         if daily_digests is not None:

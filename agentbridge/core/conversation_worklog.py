@@ -338,7 +338,7 @@ def public_decision(service, subject, task_id):
                 return direct("OA 来源不完整，原任务中的工作日志草稿仅供参考。未提交。", "decline", "worklog_source_incomplete")
             return direct("工作日志草稿已生成，可在原任务中核对。未提交。", "continue", "worklog_preview")
     if plan["state"] == "waiting_user":
-        return direct("工作日志正在等待本人操作，请在原任务中继续核对。", "continue", "worklog_waiting")
+        return direct("工作日志正在等待本人操作。", "continue", "worklog_waiting")
     if plan["state"] == "outcome_unknown" or plan.get("commit_operation_id"):
         return direct("工作日志提交结果尚未核实，请核对原任务，勿重复提交。", "lookup", "task_outcome_unknown")
     return direct("工作日志尚未核实完成，请查看原任务状态。", "decline", "worklog_unverified")

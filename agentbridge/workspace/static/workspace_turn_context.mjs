@@ -238,8 +238,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (state.turnNeedsReview || quote || isTask(row) || focus || detached || drafts.size) {
       const label = document.createElement("span");
       label.textContent = state.turnNeedsReview ? "原文或事项已变化，请重新选择后再发送" :
-        quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) + (task ? " · " + task.code : "") :
-        isTask(row) ? "当前事项 · " + task.title + " · " + task.code :
+        quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) + (task?.card?.progress ? " · " + task.card.progress : "") :
+        isTask(row) ? "当前事项 · " + task.title :
         focus ? "原事项已更新，请重新选择" : detached ? "已退出当前事项" : "会话草稿";
       bar.hidden = false;
       bar.append(label);

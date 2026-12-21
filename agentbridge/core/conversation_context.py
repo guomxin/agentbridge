@@ -87,6 +87,9 @@ def completed(db, row, answer):
     current = dict(row, answer=answer)
     tid = _link(db, row["id"])
     task_focus.complete(db, row, tid)
+    if tid:
+        db.execute("UPDATE conversation_turn_contexts SET resolved_task=COALESCE(resolved_task,?) WHERE turn=?",
+                   (tid, row["id"]))
     version = _version(db, current, tid)
     db.execute(
         "UPDATE conversation_turn_contexts SET completed=?,version=? WHERE turn=?",

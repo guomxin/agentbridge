@@ -213,7 +213,7 @@ def describe(db, service, row, cache=None):
             status in ACTIVE_TASK_STATUSES
             and db.execute(
                 """SELECT 1 FROM conversation_resumptions WHERE task_id=? AND interaction=?
-               AND state IN ('started','uncertain')""",
+               AND state='uncertain'""",
                 (task["task_id"], task["current_interaction_id"]),
             ).fetchone()
         ):
@@ -231,6 +231,12 @@ def describe(db, service, row, cache=None):
             "status": status,
             "title": task["title"],
         }
+        if task["kind"] in ("single", "batch", "fill"):
+            from . import conversation_cards
+            result["card"] = conversation_cards.describe(db, task, status)
+            if status in ACTIVE_TASK_STATUSES and task["current_interaction_id"]:
+                from .conversations import digest
+                result["cardRevision"] = digest(task["task_id"], task["current_interaction_id"])[:16]
     if cache is not None:
         cache[key] = result
     return result
@@ -257,17 +263,17 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
             text, outcome, reason = report["reply"], report["outcome"], report["reason"]
         else:
             text = "OA 任务" + _STATUS[task["status"]] + "。"
-    code = task["code"]
-    text += f"\n任务编号 {code}"
-    if text.startswith("待确认取消"):
-        text += "。"
-    elif task["status"] == "outcome_unknown":
-        text += f"。仅查看进度可发送「查看原任务 {code}」。"
-    elif task.get("canRestore"):
-        text += (f"。原卡已失效。原卡个人修改不会自动带入，恢复后请在工作台核对可恢复内容。"
-                 f"请发送「恢复原任务 {code}」重新核对材料。")
-    elif task["status"] in ACTIVE_TASK_STATUSES:
-        text += f"。在工作台打开原任务，按可信卡提示操作。完成后可发送「继续原任务 {code}」。"
+    card = task.get("card") or {}
+    if task.get("canRestore"):
+        text += " 请重新核对材料，恢复后需重新录入个人修改。"
+    elif card.get("progress") and task["status"] != "outcome_unknown":
+        text += "\n" + card["progress"] + " · " + card["label"]
+        if task["kind"] == "batch" and card["action"] == "open":
+            text += "。请逐项确认，每次只提交当前一项。"
+    elif card.get("action") == "open":
+        text += " 请在安全卡片中" + card["label"] + "。"
+    elif card.get("action") == "submit":
+        text += " 授权尚未执行，请核对后再提交。"
     if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"
     result = direct(text, outcome, reason, purpose="task")
@@ -323,7 +329,6 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
                         "INSERT INTO conversation_task_turns VALUES(?,?)",
                         (row["id"], prior["task_id"]),
                     )
-                    message += "\n任务编号 " + prior["code"]
                 if prior["status"] == "outcome_unknown":
                     return direct(message, "lookup", "task_outcome_unknown", purpose="task")
                 return direct(message, "decline", "worklog_duplicate", purpose="task")

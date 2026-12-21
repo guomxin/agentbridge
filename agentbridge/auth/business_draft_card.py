@@ -310,6 +310,8 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     has_evidence = kind == "approval" or bool(review)
     form_controls = _group_controls(controls, kind=kind, review_kind=ui.get("reviewKind", registered.review_kind))
     batch = state.get("batch") or {}
+    if batch and type(batch.get("totalCount")) is int and batch["totalCount"] > 1:
+        submit_label += "（仅当前项）"
     batch_html = (f'<p class="draft-batch">批次第 {int(batch["ordinal"])} / {int(batch["totalCount"])} 项'
                   ' · 本次确认仅处理当前项，其他项仍需分别核对。</p>'
                   if type(batch.get("ordinal")) is int and type(batch.get("totalCount")) is int

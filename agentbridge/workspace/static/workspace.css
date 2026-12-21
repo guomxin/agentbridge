@@ -1132,6 +1132,21 @@ code {
   overflow-wrap: anywhere;
 }
 
+.shared-task-actions.shared-business-card {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.shared-business-card span {
+  flex-basis: 100%;
+  font-size: 14px;
+  font-weight: 600;
+  color: inherit;
+}
+
 .live-message {
   min-width: min(420px, 82%);
 }

@@ -316,7 +316,9 @@ class FieldSubmissionStore:
                 (submission_id, endpoint_id),
             ).fetchone()
             if existing is not None:
-                return _presentation_from_row(existing)
+                return _presentation_from_row(self._select_presentation(
+                    connection, submission_id, existing["presentation_id"]
+                ))
             presentation_id = secrets.token_urlsafe(32)
             card_url = (
                 f"{_card_base_url(submission['card_url'])}"
@@ -624,7 +626,10 @@ class FieldSubmissionStore:
             """,
             (submission_id, presentation_id),
         ).fetchone()
-        if row is None:
+        from .conversation_task_scope import presentation_allowed
+        if row is None or not presentation_allowed(
+            connection, row["user_subject"], row["endpoint_id"], "business_input", submission_id
+        ):
             raise FieldSubmissionNotFound(
                 "field submission presentation not found"
             )

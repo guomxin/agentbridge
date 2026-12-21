@@ -284,13 +284,19 @@ def _proven_pre_submit_failure(operation, authorization):
 def _expired_without_submission(connection, task, command, selection, authorization, principal, *, batch_item=None):
     if (authorization["state"] != "expired"
             or not authorization["decided_at"]
-            or authorization["decided_endpoint_id"] != task["origin_endpoint_id"]
             or authorization["consumed_at"] is not None
             or authorization["commit_operation_id"] is not None
             or authorization["capability_name"] != selection["commitCapability"]
             or (authorization["plan"].get("target") or {}).get("affair_id") != selection["affairId"]
             or _principal(authorization["plan"].get("session_binding") or {}) != principal):
         return False
+    endpoint = authorization["decided_endpoint_id"]
+    if endpoint != task["origin_endpoint_id"]:
+        # Only a pinned shared decision which was never claimed can use the
+        # cross-surface exception. The fresh preparation still needs a new decision.
+        from .conversation_execution import unclaimed_paired_decision
+        if not unclaimed_paired_decision(connection, task, authorization):
+            return False
     if batch_item is not None:
         if (batch_item["state"] != "expired"
                 or batch_item["error_code"] != "INTERACTION_EXPIRED"
@@ -303,7 +309,7 @@ def _expired_without_submission(connection, task, command, selection, authorizat
             "SELECT 1 FROM business_draft_decisions WHERE authorization_id=? AND user_subject=? "
             "AND task_id=? AND endpoint_id=? AND prepare_operation_id=? AND plan_hash=? "
             "AND NOT EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=business_draft_decisions.task_id)",
-            (authorization["authorization_id"], task["user_subject"], task["task_id"], task["origin_endpoint_id"],
+            (authorization["authorization_id"], task["user_subject"], task["task_id"], endpoint,
              authorization["prepare_operation_id"], authorization["plan_hash"]),
         ).fetchone()
     else:
@@ -321,7 +327,7 @@ def _expired_without_submission(connection, task, command, selection, authorizat
             "AND task_id=? AND endpoint_id=? AND prepare_operation_id=? AND plan_hash=? "
             "AND NOT EXISTS (SELECT 1 FROM task_batches WHERE parent_task_id=business_draft_decisions.task_id) "
             "AND NOT EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=business_draft_decisions.task_id)",
-            (authorization["authorization_id"], task["user_subject"], task["task_id"], task["origin_endpoint_id"],
+            (authorization["authorization_id"], task["user_subject"], task["task_id"], endpoint,
              authorization["prepare_operation_id"], authorization["plan_hash"]),
         ).fetchone()
     if decision is None:

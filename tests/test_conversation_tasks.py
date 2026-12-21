@@ -76,7 +76,7 @@ def test_shared_plan_binding_and_continuation(shared):
     tid, code = task["taskId"], task["code"]
     assert (msg["hostType"], msg["instanceId"]) == ("openclaw", "openclaw-default")
     assert (task["hostType"], task["instanceId"]) == ("openclaw", "openclaw-default")
-    assert code in msg["text"] and tid not in msg["text"]
+    assert code not in msg["text"] and tid not in msg["text"]
     assert "http" not in msg["text"] and task["status"] == "waiting_user"
     assert shared.ask("继续原任务")["task"] == task
     assert shared.ask("查看原任务 " + code)["task"] == task

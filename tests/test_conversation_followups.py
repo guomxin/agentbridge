@@ -217,7 +217,7 @@ def test_ambiguity_keeps_both_drafts_unchanged_and_allows_explicit_selection(sha
     second = shared.ask(FILL.replace("1 小时", "2 小时"))["task"]
     for prompt in ("取消刚才的任务", "修改刚才的日志", "继续原任务", "换成两个小时"):
         turn = shared.ask(prompt)
-        assert first["code"] in turn["text"] and second["code"] in turn["text"]
+        assert first["code"] not in turn["text"] and second["code"] not in turn["text"]
         assert not turn.get("task") and "多个" in turn["text"]
     assert shared.read_calls == 4
     changed = shared.ask("把日志 " + first["code"] + " 改为三小时")

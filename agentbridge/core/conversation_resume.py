@@ -15,7 +15,8 @@ from .task_state_rules import ACTIVE_TASK_STATUSES
 
 
 def _validate(db, service, claim, task, *, allow_expired=False):
-    _active(db, claim)
+    if claim is not None:
+        _active(db, claim)
     _check(db, service, task)
     _require(
         db.execute(
@@ -177,12 +178,21 @@ def resume(
     # does not consume the interaction. After reservation only observation is safe.
     with store_transaction(service.tasks) as db:
         _validate(db, service, claim, task)
+        if interaction["type"] == "execution_authorization":
+            from .conversation_execution import authority
+            from .conversation_tasks import _authorize
+            _authorize(service, subject, authority(db, task), scopes)
         claimed = db.execute(
-            "INSERT OR IGNORE INTO conversation_resumptions VALUES(?,?,'started')",
-            (tid, iid),
+            """INSERT INTO conversation_resumptions VALUES(?,?,'started')
+               ON CONFLICT(task_id,interaction) DO UPDATE SET state='started'
+               WHERE state IN ('queued','blocked')""", (tid, iid),
         ).rowcount
-    if not claimed:
-        return _reply(service, claim, tid)
+    if claimed:
+        _perform(service, tid, iid, args)
+    return _reply(service, claim, tid)
+
+
+def _perform(service, tid, iid, args):
     state = "uncertain"
     try:
         service.resume_interaction(**args)
@@ -195,4 +205,3 @@ def resume(
                 "UPDATE conversation_resumptions SET state=? WHERE task_id=? AND interaction=?",
                 (state, tid, iid),
             )
-    return _reply(service, claim, tid)

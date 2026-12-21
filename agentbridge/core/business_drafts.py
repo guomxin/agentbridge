@@ -750,6 +750,8 @@ class BusinessDraftService:
             (receipt_id, draft["draft_id"], source_submission_id, source["user_subject"], task_id, expected_revision,
              preview_id, request_key, authorization["authorization_id"], record["interaction_id"], operation["operation_id"],
              preview["plan_hash"], preview["semantic_review_hash"], _json(binding), endpoint, now.isoformat()))
+        from .conversation_execution import enqueue
+        enqueue(connection, source["user_subject"], task_id, record["interaction_id"])
         connection.execute("UPDATE business_drafts SET state='finalized',version=version+1,values_json='{}',updated_at=? WHERE draft_id=?",
                            (now.isoformat(), draft["draft_id"]))
         connection.execute("DELETE FROM business_draft_previews WHERE draft_id=?", (draft["draft_id"],))

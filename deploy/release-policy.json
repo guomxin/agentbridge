@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Separate Workspace defaults, conversation management and current-host controls. Reuse the existing owner-scoped directory, templates, membership and delivery preferences without schema or data migration."
+  "reason": "Restore shared business cards, batch progress and post-authorization execution across Workspace and Telegram. Reuse existing task, interaction, resumption and notification records without schema migration or replay of historical approvals."
 }

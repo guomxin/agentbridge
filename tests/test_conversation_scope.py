@@ -63,12 +63,14 @@ def test_scope_without_query(lab, shared_oa):
     assert not lab.oa.writes
 
 
-def confirm_text(answer):
+def confirm_text(lab, answer):
     import re
 
-    match = re.search(r"「(办理候选 [0-9a-f]{16} 第 .+? 项待办)」", answer)
+    prefix = cases.cases.view(lab)["messages"][-1]["oaRows"]["prefix"]
+    assert re.fullmatch("办理候选 [a-f0-9]{16}", prefix) and prefix not in answer
+    match = re.search(r"「办理候选( 第 .+? 项待办)」", answer)
     assert match, answer
-    return match[1]
+    return prefix + match[1]
 
 
 @pytest.mark.parametrize("direction", ["web", "tg"])
@@ -78,12 +80,12 @@ def test_scope_verified_selection(lab, shared_oa, chats, direction):
     cases.displayed(lab)
     first = shared_oa(ALL)[0]
     assert "匹配 3 项" in first
-    old = confirm_text(first)
+    old = confirm_text(lab, first)
     cases.displayed(lab)
     newer = chats(QUERY)
     preview = chats(ALL + "单")
     assert "匹配 3 项" in preview.text
-    command = confirm_text(preview.text)
+    command = confirm_text(lab, preview.text)
     assert "2、3、4" in command
     assert shared_oa(old)[1] is None
     assert shared_oa(command.replace("2、3、4", "1、2"))[1] is None
@@ -146,10 +148,10 @@ def test_saved_range_revision_has_no_prepare(lab, shared_oa, chats):
     seed(lab)
     listing, task = shared_oa(QUERY)
     cases.displayed(lab)
-    code = listing.split("清单 ", 1)[1][:8]
+    code = lab.list_code(dict(taskId=task, reply=listing))
     saved = chats(f"同步清单 {code} 第 2、3、4 项待办")
-    first = confirm_text(saved.text)
-    second = confirm_text(shared_oa(first.replace("办理", "同步").replace("2、3、4", "2、4"))[0])
+    first = confirm_text(lab, saved.text)
+    second = confirm_text(lab, shared_oa(first.replace("办理", "同步").replace("2、3、4", "2、4"))[0])
     assert second != first and "2、4" in second
     cases.displayed(lab)
     assert not chats(first).task
@@ -200,3 +202,13 @@ def test_other_page_selection_during_review_cannot_change_either_card(lab, pair,
     assert changes == [True] and "未覆盖" in answer
     for key in ("revision", "values"):
         assert [app.open(i)["state"][key] for i in (sid, sid_b)] == [state[key] for state in before]
+
+
+def test_reply_to_preview_by_row_numbers_only(lab, shared_oa, chats):
+    seed(lab)
+    chats(QUERY)
+    preview = chats(ALL)
+    assert "办理候选 第 2、3、4 项待办" in preview.text
+    selected = chats("办理候选 第 2、4 项待办", reply=preview.mid)
+    assert selected.task and "原清单第 2 项" in selected.text
+    assert not lab.oa.writes

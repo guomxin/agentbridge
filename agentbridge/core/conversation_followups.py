@@ -105,8 +105,8 @@ _REWRITE = re.compile(
 )
 _TASK_CODE = re.compile(r"(?:(?:原)?任务(?:编号)?|编号)? *([A-Fa-f0-9]{8})$")
 _NAMED_TASK = re.compile(r"(?:原)?任务(?:编号)? *([A-Fa-f0-9]{8}) *(?=的)")
-_SELECT = "请先在本会话选择一项 OA 待办并准备核对卡，或在指令后附上原任务的八位编号。"
-_WRITE_FIRST = "请先为当前事项拟写审批意见，或在改写指令后附上已有草稿的八位任务编号。"
+_SELECT = "请先在本会话选择一项 OA 待办并准备核对卡，或引用已有的办理消息。"
+_WRITE_FIRST = "请先为当前事项拟写审批意见，或先选中已有的审批草稿。"
 
 
 def _approval(text):
@@ -276,8 +276,10 @@ def last_reference(db, row):
 
     ticket = previous_ticket(row)
     previous = db.execute(
-        """SELECT b.kind,b.code,b.task_id,t.prompt,t.input_hash,t.answer,t.state,d.reply_hash
-        FROM conversation_turns t LEFT JOIN conversation_decisions d ON d.turn=t.id
+        """SELECT b.kind,b.code,b.task_id,t.prompt,t.input_hash,t.answer,t.state,d.reply_hash,c.version,
+            (c.resolved_task=l.task_id) AS linked_task
+        FROM conversation_turns t LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+        LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_task_turns l ON l.turn=t.id
         LEFT JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
             AND b.conversation=t.conversation AND b.epoch=t.epoch
@@ -310,7 +312,12 @@ def focus(db, row, ref):
                 return None
             raise Clarify(_SELECT, menu="oa")
         code = previous["code"]
-        if not re.search(r"\n任务编号 " + re.escape(code) + r"(?:。|\n|$)", previous["answer"]):
+        # New replies carry a verified task link, not a code in the public body.
+        # Preserve the extra consistency check for legacy signed replies.
+        if "\n任务编号 " in previous["answer"]:
+            if not re.search(r"\n任务编号 " + re.escape(code) + r"(?:。|\n|$)", previous["answer"]):
+                raise Clarify(_SELECT)
+        elif not previous["version"] or not previous["linked_task"]:
             raise Clarify(_SELECT)
         if ref.action == "改写" and ref.contextual:
             prior = parse(previous["prompt"])
@@ -387,7 +394,7 @@ def choose(db, service, row, action, *, family=None, code=None, day=None, named_
             and not (code or day)
             and ctx["selection"] in ("incomplete", "detached", "unavailable_view")
         ):
-            raise Clarify("请在共享会话中选择原任务，或提供原任务的八位编号。", menu=family or "task")
+            raise Clarify("请在共享会话中选择或引用对应事项。", menu=family or "task")
         query += """ AND EXISTS (SELECT 1 FROM conversation_task_turns x JOIN conversation_turns p ON p.id=x.turn
                       WHERE x.task_id=b.task_id AND p.ticket IN (SELECT value FROM json_each(?))
                       AND p.state='answered' AND p.conversation=b.conversation AND p.epoch=b.epoch)"""
@@ -421,17 +428,13 @@ def choose(db, service, row, action, *, family=None, code=None, day=None, named_
             allowed = {"修改": "canModify", "恢复": "canRestore", "取消": "canCancel"}.get(action)
             if (allowed and not state.get(allowed)
                     or not allowed and action != "查看" and state["status"] == "expired"):
-                raise Clarify("所选核对卡已过期或不符合操作条件。请重新选择或使用原编号核对。", outcome="reselect", reason="card_changed")
+                raise Clarify("所选核对卡已过期或不符合操作条件。请重新选择或引用原事项。", outcome="reselect", reason="card_changed")
         conversation_context.selected_task(db, row, task, action)
         return task
     if not matches:
         raise Clarify(
-            "未找到唯一可用的原任务。请核对本会话中的任务编号。过期卡可发送「恢复原任务」和八位编号。",
+            "未找到唯一可用的原任务。请在本会话中选择或引用对应事项。",
             outcome="reselect", reason="task_unavailable",
         )
-    examples = "、".join(
-        ("日志 " if r["kind"] in ("fill", "preview") else "OA ") + r["code"] for r in matches[:5]
-    )
-    more = "等" if len(matches) > 5 else ""
-    raise Clarify(f"有多个候选任务，尚未操作。请先核对{examples}{more}，发送「{action}原任务」并附八位编号。",
+    raise Clarify("有多个候选任务，尚未操作。请点选或引用要办理的那一项。",
                   menu=family or "task")

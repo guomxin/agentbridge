@@ -442,6 +442,8 @@ def _operate(db, row, action, data, service):
         if row["channel"]=="web":
             from . import conversation_mirrors
             conversation_mirrors.project(db,row["id"])
+        from . import conversation_notifications
+        conversation_notifications.answered(db, row["id"])
     elif action == "stop":
         conv.stop_turns(db, "id=?", (row["id"],))
     else:
