@@ -12,6 +12,17 @@ export function blankView(view, create) {
     conversations:[draft,...view.conversations]};
 }
 
+export function syncHint(view, item, instance) {
+  if (!item || item.id!==view?.activeId || !view.capabilities?.["shared-mirror"]) return "";
+  const members=view.conversations.find(c=>c.id===item.id)?.endpointIds || [];
+  const tg=view.endpoints.find(e=>e.instanceId===instance && e.channel==="telegram" && members.includes(e.id));
+  if (!tg) return "仅网页 · 本宿主无私聊成员";
+  if (item.archived) return "TG 已暂停 · 已归档";
+  if (tg.paused) return "TG 已暂停 · 请在私聊恢复";
+  const mode=item.modes?.[instance]||item.sync;
+  return ({off:"TG 同步关闭",results:"TG 仅同步回复",all:"TG 同步提问和回复"})[mode] || "";
+}
+
 export function createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync}) {
   const rail=$("#thread-directory");
   if (!rail?.querySelector) return;
@@ -32,6 +43,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     rail.hidden=true;
     if (menu.open) menu.close();
     $("#thread-rename").hidden=true;
+    $("#thread-sync-state").hidden=true;
     $("#thread-name").value="";
     $("#thread-targets").replaceChildren();
     list.replaceChildren();
@@ -77,6 +89,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       $("#thread-pages").hidden=!offset&&!result.more;
       current=result.items.find(r=>r.id===view.activeId);
       $("#thread-rename").hidden=!current&&!blank;
+      const hint=syncHint(state.conversation,current,state.hostChoices?.default_instance_id);
+      $("#thread-sync-state").textContent=hint;
+      $("#thread-sync-state").hidden=!hint;
       list.replaceChildren();
       checks.clear();
       batch();
@@ -101,15 +116,16 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       }
       if (!result.items.length) list.textContent=query.value?"未找到可查看的会话":archived?"暂无归档":"还没有会话";
     } catch {
-      if (id===serial) {list.textContent="会话加载失败"; current=null; $("#thread-rename").hidden=true;}
+      if (id===serial) {list.textContent="会话加载失败"; current=null; $("#thread-rename").hidden=true; $("#thread-sync-state").hidden=true;}
     }
   }
   function update() {
     if (!state.conversation?.capabilities?.directory || state.conversationBlocked) {rail.hidden=true; return;}
     const view=state.conversation;
-    const next=JSON.stringify([view.activeId,view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
+    const next=JSON.stringify([view.activeId,state.hostChoices?.default_instance_id,view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
+      $("#thread-sync-state").hidden=true;
       if (state.webPage && view.activeId && !view.create && globalThis.history?.state?.workspaceThread!==view.activeId) {
         const h=globalThis.history, next={...h.state,workspaceThread:view.activeId};
         if (!walking && h.state?.workspaceThread) h.pushState(next,"");
@@ -167,14 +183,15 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const members=session.conversations.find(c=>c.id===item.id)?.endpointIds||[];
     const destinations=session.endpoints.filter(e=>members.includes(e.id)&&e.channel==="telegram");
     $("#thread-sync").hidden=!session.capabilities?.["shared-mirror"] || !destinations.length || item.id==="draft";
-    $("#thread-targets").textContent="只发给本轮宿主对应的已配对私聊（"+destinations.map(e=>e.label).join("、")+"）。不补发历史。";
+    $("#thread-targets").textContent="只发给本轮宿主对应的已配对私聊，不补发历史。";
+    if (destinations.some(e=>e.paused)) $("#thread-targets").textContent+="已暂停的私聊须用 /threads 选择会话才能恢复。";
     for (const e of destinations) {
       const label=document.createElement("label"), mode=$("#thread-mode").cloneNode(true);
       mode.removeAttribute("id");
       mode.hidden=false;
       mode.dataset.instance=e.instanceId;
       mode.value=item.modes?.[e.instanceId]||item.sync||"off";
-      label.append(e.label,mode);
+      label.append(e.label+(e.paused?"（已暂停）":""),mode);
       $("#thread-targets").append(label);
     }
     menu.showModal();
@@ -233,6 +250,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       } catch {$("#conversation-status").textContent="未保存，请检查网页与 Telegram 成员。";}
     };
     $("#thread-new").onclick=()=>navigate();
+    $("#thread-sync-state").onclick=()=>{if (current?.id===state.conversation.activeId) edit(current);};
     $("#thread-rename").onclick=()=>edit(current||state.conversation.conversations[0]);
     $("#thread-archive").onclick=()=>{archived=!archived;offset=0;void read();};
     $("#thread-prev").onclick=()=>{offset=Math.max(0,offset-20);void read();};

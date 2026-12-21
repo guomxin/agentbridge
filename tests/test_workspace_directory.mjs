@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {blankView,draftKey} from "../agentbridge/workspace/static/workspace_directory.mjs";
+import {blankView,draftKey,syncHint} from "../agentbridge/workspace/static/workspace_directory.mjs";
 import {conversationSelection} from "../agentbridge/workspace/static/workspace_conversations.mjs";
 import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
 import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
@@ -28,4 +28,15 @@ test("negotiated page selection is confined to the conversation endpoint and its
   assert.deepEqual(calls.slice(0,3),[{action:"read",webPage:"page"},{action:"history",webPage:"page"},null]);
   assert.deepEqual(calls[3].conversation,{id:"a",webPage:"page"});
   scope.dispose();
+});
+
+test("the current host reports only its own paired destination, with pause taking precedence",()=>{
+  const tg={channel:"telegram",id:"p",instanceId:"pi"};
+  const view={capabilities:{"shared-mirror":1},activeId:"a",endpoints:[tg],conversations:[{id:"a",endpointIds:["p"]}]};
+  const item={id:"a",sync:"all",modes:{pi:"results"}};
+  assert.equal(syncHint(view,item,"pi"),"TG 仅同步回复");
+  assert.match(syncHint(view,item,"nanobot"),/无私聊/);
+  tg.paused=true;
+  assert.match(syncHint(view,item,"pi"),/已暂停/);
+  assert.equal(syncHint({...view,activeId:"b"},item,"pi"),"");
 });

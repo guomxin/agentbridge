@@ -181,7 +181,7 @@
           <h2 id="conversation-heading">共享会话</h2>
           <button type="button" class="icon-command" id="conversation-dismiss" aria-label="关闭会话管理" autofocus>×</button>
         </header>
-        <p>OpenClaw、Pi 和 NanoBot 可共享会话并续办 OA 和工作日志。请在工作台打开原任务，核对可信卡并授权。点会话旁的「⋯」单独设置同步。网页切换或退出不影响 Telegram。在私聊中发 <code>/threads</code> 查看会话，发 <code>/private</code> 退出共享。</p>
+        <p>OpenClaw、Pi 和 NanoBot 可共享会话并续办 OA 和工作日志。请在工作台打开原任务，核对可信卡并授权。已有会话保留原设置，不补发历史。点会话旁的「⋯」单独设置同步。网页切换或退出不影响 Telegram。在私聊中发 <code>/threads</code> 查看会话，发 <code>/private</code> 退出共享。</p>
         <form id="conversation-create">
           <label>直接创建时填写会话名称
             <input id="conversation-title" type="text" maxlength="48" placeholder="会话名称，最多 48 字" required>
@@ -209,6 +209,7 @@
             <button id="refresh-chat" class="secondary" type="button" title="刷新对话">刷新</button>
           </header>
           <div class="conversation-bar">
+            <button id="thread-sync-state" class="secondary" type="button" hidden>同步设置</button>
             <button id="thread-rename" class="secondary" type="button" hidden>改名</button>
             <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>会话设置</button>
             <button type="button" class="secondary" id="memory-open" aria-haspopup="dialog" aria-controls="memory-panel" hidden>记忆与偏好</button>

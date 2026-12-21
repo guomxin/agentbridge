@@ -108,6 +108,19 @@ class CentralStorageTests(unittest.TestCase):
                     ['table', 'conversation_hosts'],
                     ['table', 'conversation_intakes'],
                     ['table', 'conversation_members'],
+                    ['table', 'conversation_directory'],
+                    ['table', 'conversation_births'],
+                    ['table', 'conversation_pages'],
+                    ['table', 'conversation_bound_turns'],
+                    ['table', 'conversation_templates'],
+                    ['table', 'conversation_candidates'],
+                    ['table', 'conversation_mirrors'],
+                    ['table', 'conversation_mirror_settings'],
+                    ['table', 'conversation_mirror_tasks'],
+                    ['index', 'conversation_activity'],
+                    ['index', 'conversation_mirror_endpoint'],
+                    ['trigger', 'conversation_new'],
+                    ['trigger', 'conversation_removed'],
                     ['table', 'conversation_pending'],
                     ['table', 'conversation_preferences'],
                     ['table', 'conversation_provenance'],
@@ -197,6 +210,10 @@ class CentralStorageTests(unittest.TestCase):
                 self.assertEqual([[r[0], r[1]] for r in schema],
                                  sorted(baseline['schemaObjects'] + additions))
                 index_sql = {row[1]: ' '.join(row[3].split()) for row in schema if row[0] == 'index'}
+                self.assertEqual(index_sql['conversation_activity'],
+                                 'CREATE INDEX conversation_activity ON conversation_turns(conversation,epoch,created DESC)')
+                self.assertEqual(index_sql['conversation_mirror_endpoint'],
+                                 'CREATE INDEX conversation_mirror_endpoint ON conversation_mirrors(destination,paused)')
                 self.assertEqual(index_sql['idx_taihua_log_reminders_due'],
                                  'CREATE INDEX idx_taihua_log_reminders_due ON taihua_log_reminders(next_run_at, user_subject) WHERE next_run_at IS NOT NULL')
                 self.assertEqual(index_sql['agent_tasks_subject_created'],

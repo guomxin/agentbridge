@@ -486,7 +486,8 @@ def view(db, subject, routes, *, service=None, before=None):
         messages=messages,
         endpoints=[
             dict(
-                activeId=cursor(db, subject, e["id"] if e["channel"] == "telegram" else "web")["active"],
+                activeId=(pointer := cursor(db, subject, e["id"] if e["channel"] == "telegram" else "web"))["active"],
+                **({"paused": True} if e["channel"] == "telegram" and pointer["revision"] and not pointer["active"] else {}),
                 **{k: e[k] for k in ("id", "instanceId", "hostType", "channel", "label")},
             )
             for e in routes.values()
