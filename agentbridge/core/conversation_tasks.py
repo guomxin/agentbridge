@@ -81,7 +81,7 @@ def _require(ok):
 
 def _binding(service, db, subject, tid, kind):
     binding = service.skills.for_task(subject, tid, connection=db)
-    if kind == "query":
+    if kind in ("query","login"):
         _require(binding is None)
         return None
     _require(binding and binding["profile"] == kind)
@@ -181,6 +181,10 @@ def _check(db, service, task):
     binding = _binding(service, db, subject, tid, task["kind"])
     _require((binding and binding["binding_id"]) == task["binding"])
     _require((binding and binding["snapshot"]["content_hash"]) == task["content_hash"])
+    if task["kind"] == "login":
+        from .conversation_login import SYSTEMS
+        _require(task["request_hash"] in SYSTEMS)
+        service.user_grants.require_tool(subject, task["request_hash"] + "_session_login")
     if task["kind"] in ("query", "single", "batch"):
         _require(conversation_pending.permitted(service, db, subject, tid))
     return binding
@@ -231,7 +235,7 @@ def describe(db, service, row, cache=None):
             "status": status,
             "title": task["title"],
         }
-        if task["kind"] in ("single", "batch", "fill"):
+        if task["kind"] in ("single", "batch", "fill", "login"):
             from . import conversation_cards
             result["card"] = conversation_cards.describe(db, task, status)
             if status in ACTIVE_TASK_STATUSES and task["current_interaction_id"]:
@@ -548,7 +552,7 @@ def route(
                 return direct("共享任务操作已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
             if kind and not pending.selection(question).code:
                 with service.tasks._connect() as db:
-                    focus.guard(db, claim.row)
+                    focus.guard(db, claim.row, numbered=bool(pending.selection(question).numbers))
         if ctx.get("selected") and (not kind or kind == "query"):
             return direct("新建业务与本次引用不能合并，请先取消引用或退出事项。", "clarify", "task_reference_conflict", purpose="task")
         expected = "oa-pending" if kind else "oa-work-log"
@@ -572,6 +576,12 @@ def route(
                 if sid
                 else None
             )
+            if kind in ("query","single","batch","detail"):
+                with service.tasks._connect() as db:
+                    session = pending.actions._oa_session(db,subject)
+                if session and session["state"] in ("expired","awaiting_login"):
+                    from . import conversation_login
+                    return conversation_login.begin(service,host,claim,"oa",read=kind=="query")
             result = pending.start(
                 service,
                 subject,
@@ -591,6 +601,9 @@ def route(
         pending.PendingError,
         worklog.WorkLogRequestError,
     ) as exc:
+        if getattr(exc,"reason",None) == "oa_login" and pending.intent(question):
+            from . import conversation_login
+            return conversation_login.begin(service,host,claim,"oa",read=pending.intent(question)=="query")
         if (
             getattr(exc, "menu", None) and claim.row["channel"] == "telegram"
             and not claim.row.get("context", {}).get("selected")

@@ -14,6 +14,8 @@ TERMINAL = {
     "task.failed",
     "task.canceled",
     "task.operation.outcome_unknown",
+    "task.operation.succeeded",
+    "task.operation.failed",
     "task.interaction.expired",
 }
 
@@ -30,7 +32,7 @@ def _destination(db, tid):
         JOIN conversations c ON c.id=b.conversation AND c.subject=b.subject AND c.epoch=b.epoch
         JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
         JOIN conversation_turns t ON t.id=l.turn AND t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
-        WHERE l.task_id=? AND b.kind IN ('single','batch','fill')
+        WHERE l.task_id=? AND b.kind IN ('single','batch','fill','login')
         ORDER BY t.ticket LIMIT 1""",
         (tid,),
     ).fetchone()
@@ -154,6 +156,17 @@ def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
     origin, consumer = pair
     if (turn and origin["id"] != turn) or (kind != WAITING and origin["channel"] == "web"):
         return  # The web mirror already tracks terminal changes.
+    if kind in ("task.operation.succeeded", "task.operation.failed"):
+        # Preparation and individual batch operations are not final outcomes.
+        task = db.execute("""SELECT b.kind,a.status FROM conversation_business_tasks b
+            JOIN agent_tasks a USING(task_id) WHERE b.task_id=?""", (tid,)).fetchone()
+        if not task or task["kind"] != "single" or task["status"] != kind.rsplit(".", 1)[-1]:
+            return
+    if kind in TERMINAL and db.execute("""SELECT 1 FROM telegram_notification_deliveries d
+        JOIN task_events e USING(event_id) WHERE d.task_id=? AND d.kind='public_status'
+        AND e.event_type IN ('task.completed','task.failed','task.operation.succeeded','task.operation.failed')
+        AND d.state NOT IN ('revoked','failed')""", (tid,)).fetchone():
+        return
     subject, eid = origin["subject"], consumer["endpoint_id"]
     event = dict(taskId=tid, eventId=event_id, eventType=kind, payload=payload)
     if consumer["host"] == "nanobot":

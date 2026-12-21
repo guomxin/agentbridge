@@ -102,7 +102,8 @@ def reconcile(service, identities):
             JOIN auth_challenges c ON c.challenge_id=json_extract(i.resume_json,'$.challengeId')
                 AND c.user_subject=i.user_subject AND c.session_id=i.session_id AND c.system_id=i.system_id
             WHERE t.status IN ('waiting_user','active','running') AND i.user_subject=t.user_subject
-                AND i.system_id='oa' AND i.interaction_type='credential'
+                AND (i.system_id='oa' OR json_type(i.resume_json,'$.workspaceLogin.sharedTurn')='text')
+                AND i.interaction_type='credential'
                 AND json_type(i.resume_json,'$.workspaceLogin')='object'
                 AND (c.state NOT IN ('pending','processing') OR julianday(c.expires_at)<=julianday('now'))
             ORDER BY c.updated_at, t.task_id""").fetchall()
@@ -114,6 +115,13 @@ def reconcile(service, identities):
                     continue
                 record = service.interactions.get(interaction_id, user_subject=subject)
                 pin = record["resume_spec"].get("workspaceLogin")
+                if pin.get("sharedTurn"):
+                    from . import conversation_login
+                    try:
+                        conversation_login.resume(service, subject, task_id, record, pin)
+                    except ValueError as exc:
+                        raise PermissionError("Original shared query no longer valid") from exc
+                    continue
                 if not pin["operationId"]:
                     continue  # get_interaction already observed the login-only task.
                 identity = identities.resolve_client(pin["tokenId"], required_scopes={"oa:read"})

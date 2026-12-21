@@ -19,11 +19,12 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const ticket = m => m?.seq / 2;
   const scopeKey = () => focus?.task?.taskId || (detached ? "detached" : "conversation");
   const isTask = m => m?.task && ["single", "batch", "fill", "preview"].includes(m.task.kind);
+  const canContinue = m => isTask(m) && ["active","running","waiting_user"].includes(m.task.status);
   function current() {
     const rows = latest()?.messages || [];
     if (focus) return rows.findLast(m => m.role === "assistant" && m.task?.taskId === focus.task.taskId);
     const tail = rows.at(-1);
-    return !detached && tail?.role === "assistant" && isTask(tail) ? tail : null;
+    return !detached && tail?.role === "assistant" && canContinue(tail) ? tail : null;
   }
   function snapshot() {
     const context = latest()?.context;
@@ -208,7 +209,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (state.activeStreams.size || state.conversationBlocked || state.hostChanging) return;
     const ownerTask = focus?.task?.taskId || pinned?.taskId;
     if (ownerTask && message.task?.taskId !== ownerTask) {
-      return toast("这条消息与当前事项不同，请先退出当前事项或切回对应任务。", true);
+      return toast("这条消息与当前事项不同，请先取消关联或切回对应任务。", true);
     }
     quote = message;
     pin(source ? {...snapshot(),quotation:source} : snapshot(), Boolean(source));
@@ -221,6 +222,10 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const conversation = latest();
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     adopt(conversation);
+    if (focus && current() && !canContinue(current()) && !input.value && !quote && !skip.checked) {
+      focus = pinned = switching = null;
+      intent(null, true);
+    }
     if (switching && !pinned && !input.value && !state.activeStreams.size) {
       const target = conversation.messages.find(m => m.contextUsage?.taskSwitch === switching);
       if (isTask(target)) return change(target);
@@ -235,12 +240,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const selected = pinned ? conversation.messages.find(m => m.seq === active * 2) : current();
     const row = quote || selected;
     const task = row?.task;
-    if (state.turnNeedsReview || quote || isTask(row) || focus || detached || drafts.size) {
+    const moved = pinned?.taskId && canContinue(row) && pinned.taskId !== current()?.task?.taskId;
+    if (state.turnNeedsReview || quote || focus || moved || drafts.size) {
       const label = document.createElement("span");
       label.textContent = state.turnNeedsReview ? "原文或事项已变化，请重新选择后再发送" :
         quote ? "引用 · " + (task?.title || quote.text).slice(0, 48) + (task?.card?.progress ? " · " + task.card.progress : "") :
-        isTask(row) ? "当前事项 · " + task.title :
-        focus ? "原事项已更新，请重新选择" : detached ? "已退出当前事项" : "会话草稿";
+        canContinue(row) && (focus || pinned?.taskId) ? "正在回复 · " + task.title :
+        focus ? "原事项已更新，请重新选择" : detached ? "草稿已暂存，切回对应单据可继续编辑" : "会话草稿";
       bar.hidden = false;
       bar.append(label);
       if (quote) bar.append(button("取消引用", () => {
@@ -252,8 +258,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         }
         render();
       }));
-      else if (isTask(row) || focus) bar.append(button("退出事项", () => change(null, true)));
-      if (detached || focus) bar.append(button("返回会话", () => change(null)));
+      else if ((pinned?.taskId && canContinue(row)) || focus) bar.append(button("取消关联", () => change(null, true)));
+      if (focus && drafts.has("conversation")) bar.append(button("返回会话", () => change(null)));
       if (state.turnNeedsReview && !quote && !focus) {
         bar.append(button("不关联事项", () => { detached = true; intent(null); pin(); render(); }));
       }
@@ -349,7 +355,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const group = document.createElement("div");
     group.className = "shared-message-context";
     group.append(button("引用这条", () => reply(message)));
-    if (isTask(message)) group.append(button("切回此事项", () => change(message)));
+    if (canContinue(message)) group.append(button("切回此事项", () => change(message)));
     if (message.document) group.append(versionMenu(message));
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));

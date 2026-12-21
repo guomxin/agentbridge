@@ -179,7 +179,7 @@ def task_for_selection(db, row, *, accept_handoff=False):
     if not ctx:
         return None
     options = ctx.get("options", {})
-    if accept_handoff and not ctx["selected"] and options.get("awaitingPick"):
+    if accept_handoff and not ctx["selected"] and options.get("awaitingPick") and row["channel"] != "web":
         raise Clarify("请先在发出候选的私聊里选择一项，再另发指令。本次未操作，请重新获取候选。", outcome="reselect", reason="task_menu")
     number = ctx["selected"] or (options.get("priorPick") if accept_handoff else None)
     if not number:

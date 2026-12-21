@@ -256,7 +256,7 @@ def _command(db, subject, routes, eid, text, message_id):
     return "已切换至文字会话「" + target["title"] + "」。"
 
 
-def _receive(db, subject, routes, route, data):
+def _receive(db, subject, routes, route, data, service=None):
     eid = route["id"]
     key = data["requestKey"]
     status = conv.cursor(db, subject, eid)
@@ -285,6 +285,7 @@ def _receive(db, subject, routes, route, data):
     # provide an additional, trusted message sequence.
     previous = status["source_message"]
     from . import conversation_mirrors
+    from . import conversation_inbox as inbox
     conflict=conversation_mirrors.reply_conflict(db,route,data["replyTo"],status["active"]) if "replyTo" in data else None
     if (
         type(stamp) is not int
@@ -297,6 +298,9 @@ def _receive(db, subject, routes, route, data):
         result = STOP
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
+    elif (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
+        _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data)
+        result = dict(mode="shared")
     elif conflict:
         result = dict(mode="stop",reason=conflict)
     elif not status["active"]:
@@ -337,6 +341,9 @@ def _open(db, row, data, run, service):
         or row["run"] not in (None, run)
     ):
         return STOP
+    if service and row["channel"] == "telegram" and row["state"] == "queued" and not row["run"]:
+        from . import conversation_inbox
+        row = conversation_inbox.numbered(db, service, row, prompt)
     if db.execute(
         """SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=? AND ticket<?
         AND state IN ('queued','running') AND deadline>?""",
@@ -500,7 +507,7 @@ def host_call(store, subject, token, host, action, data, *, service=None):
             return STOP
         eid = route["id"]
         if tg and action == "receive":
-            return _receive(db, subject, routes, route, data)
+            return _receive(db, subject, routes, route, data, service)
         row = db.execute(
             """SELECT * FROM conversation_turns WHERE subject=? AND endpoint=? AND instance=?
                           AND request_key=?""",

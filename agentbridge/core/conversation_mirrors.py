@@ -209,7 +209,13 @@ def current(service, db, row):
         not source
         or source["destination"] != row["endpoint_id"]
         or source["subject"] != row["subject"]
-        or source["endpoint"] != row["source"]
+        or (source["endpoint"] != row["source"] and not (
+            source["channel"]=="telegram" and source["endpoint"]==row["endpoint_id"]
+            and source["request_key"].startswith("shared-login-read:")
+            and conv.cursor(db,source["subject"],source["endpoint"])["active"]==source["conversation"]
+            and db.execute("""SELECT 1 FROM telegram_notification_consumers WHERE subject=?
+                AND endpoint_id=? AND source=? AND token_id=?""",
+                (row["subject"],row["endpoint_id"],row["source"],row["token_id"])).fetchone()))
         or source["instance"] != row["instance"]
         or source["host"] != row["host"]
         or row["request_id"] != source["id"]
@@ -353,6 +359,11 @@ def changes(db, subject, endpoint):
         ).rowcount:
             continue
         source = _source(db, item["turn"])
+        # The private card already signals each new decision. Mirror the final
+        # result once, without flooding the chat with internal transitions.
+        from .task_state_rules import ACTIVE_TASK_STATUSES
+        if item["latest"] in ACTIVE_TASK_STATUSES:
+            continue
         value = source and _content(db, source, "update")
         if value:
             text._record(db, {"question_id": item["turn"]}, revision, "update", item["turn"], value)

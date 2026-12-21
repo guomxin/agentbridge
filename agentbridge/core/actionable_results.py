@@ -94,6 +94,10 @@ def _source(connection, subject, source_task_id, operation_id, *, fresh=True):
     ).fetchone()
     if row is None or row["capability_name"] != "oa.workflow.pending.list" or row["status"] != "succeeded":
         _fail("ACTION_SOURCE_NOT_FOUND", "办理目标必须来自当前用户已完成的待办查询。")
+    return _validated_list(row, fresh=fresh)
+
+
+def _validated_list(row, *, fresh):
     operation = _operation_from_row(row)
     finished = _date(operation.get("finished_at"))
     if fresh and (finished > _now() + timedelta(seconds=60) or _now() >= finished + timedelta(seconds=SOURCE_TTL_SECONDS)):
@@ -111,6 +115,26 @@ def _source(connection, subject, source_task_id, operation_id, *, fresh=True):
     if len(ids) != len(set(ids)):
         _fail("ACTION_SOURCE_INVALID", "待办来源存在重复标识，请重新查询。")
     return operation, pending
+
+
+def _checked_refresh(connection, subject, original, pending, proof, ids):
+    """A server-issued second read may revalidate only the exact frozen rows."""
+    row = connection.execute(
+        """SELECT * FROM operations WHERE user_subject=? AND operation_id=? AND status='succeeded'
+           AND capability_name='oa.workflow.pending.list' AND idempotency_key=?""",
+        (subject, proof["operation"], "conversation-recheck:" + proof["turn"]),
+    ).fetchone()
+    if not row or proof["source"] != original:
+        _fail("ACTION_SOURCE_CHANGED", "无法核对原清单。")
+    op, current = _validated_list(row, fresh=True)
+    if op["input_summary"] != {} or _hash(current) != proof["digest"]:
+        _fail("ACTION_SOURCE_CHANGED", "本次查询范围已变化。")
+    # Position and read flags are not business identifiers.
+    def index(items):
+        return {r["affair_id"]: {k:v for k,v in r.items() if k != "read"} for r in items}
+    before, after = index(pending["items"]), index(current["items"])
+    if not ids or any(i not in before or before[i] != after.get(i) for i in ids):
+        _fail("ACTION_REFRESH_CHANGED", "所选待办已变化或不再待办，请刷新后核对。")
 
 
 def _require_grants(service, subject, items):
@@ -885,7 +909,7 @@ def queue_endpoint_preparation(service, subject, endpoint_id, source_task_id, bo
         return result
 
 
-def _queue_preparation(service, subject, source_task_id, body, workspace, connection):
+def _queue_preparation(service, subject, source_task_id, body, workspace, connection, *, refresh=None):
     host_type = workspace.get("agent_host", "openclaw")
     request_identity = {"sourceTaskId": source_task_id, "operationId": body["operationId"], "targetKeys": body["targetKeys"]}
     scope = workspace.get("_request_scope") or workspace["account_id"]
@@ -925,11 +949,13 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
     ).fetchone()[0]
     if pending_count >= 32:
         _fail("ACTION_PREPARATION_BUSY", "当前会话已有32个待准备请求，请稍候恢复本次准备。")
-    operation, pending = _source(connection, subject, source_task_id, body["operationId"])
+    operation, pending = _source(connection, subject, source_task_id, body["operationId"], fresh=not refresh)
     by_key = {_target_key(body["operationId"], row): row["affair_id"] for row in pending["items"]}
     if any(key not in by_key for key in body["targetKeys"]):
         _fail("ACTION_TARGET_UNAVAILABLE", "所选事项不属于这次待办查询，请重新选择。")
     affair_ids = [by_key[key] for key in body["targetKeys"]]
+    if refresh:
+        _checked_refresh(connection, subject, body["operationId"], pending, refresh, affair_ids)
     from agentbridge.core.oa_batch_remaining import source_scope
     scoped = source_scope(service, connection, subject, source_task_id, pending, operation_id=body["operationId"])
     if scoped is not None and set(affair_ids) - {row["affair_id"] for row in scoped[0]}:
@@ -971,6 +997,8 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
         "capabilityVersion": service.registry.get(capability).version, "arguments": arguments,
         "skillBindingId": binding_id, "skillHash": item["content_hash"], "loadedResources": bundle["loaded_resources"],
         "instructionsHash": _hash(bundle["content"]), "requestedAt": _now().isoformat(), "state": "pending", "oaIdentity": identity}
+    if refresh:
+        command["verifiedRefresh"] = refresh
     if workspace.get("_telegram"):
         command.update(originKind="telegram", endpointBindingHash=workspace["_binding_hash"])
         if workspace.get("_workspace_result_delivery_id"):
@@ -1076,7 +1104,10 @@ def execute_preparation(service, subject, task_id, command_key, *, runtime_conte
                     session = _oa_session(connection, subject)
                     if command.get("oaIdentity") and command["oaIdentity"] != _oa_identity(session):
                         _fail("ACTION_IDENTITY_CHANGED", "OA 登录身份或会话已变化，请重新查询后核对原办理。")
-                    _, pending = _source(connection, subject, command["sourceTaskId"], command["operationIdSource"])
+                    refresh = command.get("verifiedRefresh")
+                    _, pending = _source(connection, subject, command["sourceTaskId"], command["operationIdSource"], fresh=not refresh)
+                    if refresh:
+                        _checked_refresh(connection, subject, command["operationIdSource"], pending, refresh, command["affairIds"])
                     from agentbridge.core.oa_batch_remaining import source_scope
                     scoped = source_scope(service, connection, subject, command["sourceTaskId"], pending,
                         operation_id=command["operationIdSource"])

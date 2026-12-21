@@ -253,7 +253,7 @@ def telegram_active(store, subject, eid):
         return bool(cursor(db, subject, eid)["active"])
 
 
-def point(db, subject, surface, target, source_message=None):
+def point(db, subject, surface, target, source_message=None, *, preserve=""):
     from .conversation_pages import surface as resolve
     surface = resolve(surface)
     db.execute(
@@ -266,8 +266,8 @@ def point(db, subject, surface, target, source_message=None):
     stop_turns(db,
         """subject=?
         AND NOT EXISTS(SELECT 1 FROM conversation_bound_turns b WHERE b.turn=conversation_turns.id)
-        AND state IN ('queued','running') AND (CASE WHEN channel='web' THEN 'web' ELSE endpoint END)=?""",
-        (subject, surface),
+        AND state IN ('queued','running') AND (CASE WHEN channel='web' THEN 'web' ELSE endpoint END)=? AND id!=?""",
+        (subject, surface, preserve),
     )
 
 

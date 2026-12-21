@@ -673,6 +673,22 @@ test("cancel asks Central for a challenge only on the current card, restore is s
   await f.ui.refresh();
   assert.deepEqual(buttons().map(n => n.textContent), ["打开原任务"]);
 });
+test("ordinary conversation never shows the task bar, including after completion", async () => {
+  for (const status of ["succeeded","failed","expired","canceled","waiting_user"]) {
+    const data=signedTasks();
+    data.messages.at(-1).task.status=status;
+    const f=await fixture(data);
+    f.ui.render();
+    assert.equal(f.$("#composer-context").hidden,true);
+    if (status!=="waiting_user") {
+      typeDraft(f,"请看新清单");
+      taskButton(f,"引用这条",0).events.click();
+      assert.equal(f.warnings.length,0);
+      assert.equal(f.ui.turn.selection().reply,1);
+    }
+  }
+});
+
 test("a tab freezes its signed view on input, keeps drafts separate per task and acknowledges rendering", async () => {
   const make = (seq,code) => ({...active.messages[1], seq,
     task:{taskId:code, title:"事项 "+code, status:"waiting_user", kind:"single", code}});
@@ -1029,7 +1045,7 @@ test("when an implicit context cannot be rebound, preserve the text but never ch
   taskButton(f,"切回此事项",1).events.click();
   assert.equal(f.input.value,"对 B 的要求");
   assert.deepEqual(f.ui.turn.selection(),{...f.data.context,focus:2});
-  const exit=descendants(f.$("#composer-context")).find(el=>el.textContent==="退出事项");
+  const exit=descendants(f.$("#composer-context")).find(el=>el.textContent==="取消关联");
   exit.events.click();
   typeDraft(f,"独立问题");
   f.data=signedTasks(9);

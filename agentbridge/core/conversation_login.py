@@ -1,0 +1,304 @@
+"""Private credential cards in a shared conversation. Only OA list reads may resume."""
+
+import re
+import secrets
+import time
+from uuid import uuid4
+
+from . import actionable_results as actions
+from . import conversation_pending as pending
+from . import conversation_tasks as tasks
+from . import conversations as conv
+from .conversation_controls import enabled
+from .conversation_quality import direct
+from .store_transactions import store_transaction
+
+SYSTEMS = {"oa": "OA", "taihua": "泰华", "yuque": "语雀", "smartlight": "照明"}
+
+
+def intent(message):
+    text = re.sub(r"[ \t]", "", message.strip().lower()).rstrip("。！!")
+    for system, label in SYSTEMS.items():
+        name = rf"(?:{system}|{label.lower()})(?:系统)?"
+        if re.fullmatch(
+            rf"(?:请)?(?:帮我|为我|我要)?(?:重新|再次)?(?:登[录陆](?:一下)?{name}|{name}(?:重新)?登[录陆])",
+            text,
+        ):
+            return system
+
+
+def _check(service, db, row, system, read):
+    if system not in SYSTEMS or not enabled("task-actions") or not enabled("presentation-use"):
+        raise PermissionError
+    service.user_grants.require_tool(row["subject"], system + "_session_login")
+    routes = conv.endpoints(db, row["subject"])
+    if (
+        not conv.available(db, row["conversation"], routes)
+        or row["endpoint"] not in conv.members(db, row["conversation"])
+        or conv.require(db, row["subject"], row["conversation"], routes, row["endpoint"])["epoch"]
+        != row["epoch"]
+    ):
+        raise PermissionError
+    scopes = {system + ":read"}
+    if read:
+        if system != "oa":
+            raise PermissionError
+        service.user_grants.require_capability(row["subject"], pending.CAPABILITY)
+        scopes.update(tasks._pending_scopes(service))
+    credential = routes[row["endpoint"]]["credential"]
+    tasks._authorize(service, row["subject"], credential, scopes)
+    return credential
+
+
+def begin(service, host, claim, system, *, read=False, existing=None):
+    from .conversation_skills import _authorized
+
+    row = claim.row
+    subject = row["subject"]
+    label = SYSTEMS[system]
+    unavailable = direct(
+        f"暂时无法确认本人的{label}登录状态，请稍后重试。请勿在对话中输入密码或验证码。",
+        "decline",
+        "oa_login",
+        purpose="task",
+    )
+    tid = existing
+    try:
+        registration = service.require_host_registration(
+            user_subject=subject,
+            agent_host=host["agentHost"],
+            host_instance_id=host["hostInstanceId"],
+            host_version=host["hostVersion"],
+            minimum_level="L3",
+        )
+        with store_transaction(service.tasks) as db:
+            tasks._active(db, claim)
+            credential = _check(service, db, row, system, read)
+            if not _authorized(service, subject, credential, host):
+                raise PermissionError
+            workspace = pending._workspace(db, subject, registration, row)
+            if not existing:
+                tid, _, _ = pending._queue(service, db, subject, workspace, claim, "query", None)
+                tasks._attach(db, service, host, claim, tid, "login", request_hash=system)
+            else:
+                # Never make an old list readable on an expired authority.
+                if not db.execute(
+                    """DELETE FROM conversation_pending WHERE task=? AND subject=?
+                        AND turn=? AND profile='query' AND operation IS NULL""",
+                    (tid, subject, row["id"]),
+                ).rowcount:
+                    raise PermissionError
+                db.execute(
+                    "UPDATE conversation_business_tasks SET kind='login',request_hash=? WHERE task_id=?",
+                    (system, tid),
+                )
+            db.execute(
+                "UPDATE agent_tasks SET title=? WHERE task_id=? AND user_subject=?",
+                ("登录后查询 OA 待办" if read else "登录 " + label, tid, subject),
+            )
+        pin = dict(
+            sharedTurn=row["id"],
+            tokenId=credential,
+            operationId=None,
+            pendingRead=read,
+            grantRevision=service.user_grants.get(subject)["revision"],
+        )
+        response = service.start_login(
+            user_subject=subject,
+            expected_principal_ref=None,
+            system_id=system,
+            task_id=tid,
+            card_base_url=service.trusted_card_base_url,
+            continue_after_login=read,
+            workspace_login=pin,
+        )
+        if response.get("interaction"):
+            msg = f"请在本人安全卡片中登录{label}。" + ("验证后会自动查询待办。" if read else "")
+            return direct(msg, "continue", "oa_login", purpose="task")
+        if response.get("status") == "succeeded":
+            if read:
+                with store_transaction(service.tasks) as db:
+                    authority = pending._authority(service, db, subject)
+                    code = secrets.token_hex(4)
+                    db.execute("UPDATE conversation_business_tasks SET kind='query' WHERE task_id=?", (tid,))
+                    db.execute(
+                        """INSERT INTO conversation_pending(task,turn,subject,conversation,epoch,authority,profile,code)
+                        VALUES(?,?,?,?,?,?,'query',?)""",
+                        (tid, row["id"], subject, row["conversation"], row["epoch"], authority, code),
+                    )
+                return pending._read(
+                    service, subject, registration, claim, tid, authority, code, allow_login=False
+                )
+            service.tasks.complete_task(
+                user_subject=subject, task_id=tid, reason="session_verified", causation_ref=row["id"]
+            )
+            return direct(f"本人{label}登录已验证，可以继续办理。", "continue", "oa_login", purpose="task")
+    except (ValueError, KeyError, PermissionError):
+        pass
+    if tid:
+        service.fail_host_task(
+            user_subject=subject,
+            task_id=tid,
+            error_code="LOGIN_UNAVAILABLE",
+            message=unavailable["reply"],
+            causation_ref=row["id"],
+        )
+    return unavailable
+
+
+def _origin(service, db, subject, tid, record, pin):
+    origin = db.execute(
+        """SELECT t.*,a.status,a.current_interaction_id FROM conversation_turns t
+         JOIN conversation_task_turns l ON l.turn=t.id JOIN conversation_business_tasks b ON b.task_id=l.task_id
+         JOIN agent_tasks a ON a.task_id=l.task_id AND a.user_subject=t.subject AND a.origin_endpoint_id=t.endpoint
+         JOIN conversation_directory d ON d.conversation=t.conversation AND d.archived=0
+         WHERE l.task_id=? AND t.id=? AND t.subject=? AND t.state='answered' AND b.kind='login'
+         AND b.request_hash='oa' AND b.endpoint=t.endpoint AND b.subject=t.subject
+         AND b.conversation=t.conversation AND b.epoch=t.epoch""",
+        (tid, pin["sharedTurn"], subject),
+    ).fetchone()
+    if (
+        not origin
+        or origin["status"] not in ("active", "running", "waiting_user")
+        or record["interaction_id"] != origin["current_interaction_id"]
+        or _check(service, db, origin, "oa", True) != pin["tokenId"]
+        or service.user_grants.get(subject)["revision"] != pin["grantRevision"]
+    ):
+        raise PermissionError
+    session = actions._oa_session(db, subject)
+    challenge = db.execute(
+        """SELECT state,expected_principal_ref FROM auth_challenges
+        WHERE challenge_id=? AND user_subject=? AND system_id='oa' AND session_id=?""",
+        (record["resume_spec"]["challengeId"], subject, record["session_id"]),
+    ).fetchone()
+    if (
+        not challenge
+        or not session
+        or session["state"] != "active"
+        or session["session_id"] != record["session_id"]
+        or not actions._principal(session)
+        or actions._principal(session) != challenge["expected_principal_ref"]
+        or challenge["state"] != "succeeded"
+    ):
+        raise PermissionError
+    if (
+        origin["channel"] == "telegram"
+        and conv.cursor(db, subject, origin["endpoint"])["active"] != origin["conversation"]
+    ):
+        raise PermissionError
+    return origin, pending._authority(service, db, subject)
+
+
+def resume(service, subject, tid, record, pin):
+    """Claim the original read once, then bind the result and receipt atomically."""
+    from . import conversation_context as context, conversation_decisions as decisions
+    from . import conversation_mirrors as mirrors
+
+    if not pin.get("pendingRead"):
+        return
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        origin, authority = _origin(service, db, subject, tid, record, pin)
+    key = "shared-login-read:" + origin["id"]
+    result = service.invoke(
+        user_subject=subject,
+        capability_name=pending.CAPABILITY,
+        arguments={},
+        idempotency_key=key,
+        host_type=origin["host"],
+        host_instance_id=origin["instance"],
+        host_run_id=key,
+        origin_endpoint_id=origin["endpoint"],
+    )
+    if result.get("status") != "succeeded":
+        raise PermissionError
+    op = service.operations.get(result["operationId"])
+    if (
+        op["idempotency_key"] != key
+        or op["capability_name"] != pending.CAPABILITY
+        or op["input_summary"] != {}
+    ):
+        raise PermissionError
+    with store_transaction(service.tasks) as db:
+        if _origin(service, db, subject, tid, record, pin)[1] != authority:
+            raise PermissionError
+        service.tasks.link_operation(task_id=tid, user_subject=subject, operation=op, connection=db)
+        if actions._owned_task(db, subject, tid)["status"] != "succeeded":
+            service.tasks.complete_task(
+                task_id=tid,
+                user_subject=subject,
+                reason="login_read_complete",
+                causation_ref=key,
+                connection=db,
+            )
+        _, current = actions._source(db, subject, tid, op["operation_id"])
+        answer, _ = pending._list(None, current["items"])
+        # Append a separate, verifiable list. Keep the earlier login receipt immutable.
+        turn = str(uuid4())
+        now = time.time()
+        db.execute(
+            """INSERT INTO conversation_turns(id,subject,conversation,epoch,endpoint,channel,instance,host,
+            request_key,input_hash,prompt,state,cursor_revision,created,deadline,run,snapshot,answer)
+            SELECT ?,subject,conversation,epoch,endpoint,channel,instance,host,?,input_hash,prompt,'answered',
+            cursor_revision,?,?,?,?,? FROM conversation_turns WHERE id=?""",
+            (turn, key, now, now, key, conv.digest(turn, key, answer), answer, origin["id"]),
+        )
+        db.execute(
+            "INSERT INTO conversation_decisions(turn,reply_hash) VALUES(?,?)",
+            (turn, decisions.digest(answer)),
+        )
+        db.execute(
+            "INSERT INTO conversation_turn_contexts(turn,sources,options) VALUES(?,'[]','{}')", (turn,)
+        )
+        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (turn, tid))
+        db.execute("UPDATE conversation_business_tasks SET kind='query' WHERE task_id=?", (tid,))
+        db.execute(
+            """INSERT INTO conversation_pending(task,turn,subject,conversation,epoch,authority,profile,code,operation,source_hash)
+            VALUES(?,?,?,?,?,?,'query',?,?,?)""",
+            (
+                tid,
+                turn,
+                subject,
+                origin["conversation"],
+                origin["epoch"],
+                authority,
+                secrets.token_hex(4),
+                op["operation_id"],
+                actions._hash(current),
+            ),
+        )
+        row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+        context.completed(db, row, answer)
+        if origin["channel"] == "web":
+            if mirrors._source(db, origin["id"]):
+                mirrors.pin(db, turn, conv.endpoints(db, subject))
+        else:
+            _pin_reply(db, row)
+        mirrors.project(db, turn)
+
+
+def _pin_reply(db, row):
+    from . import workspace_query_delivery as delivery
+    from .endpoint_instances import endpoint_instances
+
+    consumer = db.execute(
+        """SELECT * FROM telegram_notification_consumers
+        WHERE subject=? AND endpoint_id=? AND host=? AND instance=?""",
+        (row["subject"], row["endpoint"], row["host"], row["instance"]),
+    ).fetchone()
+    if not consumer:
+        return
+    pair = (row["endpoint"], row["host"], consumer["token_id"])
+    if delivery._pin_destination(
+        db, row["id"], row["subject"], consumer["source"], [pair], endpoint_instances(db, row["subject"])
+    ):
+        db.execute(
+            """INSERT INTO conversation_mirrors SELECT ?,?,?,sync_revision,'results','OA 待办',0
+             FROM conversation_directory WHERE conversation=? AND archived=0""",
+            (
+                row["id"],
+                row["endpoint"],
+                conv.members(db, row["conversation"])[row["endpoint"]],
+                row["conversation"],
+            ),
+        )

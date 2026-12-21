@@ -150,7 +150,7 @@ def _public_label(value, maximum=500):
     return None
 
 
-def _list(code, items):
+def _list(code, items, *, legacy=False):
     lines = [f"OA 待办清单{' ' + code if code else ''}（共 {len(items)} 项）"]
     visible = set()
     # Keep Telegram and web numbering identical, even for unsupported rows.
@@ -172,14 +172,16 @@ def _list(code, items):
     if visible:
         first = min(visible)
         lines.append(f"10 分钟内发送「办理清单 {code} 第 {first} 项待办」可准备核对，多个编号用顿号分隔。"
-                     if code else f"10 分钟内勾选或回复「办理第 {first} 项待办」准备核对，多项用顿号分隔。")
+                     if code else ("10 分钟内" if legacy else "") +
+                     f"勾选或回复「办理第 {first} 项待办」准备核对，多项用顿号分隔。")
     return "\n".join(lines), visible
 
 
 def _visible(source, items):
     answer = source["answer"] or ""
     # Old signed replies must still match the original numbered format exactly.
-    shown, visible = _list(source["code"] if answer.startswith("OA 待办清单 ") else None, items)
+    shown, visible = _list(source["code"] if answer.startswith("OA 待办清单 ") else None, items,
+                           legacy="\n10 分钟内勾选或回复" in answer)
     if (
         not (answer == shown or answer.startswith(shown + "\n"))
         or source["reply_hash"] != sha256(answer.encode()).hexdigest()
@@ -294,6 +296,20 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
                 raise
             if identity(before)!=identity(rows) or _visible(other,before)!=_visible(sources[0],rows):
                 raise ChooseList("本会话有多份不同清单，请引用要处理的原清单再选择。")
+    if len(sources) > 1 and not list_only and not selected.recent and ctx and not task and not code:
+        # Never silently use a previous list if the latest one cannot be verified.
+        valid = []
+        for original in sources:
+            if original["authority"] != authority or original["state"] != "answered":
+                raise PendingError.changed()
+            try:
+                _rows(db, original, fresh=True)
+                valid.append(original)
+            except actions.ActionableResultError as exc:
+                if exc.code != "ACTION_SOURCE_EXPIRED":
+                    raise
+        if valid and valid[0]["task"] == sources[0]["task"]:
+            sources = valid
     if len(sources) != 1 and not list_only and not selected.recent:
         raise ChooseList("本会话有多份清单，请引用清单，或明确说明「最近清单」和序号。")
     source = sources[0]
@@ -381,8 +397,8 @@ def previous_item(service, claim, question):
     return replace(next_action, code=candidates[0], family="oa", contextual=False)
 
 
-def _targets(db, claim, authority):
-    source, items, numbers = _chosen(db, claim, authority)
+def _targets(db, claim, authority, *, fresh=True):
+    source, items, numbers = _chosen(db, claim, authority, fresh=fresh)
     keys = [actions._target_key(source["operation"], items[n - 1]) for n in numbers]
     body = {"operationId": source["operation"], "targetKeys": keys, "requestKey": claim.row["id"]}
     actions._body(body)
@@ -442,7 +458,7 @@ def _duplicate(service, db, row, source, body):
     if not seen:
         return
     operation = body["operationId"]
-    _, pending = actions._source(db, subject, source, operation)
+    _, pending = actions._source(db, subject, source, operation, fresh=False)
     conflicts = actions._cross_source_preparations(service, db, subject, pending, operation)
     matches = [conflicts.get(key) for key in body["targetKeys"]]
     if not all(match and match["state"] != "identity_unverified" for match in matches):
@@ -464,7 +480,7 @@ def _duplicate(service, db, row, source, body):
         return tid
 
 
-def _queue(service, db, subject, workspace, claim, kind, authority):
+def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=None):
     if kind == "query":
         task, reused = service.tasks.ensure_task(
             user_subject=subject,
@@ -499,12 +515,12 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
         candidate = linked["code"]
         numbers = selection(claim.message).numbers
         claim = replace(claim, message=f"办理候选 {candidate} 第" + "、".join(map(str, numbers)) + "项")
-    source, body = _targets(db, claim, authority)
+    source, body = _targets(db, claim, authority, fresh=not refresh)
     if candidate and not db.execute("""UPDATE conversation_candidates SET consumed=?
         WHERE code=? AND consumed IS NULL""",(claim.row["id"],candidate)).rowcount:
         raise PendingError(_EXISTING)
     try:
-        receipt = actions._queue_preparation(service, subject, source, body, workspace, db)
+        receipt = actions._queue_preparation(service, subject, source, body, workspace, db, refresh=refresh)
     except actions.ActionableResultError as exc:
         if exc.code != "ACTION_TARGET_ALREADY_PREPARED":
             raise
@@ -528,12 +544,12 @@ def _queue(service, db, subject, workspace, claim, kind, authority):
     return task_id, command, binding
 
 
-def _read(service, subject, host, claim, task_id, authority, code):
+def _read(service, subject, host, claim, task_id, authority, code, *, allow_login=True):
     result = service.invoke(
         user_subject=subject,
         capability_name=CAPABILITY,
         arguments={},
-        idempotency_key="conversation-pending:" + claim.row["id"],
+        idempotency_key=("conversation-pending:" if allow_login else "conversation-verified:") + claim.row["id"],
         task_id=task_id,
         request_id=claim.row["id"],
         host_type=host["agentHost"],
@@ -542,8 +558,10 @@ def _read(service, subject, host, claim, task_id, authority, code):
         origin_endpoint_id=claim.row["endpoint"],
     )
     if result["status"] != "succeeded":
-        if result["status"] == "requires_user_action":
-            return direct("请先恢复本人的 OA 登录，再重新查询待办。", "decline", "oa_login")
+        if (allow_login and result["status"] == "requires_user_action"
+                and (result.get("error") or {}).get("code") == "LOGIN_REQUIRED"):
+            from . import conversation_login
+            return conversation_login.begin(service,host,claim,"oa",read=True,existing=task_id)
         return direct("未取得完整待办清单，请检查登录状态后重新查询。", "decline", "pending_incomplete")
     service.finish_host_task(
         user_subject=subject,
@@ -618,6 +636,49 @@ def _prepare(service, subject, registration, task_id, command, workspace, lease_
     return f"已为所选 {len(command['selectedItems'])} 项 OA 待办发起核对，尚未提交。"
 
 
+def _recheck(service, subject, registration, claim, kind, choice, still_active):
+    """Do network I/O outside the write transaction. Never reinterpret an ordinal."""
+    from . import conversation_tasks as tasks, conversations as conv
+
+    row = claim.row
+    if kind not in ("single", "batch") or not row.get("context") or selection(claim.message).candidate:
+        return
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        authority = _authority(service, db, subject)
+        _workspace(db, subject, registration, row)
+        _check_choice(service, db, subject, kind, choice)
+        try:
+            _targets(db, claim, authority)
+            return
+        except actions.ActionableResultError as exc:
+            if exc.code != "ACTION_SOURCE_EXPIRED":
+                raise
+        source, items, numbers = _chosen(db, claim, authority, fresh=False)
+        op, original = actions._source(db, subject, source["task"], source["operation"], fresh=False)
+        if op["input_summary"] != {} or actions._date(op["finished_at"]) > actions._now():
+            raise PendingError.changed()
+        ids = [items[n-1]["affair_id"] for n in numbers]
+        actions._require_grants(service, subject, actions._select(service, original, ids))
+        tasks._authorize(service, subject, conv.endpoints(db, subject)[row["endpoint"]]["credential"],
+                         tasks._pending_scopes(service))
+        prepared = actions._cross_source_preparations(service, db, subject, original, source["operation"])
+        if any(actions._target_key(source["operation"], items[n-1]) in prepared for n in numbers):
+            raise PendingError("所选待办已有办理记录，请核对原卡片，未重复提交。", outcome="decline", reason="pending_duplicate")
+    if not still_active():
+        raise PendingError.changed()
+    result = service.invoke(user_subject=subject, capability_name=CAPABILITY, arguments={},
+                            idempotency_key="conversation-recheck:" + row["id"], host_type=registration["agentHost"],
+                            host_instance_id=registration["hostInstanceId"], host_run_id=claim.run,
+                            origin_endpoint_id=row["endpoint"])
+    if result["status"] != "succeeded" or not still_active():
+        if (result.get("error") or {}).get("code") == "LOGIN_REQUIRED":
+            raise PendingError("请发送「登录 OA」，验证后重新核对待办。", outcome="decline", reason="oa_login")
+        raise PendingError.changed()
+    return dict(operation=result["operationId"], source=source["operation"], turn=row["id"],
+                digest=actions._hash(result["result"]), authority=authority)
+
+
 def start(service, subject, host, claim, *, still_active, attach, choice=None):
     """Create and associate a fresh task atomically. Never authorize or commit."""
     kind = intent(claim.message)
@@ -633,13 +694,16 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
             minimum_level="L3",
         )
         code = secrets.token_hex(4) if kind == "query" else None
+        refresh = _recheck(service, subject, registration, claim, kind, choice, still_active)
         with store_transaction(service.tasks) as db:
             workspace = _workspace(db, subject, registration, row)
             authority = _authority(service, db, subject)
             _check_choice(service, db, subject, kind, choice)
             if kind == "detail":
                 return _show_detail(service, db, subject, claim, authority)
-            task_id, command, binding = _queue(service, db, subject, workspace, claim, kind, authority)
+            if refresh and refresh["authority"] != authority:
+                raise PendingError.changed()
+            task_id, command, binding = _queue(service, db, subject, workspace, claim, kind, authority, refresh=refresh)
             if kind != "query" and command is None:
                 db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], task_id))
                 return dict(taskId=task_id, reply="已定位到同一批事项，未重复准备。", outcome="decline",
@@ -701,6 +765,8 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
             )
         return {"taskId": task_id, "profile": kind, "reply": reply, "skill": skill}
     except actions.ActionableResultError as exc:
+        if exc.code == "ACTION_REFRESH_CHANGED":
+            raise PendingError("所选待办已变化或不再待办，请重新查询核对。本次没有提交。", outcome="reselect", reason="pending_changed")
         if exc.code == "ACTION_TARGET_ALREADY_PREPARED":
             raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate") from exc
         if exc.code == "ACTION_SOURCE_EXPIRED":
@@ -1046,11 +1112,12 @@ def row_choices(db, service, turn):
     ):
         return dict(reason="候选已更新或已使用，请查看最新范围或原任务。")
     try:
-        items = _rows(db, source, fresh=True)
+        items = _rows(db, source, fresh=False)
         visible = _visible(source, items)
         if candidate:
             visible &= set(json.loads(candidate["numbers"]))
-        _, pending = actions._source(db, source["subject"], source["task"], source["operation"])
+        _, pending = actions._source(db, source["subject"], source["task"], source["operation"], fresh=False)
+        prepared = actions._cross_source_preparations(service, db, source["subject"], pending, source["operation"])
         rows = []
         for n in sorted(visible):
             item = items[n - 1]
@@ -1058,6 +1125,12 @@ def row_choices(db, service, turn):
             try:
                 chosen = actions._select(service, pending, [item["affair_id"]])
                 actions._require_grants(service, source["subject"], chosen)
+                prior = prepared.get(actions._target_key(source["operation"], item))
+                if prior:
+                    state = prior["state"]
+                    entry["reason"] = ("已办理" if state in {"succeeded", "verified_complete"}
+                                       else "结果待核对" if state in {"identity_unverified","failed","outcome_unknown"}
+                                       else "办理中")
             except (actions.ActionableResultError, PermissionError, ValueError):
                 entry["reason"] = "类型或权限不支持"
             rows.append(entry)

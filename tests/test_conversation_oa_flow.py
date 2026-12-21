@@ -1,0 +1,310 @@
+from datetime import timedelta
+import pytest
+from agentbridge.core import actionable_results as actions
+from tests.test_conversation_cards import lab, shared_oa, paired, chats  # noqa: F401
+from tests.test_conversation_cards import displayed, view, approve, execution, QUERY, OWNER
+from tests.test_conversation_task_choices import codes
+
+
+@pytest.mark.parametrize("chat", ["web", "telegram"])
+def test_one_fresh_one_expired(lab, shared_oa, chats, chat):
+    _, first = shared_oa(QUERY)
+    with lab.service.tasks._connect() as db:
+        db.execute(
+            "UPDATE operations SET finished_at=? WHERE operation_id=(SELECT operation FROM conversation_pending WHERE task=?)",
+            ((actions._now() - timedelta(minutes=11)).isoformat(), first),
+        )
+    _, second = shared_oa(QUERY)
+    displayed(lab)
+    assert first != second
+    if chat == "web":
+        a, t = shared_oa("办理第1项")
+        assert t and t != second
+    else:
+        m = chats("办理第1项")
+        assert m.task and m.task != second
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("profile", ["business_settlement", "missed_punch"])
+def test_tg_terminal(lab, shared_oa, chats, paired, profile):
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-test", profile=profile)
+    claim, call, endpoint = paired
+    chats(QUERY)
+    tid = chats("办理第1项待办").task
+    (item,) = claim()
+    issued = call(item, "issue")["interaction"]["presentation"]
+    assert call(item, "begin")["allowed"]
+    approve(lab, tid, issued["endpointId"])
+    execution.cycle(lab.service)
+    with lab.service.tasks._connect() as db:
+        assert (
+            db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0] == "succeeded"
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM task_events WHERE task_id=? AND event_type='task.operation.succeeded'",
+                (tid,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert not db.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND event_type='task.completed'", (tid,)
+        ).fetchone()
+        assert db.execute(
+            "SELECT 1 FROM telegram_notification_deliveries WHERE task_id=? AND kind='public_status'", (tid,)
+        ).fetchone()
+    assert len(claim()) == 1
+    assert len(lab.oa.writes) == 1
+
+
+def test_completed_disabled_and_exact_duplicates_not_replayed(lab, shared_oa):
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-row", profile="business_settlement")
+    shared_oa(QUERY)
+    _, tid = shared_oa("办理第1项待办")
+    approve(lab, tid)
+    execution.cycle(lab.service)
+    current = view(lab)["messages"]
+    assert current[-1]["task"]["status"] == "succeeded"
+    assert current[1]["oaRows"]["rows"][0].get("reason")
+    msg, other = shared_oa(current[1]["oaRows"]["prefix"] + " 第 1 项待办")
+    assert tid == other and "未重复" in msg and len(lab.oa.writes) == 1
+
+
+@pytest.mark.parametrize("scenario", ["same", "removed", "reorder", "incomplete", "changed"])
+def test_recheck_original_ids(lab, shared_oa, monkeypatch, scenario):
+    lab.oa.data["affairs"].clear()
+    for name in ("synthetic-first", "synthetic-second", "synthetic-third"):
+        lab.oa.add_affair(name, profile="business_settlement")
+    _, first = shared_oa(QUERY)
+    with lab.service.tasks._connect() as db:
+        db.execute(
+            "UPDATE operations SET finished_at=? WHERE operation_id=(SELECT operation FROM conversation_pending WHERE task=?)",
+            ((actions._now() - timedelta(minutes=38)).isoformat(), first),
+        )
+        _, original = actions._source(
+            db,
+            OWNER,
+            first,
+            db.execute("select operation from conversation_pending where task=?", (first,)).fetchone()[0],
+            fresh=False,
+        )
+    target = original["items"][1]["affair_id"]
+    if scenario == "removed":
+        del lab.oa.data["affairs"][target]
+    elif scenario == "reorder":
+        del lab.oa.data["affairs"][original["items"][0]["affair_id"]]
+    calls = []
+    invoke = lab.service.invoke
+
+    def read(**kw):
+        calls.append(kw["capability_name"])
+        result = invoke(**kw)
+        if scenario in ("incomplete", "changed") and kw["capability_name"] == "oa.workflow.pending.list":
+            import json
+
+            data = result["result"]
+            if scenario == "incomplete":
+                data["coverage"]["status"] = "partial"
+            else:
+                data["items"][1]["title"] = "changed"
+            with lab.service.tasks._connect() as db:
+                db.execute(
+                    "UPDATE operations SET result_json=? WHERE operation_id=?",
+                    (json.dumps(data), result["operationId"]),
+                )
+        return result
+
+    monkeypatch.setattr(lab.service, "invoke", read)
+    a, t = shared_oa("办理第2项")
+    assert calls.count("oa.workflow.pending.list") == 1
+    if scenario in ("same", "reorder"):
+        assert t and lab.service.tasks.get_task(t, user_subject=OWNER)["summary"]["command"]["affairIds"] == [
+            target
+        ], a
+    else:
+        assert not t and len(calls) == 1
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("method", ["quote", "number", "two_lists", "other_text", "revoked"])
+def test_private_chat_origin(lab, shared_oa, chats, method):
+    from agentbridge.core import conversations as conv
+
+    first = chats(QUERY)
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        eid = next(e for e, r in routes.items() if r.get("routeRef") == "one")
+        other = conv.create(db, OWNER, "Other", routes, [eid])
+        assert conv.cursor(db, OWNER, eid)["active"] == other
+        if method == "revoked":
+            db.execute(
+                "UPDATE conversation_members SET generation='obsolete' WHERE conversation=? AND endpoint=?",
+                (lab.cid, eid),
+            )
+    if method == "two_lists":
+        chats(QUERY)
+    result = chats(
+        "选择清单" if method == "other_text" else "办理第2项",
+        reply=first.mid if method in ("quote", "revoked") else None,
+    )
+    with lab.service.tasks._connect() as db:
+        active = conv.cursor(db, OWNER, eid)["active"]
+    if method in ("quote", "number"):
+        assert result.task and active == lab.cid
+        assert (
+            lab.service.tasks.get_task(result.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"]
+            == first.task
+        )
+    else:
+        assert active == other and not result.task
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("mode", ["explicit", "expired", "during", "telegram", "revoked", "valid"])
+def test_shared_login(lab, shared_oa, chats, paired, mode, monkeypatch):
+    from agentbridge.core.workspace_oa_login import reconcile
+
+    svc = lab.service
+    session = svc.sessions.find(user_subject=OWNER, system_id="oa")
+
+    def expire():
+        svc.sessions.mark_expired(session["session_id"])
+
+    if mode == "during":
+        invoke = svc.invoke
+
+        def during(**kw):
+            monkeypatch.setattr(svc, "invoke", invoke)
+            expire()
+            return invoke(**kw)
+
+        monkeypatch.setattr(svc, "invoke", during)
+    elif mode != "valid":
+        expire()
+    if mode == "telegram":
+        result = chats(QUERY)
+        text, tid = result.text, result.task
+    else:
+        text, tid = shared_oa("登录 OA" if mode in ("explicit", "valid") else QUERY)
+    assert tid and "登录" in text and "http" not in text, text
+    task = svc.tasks.get_task(tid, user_subject=OWNER)
+    if mode == "valid":
+        assert task["status"] == "succeeded"
+        return
+    assert task["status"] == "waiting_user", text
+    assert view(lab)["messages"][-1]["task"]["card"]["action"] == "open"
+    (item,) = paired[0]()
+    assert item["notificationKind"] == "trusted_interaction"
+    card = paired[1](item, "issue")["interaction"]["presentation"]
+    assert bool(card.get("url")) and bool(card.get("endpointId"))
+    assert paired[1](item, "begin")["allowed"]
+    rec = svc.interactions.get(task["current_interaction_id"], user_subject=OWNER)
+    ident = rec["resume_spec"]["challengeId"]
+    csrf = svc.challenges.issue_csrf(ident)
+    svc.challenges.claim(ident, csrf_token=csrf, csrf_cookie=csrf)
+    principal = session["expected_principal_ref"]
+    svc.sessions.activate(session["session_id"], observed_principal_ref=principal)
+    svc.challenges.complete(ident, result={"principal": principal})
+    if mode == "revoked":
+        with svc.tasks._connect() as db:
+            db.execute(
+                "UPDATE conversation_members SET generation='revoked' WHERE conversation=?", (lab.cid,)
+            )
+    reconcile(svc, None)
+    reconcile(svc, None)
+    task = svc.tasks.get_task(tid, user_subject=OWNER)
+    assert task["status"] == ("failed" if mode == "revoked" else "succeeded"), task["status"]
+    with svc.tasks._connect() as db:
+        assert db.execute(
+            "SELECT count(*) FROM operations WHERE user_subject=? AND capability_name='oa.workflow.pending.list' AND status='succeeded'",
+            (OWNER,),
+        ).fetchone()[0] == int(mode not in ("explicit", "revoked"))
+    if mode not in ("revoked", "explicit"):
+        msg = view(lab)["messages"][-1]
+        assert msg.get("oaRows") and "OA 待办清单" in msg["text"]
+        if mode == "telegram":
+            assert "OA 待办清单" in _receive_text(lab, paired[2], 110)
+        reply, other = shared_oa("办理第1项待办")
+        assert other and other != tid, reply
+    assert not lab.oa.writes
+
+
+def _receive_text(lab, endpoint, receipt):
+    from agentbridge.core import workspace_text_delivery as text, conversations as conv
+
+    with lab.service.tasks._connect() as db:
+        token = conv.endpoints(db, OWNER)[lab.account["endpoint_id"]]["credential"]
+    (item,) = text.claim(lab.service, OWNER, "openclaw", "openclaw-gateway", endpoint, token, 10, 30)
+
+    def perform(action, **fields):
+        return text.handle(
+            lab.service,
+            subject=OWNER,
+            host="openclaw",
+            instance="openclaw-gateway",
+            endpoint_key=endpoint,
+            token_id=token,
+            pairing_ref=item["pairingRef"],
+            delivery_id=item["deliveryId"],
+            attempt_count=item["attemptCount"],
+            action=action,
+            **fields,
+        )
+
+    message = perform("issue")["publicText"]
+    assert perform("begin")["allowed"]
+    assert perform("ack", outcome="sent", receipt=receipt)["recorded"]
+    return message
+
+
+@pytest.mark.parametrize("kind", ["quoted", "number"])
+def test_web_mirrored_list_to_other_chat(lab, shared_oa, paired, chats, kind):
+    from agentbridge.core import conversations as conv
+
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        eid = next(e for e, r in routes.items() if r.get("routeRef") == "one")
+        other = conv.create(db, OWNER, "Other", routes, [eid])
+        db.execute("UPDATE conversation_directory SET sync='results' WHERE conversation=?", (lab.cid,))
+    _, source = shared_oa(QUERY)
+    assert "OA 待办清单" in _receive_text(lab, paired[2], 90)
+    with lab.service.tasks._connect() as db:
+        assert conv.cursor(db, OWNER, eid)["active"] == other
+    result = chats("办理第1项", reply=90 if kind == "quoted" else None)
+    assert (
+        result.task
+        and lab.service.tasks.get_task(result.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"]
+        == source
+    )
+    with lab.service.tasks._connect() as db:
+        assert conv.cursor(db, OWNER, eid)["active"] == lab.cid
+    assert not lab.oa.writes
+
+
+def test_web_can_use_number_with_pending_tg_choice(lab, shared_oa, chats):
+    shared_oa(QUERY)
+    displayed(lab)
+    assert codes(chats("选择清单"))
+    answer, tid = shared_oa("办理第1项")
+    assert tid and not lab.oa.writes, answer
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("登录OA", "oa"),
+        ("请帮我登录泰华", "taihua"),
+        ("重新登录语雀", "yuque"),
+        ("登录照明系统", "smartlight"),
+        ("不要登录OA", None),
+        ("登录OA然后提交", None),
+        ("帮我登录OA账号xx", None),
+    ],
+)
+def test_closed_login_intents(text, expected):
+    from agentbridge.core import conversation_login
+
+    assert conversation_login.intent(text) == expected

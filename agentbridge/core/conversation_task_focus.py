@@ -97,7 +97,7 @@ def check_revision(db, row):
         raise Clarify("事项选择已变化，未操作。请重新核对原任务。", outcome="reselect", reason="task_focus_lost")
 
 
-def guard(db, row):
+def guard(db, row, *, numbered=False):
     """Use both the intake and current barrier. A queued turn cannot inherit a later unlock."""
     ctx = row.get("context")
     check_revision(db, row)
@@ -113,8 +113,10 @@ def guard(db, row):
             state = "conflict"
     if state == "conflict":
         raise Clarify("不同页面选中了不同事项，未操作。请明确选择原任务。", menu="task", outcome="clarify", reason="task_focus_conflict")
-    if state == "pending":
+    if state == "pending" and not (numbered and row["channel"] == "web"):
         raise Clarify("请在原私聊单独选择一项。选择失效请重新发送「选择事项」或「选择清单」。未操作。")
+    if state == "pending" and row["channel"] == "web":
+        return
     if state in ("exited", "reselect") or frozen and frozen[1] not in ("open", "bound", "intent"):
         raise Clarify("上次选择已退出或失效，未操作。请重新选择或引用原事项。", outcome="reselect", reason="task_focus_lost")
 

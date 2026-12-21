@@ -325,6 +325,13 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim):
                     return _prepare(db, service, claim, notice)
             return STOP
+        if row.get("context", {}).get("options", {}).get("listConflict"):
+            with store_transaction(store) as db:
+                if _live(db, claim):
+                    return _prepare(db, service, claim, quality.direct(
+                        "有多份可能的待办清单。请长按要办理的那份清单，选择「回复」并写明第几项。本次未办理。",
+                        "clarify","task_scope"))
+            return STOP
         if row.get("context", {}).get("selection") == "unavailable":
             with store_transaction(store) as db:
                 if _live(db, claim):
@@ -346,6 +353,13 @@ def resolve_claim(store, service, host, token, claim):
                 notice=memory.command(db,claim)
                 if notice:
                     return _prepare(db, service, claim, notice)
+        from . import conversation_login
+        if not claim.choice and (system := conversation_login.intent(claim.message)):
+            result = conversation_login.begin(service,host,claim,system)
+            with store_transaction(store) as db:
+                if _live(db,claim):
+                    return _prepare(db,service,claim,result)
+            return STOP
         selection = skills.resolve(
             service,
             row["subject"],
