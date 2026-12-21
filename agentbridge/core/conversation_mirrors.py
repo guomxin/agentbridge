@@ -1,0 +1,225 @@
+"""Shared web -> one paired Telegram destination via the existing receipted text consumer."""
+import json
+import time
+from uuid import uuid4
+from hashlib import sha256
+
+from . import conversations as conv, workspace_query_delivery as query, workspace_text_delivery as text
+from .conversation_controls import enabled
+from .chat_mirror import public_mirror_text
+from .endpoint_instances import endpoint_instances
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_mirrors(
+            turn TEXT PRIMARY KEY, destination TEXT NOT NULL, generation TEXT NOT NULL,
+            policy INTEGER NOT NULL, mode TEXT NOT NULL, label TEXT NOT NULL,
+            paused INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS conversation_mirror_settings(
+            conversation TEXT NOT NULL, instance TEXT NOT NULL, mode TEXT NOT NULL,
+            PRIMARY KEY(conversation,instance));
+        CREATE TABLE IF NOT EXISTS conversation_mirror_tasks(
+            task TEXT PRIMARY KEY, turn TEXT NOT NULL, status TEXT NOT NULL, revision TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS conversation_mirror_endpoint ON conversation_mirrors(destination,paused);
+    """)
+
+
+def policy(db, subject, routes, body, item):
+    mode=body.get("mode")
+    if (not enabled("shared-mirror") or mode not in ("all","results","off")
+            or type(body.get("syncRevision")) is not int or item["sync_revision"]!=body["syncRevision"]):
+        conv.changed()
+    members=conv.members(db,item["id"])
+    if mode!="off" and not any(routes[e]["channel"]=="telegram" for e in members):
+        raise ValueError("请先在创建时选择本人已配对的 Telegram 入口。")
+    modes=body.get("modes",{})
+    if not isinstance(modes,dict):
+        conv.changed()
+    eligible={routes[e]["instanceId"] for e in members if routes[e]["channel"]=="telegram"}
+    if set(modes)-eligible or any(m not in ("off","all","results") for m in modes.values()):
+        conv.changed()
+    db.execute("DELETE FROM conversation_mirror_settings WHERE conversation=?",(item["id"],))
+    db.executemany("INSERT INTO conversation_mirror_settings VALUES(?,?,?)",
+                   [(item["id"],i,m) for i,m in modes.items()])
+    db.execute("""UPDATE conversation_directory SET sync=?,sync_revision=sync_revision+1,
+        sync_after=COALESCE((SELECT MAX(ticket) FROM conversation_turns),0) WHERE conversation=?""",
+        (mode,item["id"]))
+
+
+def pin(db, turn, routes):
+    if not enabled("shared-mirror"):
+        return
+    row=db.execute("""SELECT t.*,c.title,COALESCE(s.mode,d.sync) mode,d.sync_revision FROM conversation_turns t
+        JOIN conversations c ON c.id=t.conversation AND c.epoch=t.epoch
+        JOIN conversation_directory d ON d.conversation=c.id
+        LEFT JOIN conversation_mirror_settings s ON s.conversation=c.id AND s.instance=t.instance
+        WHERE t.id=? AND t.channel='web' AND d.archived=0 AND COALESCE(s.mode,d.sync) IN ('all','results')
+        AND t.ticket>d.sync_after""",(turn,)).fetchone()
+    if not row:
+        return
+    members=conv.members(db,row["conversation"])
+    targets=[e for e in members if routes[e]["channel"]=="telegram" and
+             (routes[e]["hostType"],routes[e]["instanceId"])==(row["host"],row["instance"])]
+    if len(targets)!=1:
+        return
+    eid=targets[0]
+    pointer=conv.cursor(db,row["subject"],eid)
+    if pointer["revision"] and not pointer["active"]:
+        return
+    candidate=(eid,row["host"],routes[eid]["credential"])
+    if not query._pin_destination(db,turn,row["subject"],row["endpoint"],[candidate],
+                                  endpoint_instances(db,row["subject"])):
+        return
+    label=public_mirror_text(row["title"],maximum=48) or "共享会话"
+    db.execute("INSERT INTO conversation_mirrors VALUES(?,?,?,?,?,?,0)",
+               (turn,eid,members[eid],row["sync_revision"],row["mode"],label))
+
+
+def _source(db, turn):
+    return db.execute("""SELECT t.*,m.label,m.destination,m.generation,m.mode FROM conversation_mirrors m
+        JOIN conversation_turns t ON t.id=m.turn JOIN conversations c ON c.id=t.conversation
+        AND c.subject=t.subject AND c.epoch=t.epoch JOIN conversation_directory d ON c.id=d.conversation
+        WHERE m.turn=? AND m.paused=0 AND d.archived=0 AND d.sync_revision=m.policy
+        AND t.ticket>d.sync_after""",(turn,)).fetchone()
+
+
+def _content(db, source, kind):
+    from . import conversation_media as media
+    if kind=="status":
+        return text.STATUS["stopped"] if source["state"]=="stopped" else None
+    if kind=="update":
+        from .conversation_tasks import _STATUS
+        task=db.execute("""SELECT w.status,b.code FROM conversation_mirror_tasks w
+            JOIN agent_tasks a ON a.task_id=w.task AND a.status=w.status
+            JOIN conversation_business_tasks b ON b.task_id=w.task AND b.subject=? AND b.conversation=?
+            WHERE w.turn=?""",(source["subject"],source["conversation"],source["id"])).fetchone()
+        if task and task["status"] in _STATUS:
+            return "原任务 "+task["code"]+" · "+_STATUS[task["status"]]+"。请在工作台查看原任务。"
+        return
+    if source["state"]!="answered" or media.restricted(db,source["id"]):
+        return None
+    if kind=="user" and db.execute("""SELECT 1 FROM conversation_task_turns l
+        JOIN conversation_business_tasks b ON l.task_id=b.task_id
+        WHERE l.turn=? AND b.kind!='query'""",(source["id"],)).fetchone():
+        return
+    value=source["prompt" if kind=="user" else "answer"]
+    if not public_mirror_text(value) or (kind=="user" and source["mode"]!="all"):
+        return None
+    return value
+
+
+def project(db, turn):
+    """Freeze parts once. A queue entry contains hashes and ranges, never a new copy of the text."""
+    if not enabled("shared-mirror"):
+        return
+    source=_source(db,turn)
+    if source is None:
+        return
+    if source["state"]=="answered":
+        db.execute("""INSERT OR IGNORE INTO conversation_mirror_tasks
+            SELECT a.task_id,l.turn,a.status,0 FROM conversation_task_turns l
+            JOIN agent_tasks a ON a.task_id=l.task_id JOIN conversation_business_tasks b ON b.task_id=a.task_id
+            WHERE l.turn=? AND b.kind!='query' AND b.endpoint=? AND a.status IN ('active','waiting_user')""",
+            (turn,source["endpoint"]))
+    pin={"question_id":turn}
+    for kind in ("user","assistant","status"):
+        value=_content(db,source,kind)
+        if value and not db.execute("SELECT 1 FROM workspace_text_deliveries WHERE question_id=? AND kind=?",
+                                    (turn,kind)).fetchone():
+            text._record(db,pin,turn if kind=="user" else str(uuid4()),kind,turn,value)
+
+
+def current(service,db,row):
+    """Reauthorize at lease, issue and immediately before the adapter sends."""
+    from . import conversation_decisions as decisions
+    if not enabled("shared-mirror"):
+        return None
+    source=_source(db,row["question_id"])
+    if (not source or source["destination"]!=row["endpoint_id"] or source["subject"]!=row["subject"]
+            or source["endpoint"]!=row["source"] or source["instance"]!=row["instance"]
+            or source["host"]!=row["host"] or row["request_id"]!=source["id"]):
+        return None
+    routes=conv.endpoints(db,row["subject"])
+    if (not conv.available(db,source["conversation"],routes)
+            or conv.members(db,source["conversation"]).get(source["destination"])!=source["generation"]
+            or not decisions.permitted(db,service,source,{"audience":"telegram"})):
+        return None
+    if row["kind"]=="update" and not db.execute("""SELECT 1 FROM conversation_mirror_tasks
+        WHERE turn=? AND revision=?""",(source["id"],row["entry_id"])).fetchone():
+        return None
+    value=_content(db,source,row["kind"])
+    if not value or sha256(value.encode()).hexdigest()!=row["source_hash"]:
+        return None
+    part=value[row["part_start"]:row["part_end"]]
+    if sha256(part.encode()).hexdigest()!=row["part_hash"]:
+        return None
+    kind={"user":"提问","assistant":"回复","status":"状态","update":"任务进度"}[row["kind"]]
+    index=f" {row['part_index']}/{row['part_count']}" if row["part_count"]>1 else ""
+    return f"「{source['label']}」· 工作台{kind}{index}\n{part}"
+
+
+def receipt(db,row):
+    """Only a complete ordered answer may attest the source version for an incoming reply."""
+    if row["kind"]!="assistant" or row["part_index"]!=row["part_count"]:
+        return
+    turn=row["question_id"]
+    source=_source(db,turn)
+    if not source or source["state"]!="answered":
+        return
+    parts=list(db.execute("""SELECT * FROM workspace_text_deliveries WHERE question_id=? AND entry_id=?
+        ORDER BY part_index""",(turn,row["entry_id"])))
+    ids=[p["receipt"] for p in parts]
+    answer=source["answer"]
+    if (len(ids)!=row["part_count"] or not all(ids) or sorted(set(ids))!=ids or
+            any(p["state"]!="sent" or p["part_index"]!=i+1 or p["part_count"]!=len(ids)
+                or p["source_hash"]!=sha256(answer.encode()).hexdigest()
+                or p["part_start"]!=(parts[i-1]["part_end"] if i else 0)
+                or p["part_hash"]!=sha256(answer[p["part_start"]:p["part_end"]].encode()).hexdigest()
+                for i,p in enumerate(parts)) or parts[-1]["part_end"]!=len(answer)):
+        return
+    eid,generation=source["destination"],source["generation"]
+    if db.execute("""SELECT 1 FROM conversation_presentations WHERE surface=? AND generation=?
+        AND message_id IN (SELECT value FROM json_each(?))""",(eid,generation,json.dumps(ids))).fetchone():
+        return
+    version=db.execute("SELECT version FROM conversation_turn_contexts WHERE turn=?",(turn,)).fetchone()
+    if not version or not version[0]:
+        return
+    when=time.time()
+    db.executemany("INSERT INTO conversation_presentations VALUES(?,?,?,?,?,?)",
+                   [(turn,eid,generation,n,when,version[0]) for n in ids])
+    db.execute("INSERT INTO conversation_delivery_groups VALUES(?,?,?,?,?,?,?)",
+               (turn,eid,generation,version[0],json.dumps(ids),sha256(answer.strip().encode()).hexdigest(),when))
+
+
+def reply_conflict(db,route,reply,cid):
+    if not db.execute("SELECT 1 FROM conversation_mirrors WHERE destination=? LIMIT 1",(route["id"],)).fetchone():
+        return
+    result=db.execute("""SELECT t.conversation,d.kind,d.question_id FROM workspace_text_deliveries d
+        JOIN conversation_mirrors m ON m.turn=d.question_id JOIN conversation_turns t ON t.id=m.turn
+        WHERE m.destination=? AND d.receipt=? AND d.state='sent'""",(route["id"],reply)).fetchone()
+    if not result:
+        return
+    if result["conversation"]!=cid:
+        return "这条消息来自另一个会话。请用 /threads 选择原会话后再回复，当前会话未改变。"
+    if result["kind"]!="assistant" or not db.execute("""SELECT 1 FROM conversation_presentations
+        WHERE turn=? AND surface=? AND message_id=?""",(result["question_id"],route["id"],reply)).fetchone():
+        return "请回复已完整送达的原答复，或先在工作台查看原文。本次未操作。"
+
+def changes(db,subject,endpoint):
+    if not enabled("shared-mirror"):
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_mirror_tasks'").fetchone():
+        return
+    for item in db.execute("""SELECT w.*,a.status latest FROM conversation_mirror_tasks w
+        JOIN workspace_query_destinations p ON w.turn=p.question_id
+        JOIN agent_tasks a ON w.task=a.task_id WHERE a.status!=w.status AND p.subject=? AND p.endpoint_key=?""",
+        (subject,endpoint)).fetchall():
+        revision=str(uuid4())
+        if not db.execute("""UPDATE conversation_mirror_tasks SET status=?,revision=?
+            WHERE task=? AND status=?""",(item["latest"],revision,item["task"],item["status"])).rowcount:
+            continue
+        source=_source(db,item["turn"])
+        value=source and _content(db,source,"update")
+        if value:
+            text._record(db,{"question_id":item["turn"]},revision,"update",item["turn"],value)

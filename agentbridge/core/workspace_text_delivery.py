@@ -161,6 +161,9 @@ def _current(service, db, row):
     current = query.pair(db, subject, row["source"], row["endpoint_id"], endpoint_instances(db, subject))
     if not current or current[1] != row["pair_proof"] or current[0]["_binding_hash"] != row["endpoint_hash"]:
         return False
+    if row["question_hash"] is None and row["request_id"]==row["question_id"]:
+        from . import conversation_mirrors
+        return conversation_mirrors.current(service,db,row)
     question = db.execute("SELECT text FROM user_timeline WHERE entry_id=? AND user_subject=? AND source_endpoint_id=?",
                           (row["question_id"], subject, row["source"])).fetchone()
     if not question or actions._hash(question["text"]) != row["question_hash"]:
@@ -213,6 +216,8 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
     scope = instance_key(host, instance)
     now = actions._now()
     with service.tasks._connect() as db:
+        from . import conversation_mirrors
+        conversation_mirrors.changes(db,subject,endpoint)
         candidate = db.execute(
             "SELECT 1 FROM workspace_text_deliveries WHERE state IN ('pending','leased','retry_wait','sending') AND due<=? LIMIT 1",
             (now.isoformat(),),
@@ -279,6 +284,9 @@ def handle(service, *, subject, instance, host, endpoint_key, token_id, pairing_
                     # leaking through. A matched late receipt releases unattempted parts
                     # only once every earlier part of the same message is sent.
                     if outcome == "sent":
+                        if row["question_hash"] is None and row["request_id"]==row["question_id"]:
+                            from . import conversation_mirrors
+                            conversation_mirrors.receipt(db,row)
                         db.execute("""UPDATE workspace_text_deliveries SET state='pending'
                             WHERE question_id=? AND entry_id=? AND part_index>? AND attempt=0 AND state='blocked'
                               AND NOT EXISTS (SELECT 1 FROM workspace_text_deliveries prior

@@ -6,7 +6,9 @@ export function draftKey(view) {
 export function blankView(view, create) {
   const endpointIds = create.endpointIds || view.endpoints.filter(e=>e.channel==="web").map(e=>e.id);
   const draft = {id:"draft", epoch:0, available:true, title:create.title || "新对话", endpointIds};
-  return {...view, activeId:"draft", create, context:null, messages:[], earlier:null,
+  const outgoing={...create};
+  delete outgoing.mode;
+  return {...view, activeId:"draft", create:outgoing, context:null, messages:[], earlier:null,
     conversations:[draft,...view.conversations]};
 }
 
@@ -128,7 +130,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
         drafts.set(draftKey(old),{value:input.value,files:state.composerAttachments,choice:state.composerSkillChoice,
           context:turn.saveDraft(),blank:old.create});
-      blank=item?null:drafts.get("draft/0")?.blank || {};
+      blank=item?null:drafts.get("draft/0")?.blank || {...old.defaultScope};
       await reload(true);
       if (account!==state.account || state.conversationBlocked || state.conversation?.activeId!==(item?.id||"draft")) return;
       const key=draftKey(state.conversation), saved=drafts.get(key);
@@ -153,6 +155,20 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     $("#thread-pin").textContent=item.pinned?"取消置顶":"置顶";
     $("#thread-move").textContent=item.archived?"恢复":"归档";
     $("#thread-error").textContent="";
+    const session=state.conversation;
+    const members=session.conversations.find(c=>c.id===item.id)?.endpointIds||[];
+    const destinations=session.endpoints.filter(e=>members.includes(e.id)&&e.channel==="telegram");
+    $("#thread-sync").hidden=!session.capabilities?.["shared-mirror"] || !destinations.length || item.id==="draft";
+    $("#thread-targets").textContent="只发给本轮宿主对应的已配对私聊（"+destinations.map(e=>e.label).join("、")+"）。不补发历史。";
+    for (const e of destinations) {
+      const label=document.createElement("label"), mode=$("#thread-mode").cloneNode(true);
+      mode.removeAttribute("id");
+      mode.hidden=false;
+      mode.dataset.instance=e.instanceId;
+      mode.value=item.modes?.[e.instanceId]||item.sync||"off";
+      label.append(e.label,mode);
+      $("#thread-targets").append(label);
+    }
     menu.showModal();
     field.select();
   }
@@ -181,6 +197,20 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     } finally {busy=false;}
   }
   function bind() {
+    $("#thread-apply").onclick=()=>save({...editing,action:"sync",mode:"off",
+      modes:Object.fromEntries([...$("#thread-targets").querySelectorAll("select")].map(m=>[m.dataset.instance,m.value]))});
+    $("#template-save").onclick=async()=>{
+      const endpointIds=[...$("#conversation-endpoints").querySelectorAll("input:checked")].map(i=>i.value);
+      const mode=$("#template-mode").value;
+      if (mode!=="off" && !globalThis.confirm("仅向勾选的本人 Telegram 私聊同步对应宿主的"+(mode==="all"?"问题和回复":"回复")+"，仅对以后新建的会话生效。")) return;
+      try {
+        await post({action:"template",endpointIds,mode});
+        const latest=await request(getScope());
+        state.conversation.defaultScope=latest.defaultScope;
+        $("#conversation-panel").close();
+        toast("已保存新对话范围。现有会话保持不变。");
+      } catch {$("#conversation-status").textContent="未保存，请检查网页与 Telegram 成员。";}
+    };
     $("#thread-new").onclick=()=>navigate();
     $("#thread-rename").onclick=()=>edit(current||state.conversation.conversations[0]);
     $("#thread-archive").onclick=()=>{archived=!archived;offset=0;void read();};

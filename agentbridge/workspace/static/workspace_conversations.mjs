@@ -139,7 +139,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (state.conversationBlocked) return;
     if (state.conversation?.create) {
       notice.hidden=false;
-      notice.textContent="首条发送时创建，仅当前网页宿主可见。";
+      const saved=state.conversation.defaultScope;
+      notice.textContent=state.conversation.create.template && saved ? "新对话 · "+state.conversation.endpoints.filter(e=>saved.endpointIds.includes(e.id)).map(e=>e.label).join("、")+
+          " · "+({off:"同步关闭",results:"仅同步回复",all:"同步提问和回复"})[saved.mode] : "首条发送时创建，仅当前网页宿主可见。";
       open.disabled=true;
       return;
     }
@@ -503,6 +505,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
       close.classList.add("conversation-danger");
       list.append(row);
     }
+    if (directory) {
+      $("#thread-template").hidden=!state.conversation.capabilities?.directory;
+      $("#template-mode").value=state.conversation.defaultScope?.mode||"off";
+    }
     create.hidden = !web;
     status.textContent = web ? "" : "请先将默认宿主切换到支持共享会话的实例。";
     const field = $("#conversation-endpoints");
@@ -514,7 +520,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const input = document.createElement("input");
       input.type = "checkbox";
       input.value = endpoint.id;
-      input.checked = input.disabled = endpoint.id === web?.id;
+      input.disabled = endpoint.id === web?.id;
+      input.checked=input.disabled||Boolean(state.conversation.defaultScope?.endpointIds.includes(endpoint.id));
       const text = document.createElement("span");
       text.textContent = endpoint.label + (input.disabled ? "（当前网页）" : "");
       label.append(input, text);

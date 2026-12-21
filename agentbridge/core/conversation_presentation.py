@@ -136,7 +136,13 @@ def receipt(db, row, data):
 
 
 def _verified(db, row, group, generation):
-    if (not group or group["surface"] != row["endpoint"] or group["generation"] != generation
+    expected=row["endpoint"]
+    if group and row["channel"]=="web":
+        mirror=db.execute("SELECT destination FROM conversation_mirrors WHERE turn=?",(row["id"],)).fetchone()
+        if not mirror:
+            return
+        expected=mirror[0]
+    if (not group or group["surface"] != expected or group["generation"] != generation
             or not row["answer"] or group["answer_hash"] != _hash(row["answer"])):
         return
     rows = db.execute("""SELECT p.message_id,p.presented,p.version,c.version
@@ -192,6 +198,12 @@ def _eligible(db, source, endpoint, generation, incoming, before, target=None):
         (source["conversation"], source["id"])).fetchone()
     ids = group and _verified(db, source, group, group["paired"])
     same = source["endpoint"] == endpoint and source["channel"] == "telegram"
+    if group and source["channel"]=="web" and group["surface"]==endpoint:
+        if ids and group["generation"]==generation and ids[-1]<incoming and (target is None or target in ids):
+            return group["version"]
+        if target is not None:
+            return None
+        ids=None
     if same and group:
         if (ids and group["generation"] == generation and ids[-1] < incoming
                 and (target is None or target in ids)):

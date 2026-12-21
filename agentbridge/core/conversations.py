@@ -61,6 +61,8 @@ def initialize(db):
 
     from . import conversation_directory
     conversation_directory.initialize(db)
+    from . import conversation_mirrors
+    conversation_mirrors.initialize(db)
 
 
 def digest(*fields):
@@ -464,13 +466,14 @@ def view(db, subject, routes, *, service=None, before=None):
                         )
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
-    from .conversation_directory import capabilities
+    from .conversation_directory import capabilities,template
     from .conversation_pages import pending as active_turns, surface
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
     return dict(
         capabilities=capabilities(),
+        defaultScope=template(db,subject,routes),
         **({"pendingTurns":active_turns(db,subject,status["active"])} if surface()!="web"
            and any(i["id"]==status["active"] and i["available"] for i in items) else {}),
         **({"memoryReading":True} if memory["reading"] else {}),
@@ -644,6 +647,8 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
         changed()
     from . import conversation_directory
     conversation_directory.reset(db, cid)
+    db.execute("""UPDATE conversation_mirrors SET paused=1,label='' WHERE turn IN
+        (SELECT id FROM conversation_turns WHERE conversation=?)""",(cid,))
     decisions.erase(db, cid)
     # A cleared turn remains a dedupe tombstone. Never recreate its contents from an old receipt.
     db.execute(
@@ -654,6 +659,7 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     db.execute("UPDATE conversations SET epoch=epoch+1 WHERE id=?", (cid,))
     if action == "close":
         db.execute("DELETE FROM conversation_preferences WHERE conversation=?", (cid,))
+        db.execute("DELETE FROM conversation_mirror_settings WHERE conversation=?", (cid,))
         db.execute("DELETE FROM conversation_members WHERE conversation=?", (cid,))
         db.execute("DELETE FROM conversations WHERE id=?", (cid,))
     for pointer in db.execute(

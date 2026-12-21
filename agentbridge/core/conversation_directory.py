@@ -1,5 +1,6 @@
 """Owner-only desktop protocol. All writes share the authenticated workspace transaction."""
 import re
+import json
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -122,6 +123,7 @@ def directory(db, subject, routes, body, service):
         result.append(dict(id=cid,title=row["title"],source=row["source"],epoch=row["epoch"],
                            titleRevision=row["title_revision"],revision=row["revision"],activity=row["activity"],
                            pinned=bool(row["pinned"]),archived=bool(row["archived"]),sync=row["sync"],
+                           modes=dict(db.execute("SELECT instance,mode FROM conversation_mirror_settings WHERE conversation=?",(cid,))),
                            syncRevision=row["sync_revision"],ticket=ticket))
     return dict(items=result[offset:offset+20], more=len(result)>offset+20, capabilities=capabilities())
 
@@ -157,7 +159,19 @@ def handle(db, subject, routes, body, service):
         return {}
     if action == "directory":
         return directory(db, subject, routes, body, service)
-    if action in ("rename", "suggest"):
+    if action=="template":
+        ids,mode=body.get("endpointIds"),body.get("mode")
+        if (type(ids) is not list or not 1<=len(ids)<=32 or not all(isinstance(i,str) and i in routes for i in ids)
+                or len(set(ids))!=len(ids) or not any(routes[i]["channel"]=="web" for i in ids)
+                or mode not in ("off","results","all") or mode!="off" and
+                (not enabled("shared-mirror") or not any(routes[i]["channel"]=="telegram" for i in ids))):
+            conv.changed()
+        db.execute("INSERT OR REPLACE INTO conversation_templates VALUES(?,?,?)",
+                   (subject,json.dumps({e:routes[e]["generation"] for e in ids}),mode))
+    elif action=="sync":
+        from . import conversation_mirrors
+        conversation_mirrors.policy(db,subject,routes,body,owner(db,subject,routes,body))
+    elif action in ("rename", "suggest"):
         row = owner(db, subject, routes, body)
         if type(body.get("titleRevision")) is not int or row["title_revision"] != body["titleRevision"]:
             conv.changed()
@@ -185,6 +199,9 @@ def handle(db, subject, routes, body, service):
             row = owner(db,subject,routes,item)
             if type(item.get("revision")) is not int or item["revision"] != row["revision"]:
                 conv.changed()
+            if action=="archive":
+                db.execute("UPDATE conversation_directory SET sync_revision=sync_revision+1 WHERE conversation=?",
+                           (row["id"],))
             field = "archived" if action=="archive" else "pinned"
             value = int(time.time()*1000000) if action=="pin" and body["value"] else int(body["value"])
             db.execute(f"UPDATE conversation_directory SET {field}=?,revision=revision+1 WHERE conversation=?",
@@ -197,7 +214,7 @@ def handle(db, subject, routes, body, service):
 def birth(db, subject, selection, request, endpoint):
     """Create and bind only in the dispatch transaction. Abort leaves no empty conversation."""
     if (not enabled("directory") or set(selection) != {"create", "revision"} or
-            not isinstance(selection["create"],dict) or set(selection["create"])-{"title","endpointIds"}):
+            not isinstance(selection["create"],dict) or set(selection["create"])-{"title","endpointIds","template"}):
         conv.changed()
     fingerprint = conv.digest(selection, endpoint)
     old = db.execute("SELECT conversation,fingerprint FROM conversation_births WHERE subject=? AND request=?",
@@ -215,12 +232,32 @@ def birth(db, subject, selection, request, endpoint):
         conv.changed()
     draft = selection["create"]
     ids = draft.get("endpointIds", [endpoint])
+    mode="off"
+    if "template" in draft:
+        saved=template(db,subject,routes)
+        if not saved or draft["template"]!=saved["template"] or endpoint not in saved["endpointIds"]:
+            conv.changed()
+        ids,mode=saved["endpointIds"],saved["mode"]
     if not isinstance(ids,list) or endpoint not in ids:
         conv.changed()
     cid = conv.create(db,subject,title(draft["title"]) if "title" in draft else "新对话",routes,ids,
                       activate_private=False)
+    if mode!="off":
+        db.execute("UPDATE conversation_directory SET sync=? WHERE conversation=?",(mode,cid))
     if "title" not in draft:
         db.execute("UPDATE conversation_directory SET source='placeholder' WHERE conversation=?", (cid,))
     db.execute("INSERT INTO conversation_births VALUES(?,?,?,?)",(subject,request,cid,fingerprint))
     conv.point(db,subject,"web",cid)
     return cid
+
+
+def template(db,subject,routes):
+    saved=db.execute("SELECT * FROM conversation_templates WHERE subject=?",(subject,)).fetchone()
+    if not saved or not enabled("directory"):
+        return
+    members=json.loads(saved["members"])
+    if not all(conv._matches(routes.get(e),g) for e,g in members.items()):
+        return
+    if saved["sync"]!="off" and not enabled("shared-mirror"):
+        return
+    return dict(template=conv.digest(saved["members"],saved["sync"]),mode=saved["sync"],endpointIds=list(members))

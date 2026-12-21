@@ -62,6 +62,8 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         message,
         dispatch["dispatch_id"], context=context,
     )
+    from . import conversation_mirrors
+    conversation_mirrors.pin(db,turn,routes)
     if files:
         decisions.media.web_upload(db,turn,route,files)
     if choice:
@@ -110,6 +112,9 @@ def terminal(db, dispatch, event):
     conv.stop_turns(db, "dispatch=? AND state IN ('queued','running')",
         (dispatch,),
     )
+    from . import conversation_mirrors
+    for item in db.execute("SELECT id FROM conversation_turns WHERE dispatch=? AND state='stopped'",(dispatch,)):
+        conversation_mirrors.project(db,item[0])
     # Do not put shared text in retained private dispatch events.
     return dict(
         type="chat",
@@ -226,6 +231,7 @@ def _command(db, subject, routes, eid, text, message_id):
         return "\n".join(lines)
     if text == "/private":
         conv.point(db, subject, eid, None, message_id)
+        db.execute("UPDATE conversation_mirrors SET paused=1 WHERE destination=?",(eid,))
         return "本私聊已切回独立模式。"
     if text == "/newchat" or text.startswith("/newchat "):
         title = text[8:].strip() or "Telegram 新会话"
@@ -275,6 +281,8 @@ def _receive(db, subject, routes, route, data):
     # cannot be ordered against a delayed update. Commands on this same chat
     # provide an additional, trusted message sequence.
     previous = status["source_message"]
+    from . import conversation_mirrors
+    conflict=conversation_mirrors.reply_conflict(db,route,data["replyTo"],status["active"]) if "replyTo" in data else None
     if (
         type(stamp) is not int
         or stamp <= 0
@@ -286,6 +294,8 @@ def _receive(db, subject, routes, route, data):
         result = STOP
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
+    elif conflict:
+        result = dict(mode="stop",reason=conflict)
     elif not status["active"]:
         result = LEGACY
     elif kind == "media" and not decisions.media.enabled("files"):
@@ -426,6 +436,9 @@ def _operate(db, row, action, data, service):
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
         context_store.completed(db, row, data["answer"])
+        if row["channel"]=="web":
+            from . import conversation_mirrors
+            conversation_mirrors.project(db,row["id"])
     elif action == "stop":
         conv.stop_turns(db, "id=?", (row["id"],))
     else:
