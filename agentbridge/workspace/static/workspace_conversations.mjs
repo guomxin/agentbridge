@@ -1,3 +1,4 @@
+import { createDirectory } from "./workspace_directory.mjs";
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { profileLabel } from "./workspace_skills.mjs";
 import { statusLabel } from "./workspace_results.mjs";
@@ -8,6 +9,7 @@ import { createMemory } from "./workspace_memory.mjs";
 import { createTurnContext } from "./workspace_turn_context.mjs";
 
 export function conversationSelection(conversation, context = conversation?.context) {
+  if (conversation?.create) return {conversation:{create:conversation.create,revision:conversation.revision}};
   return conversation?.revision > 0
     ? {conversation: {id: conversation.activeId, revision: conversation.revision, ...(context ? {context} : {})}}
     : {};
@@ -41,7 +43,7 @@ function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, toast, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, toast, restoreComposer, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -53,6 +55,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const path = "/api/conversations";
   const memory = createMemory({document,$,state,api,getScope,refresh});
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
+  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync});
   const nodes = new Map();
   let inputs = [];
   let saving = false;
@@ -69,7 +72,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         || (result.activeId !== null && !result.conversations.some(item => item.id === result.activeId))) {
       throw new Error("会话状态不完整");
     }
-    return result;
+    return !body && directory ? directory.decorate(result) : result;
   }
 
   function clearSendError() {
@@ -93,6 +96,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function reset() {
+    directory?.reset();
     memory.reset();
     if (state.refreshingWorkspace) turn.suspend();
     else turn.reset();
@@ -121,6 +125,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     open.hidden = !state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web");
     open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
     memory.sync();
+    directory?.update();
     const heading = $("#chat-title");
     heading.textContent = active?.title || "与智能体协作";
     heading.title = active?.title || "";
@@ -132,6 +137,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
       (active && (!member || !active.available)));
     $("#chat-form .send-button").disabled = Boolean(state.hostBlocked || state.turnNeedsReview || form.elements.message.disabled);
     if (state.conversationBlocked) return;
+    if (state.conversation?.create) {
+      notice.hidden=false;
+      notice.textContent="首条发送时创建，仅当前网页宿主可见。";
+      open.disabled=true;
+      return;
+    }
     notice.hidden = !active && open.hidden && !state.conversation?.revision;
     if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请退出共享或关闭会话。";
     else if (active && !member) notice.textContent = "当前宿主未加入此会话。请切换到已加入的宿主，或退出共享。";
@@ -143,6 +154,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   function block(message) {
     if (panel.open) panel.close();
     state.conversationBlocked = true;
+    directory?.reset();
     memory.reset();
     turn.suspend();
     clearSendError();
@@ -464,6 +476,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function bind() {
+    directory?.bind();
     turn.bind();
     memory.bind();
     open.addEventListener("click", async () => {
@@ -488,6 +501,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return change({action:"create", title:title.value.trim(), endpointIds});
     });
   }
-  return {bind, reset, sync, block, load, refresh, render, turn, clearSendError, failSend, savePreference,
+  return {directory, bind, reset, sync, block, load, refresh, render, turn, clearSendError, failSend, savePreference,
     continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }

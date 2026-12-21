@@ -1,3 +1,4 @@
+from tests.test_conversation_openclaw import gateway
 import pytest
 
 from agentbridge.core import conversations as conv, conversation_directory as directory
@@ -63,3 +64,25 @@ def test_title(bad):
         directory.title(bad)
     assert directory.topic("帮我解释一下量子力学",0)=="量子力学"
     assert directory.topic("我的密码",0).startswith("新对话")
+
+
+def test_first_message_is_atomic_and_does_not_switch_private(gateway):
+    service,account,_,view=gateway
+    store=service.workspace
+    args=dict(account_id=account["account_id"],user_subject=account["user_subject"],message="请帮我解释一下量子力学",
+              idempotency_key="first",attachments=[],tasks=service.tasks,attachment_store=service.timeline_attachments,
+              media_base_url=service.trusted_card_base_url,
+              conversation=dict(create=dict(endpointIds=[e["id"] for e in view["endpoints"]]),revision=view["revision"]))
+    with pytest.raises(ValueError):
+        store.accept_chat_request(**{**args,"message":" "})
+    assert len(conv.workspace(store,account)["conversations"])==1
+    dispatch,reused=store.accept_chat_request(**args)
+    assert not reused
+    assert store.accept_chat_request(**args)[1]
+    current=conv.workspace(store,account)
+    assert current["activeId"]!=view["activeId"]
+    assert current["conversations"][0]["title"]=="量子力学"
+    assert next(e for e in current["endpoints"] if e["channel"]=="telegram")["activeId"]==view["activeId"]
+    with store._connect() as db:
+        assert db.execute("SELECT count(*) FROM conversation_turns").fetchone()[0]==1
+        assert db.execute("SELECT count(*) FROM conversation_births").fetchone()[0]==1

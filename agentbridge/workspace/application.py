@@ -1612,7 +1612,7 @@ class WorkspaceApplication:
         if self.gateway is None and not self.host_routes:
             self._gateway()
         message = str(message or "").strip()
-        shared = bool(isinstance(conversation,dict) and conversation.get("id"))
+        shared = bool(isinstance(conversation,dict) and (conversation.get("id") or "create" in conversation))
         normalized_attachments = _validated_chat_attachments(attachments, shared=shared)
         skill_trial = normalize_skill_trial(skill_trial)
         skill_choice = normalize_choice(skill_choice)
@@ -1639,7 +1639,7 @@ class WorkspaceApplication:
             conversation=conversation,
             skill_choice=skill_choice,
             validate_skill_choice=lambda choice: (
-                verify_shared_choice if conversation and conversation.get("id") else verify_choice
+                verify_shared_choice if shared else verify_choice
             )(self.service, account["user_subject"], choice),
             validate_skill_trial=lambda db, trial: self.service.skill_authoring.validate_workspace_trial(
                 db, account['user_subject'], trial),

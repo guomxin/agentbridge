@@ -178,3 +178,35 @@ def handle(db, subject, routes, body, service):
     else:
         raise ValueError("未知的工作台会话操作。")
     return {"saved":True}
+
+
+def birth(db, subject, selection, request, endpoint):
+    """Create and bind only in the dispatch transaction. Abort leaves no empty conversation."""
+    if (not enabled("directory") or set(selection) != {"create", "revision"} or
+            not isinstance(selection["create"],dict) or set(selection["create"])-{"title","endpointIds"}):
+        conv.changed()
+    fingerprint = conv.digest(selection, endpoint)
+    old = db.execute("SELECT conversation,fingerprint FROM conversation_births WHERE subject=? AND request=?",
+                     (subject,request)).fetchone()
+    routes = conv.endpoints(db, subject)
+    if old:
+        if old["fingerprint"] != fingerprint:
+            conv.changed()
+        row = conv.require(db,subject,old["conversation"],routes,endpoint)
+        if row["epoch"] != 1:
+            conv.changed()
+        return old["conversation"]
+    status = conv.cursor(db,subject)
+    if type(selection["revision"]) is not int or status["revision"] != selection["revision"]:
+        conv.changed()
+    draft = selection["create"]
+    ids = draft.get("endpointIds", [endpoint])
+    if not isinstance(ids,list) or endpoint not in ids:
+        conv.changed()
+    cid = conv.create(db,subject,title(draft["title"]) if "title" in draft else "新对话",routes,ids,
+                      activate_private=False)
+    if "title" not in draft:
+        db.execute("UPDATE conversation_directory SET source='placeholder' WHERE conversation=?", (cid,))
+    db.execute("INSERT INTO conversation_births VALUES(?,?,?,?)",(subject,request,cid,fingerprint))
+    conv.point(db,subject,"web",cid)
+    return cid

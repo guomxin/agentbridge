@@ -910,7 +910,14 @@ class WorkspaceStore:
                 if skill_trial is not None and conversation is None:
                     from agentbridge.core.conversations import cursor
                     conversation = {"id": None, "revision": cursor(connection, user_subject)["revision"]}
-                cid = conversation_turns.web_selection(connection, user_subject, conversation)
+                if isinstance(conversation, dict) and "create" in conversation:
+                    from agentbridge.core import conversation_directory
+                    initial = hosts.resolve(connection, account_id, expected_revision=expected_revision,
+                                            instance_id=instance_id)
+                    cid = conversation_directory.birth(connection,user_subject,conversation,
+                                                       shared_key,initial["endpoint_id"])
+                else:
+                    cid = conversation_turns.web_selection(connection, user_subject, conversation)
                 previous = connection.execute(
                     "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
                     (user_subject, idempotency_key, shared_key),

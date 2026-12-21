@@ -117,6 +117,7 @@ const { api, fetchChatStreamResponse } = createWorkspaceRequests({
 const conversations = createConversations({
   document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,
   switchView, loadTaskDetail, executeChatMessage,
+  restoreComposer:choice=>{renderComposerAttachments();if(choice) void skillPicker.expand(choice);},
   reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),
 });
 const { renderMarkdown, groupQueryCards, restoreHistoryCardState, resetHistoryGroups, renderTaskPlan, appendArtifactList } =
@@ -1378,6 +1379,11 @@ async function executeChatMessage(
     await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });
     scope.assertCurrent();
     if (state.conversation?.activeId) {
+      if (state.conversation.create) {
+        conversations.directory.created();
+        await enterWorkspace(state.account);
+        return;
+      }
       if (!contextOverride) await conversations.turn.sent(idempotencyKey);
       state.localMessages.delete(idempotencyKey);
       lifecycle.clearTimer(state.chatTimer);

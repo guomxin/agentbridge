@@ -1,0 +1,206 @@
+// In-memory only. Never persist drafts, attachments or signed references in browser storage.
+export function draftKey(view) {
+  return [view.activeId || "private", view.conversations.find(c=>c.id===view.activeId)?.epoch || 0].join("/");
+}
+
+export function blankView(view, create) {
+  const endpointIds = create.endpointIds || view.endpoints.filter(e=>e.channel==="web").map(e=>e.id);
+  const draft = {id:"draft", epoch:0, available:true, title:create.title || "新对话", endpointIds};
+  return {...view, activeId:"draft", create, context:null, messages:[], earlier:null,
+    conversations:[draft,...view.conversations]};
+}
+
+export function createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync}) {
+  const rail=$("#thread-directory");
+  if (!rail?.querySelector) return;
+  const input=$("#chat-form").elements.message;
+  const list=$("#thread-list"), query=$("#thread-query"), menu=$("#thread-edit");
+  const drafts=new Map(), checks=new Map();
+  let archived=false, offset=0, account, editing, blank, timer, serial=0, busy=false, current, stamp;
+  const post=async body=>{
+    const scope=getScope();
+    const result=await api("/api/conversations",{method:"POST",csrf:true,scope,body:{desktop:1,...body}});
+    scope.assertCurrent();
+    return result;
+  };
+  function reset() {
+    ++serial;
+    clearTimeout(timer);
+    rail.hidden=true;
+    if (menu.open) menu.close();
+    list.replaceChildren();
+    editing=current=stamp=null;
+    if (!state.account || account!==state.account) {
+      account=state.account;
+      blank=null;
+      drafts.clear();
+      checks.clear();
+      offset=0;
+      query.value="";
+      archived=false;
+    }
+  }
+  function decorate(view) {
+    if (account!==state.account) reset();
+    return blank && view.capabilities?.directory ? blankView(view,blank) : view;
+  }
+  function button(label,action) {
+    const el=document.createElement("button");
+    el.type="button";
+    el.textContent=label;
+    el.addEventListener("click",action);
+    return el;
+  }
+  function batch() {
+    $("#thread-batch").hidden=!checks.size;
+    $("#thread-batch").textContent=(archived?"恢复":"归档")+"所选 ("+checks.size+")";
+  }
+  async function read() {
+    const view=state.conversation;
+    if (!view?.capabilities?.directory || state.conversationBlocked) return;
+    const id=++serial;
+    try {
+      const result=await post({action:"directory",query:query.value,archived,offset});
+      if (id!==serial) return;
+      if (offset && !result.items.length) {offset=0; return read();}
+      rail.hidden=false;
+      $("#thread-archive").textContent=archived?"返回最近":"已归档";
+      $("#thread-label").textContent=archived?"已归档":"最近会话";
+      $("#thread-prev").disabled=!offset;
+      $("#thread-next").disabled=!result.more;
+      $("#thread-pages").hidden=!offset&&!result.more;
+      current=result.items.find(r=>r.id===view.activeId);
+      $("#thread-rename").hidden=!current&&!blank;
+      list.replaceChildren();
+      checks.clear();
+      batch();
+      for (const item of result.items) {
+        const row=document.createElement("div");
+        row.className="thread-row";
+        const check=document.createElement("input");
+        check.type="checkbox";
+        check.setAttribute("aria-label","选择 "+item.title);
+        check.onchange=()=>{if (check.checked) checks.set(item.id,item); else checks.delete(item.id); batch();};
+        const open=button((item.pinned?"★ ":"")+item.title,()=>navigate(item));
+        const time=new Date(item.activity*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
+        open.title=item.title+" · "+time;
+        const info=document.createElement("small");
+        info.textContent=(item.ticket?"匹配原文 · ":"")+time+(drafts.has(item.id+"/"+item.epoch)?" · 草稿":"");
+        open.append(info);
+        if (item.id===view.activeId) open.setAttribute("aria-current","true");
+        const more=button("⋯",()=>edit(item));
+        more.setAttribute("aria-label","管理 "+item.title);
+        row.append(check,open,more);
+        list.append(row);
+      }
+      if (!result.items.length) list.textContent=query.value?"未找到可查看的会话":archived?"暂无归档":"还没有会话";
+    } catch {
+      if (id===serial) {list.textContent="会话加载失败"; current=null; $("#thread-rename").hidden=true;}
+    }
+  }
+  function update() {
+    if (!state.conversation?.capabilities?.directory || state.conversationBlocked) {rail.hidden=true; return;}
+    const view=state.conversation;
+    const next=JSON.stringify([view.activeId,view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
+    if (stamp!==next) {stamp=next; void read();}
+  }
+  async function navigate(item) {
+    if (busy || state.conversationBlocked || state.hostChanging) return;
+    if (state.activeStreams.size || input.disabled) return toast("请等待本轮结束。",true);
+    if (state.composerSkillTrial) return toast("请先退出助手试用。",true);
+    const scope=getScope(), old=state.conversation;
+    if (old.activeId===item?.id || (!item && blank)) {
+      if (item?.ticket) await turn.locate(item.ticket);
+      else input.focus();
+      return;
+    }
+    busy=true;
+    $("#chat-form").inert=true;
+    try {
+      if (item) await request(scope,{action:"select",conversationId:item.id});
+      scope.assertCurrent();
+      if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
+        drafts.set(draftKey(old),{value:input.value,files:state.composerAttachments,choice:state.composerSkillChoice,
+          context:turn.saveDraft(),blank:old.create});
+      blank=item?null:drafts.get("draft/0")?.blank || {};
+      await reload(true);
+      if (account!==state.account || state.conversationBlocked || state.conversation?.activeId!==(item?.id||"draft")) return;
+      const key=draftKey(state.conversation), saved=drafts.get(key);
+      if (saved) {
+        input.value=saved.value;
+        state.composerAttachments=saved.files;
+        turn.restoreDraft(saved.context);
+        restoreComposer(saved.choice);
+        drafts.delete(key);
+      }
+      if (item?.ticket) await turn.locate(item.ticket);
+      else input.focus();
+    } catch {
+      if (scope.current()) toast("未切换。请检查会话成员和当前宿主。",true);
+    } finally {busy=false;sync();}
+  }
+  function edit(item) {
+    editing=item;
+    const field=$("#thread-name");
+    field.value=item.title;
+    $("#thread-options").hidden=item.id==="draft";
+    $("#thread-pin").textContent=item.pinned?"取消置顶":"置顶";
+    $("#thread-move").textContent=item.archived?"恢复":"归档";
+    $("#thread-error").textContent="";
+    menu.showModal();
+    field.select();
+  }
+  async function save(payload) {
+    if (busy) return;
+    busy=true;
+    try {
+      if (editing?.id==="draft") {
+        blank.title=payload.title;
+        state.conversation.conversations[0].title=payload.title;
+      } else {
+        await post(payload);
+        if (payload.action==="rename") {
+          const local=state.conversation.conversations.find(c=>c.id===payload.id);
+          if (local) local.title=payload.title;
+        }
+      }
+      menu.close();
+      sync();
+      await read();
+    } catch {
+      const msg="未保存。请检查名称或重新打开以核对最新版本。";
+      if (menu.open) $("#thread-error").textContent=msg;
+      else toast(msg,true);
+      await read();
+    } finally {busy=false;}
+  }
+  function bind() {
+    $("#thread-new").onclick=()=>navigate();
+    $("#thread-rename").onclick=()=>edit(current||state.conversation.conversations[0]);
+    $("#thread-archive").onclick=()=>{archived=!archived;offset=0;void read();};
+    $("#thread-prev").onclick=()=>{offset=Math.max(0,offset-20);void read();};
+    $("#thread-next").onclick=()=>{offset+=20;void read();};
+    $("#thread-batch").onclick=()=>save({action:"archive",value:!archived,items:[...checks.values()]});
+    $("#thread-pin").onclick=()=>save({action:"pin",value:!editing.pinned,items:[editing]});
+    $("#thread-move").onclick=()=>save({action:"archive",value:!editing.archived,items:[editing]});
+    $("#thread-back").onclick=()=>menu.close();
+    menu.addEventListener("close",()=>{editing=null;});
+    $("#thread-form").onsubmit=e=>{
+      e.preventDefault();
+      void save({...editing,action:"rename",title:$("#thread-name").value.trim()});
+    };
+    $("#thread-auto").onclick=async()=>{
+      const row=editing;
+      try {
+        const {title}=await post({...row,action:"suggest"});
+        if (editing===row && globalThis.confirm("改为「"+title+"」并恢复自动命名？"))
+          await save({...row,action:"rename",title,auto:true});
+      } catch {$("#thread-error").textContent="无法恢复，请刷新后重试。";}
+    };
+    query.oninput=()=>{offset=0;clearTimeout(timer);timer=setTimeout(read,180);};
+    globalThis.addEventListener("beforeunload",e=>{
+      if (drafts.size||turn.hasDraft()||state.composerAttachments.length) {e.preventDefault();e.returnValue=true;}
+    });
+  }
+  return {reset,bind,decorate,update,read,created:()=>{blank=null;}};
+}

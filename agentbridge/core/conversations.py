@@ -478,7 +478,7 @@ def view(db, subject, routes, *, service=None, before=None):
     )
 
 
-def create(db, subject, title, routes, ids, source_message=None):
+def create(db, subject, title, routes, ids, source_message=None, *, activate_private=True):
     if (
         not isinstance(title, str)
         or not 1 <= len(title.strip()) <= 48
@@ -503,7 +503,7 @@ def create(db, subject, title, routes, ids, source_message=None):
     )
     for eid in ids:
         db.execute("INSERT INTO conversation_members VALUES(?,?,?)", (cid, eid, routes[eid]["generation"]))
-        if routes[eid]["channel"] == "telegram":
+        if activate_private and routes[eid]["channel"] == "telegram":
             point(db, subject, eid, cid, source_message)
     return cid
 

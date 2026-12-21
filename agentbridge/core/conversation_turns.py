@@ -98,6 +98,9 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
         ),
     )
     context_store.capture(db, turn, route, context, incoming=incoming)
+    if prompt:
+        from .conversation_directory import name_first
+        name_first(db,cid,subject,row["epoch"])
     return turn
 
 

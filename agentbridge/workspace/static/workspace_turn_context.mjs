@@ -411,5 +411,14 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const context=pinned?.context || snapshot();
     return context && skip.checked ? {...context,skipMemory:true} : context;
   }
-  return {reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection, prepare};
+  function saveDraft() {
+    return {focus,quote,pinned,detached,skip:skip.checked,drafts:new Map(drafts)};
+  }
+  function restoreDraft(saved) {
+    ({focus,quote,pinned,detached}=saved);
+    for (const [id,value] of saved.drafts) drafts.set(id,value);
+    skip.checked=saved.skip;
+    render();
+  }
+  return {saveDraft,restoreDraft,locate:seq=>older(seq+1,seq),reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection, prepare};
 }

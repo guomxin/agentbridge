@@ -102,7 +102,27 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg><span>业务助手</span>
           </button>
         </nav>
+        <section id="thread-directory" hidden aria-label="会话目录">
+          <button id="thread-new" type="button">＋ 新对话</button>
+          <input id="thread-query" type="search" maxlength="100" placeholder="搜索会话和原文" aria-label="搜索会话和原文">
+          <div class="thread-tools"><strong id="thread-label">最近会话</strong><button id="thread-archive" type="button">已归档</button></div>
+          <button type="button" id="thread-batch" hidden></button>
+          <div id="thread-list"></div>
+          <div id="thread-pages" hidden><button id="thread-prev" type="button">上一页</button><button id="thread-next" type="button">下一页</button></div>
+        </section>
       </aside>
+      <dialog id="thread-edit" aria-labelledby="thread-edit-label">
+        <form id="thread-form">
+          <label id="thread-edit-label">会话名称<input id="thread-name" required maxlength="48" autocomplete="off"></label>
+          <div id="thread-options">
+            <button type="button" class="secondary" id="thread-auto">恢复自动命名</button>
+            <button type="button" class="secondary" id="thread-pin">置顶</button>
+            <button type="button" class="secondary" id="thread-move">归档</button>
+          </div>
+          <p id="thread-error" role="status"></p>
+          <div class="thread-tools"><button type="button" id="thread-back" class="secondary">取消</button><button type="submit" class="primary">保存名称</button></div>
+        </form>
+      </dialog>
       <header class="topbar">
         <div class="brand-lockup compact"><span class="brand-mark" aria-hidden="true"></span><strong>Agent Workspace</strong></div>
         <div class="topbar-actions">
@@ -180,7 +200,8 @@
             <button id="refresh-chat" class="secondary" type="button" title="刷新对话">刷新</button>
           </header>
           <div class="conversation-bar">
-            <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>共享会话</button>
+            <button id="thread-rename" class="secondary" type="button" hidden>改名</button>
+            <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>会话设置</button>
             <button type="button" class="secondary" id="memory-open" aria-haspopup="dialog" aria-controls="memory-panel" hidden>记忆与偏好</button>
             <p id="conversation-notice" role="status" hidden></p>
           </div>
