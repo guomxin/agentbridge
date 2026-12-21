@@ -59,6 +59,9 @@ def initialize(db):
             generation TEXT NOT NULL, input_hash TEXT NOT NULL, mode TEXT NOT NULL);
     """)
 
+    from . import conversation_directory
+    conversation_directory.initialize(db)
+
 
 def digest(*fields):
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
@@ -451,10 +454,12 @@ def view(db, subject, routes, *, service=None, before=None):
                         )
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
+    from .conversation_directory import capabilities
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
     return dict(
+        capabilities=capabilities(),
         **({"memoryReading":True} if memory["reading"] else {}),
         **({"memoryPending":True} if pending else {}),
         **({"context": context} if context else {}),
@@ -517,6 +522,9 @@ def workspace(store, account, body=None, *, service=None):
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if isinstance(body, dict) and "desktop" in body:
+            from . import conversation_directory
+            return conversation_directory.handle(db, subject, routes, body, service)
         if isinstance(body, dict) and body.get("action") == "taskFocus":
             from . import conversation_task_focus
             return conversation_task_focus.workspace(db,subject,routes,body,service)
@@ -595,6 +603,8 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
         return
     if action not in ("clear", "close") or (action == "clear" and cid != status["active"]):
         changed()
+    from . import conversation_directory
+    conversation_directory.reset(db, cid)
     decisions.erase(db, cid)
     # A cleared turn remains a dedupe tombstone. Never recreate its contents from an old receipt.
     db.execute(

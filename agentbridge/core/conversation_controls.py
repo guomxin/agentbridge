@@ -28,6 +28,7 @@ FEATURES = frozenset(
         "opinion-preferences",
         "files",
         "extraction",
+        "directory", "auto-title", "pages", "scope-preview", "shared-mirror",
         "page-model",
     }
 )

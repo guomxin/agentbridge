@@ -1,0 +1,180 @@
+"""Owner-only desktop protocol. All writes share the authenticated workspace transaction."""
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+
+from . import conversations as conv
+from .conversation_controls import enabled
+from .chat_mirror import public_mirror_text
+
+
+def initialize(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS conversation_directory(
+        conversation TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'manual',
+        title_revision INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+        sync TEXT NOT NULL DEFAULT 'off', sync_revision INTEGER NOT NULL DEFAULT 0,
+        sync_after INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS conversation_activity ON conversation_turns(conversation,epoch,created DESC);
+    CREATE TABLE IF NOT EXISTS conversation_births(
+        subject TEXT NOT NULL, request TEXT NOT NULL, conversation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        PRIMARY KEY(subject,request));
+    CREATE TABLE IF NOT EXISTS conversation_pages(
+        surface TEXT PRIMARY KEY, subject TEXT NOT NULL, login TEXT NOT NULL, touched REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS conversation_bound_turns(
+        turn TEXT PRIMARY KEY, surface TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS conversation_templates(
+        subject TEXT PRIMARY KEY, members TEXT NOT NULL, sync TEXT NOT NULL);
+    INSERT OR IGNORE INTO conversation_directory(conversation) SELECT id FROM conversations;
+    CREATE TRIGGER IF NOT EXISTS conversation_new AFTER INSERT ON conversations BEGIN
+        INSERT OR IGNORE INTO conversation_directory(conversation) VALUES(NEW.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS conversation_removed AFTER DELETE ON conversations BEGIN
+        DELETE FROM conversation_directory WHERE conversation=OLD.id;
+    END;
+    """)
+
+
+def capabilities():
+    return {key: 1 for key in ("directory", "auto-title", "pages", "scope-preview", "shared-mirror")
+            if enabled(key)}
+
+
+def title(value):
+    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 48
+            or any(unicodedata.category(c).startswith("C") for c in value)
+            or not public_mirror_text(value) or re.search(
+                r"(?i)://|www\.|@|密码|口令|密钥|验证码|token|cookie|secret|password|[0-9]{7}", value)):
+        raise ValueError("请输入可公开显示的名称，长度为 1 到 48 字，请勿包含链接或凭据。")
+    return value.strip()
+
+
+def topic(text, created):
+    fallback = datetime.fromtimestamp(created, timezone.utc).astimezone().strftime("新对话 · %m月%d日 %H:%M")
+    if not public_mirror_text(text):
+        return fallback
+    for pattern, name in [(r"待办|审批|补签|请假", "OA 待办"), (r"日志|日报", "工作日志整理"),
+                          (r"文稿|草稿", "文稿整理")]:
+        if re.search(pattern, text):
+            return name
+    text = re.sub(r"^(?:你好[，, ]*|请|帮我|给我|麻烦|介绍一下|解释一下)+", "", text.strip()).strip("，。！?？ ")
+    if (not re.fullmatch(r"[\u4e00-\u9fffA-Za-z ]{3,40}", text)
+            or re.search(r"申请|意见|姓名|金额|电话|我的|用户|员工|证件|附件|地址|账号|联系|工资|同意|驳回", text)):
+        return fallback
+    try:
+        return title(text)[:20]
+    except ValueError:
+        return fallback
+
+
+def name_first(db, cid, subject, epoch):
+    if not enabled("auto-title"):
+        return
+    first = db.execute("""SELECT prompt,created FROM conversation_turns WHERE conversation=? AND
+        subject=? AND epoch=? ORDER BY ticket LIMIT 1""", (cid, subject, epoch)).fetchone()
+    if first and db.execute("""UPDATE conversation_directory SET source='auto',title_revision=title_revision+1
+        WHERE conversation=? AND source='placeholder' AND EXISTS(SELECT 1 FROM conversations
+        WHERE id=? AND subject=? AND epoch=?)""", (cid, cid, subject, epoch)).rowcount:
+        db.execute("UPDATE conversations SET title=? WHERE id=?", (topic(*first), cid))
+
+
+def reset(db, cid):
+    if db.execute("""UPDATE conversation_directory SET source='placeholder',title_revision=title_revision+1
+        WHERE conversation=? AND source='auto'""", (cid,)).rowcount:
+        db.execute("UPDATE conversations SET title='新对话' WHERE id=?", (cid,))
+
+
+def _match(db, service, row, query, cache):
+    from . import conversation_decisions as decisions
+    # Only ordinary public text is searchable. Recheck dependencies even for exact matches.
+    for turn in conv.recent(db, row["id"], row["epoch"], limit=10000, budget=10000000):
+        if (not turn["skill"] and not turn["reply_hash"] and not decisions.media.restricted(db, turn["id"])
+                and not db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=?", (turn["id"],)).fetchone()
+                and any(query in (public_mirror_text(turn[k]) or "").casefold() for k in ("prompt", "answer"))
+                and decisions.permitted(db, service, turn, cache)):
+            return turn["ticket"]
+
+
+def directory(db, subject, routes, body, service):
+    query, offset = body.get("query", ""), body.get("offset", 0)
+    if (not isinstance(query, str) or len(query) > 100 or type(offset) is not int or offset < 0
+            or type(body.get("archived", False)) is not bool):
+        conv.changed()
+    query = query.casefold().strip()
+    cache, result = {"audience":"web"}, []
+    for row in db.execute("""SELECT c.*,d.*,COALESCE((SELECT MAX(created) FROM conversation_turns t
+        WHERE t.conversation=c.id AND t.subject=c.subject AND t.epoch=c.epoch
+        AND state IN ('answered','running','queued')),c.created) activity
+        FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+        WHERE subject=? AND archived=? ORDER BY pinned DESC,activity DESC,c.id""",
+        (subject, body.get("archived", False))):
+        cid = row["id"]
+        if not conv.available(db, cid, routes) or not any(
+                routes[e]["channel"] == "web" for e in conv.members(db, cid)):
+            continue
+        ticket = None
+        if query and query not in row["title"].casefold():
+            ticket = _match(db, service, row, query, cache)
+            if not ticket:
+                continue
+        result.append(dict(id=cid,title=row["title"],source=row["source"],epoch=row["epoch"],
+                           titleRevision=row["title_revision"],revision=row["revision"],activity=row["activity"],
+                           pinned=bool(row["pinned"]),archived=bool(row["archived"]),sync=row["sync"],
+                           syncRevision=row["sync_revision"],ticket=ticket))
+    return dict(items=result[offset:offset+20], more=len(result)>offset+20, capabilities=capabilities())
+
+
+def owner(db, subject, routes, item):
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or type(item.get("epoch")) is not int:
+        conv.changed()
+    row = db.execute("""SELECT c.*,d.* FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+        WHERE subject=? AND id=? AND epoch=?""", (subject, item["id"], item["epoch"])).fetchone()
+    if (not row or not conv.available(db, row["id"], routes)
+            or not any(routes[e]["channel"]=="web" for e in conv.members(db, row["id"]))):
+        conv.changed()
+    return row
+
+
+def handle(db, subject, routes, body, service):
+    if type(body.get("desktop")) is not int or body["desktop"] != 1 or not enabled("directory"):
+        conv.changed()
+    action = body.get("action")
+    if action == "directory":
+        return directory(db, subject, routes, body, service)
+    if action in ("rename", "suggest"):
+        row = owner(db, subject, routes, body)
+        if type(body.get("titleRevision")) is not int or row["title_revision"] != body["titleRevision"]:
+            conv.changed()
+        auto = body.get("auto") is True or action == "suggest"
+        if auto:
+            if not enabled("auto-title"):
+                conv.changed()
+            first = db.execute("""SELECT prompt,created FROM conversation_turns WHERE conversation=?
+                AND epoch=? AND state='answered' ORDER BY ticket LIMIT 1""",(row["id"],row["epoch"])).fetchone()
+            name = topic(*first) if first else "新对话"
+            if action == "suggest":
+                return dict(title=name)
+            if body.get("title") != name:
+                conv.changed()
+        else:
+            name = title(body.get("title"))
+        db.execute("UPDATE conversations SET title=? WHERE id=?", (name,row["id"]))
+        db.execute("UPDATE conversation_directory SET source=?,title_revision=title_revision+1 WHERE conversation=?",
+                   ("auto" if auto else "manual",row["id"]))
+    elif action in ("pin", "archive"):
+        items = body.get("items")
+        if not isinstance(items,list) or not 1<=len(items)<=50 or type(body.get("value")) is not bool:
+            conv.changed()
+        for item in items:
+            row = owner(db,subject,routes,item)
+            if type(item.get("revision")) is not int or item["revision"] != row["revision"]:
+                conv.changed()
+            field = "archived" if action=="archive" else "pinned"
+            value = int(time.time()*1000000) if action=="pin" and body["value"] else int(body["value"])
+            db.execute(f"UPDATE conversation_directory SET {field}=?,revision=revision+1 WHERE conversation=?",
+                       (value,row["id"]))
+    else:
+        raise ValueError("未知的工作台会话操作。")
+    return {"saved":True}
