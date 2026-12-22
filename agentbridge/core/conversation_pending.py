@@ -1128,6 +1128,8 @@ def clarify_scope(service, claim, host, still_active):
                 purpose="task",
             )
     except ChooseList as exc:
+        if exc.reason == "pending_unseen":
+            return exc.decision("task")
         return direct(str(exc), "clarify", "pending_ambiguous", purpose="task")
     except SelectionError as exc:
         if exc.reason == "oa_login" and still_active():

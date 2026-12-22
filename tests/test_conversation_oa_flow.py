@@ -489,7 +489,8 @@ def test_named_scope_revalidates_snapshot(lab, shared_oa, scenario):
     assert not lab.oa.writes
 
 
-def test_web_locates_presented_origin_without_importing_its_authority(lab, shared_oa):
+@pytest.mark.parametrize("first_message", [False, True])
+def test_web_locates_presented_origin_without_importing_its_authority(lab, shared_oa, monkeypatch, first_message):
     from agentbridge.core import conversations as conv
 
     lab.oa.data["affairs"].clear()
@@ -503,8 +504,17 @@ def test_web_locates_presented_origin_without_importing_its_authority(lab, share
         lab.cid = conv.create(db, OWNER, "Other", routes, [eid])
         for surface in (eid, "web"):
             conv.point(db, OWNER, surface, lab.cid)
-    assert not shared_oa("办理补签单")[1]
-    assert "businessOrigins" not in view(lab)["messages"][-1]
+    if first_message:
+        from agentbridge.core import conversation_turns
+        enqueue = conversation_turns._enqueue
+
+        def first(*args, **kwargs):
+            return enqueue(*args, **dict(kwargs, context=None))
+
+        monkeypatch.setattr(conversation_turns, "_enqueue", first)
+    else:
+        assert not shared_oa("办理补签单")[1]
+        assert "businessOrigins" not in view(lab)["messages"][-1]
     answer, tid = shared_oa("办理所有的业务结算单")
     current = view(lab)
     assert not tid and current["activeId"] == lab.cid, answer

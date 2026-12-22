@@ -445,7 +445,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const sourceLabel = [message.role === "user" && hostName(message), channel,
           ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
         ].filter(Boolean).join(" · ");
-        const node = messageElement({...cardMessage(message, linked), timestamp:message.createdAt, sourceLabel});
+        const rendered = origins.length
+          ? {...message, text:"其他会话有匹配记录。请进入原会话核对后继续，本次未办理。"}
+          : cardMessage(message, linked);
+        const node = messageElement({...rendered, timestamp:message.createdAt, sourceLabel});
         if (message.oaRows) appendSelection(node,message.oaRows);
         for (const origin of origins) {
           const button = document.createElement("button");

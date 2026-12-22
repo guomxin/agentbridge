@@ -289,8 +289,10 @@ def web_origins(db, service, row, routes):
         return
     kind, family = _kind(row["prompt"])
     if not kind or not db.execute(
-        """SELECT 1 FROM conversation_turn_contexts WHERE turn=? AND selection IS NULL
-           AND json_extract(options,'$.decision.reason') IN ('pending_unavailable','task_unavailable','task_receipt')
+        """SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+           AND (selection IS NULL OR (selection='unavailable_view' AND sources='[]' AND selected IS NULL))
+           AND json_extract(options,'$.decision.reason') IN
+               ('pending_unavailable','pending_unseen','task_unavailable','task_receipt')
            AND json_extract(options,'$.decision.onlyCurrent')=0""", (row["id"],)
     ).fetchone():
         return
