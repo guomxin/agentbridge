@@ -1414,6 +1414,9 @@ class CentralCapabilityService:
                             "keepalive_session",
                             probe_session,
                         )
+                        if (session["system_id"] == "oa" and
+                                _oa_deferred(session, self.sessions.latest_event(session["session_id"]))):
+                            probe_session = getattr(adapter, "recheck_keepalive_session", probe_session)
                     probe = probe_session(worker)
                     self.session_states.save(
                         session["session_id"],
@@ -6024,6 +6027,7 @@ class CentralCapabilityService:
         return session_response(
             session,
             activity_lease_seconds=self.session_keepalive_lease_seconds,
+            latest_event=self.sessions.latest_event(session["session_id"]) if session["system_id"] == "oa" else None,
         )
 
     @staticmethod
@@ -6236,9 +6240,21 @@ def _session_runtime_next_action(
     }
 
 
+def _oa_deferred(session, event):
+    if (session.get("system_id") != "oa" or session.get("state") != "active"
+            or not event or event.get("event_type") != "check_deferred"):
+        return False
+    checked = _parse_utc(event.get("created_at"))
+    return bool(checked and all(
+        not stamp or stamp < checked
+        for stamp in (_parse_utc(session.get("last_verified_at")), _parse_utc(session.get("last_keepalive_at")))
+    ))
+
+
 def session_response(
     session: dict,
     *,
+    latest_event: dict | None = None,
     activity_lease_seconds: float | None = None,
 ) -> dict:
     last_user_activity = session.get("last_user_activity_at")
@@ -6260,7 +6276,11 @@ def session_response(
         keepalive_state = "eligible"
     else:
         keepalive_state = "outside_lease"
-    if keepalive_state == "eligible":
+    if _oa_deferred(session, latest_event):
+        keepalive_state = "check_deferred"
+        session_state_basis = "check_deferred"
+        keepalive_explanation = "最近一次 OA 登录核验未通过，请在会话中发送「登录 OA」重新核验。"
+    elif keepalive_state == "eligible":
         session_state_basis = "maintained"
         keepalive_explanation = (
             "Recent user activity is within the controlled keepalive lease."

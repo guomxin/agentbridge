@@ -390,6 +390,14 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
             return denied
         snapshot=dict(row)
         shared = managed(db, subject, row["task_id"])
+        if shared and snapshot["kind"] == "public_status":
+            # The stored delivery remains a fixed event receipt. Project only
+            # reauthorised terminal facts, never a title, prompt or form value.
+            from . import conversation_cards, conversation_tasks
+            task = db.execute(conversation_tasks._JOIN + " WHERE b.task_id=? AND b.subject=?",
+                              (row["task_id"], subject)).fetchone()
+            if task and (result := conversation_cards.result_text(db, task)):
+                snapshot["public_text"] = result
     reply={"available":True,"leaseExpiresAt":snapshot["due"],"sourceEventId":snapshot["event_id"],
            "sourceTaskId":snapshot["task_id"],"notificationKind":snapshot["kind"]}
     if snapshot["kind"] == "public_status":

@@ -1277,11 +1277,12 @@ class AdminControlPlane:
         }
 
     def _session_projection(self, record: dict) -> dict:
+        latest_event = self.service.sessions.latest_event(record["session_id"])
         status = session_response(
             record,
             activity_lease_seconds=self.service.session_keepalive_lease_seconds,
+            latest_event=latest_event,
         )
-        latest_event = self.service.sessions.latest_event(record["session_id"])
         return {
             "session_id": record["session_id"],
             "user_subject": record["user_subject"],

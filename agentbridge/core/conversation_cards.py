@@ -72,6 +72,47 @@ def progress(db, tid, task=None):
     )
 
 
+def result_label(db, task, status):
+    """Project only catalog labels and the authoritative task outcome."""
+    from . import actionable_results as actions
+    from .conversation_login import SYSTEMS
+    from .conversation_oa_selection import WORKFLOW_NAMES
+    from .conversation_tasks import _STATUS
+
+    state = _STATUS[status]
+    if task["kind"] == "login":
+        system = SYSTEMS.get(task["request_hash"])
+        if system:
+            return system + " 登录" + {"succeeded": "成功", "failed": "未完成"}.get(status, state)
+    if task["kind"] == "fill":
+        return "工作日志 · " + state
+    if task["kind"] not in ("single", "batch"):
+        return state
+    name = "OA 待办"
+    try:
+        key = db.execute("SELECT command FROM conversation_pending WHERE task=? AND subject=?",
+                         (task["task_id"], task["subject"])).fetchone()
+        if key:
+            _, command = actions._load_command(db, task["subject"], task["task_id"], key[0])
+            labels = {WORKFLOW_NAMES[item["display_summary"]["profile"]] for item in command["selectedItems"]}
+            if len(labels) == 1:
+                name = labels.pop()
+    except (ValueError, KeyError, TypeError):
+        pass
+    if status == "succeeded":
+        state = "办理成功" if task["kind"] == "single" else "全部办理成功"
+    return name + " · " + state
+
+
+def result_text(db, task):
+    from .conversation_tasks import _STATUS
+    status = task["status"]
+    if status in _STATUS and status not in ACTIVE_TASK_STATUSES and task["kind"] != "query":
+        return " · ".join(filter(None, (
+            result_label(db, task, status), progress(db, task["task_id"], task)
+        ))) + "。"
+
+
 def describe(db, task, status):
     from .business_draft_profiles import BY_ID
     from .conversation_tasks import _STATUS
@@ -79,6 +120,7 @@ def describe(db, task, status):
     tid, iid = task["task_id"], task["current_interaction_id"]
     card = dict(progress=progress(db, tid, task), label=_STATUS[status], action=None)
     if status not in ACTIVE_TASK_STATUSES:
+        card["label"] = result_label(db, task, status)
         return card
     if not enabled("task-actions") or not enabled("presentation-use"):
         card.update(label="共享办理已暂停")

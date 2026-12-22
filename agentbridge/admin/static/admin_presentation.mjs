@@ -10,7 +10,7 @@ export const statusText = {
   submitted: "已填写", approved: "已授权", rejected: "已拒绝", consumed: "已使用", superseded: "已替换",
   paused: "已暂停", available: "可用", selected: "已选择", awaiting_selection: "待选择",
   observe_only: "只读接续", resume: "恢复执行", follow_up: "后续操作", pull: "网页拉取", direct: "聊天直推",
-  eligible: "保活中", outside_lease: "未保活（超期）", activity_unknown: "活动未知", not_configured: "未配置",
+  check_deferred: "待核验", eligible: "保活中", outside_lease: "未保活（超期）", activity_unknown: "活动未知", not_configured: "未配置",
   ready: "同步就绪", waiting_activity: "等待微信活动",
   waiting: "等待中", open: "待处理", investigating: "调查中", resolved: "已解决", suppressed: "已抑制", archived: "已归档",
   healthy: "健康", unavailable: "不可用", meeting: "达标", breached: "未达标", insufficient_data: "数据不足",
@@ -57,6 +57,9 @@ export function boundaryLabel(value) {
 export function shortId(value) { return value ? `${escapeHtml(value.slice(0, 8))}…` : "--"; }
 export function badge(value) { return `<span class="status ${statusClass(value)}">${escapeHtml(statusText[value] || value || "未知")}</span>`; }
 export function sessionStateBadge(session) {
+  if (session.state === "active" && session.session_state_basis === "check_deferred") {
+    return '<span class="status warn" title="暂时无法确认登录状态">登录待核验</span>';
+  }
   if (session.state === "active" && session.session_state_basis === "last_confirmed") {
     return `<span class="status warn" title="当前没有实时校验；这是最后一次确认成功时保存的状态">上次确认有效</span>`;
   }

@@ -377,13 +377,14 @@ def resolve(
         )
         from .conversation_oa_selection import scope_request
         if claim and scope_request(question):
+            from dataclasses import replace
             from .conversation_pending import clarify_scope
             if disabled or auto_disabled:
                 return notice("本轮已禁用助手，未操作待办。", "decline", "skill_disabled")
             if decision.get("id") not in (None, "oa-pending") or conversation_compaction.only_current(question):
                 return notice("原清单与本轮助手或材料范围不一致，未操作。", "clarify", "task_scope")
             _require(_authorized(service, subject, token, host) and still_active())
-            return clarify_scope(service, claim)
+            return clarify_scope(service, replace(claim, message=question), host, still_active)
         if claim and (disabled or auto_disabled) and comments(normalized) and (
             "日志" in normalized or log_followups.interpret(normalized)
         ):

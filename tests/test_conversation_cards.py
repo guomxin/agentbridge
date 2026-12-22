@@ -427,3 +427,44 @@ def test_mixed_items_each_have_their_own_card(lab, shared_oa):
         execution.cycle(lab.service)
     assert len(lab.oa.writes) == len(labels)
     assert batch(lab, tid)[2:] == (4, 0)
+
+
+@pytest.mark.parametrize("profile", FULL_REVIEW_PROFILES)
+@pytest.mark.parametrize("channel", ["telegram", "web"])
+def test_named_workflow_card_and_result(lab, shared_oa, chats, paired, profile, channel):
+    from agentbridge.core.conversation_oa_selection import WORKFLOW_NAMES
+
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-business", profile=profile)
+    name = WORKFLOW_NAMES[profile]
+    scope = "办理所有的" + name
+    if channel == "telegram":
+        chats(QUERY)
+        preview = chats(scope)
+        assert "匹配 1 项" in preview.text, preview.text
+        tid = chats("办理候选 第 1 项待办", reply=preview.mid).task
+    else:
+        shared_oa(QUERY)
+        displayed(lab)
+        preview, _ = shared_oa(scope)
+        assert "匹配 1 项" in preview, preview
+        prefix = view(lab)["messages"][-1]["oaRows"]["prefix"]
+        displayed(lab)
+        _, tid = shared_oa(prefix + " 第 1 项待办")
+    assert tid and view(lab)["messages"][-1]["task"]["card"]["action"] == "open"
+    assert not lab.oa.writes
+    endpoint = None
+    if channel == "telegram":
+        (item,) = paired[0]()
+        endpoint = paired[1](item, "issue")["interaction"]["presentation"]["endpointId"]
+        assert paired[1](item, "begin")["allowed"]
+    aid = approve(lab, tid, endpoint)
+    execution.cycle(lab.service)
+    auth = lab.service.write_authorizations.get(aid)
+    assert lab.service.operations.get(auth["commit_operation_id"])["result"]["verification"]["confirmed"]
+    card = view(lab)["messages"][-1]["task"]["card"]
+    assert card["action"] is None and card["label"] == name + " · 办理成功"
+    if channel == "telegram":
+        (result,) = paired[0]()
+        assert card["label"] in paired[1](result, "issue")["publicText"]
+    assert len(lab.oa.writes) == 1

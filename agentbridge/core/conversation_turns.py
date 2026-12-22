@@ -70,12 +70,12 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         db.execute("INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)", (turn, json.dumps(choice)))
 
 
-def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None, *, context=None, incoming=None):
+def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None, *, context=None, incoming=None, business_reply=False):
     row = conv.require(db, subject, cid, routes, eid)
     route = routes[eid]
     now = time.time()
     pointer = conv.cursor(db, subject, "web" if dispatch else eid)
-    if pointer["active"] != cid:
+    if pointer["active"] != cid and not (business_reply and incoming and route["channel"] == "telegram"):
         conv.changed()
     turn = str(uuid4())
     db.execute(
@@ -102,6 +102,9 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     if dispatch and pages.surface()!="web":
         db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)",(turn,pages.surface()))
     context_store.capture(db, turn, route, context, incoming=incoming)
+    if business_reply:
+        from .conversation_inbox import bind
+        bind(db, turn, pointer["active"])
     if prompt:
         from .conversation_directory import name_first
         name_first(db,cid,subject,row["epoch"])
@@ -299,7 +302,7 @@ def _receive(db, subject, routes, route, data, service=None):
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
     elif (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
-        _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data)
+        _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data, business_reply=True)
         result = dict(mode="shared")
     elif conflict:
         result = dict(mode="stop",reason=conflict)
@@ -343,7 +346,7 @@ def _open(db, row, data, run, service):
         return STOP
     if service and row["channel"] == "telegram" and row["state"] == "queued" and not row["run"]:
         from . import conversation_inbox
-        row = conversation_inbox.numbered(db, service, row, prompt)
+        row = conversation_inbox.locate(db, service, row, prompt)
     if db.execute(
         """SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=? AND ticket<?
         AND state IN ('queued','running') AND deadline>?""",

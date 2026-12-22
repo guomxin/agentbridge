@@ -425,14 +425,19 @@ def view(db, subject, routes, *, service=None, before=None):
                     # Display only the newly authorised projection. It does not
                     # issue a signature for, or acknowledge, the old list.
                     from .conversation_document_evidence import directory
-                    safe = directory(db, service, turn, cache, project=True)
+                    from .conversation_pending import history
+                    safe = directory(db, service, turn, cache, project=True) or history(service, db, turn)
                     if safe:
-                        messages.append(dict(role="assistant", text=safe, instanceId=turn["instance"],
+                        messages.append(dict(role="assistant", readOnlyHistory=True, text=safe, instanceId=turn["instance"],
                             hostType=turn["host"], channel=turn["channel"], seq=2 * turn["ticket"],
                             createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat()))
                     continue
                 task = decisions.conversation_tasks.describe(db, service, turn, cache)
                 choices=None
+                origins = None
+                if not task and turn["channel"] == "web" and turn["id"] == window[-1]["id"] and not before:
+                    from .conversation_inbox import web_origins
+                    origins = web_origins(db, service, turn, routes)
                 if task and task.get("kind")=="query":
                     from .conversation_pending import row_choices
                     choices=row_choices(db,service,turn)
@@ -455,6 +460,7 @@ def view(db, subject, routes, *, service=None, before=None):
                                and not turn["declined_document"]
                                and not (turn["attempt"] and conversation_document_output.no_draft(turn["answer"])) else {}),
                             **({"oaRows":choices} if idx and choices else {}),
+                            **({"businessOrigins": origins} if idx and origins else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
                             text=(conversation_cards.public_answer(turn[column], task) if idx else

@@ -1177,3 +1177,20 @@ test("shared business cards open the latest verified item directly and never rep
   assert.equal(publicCommand("办理清单 abc12345 第 2、4 项待办"),"办理第 2、4 项待办");
   assert.equal(publicCommand("继续原任务 ABC12345"),"继续原任务");
 });
+
+test("business navigation selects a verified conversation and never carries a draft or command", async () => {
+  const f = await fixture({...active, messages:[
+    {...active.messages[1], businessOrigins:[{id:"b",created:1788000000}]},
+  ]});
+  f.ui.render();
+  const open = descendants(f.$("#chat-messages")).find(n => n.tag === "button" && n.textContent.startsWith("查看原会话 · 网页"));
+  f.input.value = "保留草稿";
+  await open.events.click();
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.input.value, "保留草稿");
+  f.input.value = "";
+  await open.events.click();
+  assert.equal(f.posts[0].action, "select");
+  assert.equal(f.posts[0].conversationId, "b");
+  assert.deepEqual(f.sends, []);
+});

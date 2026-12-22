@@ -120,6 +120,7 @@ test('native dialog cancel honors locked forms and clears normal actions',async(
 });
 test('status projections retain unknown and last-confirmed session distinctions',()=>{
   assert.match(badge('outcome_unknown'),/结果未知/);assert.match(sessionStateBadge({state:'active',session_state_basis:'last_confirmed'}),/上次确认有效/);
+  assert.match(sessionStateBadge({state:'active',session_state_basis:'check_deferred'}),/登录待核验/);
   assert.match(sessionStateBadge({state:'active',session_state_basis:'real_time'}),/有效/);
   assert.equal(fmtBytes(1024),'1.0 KB');assert.equal(fmtDuration(1000),'1.0 秒');
 });

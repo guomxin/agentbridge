@@ -99,7 +99,10 @@ def live(db, row, pointer):
         ).fetchone()
         if bound:
             return _valid(db, row["subject"], bound[0])
-    return pointer["active"] == row["conversation"] and pointer["revision"] == row["cursor_revision"]
+    if pointer["active"] != row["conversation"]:
+        from .conversation_inbox import bound
+        return bound(db, row, pointer)
+    return pointer["revision"] == row["cursor_revision"]
 
 
 def pending(db, subject, cid):

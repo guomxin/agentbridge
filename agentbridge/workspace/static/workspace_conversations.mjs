@@ -46,6 +46,11 @@ export function canContinueSharedTask(conversation, task) {
 // supply the current batch position or suggest an action on a later item.
 function cardMessage(message, task) {
   if (!task?.card) return message;
+  if (!resumable(task.status)) {
+    if (task.kind === "login") return {...message, text:task.card.label};
+    if (task.kind === "batch" && message.text.startsWith("已为所选 "))
+      return {...message, text:"本批次办理结果见下方记录。"};
+  }
   const first = message.text.match(/^已为所选 (\d+) 项 OA 待办发起核对，尚未提交。/);
   if (first) return {...message, text:"已选 " + first[1] + " 项 OA 待办。" +
     (task.kind === "batch" ? "请逐项核对，每次确认只提交当前一项。" : "")};
@@ -378,7 +383,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const group = document.createElement("div");
     group.className = "shared-task-actions";
     const label = document.createElement("span");
-    if (task.kind === "query" && task.status === "succeeded" && message.oaRows?.rows) return;
+    if (task.kind === "query" && task.status === "succeeded" && message.oaRows) return;
     if (task.card) {
       group.className += " shared-business-card";
       label.textContent = [task.title, task.card.progress, task.card.action !== "open" && task.card.label].filter(Boolean).join(" · ");
@@ -428,7 +433,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
       // Task status can change on a different client without a new message.
       const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
       const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
-      const key = "shared:" + message.seq + ":" + JSON.stringify(message.oaRows||null) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const origins = (message.businessOrigins || []).map(origin => {
+        const item = state.conversation.conversations.find(c => c.id === origin.id && c.available);
+        return item && {id:item.id, title:item.title, created:origin.created};
+      }).filter(Boolean);
+      const key = "shared:" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -438,6 +447,15 @@ export function createConversations({document, $, state, api, getScope, reload, 
         ].filter(Boolean).join(" · ");
         const node = messageElement({...cardMessage(message, linked), timestamp:message.createdAt, sourceLabel});
         if (message.oaRows) appendSelection(node,message.oaRows);
+        for (const origin of origins) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "secondary";
+          const time = new Date(origin.created * 1000).toLocaleString("zh-CN", {dateStyle:"short", timeStyle:"short"});
+          button.textContent = "查看原会话 · " + origin.title + " · " + time;
+          button.addEventListener("click", () => change({action:"select", conversationId:origin.id}));
+          node.append(button);
+        }
         if (task) appendTaskActions(node, task, message);
         if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);

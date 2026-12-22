@@ -1588,6 +1588,37 @@ class CentralCapabilityServiceTests(unittest.TestCase):
                 self.assertIsNotNone(refreshed["last_keepalive_at"])
                 self.assertEqual(service.session_states.load(session_id), worker.capture_session_state.return_value)
 
+    def test_deferred_oa_check_needs_independent_login_evidence(self):
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed), TemporaryDirectory() as tmp:
+                home = {"url": BASE_URL, "status": 200, "content_type": "text/html", "body": b""}
+                service, worker, session = self._keepalive_confirmation_fixture(tmp, home, template_status=401)
+                service.session_keepalive_lease_seconds = 28800
+                url = service.adapter.template_center_url
+                worker.request.side_effect = [{"status": 401, "url": url}] * 2 + [_oa_template_response(url)]
+                protected = "http://oa.example.test/seeyon/collaboration/collaboration.do?method=listDone"
+                worker.request_bytes.side_effect = [home, home, {
+                    **home, "url": protected, "body": _OA_LOGIN_FORM if confirmed else b"unknown",
+                }]
+                def cycle():
+                    return service.run_session_keepalive_cycle(activity_lease_seconds=28800)
+                def status():
+                    return service._session_response(service.sessions.get(session["session_id"]))
+                self.assertEqual(cycle()["deferred"], 1)
+                self.assertFalse(status()["keepaliveActive"])
+                self.assertEqual(status()["sessionStateBasis"], "check_deferred")
+                result = cycle()
+                self.assertEqual(worker.request_bytes.call_args.args, ("GET", protected))
+                worker.capture_session_state.assert_not_called()
+                if confirmed:
+                    self.assertEqual(result["expired"], 1)
+                    self.assertEqual(status()["status"], "expired")
+                else:
+                    self.assertEqual(result["deferred"], 1)
+                    self.assertEqual(cycle()["keptAlive"], 1)
+                    self.assertTrue(status()["keepaliveActive"])
+                    self.assertEqual(status()["lastUserActivityAt"], session["last_user_activity_at"])
+
     def test_keepalive_worker_logs_only_safe_confirmation_diagnostics(self):
         from agentbridge.mcp.central import CentralSessionKeepalive
 

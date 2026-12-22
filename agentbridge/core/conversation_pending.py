@@ -97,20 +97,92 @@ def permitted(service, db, subject, task_id):
         ).fetchone()
         if not source or source["authority"] != _authority(service, db, subject):
             return False
-        if source["profile"] == "query":
-            if not source["operation"]:
-                return actions._owned_task(db, subject, task_id)["status"] != "succeeded"
-            _rows(db, source, fresh=False)
-        else:
-            _, command = actions._load_command(db, subject, task_id, source["command"])
-            actions._require_grants(service, subject, command["selectedItems"])
-            actions._reviewed_current_skill(service, subject, source["profile"], db)
-            binding = actions._binding(service, subject, task_id, command, db)
-            return (binding["profile"] == source["profile"]
-                    and command["skillHash"] == binding["snapshot"]["content_hash"])
-        return True
+        return _check_source(service, db, source)
     except (ValueError, KeyError, TypeError, PermissionError):
         return False
+
+
+def _check_source(service, db, source):
+    subject, task_id = source["subject"], source["task"]
+    if source["profile"] == "query":
+        if not source["operation"]:
+            return actions._owned_task(db, subject, task_id)["status"] != "succeeded"
+        _rows(db, source, fresh=False)
+    else:
+        _, command = actions._load_command(db, subject, task_id, source["command"])
+        actions._require_grants(service, subject, command["selectedItems"])
+        actions._reviewed_current_skill(service, subject, source["profile"], db)
+        binding = actions._binding(service, subject, task_id, command, db)
+        return (binding["profile"] == source["profile"]
+                and command["skillHash"] == binding["snapshot"]["content_hash"])
+    return True
+
+
+def history(service, db, turn):
+    """Reconstruct a display-only receipt after a verified same-account login.
+
+    Replay the recorded session transitions backwards to recover the exact
+    generation at task creation. A rebind, missing event, revoked grant or
+    changed principal cannot match. Never expose an old input, card or prompt.
+    """
+    from . import conversation_cards, conversation_tasks
+
+    subject = turn["subject"]
+    if not service or turn["state"] != "answered":
+        return
+    source = db.execute(
+        """SELECT p.*,t.answer,d.reply_hash FROM conversation_pending p
+           JOIN conversation_turns t ON t.id=p.turn
+           JOIN conversation_decisions d ON d.turn=p.turn
+           JOIN conversation_task_turns l ON l.task_id=p.task AND l.turn=t.id
+           JOIN conversation_directory f ON f.conversation=p.conversation AND f.archived=0
+           WHERE p.turn=? AND p.subject=? AND p.conversation=? AND p.epoch=?""",
+        (turn["id"], subject, turn["conversation"], turn["epoch"]),
+    ).fetchone()
+    if not source:
+        return
+    try:
+        if _authority(service, db, subject) == source["authority"]:
+            return
+        session = actions._oa_session(db, subject)
+        identity = actions._oa_identity(session)
+        from datetime import datetime, timezone
+        created = datetime.fromtimestamp(turn["created"], timezone.utc).isoformat()
+        state = "active"
+        for event in db.execute(
+            """SELECT previous_state,new_state,source FROM session_events
+               WHERE session_id=? AND user_subject=? AND system_id='oa'
+               AND event_type='state_changed' AND created_at>? ORDER BY created_at DESC,rowid DESC""",
+            (session["session_id"], subject, created),
+        ):
+            if event["source"] == "admin_rebind" or event["new_state"] != state:
+                return
+            state = event["previous_state"]
+            identity["authorityGeneration"] -= 1
+        if (state != "active" or identity["authorityGeneration"] < 1
+                or actions._hash([identity, service.user_grants.get(subject)["revision"]]) != source["authority"]
+                or not _check_source(service, db, source)):
+            return
+        task = db.execute(conversation_tasks._JOIN + """
+              WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=? AND b.kind=?""",
+            (source["task"], subject, source["conversation"], source["epoch"], source["profile"])).fetchone()
+        if not task:
+            return
+        binding = conversation_tasks._binding(service, db, subject, task["task_id"], task["kind"])
+        if ((binding and binding["binding_id"]) != task["binding"]
+                or (binding and binding["snapshot"]["content_hash"]) != task["content_hash"]):
+            return
+        if task["kind"] == "query":
+            items = _rows(db, source, fresh=False)
+            visible = _visible(source, items)
+            lines = _list(None, items)[0].splitlines()
+            if visible:
+                lines.pop()
+            return "历史清单（只读） · 请重新查询 OA 待办后办理。\n" + "\n".join(lines)
+        result = conversation_cards.result_text(db, task)
+        return "历史办理（只读） · " + (result or "请先核实原办理进度，勿重复提交。")
+    except (ValueError, TypeError, PermissionError, KeyError, SkillRejected):
+        return
 
 
 def _workspace(db, subject, host, row):
@@ -225,13 +297,23 @@ def _previous(db, row):
     return previous
 
 
-def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=False):
+def matching_numbers(db, service, source, items, workflow):
+    _, original = actions._source(db, source["subject"], source["task"], source["operation"], fresh=False)
+    matches = actions.select_pending_batch_items(
+        original, {"max_items": 100, "workflow_types": [workflow]}, service.registry
+    )
+    ids = {item["resource_ref"] for item in matches}
+    return {n for n, item in enumerate(items, 1) if item["affair_id"] in ids}
+
+
+def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=False, service=None):
     selected = selection(claim.message)
     if not selected and not list_only:
         raise PendingError(_CLARIFY)
     if list_only:
         from .conversation_oa_selection import scope_request
-        selected=scope_request(claim.message).explicit
+        scope = scope_request(claim.message)
+        selected = scope.explicit
     code, numbers = (selected.code,selected.numbers) if selected else ("",())
     row = claim.row
     if len(numbers) != len(set(numbers)):
@@ -281,6 +363,15 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
             (row["subject"],row["conversation"],row["epoch"],row["ticket"])).fetchone()
         if not newest or newest[0]!=sources[0]["task"]:
             raise PendingError("引用与最近清单不同，请重新查看最近清单。")
+    if list_only and not latest_only and len(sources) > 1 and scope.workflow:
+        relevant = []
+        for item in sources:
+            if item["authority"] != authority or item["state"] != "answered":
+                raise PendingError.changed()
+            rows = _rows(db, item, fresh=False)
+            if matching_numbers(db, service, item, rows, scope.workflow):
+                relevant.append(item)
+        sources = relevant or sources[:1]
     if list_only and not latest_only and len(sources)>1:
         rows=_rows(db,sources[0],fresh=fresh)
         def identity(items):
@@ -480,6 +571,24 @@ def _duplicate(service, db, row, source, body):
         return tid
 
 
+def _candidate_claim(db, subject, claim):
+    row = claim.row
+    candidate = selection(claim.message).candidate
+    if candidate == "reply":
+        from dataclasses import replace
+        from .conversation_context import previous_ticket
+        linked = db.execute("""SELECT c.code FROM conversation_candidates c
+            JOIN conversation_turns t ON t.id=c.turn WHERE t.ticket=? AND t.subject=?
+            AND c.conversation=? AND c.epoch=? AND c.consumed IS NULL""",
+            (previous_ticket(row), subject, row["conversation"], row["epoch"])).fetchone()
+        if not linked or not row.get("context"):
+            raise PendingError("请回复原候选清单，按序号选择要核对的事项。")
+        candidate = linked["code"]
+        numbers = selection(claim.message).numbers
+        claim = replace(claim, message=f"办理候选 {candidate} 第" + "、".join(map(str, numbers)) + "项")
+    return claim
+
+
 def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=None):
     if kind == "query":
         task, reused = service.tasks.ensure_task(
@@ -501,20 +610,8 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
             connection=db,
         )
         return task["task_id"], None, None
-    row = claim.row
+    claim = _candidate_claim(db, subject, claim)
     candidate = selection(claim.message).candidate
-    if candidate == "reply":
-        from dataclasses import replace
-        from .conversation_context import previous_ticket
-        linked = db.execute("""SELECT c.code FROM conversation_candidates c
-            JOIN conversation_turns t ON t.id=c.turn WHERE t.ticket=? AND t.subject=?
-            AND c.conversation=? AND c.epoch=? AND c.consumed IS NULL""",
-            (previous_ticket(row), subject, row["conversation"], row["epoch"])).fetchone()
-        if not linked or not row.get("context"):
-            raise PendingError("请回复原候选清单，按序号选择要核对的事项。")
-        candidate = linked["code"]
-        numbers = selection(claim.message).numbers
-        claim = replace(claim, message=f"办理候选 {candidate} 第" + "、".join(map(str, numbers)) + "项")
     source, body = _targets(db, claim, authority, fresh=not refresh)
     if candidate and not db.execute("""UPDATE conversation_candidates SET consumed=?
         WHERE code=? AND consumed IS NULL""",(claim.row["id"],candidate)).rowcount:
@@ -526,7 +623,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
             raise
         receipt = None
     if not receipt or receipt["status"] != "queued":
-        existing = _duplicate(service, db, row, source, body)
+        existing = _duplicate(service, db, claim.row, source, body)
         if existing:
             return existing, None, None
         raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate")
@@ -641,13 +738,14 @@ def _recheck(service, subject, registration, claim, kind, choice, still_active):
     from . import conversation_tasks as tasks, conversations as conv
 
     row = claim.row
-    if kind not in ("single", "batch") or not row.get("context") or selection(claim.message).candidate:
+    if kind not in ("single", "batch") or not row.get("context"):
         return
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         authority = _authority(service, db, subject)
         _workspace(db, subject, registration, row)
         _check_choice(service, db, subject, kind, choice)
+        claim = _candidate_claim(db, subject, claim)
         try:
             _targets(db, claim, authority)
             return
@@ -665,6 +763,12 @@ def _recheck(service, subject, registration, claim, kind, choice, still_active):
         prepared = actions._cross_source_preparations(service, db, subject, original, source["operation"])
         if any(actions._target_key(source["operation"], items[n-1]) in prepared for n in numbers):
             raise PendingError("所选待办已有办理记录，请核对原卡片，未重复提交。", outcome="decline", reason="pending_duplicate")
+    return _refresh(service, claim, registration, still_active, authority, source)
+
+
+def _refresh(service, claim, registration, still_active, authority, source):
+    row = claim.row
+    subject = row["subject"]
     if not still_active():
         raise PendingError.changed()
     result = service.invoke(user_subject=subject, capability_name=CAPABILITY, arguments={},
@@ -966,12 +1070,43 @@ def recover(service, subject, task_id, registration, lease_version, *, still_act
         )
 
 
-def clarify_scope(service, claim):
+def _scope_refresh(service, claim, host, still_active):
+    """Verify the old scope before showing a candidate. Do not hold a writer during I/O."""
+    from . import conversation_tasks as tasks, conversations as conv, conversation_task_focus
+    from .conversation_controls import enabled
+
+    if not enabled("scope-preview"):
+        return
+    row = claim.row
+    subject = row["subject"]
+    with service.tasks._connect() as db:
+        db.execute("BEGIN")
+        tasks._active(db, claim)
+        conversation_task_focus.guard(db, row)
+        authority = _authority(service, db, subject)
+        try:
+            _chosen(db, claim, authority, list_only=True, service=service)
+            return
+        except actions.ActionableResultError as exc:
+            if exc.code != "ACTION_SOURCE_EXPIRED":
+                raise
+        source, _, _ = _chosen(db, claim, authority, list_only=True, service=service, fresh=False)
+        op, _ = actions._source(db, subject, source["task"], source["operation"], fresh=False)
+        if op["input_summary"] != {} or actions._date(op["finished_at"]) > actions._now():
+            raise PendingError.changed()
+        tasks._authorize(service, subject, conv.endpoints(db, subject)[row["endpoint"]]["credential"],
+                         tasks._pending_scopes(service))
+        _workspace(db, subject, host, row)
+    return _refresh(service, claim, host, still_active, authority, source)
+
+
+def clarify_scope(service, claim, host, still_active):
     """Never ask the user to paste private forms if an ordinal is missing."""
     from . import conversation_task_focus as focus
 
     row = claim.row
     try:
+        refresh = _scope_refresh(service, claim, host, still_active)
         with store_transaction(service.tasks) as db:
             from . import conversation_tasks
             from .conversation_controls import enabled
@@ -980,9 +1115,11 @@ def clarify_scope(service, claim):
             focus.guard(db, row)
             authority = _authority(service, db, row["subject"])
             # Resolve an original list without selecting any object for execution.
-            source, items, _ = _chosen(db, claim, authority, list_only=True)
+            if refresh and refresh["authority"] != authority:
+                raise PendingError.changed()
+            source, items, _ = _chosen(db, claim, authority, list_only=True, service=service, fresh=not refresh)
             if enabled("scope-preview"):
-                return _preview(service, db, claim, source, items)
+                return _preview(service, db, claim, source, items, refresh)
             return direct(
                 f"请在原清单（{len(items)} 项）核对范围，引用清单并按序号选择待办。"
                 "多项用顿号分隔。尚未准备或提交。",
@@ -993,6 +1130,9 @@ def clarify_scope(service, claim):
     except ChooseList as exc:
         return direct(str(exc), "clarify", "pending_ambiguous", purpose="task")
     except SelectionError as exc:
+        if exc.reason == "oa_login" and still_active():
+            from . import conversation_login
+            return conversation_login.begin(service, host, claim, "oa", read=True)
         return exc.decision("task")
     except actions.ActionableResultError as exc:
         if exc.code == "ACTION_SOURCE_EXPIRED":
@@ -1028,7 +1168,7 @@ def _validate_candidate(db, claim, source, selected):
         raise PendingError(_EXISTING)
 
 
-def _preview(service, db, claim, source, items):
+def _preview(service, db, claim, source, items, refresh):
     from .conversation_oa_selection import scope_request
     from .conversation_controls import enabled
 
@@ -1037,7 +1177,7 @@ def _preview(service, db, claim, source, items):
     visible = _visible(source, items)
     if (not request.explicit and len(visible) != len(items)) or request.exclude is not None and request.exclude not in visible:
         raise PendingError("清单有未显示的项目或排除序号无效，请查看原清单并明确选择。")
-    _, pending = actions._source(db, row["subject"], source["task"], source["operation"])
+    _, pending = actions._source(db, row["subject"], source["task"], source["operation"], fresh=not refresh)
     criteria = {"max_items": 100}
     if request.explicit:
         criteria["affair_ids"]=[items[n-1]["affair_id"] for n in request.explicit.numbers]
@@ -1049,6 +1189,16 @@ def _preview(service, db, claim, source, items):
             raise PendingError("排除后清单中没有可选项。")
     matches = actions.select_pending_batch_items(pending, criteria, service.registry)
     ids = {i["resource_ref"] for i in matches}
+    if refresh:
+        if not ids:
+            raise PendingError.changed()
+        current = actions._checked_refresh(db, row["subject"], source["operation"], pending, refresh, ids)
+        # "All" must never silently expand or shrink. Exclusion refers to the
+        # original ordinal and cannot be transferred to a different ordering.
+        if request.exclude and {r["affair_id"] for r in current["items"]} != {r["affair_id"] for r in items}:
+            raise PendingError.changed()
+        if ids != {i["resource_ref"] for i in actions.select_pending_batch_items(current, criteria, service.registry)}:
+            raise PendingError.changed()
     numbers = [i for i, r in enumerate(items, 1) if r["affair_id"] in ids]
     if not numbers:
         return direct("原清单中没有符合条件的事项，未准备或提交。", "lookup", "pending_empty", purpose="task")
@@ -1110,7 +1260,7 @@ def row_choices(db, service, turn):
             (turn["conversation"], turn["epoch"], turn["ticket"]),
         ).fetchone()
     ):
-        return dict(reason="候选已更新或已使用，请查看最新范围或原任务。")
+        return dict(reason="候选已更新或已使用，请查看最新范围或办理卡片。")
     try:
         items = _rows(db, source, fresh=False)
         visible = _visible(source, items)

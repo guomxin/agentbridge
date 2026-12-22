@@ -146,6 +146,8 @@ def _content(db, source, kind):
             original = db.execute(_JOIN + " WHERE b.task_id=?", (task["task"],)).fetchone()
             if not original:
                 return
+            if result := conversation_cards.result_text(db, original):
+                return result
             card = conversation_cards.describe(db, original, task["status"])
             return " · ".join(filter(None, ("办理进度", card["progress"], card["label"]))) + "。"
         return

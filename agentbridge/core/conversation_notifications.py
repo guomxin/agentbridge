@@ -47,8 +47,13 @@ def _destination(db, tid):
         if not source or members.get(source["destination"]) != source["generation"]:
             return
         eid = source["destination"]
-    elif origin["channel"] != "telegram" or conv.cursor(db, subject, eid)["active"] != origin["conversation"]:
-        return
+    else:
+        from .conversation_inbox import bound
+        pointer = conv.cursor(db, subject, eid)
+        if origin["channel"] != "telegram" or (
+            pointer["active"] != origin["conversation"] and not bound(db, origin, pointer)
+        ):
+            return
     consumer = db.execute(
         """SELECT * FROM telegram_notification_consumers
         WHERE endpoint_id=? AND subject=? AND protocol=? AND julianday(activated_at)<=julianday(?)""",

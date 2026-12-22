@@ -135,6 +135,7 @@ def _checked_refresh(connection, subject, original, pending, proof, ids):
     before, after = index(pending["items"]), index(current["items"])
     if not ids or any(i not in before or before[i] != after.get(i) for i in ids):
         _fail("ACTION_REFRESH_CHANGED", "所选待办已变化或不再待办，请刷新后核对。")
+    return current
 
 
 def _require_grants(service, subject, items):

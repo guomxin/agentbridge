@@ -10,7 +10,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   let intents = Promise.resolve(true), switching, intentSeq = 0, renderSeq = 0;
   function projection(view, messages) {
     if (view.viewProtocol !== 2) return {};
-    const visible = messages.filter(m => m.role === "assistant").map(ticket);
+    const visible = messages.filter(m => m.role === "assistant" && !m.readOnlyHistory).map(ticket);
     return {render:{page:tab, sequence:++renderSeq, visible}};
   }
   let focus, quote, pinned, owner, receipt, detached = false;
@@ -323,7 +323,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         const text=document.createElement("p");
         text.textContent=m.text;
         item.append(label,text);
-        if (m.role==="assistant") entries.push([item,m]);
+        if (m.role==="assistant" && !m.readOnlyHistory) entries.push([item,m]);
         page.append(item);
       }
       if (!history.open) history.showModal();
@@ -351,7 +351,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     return button("查看更早的消息", () => older(before));
   }
   function actions(node, message) {
-    if (!latest()?.context || message.role !== "assistant") return;
+    if (!latest()?.context || message.role !== "assistant" || message.readOnlyHistory) return;
     const group = document.createElement("div");
     group.className = "shared-message-context";
     group.append(button("引用这条", () => reply(message)));

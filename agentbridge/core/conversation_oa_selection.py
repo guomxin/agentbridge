@@ -84,19 +84,42 @@ def selection(message):
 
 # A scope is only a request to inspect possible rows. Never make it a
 # Selection: the latter is also used to reconstruct an executable command.
-_TYPES = {
-    "补签": "missed_punch",
-    "请假": "leave",
-    "加班": "overtime",
-    "出差": "business_trip",
-    "差旅报销": "travel_expense",
-    "周报": "weekly_report",
+WORKFLOW_NAMES = {
+    "meeting_reply": "会议回执",
+    "missed_punch": "补签申请",
+    "efficiency_data": "效能数据",
+    "travel_expense": "差旅费报销",
+    "business_trip": "出差申请",
+    "business_settlement": "业务结算单",
+    "labor_contract_renewal": "劳动合同续签",
+    "intellectual_property_declaration": "知识产权申报",
+    "intellectual_property_reward": "知识产权奖励",
+    "overtime": "加班申请",
+    "leave": "请假申请",
+    "annual_leave_quota": "年假剩余额度处理",
+    "resignation": "离职申请",
+    "work_handover": "工作交接",
+    "flight_application": "乘坐飞机申请",
+    "attendance_confirmation": "月度考勤",
+    "weekly_report": "周报",
+    "quarterly_performance": "季度绩效",
+    "standard_collaboration": "普通协同事项",
 }
+_TYPES = {name: key for key, name in WORKFLOW_NAMES.items()}
+_TYPES.update({
+    "会议回复": "meeting_reply", "会议邀请": "meeting_reply",
+    "补签": "missed_punch", "请假": "leave", "加班": "overtime", "出差": "business_trip",
+    "差旅报销": "travel_expense", "报销": "travel_expense",
+    "业务结算": "business_settlement", "结算单": "business_settlement",
+    "合同续签": "labor_contract_renewal", "离职": "resignation", "乘机申请": "flight_application",
+    "考勤确认": "attendance_confirmation", "月度考勤确认": "attendance_confirmation",
+    "季度绩效考核": "quarterly_performance", "普通协同": "standard_collaboration",
+})
 _SCOPE = re.compile(
     r"(?:请|麻烦)?(?:帮我)?(?:(?P<start>处理|办理|只看|查看|筛选)|把|将)?"
     r"(?:上面|刚才|最近|最新|刚刚|这份|我的)?的?(?:OA)?(?:待办)?(?:清单|列表)?(?:中|里)?的?"
-    r"(?P<all>全部|所有|全部的|所有的)?(?P<type>" + "|".join(_TYPES) + r")?"
-    r"(?:申请单?|审批单?)?(?:待办)?(?:都|全部)?(?P<end>处理|办理)?(?:一下)?",
+    r"(?P<all>全部|所有|全部的|所有的)?(?P<type>" + "|".join(sorted(_TYPES, key=len, reverse=True)) + r")?"
+    r"(?:申请单?|审批单?|单)?(?:待办)?(?:都|全部)?(?P<end>处理|办理)?(?:一下)?",
     re.I,
 )
 _EXCEPT = re.compile(

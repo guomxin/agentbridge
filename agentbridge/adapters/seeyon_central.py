@@ -173,6 +173,10 @@ class SeeyonSessionCheckUnavailable(AdapterSessionCheckUnavailable):
     pass
 
 
+class _UnconfirmedLogin(SeeyonSessionCheckUnavailable):
+    """A protected read returned 401, but the home page was inconclusive."""
+
+
 _AUTHENTICATION_FIELDS = [
     {
         "name": "username",
@@ -981,9 +985,37 @@ class SeeyonCentralAdapter:
                 f"OA keepalive confirmed login required (template HTTP {template_status}; "
                 f"home HTTP {home_status}: {login_signal})."
             )
-        raise SeeyonSessionCheckUnavailable(
+        error = _UnconfirmedLogin if template_status == 401 and home_status == 200 else SeeyonSessionCheckUnavailable
+        raise error(
             f"OA keepalive could not confirm login (template HTTP {template_status}; "
             f"home HTTP {home_status}: inconclusive)."
+        )
+
+    def recheck_keepalive_session(self, worker) -> dict:
+        """Use the fixed history page shell only for a login signal. Never load the data grid."""
+        try:
+            return self.keepalive_session(worker)
+        except _UnconfirmedLogin:
+            pass
+        url = urljoin(self.base_url, "collaboration/collaboration.do?" +
+                      urlencode({"method": _HISTORY_PAGE_CONTRACTS["done"]["method"]}))
+        try:
+            response = worker.request_bytes("GET", url, timeout_seconds=remaining_seconds(5))
+            check_read_deadline()
+            status = int(response.get("status") or 0)
+        except ReadBudgetExceeded:
+            raise
+        except Exception as exc:
+            raise SeeyonSessionCheckUnavailable(
+                f"OA keepalive page check failed ({_safe_exception_code(exc)})."
+            ) from None
+        signal = response.get("url") == url and _confirmed_home_login(response, self.origin, status)
+        if signal:
+            raise SeeyonLoginRequired(
+                f"OA keepalive confirmed login required (template HTTP 401; protected page HTTP {status}: {signal})."
+            )
+        raise SeeyonSessionCheckUnavailable(
+            f"OA keepalive needs verification (template HTTP 401; protected page HTTP {status}: inconclusive)."
         )
 
     @timed("oa.identity_probe")

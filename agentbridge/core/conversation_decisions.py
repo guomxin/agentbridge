@@ -325,11 +325,15 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim):
                     return _prepare(db, service, claim, notice)
             return STOP
-        if row.get("context", {}).get("options", {}).get("listConflict"):
+        if conflict := row.get("context", {}).get("options", {}).get("listConflict"):
+            tip = {
+                "active": "无法唯一确定正在办理的事项。请长按对应的办理消息，选择「回复」后再继续。",
+                "candidate": "无法唯一确定候选范围。请长按对应的候选清单，选择「回复」后写明序号。",
+            }.get(conflict, "有多份可能的待办清单。请长按要办理的那份清单，选择「回复」并写明业务名称或序号。")
             with store_transaction(store) as db:
                 if _live(db, claim):
                     return _prepare(db, service, claim, quality.direct(
-                        "有多份可能的待办清单。请长按要办理的那份清单，选择「回复」并写明第几项。本次未办理。",
+                        tip + "本次未办理。",
                         "clarify","task_scope"))
             return STOP
         if row.get("context", {}).get("selection") == "unavailable":
