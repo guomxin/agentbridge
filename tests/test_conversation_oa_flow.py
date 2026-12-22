@@ -534,3 +534,25 @@ def test_borrowed_card_stops_on_manual_switch(lab, shared_oa, paired, chats):
         conv.point(db, OWNER, eid, other)
     assert not paired[1](card, "begin")["allowed"]
     assert not lab.oa.writes
+
+
+def test_current_rendered_scope_outranks_previous_private_delivery(lab, shared_oa, chats):
+    from agentbridge.core import conversations as conv
+
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-first", profile="missed_punch")
+    before = chats(QUERY)
+    web = lab.account["endpoint_id"]
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        eid = next(e for e, route in routes.items() if route.get("routeRef") == "one")
+        lab.cid = conv.create(db, OWNER, "Another list", routes, [eid, web])
+        for surface in (web, "web"):
+            conv.point(db, OWNER, surface, lab.cid)
+    lab.oa.add_affair("synthetic-second", profile="missed_punch")
+    _, latest = shared_oa(QUERY)
+    displayed(lab)
+    result = chats("处理上面的所有补签申请")
+    assert result.task == latest and latest != before.task and "匹配 2 项" in result.text, result.text
+    assert not chats("办理所有补签单").task
+    assert not lab.oa.writes

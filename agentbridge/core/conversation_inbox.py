@@ -192,6 +192,11 @@ def locate(db, service, row, prompt):
     routes = conv.endpoints(db, subject)
     before = row["created"]
     if kind == "list":
+        # Explicit references to this view outrank older deliveries in other
+        # conversations. The local resolver still checks competing lists.
+        if (family and any(word in prompt for word in ("上面", "这份", "刚才", "刚刚", "最近", "最新"))
+                and _local_match(db, service, row, family)):
+            return row
         lists = list(_lists(db, service, subject, routes, eid, incoming, before=before, workflow=family))
     else:
         # One current delivery per active task. A consumed preview is never a new instruction.
