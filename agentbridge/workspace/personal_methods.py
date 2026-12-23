@@ -79,7 +79,7 @@ def _check_state(authoring, db, owner, body):
 
 def _binding(application, db, account, body):
     binding = application.hosts.resolve(db, account["account_id"], instance_id=body["instanceId"],
-                                        expected_revision=body["expectedRevision"])
+                                        expected_revision=body["expectedRevision"], allow_selected=True)
     if binding["user_subject"] != account["user_subject"] or not public_model_origin(binding):
         raise PermissionError("无法核实当前工作台的模型身份。")
     return binding

@@ -428,6 +428,7 @@ class WorkspaceHostInstances:
         expected_revision=None,
         instance_id=None,
         existing=False,
+        allow_selected=False,
     ):
         """Resolve inside the caller's open write transaction, without committing.
 
@@ -450,8 +451,19 @@ class WorkspaceHostInstances:
                 instance_id is not None
                 and instance_id != choices["default_instance_id"]
             ):
-                raise HostInstanceConflict("默认实例已更新，请刷新后确认。")
-            instance_id = choices["default_instance_id"]
+                from agentbridge.core import conversation_heads
+
+                if not (
+                    allow_selected
+                    and conversation_heads.enabled(connection, account["user_subject"])
+                    and any(
+                        item["instance_id"] == instance_id and item["selectable"]
+                        for item in choices["items"]
+                    )
+                ):
+                    raise HostInstanceConflict("默认实例已更新，请刷新后确认。")
+            elif instance_id is None:
+                instance_id = choices["default_instance_id"]
         instance = next(
             (
                 r

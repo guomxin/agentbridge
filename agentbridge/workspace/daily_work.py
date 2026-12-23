@@ -157,7 +157,7 @@ def workspace_daily_work(app, account, body, *, prepare=False):
             db.execute("BEGIN")
             actions._account(db, account)
             host = app.hosts.resolve(db, account["account_id"], instance_id=body["instanceId"],
-                                     expected_revision=body["expectedRevision"])
+                                     expected_revision=body["expectedRevision"], allow_selected=True)
             if host["user_subject"] != account["user_subject"]:
                 raise PermissionError("工作台账号已变化。")
             return {**host, "preference_revision": body["expectedRevision"]}

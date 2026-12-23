@@ -1019,7 +1019,8 @@ class WorkspaceStore:
                             raise WorkspaceConflictError("原任务的继续操作已变更，请重新选择。")
                     else:
                         host = hosts.resolve(connection, account_id, expected_revision=expected_revision,
-                                                  instance_id=instance_id, existing=page_host)
+                                                  instance_id=instance_id, existing=page_host,
+                                                  allow_selected=bool(skill_trial and instance_id))
                     stored_attachments = attachment_store._create_many_in_connection(
                         connection,
                         user_subject=user_subject,

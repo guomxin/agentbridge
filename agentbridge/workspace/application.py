@@ -101,7 +101,7 @@ class WorkspaceApplication:
             with self.store._connect() as db:
                 db.execute("BEGIN")
                 binding = self.hosts.resolve(db, account["account_id"], instance_id=refresh["instanceId"],
-                                             expected_revision=refresh["expectedRevision"])
+                                             expected_revision=refresh["expectedRevision"], allow_selected=True)
                 if binding["user_subject"] != account["user_subject"]:
                     raise PermissionError("工作台账号已变化。")
                 return binding["endpoint_id"]

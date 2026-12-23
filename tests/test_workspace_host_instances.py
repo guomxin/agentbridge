@@ -313,6 +313,38 @@ class WorkspaceHostInstanceTests(unittest.TestCase):
         with self.workspace._connect() as db, self.assertRaises(RuntimeError):
             self.directory.resolve(db, "old")
 
+    def test_unified_heads_allows_selected_selectable_host_without_mutating_default(self):
+        from agentbridge.core import conversation_heads as heads
+
+        self.save("one")
+        self.bind(instance="one")
+        choices = self.directory.choices("old")
+        self.assertEqual(choices["default_instance_id"], LEGACY_INSTANCE_ID)
+        # Pre-unified: selecting non-default instance fails closed even with allow_selected=True.
+        with self.assertRaises(HostInstanceConflict):
+            self.resolve(instance_id="one", expected_revision=choices["revision"], allow_selected=True)
+        # Enable unified conversation heads for this subject.
+        with self.workspace._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            heads.initialize(db)
+            db.execute(
+                "INSERT INTO account_conversation_heads VALUES('subject-old',NULL,NULL,1,1,NULL,NULL,0)"
+            )
+            db.commit()
+        # With allow_selected=True, any selectable owned host resolves at matching revision.
+        binding = self.resolve(instance_id="one", expected_revision=choices["revision"], allow_selected=True)
+        self.assertEqual(binding["instance_id"], "one")
+        # Stale revision, unselectable/unknown host, or allow_selected=False still fail closed.
+        with self.assertRaises(HostInstanceConflict):
+            self.resolve(instance_id="one", expected_revision=choices["revision"] + 1, allow_selected=True)
+        with self.assertRaises(HostInstanceConflict):
+            self.resolve(instance_id="unknown", expected_revision=choices["revision"], allow_selected=True)
+        with self.assertRaises(HostInstanceConflict):
+            self.resolve(instance_id="one", expected_revision=choices["revision"], allow_selected=False)
+        self.save("one", revision=1, state="draining")
+        with self.assertRaises(HostInstanceConflict):
+            self.resolve(instance_id="one", expected_revision=choices["revision"], allow_selected=True)
+
 
 if __name__ == "__main__":
     unittest.main()

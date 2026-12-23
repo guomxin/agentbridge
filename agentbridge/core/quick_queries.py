@@ -99,7 +99,12 @@ def _queue(service, subject, workspace, body, connection, *, directory=None, sel
         if existing:
             workspace = actions.workspace_for_task(service, connection, workspace, existing[0])
         else:
-            binding = directory.resolve(connection, workspace["account_id"], **(selection or {}))
+            binding = directory.resolve(
+                connection,
+                workspace["account_id"],
+                **(selection or {}),
+                allow_selected=bool(selection),
+            )
             from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID
             if binding["instance_id"] != LEGACY_INSTANCE_ID:
                 workspace.update(endpoint_id=binding["endpoint_id"], endpoint_key=binding["endpoint_key"],
