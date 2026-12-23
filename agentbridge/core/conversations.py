@@ -256,7 +256,6 @@ def telegram_active(store, subject, eid):
         return bool(
             heads.enabled(db, subject)
             or heads.pending(db, subject)
-            or heads.waiting(db, subject)
             or cursor(db, subject, eid)["active"]
         )
 
