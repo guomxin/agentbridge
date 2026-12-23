@@ -232,11 +232,12 @@ def resume(service, subject, tid, record, pin):
                 causation_ref=key,
                 connection=db,
             )
-        _, current = actions._source(db, subject, tid, op["operation_id"])
-        answer, _ = pending._list(None, current["items"], labeled=True)
+        current = pending.checked_query(db, subject, tid, op["operation_id"])
+        answer = (pending._list(None, current["items"], labeled=True)[0] if current is not None
+                  else "OA 登录已验证。" + pending.INCOMPLETE)
         choice = db.execute("""SELECT json_extract(options,'$.digestSelection')
             FROM conversation_turn_contexts WHERE turn=?""", (origin["id"],)).fetchone()
-        if choice and choice[0]:
+        if current is not None and choice and choice[0]:
             import json
             from .service_events import review_selection
             original = dict(origin, context={"options": {"digestSelection": json.loads(choice[0])}})
@@ -258,8 +259,9 @@ def resume(service, subject, tid, record, pin):
         db.execute(
             "INSERT INTO conversation_turn_contexts(turn,sources,options) VALUES(?,'[]','{}')", (turn,)
         )
-        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (turn, tid))
-        db.execute("UPDATE conversation_business_tasks SET kind='query' WHERE task_id=?", (tid,))
+        if current is not None:
+            db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (turn, tid))
+            db.execute("UPDATE conversation_business_tasks SET kind='query' WHERE task_id=?", (tid,))
         db.execute(
             """INSERT INTO conversation_pending(task,turn,subject,conversation,epoch,authority,profile,code,operation,source_hash)
             VALUES(?,?,?,?,?,?,'query',?,?,?)""",
@@ -270,9 +272,9 @@ def resume(service, subject, tid, record, pin):
                 origin["conversation"],
                 origin["epoch"],
                 authority,
-                secrets.token_hex(4),
-                op["operation_id"],
-                actions._hash(current),
+                secrets.token_hex(4) if current is not None else None,
+                op["operation_id"] if current is not None else None,
+                actions._hash(current) if current is not None else None,
             ),
         )
         row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()

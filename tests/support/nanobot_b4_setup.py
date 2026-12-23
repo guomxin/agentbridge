@@ -9,6 +9,18 @@ from tests.support.nanobot_probe_release import adapter_version
 def seed(fixture):
     service = fixture.service
     a = fixture.subjects["a"]
+    # Keep the original synthetic read/owner guard. The shared OA reader also
+    # requires the adapter's source identities and complete coverage evidence.
+    original_read = service.adapter.invoke_capability
+
+    def read(name, worker, arguments):
+        result = original_read(name, worker, arguments)
+        if name != "oa.workflow.pending.list":
+            return result
+        return {**result, "collection": "pending", "coverage": {"status": "complete", "hasMore": False},
+                "items": [{**item, "affair_id": item["id"]} for item in result["items"]]}
+
+    service.adapter.invoke_capability = read
     version = adapter_version()
     with sqlite3.connect(service.db_path) as db:
         db.execute("""INSERT OR IGNORE INTO agent_host_compatibility VALUES
@@ -96,7 +108,12 @@ def seed_files(service, subject):
     with service.workspace._connect() as db:
         row = db.execute(
             """SELECT t.task_id FROM agent_tasks t JOIN agent_host_dispatches d
-            ON d.accepted_run_id=t.host_task_key AND d.user_subject=t.user_subject AND d.origin_endpoint_id=t.origin_endpoint_id
+            ON d.user_subject=t.user_subject AND d.origin_endpoint_id=t.origin_endpoint_id AND d.agent_host=t.agent_host
+            AND (d.accepted_run_id=t.host_task_key OR EXISTS (
+                SELECT 1 FROM conversation_turns q JOIN conversation_task_turns l ON l.turn=q.id
+                WHERE q.dispatch=d.dispatch_id AND q.subject=t.user_subject AND q.endpoint=t.origin_endpoint_id
+                AND q.channel='web' AND q.state='answered' AND t.host_task_key='conversation-pending:'||q.id
+                AND l.task_id=t.task_id))
             WHERE t.agent_host='nanobot' AND t.user_subject=? AND t.status='succeeded'
             AND NOT EXISTS (SELECT 1 FROM skill_task_bindings s WHERE s.task_id=t.task_id)
             ORDER BY t.created_at DESC LIMIT 1""",

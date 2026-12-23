@@ -48,6 +48,8 @@ def available(db, subject, principal, selections):
     if not heads.enabled(db, subject):
         return ()
     keys = sorted(_pending(subject, principal, entry["affairId"]) for entry in selections)
+    if _legacy_conflict(db, subject, "oa", principal, keys):
+        actions._fail("ACTION_TARGET_ALREADY_PREPARED", "原办理结果待核实，请查看原任务。")
     for key in keys:
         row = _lookup(db, key)
         if row and not _undecided(row):
@@ -82,6 +84,36 @@ def _target(row, plan, principal):
         revision = "create:" + actions._hash(source) if source else None
         return _key(subject, principal, system, row["capability_name"], values), revision
     raise PermissionError("Missing verified business target")
+
+
+def _legacy_conflict(db, subject, system, principal, keys):
+    """Consult pre-upgrade attempts without copying decisions or inferring success.
+
+    An interrupted old writer may have consumed its authorization before the
+    operation returned. The operation ledger remains authoritative after login.
+    """
+    from .write_authorizations import _json_hash
+
+    for row in db.execute("""SELECT a.* FROM write_authorizations a
+        LEFT JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
+        LEFT JOIN business_target_claims c ON c.consumed=a.commit_operation_id
+        WHERE a.user_subject=? AND a.system_id=? AND c.consumed IS NULL
+        AND (a.consumed_at IS NOT NULL OR a.commit_operation_id IS NOT NULL OR a.state='consumed')
+        AND (o.status IS NULL OR o.status NOT IN ('succeeded','failed','requires_user_action'))""",
+        (subject, system)):
+        if _json_hash(row["plan_json"]) != row["plan_hash"]:
+            return True
+        try:
+            plan = json.loads(row["plan_json"])
+            identity = actions._principal(plan.get("session_binding") or {})
+            if identity and identity != principal:
+                continue
+            key, _ = _target(row, plan, principal)
+        except (ValueError, TypeError, AttributeError, PermissionError):
+            return True
+        if key in keys:
+            return True
+    return False
 
 
 def _generation(db, row, plan):
@@ -136,6 +168,8 @@ def guard(db, row, *, commit=None):
     plan = json.loads(row["plan_json"])
     principal, generation = _generation(db, row, plan)
     key, version = _target(row, plan, principal)
+    if _legacy_conflict(db, subject, row["system_id"], principal, (key,)):
+        raise PermissionError("A previous submission has no verified outcome")
     link = db.execute("""SELECT task_id FROM task_operations WHERE operation_id=? AND user_subject=?""",
                       (row["prepare_operation_id"], subject)).fetchone()
     owner = link[0] if link else (plan.get("_business_draft") or {}).get("task_id") or row["prepare_operation_id"]

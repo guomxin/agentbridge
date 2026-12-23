@@ -7,10 +7,11 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
+
 
 import httpx
 
+from tests.support.conversation_matrix import UnifiedPage, view, web_request
 from tests.support.nanobot_b4_setup import PDF
 from tests.test_workspace import PASSWORD
 
@@ -40,14 +41,18 @@ def run(home, *, expired_lease=False):
         login(info["signin"]["a"], "pilota") as a,
         login(info["signin"]["b"], "pilotb") as b,
     ):
-        answer = a.post(
+        page = UnifiedPage(a)
+        answer = page.post(
             "/api/chat/send-stream",
-            json={"message": "查询我的待办", "idempotencyKey": "files-" + str(uuid4())},
+            json=web_request("查询我的 OA 待办", view(page)),
         )
-        assert answer.status_code == 200 and "两项待办" in answer.text
+        assert answer.status_code == 200 and "采购申请" in answer.text and "验收申请" in answer.text
+        # Changing the fixture grants can invalidate the previous page context.
+        original = view(page)["messages"][-1]["task"]["taskId"]
         seed = a.post("/fixture-file", json={})
         assert seed.status_code == 200, ("file fixture", seed.status_code)
         task = seed.json()["taskId"]
+        assert original == task
         with sqlite3.connect(home / "mcp/central/agentbridge.db") as db:
             files = dict(
                 db.execute(

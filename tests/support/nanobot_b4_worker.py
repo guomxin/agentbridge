@@ -46,7 +46,7 @@ class Model(Scenario):
         if "MEDIA-SAMPLE-481" in text and '"truncated":' in text:
             return "合成文档内容已读 481。", None
         if "合成长文私聊" in text:
-            return "合成长文开始" + "甲🟢" * 2200 + "合成长文结束", None
+            return "合成长文开始" + "甲🟢" * 3200 + "合成长文结束", None
         for question, answer in (("合成网页问答", "合成网页答复"), ("合成电报问答", "合成电报答复")):
             if question in text:
                 return answer, None
@@ -157,7 +157,9 @@ async def main():
     from tests.support.nanobot_probe_release import activate
     activate(args.release)
     from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
-    from nanobot_agentbridge.server import create_app
+    from nanobot_agentbridge.server import binding_key, create_app
+    from nanobot_agentbridge.session_pool import open_host_session
+    from nanobot_agentbridge.task_context import TaskContext
     from tests.support.nanobot_telegram_console import run_console
     home = args.home
     info = json.loads((home / "public.json").read_text())
@@ -232,9 +234,27 @@ async def main():
             instance_id=instance,
             token_file=home / "service.token",
         )
+        async def background_read(sender, run):
+            # A unified model answer no longer creates a second terminal notification.
+            # Exercise the background-task path through the actual paired coordinator.
+            binding = await asyncio.to_thread(client.resolve_telegram_sender, 8001, sender)
+            assert sender == 501 and binding["user_subject"] == bindings[0]["user_subject"]
+            host = next(route.handler.__self__ for route in app.router.routes()
+                        if hasattr(getattr(route.handler, "__self__", None), "worker_payload"))
+            record = host.telegram_routes.known[binding_key(binding)]
+            assert record["endpoint_key"] == "telegram:8001:501"
+            request = host.worker_payload(record, run)
+            async with open_host_session(host, request) as (session, meta, _):
+                context = TaskContext(session, request, meta)
+                task = await context.get()
+                result = await session.call_tool("oa_workflow_pending_list", {"limit": 3}, meta=task)
+                context.observe_read("oa_workflow_pending_list", result)
+                assert context.pending_list_summary == (2, True)
+                await context.finish_confirmed_read()
+
         try:
             await run_console(
-                folder / "telegram", client, bindings, QUESTION, models, pairing=True
+                folder / "telegram", client, bindings, QUESTION, models, pairing=True, background_read=background_read
             )
         finally:
             await runner.cleanup()

@@ -30,6 +30,17 @@ def run(home):
         first = a.post("/action", json={"command": "lost-notification"})
         assert first.status_code == 200
         message = first.json()["rows"][-1]["message"]
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            original = a.get("/state").json()["rows"][-1]
+            if original["message"] == message and original["run"] and original["state"] == "delivered":
+                break
+            time.sleep(0.4)
+        else:
+            raise AssertionError("No accepted original Telegram run")
+        assert original["sendCalls"] == 1
+        a.post("/action", json={"command": "background-read"}).raise_for_status()
+        assert a.post("/action", json={"command": "background-read"}).status_code == 409
         deadline = time.monotonic() + 85
         while time.monotonic() < deadline:
             records = a.get("/state").json()["notifications"]

@@ -43,6 +43,7 @@ _CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA �
 _EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
 _UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
 _CLARIFY = "请说明要查看或办理哪一项，例如「查看第 2 条详情」或「办理第 2 项待办」。"
+INCOMPLETE = "未能核实完整的 OA 待办清单，本次未办理。请重新发送「查询我的 OA 待办」后再选择。"
 
 
 def initialize(db):
@@ -88,6 +89,16 @@ def _rows(db, source, *, fresh):
     if actions._hash(pending) != source["source_hash"]:
         raise PendingError.changed()
     return pending["items"]
+
+
+def checked_query(db, subject, task, operation):
+    """A successful read can still have an incomplete or malformed list."""
+    try:
+        return actions._source(db, subject, task, operation)[1]
+    except actions.ActionableResultError as exc:
+        if exc.code not in {"ACTION_SOURCE_INCOMPLETE", "ACTION_SOURCE_INVALID"}:
+            raise
+        return None
 
 
 def permitted(service, db, subject, task_id):
@@ -358,19 +369,29 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
                 _, origin = actions._load_command(db, row["subject"], task, original["command"])
                 task = origin["sourceTaskId"]
     visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
+    # An incomplete query is a boundary, not a selectable source. Never
+    # fall back past it, including by name, old menu, or a quoted item.
+    boundary = db.execute(
+        """SELECT max(t.ticket) FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
+           WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+           AND p.operation IS NULL AND p.code IS NULL AND t.ticket<?""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+    ).fetchone()[0]
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,t.id,t.created,t.endpoint,t.host,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
            LEFT JOIN conversation_decisions d ON d.turn=p.turn
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
-           AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
+           AND t.ticket>? AND t.ticket<? AND (?='' OR p.code=?) AND (? IS NULL OR p.task=?)
            AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
            ORDER BY t.ticket DESC""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], code, code,
+        (row["subject"], row["conversation"], row["epoch"], boundary or 0, row["ticket"], code, code,
          None if not list_only and selected.recent else task, task,
          visible_turns, visible_turns),
     ).fetchall()
     if not sources:
+        if boundary:
+            raise PendingError(INCOMPLETE, outcome="reselect", reason="pending_incomplete")
         if task and code:
             raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。", outcome="reselect", reason="pending_unavailable")
@@ -736,7 +757,17 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
     with store_transaction(service.tasks) as db:
         if authority != _authority(service, db, subject):
             raise PendingError.changed()
-        _, pending = actions._source(db, subject, task_id, result["operationId"])
+        pending = checked_query(db, subject, task_id, result["operationId"])
+        if pending is None:
+            # Keep the private task/operation ledger intact. Only the fixed
+            # notice is public. The failed query cannot grant a task view.
+            if not db.execute("""UPDATE conversation_pending SET code=NULL
+                    WHERE task=? AND subject=? AND turn=? AND profile='query' AND operation IS NULL""",
+                    (task_id, subject, claim.row["id"])).rowcount:
+                raise PendingError.changed()
+            db.execute("DELETE FROM conversation_task_turns WHERE turn=? AND task_id=?",
+                       (claim.row["id"], task_id))
+            return direct(INCOMPLETE, "reselect", "pending_incomplete", purpose="task")
         if not db.execute(
             "UPDATE conversation_pending SET operation=?,source_hash=? WHERE task=? AND subject=? AND code=?",
             (result["operationId"], actions._hash(pending), task_id, subject, code),
@@ -933,6 +964,8 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
                 expected_lease_version=lease["version"],
             )
             result = _read(service, subject, registration, claim, task_id, authority, code)
+            if result["reason"] == "pending_incomplete":
+                raise PendingError(result["reply"], outcome=result["outcome"], reason=result["reason"])
             return {"taskId": task_id, "profile": kind, "skill": None, **result}
         else:
             skill = _skill(service, subject, registration, binding, command)
@@ -1355,7 +1388,7 @@ def row_choices(db, service, turn):
             candidate["source"] if candidate else None,
         ),
     ).fetchone()
-    if not source:
+    if not source or not source["operation"]:
         return
     if candidate and (
         candidate["consumed"]

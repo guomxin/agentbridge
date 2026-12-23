@@ -166,8 +166,41 @@ def test_lost_dispatch_cannot_be_replayed(lab, other, chats, monkeypatch):
 
 
 def check_blocked(service, aid, scenario, monkeypatch):
-    attempts = []
     auth = service.write_authorizations
+    if scenario == "legacy_unknown":
+        # A pre-upgrade writer finishing after this decision did not have
+        # a target claim. Use its immutable attempt, even after a new login.
+        import json
+        from agentbridge.core import actionable_results, business_target_claims as claims
+        from agentbridge.core.write_authorizations import _json_hash
+
+        op, reused = service.operations.create(user_subject=OWNER, capability_name=auth.get(aid)["capability_name"],
+                                                capability_version="1", input_summary={})
+        assert not reused
+        oid = op["operation_id"]
+        service.operations.mark_unknown(oid, code="SIMULATED_TIMEOUT", message="simulation")
+        with service.tasks._connect() as db:
+            original = dict(db.execute("SELECT * FROM write_authorizations WHERE authorization_id=?", (aid,)).fetchone())
+            plan = json.loads(original["plan_json"])
+            plan["session_binding"]["session_id"] = "old-session"
+            payload = json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            original.update(plan_json=payload, plan_hash=_json_hash(payload),
+                            authorization_id="legacy", state="consumed", commit_operation_id=oid,
+                            consumed_at=original["created_at"], session_id="old-session")
+            db.execute("INSERT INTO write_authorizations VALUES(" + ",".join("?" for _ in original) + ")",
+                       tuple(original.values()))
+            identity = actionable_results._principal(plan["session_binding"])
+            key, _ = claims._target(original, plan, identity)
+            assert claims._legacy_conflict(db, OWNER, original["system_id"], identity, [key])
+            assert not claims._legacy_conflict(db, OWNER, original["system_id"], identity, ["different"])
+            assert not claims._legacy_conflict(db, OWNER, original["system_id"], "another-principal", [key])
+        execution.cycle(service)
+        execution.cycle(service)
+        assert not auth.get(aid)["consumed_at"]
+        assert auth.get("legacy")["commit_operation_id"] == oid
+        assert service.operations.get(oid)["status"] == "unknown"
+        return
+    attempts = []
     original = auth.consume
 
     def lose_ack(*args, **kwargs):
@@ -186,7 +219,7 @@ def check_blocked(service, aid, scenario, monkeypatch):
     assert bool(auth.get(aid)["consumed_at"]) == (scenario == "lost")
 
 
-@pytest.mark.parametrize("scenario", ["success", "revoke", "lost"])
+@pytest.mark.parametrize("scenario", ["success", "revoke", "lost", "legacy_unknown"])
 @pytest.mark.parametrize("profile", FULL_REVIEW_PROFILES)
 def test_explicit_private_task_import_keeps_the_original_coordinator(lab, other, chats, profile, scenario, monkeypatch):
     from agentbridge.core import conversation_task_import as imports

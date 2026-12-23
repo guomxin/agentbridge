@@ -53,7 +53,7 @@ def decide(service, case, presentation):
 
 
 @pytest.mark.parametrize("capability", (*MATRIX_CAPABILITIES, "oa.meeting.reply.prepare", *sorted(BATCH_PREPARES)))
-@pytest.mark.parametrize("scenario", ["success", "revoke", "lost"])
+@pytest.mark.parametrize("scenario", ["success", "revoke", "lost", "legacy_unknown"])
 def test_existing_controlled_action(lab, other, chats, capability, scenario, monkeypatch):
     service = lab.service
     if capability == "oa.meeting.reply.prepare":

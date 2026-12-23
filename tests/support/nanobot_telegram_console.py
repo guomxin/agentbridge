@@ -43,7 +43,7 @@ class FaultGateway:
             stream.close()
 
 
-async def run_console(home, gateway, bindings, question, scenarios, *, pairing=False):
+async def run_console(home, gateway, bindings, question, scenarios, *, pairing=False, background_read=None):
     loop = asyncio.get_running_loop()
     runners = []
     origin = {}
@@ -55,6 +55,7 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
     by_sender = dict(zip(("501", "502"), bindings, strict=True))
     fault = FaultGateway(gateway)
     async_lock = asyncio.Lock()
+    started = set()
     home.mkdir(mode=0o700, exist_ok=True)
     with ExitStack() as stack:
         state, _, create = stack.enter_context(
@@ -112,7 +113,9 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
             sequence += 1
             number = last[uid]
             if operation != "replay":
-                text = {"chat": "合成电报问答", "long-chat": "合成长文私聊"}.get(operation, question)
+                text = {"chat": "合成电报问答", "long-chat": "合成长文私聊", "threads": "/threads"}.get(operation, question)
+                if operation == "lost-notification" and background_read:
+                    text = "合成电报问答"
                 last_text[uid] = "/start " + code if code else text
             state["updates"] = [update(sequence, uid, number, text=last_text.get(uid, question))]
             fault.next = (
@@ -253,6 +256,7 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
                         "send",
                         "chat",
                         "long-chat",
+                        "threads",
                         "replay",
                         "lost-accept",
                         "admission-unknown",
@@ -265,6 +269,14 @@ async def run_console(home, gateway, bindings, question, scenarios, *, pairing=F
                         if not isinstance(code,str) or not re.fullmatch(r"[a-zA-Z0-9_-]{32}",code):
                             raise web.HTTPBadRequest()
                         await dispatch(enqueue,uid,"pair",code)
+                    elif command == "background-read" and pairing and background_read and uid == 501:
+                        rows = await dispatch(history, uid)
+                        row = rows[-1]
+                        key = (uid, row["message"])
+                        if not row["run"] or row["state"] != "delivered" or key not in notification_losses or key in started:
+                            raise web.HTTPConflict()
+                        started.add(key)
+                        await background_read(uid, row["run"])
                     elif command == "peer":
                         results["check"] = await dispatch(recheck, uid)
                     elif command == "restart":

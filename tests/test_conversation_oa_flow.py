@@ -166,7 +166,43 @@ def test_private_chat_origin(lab, shared_oa, chats, method):
     assert not lab.oa.writes
 
 
-@pytest.mark.parametrize("mode", ["explicit", "expired", "during", "telegram", "revoked", "valid"])
+@pytest.mark.parametrize("chat", ["web", "telegram"])
+def test_partial_list_only_notifies_and_never_reuses_the_previous_query(lab, shared_oa, chats, chat):
+    from agentbridge.core import conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        conversation_heads.activate(db, OWNER, conversations.endpoints(db, OWNER))
+    original = chats(QUERY)
+    assert original.task
+    lab.oa.arm("pending_partial")
+    if chat == "web":
+        answer, task = shared_oa(QUERY)
+        displayed(lab)
+    else:
+        result = chats(QUERY)
+        answer, task = result.text, result.task
+    assert not task and "未能核实完整" in answer and "重新发送" in answer and "第 1 项" not in answer
+    last = view(lab)["messages"][-1]
+    assert last["text"] == answer and not last.get("task") and not last.get("oaRows")
+    lab.oa.arm(None)
+    retry = chats("办理第 1 项待办")
+    assert not retry.task and "未办理" in retry.text and "查询" in retry.text, retry.text
+    for text in ("办理第 1 项待办", "办理最近清单第 1 项待办", "办理考勤确认单"):
+        assert not chats(text, "two").task
+    assert not chats("办理第 1 项待办", reply=original.mid).task
+    assert not shared_oa("办理第1项")[1]
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE profile!='query'").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    fresh = chats(QUERY)
+    assert fresh.task and fresh.task != original.task
+    selected = chats("办理第 1 项待办")
+    assert selected.task
+    assert lab.service.tasks.get_task(selected.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"] == fresh.task
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("mode", ["explicit", "expired", "during", "telegram", "revoked", "valid", "partial"])
 def test_shared_login(lab, shared_oa, chats, paired, mode, monkeypatch):
     from agentbridge.core.workspace_oa_login import reconcile
 
@@ -187,7 +223,7 @@ def test_shared_login(lab, shared_oa, chats, paired, mode, monkeypatch):
         monkeypatch.setattr(svc, "invoke", during)
     elif mode != "valid":
         expire()
-    if mode == "telegram":
+    if mode in ("telegram", "partial"):
         result = chats(QUERY)
         text, tid = result.text, result.task
     else:
@@ -211,6 +247,8 @@ def test_shared_login(lab, shared_oa, chats, paired, mode, monkeypatch):
     principal = session["expected_principal_ref"]
     svc.sessions.activate(session["session_id"], observed_principal_ref=principal)
     svc.challenges.complete(ident, result={"principal": principal})
+    if mode == "partial":
+        lab.oa.arm("pending_partial")
     if mode == "revoked":
         with svc.tasks._connect() as db:
             db.execute(
@@ -227,7 +265,13 @@ def test_shared_login(lab, shared_oa, chats, paired, mode, monkeypatch):
         ).fetchone()[0] == int(mode not in ("explicit", "revoked"))
     if mode == "explicit":
         assert view(lab)["messages"][-1]["task"]["card"]["label"] == "OA 登录成功"
-    if mode not in ("revoked", "explicit"):
+    if mode == "partial":
+        msg = view(lab)["messages"][-1]
+        assert "登录已验证" in msg["text"] and "未能核实完整" in msg["text"]
+        assert not msg.get("oaRows") and not msg.get("task")
+        assert "未能核实完整" in _receive_text(lab, paired[2], 110)
+        assert not shared_oa("办理第1项待办")[1]
+    elif mode not in ("revoked", "explicit"):
         msg = view(lab)["messages"][-1]
         assert msg.get("oaRows") and "OA 待办清单" in msg["text"]
         if mode == "telegram":

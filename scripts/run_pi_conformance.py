@@ -80,7 +80,9 @@ def check_batch(lines):
 def check_result_views(lines):
     return lines == [{"completePrivateCards": 1, "refreshedPrivateCards": 1, "emptyCards": 0,
                       "partialActionCards": 0, "permissionLossRejected": True, "sameRunReconciled": True,
-                      "otherEndpointsRejected": True, "modelCalls": 6, "writes": 0}]
+                      "otherEndpointsRejected": True, "modelCalls": 6, "writes": 0,
+                      "unified": {"distinctQueries": 2, "verifiedPresentations": 5,
+                                  "partialNotice": True, "oldSelectionBlocked": True, "modelCalls": 0}}]
 
 
 AUTHORITY_TESTS = {
