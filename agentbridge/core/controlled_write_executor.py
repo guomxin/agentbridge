@@ -546,6 +546,8 @@ class ControlledWriteExecutor:
                 # Only the executor may mint this link. Consumption verifies the
                 # exact parent operation, warning response and immutable delta.
                 continued_plan["_business_draft_parent_authorization"] = authorization_id
+            else:
+                continued_plan["_validation_parent_authorization"] = authorization_id
             continued_plan.pop("business_validation_override", None)
             continued_plan["business_validation_overrides"] = [
                 *existing_validations,

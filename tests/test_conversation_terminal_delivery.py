@@ -82,3 +82,31 @@ def test_pause_during_terminal_lease_survives_resume(lab, chats, modern):
         heads.pause(db, OWNER, eid, False)
     assert not handle(status,"begin")["allowed"]
     assert not claim()
+
+
+def test_resumed_task_after_pause_still_delivers_terminal_status_to_active_viewer(lab, shared_oa, chats, modern):
+    claim, handle, endpoint = modern
+    shared_oa(QUERY)
+    _, tid = shared_oa("办理第1项待办")
+    assert tid
+    (card,) = claim()
+    eid = handle(card, "issue")["interaction"]["presentation"]["endpointId"]
+    assert handle(card, "begin")["allowed"]
+    # Pause then resume: mirror row stays paused=1, so mirror won't emit historic updates.
+    with lab.service.tasks._connect() as db:
+        heads.pause(db, OWNER, eid, True)
+        heads.pause(db, OWNER, eid, False)
+    # User explicitly continues the task in Telegram after resume and approves.
+    assert chats("选 " + codes(chats("选择事项"))[0]).task == tid
+    assert chats("继续办理").task == tid
+    approve(lab, tid, eid)
+    execution.cycle(lab.service)
+    assert len(lab.oa.writes) == 1
+    with lab.service.tasks._connect() as db:
+        assert not mirrors.owns_terminal(db, OWNER, tid, eid)
+        rows = db.execute(
+            """SELECT * FROM telegram_notification_deliveries
+               WHERE task_id=? AND endpoint_id=? AND kind='public_status' AND state!='revoked'""",
+            (tid, eid),
+        ).fetchall()
+        assert len(rows) == 1

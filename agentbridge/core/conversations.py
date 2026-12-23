@@ -253,7 +253,12 @@ def cursor(db, subject, surface="web"):
 
 def telegram_active(store, subject, eid):
     with store._connect() as db:
-        return bool(cursor(db, subject, eid)["active"])
+        return bool(
+            heads.enabled(db, subject)
+            or heads.pending(db, subject)
+            or heads.waiting(db, subject)
+            or cursor(db, subject, eid)["active"]
+        )
 
 
 def point(db, subject, surface, target, source_message=None, *, preserve=""):
@@ -549,8 +554,16 @@ def create(db, subject, title, routes, ids, source_message=None, *, activate_pri
         or len(set(ids)) != len(ids)
     ):
         changed()
-    if db.execute("""SELECT COUNT(*) FROM conversations c JOIN conversation_directory d ON d.conversation=c.id
-                     WHERE c.subject=? AND d.archived=0""", (subject,)).fetchone()[0] >= 50:
+    active_count = sum(
+        1
+        for (existing_id,) in db.execute(
+            """SELECT c.id FROM conversations c JOIN conversation_directory d ON d.conversation=c.id
+               WHERE c.subject=? AND d.archived=0""",
+            (subject,),
+        )
+        if available(db, existing_id, routes)
+    )
+    if active_count >= 50:
         raise ValueError("活跃会话已达 50 个，请先归档不常用的会话。")
     cid = str(uuid4())
     db.execute(
@@ -587,6 +600,21 @@ def workspace(store, account, body=None, *, service=None):
                 db.execute("BEGIN")
                 with conversation_pages.activate(db, subject, account.get("session_id"), page, touch=False):
                     return heads.selection(db, subject, endpoints(db, subject))
+            if (
+                isinstance(page, str)
+                and action in ("read", "directory", "history")
+                and (action == "read" or body.get("desktop") == 1)
+                and not heads.pending(db, subject)
+            ):
+                db.execute("BEGIN")
+                row = db.execute(
+                    "SELECT touched FROM conversation_pages WHERE surface=? AND subject=? AND login=?",
+                    ("page:" + page, subject, account.get("session_id")),
+                ).fetchone()
+                if row and row[0] >= time.time() - 3600:
+                    with conversation_pages.activate(db, subject, account.get("session_id"), page, touch=False):
+                        return _workspace(store, account, None if action == "read" else body, service=service)
+                db.rollback()
             db.execute("BEGIN IMMEDIATE")
             if action == "page":
                 routes = endpoints(db, subject)
@@ -617,7 +645,12 @@ def _workspace(store,account,body,*,service=None):
     subject = account["user_subject"]
     hosts = store.hosts
     with store._connect() as db:
-        db.execute("BEGIN IMMEDIATE" if body is not None or heads.pending(db, subject) else "BEGIN")
+        is_read_body = body is None or (
+            isinstance(body, dict)
+            and body.get("desktop") == 1
+            and body.get("action") in ("directory", "history", "selection")
+        )
+        db.execute("BEGIN IMMEDIATE" if not is_read_body or heads.pending(db, subject) else "BEGIN")
         if not db.execute(
             "SELECT 1 FROM workspace_accounts WHERE account_id=? AND user_subject=? AND state='active'",
             (account["account_id"], subject),

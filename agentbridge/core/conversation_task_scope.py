@@ -26,6 +26,25 @@ def managed(db, subject, task_id):
     )
 
 
+def requires_presentation(db, subject, kind, resource):
+    """Unified managed tasks must never be opened or decided via unpresented legacy URLs."""
+    if not _available(db):
+        return False
+    from . import conversation_heads
+
+    if not conversation_heads.enabled(db, subject):
+        return False
+    return bool(
+        db.execute(
+            """SELECT 1 FROM interactions i
+            JOIN task_interactions l ON l.interaction_id=i.interaction_id AND i.user_subject=l.user_subject
+            JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=i.user_subject
+            WHERE i.user_subject=? AND i.interaction_type=? AND i.resource_id=?""",
+            (subject, kind, resource),
+        ).fetchone()
+    )
+
+
 def presentation_allowed(db, subject, endpoint, kind, resource):
     """Recheck membership on use, including a link delivered before a revoke."""
     if not _available(db):

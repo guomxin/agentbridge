@@ -208,19 +208,27 @@ def current(service, db, row):
     if not enabled("shared-mirror"):
         return None
     source = _source(db, row["question_id"])
+    shared_login_read = bool(
+        source
+        and source["channel"] == "telegram"
+        and source["endpoint"] == row["endpoint_id"]
+        and source["request_key"].startswith("shared-login-read:")
+        and (
+            heads.enabled(db, source["subject"])
+            or conv.cursor(db, source["subject"], source["endpoint"])["active"] == source["conversation"]
+        )
+        and db.execute(
+            """SELECT 1 FROM telegram_notification_consumers WHERE subject=?
+            AND endpoint_id=? AND source=? AND token_id=?""",
+            (row["subject"], row["endpoint_id"], row["source"], row["token_id"]),
+        ).fetchone()
+    )
     if (
         not source
-        or heads.paused(db, source["subject"], source["destination"])
+        or (heads.paused(db, source["subject"], source["destination"]) and not shared_login_read)
         or source["destination"] != row["endpoint_id"]
         or source["subject"] != row["subject"]
-        or (source["endpoint"] != row["source"] and not (
-            source["channel"]=="telegram" and source["endpoint"]==row["endpoint_id"]
-            and source["request_key"].startswith("shared-login-read:")
-            and (heads.enabled(db, source["subject"]) or
-                 conv.cursor(db,source["subject"],source["endpoint"])["active"]==source["conversation"])
-            and db.execute("""SELECT 1 FROM telegram_notification_consumers WHERE subject=?
-                AND endpoint_id=? AND source=? AND token_id=?""",
-                (row["subject"],row["endpoint_id"],row["source"],row["token_id"])).fetchone()))
+        or (source["endpoint"] != row["source"] and not shared_login_read)
         or source["instance"] != row["instance"]
         or source["host"] != row["host"]
         or row["request_id"] != source["id"]
@@ -352,7 +360,7 @@ def owns_terminal(db, subject, tid, endpoint):
     return bool(db.execute("""SELECT 1 FROM conversation_mirror_tasks w
         JOIN conversation_mirrors m ON m.turn=w.turn
         JOIN workspace_query_destinations p ON p.question_id=w.turn AND p.endpoint_id=m.destination
-        WHERE w.task=? AND p.subject=? AND m.destination=?""", (tid, subject, endpoint)).fetchone())
+        WHERE w.task=? AND p.subject=? AND m.destination=? AND m.paused=0""", (tid, subject, endpoint)).fetchone())
 
 
 def _notification_started(db, source, task, status):
@@ -368,6 +376,24 @@ def _notification_started(db, source, task, status):
             WHEN 'task.canceled' THEN 'canceled' WHEN 'task.interaction.expired' THEN 'expired'
             WHEN 'task.operation.outcome_unknown' THEN 'outcome_unknown' END=?""",
         (source["subject"], task, source["destination"], status)).fetchone())
+
+
+def has_terminal_changes(db, subject, endpoint):
+    if not enabled("shared-mirror"):
+        return False
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_mirror_tasks'").fetchone():
+        return False
+    return bool(
+        db.execute(
+            """SELECT 1 FROM conversation_mirror_tasks w
+            JOIN workspace_query_destinations p ON w.turn=p.question_id
+            JOIN agent_tasks a ON w.task=a.task_id
+            WHERE a.status NOT IN ('active','running','waiting_user')
+              AND a.status!=w.status AND p.subject=? AND p.endpoint_key=?
+            LIMIT 1""",
+            (subject, endpoint),
+        ).fetchone()
+    )
 
 
 def changes(db, subject, endpoint):

@@ -69,8 +69,11 @@ def approve(lab, tid, endpoint=None):
     )["receipt"]
     task, state, aid = current(svc, tid)
     flow = TrustedFlowReader(svc)
+    auth_pid = svc.write_authorizations.create_presentation(
+        aid, user_subject=OWNER, endpoint_id=endpoint or task["endpoint"]
+    )["presentation_id"]
     for _ in range(3):
-        result = flow.status(flow.context("authorize", aid, None))
+        result = flow.status(flow.context("authorize", aid, auth_pid))
         assert result["state"] == "authorized"
 
     return aid
@@ -175,9 +178,15 @@ def test_worklog_authorization_progresses_without_chat(shared, monkeypatch, unif
         shared.write, "probe_session", lambda worker: {"observed_principal_ref": "Alice"}, raising=False
     )
     drafts = BusinessDraftService(service)
-    _, _, sid = current(service, task["taskId"])
-    csrf = drafts.open(sid)["csrfToken"]
-    args = dict(source_submission_id=sid, csrf_token=csrf, csrf_cookie=csrf, expected_revision=1)
+    row, _, sid = current(service, task["taskId"])
+    pid = None
+    if unified:
+        pid = service.field_submissions.create_presentation(
+            sid, user_subject=logs.OWNER, endpoint_id=row["endpoint"]
+        )["presentation_id"]
+    csrf = drafts.open(sid, presentation_id=pid)["csrfToken"]
+    args = dict(source_submission_id=sid, csrf_token=csrf, csrf_cookie=csrf, expected_revision=1,
+                **({"presentation_id": pid} if pid else {}))
     checked = drafts.preview(**args)
     drafts.approve(
         **args, preview_id=checked["preview"]["previewId"], request_key="synthetic-authorization-request"

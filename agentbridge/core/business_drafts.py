@@ -1086,6 +1086,11 @@ class BusinessDraftService:
             if presentation["user_subject"] != source["user_subject"]:
                 raise BusinessDraftError("DRAFT_ACCESS_DENIED", "可信页面不属于此用户。", status=403)
             endpoint = presentation["endpoint_id"]
+        else:
+            from .conversation_task_scope import requires_presentation
+
+            if requires_presentation(connection, source["user_subject"], "business_input", source_id):
+                raise BusinessDraftError("DRAFT_ACCESS_DENIED", "请从可信入口重新打开办理页面。", status=403)
         if self.store.clock() >= datetime.fromisoformat(source["expires_at"]) or source["state"] in {"expired", "superseded"}:
             raise BusinessDraftError("DRAFT_EXPIRED", "办理页面已过期，请从原任务重新打开。", status=403)
         return source, interaction, task_id, endpoint

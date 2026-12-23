@@ -35,12 +35,10 @@ class TrustedFieldApplication:
         presentation_id: str | None = None,
     ) -> AuthCardResponse:
         try:
-            submission = self.submission_store.get(submission_id)
-            if presentation_id is not None:
-                self.submission_store.get_presentation(
-                    submission_id,
-                    presentation_id,
-                )
+            submission = self.submission_store.require_card_access(
+                submission_id,
+                presentation_id,
+            )
         except FieldSubmissionNotFound:
             return self._message_response(
                 status=404,

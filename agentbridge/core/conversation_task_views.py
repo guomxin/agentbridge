@@ -76,7 +76,12 @@ def request(db, service, row, revision):
     original = db.execute("SELECT endpoint FROM conversation_business_tasks WHERE task_id=?", (tid,)).fetchone()
     _authorize(service, row["subject"], conv.endpoints(db, row["subject"])[original[0]]["credential"], scopes)
     _authorize(service, row["subject"], consumer["token_id"], scopes)
-    db.execute("INSERT OR IGNORE INTO conversation_task_views VALUES(?,?,?,?,?,?)",
+    db.execute("""INSERT INTO conversation_task_views VALUES(?,?,?,?,?,?)
+        ON CONFLICT(task_id, interaction, endpoint) DO UPDATE SET
+            turn=excluded.turn, proof=excluded.proof, expires=excluded.expires
+        WHERE conversation_task_views.proof != excluded.proof
+           OR NOT EXISTS (SELECT 1 FROM conversation_turns t
+                          WHERE t.id=conversation_task_views.turn AND t.state='answered')""",
                (tid, iid, row["endpoint"], row["id"], proof, expires))
 
 
@@ -112,8 +117,39 @@ def unclaimed_decision(db, subject, tid, endpoint, interaction, decided_at):
 
 
 def decision_source(db, subject, tid, endpoint, iid):
-    """A combined review and decision has a new authorization interaction.
-    Only its immutable draft receipt can prove which input card decided it."""
+    """A combined review and decision (or a chained OA warning confirmation)
+    creates a new authorization interaction. Only immutable draft receipts and
+    verified parent-operation links can prove which original step authorized it."""
+    import json
+    from .write_authorizations import _json_hash
+
+    current = iid
+    for _ in range(5):
+        child = db.execute("""SELECT w.prepare_operation_id,w.plan_json,w.plan_hash
+            FROM interactions a JOIN task_interactions l
+              ON l.user_subject=a.user_subject AND l.interaction_id=a.interaction_id AND l.task_id=?
+            JOIN write_authorizations w ON w.user_subject=a.user_subject AND w.authorization_id=a.resource_id
+            WHERE a.user_subject=? AND a.interaction_type='execution_authorization' AND a.interaction_id=?""",
+            (tid, subject, current)).fetchone()
+        if not child or _json_hash(child["plan_json"]) != child["plan_hash"]:
+            break
+        try:
+            plan = json.loads(child["plan_json"])
+        except ValueError:
+            break
+        parent_id = plan.get("_business_draft_parent_authorization") or plan.get("_validation_parent_authorization")
+        if not parent_id:
+            break
+        parent = db.execute("""SELECT a.interaction_id FROM write_authorizations w
+            JOIN interactions a ON a.user_subject=w.user_subject AND a.resource_id=w.authorization_id
+              AND a.interaction_type='execution_authorization'
+            JOIN task_interactions l ON l.user_subject=a.user_subject AND l.interaction_id=a.interaction_id
+              AND l.task_id=?
+            WHERE w.user_subject=? AND w.authorization_id=? AND w.commit_operation_id=?""",
+            (tid, subject, parent_id, child["prepare_operation_id"])).fetchone()
+        if not parent or parent[0] == current:
+            break
+        current = parent[0]
     receipt = db.execute("""SELECT i.interaction_id FROM business_draft_decisions d
         JOIN interactions i ON i.user_subject=d.user_subject AND i.resource_id=d.source_submission_id
             AND i.interaction_type='business_input'
@@ -124,5 +160,5 @@ def decision_source(db, subject, tid, endpoint, iid):
         JOIN write_authorizations w ON w.user_subject=a.user_subject AND w.authorization_id=a.resource_id
             AND w.decided_at IS NOT NULL AND w.state!='pending' AND w.decided_endpoint_id IS d.endpoint_id
         WHERE d.task_id=? AND d.user_subject=? AND (? IS NULL OR d.endpoint_id=?) AND d.interaction_id=?""",
-        (tid, subject, endpoint, endpoint, iid)).fetchone()
-    return receipt[0] if receipt else iid
+        (tid, subject, endpoint, endpoint, current)).fetchone()
+    return receipt[0] if receipt else current

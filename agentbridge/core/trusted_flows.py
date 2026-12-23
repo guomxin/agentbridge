@@ -36,7 +36,7 @@ class TrustedFlowReader:
     def __init__(self, service) -> None:
         self.service = service
 
-    def context(self, kind: str, resource_id: str, presentation_id: str | None) -> FlowContext:
+    def context(self, kind: str, resource_id: str, presentation_id: str | None, *, _internal: bool = False) -> FlowContext:
         store, interaction_type = self._store(kind)
         resource = store.get(resource_id, **({"include_plan": True} if kind == "authorize" else {}))
         subject = resource["user_subject"]
@@ -69,6 +69,18 @@ class TrustedFlowReader:
             if presentation["user_subject"] != subject:
                 raise TrustedFlowDenied("presentation belongs to another user")
             endpoint_id = presentation["endpoint_id"]
+        else:
+            if not _internal:
+                from .conversation_task_scope import requires_presentation
+
+                with self.service.tasks._connect() as db:
+                    if requires_presentation(
+                        db,
+                        subject,
+                        "business_input" if kind == "input" else "execution_authorization",
+                        resource_id,
+                    ):
+                        raise TrustedFlowDenied("presentation required for managed task")
         arguments = (
             resource["form_schema"].get("_agentbridge_resume_arguments")
             if kind == "input" else resource["plan"].get("resume_arguments")
@@ -258,7 +270,7 @@ class TrustedFlowReader:
         interaction = self.service.interactions.get(current["interaction_id"], user_subject=subject)
         if interaction["interaction_type"] != "business_input":
             return view
-        following = self.context("input", interaction["resource_id"], None)
+        following = self.context("input", interaction["resource_id"], None, _internal=True)
         if (following.task_id != context.task_id or following.resource["state"] != "pending" or not following.actionable
                 or following.resource["user_subject"] != subject
                 or following.resource["system_id"] != context.resource["system_id"]

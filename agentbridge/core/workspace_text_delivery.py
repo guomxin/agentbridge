@@ -217,14 +217,17 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
     now = actions._now()
     with service.tasks._connect() as db:
         from . import conversation_mirrors
-        conversation_mirrors.changes(db,subject,endpoint)
-        candidate = db.execute(
+        mirror_due = conversation_mirrors.has_terminal_changes(db, subject, endpoint)
+        candidate = None if mirror_due else db.execute(
             "SELECT 1 FROM workspace_text_deliveries WHERE state IN ('pending','leased','retry_wait','sending') AND due<=? LIMIT 1",
             (now.isoformat(),),
         ).fetchone()
-    if candidate is None:
+    if not mirror_due and candidate is None:
         return []
     with store_transaction(service.tasks) as db:
+        if mirror_due:
+            from . import conversation_mirrors
+            conversation_mirrors.changes(db, subject, endpoint)
         from agentbridge.workspace.telegram_pair_migration import permits_delivery
         if not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol):
             return []

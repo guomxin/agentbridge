@@ -29,12 +29,10 @@ class TrustedActionApplication:
         presentation_id: str | None = None,
     ) -> AuthCardResponse:
         try:
-            authorization = self.authorization_store.get(authorization_id)
-            if presentation_id is not None:
-                self.authorization_store.get_presentation(
-                    authorization_id,
-                    presentation_id,
-                )
+            authorization = self.authorization_store.require_card_access(
+                authorization_id,
+                presentation_id,
+            )
         except WriteAuthorizationNotFound:
             return self._message_response(
                 status=404,

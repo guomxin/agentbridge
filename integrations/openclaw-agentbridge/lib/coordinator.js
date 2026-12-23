@@ -1811,13 +1811,20 @@ export class InteractionCoordinator {
               const payload = await protectPayload({text:notification.message});
               if (payload && adapter?.sendPayload && !signal.aborted) {
                 const receipts = new Set();
-                const capture = value => { receipts.add(checkedReceipt(value,direct)); };
+                let invalidReceipt = false;
+                const capture = value => {
+                  const parsed = checkedReceipt(value, direct);
+                  if (parsed != null) receipts.add(parsed);
+                  else if (value && typeof value === "object" && (value.messageId != null || value.chatId != null)) {
+                    invalidReceipt = true;
+                  }
+                };
                 try {
                   const result = await this.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
                     cfg:singleAttemptConfig(this.api.config), ...direct, text:payload.text, payload, onDeliveryResult:capture,
                   }));
                   if (result != null) capture(result);
-                  if (receipts.size === 1) scheduledReceipt = [...receipts][0];
+                  if (!invalidReceipt && receipts.size === 1) scheduledReceipt = [...receipts][0];
                   delivered = Boolean(scheduledReceipt);
                 } catch { /* The send may have completed. Do not retry an uncertain result. */ }
               }

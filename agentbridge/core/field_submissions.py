@@ -286,6 +286,26 @@ class FieldSubmissionStore:
             self._verify_integrity(row, include_values=include_values)
         return _submission_from_row(row, include_values=include_values)
 
+    def require_card_access(
+        self,
+        submission_id: str,
+        presentation_id: str | None,
+    ) -> dict:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._expire_if_needed(connection, self._select(connection, submission_id))
+            self._verify_integrity(row, include_values=False)
+            if presentation_id is not None:
+                self._select_presentation(connection, submission_id, presentation_id)
+            else:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "business_input", submission_id
+                ):
+                    raise FieldSubmissionNotFound("field submission presentation required")
+        return _submission_from_row(row, include_values=False)
+
     def create_presentation(
         self,
         submission_id: str,
@@ -407,6 +427,13 @@ class FieldSubmissionStore:
                         presentation_id,
                     ),
                 )
+            else:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "business_input", submission_id
+                ):
+                    raise FieldSubmissionNotFound("field submission presentation required")
             connection.execute(
                 """
                 INSERT INTO field_submission_card_sessions (
@@ -450,6 +477,14 @@ class FieldSubmissionStore:
                 )
             supplied_hash = _token_hash(csrf_token) if csrf_token else ""
             if presentation_id is None:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "business_input", submission_id
+                ):
+                    raise FieldSubmissionAccessDenied(
+                        "field submission presentation required"
+                    )
                 session = connection.execute(
                     """
                     SELECT * FROM field_submission_card_sessions

@@ -345,6 +345,8 @@ test('a scheduled Telegram message has a quotable receipt only after one confirm
     [() => receipt, true], [() => ({...receipt,chatId:'1002'}), false],
     [() => undefined, false], [() => { throw Error('uncertain'); }, false],
     [args => { args.onDeliveryResult(receipt); return {...receipt,messageId:92}; }, false],
+    [args => { args.onDeliveryResult(receipt); return {ok:true}; }, true],
+    [args => { args.onDeliveryResult(receipt); return {...receipt,chatId:'1002'}; }, false],
   ]) {
     const h = notificationHarness({allowed:true}, {onSend});
     try {

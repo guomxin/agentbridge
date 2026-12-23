@@ -86,7 +86,7 @@ def _target(row, plan, principal):
     raise PermissionError("Missing verified business target")
 
 
-def _legacy_conflict(db, subject, system, principal, keys):
+def _legacy_conflict(db, subject, system, principal, keys, *, allowed_operations=()):
     """Consult pre-upgrade attempts without copying decisions or inferring success.
 
     An interrupted old writer may have consumed its authorization before the
@@ -94,6 +94,7 @@ def _legacy_conflict(db, subject, system, principal, keys):
     """
     from .write_authorizations import _json_hash
 
+    allowed = set(allowed_operations)
     for row in db.execute("""SELECT a.* FROM write_authorizations a
         LEFT JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
         LEFT JOIN business_target_claims c ON c.consumed=a.commit_operation_id
@@ -101,6 +102,8 @@ def _legacy_conflict(db, subject, system, principal, keys):
         AND (a.consumed_at IS NOT NULL OR a.commit_operation_id IS NOT NULL OR a.state='consumed')
         AND (o.status IS NULL OR o.status NOT IN ('succeeded','failed','requires_user_action'))""",
         (subject, system)):
+        if row["commit_operation_id"] and row["commit_operation_id"] in allowed:
+            continue
         if _json_hash(row["plan_json"]) != row["plan_hash"]:
             return True
         try:
@@ -113,6 +116,135 @@ def _legacy_conflict(db, subject, system, principal, keys):
             return True
         if key in keys:
             return True
+    return False
+
+
+def _recovery_origin(db, subject, owner, row, plan):
+    """Verify an attested oa_pending_recovery child permit directly from TaskHub ledgers."""
+    if row["system_id"] != "oa" or not owner:
+        return None
+    task = db.execute(
+        "SELECT origin_endpoint_id,summary_json FROM agent_tasks WHERE task_id=? AND user_subject=?",
+        (owner, subject),
+    ).fetchone()
+    if not task:
+        return None
+    try:
+        permit = json.loads(task["summary_json"] or "{}").get("oaPendingRecovery")
+    except ValueError:
+        return None
+    if not isinstance(permit, dict):
+        return None
+    from .oa_pending_recovery import ACK_VERSION, PERMIT_KIND, _hash as _rec_hash, _session_hash
+
+    target = plan.get("target") or {}
+    origin_task = permit.get("originTaskId")
+    origin_op = permit.get("originOperationId")
+    if (
+        permit.get("kind") != PERMIT_KIND
+        or permit.get("newTaskId") != owner
+        or permit.get("acknowledgement") != ACK_VERSION
+        or permit.get("endpointId") != task["origin_endpoint_id"]
+        or permit.get("affairId") != str(target.get("affair_id") or "")
+        or permit.get("commitCapability") != row["capability_name"]
+        or not origin_task
+        or not origin_op
+    ):
+        return None
+    digest = _rec_hash(permit)
+    issued = db.execute(
+        "SELECT payload_json FROM task_events WHERE task_id=? AND user_subject=? AND event_type='task.oa_recovery.permit_issued'",
+        (owner, subject),
+    ).fetchall()
+    linked = db.execute(
+        "SELECT payload_json FROM task_events WHERE task_id=? AND user_subject=? AND event_type='task.oa_recovery.child_created'",
+        (origin_task, subject),
+    ).fetchall()
+    if (
+        len(issued) != 1
+        or len(linked) != 1
+        or json.loads(issued[0][0]).get("permitHash") != digest
+        or json.loads(linked[0][0]).get("permitHash") != digest
+        or json.loads(linked[0][0]).get("taskId") != owner
+    ):
+        return None
+    session = db.execute(
+        "SELECT * FROM sessions WHERE user_subject=? AND system_id='oa' AND session_id=? AND state='active'",
+        (subject, row["session_id"]),
+    ).fetchone()
+    if not session or permit.get("sessionHash") != _session_hash(dict(session)):
+        return None
+    origin = db.execute(
+        """SELECT o.status FROM task_operations t JOIN operations o USING(operation_id)
+        WHERE t.task_id=? AND t.user_subject=? AND o.user_subject=? AND o.operation_id=?""",
+        (origin_task, subject, subject, origin_op),
+    ).fetchone()
+    if not origin or origin["status"] != "unknown":
+        return None
+    return origin_task, origin_op
+
+
+def _dead_reservation(db, subject, owner):
+    """True only when a prior reserve() owner ended without any approved or consumed write."""
+    task = db.execute(
+        "SELECT status FROM agent_tasks WHERE task_id=? AND user_subject=?",
+        (owner, subject),
+    ).fetchone()
+    if not task or task["status"] not in ("expired", "canceled", "failed"):
+        return False
+    if db.execute(
+        """SELECT 1 FROM task_operations t JOIN write_authorizations a
+        ON a.prepare_operation_id=t.operation_id AND a.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=?
+        AND (a.state IN ('approved','consumed') OR a.commit_operation_id IS NOT NULL OR a.consumed_at IS NOT NULL)
+        LIMIT 1""",
+        (owner, subject),
+    ).fetchone():
+        return False
+    return not db.execute(
+        """SELECT 1 FROM task_operations t JOIN field_submissions f
+        ON f.create_operation_id=t.operation_id AND f.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=? AND f.state='pending' LIMIT 1""",
+        (owner, subject),
+    ).fetchone()
+
+
+def _latest_succeeded_conflict(db, subject, system, principal, key, version, plan):
+    """Retain verified terminal proof even if an intermediate new_snapshot approval expired."""
+    if not version:
+        return False
+    from .write_authorizations import _json_hash
+
+    for row in db.execute(
+        """SELECT a.*,o.finished_at FROM write_authorizations a
+        JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
+        WHERE a.user_subject=? AND a.system_id=? AND o.status='succeeded'
+        ORDER BY julianday(o.finished_at) DESC, o.rowid DESC""",
+        (subject, system),
+    ):
+        if _json_hash(row["plan_json"]) != row["plan_hash"]:
+            continue
+        try:
+            prev_plan = json.loads(row["plan_json"])
+            identity = actions._principal(prev_plan.get("session_binding") or {})
+            if identity and identity != principal:
+                continue
+            prev_key, prev_version = _target(row, prev_plan, principal)
+        except (ValueError, TypeError, AttributeError, PermissionError):
+            continue
+        if prev_key != key:
+            continue
+        if prev_version == version:
+            return True
+        if version.startswith("create:"):
+            source = (plan.get("_business_draft") or {}).get("source_submission_id")
+            if not source or not db.execute(
+                """SELECT 1 FROM field_submissions
+                WHERE submission_id=? AND user_subject=? AND julianday(created_at)>julianday(?)""",
+                (source, subject, row["finished_at"]),
+            ).fetchone():
+                return True
+        return False
     return False
 
 
@@ -148,12 +280,16 @@ def _managed(db, subject, owner, row, *, consuming):
         (owner, subject, row["authorization_id"], row["prepare_operation_id"])).fetchone()
     if not task or consuming and task["state"] != "started":
         raise PermissionError("Inactive shared decision")
-    endpoint = row["decided_endpoint_id"] or task["endpoint"]
+    endpoint = row["decided_endpoint_id"]
+    if not endpoint:
+        raise PermissionError("Missing decision endpoint")
     if not presentation_allowed(db, subject, endpoint, "execution_authorization", row["authorization_id"]):
         raise PermissionError("Decision endpoint revoked")
     if task["kind"] in ("single", "batch"):
         session = actions._oa_session(db, subject)
         revision = db.execute("SELECT revision FROM user_business_grants WHERE user_subject=?", (subject,)).fetchone()
+        if not revision:
+            raise PermissionError("Original OA identity changed")
         proof = actions._hash([actions._oa_identity(session), revision[0]])
         if not db.execute("SELECT 1 FROM conversation_pending WHERE task=? AND subject=? AND authority=?",
                           (owner, subject, proof)).fetchone():
@@ -168,11 +304,13 @@ def guard(db, row, *, commit=None):
     plan = json.loads(row["plan_json"])
     principal, generation = _generation(db, row, plan)
     key, version = _target(row, plan, principal)
-    if _legacy_conflict(db, subject, row["system_id"], principal, (key,)):
-        raise PermissionError("A previous submission has no verified outcome")
     link = db.execute("""SELECT task_id FROM task_operations WHERE operation_id=? AND user_subject=?""",
                       (row["prepare_operation_id"], subject)).fetchone()
     owner = link[0] if link else (plan.get("_business_draft") or {}).get("task_id") or row["prepare_operation_id"]
+    recovery = _recovery_origin(db, subject, owner, row, plan)
+    if _legacy_conflict(db, subject, row["system_id"], principal, (key,),
+                        allowed_operations=(recovery[1],) if recovery else ()):
+        raise PermissionError("A previous submission has no verified outcome")
     _managed(db, subject, owner, row, consuming=bool(commit))
     prior = _lookup(db, key)
     if prior:
@@ -182,8 +320,13 @@ def guard(db, row, *, commit=None):
         elif prior["authorization"]:
             # An explicit follow-up to an OA business validation is verified
             # separately by the frozen parent decision and operation chain.
-            continuation = (prior["owner"] == owner and prior["consumed"] and
-                            plan.get("_business_draft_parent_authorization") == prior["authorization"])
+            parent_auth = (plan.get("_business_draft_parent_authorization")
+                           or plan.get("_validation_parent_authorization"))
+            continuation = (prior["owner"] == owner and prior["consumed"]
+                            and parent_auth == prior["authorization"]
+                            and prior["status"] == "requires_user_action")
+            recovered = bool(recovery and prior["owner"] == recovery[0]
+                             and prior["consumed"] == recovery[1] and prior["status"] == "unknown")
             new_snapshot = (version and prior["version"] != version and prior["status"] == "succeeded")
             if new_snapshot and version.startswith("create:"):
                 # A later, deliberately created draft may repeat a verified
@@ -191,10 +334,15 @@ def guard(db, row, *, commit=None):
                 new_snapshot = db.execute("""SELECT 1 FROM field_submissions
                     WHERE submission_id=? AND user_subject=? AND julianday(created_at)>julianday(?)""",
                     (plan["_business_draft"]["source_submission_id"], subject, prior["finished_at"])).fetchone()
-            if not (continuation or new_snapshot or _undecided(prior)):
+            undecided = _undecided(prior) and not _latest_succeeded_conflict(
+                db, subject, row["system_id"], principal, key, version, plan
+            )
+            if not (continuation or recovered or new_snapshot or undecided):
                 raise PermissionError("Another decision owns this target")
-        elif prior["owner"] != owner:
+        elif prior["owner"] != owner and not _dead_reservation(db, subject, prior["owner"]):
             raise PermissionError("Another preparation owns this target")
+    elif _latest_succeeded_conflict(db, subject, row["system_id"], principal, key, version, plan):
+        raise PermissionError("Another decision owns this target")
     db.execute("""INSERT INTO business_target_claims(target,owner,authorization,version,generation,consumed)
         VALUES(?,?,?,?,?,?) ON CONFLICT(target) DO UPDATE SET owner=excluded.owner,
         authorization=excluded.authorization,version=excluded.version,

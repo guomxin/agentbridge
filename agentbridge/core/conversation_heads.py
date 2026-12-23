@@ -172,7 +172,11 @@ def selection(db, subject, routes):
                     JOIN agent_tasks t ON t.task_id=b.task_id AND t.user_subject=b.subject
                     WHERE b.subject=? AND b.conversation=? AND b.epoch=? ORDER BY b.task_id""",
                     (subject, *scope))]
-        result["activity"] = conv.digest(turns, versions)
+        title_rev = db.execute(
+            "SELECT title_revision FROM conversation_directory WHERE conversation=?",
+            (cid,),
+        ).fetchone()
+        result["activity"] = conv.digest(turns, versions, title_rev[0] if title_rev else 0)
     return result
 
 
@@ -235,7 +239,7 @@ def move(db, prepared, target, reason, message=None):
             (subject, origin, message)).fetchone()
         if not issued:
             conv.changed()
-        changed = max(changed, issued[0])
+        changed = issued[0]
     revision = None
     if (previous, old_epoch) != (target, epoch):
         revision = expected + 1
@@ -252,7 +256,8 @@ def accept_message(db, subject, route, number, issued):
     """Sequence numbers are local to a single private chat and pairing."""
     return bool(db.execute("""INSERT INTO conversation_tg_watermarks VALUES(?,?,?,?,?,?)
          ON CONFLICT(subject,endpoint,generation) DO UPDATE
-         SET message=excluded.message,issued=excluded.issued,accepted=excluded.accepted
+         SET message=excluded.message,issued=max(conversation_tg_watermarks.issued,excluded.issued),
+             accepted=excluded.accepted
          WHERE conversation_tg_watermarks.message<excluded.message
-           AND conversation_tg_watermarks.issued<=excluded.issued""",
+           AND conversation_tg_watermarks.issued<=excluded.issued+2""",
          (subject, route["id"], route["generation"], number, issued, time.time())).rowcount)

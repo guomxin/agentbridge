@@ -93,7 +93,12 @@ def authority(db, task):
         (task["task_id"], subject, cid, task["epoch"], task["current_interaction_id"]),
     ).fetchone()
     _require(row and task["endpoint"] in members)
-    endpoint = row[0] or task["endpoint"]
+    from . import conversation_heads
+    if conversation_heads.enabled(db, subject):
+        _require(row[0])
+        endpoint = row[0]
+    else:
+        endpoint = row[0] or task["endpoint"]
     _require(endpoint in members)
     if routes[endpoint]["channel"] == "telegram":
         from .conversation_notifications import live_chat

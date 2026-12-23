@@ -360,3 +360,55 @@ def test_results_refresh_other_clients_without_changing_selection(client):
     assert len({head["activity"], pending["activity"], result["activity"]}) == 3
     assert head["revision"] == pending["revision"] == result["revision"]
     assert "messages" not in result and client.read()["activity"] == result["activity"]
+
+
+def test_empty_state_at_50_active_limit_stops_cleanly_and_invalidated_do_not_consume_quota(client):
+    a = client.start()
+    client.scope()
+    with client.store._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        for i in range(49):
+            conv.create(db, OWNER, f"t{i}", routes, list(routes), activate_private=False)
+    closed = client.read("close", epoch=a["epoch"], conversationId=a["activeId"],
+                         requestKey="close-at-50", expectedRevision=a["revision"])
+    assert closed["access"] == "empty"
+    with client.store._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        conv.create(db, OWNER, "t49", routes, list(routes), activate_private=False)
+    assert conv.telegram_active(client.store, OWNER, client.tg) is True
+    # At 50 active threads, a TG message in empty state stops cleanly instead of raising ValueError.
+    stopped = client.receive(1)
+    assert stopped["mode"] == "stop" and "上限" in stopped["reason"]
+    # Invalidating one route's stale threads frees quota so new conversations are never permanently trapped.
+    with client.store._connect() as db:
+        first_extra = db.execute(
+            "SELECT id FROM conversations WHERE subject=? AND title='t0'", (OWNER,)
+        ).fetchone()[0]
+        db.execute("UPDATE conversation_members SET generation='stale-gen' WHERE conversation=?", (first_extra,))
+    ok = client.receive(2)
+    assert ok["mode"] == "shared"
+
+
+def test_same_bot_clock_skew_jitter_rename_activity_and_threads_order(client, monkeypatch):
+    a = client.start()
+    client.scope()
+    b = client.create(a, "第二话题", requestKey="create-second")
+    # Pin first conversation; /threads must list pinned before newer unpinned.
+    first_dir = next(i for i in client.read("directory", desktop=1)["items"] if i["id"] == a["activeId"])
+    client.read("pin", desktop=1, items=[first_dir], value=True)
+    # Simulate Central server clock 10s ahead of Telegram clock during /newchat.
+    tg_now = int(time.time()) + 5
+    monkeypatch.setattr(time, "time", lambda: float(tg_now + 10))
+    assert "已新建" in client.receive(10, "/newchat 同步测试", receivedAt=tg_now)["reason"]
+    # Immediate follow-up message with Telegram's clock (and even 1s edge jitter) is accepted.
+    assert client.receive(11, receivedAt=tg_now)["mode"] == "shared"
+    assert client.receive(12, receivedAt=tg_now - 1)["mode"] == "shared"
+    # Verify /threads puts the pinned conversation before unpinned ones.
+    listing = client.receive(13, "/threads", receivedAt=tg_now + 1)["reason"]
+    assert listing.index(first_dir["title"]) < listing.index("第二话题")
+    # Rename active conversation and verify selection().activity changes immediately.
+    cur = client.read()
+    before_activity = client.read("selection", desktop=1)["activity"]
+    client.read("rename", desktop=1, **{**cur["activeDirectory"], "title": "重命名后的同步测试"})
+    after_activity = client.read("selection", desktop=1)["activity"]
+    assert after_activity != before_activity

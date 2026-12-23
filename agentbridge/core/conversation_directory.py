@@ -297,14 +297,16 @@ def handle(db, subject, routes, body, service):
             if action == "archive":
                 if bool(row["archived"]) != body["value"]:
                     maximum = 200 if body["value"] else 50
-                    if (
-                        db.execute(
-                            """SELECT count(*) FROM conversations c JOIN conversation_directory d
+                    existing = sum(
+                        1
+                        for (existing_id,) in db.execute(
+                            """SELECT c.id FROM conversations c JOIN conversation_directory d
                         ON c.id=d.conversation WHERE subject=? AND d.archived=?""",
                             (subject, body["value"]),
-                        ).fetchone()[0]
-                        >= maximum
-                    ):
+                        )
+                        if conv.available(db, existing_id, routes)
+                    )
+                    if existing >= maximum:
                         raise ValueError("目标目录已满，请先整理。")
                 db.execute(
                     "UPDATE conversation_directory SET sync_revision=sync_revision+1 WHERE conversation=?",

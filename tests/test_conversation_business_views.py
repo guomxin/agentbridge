@@ -387,3 +387,258 @@ def test_atomic_claims_under_two_concurrent_endpoint_requests(lab, other, mornin
         assert claims == [results[index]["taskId"]] * len(selections[index])
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
     assert not lab.oa.writes
+
+
+def test_unpresented_legacy_urls_are_rejected_for_unified_managed_tasks(lab, other, chats):
+    from agentbridge.core.business_drafts import BusinessDraftError, BusinessDraftService
+    from agentbridge.core.field_submissions import FieldSubmissionAccessDenied, FieldSubmissionNotFound
+    from agentbridge.core.trusted_flows import TrustedFlowDenied, TrustedFlowReader
+    from agentbridge.core.write_authorizations import WriteAuthorizationAccessDenied, WriteAuthorizationNotFound
+    from tests.test_conversation_lifecycle import current
+
+    reply = chats("处理第1项待办", "two")
+    other()
+    _, _, sid = current(lab.service, reply.task)
+    drafts = BusinessDraftService(lab.service)
+    flow = TrustedFlowReader(lab.service)
+    with pytest.raises(BusinessDraftError):
+        drafts.open(sid)
+    with pytest.raises(TrustedFlowDenied):
+        flow.context("input", sid, None)
+    with pytest.raises(FieldSubmissionNotFound):
+        lab.service.field_submissions.require_card_access(sid, None)
+    with pytest.raises(FieldSubmissionNotFound):
+        lab.service.field_submissions.issue_csrf(sid)
+    with pytest.raises(FieldSubmissionAccessDenied):
+        lab.service.field_submissions.submit(sid, csrf_token="x", csrf_cookie="x", values={})
+    aid = approve(lab, reply.task)
+    with pytest.raises(TrustedFlowDenied):
+        flow.context("authorize", aid, None)
+    with pytest.raises(WriteAuthorizationNotFound):
+        lab.service.write_authorizations.require_card_access(aid, None)
+    with pytest.raises(WriteAuthorizationAccessDenied):
+        lab.service.write_authorizations.decide(aid, decision="approve", csrf_token="x", csrf_cookie="x")
+
+
+def test_task_view_recovers_after_stopped_turn_and_grant_revision_change(lab, other, paired, chats):
+    from agentbridge.core import conversation_task_views as task_views
+
+    item = chats("处理第1项待办", "two")
+    other()
+    tid = item.task
+    with lab.service.tasks._connect() as db:
+        first_iid = db.execute("SELECT current_interaction_id FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0]
+        eid = next(k for k, r in conv.endpoints(db, OWNER).items() if r.get("routeRef") == "one")
+        # Simulate an earlier continuation turn that died as 'stopped' after inserting a view.
+        db.execute(
+            """INSERT INTO conversation_turns(id,subject,conversation,epoch,endpoint,channel,instance,host,
+               request_key,input_hash,prompt,state,cursor_revision,created,deadline)
+               VALUES('dead-turn',?,?,1,?,'telegram','nanobot-1','nanobot','dead-k','dead-h','继续办理','stopped',1,1,1)""",
+            (OWNER, lab.cid, eid),
+        )
+        db.execute("INSERT INTO conversation_task_turns VALUES('dead-turn',?)", (tid,))
+        db.execute(
+            "INSERT INTO conversation_task_views VALUES(?,?,?,'dead-turn','stale-proof','2099-01-01T00:00:00+00:00')",
+            (tid, first_iid, eid),
+        )
+    # A subsequent fresh continuation must overwrite the dead turn and deliver the card.
+    resumed = chats("继续办理")
+    assert resumed.task == tid
+    (delivered,) = paired[0]()
+    assert paired[1](delivered, "issue")["interaction"]["presentation"]["endpointId"] == eid
+    # A stale proof (e.g. consumer re-activation) invalidates the view; requesting again refreshes it instead of wedging.
+    with lab.service.tasks._connect() as db:
+        db.execute("UPDATE conversation_task_views SET proof='stale' WHERE task_id=? AND endpoint=?", (tid, eid))
+        assert not list(task_views.destinations(db, tid, endpoint=eid, interaction=first_iid))
+    refreshed = chats("继续办理")
+    assert refreshed.task == tid
+    with lab.service.tasks._connect() as db:
+        assert len(list(task_views.destinations(db, tid, endpoint=eid, interaction=first_iid))) == 1
+
+
+def test_dead_reserve_and_new_snapshot_expiry_guards(lab, morning):
+    import json
+    from agentbridge.core import business_target_claims as claims
+    from agentbridge.core.write_authorizations import _json_hash
+
+    service = lab.service
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight")
+    with service.tasks._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # Dead reservation whose task expired with no approval can be released.
+        eid = next(k for k, r in conv.endpoints(db, OWNER).items() if r["channel"] == "web")
+        dead, _ = service.tasks.ensure_task(
+            user_subject=OWNER, agent_host="openclaw", host_task_key="dead-k",
+            origin_endpoint_id=eid, active_conversation_ref="ref", title="expired", connection=db,
+        )
+        db.execute("UPDATE agent_tasks SET status='expired' WHERE task_id=?", (dead["task_id"],))
+        assert claims._dead_reservation(db, OWNER, dead["task_id"])
+        db.execute("UPDATE agent_tasks SET status='waiting_user' WHERE task_id=?", (dead["task_id"],))
+        assert not claims._dead_reservation(db, OWNER, dead["task_id"])
+
+        # Smartlight succeeded commit blocks stale snapshot even after an intermediate approval expires.
+        db.execute(
+            """UPDATE sessions SET state='active',expected_principal_ref='Alice',
+               downstream_principal_ref='Alice',last_verified_at='2026-12-23T00:00:00+00:00'
+               WHERE session_id=?""",
+            (session["session_id"],),
+        )
+        plan_v1 = {
+            "user_subject": OWNER,
+            "target": {"alarmId": "alarm-1"},
+            "preconditions": {"previous_remark": "old"},
+            "session_binding": {
+                "session_id": session["session_id"],
+                "expected_principal_ref": "Alice",
+                "downstream_principal_ref": "Alice",
+                "last_verified_at": "2026-12-23T00:00:00+00:00",
+            },
+        }
+        plan_json = json.dumps(plan_v1, sort_keys=True, separators=(",", ":"))
+        op_sl, _ = service.operations.create(
+            user_subject=OWNER, capability_name="smartlight.alarm.remark.update", capability_version="1.0.0",
+            input_summary={}, idempotency_key="ik-sl-1", connection=db,
+        )
+        db.execute(
+            "UPDATE operations SET status='succeeded',finished_at='2026-12-23T01:01:00+00:00' WHERE operation_id=?",
+            (op_sl["operation_id"],),
+        )
+        db.execute(
+            """INSERT INTO write_authorizations(authorization_id,user_subject,system_id,session_id,
+               capability_name,capability_version,prepare_operation_id,plan_json,plan_hash,summary_json,
+               card_url,state,commit_operation_id,consumed_at,created_at,updated_at,expires_at)
+               VALUES('auth-sl-1',?,'smartlight',?,'smartlight.alarm.remark.update','1.0.0','prep-1',
+                      ?,?,'{}','https://card.test/authorize/auth-sl-1','consumed',?,
+                      '2026-12-23T01:00:30+00:00','2026-12-23T01:00:00+00:00','2026-12-23T01:01:00+00:00',
+                      '2099-01-01T00:00:00+00:00')""",
+            (OWNER, session["session_id"], plan_json, _json_hash(plan_json), op_sl["operation_id"]),
+        )
+        row_stub = {"user_subject": OWNER, "system_id": "smartlight", "capability_name": "smartlight.alarm.remark.update"}
+        key, v1 = claims._target(row_stub, plan_v1, "Alice")
+        assert claims._latest_succeeded_conflict(db, OWNER, "smartlight", "Alice", key, v1, plan_v1)
+        plan_v2 = {**plan_v1, "preconditions": {"previous_remark": "updated"}}
+        _, v2 = claims._target(row_stub, plan_v2, "Alice")
+        assert not claims._latest_succeeded_conflict(db, OWNER, "smartlight", "Alice", key, v2, plan_v2)
+
+
+def test_oa_pending_recovery_child_is_permitted_under_unified_heads(lab, monkeypatch):
+    import json
+    from agentbridge.core import business_target_claims as claims, conversation_heads as heads
+    from agentbridge.core.oa_pending_recovery import ACK_VERSION, PERMIT_KIND, _hash as rec_hash, _session_hash
+    from agentbridge.core.write_authorizations import _json_hash
+
+    service = lab.service
+    with service.tasks._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        heads.activate(db, OWNER, conv.endpoints(db, OWNER))
+        assert heads.enabled(db, OWNER)
+        oa_session = dict(db.execute("SELECT * FROM sessions WHERE user_subject=? AND system_id='oa'", (OWNER,)).fetchone())
+        plan = {
+            "user_subject": OWNER,
+            "target": {"affair_id": "affair-rec-1"},
+            "session_binding": {
+                "session_id": oa_session["session_id"],
+                "expected_principal_ref": oa_session["expected_principal_ref"],
+                "downstream_principal_ref": oa_session["downstream_principal_ref"],
+                "last_verified_at": oa_session["last_verified_at"],
+            },
+        }
+        plan_json = json.dumps(plan, sort_keys=True, separators=(",", ":"))
+        plan_hash = _json_hash(plan_json)
+        eid = next(k for k, r in conv.endpoints(db, OWNER).items() if r["channel"] == "web")
+        # Seed original unknown task & operation.
+        orig, _ = service.tasks.ensure_task(
+            user_subject=OWNER, agent_host="openclaw", host_task_key="orig-k",
+            origin_endpoint_id=eid, active_conversation_ref="ref", title="orig", connection=db,
+        )
+        orig_id = orig["task_id"]
+        db.execute("UPDATE agent_tasks SET status='outcome_unknown' WHERE task_id=?", (orig_id,))
+        orig_op_rec, _ = service.operations.create(
+            user_subject=OWNER, capability_name="oa.business_settlement.approve", capability_version="1.0.0",
+            input_summary={}, idempotency_key="orig-ik", connection=db,
+        )
+        orig_op = orig_op_rec["operation_id"]
+        db.execute("UPDATE operations SET status='unknown' WHERE operation_id=?", (orig_op,))
+        db.execute("INSERT INTO task_operations(task_id,operation_id,user_subject,linked_at) VALUES(?,?,?,'2026-12-23T01:00:00+00:00')", (orig_id, orig_op, OWNER))
+        db.execute(
+            """INSERT INTO write_authorizations(authorization_id,user_subject,system_id,session_id,
+               capability_name,capability_version,prepare_operation_id,plan_json,plan_hash,summary_json,
+               card_url,state,commit_operation_id,consumed_at,created_at,updated_at,expires_at)
+               VALUES('orig-auth',?,'oa',?,'oa.business_settlement.approve','1.0.0','orig-prep',
+                      ?,?,'{}','https://card.test/authorize/orig-auth','consumed',?,
+                      '2026-12-23T01:00:00+00:00','2026-12-23T01:00:00+00:00','2026-12-23T01:00:00+00:00',
+                      '2099-01-01T00:00:00+00:00')""",
+            (OWNER, oa_session["session_id"], plan_json, plan_hash, orig_op),
+        )
+        key = claims._pending(OWNER, oa_session["expected_principal_ref"], "affair-rec-1")
+        db.execute(
+            "INSERT INTO business_target_claims VALUES(?,?,'orig-auth',NULL,'gen',?)",
+            (key, orig_id, orig_op),
+        )
+        # Create attested recovery child task with matching permit events.
+        child, _ = service.tasks.ensure_task(
+            user_subject=OWNER, agent_host="openclaw", host_task_key="child-k",
+            origin_endpoint_id=eid, active_conversation_ref="ref", title="recovery", connection=db,
+        )
+        child_id = child["task_id"]
+        permit = {
+            "kind": PERMIT_KIND,
+            "newTaskId": child_id,
+            "originTaskId": orig_id,
+            "originOperationId": orig_op,
+            "acknowledgement": ACK_VERSION,
+            "endpointId": eid,
+            "affairId": "affair-rec-1",
+            "commitCapability": "oa.business_settlement.approve",
+            "sessionHash": _session_hash(oa_session),
+        }
+        digest = rec_hash(permit)
+        db.execute(
+            "UPDATE agent_tasks SET status='waiting_user',summary_json=? WHERE task_id=?",
+            (json.dumps({"oaPendingRecovery": permit}), child_id),
+        )
+        db.execute(
+            """INSERT INTO task_events(event_id,task_id,user_subject,event_type,payload_json,created_at)
+               VALUES('ev-1',?,?,'task.oa_recovery.permit_issued',?,'2026-12-23T01:05:00+00:00')""",
+            (child_id, OWNER, json.dumps({"permitHash": digest})),
+        )
+        db.execute(
+            """INSERT INTO task_events(event_id,task_id,user_subject,event_type,payload_json,created_at)
+               VALUES('ev-2',?,?,'task.oa_recovery.child_created',?,'2026-12-23T01:05:00+00:00')""",
+            (orig_id, OWNER, json.dumps({"taskId": child_id, "permitHash": digest})),
+        )
+        child_prep_rec, _ = service.operations.create(
+            user_subject=OWNER, capability_name="oa.business_settlement.prepare", capability_version="1.0.0",
+            input_summary={}, idempotency_key="child-ik", connection=db,
+        )
+        child_prep = child_prep_rec["operation_id"]
+        db.execute("UPDATE operations SET status='requires_user_action' WHERE operation_id=?", (child_prep,))
+        db.execute("INSERT INTO task_operations(task_id,operation_id,user_subject,linked_at) VALUES(?,?,?,'2026-12-23T01:05:00+00:00')", (child_id, child_prep, OWNER))
+        db.execute(
+            """INSERT INTO write_authorizations(authorization_id,user_subject,system_id,session_id,
+               capability_name,capability_version,prepare_operation_id,plan_json,plan_hash,summary_json,
+               card_url,state,created_at,updated_at,expires_at)
+               VALUES('child-auth',?,'oa',?,'oa.business_settlement.approve','1.0.0',?,
+                      ?,?,'{}','https://card.test/authorize/child-auth','approved',
+                      '2026-12-23T01:05:00+00:00','2026-12-23T01:05:00+00:00','2099-01-01T00:00:00+00:00')""",
+            (OWNER, oa_session["session_id"], child_prep, plan_json, plan_hash),
+        )
+        db.execute(
+            """INSERT INTO write_authorizations(authorization_id,user_subject,system_id,session_id,
+               capability_name,capability_version,prepare_operation_id,plan_json,plan_hash,summary_json,
+               card_url,state,created_at,updated_at,expires_at)
+               VALUES('other-auth',?,'oa',?,'oa.business_settlement.approve','1.0.0','other-prep',
+                      ?,?,'{}','https://card.test/authorize/other-auth','approved',
+                      '2026-12-23T01:06:00+00:00','2026-12-23T01:06:00+00:00','2099-01-01T00:00:00+00:00')""",
+            (OWNER, oa_session["session_id"], plan_json, plan_hash),
+        )
+        other_row = db.execute("SELECT * FROM write_authorizations WHERE authorization_id='other-auth'").fetchone()
+        # Unrelated task without attested recovery permit cannot bypass original unknown claim.
+        with pytest.raises(PermissionError):
+            claims.guard(db, other_row)
+        child_row = db.execute("SELECT * FROM write_authorizations WHERE authorization_id='child-auth'").fetchone()
+        # Attested recovery child passes guard() and claims the target cleanly.
+        claims.guard(db, child_row)
+        # Unrelated task still fails after child claims the target.
+        with pytest.raises(PermissionError):
+            claims.guard(db, other_row)

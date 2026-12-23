@@ -282,6 +282,25 @@ class WriteAuthorizationStore:
             row = self._expire_if_needed(connection, self._select(connection, authorization_id))
         return _authorization_from_row(row, include_plan=include_plan)
 
+    def require_card_access(
+        self,
+        authorization_id: str,
+        presentation_id: str | None,
+    ) -> dict:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._expire_if_needed(connection, self._select(connection, authorization_id))
+            if presentation_id is not None:
+                self._select_presentation(connection, authorization_id, presentation_id)
+            else:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "execution_authorization", authorization_id
+                ):
+                    raise WriteAuthorizationNotFound("write authorization presentation required")
+        return _authorization_from_row(row, include_plan=False)
+
     def create_presentation(
         self,
         authorization_id: str,
@@ -404,6 +423,13 @@ class WriteAuthorizationStore:
                         presentation_id,
                     ),
                 )
+            else:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "execution_authorization", authorization_id
+                ):
+                    raise WriteAuthorizationNotFound("write authorization presentation required")
             connection.execute(
                 """
                 INSERT INTO write_authorization_card_sessions (
@@ -438,6 +464,15 @@ class WriteAuthorizationStore:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._expire_if_needed(connection, self._select(connection, authorization_id))
+            if presentation_id is None:
+                from .conversation_task_scope import requires_presentation
+
+                if requires_presentation(
+                    connection, row["user_subject"], "execution_authorization", authorization_id
+                ):
+                    raise WriteAuthorizationAccessDenied(
+                        "write authorization presentation required"
+                    )
             if row["state"] != "pending":
                 raise WriteAuthorizationStateError(
                     f"write authorization is not pending: {row['state']}"

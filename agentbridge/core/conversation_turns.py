@@ -241,7 +241,12 @@ def _command(db, subject, routes, eid, text, message_id):
         rows = db.execute(
             """SELECT c.* FROM conversations c JOIN conversation_members m ON c.id=m.conversation
             JOIN conversation_directory d ON d.conversation=c.id
-            WHERE subject=? AND endpoint=? AND d.archived=0 ORDER BY created DESC""",
+            WHERE subject=? AND endpoint=? AND d.archived=0
+            ORDER BY d.pinned DESC,
+              COALESCE((SELECT MAX(t.created) FROM conversation_turns t
+                        WHERE t.conversation=c.id AND t.subject=c.subject AND t.epoch=c.epoch
+                        AND t.state IN ('answered','running','queued')), c.created) DESC,
+              c.id""",
             (subject, eid),
         )
         lines = ["可用会话（选择码 5 分钟内有效）"]
@@ -334,7 +339,7 @@ def _receive(db, subject, routes, route, data, service=None):
     if (
         type(stamp) is not int
         or stamp <= 0
-        or stamp < status["changed"]
+        or stamp < status["changed"] - (2 if previous is not None else 0)
         or stamp > time.time() + 60
         or (stamp == status["changed"] and previous is None)
         or (previous is not None and message_id <= previous)
@@ -363,12 +368,16 @@ def _receive(db, subject, routes, route, data, service=None):
                                    status["revision"],[route["generation"],signature])
             if not before:
                 return STOP
-            cid = heads.create(db, subject, routes, required=eid)
-            heads.move(db,before,cid,"first",message_id)
-            turn = _enqueue(db,subject,cid,routes,eid,key,data["inputHash"],incoming=data)
-            if kind == "media":
-                decisions.media.telegram_receive(db,turn,route,data)
-            result = dict(mode="shared")
+            try:
+                cid = heads.create(db, subject, routes, required=eid)
+            except ValueError:
+                result = dict(mode="stop", reason="活跃会话已达上限，请先在工作台归档不常用的会话后再试。")
+            else:
+                heads.move(db,before,cid,"first",message_id)
+                turn = _enqueue(db,subject,cid,routes,eid,key,data["inputHash"],incoming=data)
+                if kind == "media":
+                    decisions.media.telegram_receive(db,turn,route,data)
+                result = dict(mode="shared")
     elif not status["active"]:
         result = STOP
     elif unified and not heads.access(db,status["active"],routes,eid):
