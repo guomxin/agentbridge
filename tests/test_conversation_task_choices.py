@@ -367,11 +367,22 @@ def test_two_tabs_force_a_private_choice_until_owner_resolves_it(lab, chats, pai
         db.execute("UPDATE conversation_task_focus SET updated=0 WHERE surface!='*'")
     menu = chats("帮我拟意见")
     assert len(codes(menu)) == 2
-    assert app.open(sid)["state"]["revision"] == app.open(sid_b)["state"]["revision"] == 1
+
+    def read_state(submission_id):
+        pid = None
+        if order == "reopen":
+            pid = lab.service.field_submissions.create_presentation(
+                submission_id,
+                user_subject=OWNER,
+                endpoint_id=lab.account["endpoint_id"],
+            )["presentation_id"]
+        return app.open(submission_id, presentation_id=pid)["state"]
+
+    assert read_state(sid)["revision"] == read_state(sid_b)["revision"] == 1
     assert chats("选 " + codes(menu)[1]).task == a["task_id"]
     assert chats("帮我拟意见", "two").task == a["task_id"]
-    assert app.open(sid)["state"]["revision"] == 2
-    assert app.open(sid_b)["state"]["revision"] == 1
+    assert read_state(sid)["revision"] == 2
+    assert read_state(sid_b)["revision"] == 1
 
 
 @pytest.mark.parametrize("target", ["one", "two", "web"])

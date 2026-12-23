@@ -1056,7 +1056,7 @@ class BusinessDraftService:
                 or row["plan_hash"] != receipt["plan_hash"] or row["user_subject"] != receipt["user_subject"]):
             raise BusinessDraftError("DRAFT_CONTEXT_MISSING", "提交决定缺少原任务准备关联。", status=403)
 
-    def _source(self, connection, source_id, presentation_id):
+    def _source(self, connection, source_id, presentation_id, *, _internal=False):
         row = self.service.field_submissions._select(connection, source_id)
         self.service.field_submissions._verify_integrity(row, include_values=False)
         source = _submission_from_row(row, include_values=False)
@@ -1086,7 +1086,7 @@ class BusinessDraftService:
             if presentation["user_subject"] != source["user_subject"]:
                 raise BusinessDraftError("DRAFT_ACCESS_DENIED", "可信页面不属于此用户。", status=403)
             endpoint = presentation["endpoint_id"]
-        else:
+        elif not _internal:
             from .conversation_task_scope import requires_presentation
 
             if requires_presentation(connection, source["user_subject"], "business_input", source_id):

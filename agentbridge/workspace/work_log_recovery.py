@@ -94,7 +94,7 @@ def _current_form(service, db, subject, row):
     # Same integrity, skill, principal, plan authority, version and policy checks
     # as opening the trusted form. Do not open it, mint a presentation or resume.
     drafts = BusinessDraftService(service)
-    source, interaction, task_id, _ = drafts._source(db, link["resource_id"], None)
+    source, interaction, task_id, _ = drafts._source(db, link["resource_id"], None, _internal=True)
     if (task_id != row["task_id"] or interaction["interaction_id"] != interaction_id
             or source["capability_name"] != _PREPARE or source["user_subject"] != subject
             or source["state"] != "pending" or source.get("consume_operation_id")):

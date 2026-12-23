@@ -46,8 +46,8 @@ class WorkspaceShellTests(unittest.TestCase):
     def test_header_keeps_current_actions_separate_from_defaults(self):
         shell = _WorkspaceShell((_STATIC / "index.html").read_text(encoding="utf-8"))
         self.assertEqual(shell.chat_header_buttons, [
-            "thread-rename", "thread-inline-save", "thread-inline-back", "conversation-open",
-            "memory-open", "refresh-chat",
+            "thread-drawer-open", "thread-rename", "thread-inline-save", "thread-inline-back",
+            "conversation-open", "memory-open", "refresh-chat",
         ])
         self.assertTrue({"thread-settings", "thread-defaults", "thread-sync-state", "thread-edit"} <= shell.ids)
         page = (_STATIC / "index.html").read_text(encoding="utf-8")

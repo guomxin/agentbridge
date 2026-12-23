@@ -262,7 +262,7 @@ def apply(db, service, claim, edit):
         if any(active.get(key) != revision for key, revision in edit.preferences.items()):
             return None
     app = BusinessDraftService(service)
-    source, interaction, tid, _ = app._source(db, edit.submission, None)
+    source, interaction, tid, _ = app._source(db, edit.submission, None, _internal=True)
     _require(
         source["state"] == "pending"
         and source["schema_hash"] == edit.schema_hash
