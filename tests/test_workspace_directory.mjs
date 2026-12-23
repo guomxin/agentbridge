@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {blankView,draftKey,syncTarget,syncUpdate,scopeSelection} from "../agentbridge/workspace/static/workspace_directory.mjs";
+import {blankView,draftKey,syncTarget,rowSyncTag,syncUpdate,scopeSelection} from "../agentbridge/workspace/static/workspace_directory.mjs";
 import {conversationSelection} from "../agentbridge/workspace/static/workspace_conversations.mjs";
 import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
 import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
@@ -68,4 +68,103 @@ test("web-only scope never enables delivery, and the default follows the selecte
   assert.equal(scopeSelection(view,["w","p"],"results","w").mode,"results");
   view.capabilities={};
   assert.equal(scopeSelection(view,["w","p"],"all","w").mode,"off");
+});
+
+test("directory navigate guards unsaved views via switchView, toggles batch manage mode, and closes mobile drawer", async () => {
+  const {createDirectory} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
+  const {createDocument} = await import("./workspace_dom_fixture.mjs");
+  const document = createDocument(), elements = new Map();
+  const $ = sel => {
+    if (!elements.has(sel)) elements.set(sel, document.createElement("div"));
+    return elements.get(sel);
+  };
+  const rail = $("#thread-directory");
+  rail.querySelector = () => null;
+  $("#thread-rename").querySelector = () => document.createElement("span");
+  const input = document.createElement("textarea");
+  input.focus = () => { input.focused = true; };
+  $("#chat-form").elements = {message: input};
+  const scope = createLifecycle().scope();
+  const state = {
+    account: {accountId:"a1"},
+    activeStreams: new Map(),
+    composerAttachments: [],
+    hostChoices: {default_instance_id:"pi1"},
+    conversation: {
+      activeId:"c1", revision:3, epoch:1, access:"active",
+      capabilities:{directory:1, unified:1},
+      endpoints:[{id:"w1", channel:"web", instanceId:"pi1"}],
+      conversations:[{id:"c1", epoch:1, title:"主会话", available:true, endpointIds:["w1"]}],
+      messages:[],
+    },
+  };
+  let allowSwitch = false, switched = 0, selected = 0;
+  const dir = createDirectory({
+    document, $, state, getScope: () => scope,
+    turn: {hasDraft:() => false, saveDraft:() => null, restoreDraft() {}, locate:async () => {}},
+    toast() {}, reload: async () => {}, restoreComposer() {}, sync() {}, change: async () => {}, refresh: async () => {},
+    confirm: () => true,
+    switchView: async view => { assert.equal(view, "chat"); switched++; return allowSwitch; },
+    api: async () => ({items:[{id:"c1", epoch:1, title:"主会话", activity:1700000000, pinned:false, archived:false}], more:false}),
+    request: async () => { selected++; return state.conversation; },
+  });
+  const origAdd = globalThis.addEventListener;
+  globalThis.addEventListener = () => {};
+  try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
+  await dir.read();
+  // Mobile drawer open / close toggles attributes cleanly.
+  $("#thread-drawer-open").onclick();
+  assert.equal(rail.dataset.drawerOpen, "true");
+  assert.equal($("#thread-drawer-backdrop").hidden, false);
+  // Clicking thread while switchView refuses (e.g., unsaved skill draft) does not switch or focus.
+  await dir.navigate({id:"c1", epoch:1});
+  assert.equal(switched, 1);
+  assert.equal(selected, 0);
+  assert.notEqual(input.focused, true);
+  // Once allowed, clicking the already-active conversation switches back to chat, closes drawer, and focuses composer.
+  allowSwitch = true;
+  await dir.navigate({id:"c1", epoch:1});
+  assert.equal(switched, 2);
+  assert.equal(rail.dataset.drawerOpen, "false");
+  assert.equal(input.focused, true);
+  // Manage button toggles data-managing cleanly.
+  $("#thread-manage").onclick();
+  assert.equal(rail.dataset.managing, "true");
+  assert.equal($("#thread-manage").textContent, "完成");
+  assert.equal($("#thread-batch-bar").hidden, false);
+  // Select-all toggles all visible rows on the page.
+  $("#thread-select-all").onclick();
+  assert.equal($("#thread-select-all").textContent, "取消全选");
+  assert.equal($("#thread-batch").textContent, "归档所选 (1)");
+  $("#thread-select-all").onclick();
+  assert.equal($("#thread-select-all").textContent, "全选本页");
+  assert.equal($("#thread-batch").hidden, true);
+  $("#thread-manage").onclick();
+  assert.equal(rail.dataset.managing, "false");
+  assert.equal($("#thread-batch-bar").hidden, true);
+  // Escape clears non-empty search query and reloads directory.
+  $("#thread-query").value = "关键词";
+  $("#thread-query").onkeydown({key:"Escape", isComposing:false, preventDefault() {}});
+  assert.equal($("#thread-query").value, "");
+  // Saving empty draft deletes any previously parked ghost draft.
+  input.value = "临时草稿";
+  dir.saveDraft(state.conversation);
+  input.value = "";
+  dir.saveDraft(state.conversation);
+  dir.restoreDraft();
+  assert.equal(input.value, "");
+  // rowSyncTag surfaces active/paused TG sync badges for unarchived items only.
+  const viewWithTg = {
+    capabilities:{"shared-mirror":1},
+    endpoints:[{id:"w1",channel:"web",instanceId:"pi1"},{id:"t1",channel:"telegram",instanceId:"pi1",paused:false}],
+    conversations:[{id:"c1",epoch:1,available:true,endpointIds:["w1","t1"]}],
+  };
+  assert.deepEqual(rowSyncTag(viewWithTg, {id:"c1",epoch:1,archived:false,sync:"results",modes:{}}, "pi1"),
+    {label:"TG", paused:false, mode:"results"});
+  assert.equal(rowSyncTag(viewWithTg, {id:"c1",epoch:1,archived:false,sync:"off",modes:{}}, "pi1"), null);
+  viewWithTg.endpoints[1].paused = true;
+  assert.deepEqual(rowSyncTag(viewWithTg, {id:"c1",epoch:1,archived:false,sync:"all",modes:{}}, "pi1"),
+    {label:"TG 暂停", paused:true, mode:"all"});
+  assert.equal(rowSyncTag(viewWithTg, {id:"c1",epoch:1,archived:true,sync:"all",modes:{}}, "pi1"), null);
+  scope.dispose();
 });

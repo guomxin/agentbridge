@@ -38,8 +38,14 @@ export function createNotifications({document, $, request, navigate, toast, quer
   }
 
   const directory = node('details');
-  directory.open = true;
-  directory.append(node('summary', '定时与通知'));
+  directory.open = false;
+  const summary = node('summary');
+  const summaryLabel = node('span', '定时与通知');
+  const summaryTotal = node('span');
+  summaryTotal.className = 'streams-total';
+  summaryTotal.hidden = true;
+  summary.append(summaryLabel, summaryTotal);
+  directory.append(summary);
   for (const [key,label] of Object.entries(feeds)) {
     const button = action(label, () => historyPage(key));
     counts[key] = node('span'); button.append(counts[key]);
@@ -111,6 +117,15 @@ export function createNotifications({document, $, request, navigate, toast, quer
       controls.append(action(titles[record.kind], () => perform(() => navigate(item))));
       if (!cursors && record.kind in feeds)
         controls.append(action('进入' + feeds[record.kind], () => historyPage(record.kind)));
+      controls.append(action('复制全文', async () => {
+        try {
+          if (!globalThis.navigator?.clipboard?.writeText) throw Error();
+          await globalThis.navigator.clipboard.writeText(record.text);
+          toast('已复制通知全文。');
+        } catch {
+          toast('当前浏览器不支持自动复制，请手动选中复制。', true);
+        }
+      }));
       const body = node('article', record.text);
       page.replaceChildren(back, node('p',dated.format(new Date(record.at)) + ' · 北京时间'), body);
       if (record.kind === 'digest' && queryDigest && record.numbers?.length) {
@@ -133,6 +148,7 @@ export function createNotifications({document, $, request, navigate, toast, quer
   function row(item, cursors) {
     const button = node('button');
     button.className = 'inbox-row'; button.type = 'button';
+    button.dataset.kind = item.kind;
     const head = node('span'), time = node('time', (cursors ? dated : stamp).format(new Date(item.at)));
     time.dateTime = item.at;
     head.append(node('strong', labels[item.kind]), time);
@@ -159,12 +175,16 @@ export function createNotifications({document, $, request, navigate, toast, quer
 
   function render() {
     const unread = items.filter(x => !x.read).length;
+    let feedUnread = 0;
     for (const [key, counter] of Object.entries(counts)) {
       const n = items.filter(i => i.kind === key && !i.read).length;
+      feedUnread += n;
       counter.textContent = n ? String(n) : '';
       counter.hidden = !n;
       counter.setAttribute('aria-label', '通知中心未读 ' + n + ' 条');
     }
+    summaryTotal.textContent = feedUnread ? String(feedUnread) : '';
+    summaryTotal.hidden = !feedUnread;
     const badge = failed ? '!' : String(unread);
     if (count.textContent !== badge) count.textContent = badge;
     count.hidden = !failed && !unread;

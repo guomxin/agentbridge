@@ -1267,3 +1267,35 @@ test("a late reply refreshes its own thread without losing an unsent draft",asyn
     assert.deepEqual(f.sends,[]);
   } finally {f.scope.dispose();}
 });
+
+test("remote follow notifies when parking a draft, pauses while memory dialog is open, and renders friendly pending host", async () => {
+  const f = await fixture({...unified("a", 3), pendingTurns:[{instance:"pi1", state:"running", ticket:1}]});
+  try {
+    f.state.hostChoices = {default_instance_id:"pi1", items:[{instance_id:"pi1", display_name:"办公室 Pi"}]};
+    f.ui.render();
+    assert.match(f.$("#chat-messages").textContent, /办公室 Pi · 正在后台处理/);
+    assert.doesNotMatch(f.$("#chat-messages").textContent, /pi1 ·/);
+    // When memory modal is open, background 1.2s followSelection must not disrupt it.
+    f.$("#memory-panel").open = true;
+    f.data = unified("b", 4);
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.activeId, "a");
+    // Once closed, remote switch parks the draft and notifies the user cleanly.
+    f.$("#memory-panel").open = false;
+    f.input.value = "正在编辑的草稿";
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.activeId, "b");
+    assert.equal(f.input.value, "");
+    assert.match(f.warnings.at(-1), /原草稿已暂存/);
+  } finally { f.scope.dispose(); }
+});
+
+test("unified choose state renders guidance card and marks notice with warn tone", async () => {
+  const f = await fixture({...unified(null, 5), access:"choose", activeId:null});
+  try {
+    f.ui.sync();
+    f.ui.render();
+    assert.equal(f.$("#conversation-notice").dataset.tone, "warn");
+    assert.match(f.$("#chat-messages").textContent, /请选择要继续的会话/);
+  } finally { f.scope.dispose(); }
+});

@@ -104,21 +104,35 @@
           </button>
         </nav>
         <section id="thread-directory" hidden aria-label="会话目录">
+          <div class="thread-drawer-head">
+            <strong>会话与通知</strong>
+            <button type="button" id="thread-drawer-close" class="icon-command" aria-label="关闭会话列表">×</button>
+          </div>
           <div class="thread-start">
             <button id="thread-new" type="button">＋ 新对话</button>
             <button type="button" id="thread-settings" aria-label="已连接入口与消息推送" title="已连接入口与消息推送" aria-haspopup="dialog" aria-controls="thread-defaults">
-              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 2-.6 2.5-2 .95-2.4-.7L2 9l1.9 1.8v2.4L2 15l2.5 4.25 2.4-.7 2 .95.6 2.5h5l.6-2.5 2-.95 2.4.7L22 15l-1.9-1.8v-2.4L22 9l-2.5-4.25-2.4.7-2-.95-.6-2.5Z"/><circle cx="12" cy="12" r="3.5"/></svg>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 2-.6 2.5-2 .95-2.4-.7L2 9l1.9 1.8v2.4L2 15l2.5 4.25 2.4-.7 2 .95.6 2.5h5l.6-2.5 2-.95 2.4.7L22 15l-1.9-1.8v-2.4L22 9l-2.5-4.25-2.4.7-2-.95-.6-2.5Z"/><circle cx="12" cy="12" r="3.5"/></svg>
             </button>
           </div>
           <div id="service-streams" aria-label="通知分类"></div>
           <input id="thread-query" type="search" maxlength="100" placeholder="搜索会话和原文" aria-label="搜索会话和原文">
-          <div class="thread-tools"><strong id="thread-label">最近会话</strong><button id="thread-archive" type="button">已归档</button></div>
-          <button type="button" id="thread-batch" hidden></button>
+          <div class="thread-tools">
+            <strong id="thread-label">最近会话</strong>
+            <span class="thread-tools-actions">
+              <button id="thread-manage" type="button" aria-pressed="false">整理</button>
+              <button id="thread-archive" type="button">已归档</button>
+            </span>
+          </div>
+          <div id="thread-batch-bar" class="thread-batch-bar" hidden>
+            <button type="button" id="thread-select-all">全选本页</button>
+            <button type="button" id="thread-batch" hidden></button>
+          </div>
           <div id="thread-list"></div>
           <button id="thread-legacy" type="button" aria-haspopup="dialog" aria-controls="legacy-messages" hidden>查看以前的消息</button>
           <div id="thread-pages" hidden><button id="thread-prev" type="button">上一页</button><button id="thread-next" type="button">下一页</button></div>
         </section>
       </aside>
+      <div id="thread-drawer-backdrop" class="thread-drawer-backdrop" hidden></div>
       <dialog id="legacy-messages" class="thread-dialog" aria-labelledby="legacy-title">
         <header><h2 id="legacy-title">以前的消息</h2>
           <form method="dialog"><button type="submit" class="icon-command" aria-label="关闭以前的消息">×</button></form>
@@ -238,7 +252,14 @@
         <section id="view-chat" class="workspace-view chat-view">
           <header class="view-header thread-header">
             <div class="thread-heading">
-              <p class="eyebrow">当前会话</p>
+              <div class="thread-eyebrow-row">
+                <button type="button" id="thread-drawer-open" class="secondary mobile-threads-btn" aria-controls="thread-directory" aria-expanded="false" hidden>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+                  <span>会话</span>
+                </button>
+                <p class="eyebrow">当前会话</p>
+                <span id="thread-members-meta" class="thread-members-meta" hidden></span>
+              </div>
               <h2 id="thread-heading"><span id="chat-title">与智能体协作</span>
                 <button type="button" id="thread-rename" title="改名" hidden><span></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4 16-1 5 5-1L21 7l-4-4ZM14 6l4 4"/></svg></button>
               </h2>

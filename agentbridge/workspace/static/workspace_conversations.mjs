@@ -66,7 +66,7 @@ function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, toast, restoreComposer, resetComposer, alignHost, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, alignHost, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -78,7 +78,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const path = "/api/conversations";
   const memory = createMemory({document,$,state,api,getScope,refresh});
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
-  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync,change,refresh,confirm});
+  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,switchView,restoreComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   let inputs = [];
   let saving = false, polling = false;
@@ -170,12 +170,17 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (state.conversationBlocked) return;
     if (state.conversation?.capabilities?.unified) {
       const access=state.conversation.access;
+      const isWarn=access==="choose" || access==="unavailable" || active?.available===false || (active && !member);
       const warning=access==="choose" ? "升级前各端的话题不同。请选择一个会话，或新建对话，之后各端会自动跟随。" :
         access==="unavailable" || active?.available===false ? "当前话题在此入口不可用，请选择有权访问的会话或新建对话。" :
         active && !member ? "当前宿主未加入此会话，请切换到有权访问的宿主。" :
         active?.skillChoice ? "会话默认 · "+preferenceLabel(active) : "";
       notice.hidden=!warning;
       notice.textContent=warning;
+      if (notice.dataset) {
+        if (warning) notice.dataset.tone=isWarn ? "warn" : "info";
+        else delete notice.dataset.tone;
+      }
       return;
     }
     if (state.conversation?.create) {
@@ -233,7 +238,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       turn.adopt(result);
       state.conversation = result;
       state.conversationBlocked = false;
-      if (result.capabilities?.unified) directory?.restoreDraft();
     } catch (error) {
       if (scope.current()) block("无法确认当前会话，请刷新对话后重试。");
     }
@@ -439,7 +443,31 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (!selected()?.available) {
       nodes.clear();
       turn.suspend();
-      chat.replaceChildren();
+      if (state.conversation?.capabilities?.unified && state.conversation.access === "choose") {
+        const card = document.createElement("section");
+        card.className = "chat-guide-card";
+        const heading = document.createElement("h3");
+        heading.textContent = "请选择要继续的会话";
+        const desc = document.createElement("p");
+        desc.textContent = "升级前各端停留在不同话题。选定一个会话或新建对话后，网页与已获准的 Telegram 入口会自动同步跟随。";
+        const actions = document.createElement("div");
+        actions.className = "chat-guide-actions";
+        const createBtn = document.createElement("button");
+        createBtn.type = "button";
+        createBtn.className = "primary";
+        createBtn.textContent = "＋ 新建对话";
+        createBtn.addEventListener("click", () => directory?.navigate());
+        const browseBtn = document.createElement("button");
+        browseBtn.type = "button";
+        browseBtn.className = "secondary mobile-guide-browse";
+        browseBtn.textContent = "打开会话列表";
+        browseBtn.addEventListener("click", () => directory?.openDrawer?.());
+        actions.append(createBtn, browseBtn);
+        card.append(heading, desc, actions);
+        chat.replaceChildren(card);
+      } else {
+        chat.replaceChildren();
+      }
       return;
     }
     const rows = [];
@@ -492,11 +520,33 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     for (const key of nodes.keys()) if (!keys.has(key)) nodes.delete(key);
     if (!state.activeStreams.size) for (const item of state.conversation.pendingTurns||[]) {
-      rows.push(messageElement({role:"system",text:item.instance+" · "+(item.state==="queued"?"已受理，等待宿主处理":"正在后台处理")}));
+      const display = state.hostChoices?.items?.find(h => h.instance_id === item.instance)?.display_name
+        || state.conversation.endpoints?.find(e => e.instanceId === item.instance)?.label?.split(" · ")[0]
+        || item.instance;
+      rows.push(messageElement({role:"system",text:display+" · "+(item.state==="queued"?"已受理，等待宿主处理":"正在后台处理")}));
     }
     rows.push(...state.localMessages.values());
     for (const live of state.liveMessages.values()) rows.push(live.item);
-    if (!rows.length) rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始对话。"}));
+    if (!rows.length) {
+      if (state.conversation?.capabilities?.unified) {
+        const empty = document.createElement("section");
+        empty.className = "chat-empty-card";
+        const mark = document.createElement("span");
+        mark.className = "brand-mark";
+        mark.setAttribute("aria-hidden", "true");
+        const lead = document.createElement("strong");
+        lead.textContent = "发送文字或添加附件，开始对话。";
+        const sub = document.createElement("p");
+        const activeHost = state.hostChoices?.items?.find(i => i.instance_id === state.hostChoices?.default_instance_id)?.display_name;
+        const conv = selected();
+        const hasTg = (state.conversation.endpoints || []).some(e => e.channel === "telegram" && conv?.endpointIds?.includes(e.id));
+        sub.textContent = [activeHost && "当前宿主：" + activeHost, hasTg ? "已接入本人 Telegram 入口" : "仅当前网页入口可见"].filter(Boolean).join(" · ");
+        empty.append(mark, lead, sub);
+        rows.push(empty);
+      } else {
+        rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始对话。"}));
+      }
+    }
     reconcileChildren(chat, rows);
     turn.render();
   }
@@ -506,6 +556,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   async function followSelection() {
     if (polling || saving || document.visibilityState==="hidden" || !state.webPage ||
         state.hostChanging || directory?.isBusy() || state.composerSkillTrial || panel.open ||
+        $("#memory-panel")?.open || $("#conversation-history")?.open ||
         !state.conversation?.capabilities?.unified || state.conversationBlocked) return;
     const scope=getScope(), previous=state.conversation;
     polling=true;
@@ -532,6 +583,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     } finally {polling=false;}
   }
   function follow(result) {
+    const hadDraft = Boolean(turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice);
+    saveReading?.();
     directory?.saveDraft(state.conversation);
     turn.reset();
     memory.reset();
@@ -547,6 +600,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
     state.conversationBlocked=false;
     alignHost?.();
     directory?.restoreDraft();
+    if (hadDraft) {
+      const active = selected();
+      toast(active ? "会话已切换至「" + active.title + "」，原草稿已暂存，切回可继续编辑。"
+        : "会话已切换，原草稿已暂存，切回原会话可继续编辑。");
+    }
   }
 
   async function refresh({switchingHost = false} = {}) {
@@ -559,11 +617,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const result = await request(scope);
       if (!scope.current() || state.activeStreams.size || saving) return false;
       const previous = state.conversation;
+      let followed = false;
       if (result.capabilities?.unified && directory) {
         if (result.revision < previous.revision) return false;
         if (!turn.owns(result)) {
           if (state.composerSkillTrial) return false;
           follow(result);
+          followed = true;
         }
         state.conversationBlocked=false;
       } else if (recovering) {
@@ -577,7 +637,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       sync();
       if (result.activeId || result.capabilities?.unified) {
         render();
-        if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
+        if (followed) restoreReading ? restoreReading() : scrollChat(true);
+        else if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
       }
       return true;
     } catch (error) {

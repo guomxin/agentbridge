@@ -102,7 +102,8 @@ const viewState = createWorkspaceViewState({
   storage: viewStorage,
   getAccountId: () => state.account?.accountId,
   getHostId: () => state.conversation?.activeId
-    ? "shared:" + state.conversation.activeId + ":" + state.conversation.revision
+    ? "shared:" + state.conversation.activeId + ":" +
+      (state.conversation.conversations?.find(c => c.id === state.conversation.activeId)?.epoch ?? state.conversation.epoch ?? 0)
     : state.hostChoices?.default_instance_id || null,
 });
 const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope,
@@ -116,6 +117,12 @@ const { api, fetchChatStreamResponse } = createWorkspaceRequests({
 });
 const conversations = createConversations({
   document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,
+  saveReading: () => { if (readingScroll) viewState.saveReading(readingScroll.snapshot()); },
+  restoreReading: () => {
+    const saved = viewState.reading();
+    if (saved && readingScroll) readingScroll.restore(saved);
+    else scrollChat(true);
+  },
   switchView, loadTaskDetail, executeChatMessage,
   resetComposer:()=>{clearComposerAttachments();skillPicker.clear();},
   alignHost:()=>{if (state.hostChoices) showHostChoices(state.hostChoices);},
@@ -200,20 +207,30 @@ const inbox = createNotifications({document, $, toast,
     return true;
   },
   navigate:async item => {
+    if (item.kind === "system") {
+      const current = sessionScope;
+      if (await switchView("chat") === false || !current.current()) return false;
+      const input = $("#chat-form textarea[name='message']");
+      const label = item.system === "oa" ? "OA" : "泰华";
+      const cmd = item.system === "oa" ? "登录 OA" : "检查泰华登录状态";
+      if (input && !input.value.trim()) input.value = cmd;
+      input?.focus({preventScroll:true});
+      toast("已切换到对话页，可发送「" + cmd + "」重新核验" + label + "登录状态。");
+      return true;
+    }
     const alreadyInTasks = state.activeView === 'tasks';
     const current = sessionScope;
     if (await switchView('tasks', undefined, {skipPanel:true}) === false || !current.current()) return false;
     const view = viewScope;
-    const digestSettings = item.kind==="system" && item.system==="oa";
-    const target = item.kind === 'watch' || digestSettings ? 'watches' : 'today';
+    const target = item.kind === 'watch' ? 'watches' : 'today';
     if (!alreadyInTasks || state.taskPanel !== target)
       await selectTaskPanel(target);
     if (!view.current() || state.taskPanel !== target) return false;
     if (item.kind === 'watch') return businessWatches.select(item.watchId);
-    if (!digestSettings && !todayPanel.ready()) return false;
-    const log = item.kind==="log" || item.kind==="system" && item.system==="taihua";
-    const anchor = $(digestSettings ? '#oa-digest-settings' : log ? '#log-reminder-settings' : '#today-title');
-    if (digestSettings || log) anchor.open = true;
+    if (!todayPanel.ready()) return false;
+    const log = item.kind==="log";
+    const anchor = $(log ? '#log-reminder-settings' : '#today-title');
+    if (log) anchor.open = true;
     anchor.scrollIntoView({block:'start'});
     return true;
   }});
@@ -777,6 +794,9 @@ async function switchView(view, permit, {skipPanel = false} = {}) {
     viewScope = sessionScope.child();
   }
   state.activeView = view;
+  const appShell = $("#app-view");
+  if (appShell) appShell.dataset.view = view;
+  if (view !== "chat") conversations?.directory?.closeDrawer?.();
   $$(".nav-item").forEach((item) => {
     const selected = item.dataset.view === view;
     item.classList.toggle("active", selected);
@@ -2139,10 +2159,14 @@ function startWorkspaceObservers() {
   lifecycle.clearTimer(state.clientVersionTimer);
   lifecycle.clearTimer(state.gatewayStatusTimer);
   state.gatewayStatusPolling = true;
-  state.timelineReconcileTimer = sessionScope.interval(reconcileTimeline, 10000);
+  state.timelineReconcileTimer = sessionScope.interval(() => {
+    if (document.visibilityState !== "hidden") reconcileTimeline();
+  }, 10000);
   if (state.conversation?.capabilities?.unified)
     sessionScope.interval(conversations.followSelection, 1200);
-  state.clientVersionTimer = sessionScope.interval(checkClientVersion, 30000);
+  state.clientVersionTimer = sessionScope.interval(() => {
+    if (document.visibilityState !== "hidden") checkClientVersion();
+  }, 30000);
   loadGatewayStatus();
 }
 

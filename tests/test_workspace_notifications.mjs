@@ -159,3 +159,26 @@ test('an inconclusive connection check is not called expired and clears on recov
   assert.equal(ui.page.textContent,'');
   assert.equal(ui.rows.length,0);
 });
+
+test('service streams disclosure starts collapsed and surfaces total unread feed count in its summary', async t => {
+  const ui = fixture(t, () => data(log, digest, {...watch, read:true}));
+  await ui.start();
+  const details = ui.directory.children[0];
+  assert.equal(details.open, false);
+  const summary = details.children[0];
+  assert.match(summary.textContent, /定时与通知/);
+  assert.equal(summary.children[1].textContent, '2');
+  assert.equal(summary.children[1].hidden, false);
+});
+
+test('service detail page includes read-only copy full text action and stamps kind metadata on rows', async t => {
+  const original = {...digest, detail:true, read:true};
+  const ui = fixture(t, (_ids, path) => path.includes('?detail=')
+    ? {item:{...original, text:'简报正文内容'}} : data(original));
+  await ui.start();
+  await ui.click('open');
+  assert.equal(ui.rows[0].dataset.kind, 'digest');
+  await ui.rows[0].events.click();
+  const copyBtn = descendants(ui.page).find(n => n.textContent === '复制全文');
+  assert.ok(copyBtn);
+});
