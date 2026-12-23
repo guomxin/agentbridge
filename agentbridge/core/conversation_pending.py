@@ -14,7 +14,8 @@ from hashlib import sha256
 from . import actionable_results as actions
 from .business_skills import SkillRejected, validate_skill_bundle
 from .chat_mirror import public_mirror_text
-from .conversation_oa_selection import selection
+from .conversation_oa_selection import WORKFLOW_NAMES, selection
+from agentbridge.adapters.seeyon_pending_batch import pending_workflow
 from .conversation_quality import SelectionError, direct
 from .endpoint_instances import endpoint_instances, instance_key
 from .pending_query_intent import is_current_own_pending_query
@@ -175,7 +176,8 @@ def history(service, db, turn):
         if task["kind"] == "query":
             items = _rows(db, source, fresh=False)
             visible = _visible(source, items)
-            lines = _list(None, items)[0].splitlines()
+            annotated, _ = _list(None, items, labeled=True)
+            lines = (annotated if source["answer"].startswith(annotated) else _list(None, items)[0]).splitlines()
             if visible:
                 lines.pop()
             return "历史清单（只读） · 请重新查询 OA 待办后办理。\n" + "\n".join(lines)
@@ -222,9 +224,10 @@ def _public_label(value, maximum=500):
     return None
 
 
-def _list(code, items, *, legacy=False):
+def _list(code, items, *, legacy=False, labeled=False):
     lines = [f"OA 待办清单{' ' + code if code else ''}（共 {len(items)} 项）"]
     visible = set()
+    supported = set()
     # Keep Telegram and web numbering identical, even for unsupported rows.
     size = 0
     for number, item in enumerate(items, 1):
@@ -234,6 +237,11 @@ def _list(code, items, *, legacy=False):
         else:
             title = title[:59] + "…" if len(title) > 60 else title
             visible.add(number)
+        if labeled and number in visible:
+            name = WORKFLOW_NAMES.get(pending_workflow(item))
+            if name:
+                supported.add(number)
+            title = f"〔{name or '暂不支持办理'}〕{title}"
         line = f"第 {number} 项　{title}"
         size += len(line.encode("utf-16-le")) // 2 + 1
         if size > 2300:
@@ -241,7 +249,13 @@ def _list(code, items, *, legacy=False):
             lines.append("其余事项未显示，不能按本清单选择。")
             break
         lines.append(line)
-    if visible:
+    if labeled and visible:
+        available = visible & supported
+        if available:
+            lines.append(f"在网页勾选，或在电报长按本清单选择「回复」，发送「办理第 {min(available)} 项待办」。多项用顿号分隔，逐项核对。")
+        else:
+            lines.append("本清单已显示的事项仅供查看，请在 OA 中办理。")
+    elif visible:
         first = min(visible)
         lines.append(f"10 分钟内发送「办理清单 {code} 第 {first} 项待办」可准备核对，多个编号用顿号分隔。"
                      if code else ("10 分钟内" if legacy else "") +
@@ -252,8 +266,12 @@ def _list(code, items, *, legacy=False):
 def _visible(source, items):
     answer = source["answer"] or ""
     # Old signed replies must still match the original numbered format exactly.
-    shown, visible = _list(source["code"] if answer.startswith("OA 待办清单 ") else None, items,
-                           legacy="\n10 分钟内勾选或回复" in answer)
+    shown, visible = _list(None, items, labeled=True)
+    if not (answer == shown or answer.startswith(shown + "\n")):
+        shown, visible = _list(
+            source["code"] if answer.startswith("OA 待办清单 ") else None, items,
+            legacy="\n10 分钟内勾选或回复" in answer,
+        )
     if (
         not (answer == shown or answer.startswith(shown + "\n"))
         or source["reply_hash"] != sha256(answer.encode()).hexdigest()
@@ -340,7 +358,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
                 task = origin["sourceTaskId"]
     visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
     sources = db.execute(
-        """SELECT p.*,t.answer,t.state,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
+        """SELECT p.*,t.answer,t.state,t.id,t.created,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
            LEFT JOIN conversation_decisions d ON d.turn=p.turn
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
@@ -355,6 +373,18 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
         if task and code:
             raise PendingError("所选消息与清单编号不一致，请重新选择同一份清单。")
         raise PendingError("本会话没有匹配的清单，请先发送「查询我的 OA 待办」。", outcome="reselect", reason="pending_unavailable")
+    # Telegram retains old presentation receipts across OA sign-ins. Discard
+    # only proven read-only history behind a current list. A quoted or newer
+    # invalid source must never fall back to a different list.
+    if service and ctx and row["channel"] == "telegram":
+        if sources[0]["authority"] != authority:
+            if history(service, db, sources[0]):
+                raise PendingError("这份清单属于上次登录，仅供查看。请发送「查询我的 OA 待办」获取新清单。",
+                                   outcome="reselect", reason="pending_unavailable")
+            raise PendingError.changed()
+        if not (code or task):
+            sources = [source for source in sources
+                       if source["authority"] == authority or not history(service, db, source)]
     latest_only = list_only and ("最新" in claim.message or "最近" in claim.message)
     if (latest_only or not list_only and selected.recent) and ctx:
         newest=db.execute("""SELECT p.task FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
@@ -466,7 +496,7 @@ def previous_item(service, claim, question):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         authority = _authority(service, db, row["subject"])
-        source, items, numbers = _chosen(db, replace(claim, message=query), authority, fresh=False, switching=True)
+        source, items, numbers = _chosen(db, replace(claim, message=query), authority, fresh=False, switching=True, service=service)
         if len(numbers) != 1:
             raise PendingError(_CLARIFY)
         target = items[numbers[0] - 1]["affair_id"]
@@ -488,8 +518,12 @@ def previous_item(service, claim, question):
     return replace(next_action, code=candidates[0], family="oa", contextual=False)
 
 
-def _targets(db, claim, authority, *, fresh=True):
-    source, items, numbers = _chosen(db, claim, authority, fresh=fresh)
+def _targets(db, claim, authority, *, service, fresh=True):
+    source, items, numbers = _chosen(db, claim, authority, service=service, fresh=fresh)
+    unsupported = [str(n) for n in numbers if not pending_workflow(items[n - 1])]
+    if unsupported:
+        raise PendingError("第 " + "、".join(unsupported) + " 项暂不支持办理，请到 OA 核对。所选事项均未提交。",
+                           outcome="decline", reason="pending_unavailable")
     keys = [actions._target_key(source["operation"], items[n - 1]) for n in numbers]
     body = {"operationId": source["operation"], "targetKeys": keys, "requestKey": claim.row["id"]}
     actions._body(body)
@@ -525,7 +559,7 @@ def _show_detail(service, db, subject, claim, authority):
     tasks._active(db, claim)
     credential = conversations.endpoints(db, subject)[row["endpoint"]]["credential"]
     tasks._authorize(service, subject, credential, tasks._pending_scopes(service))
-    source, items, numbers = _chosen(db, claim, authority)
+    source, items, numbers = _chosen(db, claim, authority, service=service)
     original = db.execute(
         tasks._JOIN + """ JOIN conversation_task_turns x ON x.task_id=b.task_id
         WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND b.kind='query'
@@ -612,7 +646,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
         return task["task_id"], None, None
     claim = _candidate_claim(db, subject, claim)
     candidate = selection(claim.message).candidate
-    source, body = _targets(db, claim, authority, fresh=not refresh)
+    source, body = _targets(db, claim, authority, service=service, fresh=not refresh)
     if candidate and not db.execute("""UPDATE conversation_candidates SET consumed=?
         WHERE code=? AND consumed IS NULL""",(claim.row["id"],candidate)).rowcount:
         raise PendingError(_EXISTING)
@@ -676,7 +710,7 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
             (result["operationId"], actions._hash(pending), task_id, subject, code),
         ).rowcount:
             raise PendingError.changed()
-    shown, visible = _list(None, pending["items"])
+    shown, visible = _list(None, pending["items"], labeled=True)
     if visible:
         # Preserve the signed list prefix used by earlier ten-minute selections.
         shown += f"\n查看清单记录可发送「查看最近清单第 {min(visible)} 项详情」。"
@@ -747,12 +781,12 @@ def _recheck(service, subject, registration, claim, kind, choice, still_active):
         _check_choice(service, db, subject, kind, choice)
         claim = _candidate_claim(db, subject, claim)
         try:
-            _targets(db, claim, authority)
+            _targets(db, claim, authority, service=service)
             return
         except actions.ActionableResultError as exc:
             if exc.code != "ACTION_SOURCE_EXPIRED":
                 raise
-        source, items, numbers = _chosen(db, claim, authority, fresh=False)
+        source, items, numbers = _chosen(db, claim, authority, service=service, fresh=False)
         op, original = actions._source(db, subject, source["task"], source["operation"], fresh=False)
         if op["input_summary"] != {} or actions._date(op["finished_at"]) > actions._now():
             raise PendingError.changed()
@@ -1189,6 +1223,12 @@ def _preview(service, db, claim, source, items, refresh):
         criteria["affair_ids"] = [i["affair_id"] for n, i in enumerate(items, 1) if n != request.exclude]
         if not criteria["affair_ids"]:
             raise PendingError("排除后清单中没有可选项。")
+    if not request.workflow:
+        requested = request.explicit.numbers if request.explicit else sorted(visible - {request.exclude})
+        unsupported = [str(n) for n in requested if not pending_workflow(items[n - 1])]
+        if unsupported:
+            return direct("第 " + "、".join(unsupported) + " 项暂不支持办理。请按序号选择其他事项，本次未办理。",
+                          "clarify", "pending_scope", purpose="task")
     matches = actions.select_pending_batch_items(pending, criteria, service.registry)
     ids = {i["resource_ref"] for i in matches}
     if refresh:
@@ -1202,6 +1242,13 @@ def _preview(service, db, claim, source, items, refresh):
         if ids != {i["resource_ref"] for i in actions.select_pending_batch_items(current, criteria, service.registry)}:
             raise PendingError.changed()
     numbers = [i for i, r in enumerate(items, 1) if r["affair_id"] in ids]
+    if (request.workflow == "travel_expense" and "差旅" not in claim.message
+            and any(pending_workflow(items[n - 1]) == "business_settlement" for n in visible)):
+        if not numbers:
+            return direct("清单中有业务结算单，未找到差旅费报销单。可发送「查看业务结算单」核对，尚未办理。",
+                          "lookup", "pending_empty", purpose="task")
+        return direct("清单中有差旅费报销和业务结算单。请明确选择「办理差旅费报销」或「办理业务结算单」。尚未办理。",
+                      "clarify", "pending_ambiguous", purpose="task")
     if not numbers:
         return direct("原清单中没有符合条件的事项，未准备或提交。", "lookup", "pending_empty", purpose="task")
     db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], source["task"]))
@@ -1284,7 +1331,7 @@ def row_choices(db, service, turn):
                                        else "结果待核对" if state in {"identity_unverified","failed","outcome_unknown"}
                                        else "办理中")
             except (actions.ActionableResultError, PermissionError, ValueError):
-                entry["reason"] = "类型或权限不支持"
+                entry["reason"] = "类型或权限不支持" if pending_workflow(item) else "暂不支持办理"
             rows.append(entry)
         return dict(
             prefix="办理候选 " + candidate["code"] if candidate else "办理清单 " + source["code"],

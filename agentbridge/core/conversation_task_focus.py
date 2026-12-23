@@ -61,7 +61,35 @@ def set_state(db, row, state, tid=None, surface="*"):
         (*_scope(row), surface, state, tid, row["id"], time.time()))
 
 
+def _retire_closed(db, row):
+    """Release only selections backed by a closed, owned business task.
+
+    A finished read may still be an actionable list. Do not clear it, an
+    unresolved outcome, an explicit exit or a pending menu.
+    """
+    gate = _get(db, row)
+    if not gate or gate["state"] not in ("conflict", "intent", "bound"):
+        return
+    pages = db.execute("""SELECT f.surface, f.task_id, b.kind, a.status
+        FROM conversation_task_focus f
+        LEFT JOIN conversation_business_tasks b ON b.task_id=f.task_id AND b.subject=f.subject
+            AND b.conversation=f.conversation AND b.epoch=f.epoch
+        LEFT JOIN agent_tasks a ON a.task_id=b.task_id AND a.user_subject=b.subject
+        WHERE f.subject=? AND f.conversation=? AND f.epoch=?
+          AND ((f.surface!='*' AND f.state='intent') OR (f.surface='*' AND f.task_id IS NOT NULL))""",
+        _scope(row)).fetchall()
+    if not pages or not all(
+        page["kind"] in ("single", "batch", "fill", "login")
+        and page["status"] in ("succeeded", "expired", "canceled", "superseded") for page in pages
+    ):
+        return
+    db.execute("""UPDATE conversation_task_focus SET state='resolved',task_id=NULL
+        WHERE subject=? AND conversation=? AND epoch=? AND surface!='*' AND state='intent'""", _scope(row))
+    set_state(db, row, "open")
+
+
 def capture(db, row, options):
+    _retire_closed(db, row)
     gate = _get(db, row)
     if _expired(db, row) and (not gate or gate["state"] in ("bound", "intent")):
         set_state(db, row, "conflict")
@@ -112,7 +140,7 @@ def guard(db, row, *, numbered=False):
         if not last or last["task_id"] != gate["task_id"]:
             state = "conflict"
     if state == "conflict":
-        raise Clarify("不同页面选中了不同事项，未操作。请明确选择原任务。", menu="task", outcome="clarify", reason="task_focus_conflict")
+        raise Clarify("无法确定要接续的事项。请回复原清单或办理消息，本次未操作。", menu="task", outcome="clarify", reason="task_focus_conflict")
     if state == "pending" and not (numbered and row["channel"] == "web"):
         raise Clarify("请在原私聊单独选择一项。选择失效请重新发送「选择事项」或「选择清单」。未操作。")
     if state == "pending" and row["channel"] == "web":

@@ -55,6 +55,23 @@ def _supports_pending_category(row: dict) -> bool:
     return not category or category in _COLLABORATION_CATEGORIES or category == "会议"
 
 
+def _profile(row):
+    title = str(row.get("title") or "")
+    return (
+        {"profile": "meeting_reply", "prepare_capability": "oa.meeting.reply.prepare",
+         "commit_capability": "oa.meeting.reply"} if str(row.get("category") or "").strip() == "会议" else
+        {"profile": "missed_punch", "prepare_capability": MISSED_PUNCH_APPROVAL_PREPARE_CAPABILITY,
+         "commit_capability": MISSED_PUNCH_APPROVE_CAPABILITY}
+        if "补签申请单" in title else pending_action_profile_for_title(title)
+    )
+
+
+def pending_workflow(row):
+    """Routing label for a pending row. It never authorizes an approval."""
+    if _supports_pending_category(row):
+        return (_profile(row) or {}).get("profile")
+
+
 def _unsupported_item_label(row: dict) -> str:
     label = str(row.get("title") or "无标题事项")[:120]
     category = row.get("category")
@@ -104,13 +121,7 @@ def select_pending_batch_items(pending: dict, arguments: dict, registry) -> list
         affair_id, title = str(row["affair_id"]), str(row.get("title") or "")
         if ids and affair_id not in ids:
             continue
-        profile = (
-            {"profile": "meeting_reply", "prepare_capability": "oa.meeting.reply.prepare",
-             "commit_capability": "oa.meeting.reply"} if str(row.get("category") or "").strip() == "会议" else
-            {"profile": "missed_punch", "prepare_capability": MISSED_PUNCH_APPROVAL_PREPARE_CAPABILITY,
-             "commit_capability": MISSED_PUNCH_APPROVE_CAPABILITY}
-            if "补签申请单" in title else pending_action_profile_for_title(title)
-        )
+        profile = _profile(row)
         if types and (profile or {}).get("profile") not in types:
             if ids:
                 raise PendingBatchSelectionError("BATCH_SELECTION_MISMATCH", "指定事项与流程类型筛选不一致，未创建批次。")

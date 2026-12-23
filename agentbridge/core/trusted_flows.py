@@ -234,6 +234,11 @@ class TrustedFlowReader:
         source = source_items[0]
         progress = {**(view.get("batch") or {}), "completedCount": batch["succeeded_count"], "totalCount": batch["total_count"]}
         view = {**view, "batch": progress}
+        if batch["state"] == "succeeded" and batch["succeeded_count"] == batch["total_count"]:
+            view["message"] = f"全部办理成功，已核验 {batch['succeeded_count']} 项。"
+        elif source["state"] == "succeeded":
+            view["message"] = (f"本批第 {source['ordinal']} 项已完成。"
+                               f"共 {batch['total_count']} 项，已核验成功 {batch['succeeded_count']} 项。")
         if (task["status"] not in {"active", "running", "waiting_user"}
                 or batch["state"] not in {"running", "waiting_user"}):
             return view
@@ -344,6 +349,22 @@ class TrustedFlowReader:
             "superseded": ("该版本已失效", "请从原任务打开当前版本，旧页面不会接续其他操作。"),
         }
         title, message = labels[state]
+        if context.kind == "authorize" and state in ("completed", "failed", "unknown", "authorized", "processing"):
+            # The exact authorization identifies this step, even if a batch
+            # has since advanced. Never borrow its current title or result.
+            from .business_draft_profiles import PROFILES
+            from .conversation_oa_selection import WORKFLOW_NAMES
+
+            profile = next((p for p in PROFILES if p.commit == context.resource["capability_name"]), None)
+            if profile:
+                name = (WORKFLOW_NAMES.get(profile.review_kind) if profile.view_kind == "approval"
+                        or profile.review_kind == "meeting_reply" else None) or profile.title
+                if state == "completed":
+                    title = name + " · 办理成功"
+                    message = ("本项已完成。请逐项核对剩余事项。" if context.resume_arguments.get("batch_id")
+                               else "本次操作已完成，无需再次提交。")
+                else:
+                    title = name + " · " + title
         result = {
             "schemaVersion": FLOW_SCHEMA, "state": state, "title": title, "message": message,
             "terminal": state in {"completed", "failed", "unknown", "declined", "expired", "superseded"},

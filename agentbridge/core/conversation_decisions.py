@@ -325,6 +325,18 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim):
                     return _prepare(db, service, claim, notice)
             return STOP
+        if hints := row.get("context", {}).get("options", {}).get("businessOrigins"):
+            from . import conversation_inbox
+            with store_transaction(store) as db:
+                if _live(db, claim):
+                    current = conversation_inbox.other_bots(
+                        db, service, row, conv.endpoints(db, row["subject"]),
+                        row["context"]["options"]["presentedBefore"], conversation_inbox._kind(claim.message)[1])
+                    valid = {host: stamp for host, stamp in hints.items() if current.get(host) == stamp}
+                    tip = (conversation_inbox.origin_notice(valid) if valid else
+                           "未能核实原清单。请发送「查询我的 OA 待办」。本次未办理。")
+                    return _prepare(db, service, claim, quality.direct(tip, "clarify", "task_scope"))
+            return STOP
         if conflict := row.get("context", {}).get("options", {}).get("listConflict"):
             tip = {
                 "active": "无法唯一确定正在办理的事项。请长按对应的办理消息，选择「回复」后再继续。",

@@ -464,6 +464,9 @@ def test_named_workflow_card_and_result(lab, shared_oa, chats, paired, profile, 
     assert lab.service.operations.get(auth["commit_operation_id"])["result"]["verification"]["confirmed"]
     card = view(lab)["messages"][-1]["task"]["card"]
     assert card["action"] is None and card["label"] == name + " · 办理成功"
+    flow = TrustedFlowReader(lab.service)
+    outcome = flow.status(flow.context("authorize", aid, None))
+    assert outcome["terminal"] and outcome["title"] == card["label"]
     if channel == "telegram":
         (result,) = paired[0]()
         assert card["label"] in paired[1](result, "issue")["publicText"]

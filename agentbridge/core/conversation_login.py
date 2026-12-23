@@ -232,7 +232,7 @@ def resume(service, subject, tid, record, pin):
                 connection=db,
             )
         _, current = actions._source(db, subject, tid, op["operation_id"])
-        answer, _ = pending._list(None, current["items"])
+        answer, _ = pending._list(None, current["items"], labeled=True)
         # Append a separate, verifiable list. Keep the earlier login receipt immutable.
         turn = str(uuid4())
         now = time.time()

@@ -2,7 +2,7 @@
 
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from . import actionable_results as actions
 
 from . import conversation_context as context, conversations as conv
@@ -18,7 +18,7 @@ def _delivered(db, service, subject, routes, eid, incoming, *, reply=None, befor
         return
     for row in db.execute(
         """SELECT t.*,l.task_id AS task,p.operation,p.source_hash,p.code,b.kind,
-                  x.code AS candidate,x.consumed,d.reply_hash,g.messages,g.generation,g.version
+                  x.code AS candidate,x.consumed,d.reply_hash,g.messages,g.generation,g.version,g.surface,g.presented,g.answer_hash
         FROM conversation_delivery_groups g JOIN conversation_turns t ON t.id=g.turn
         JOIN conversation_task_turns l ON l.turn=t.id
         JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
@@ -51,9 +51,17 @@ def _delivered(db, service, subject, routes, eid, incoming, *, reply=None, befor
             continue
         if not conv.available(db, row["conversation"], routes):
             continue
-        version = context.presentation._eligible(
-            db, row, eid, row["generation"], incoming, before or 0, reply
-        )
+        if incoming is None:
+            # A different bot has its own message sequence. Only use the
+            # complete receipt as a navigation hint, never as a selection.
+            if not before or reply or kind != "list" or not context.presentation._verified(
+                    db, row, row, row["generation"]):
+                continue
+            version = row["version"]
+        else:
+            version = context.presentation._eligible(
+                db, row, eid, row["generation"], incoming, before or 0, reply
+            )
         if (
             not version
             or version != row["version"]
@@ -93,6 +101,47 @@ def _lists(db, service, subject, routes, eid, incoming, *, before, workflow):
         except (ValueError, PermissionError):
             continue
         yield row, fresh
+
+
+_BOT_NAMES = {"pi": "Pi", "openclaw": "OpenClaw", "nanobot": "NanoBot"}
+
+
+def other_bots(db, service, row, routes, before, workflow):
+    """Only name a source the receiving endpoint can also access."""
+    hints = {}
+    for eid, route in routes.items():
+        if (eid == row["endpoint"] or route["channel"] != "telegram"
+                or route["hostType"] not in _BOT_NAMES):
+            continue
+        cursor = conv.cursor(db, row["subject"], eid)
+        if cursor["revision"] and not cursor["active"]:
+            continue
+        for source in _delivered(db, service, row["subject"], routes, eid, None, before=before):
+            cid = source["conversation"]
+            if (source["ticket"] >= row["ticket"] or row["endpoint"] not in conv.members(db, cid)
+                    or source["presented"] >= before or source["host"] != route["hostType"]):
+                continue
+            if db.execute("""SELECT 1 FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
+                    WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+                    AND t.ticket>? AND t.state='answered'""",
+                    (row["subject"], cid, source["epoch"], source["ticket"])).fetchone():
+                continue
+            try:
+                if not _open_rows(db, service, source, workflow):
+                    continue
+            except (ValueError, PermissionError):
+                continue
+            hints.setdefault(source["host"], source["created"])
+            break
+    return hints
+
+
+def origin_notice(hints):
+    zone = timezone(timedelta(hours=8))
+    labels = ["{}（{}）".format(_BOT_NAMES[host], datetime.fromtimestamp(stamp, zone).strftime("%m-%d %H:%M"))
+              for host, stamp in sorted(hints.items(), key=lambda x: -x[1]) if host in _BOT_NAMES]
+    return ("在" + "、".join(labels) + "找到了待办清单。请到对应的电报私聊回复原清单，"
+            "或在这里发送「查询我的 OA 待办」，按新清单选择。本次未办理。")
 
 
 def _busy(db, subject, eid, cid, exclude):
@@ -198,6 +247,12 @@ def locate(db, service, row, prompt):
                 and _local_match(db, service, row, family)):
             return row
         lists = list(_lists(db, service, subject, routes, eid, incoming, before=before, workflow=family))
+        if not any(fresh for _, fresh in lists) and not _local_match(db, service, row, family):
+            hints = other_bots(db, service, row, routes, min(before, opts["presentedBefore"]), family)
+            if hints:
+                db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.businessOrigins',json(?))
+                              WHERE turn=?""", (json.dumps(hints), row["id"]))
+                return row
     else:
         # One current delivery per active task. A consumed preview is never a new instruction.
         unique = {}

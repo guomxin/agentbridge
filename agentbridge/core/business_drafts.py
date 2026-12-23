@@ -735,6 +735,12 @@ class BusinessDraftService:
         self.service.tasks.link_operation(task_id=task_id, user_subject=source["user_subject"], operation=operation, connection=connection)
         self.service.tasks.link_interaction(task_id=task_id, user_subject=source["user_subject"],
             interaction_record=record, interaction=envelope, connection=connection)
+        # Observe the submitted fields after the authorization becomes
+        # current. Closing the old input must not advance or reopen the task.
+        self.service.tasks.link_interaction(
+            task_id=task_id, user_subject=source["user_subject"], interaction_record=interaction,
+            interaction={"type": "business_input", "state": "completed"}, connection=connection,
+        )
         if binding["plan"]:
             self.service.task_plans.mark_step_waiting(binding["plan"]["planId"], user_subject=source["user_subject"],
                 step_key=binding["plan"]["stepKey"], operation_id=operation["operation_id"],
