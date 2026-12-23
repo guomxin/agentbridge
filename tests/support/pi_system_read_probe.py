@@ -2,15 +2,19 @@
 
 import argparse
 import copy
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
 
 from tests.authorization_fixtures import grant_permissions
 from tests.support.nanobot_system_login_probe import CASES as EXTRA_SYSTEMS
 from tests.support.pi_governed_probe import ORIGIN, exercise
 from tests.support.pi_notification_failure import pair_before_run, telegram_request
+from tests.support.pi_result_view_probe import before_upgrade
+from tests.support.pi_sdk_probe import ROOT
 from tests.support.skill_host_acceptance import SyntheticWorker
 
 SYSTEMS = {
@@ -51,7 +55,23 @@ class Systems:
     def __init__(self, level):
         self.level = level
 
-    def check(self, central, post, model, accounts):
+    def admit(self, central, post, key, system):
+        # These contract cases model existing private SDK reads that were
+        # waiting for credentials at upgrade. Freeze an authenticated source
+        # before negotiation, then restore today's protocol *before* deciding,
+        # expiring or resuming the card. L2 never advertised unified turns.
+        with before_upgrade(central) if self.level == "L3" else nullcontext():
+            run = post("accept", **key, message="请查本人的 " + system + " 合成业务资料。").json()["runId"]
+            for _ in range(320):
+                card = post("card", **key, runId=run).raise_for_status().json()
+                if card.get("available"):
+                    return run, card
+                assert post("lookup", **key).json()["state"] == "accepted"
+                time.sleep(.12)
+            raise AssertionError("Original credential request was not presented")
+
+    def configure(self, central, post, accounts):
+        sys.path.insert(0, str(ROOT / "integrations/nanobot-agentbridge"))
         service = central.service
         owner = central.subjects["a"]
         grant_permissions(service.user_grants, owner, [data[1] for data in SYSTEMS.values()])
@@ -83,6 +103,11 @@ class Systems:
             adapter.invoke_capability = read
             service._adapters_by_system[system] = adapter
             service._worker_factories_by_system[system] = lambda session, _adapter: SyntheticWorker(session)
+        return binding, reads
+
+    def check(self, central, post, model, accounts):
+        service, owner, level = central.service, central.subjects["a"], self.level
+        binding, reads = self.configure(central, post, accounts)
         outcomes = []
         for index, system in enumerate(["taihua", "yuque", "smartlight", "oa", "taihua"]):
             expire = index == len(SYSTEMS)
@@ -103,10 +128,9 @@ class Systems:
             with sqlite3.connect(service.db_path) as db:
                 highest = db.execute("SELECT COALESCE(MAX(rowid),0) FROM operations").fetchone()[0]
             key = telegram_request(post, binding, message_id=100 + index)
-            run = post("accept", **key, message="请查本人的 " + system + " 合成业务资料。").json()["runId"]
+            run, card = self.admit(central, post, key, system)
             task = None
             for _ in range(320):
-                card = post("card", **key, runId=run).json()
                 if card.get("available") and not task:
                     foreign = post("card", binding=accounts["b"], requestKey=key["requestKey"], runId=run)
                     assert card["kind"] == "credential" and (
@@ -148,6 +172,7 @@ class Systems:
                     if not task:
                         task = "host-run"
                 row = post("lookup", **key).json()
+                assert row["runId"] == run
                 if row["state"] != "accepted":
                     break
                 time.sleep(0.12)
@@ -181,9 +206,9 @@ class Systems:
                 {
                     "system": system,
                     "expired": expire,
-                    "samePiRun": True,
+                    "samePiRun": row["runId"] == run,
                     "sameTask": bool(operations and operations[0][1] == task),
-                    "businessReads": expected,
+                    "businessReads": len(reads) - before,
                     "successfulOperations": len(operations),
                     "modelCalls": model.replies,
                 }
