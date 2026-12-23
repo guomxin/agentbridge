@@ -429,7 +429,9 @@ def fixture(directory, node, sdk, nano, models, *, skills=False, writes=False, c
             web = create_workspace_http_server(config=settings, application=app)
             add_fixture_signin(web, base, {"pilota": PASSWORD, "pilotb": PASSWORD})
             serve(workspace, web)
-            users.update({who: workspace.enter_context(login(base, "pilot" + who)) for who in central.subjects})
+            from tests.support.conversation_matrix import UnifiedPage
+            users.update({who: UnifiedPage(workspace.enter_context(login(base, "pilot" + who)))
+                          for who in central.subjects})
             return app, base
 
         app, base = start_workspace()

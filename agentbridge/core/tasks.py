@@ -4767,6 +4767,7 @@ class TaskHubStore:
         defer_until_activity: bool = False,
         expected_attempt_count: int | None = None,
         terminal_failure: bool = False,
+        service_message_id: int | None = None,
     ) -> dict:
         if expected_attempt_count is not None and (type(expected_attempt_count) is not int or not 1 <= expected_attempt_count <= 5):
             raise ValueError("notification attempt count is invalid")
@@ -4805,6 +4806,9 @@ class TaskHubStore:
                     """,
                     (now, now, delivery_id),
                 )
+                if service_message_id is not None and expected_attempt_count is not None:
+                    from .service_events import record_receipt
+                    record_receipt(connection, delivery_id, service_message_id, expected_attempt_count)
             elif defer_until_activity:
                 connection.execute(
                     """

@@ -3220,6 +3220,7 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 #thread-sync-state:disabled {cursor:default}
 #thread-pause {font-size:.8rem;color:var(--muted)}
 .thread-dialog {width:min(460px,94vw);max-height:90dvh;overflow:auto;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:var(--float-shadow)}
+#legacy-content {white-space:pre-wrap;overflow-wrap:anywhere}
 .thread-dialog::backdrop {background:rgb(8 18 32 / .36)}
 .thread-dialog header,.thread-dialog footer {justify-content:space-between}
 .thread-dialog h2 {font-size:1.15rem;margin:0}

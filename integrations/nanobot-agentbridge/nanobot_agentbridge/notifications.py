@@ -108,7 +108,7 @@ async def notifications(host, record, action, body, *, paired_session=None):
             await scope(session, meta, record)
         endpoint_params = {"agent_host": req.get("hostType", "nanobot"), "endpoint_key": req["endpointKey"]}
 
-        async def ack(delivery, attempt, succeeded, artifact_outcome=None):
+        async def ack(delivery, attempt, succeeded, artifact_outcome=None, *, telegram_message_id=None):
             reply = await session.call_tool(
                 "agentbridge_host_notification_ack",
                 {
@@ -118,6 +118,7 @@ async def notifications(host, record, action, body, *, paired_session=None):
                     "succeeded": succeeded,
                     "retry_after_seconds": 5,
                     **({"artifact_outcome": artifact_outcome} if artifact_outcome else {}),
+                    **({"telegram_message_id": telegram_message_id} if telegram_message_id is not None else {}),
                 },
                 meta=meta,
             )
@@ -147,7 +148,10 @@ async def notifications(host, record, action, body, *, paired_session=None):
                 return {"allowed": not result.isError and (result.structuredContent or {}).get("allowed") is True}
             if type(body.get("delivered")) is not bool:
                 raise web.HTTPBadRequest()
-            return {"recorded": await ack(delivery, attempt, body["delivered"])}
+            receipt = body.get("telegramMessageId")
+            if receipt is not None and (not body["delivered"] or type(receipt) is not int or not 0 < receipt < 2**53):
+                raise web.HTTPBadRequest()
+            return {"recorded": await ack(delivery, attempt, body["delivered"], telegram_message_id=receipt)}
         if path.exists():
             with sqlite3.connect(path) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS notification_claims (

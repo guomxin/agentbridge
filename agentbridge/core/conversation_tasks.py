@@ -32,8 +32,10 @@ _STATUS = {
 
 
 def initialize(db):
-    from . import conversation_opinion_facts, conversation_pending
+    from . import conversation_opinion_facts, conversation_pending, conversation_task_views, business_target_claims
 
+    business_target_claims.initialize(db)
+    conversation_task_views.initialize(db)
     conversation_opinion_facts.initialize(db)
     conversation_pending.initialize(db)
     db.executescript("""
@@ -58,6 +60,8 @@ def erase(db, cid):
     conversation_opinion_facts.erase(db, cid)
 
     conversation_pending.erase(db, cid)
+    db.execute("""DELETE FROM conversation_task_views WHERE task_id IN
+               (SELECT task_id FROM conversation_business_tasks WHERE conversation=?)""", (cid,))
     db.execute(
         """DELETE FROM conversation_task_turns WHERE task_id IN
         (SELECT task_id FROM conversation_business_tasks WHERE conversation=?)""",
@@ -178,6 +182,10 @@ def _check(db, service, task):
 
     subject, tid = task["subject"], task["task_id"]
     _require(service)
+    if task["kind"] == "controlled":
+        from .conversation_task_import import check
+        check(db, service, task)
+        return None
     binding = _binding(service, db, subject, tid, task["kind"])
     _require((binding and binding["binding_id"]) == task["binding"])
     _require((binding and binding["snapshot"]["content_hash"]) == task["content_hash"])
@@ -235,7 +243,10 @@ def describe(db, service, row, cache=None):
             "status": status,
             "title": task["title"],
         }
-        if task["kind"] in ("single", "batch", "fill", "login"):
+        if task["kind"] == "controlled":
+            from .conversation_task_import import label
+            result["title"] = label(task["request_hash"])
+        if task["kind"] in ("single", "batch", "fill", "login", "controlled"):
             from . import conversation_cards
             result["card"] = conversation_cards.describe(db, task, status)
             if status in ACTIVE_TASK_STATUSES and task["current_interaction_id"]:
@@ -265,6 +276,8 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
         if task["kind"] in ("fill", "preview"):
             report = worklog.public_decision(service, subject, tid)
             text, outcome, reason = report["reply"], report["outcome"], report["reason"]
+        elif task["kind"] == "controlled":
+            text = task["title"] + " · " + _STATUS[task["status"]] + "。"
         else:
             text = "OA 任务" + _STATUS[task["status"]] + "。"
     card = task.get("card") or {}
@@ -281,6 +294,9 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
     if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"
     result = direct(text, outcome, reason, purpose="task")
+    if (card.get("action") == "open" and reason in ("task_selected", "pending_duplicate", "pending_selected")
+            and task["kind"] in ("single", "batch", "fill", "controlled")):
+        result["requestedCard"] = task.get("cardRevision")
     if binding:
         snap = binding["snapshot"]
         result["skill"] = {
@@ -327,14 +343,21 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
             ).fetchone()
             if prior:
                 message = "已有填报任务或结果待核实，未重复发起。请在工作台核对原任务。"
+                card = None
                 if prior["conversation"] == row["conversation"] and prior["epoch"] == row["epoch"]:
                     _check(db, service, prior)
                     db.execute(
                         "INSERT INTO conversation_task_turns VALUES(?,?)",
                         (row["id"], prior["task_id"]),
                     )
+                    from . import conversation_heads
+                    if prior["request_hash"] == signature and conversation_heads.enabled(db, subject):
+                        card = describe(db, service, row)
                 if prior["status"] == "outcome_unknown":
                     return direct(message, "lookup", "task_outcome_unknown", purpose="task")
+                if card and (card.get("card") or {}).get("action") == "open":
+                    return {**direct("已定位到原日志，请在安全卡片中核对，未重复发起。", "continue",
+                                     "worklog_duplicate", purpose="task"), "requestedCard": card["cardRevision"]}
                 return direct(message, "decline", "worklog_duplicate", purpose="task")
         endpoint = db.execute(
             "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",

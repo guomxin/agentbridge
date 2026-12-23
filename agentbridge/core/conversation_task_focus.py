@@ -79,7 +79,7 @@ def _retire_closed(db, row):
           AND ((f.surface!='*' AND f.state='intent') OR (f.surface='*' AND f.task_id IS NOT NULL))""",
         _scope(row)).fetchall()
     if not pages or not all(
-        page["kind"] in ("single", "batch", "fill", "login")
+        page["kind"] in ("single", "batch", "fill", "login", "controlled")
         and page["status"] in ("succeeded", "expired", "canceled", "superseded") for page in pages
     ):
         return

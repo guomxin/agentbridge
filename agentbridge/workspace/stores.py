@@ -879,6 +879,7 @@ class WorkspaceStore:
         validate_skill_trial: Callable[[sqlite3.Connection, dict], dict] | None = None,
         conversation: dict | None = None,
         login_id: str | None = None,
+        service=None,
     ) -> tuple[dict, bool]:
         """Atomically accept the message, media references, outbox and dispatch.
 
@@ -908,31 +909,87 @@ class WorkspaceStore:
                 ).fetchone()
                 if account is None:
                     raise WorkspaceLinkError("workspace dispatch identity is not active")
-                from agentbridge.core import conversation_pages
+                from agentbridge.core import conversation_pages, conversation_heads, conversations
                 page = conversation.get("webPage") if isinstance(conversation,dict) else None
                 if page is not None:
                     conversation = {k:v for k,v in conversation.items() if k!="webPage"}
                 page_host=bool(page and instance_id and (conversation.get("id") or "create" in conversation))
                 with conversation_pages.activate(connection,user_subject,login_id,page):
-                    if skill_trial is not None and conversation is None:
-                        from agentbridge.core.conversations import cursor
-                        conversation = {"id": None, "revision": cursor(connection, user_subject)["revision"]}
-                    if isinstance(conversation, dict) and "create" in conversation:
-                        from agentbridge.core import conversation_directory
-                        initial = hosts.resolve(connection, account_id, expected_revision=expected_revision,
-                                                instance_id=instance_id, existing=page_host)
-                        cid = conversation_directory.birth(connection,user_subject,conversation,
-                                                           shared_key,initial["endpoint_id"])
-                    else:
-                        cid = conversation_turns.web_selection(connection, user_subject, conversation)
                     previous = connection.execute(
                         "SELECT * FROM agent_host_dispatches WHERE user_subject=? AND idempotency_key IN (?,?) LIMIT 2",
                         (user_subject, idempotency_key, shared_key),
                     ).fetchall()
+                    if len(previous) > 1 or previous and previous[0]["account_id"] != account_id:
+                        raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
+                    unified = conversation_heads.enabled(connection, user_subject)
+                    if continuation_task_id and not previous and (unified or
+                            conversation_heads.pending(connection, user_subject) or
+                            login_id and conversations.endpoints(connection, user_subject)):
+                        # A legacy continuation cannot create a parallel private
+                        # dispatch. Only recover already persisted dispatches.
+                        conversations.changed()
+                    if not unified and not (skill_trial or continuation_task_id) and (
+                            conversation_heads.pending(connection, user_subject) or
+                            login_id and (conversation_heads.waiting(connection, user_subject)
+                                          or conversations.endpoints(connection, user_subject))):
+                        conversations.changed()
+                    digest_selection = None
+                    if unified and not previous and not (skill_trial or continuation_task_id) and not page_host:
+                        conversations.changed()
+                    if previous and unified:
+                        # Do not reroute an accepted retry to the new head. Payload
+                        # and account are still checked by the dispatch ledger.
+                        if previous[0]["idempotency_key"] == shared_key:
+                            original_turn = connection.execute("""SELECT t.conversation,t.endpoint,b.surface
+                                FROM conversation_turns t JOIN conversation_bound_turns b ON b.turn=t.id
+                                JOIN conversations c ON c.id=t.conversation AND c.epoch=t.epoch AND c.subject=t.subject
+                                WHERE t.subject=? AND t.dispatch=?""",
+                                (user_subject, previous[0]["dispatch_id"])).fetchone()
+                            if (not original_turn or original_turn["surface"] != conversation_pages.surface()
+                                    or instance_id != previous[0]["instance_id"] or not conversation):
+                                conversations.changed()
+                            cid = original_turn["conversation"]
+                            conversations.require(connection, user_subject, cid,
+                                                  conversations.endpoints(connection, user_subject),
+                                                  original_turn["endpoint"])
+                        else:
+                            if conversation:
+                                conversations.changed()
+                            cid = None
+                    elif skill_trial is not None or continuation_task_id:
+                        if conversation and (conversation.get("id") or "create" in conversation or
+                                             "digestSelection" in conversation):
+                            raise ValueError("请从专用试用页或原任务入口操作。")
+                        cid = None
+                    else:
+                        selection = conversation
+                        if isinstance(conversation, dict) and "digestSelection" in conversation:
+                            digest = conversation["digestSelection"]
+                            context = conversation.get("context")
+                            if (not unified or not service or not isinstance(digest, dict)
+                                    or not conversation.get("id") or "create" in conversation
+                                    or message != "查询我的 OA 待办" or attachments or skill_choice
+                                    or not isinstance(context, dict) or context.get("window")
+                                    or {"reply", "focus", "quotation"}.intersection(context)
+                                    or set(digest)!={"event","number"} or not isinstance(digest["event"],str)
+                                    or type(digest["number"]) is not int or digest["number"]<1):
+                                conversations.changed()
+                            from agentbridge.core.service_events import web_digest_selection
+                            digest_selection = web_digest_selection(service, connection, user_subject, account_id,
+                                                                    digest["event"], digest["number"])
+                            if not digest_selection:
+                                conversations.changed()
+                            selection = {k:v for k,v in conversation.items() if k != "digestSelection"}
+                        if isinstance(selection, dict) and "create" in selection:
+                            from agentbridge.core import conversation_directory
+                            initial = hosts.resolve(connection, account_id, expected_revision=expected_revision,
+                                                    instance_id=instance_id, existing=page_host)
+                            cid = conversation_directory.birth(connection,user_subject,selection,
+                                                               shared_key,initial["endpoint_id"])
+                        else:
+                            cid = conversation_turns.web_selection(connection, user_subject, selection)
                     shared_files=[]
                     if cid:
-                        if skill_trial or continuation_task_id:
-                            raise ValueError("共享会话暂不支持试用或独立任务续办，请先返回独立会话。")
                         if attachments:
                             if skill_choice:
                                 raise ValueError("请单独上传共享附件。")
@@ -944,8 +1001,6 @@ class WorkspaceStore:
                         idempotency_key = shared_key
                         message_key = "conversation:" + shared_key
                     if previous and previous[0]["idempotency_key"] != idempotency_key:
-                        raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
-                    if len(previous) > 1 or previous and previous[0]["account_id"] != account_id:
                         raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
                     if previous:
                         original = previous[0]
@@ -1000,7 +1055,8 @@ class WorkspaceStore:
                                 raise ValueError("助手选择未核验。")
                             validate_skill_choice(skill_choice)
                         conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
-                                                       context=conversation.get("context"),files=shared_files)
+                                                       context=conversation.get("context"),files=shared_files,
+                                                       digest_selection=digest_selection)
                         return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:

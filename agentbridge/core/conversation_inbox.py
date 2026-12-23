@@ -32,8 +32,8 @@ def _delivered(db, service, subject, routes, eid, incoming, *, reply=None, befor
         WHERE g.surface=? AND t.subject=? AND t.state='answered' AND (? IS NULL OR g.presented<=?)
         AND CASE ? WHEN 'list' THEN p.task IS NOT NULL
                    WHEN 'candidate' THEN x.code IS NOT NULL AND x.consumed IS NULL
-                   WHEN 'active' THEN b.kind IN ('single','batch','fill')
-                   ELSE b.kind IN ('query','single','batch','fill','login') END
+                   WHEN 'active' THEN b.kind IN ('single','batch','fill','controlled')
+                   ELSE b.kind IN ('query','single','batch','fill','login','controlled') END
         AND (? IS NULL OR EXISTS(SELECT 1 FROM conversation_presentations a
             WHERE a.turn=t.id AND a.surface=g.surface AND a.message_id=?))
         ORDER BY g.presented DESC""",
@@ -240,6 +240,18 @@ def locate(db, service, row, prompt):
     subject, eid = row["subject"], row["endpoint"]
     routes = conv.endpoints(db, subject)
     before = row["created"]
+    from . import conversation_heads
+    if conversation_heads.enabled(db, subject):
+        # The authenticated head has already chosen a conversation. Its
+        # frozen context contains eligible receipts from all member routes.
+        # Never relocate implicit instructions to another conversation.
+        newest = next(_delivered(db, service, subject, routes, eid, incoming,
+                                 before=min(before, opts["presentedBefore"]), kind=kind), None)
+        if (newest and newest["conversation"] != row["conversation"]
+                and newest["presented"] >= conv.cursor(db, subject, eid)["changed"]):
+            db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.listConflict',?)
+                       WHERE turn=?""", (kind, row["id"]))
+        return row
     if kind == "list":
         # Explicit references to this view outrank older deliveries in other
         # conversations. The local resolver still checks competing lists.

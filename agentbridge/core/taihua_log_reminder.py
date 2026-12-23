@@ -8,11 +8,11 @@ import json
 import logging
 from uuid import uuid4
 
-from agentbridge.core import taihua_reminder_read
+from agentbridge.core import service_events, taihua_reminder_read
 from agentbridge.core.business_content_identity import principal_binding
 from agentbridge.core.business_watches import BusinessWatchError
 from agentbridge.core.oa_daily_digest import (
-    _scheduled_telegram, _workspace_publication_endpoint, enqueue_scheduled_message,
+    _scheduled_telegram, enqueue_scheduled_message,
 )
 from agentbridge.core.oa_digest_settings import (
     _SHANGHAI, _TIME_FORMAT, _next_run, _options_view, _owned_telegram_options, _workspace_account,
@@ -102,10 +102,11 @@ def _guard(db, setting):
     if not setting["consent_at"] or _revision(db, owner) != setting["grant_revision"]:
         return "permission_unavailable"
     try:
-        workspace = _workspace_publication_endpoint(db, owner, "openclaw", setting["account_id"])
+        workspace = service_events.publication_endpoint(db, owner, setting["account_id"])
     except PermissionError:
         return "endpoint_unavailable"
-    if setting["telegram_endpoint_id"] and not _scheduled_telegram(db, setting):
+    # Pausing Telegram must not turn off an independently authorized web reminder.
+    if setting["telegram_endpoint_id"] and not _scheduled_telegram(db, setting, check_pause=not setting["send_workspace"]):
         return "endpoint_unavailable"
     if _authority(db, owner, workspace) != setting["authority_hash"]:
         return "session_unavailable"
@@ -213,7 +214,7 @@ class TaihuaLogReminder:
                 revision = _revision(db, subject)
                 if revision is None:
                     raise BusinessWatchError("REMINDER_PERMISSION", "需本人日志查询和后台核验权限。", status=403)
-                endpoint = _workspace_publication_endpoint(db, subject, "openclaw", aid)
+                endpoint = service_events.publication_endpoint(db, subject, aid)
                 authority = _authority(db, subject, endpoint)
                 if not authority or taihua_reminder_read.check_access(self.service, user_subject=subject) != "ok":
                     raise BusinessWatchError("REMINDER_SESSION", "请先在工作台确认泰华本人会话有效。", status=409)
@@ -295,7 +296,7 @@ class TaihuaLogReminder:
             checked = now.isoformat() if status in ("empty", "recorded") else None
             timeline_id = delivery_id = None
             if status == "empty":
-                workspace = _workspace_publication_endpoint(db, owner, "openclaw", job["account_id"])
+                workspace = service_events.publication_endpoint(db, owner, job["account_id"])
                 telegram = _scheduled_telegram(db, job)
                 when = now.astimezone(_SHANGHAI).strftime("%m 月 %d 日 %H:%M")
                 text = (f"泰华本人日志 · 截至北京时间 {when}，未查到今天的日志记录。"
@@ -306,6 +307,8 @@ class TaihuaLogReminder:
                     message_key=f"taihua-log:{_day(now)}", text=text, published_at=checked,
                     payload={"taihuaLogReminder": {"localDate": _day(now), "checkedAt": checked}},
                 )
+                service_events.record(db, self.service, job, kind="log", day=_day(now), published=checked,
+                                      text=text, entry=timeline_id, delivery=delivery_id)
                 status = "published"
             db.execute("""INSERT INTO taihua_log_checks
                           (user_subject,local_date,account_id,settings_version,run_at,checked_at,status,
@@ -360,7 +363,7 @@ class TaihuaLogReminder:
                                 WHERE s.user_subject=? AND s.telegram_endpoint_id=?
                                  AND c.local_date=? AND c.telegram_delivery_id=?""",
                              (owner, delivery["endpoint_id"], _day(now), delivery["delivery_id"])).fetchone()
-            if not row or _guard(db, row):
+            if not row or _guard(db, row) or not _scheduled_telegram(db, row):
                 return False
             age = now - datetime.fromisoformat(row["checked_at"])
             return (timedelta(0) <= age <= _MAX_AGE

@@ -69,10 +69,55 @@ def select_host(user, host):
         ).raise_for_status()
 
 
+class UnifiedPage:
+    """Mirror the page handshake and host envelope of the Workspace client."""
+
+    def __init__(self, client):
+        self.client = client
+        self.page = uuid4().hex
+        self.ready = False
+
+    def __getattr__(self, key):
+        return getattr(self.client, key)
+
+    def get(self, path, **kwargs):
+        if path != "/api/conversations":
+            return self.client.get(path, **kwargs)
+        data = dict(action="read") if self.ready else dict(action="page", headProtocol=1)
+        response = self.post(path, json=data)
+        if response.is_success:
+            self.ready = True
+        return response
+
+    def post(self, path, *, json, **kwargs):
+        if path == "/api/conversations":
+            json = dict(json, webPage=self.page)
+        if path == "/api/chat/send-stream" and "conversation" in json:
+            hosts = self.get("/api/hosts").raise_for_status().json()
+            json = {"instanceId":hosts["default_instance_id"], "expectedRevision":hosts["revision"],
+                    **json, "conversation":dict(json["conversation"], webPage=self.page)}
+        return self.client.post(path, json=json, **kwargs)
+
+
+def connect_pages(users, bots, labels):
+    for bot in bots.values():
+        # The first verified receive registers the adapter and pairing,
+        # without admitting a private model turn or assuming consent.
+        bot.send("/threads")
+    owner = users["a"]
+    initial = view(owner)
+    assert initial["capabilities"]["unified"] == 1
+    ids = {e["hostType"]+"-"+e["channel"]:e["id"] for e in initial["endpoints"]}
+    assert set(ids) == set(labels)
+    owner.post("/api/conversations", json=dict(desktop=1, action="template",
+               endpointIds=list(ids.values()), mode="off")).raise_for_status()
+    assert set(view(owner)["defaultScope"]["endpointIds"]) == set(ids.values())
+
+
 def web_request(message, view=None):
     body = {"message": message, "idempotencyKey": "probe-" + uuid4().hex}
     if view:
-        body["conversation"] = {"id": view["activeId"], "revision": view["revision"]}
+        body["conversation"] = {"id": view["activeId"], "revision": view["revision"],"epoch":view["epoch"]}
         if "context" in view:
             body["conversation"]["context"] = view["context"]
     return body
@@ -104,12 +149,26 @@ def view(user):
 
 
 def change(user, old, action, **fields):
+    if action in {"create", "select", "clear", "close"}:
+        fields["requestKey"] = uuid4().hex
+        if action == "create":
+            expected = fields.pop("endpointIds")
+            if old.get("defaultScope"):
+                assert set(expected)==set(old["defaultScope"]["endpointIds"])
+        else:
+            fields["epoch"] = next(c["epoch"] for c in old["conversations"] if c["id"] == fields["conversationId"])
     new = user.post(
         "/api/conversations", json=dict(action=action, expectedRevision=old["revision"], **fields)
     )
     changed = new.raise_for_status().json()
-    assert changed["revision"] > old["revision"]
-    if action in {"create", "clear", "close", "preference"}:
+    if action == "preference":
+        # Preference changes do not move the global selection.
+        assert changed["revision"] == old["revision"] and changed["activeId"] == old["activeId"]
+        chosen = next(c for c in changed["conversations"] if c["id"] == fields["conversationId"])
+        assert chosen.get("skillChoice") == fields["skillChoice"]
+    else:
+        assert changed["revision"] > old["revision"]
+    if action in {"create", "select", "clear", "close", "preference"}:
         # A Telegram timestamp cannot disambiguate the order of two events
         # across different clients in a single calendar second.
         time.sleep(1.01)
@@ -218,14 +277,12 @@ def matrix(users, bots, models, labels):
                 first = turn(first, primary, label, "W" + str(i))
         assert {r["target"] for r in records if r["droppedHistoricalPairs"]} == set(labels)
     other = users["b"]
-    other_legacy = send(other, bots, models, "pi-web", "B0")
-    assert marks(other_legacy) == ["INPUT_B0"]
     isolated = view(other)
     assert not isolated["messages"] and not isolated["conversations"]
     denied = other.post(
         "/api/conversations",
         json={
-            "action": "select",
+            "action": "select", "epoch":first["epoch"], "requestKey":uuid4().hex,
             "conversationId": first["activeId"],
             "expectedRevision": isolated["revision"],
         },
@@ -261,45 +318,36 @@ def matrix(users, bots, models, labels):
     reset = []
     cleared = turn(cleared, reset, "nanobot-telegram", "C1")
     cleared = turn(cleared, reset, "pi-web", "C2")
-    # A Web selection is local to Web. Each bot remains on the second conversation
-    # until explicitly redirected, and can independently create a single-chat thread.
     resumed = change(user, cleared, "select", conversationId=first["activeId"])
     for index, (host, bot) in enumerate(bots.items()):
         end = host + "-telegram"
         calls = len(models[host].calls)
+        time.sleep(1.02 - time.time() % 1)
         listing = bot.send("/threads")
-        assert re.search(r"(?m)^当前 · 独立记录\s", listing) and title_main in listing
-        title = host + "私聊"
-        assert "已创建" in bot.send("/newchat " + title)
-        private_list = bot.send("/threads")
-        assert re.search(r"(?m)^当前 · " + re.escape(title) + r"\s", private_list)
-        assert all(name == host or name + "私聊" not in private_list for name in bots)
-        # A fresh /threads invalidates prior codes. Never derive one from an ID.
-        row = next(line for line in private_list.splitlines() if title_main in line)
+        assert "当前 · " + title_main in listing
+        title = host + "新话题"
+        assert "已新建" in bot.send("/newchat " + title)
+        new = view(user)
+        assert new["activeId"] != first["activeId"] and not new["messages"]
+        listing = bot.send("/threads")
+        assert "当前 · " + title in listing
+        row = next(line for line in listing.splitlines() if title_main in line)
         command = re.search(r"/use [A-Za-z0-9]{8}\b", row)
-        assert command
-        assert len(models[host].calls) == calls
-        turn(None, [], end, "N" + str(index))
-        check_messages(view(user), primary)
+        assert command and len(models[host].calls) == calls
+        turn(new, [], end, "N" + str(index))
         assert title_main in bot.send(command.group())
-        assert len(models[host].calls) == calls + 1
+        resumed = view(user)
+        check_messages(resumed, primary)
         resumed = turn(resumed, primary, end, "T" + str(index))
-        assert "独立" in bot.send("/private")
+        assert "统一会话" in bot.send("/private")
+        assert "暂停" in bot.send("/pause") and "恢复" in bot.send("/resume")
         assert len(models[host].calls) == calls + 2
-        previous = "L" + str(labels.index(end))
-        code = "L" + str(len(labels) + 1 + index)
-        legacy = send(user, bots, models, end, code)
-        assert set(marks(legacy)) <= {"INPUT_" + previous, "ANSWER_" + previous, "INPUT_" + code}
+        assert view(user)["revision"] == resumed["revision"]
         check_messages(view(user), primary)
-        print(host, "Telegram commands and private context passed")
-    left = change(user, resumed, "leave", conversationId=first["activeId"])
-    assert not left["messages"] and not left["activeId"]
-    for host in ["pi", "openclaw"] if six else ["pi"]:
-        end = host + "-web"
-        old = "L" + str(labels.index(end))
-        code = "L" + str(len(labels) if host == "pi" else len(labels) + len(bots) + 1)
-        legacy = send(user, bots, models, end, code, left)
-        assert set(marks(legacy)) <= {"INPUT_" + old, "ANSWER_" + old, "INPUT_" + code}
+        print(host, "Telegram follows global topic; independent mode refused")
+    left = resumed
+    assert user.post("/api/conversations",json=dict(action="leave",conversationId=first["activeId"],
+                     expectedRevision=resumed["revision"])).status_code == 409
     for host in bots:
         select_host(user, host)
         for route in ("/api/chat/history", "/api/timeline", "/api/chat/dispatches?active_only=false"):
@@ -316,7 +364,7 @@ def matrix(users, bots, models, labels):
         "adapters": dict(VERSIONS),
         "versionSource": "working-tree",
         "transport": "loopback only, synthetic model and Telegram Bot API",
-        "legacyBefore": list(labels),
+        "unifiedEndpoints": list(labels),
         "directedPairs": len(pairs),
         "turns": records,
         "otherAccountBlocked": denied.status_code,
@@ -326,9 +374,9 @@ def matrix(users, bots, models, labels):
         "resumed": True,
         "cleared": True,
         "telegramCommands": {host: ["/threads", "/newchat", "/use", "/private"] for host in bots},
-        "legacyTelegramIsolated": list(bots),
+        "privateModeRefused": list(bots),
         "legacyWebHistoryIsolated": list(bots),
-        "leftWithoutLeak": True,
+        "legacyLeaveDenied": True,
         "concurrentWebAndTelegramOrdered": True,
         "lateReplyAfterClearBlocked": True,
         "lateSseErrorSeconds": round(late_seconds, 3),
@@ -447,8 +495,8 @@ def check_closure_and_revocation(user, bots, models, ends, left, turn, title_mai
     remaining = {row["id"] for row in current["endpoints"]}
     assert ends["pi-telegram"] not in remaining
     assert {ends["nanobot-telegram"], ends["nanobot-web"]} <= remaining
-    assert not current["messages"] and current["activeId"] == group["activeId"]
-    assert not next(row for row in current["conversations"] if row["id"] == group["activeId"])["available"]
+    assert not current["messages"] and current["activeId"] is None and current["access"]=="unavailable"
+    assert all(row["id"] != group["activeId"] for row in current["conversations"])
     for host, bot in bots.items():
         if host == "pi":
             continue
@@ -456,9 +504,9 @@ def check_closure_and_revocation(user, bots, models, ends, left, turn, title_mai
         blocked = user.post("/api/chat/send-stream", json=web_request("INPUT_R3", current))
         assert blocked.status_code == 409 and not marks(blocked.text)
         notice = bot.send("INPUT_R4")
-        assert "/private" in notice and not marks(notice) and not view(user)["messages"]
+        assert "/threads" in notice and not marks(notice) and not view(user)["messages"]
         listing = bot.send("/threads")
-        assert host + "私聊" in listing and "撤销测试" not in listing
+        assert "撤销测试" not in listing
     assert calls == {host: len(model.calls) for host, model in models.items()}
     print("SSE replay, closure and member revocation passed")
 
@@ -545,17 +593,18 @@ def main():
             print("Telegram ready", sorted(bots))
             if skills:
                 skills.check_catalog(users, models)
+            connect_pages(users, bots, labels)
             if args.serve:
                 if args.writes:
                     skills.add_pending(2)
                     skills.add_pending(profile="missed_punch")
-                if args.six:
-                    # Let the native plugin advertise its own credential and bot route.
-                    bots["openclaw"].send("登记本机验收私聊")
-                    assert len(view(users["a"])["endpoints"]) == 6
                 return serve(url, bots)
-            for index, end in enumerate(labels):
-                send(users["a"], bots, models, end, "L" + str(index))
+            if args.smoke:
+                user = users["a"]
+                initial = view(user)
+                change(user, initial, "create", title="统一入口", endpointIds=initial["defaultScope"]["endpointIds"])
+                for index, end in enumerate(labels):
+                    send(user, bots, models, end, "L" + str(index), view(user))
             if args.scopes:
                 from tests.support.conversation_matrix_scopes import run
                 run(skills,users,bots,models,labels)

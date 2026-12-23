@@ -4,7 +4,7 @@ Store only public selections, revisions, authorization proofs and digests.
 Raw instructions and database rows exist only in the response to the claiming adapter.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import conversation_quality as quality, conversation_intent as intents
 from . import conversation_document_evidence as evidence, conversation_document_output
@@ -57,6 +57,9 @@ def set_preference(db, subject, cid, choice):
     db.execute("DELETE FROM conversation_preferences WHERE conversation=?", (cid,))
     if choice:
         db.execute("INSERT INTO conversation_preferences VALUES(?,?)", (cid, json.dumps(choice)))
+    from . import conversation_heads
+    if conversation_heads.enabled(db, subject):
+        return  # Unified turns retain their own accepted preference.
     # Fence pending turns, including private updates received before the Web change.
     for row in db.execute(
         "SELECT surface FROM conversation_cursors WHERE subject=? AND active=?", (subject, cid)
@@ -142,6 +145,7 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
         "UPDATE conversation_turns SET state='running',run=?,prompt=? WHERE id=?", (run, message, row["id"])
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
+    frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
     context = conversation_context.at_head(db, row)
     routing = intents.parse(message)
     if memory.skip_requested(message) or routing.limited:
@@ -152,7 +156,7 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
         run,
         message,
         json.loads(choice[0]) if choice else None,
-        preference(db, row["conversation"]),
+        json.loads(frozen[0]) if frozen else preference(db, row["conversation"]),
         routing,
     )
 
@@ -301,6 +305,9 @@ def _prepare(db, service, claim, decision):
         db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
     if not permitted(db, service, row, cache):
         raise PermissionError("Skill changed")
+    if decision and decision.get("requestedCard"):
+        from . import conversation_task_views
+        conversation_task_views.request(db, service, row, decision["requestedCard"])
     quality.record(db, claim, decision, payload, proof, reference)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
     if "media" in payload:
@@ -319,6 +326,28 @@ def resolve_claim(store, service, host, token, claim):
 
     try:
         row = claim.row
+        ctx = row.get("context", {})
+        options = ctx.get("options", {})
+        if ctx.get("selection") == "unavailable" and options.get("unmatchedReply"):
+            # A digest is a separate delivery, never evidence of a rendered
+            # business list. Only a fresh read may follow its verified receipt.
+            from . import conversation_heads
+            with store_transaction(store) as db:
+                if not _live(db, claim):
+                    return STOP
+                if conversation_heads.enabled(db, row["subject"]):
+                    from . import service_events
+                    choice = service_events.digest_selection(
+                        service, db, row, options["unmatchedReply"], claim.message)
+                    if choice and choice.get("error"):
+                        return _prepare(db, service, claim, quality.direct(choice["error"], "clarify", "task_scope"))
+                    if choice:
+                        db.execute("""UPDATE conversation_turn_contexts SET
+                            options=json_set(options,'$.digestSelection',json(?)) WHERE turn=?""",
+                            (json.dumps(choice), row["id"]))
+                        ctx["selection"] = None
+                        options["digestSelection"] = choice
+                        claim = replace(claim, message="查询我的 OA 待办", intent=None, choice=None, preference=None)
         routing = claim.intent or intents.parse(claim.message)
         if notice := routing.stop(claim):
             with store_transaction(store) as db:

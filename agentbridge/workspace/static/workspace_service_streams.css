@@ -1,0 +1,28 @@
+#service-streams { min-width: 0; }
+#service-streams summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted);
+  padding: 4px 6px;
+}
+#service-streams button {
+  display: flex; width: 100%; align-items: center; justify-content: space-between;
+  border: none; box-shadow: none; background: transparent; padding: 5px 8px 5px 18px;
+  min-height: 28px; color: var(--ink); font-weight: 500; font-size: 13px;
+}
+#service-streams button:hover { background: var(--accent-soft); }
+#service-streams button span {
+  min-width: 1.5em; text-align: center; font-size: 11px; color: var(--accent-dark);
+  background: var(--accent-soft); padding: 2px 5px; border-radius: 10px;
+}
+#inbox-panel[data-service="true"] > :is(.inbox-tools, #inbox-status, #inbox-list, #inbox-retry) { display:none; }
+.service-page { overflow-y: auto; overscroll-behavior: contain; }
+.service-page article {
+  margin: 0 18px 16px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.service-page p { margin: 10px 18px; color: var(--muted); font-size: 13px; }
+.service-page > .secondary { margin-left: 18px; }
+.service-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 18px; }
+@media (max-width: 820px) {
+  #service-streams { grid-column: 1/-1; grid-row: 2; }
+  #service-streams summary { float: left; line-height: 24px; }
+  #service-streams button { display: inline-flex; width: auto; gap: 4px; padding: 5px; }
+}

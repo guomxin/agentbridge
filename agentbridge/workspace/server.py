@@ -55,7 +55,7 @@ WORKSPACE_STREAM_PEER_CHECK_SECONDS = 0.2
 def _workspace_asset_version() -> str:
     digest = hashlib.sha256()
     for name in (
-        "index.html", "workspace.css", "workspace.js", "workspace_theme.js",
+        "index.html", "workspace.css", "workspace_service_streams.css", "workspace.js", "workspace_theme.js",
         "original.html", "original.css", "original.js",
         "vendor/marked.umd.js", "vendor/purify.min.js",
     ):
@@ -349,7 +349,10 @@ def create_workspace_http_server(
                     return
                 if route.path in {"/api/today", "/api/daily-comparison", "/api/notifications"}:
                     if route.path == "/api/notifications":
-                        result = application.notifications(account)
+                        if (set(query) - {"feed", "detail", "before"}
+                                or any(len(values) != 1 or not values[0].strip() for values in query.values())):
+                            raise ValueError("请重新打开通知。")
+                        result = application.notifications(account, **{k: _query_value(query, k) for k in query})
                     elif route.path == "/api/today":
                         result = application.today(account)
                     else:

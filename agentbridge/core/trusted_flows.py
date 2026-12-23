@@ -267,6 +267,12 @@ class TrustedFlowReader:
             raise TrustedFlowDenied("next batch item binding differs")
         path = f"/flow/input/{interaction['resource_id']}"
         if context.endpoint_id is not None:
+            from .conversation_task_scope import presentation_allowed
+            with self.service.tasks._connect() as db:
+                if not presentation_allowed(db, subject, context.endpoint_id, "business_input", interaction["resource_id"]):
+                    # A requested view covered this item only. Retain the
+                    # verified result, never derive the next item's authority.
+                    return {**view, "message": view["message"] + " 请发送「继续办理」核对下一项。"}
             presentation = self.service.field_submissions.create_presentation(interaction["resource_id"],
                 user_subject=subject, endpoint_id=context.endpoint_id)
             path += f"/present/{presentation['presentation_id']}"

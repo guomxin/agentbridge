@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentbridge.core import conversation_context as context
+from agentbridge.core import conversation_heads as heads
 from agentbridge.core import conversation_turns as turns
 from agentbridge.core import conversations as conv
 from agentbridge.core.store_transactions import store_transaction
@@ -56,6 +57,9 @@ def chats(lab, shared_oa):
         route = routes[chats[alias]]
         key = "tg:" + route["key"][9:] + f":{n}"
         data = dict(endpointKey=route["key"], routeRef=alias, requestKey=key, runId=f"test-{n}")
+        with service.tasks._connect() as db:
+            if heads.enabled(db, OWNER) or heads.pending(db, OWNER):
+                data["headProtocol"] = 1
 
         def call(action, **extra):
             return turns.host_call(service.workspace, OWNER, route["credential"], lab.host,

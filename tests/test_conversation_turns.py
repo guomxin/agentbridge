@@ -79,7 +79,7 @@ class Chat:
             )
 
     def command(self, n, text):
-        return self.call("receive", n, kind="command", command=text)["reason"]
+        return self.call("receive", n, kind="command", command=text, headProtocol=1)["reason"]
 
 
 @pytest.fixture
@@ -192,15 +192,15 @@ def test_tg_choices_expire_and_are_bound_to_the_specific_chat(chat):
         return re.search("/use [0-9a-f]{8}", listing)[0]
 
     key = choice(1)
-    assert "不可用" in chat.call("receive", 2, kind="command", command=key, host="nanobot")["reason"]
+    assert "重新" in chat.call("receive", 2, kind="command", command=key, host="nanobot", headProtocol=1)["reason"]
     with store_transaction(chat.store) as db:
         db.execute("UPDATE conversation_choices SET expires=0")
     assert "不可用" in chat.command(3, key)
     key = choice(4)
     assert "已切换" in chat.command(5, key)
     assert "不可用" in chat.command(6, key)
-    assert "独立" in chat.command(7, "/private")
-    assert chat.call("receive", 8)["mode"] == "legacy"
+    assert "统一" in chat.command(7, "/private")
+    assert chat.call("receive", 8, headProtocol=1)["mode"] == "shared"
     assert chat.call("receive", 9, receivedAt=int(time.time()) - 10)["mode"] == "stop"
 
 
@@ -213,7 +213,7 @@ def test_late_platform_update_after_close_never_falls_back_to_legacy(chat):
                 turns.web_selection(db, "owner", selection)
     for n, stamp in enumerate((floor - 1, floor), 1):
         assert chat.call("receive", n, receivedAt=stamp)["mode"] == "stop"
-    assert chat.call("receive", 3, receivedAt=floor + 1)["mode"] == "legacy"
+    assert chat.call("receive", 3, receivedAt=floor + 1)["mode"] == "stop"
 
 
 def test_snapshot_is_recent_complete_pairs_only(chat):

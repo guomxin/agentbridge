@@ -35,6 +35,8 @@ _PAYLOAD_BUDGET = 3500
 class DigestReport:
     text: str
     watch_coverage_complete: bool
+    selections: tuple[str, ...] = ()
+    includes_watch: bool = False
 
 
 class _Unavailable(RuntimeError):
@@ -140,8 +142,30 @@ def _pending_section(result, reason):
         total = result.get("total")
         listed_total = f"，OA 显示共 {total} 项" if type(total) is int and total >= len(items) else ""
         header = f"本人 OA 待办｜已读到 {len(items)} 项{listed_total}{suffix}，覆盖不完整"
-    lines = ["• " + (_text(item.get("title"), 110) or "未显示标题") for item in items if isinstance(item, dict)]
+    lines = [f"第 {n} 项　" + (_text(item.get("title"), 110) or "未显示标题")
+             for n, item in enumerate(items, 1) if isinstance(item, dict)]
     return _section(header, lines, 1350)
+
+
+def _selections(result, section):
+    """Only a complete, unredacted ordered list can serve as a reference."""
+    from .service_events import row_fingerprint
+    rows = result.get("items")
+    coverage = result.get("coverage") or {}
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 100
+            or coverage.get("status") != "complete" or coverage.get("hasMore")
+            or result.get("total", len(rows)) != len(rows) or "未在此列出" in section):
+        return ()
+    keys = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return ()
+        key, title = row.get("affair_id"), row.get("title")
+        if (not isinstance(key, str) or not key.strip() or key in keys
+                or not isinstance(title, str) or not title.strip() or title != _text(title, 110)):
+            return ()
+        keys.add(key)
+    return tuple(row_fingerprint(row) for row in rows)
 
 
 def _watch_line(watch, events, now):
@@ -318,10 +342,12 @@ def collect_oa_daily_digest(service, *, user_subject, now: datetime, since: date
     if watch_reason:
         watch_text = f"关注事项｜{watch_reason}。"
         watch_coverage = False
-    text = "\n\n".join((header, _pending_section(result, reason), watch_text))
+    section = _pending_section(result, reason)
+    text = "\n\n".join((header, section, watch_text))
     if _units(text) > _PAYLOAD_BUDGET:
         raise ValueError("digest exceeded its delivery budget")
-    return DigestReport(text, watch_coverage)
+    return DigestReport(text, watch_coverage, () if reason or trial else _selections(result, section),
+                        includes_watch=watch_reason is None and since < now)
 
 
 def build_oa_daily_digest(service, *, user_subject, now: datetime, since: datetime, trial: bool) -> str:

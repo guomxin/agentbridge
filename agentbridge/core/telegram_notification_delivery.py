@@ -198,10 +198,15 @@ def _current(service,db,row):
         from . import conversation_notifications
         if not conversation_notifications.allowed(db, service, row):
             return False
+    # A shared view changes the delivery endpoint only. The event's origin
+    # must still match the immutable business task, never the new recipient.
+    binding = ("""EXISTS (SELECT 1 FROM conversation_business_tasks b WHERE b.task_id=t.task_id
+          AND b.subject=t.user_subject AND b.endpoint=t.origin_endpoint_id AND b.host=t.agent_host)"""
+          if shared else "t.origin_endpoint_id=? AND t.agent_host=?")
+    parameters = () if shared else (row["source"], row["host"])
     event = db.execute("""SELECT e.*,t.created_at AS task_created_at FROM task_events e JOIN agent_tasks t USING(task_id)
         WHERE e.event_id=? AND e.task_id=? AND e.user_subject=? AND t.user_subject=e.user_subject
-          AND t.origin_endpoint_id IN (?,?) AND t.agent_host=?""",
-        (row["event_id"],row["task_id"],subject,row["source"],row["endpoint_id"] if shared else row["source"],row["host"])).fetchone()
+          AND """ + binding, (row["event_id"],row["task_id"],subject,*parameters)).fetchone()
     if not event:
         return False
     envelope = {"eventId": event["event_id"], "taskId": event["task_id"],

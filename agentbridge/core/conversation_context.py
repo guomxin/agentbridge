@@ -90,6 +90,12 @@ def completed(db, row, answer):
     if tid:
         db.execute("UPDATE conversation_turn_contexts SET resolved_task=COALESCE(resolved_task,?) WHERE turn=?",
                    (tid, row["id"]))
+        from . import conversation_heads
+        if conversation_heads.enabled(db, row["subject"]):
+            step = _editable_step(db, row["subject"], tid)
+            if step:
+                db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.originalStep',?)
+                    WHERE turn=?""", (step, row["id"]))
     version = _version(db, current, tid)
     db.execute(
         "UPDATE conversation_turn_contexts SET completed=?,version=? WHERE turn=?",
@@ -172,7 +178,44 @@ def source(db, row, ticket, *, require_current=True):
     return r
 
 
-def task_for_selection(db, row, *, accept_handoff=False):
+def _editable_step(db, subject, tid):
+    step = db.execute("""SELECT i.interaction_id,i.operation_id FROM agent_tasks t
+        JOIN interactions i ON t.current_interaction_id=i.interaction_id AND t.user_subject=i.user_subject
+        JOIN field_submissions f ON i.resource_id=f.submission_id AND f.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=? AND t.status='waiting_user'
+        AND i.interaction_type='business_input' AND f.state='pending'
+        AND julianday(f.expires_at)>julianday('now')""", (tid, subject)).fetchone()
+    return conv.digest(subject, tid, *step) if step else None
+
+
+def _reopen(db, row, ticket):
+    """A saved revision may be *viewed* on another device. A completed
+    interaction, changed batch item or stale selection is never substituted."""
+    prior = source(db, row, ticket, require_current=False)
+    if not prior or not prior["task_id"]:
+        return
+    step = _editable_step(db, row["subject"], prior["task_id"])
+    proof = db.execute("""SELECT json_extract(options,'$.originalStep') FROM conversation_turn_contexts
+         WHERE turn=? AND resolved_task=? AND version=?""",
+         (prior["id"], prior["task_id"], row["context"]["seen"][ticket])).fetchone()
+    if not step or not proof or not proof[0]:
+        return
+    if step == proof[0]:
+        return prior
+    # An explicit new continuation can request the current, undecided
+    # step of the same batch. Never retarget a quote, old button or menu.
+    if (not row["context"]["selection"] and not row["context"]["options"].get("priorPick")
+            and db.execute("""SELECT 1 FROM task_batches b JOIN task_batch_items i ON i.batch_id=b.batch_id
+                JOIN agent_tasks t ON t.task_id=b.parent_task_id AND t.user_subject=b.user_subject
+                WHERE b.parent_task_id=? AND b.user_subject=? AND b.current_ordinal>1
+                AND i.ordinal=b.current_ordinal AND i.state='waiting_user'
+                AND t.current_interaction_id=i.interaction_id
+                AND b.succeeded_count=b.current_ordinal-1""",
+                (prior["task_id"], row["subject"])).fetchone()):
+        return prior
+
+
+def task_for_selection(db, row, *, accept_handoff=False, reopening=False):
     from .conversation_followups import Clarify
 
     ctx = row.get("context")
@@ -185,6 +228,8 @@ def task_for_selection(db, row, *, accept_handoff=False):
     if not number:
         return None
     selected = source(db, row, number)
+    if not selected and reopening and ctx["selection"] == "reply":
+        selected = _reopen(db, row, number)
     if not selected or not selected["task_id"] or options.get("stalePick"):
         raise Clarify("所选消息没有可用的原任务，或原卡已变化。请重新选择。", outcome="reselect", reason="task_changed")
     return selected["task_id"]
@@ -203,7 +248,8 @@ def selected_task(db, row, task, action, *, record=True):
         if r and r["task_id"] == task["task_id"]:
             options = ctx.get("options", {})
             stale = options.get("stalePick") and n == options.get("priorPick")
-            if action not in ("查看", "材料") and (stale or not source(db, row, n)):
+            if action not in ("查看", "材料") and (stale or (not source(db, row, n) and
+                    not (action in ("继续", "续办") and _reopen(db, row, n)))):
                 raise Clarify("原卡版本已变化，未覆盖修改。请先查看并重新选择原任务。", outcome="reselect", reason="card_changed")
             if record:
                 db.execute(

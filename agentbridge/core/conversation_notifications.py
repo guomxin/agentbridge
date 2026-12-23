@@ -4,6 +4,8 @@ import json
 
 from . import conversation_mirrors as mirrors
 from . import conversations as conv
+from . import conversation_heads as heads
+from . import conversation_task_views as views
 from . import telegram_notification_delivery as delivery
 from .conversation_controls import enabled
 from .endpoint_instances import endpoint_instances, instance_key
@@ -51,6 +53,7 @@ def _destination(db, tid):
         from .conversation_inbox import bound
         pointer = conv.cursor(db, subject, eid)
         if origin["channel"] != "telegram" or (
+            not heads.enabled(db, subject) and
             pointer["active"] != origin["conversation"] and not bound(db, origin, pointer)
         ):
             return
@@ -82,8 +85,19 @@ def _destination(db, tid):
     return origin, consumer
 
 
-def live_chat(db, subject, tid, endpoint, *, web=None):
-    destination = _destination(db, tid)
+def _target(db, tid, endpoint, *, interaction=None, terminal=False):
+    if not enabled("presentation-use") or not enabled("task-actions"):
+        return
+    original = _destination(db, tid)
+    if original and original[1]["endpoint_id"] == endpoint:
+        return original
+    return next(views.destinations(db, tid, endpoint=endpoint, interaction=interaction, terminal=terminal), None)
+
+
+def live_chat(db, subject, tid, endpoint, *, web=None, interaction=None, decision=False):
+    if decision and interaction and heads.enabled(db, subject):
+        interaction = views.decision_source(db, subject, tid, endpoint, interaction)
+    destination = _target(db, tid, endpoint, interaction=interaction)
     if not destination:
         return False
     origin, consumer = destination
@@ -103,7 +117,13 @@ def live_chat(db, subject, tid, endpoint, *, web=None):
 def allowed(db, service, row):
     from . import conversation_decisions as decisions
 
-    pair = _destination(db, row["task_id"])
+    if row["kind"] == "public_status" and (
+        heads.paused(db, row["subject"], row["endpoint_id"])
+        or mirrors.owns_terminal(db, row["subject"], row["task_id"], row["endpoint_id"])
+    ):
+        return False
+    pair = _target(db, row["task_id"], row["endpoint_id"], interaction=row["interaction_id"],
+                   terminal=row["kind"] == "public_status")
     if not pair:
         return False
     origin, consumer = pair
@@ -153,24 +173,36 @@ def answered(db, turn):
 
 
 def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
-    if kind != WAITING and kind not in TERMINAL:
+    if ((kind != WAITING and kind not in TERMINAL) or
+            not enabled("presentation-use") or not enabled("task-actions")):
         return
-    pair = _destination(db, tid)
-    if not pair:
-        return
-    origin, consumer = pair
-    if (turn and origin["id"] != turn) or (kind != WAITING and origin["channel"] == "web"):
-        return  # The web mirror already tracks terminal changes.
     if kind in ("task.operation.succeeded", "task.operation.failed"):
         # Preparation and individual batch operations are not final outcomes.
         task = db.execute("""SELECT b.kind,a.status FROM conversation_business_tasks b
             JOIN agent_tasks a USING(task_id) WHERE b.task_id=?""", (tid,)).fetchone()
-        if not task or task["kind"] != "single" or task["status"] != kind.rsplit(".", 1)[-1]:
+        if not task or task["kind"] not in ("single","controlled") or task["status"] != kind.rsplit(".", 1)[-1]:
             return
+    destinations = list(views.destinations(db, tid, interaction=(payload or {}).get("interactionId"),
+                                           terminal=kind in TERMINAL))
+    if pair := _destination(db, tid):
+        destinations.append(pair)
+    for origin, consumer in destinations:
+        if (turn and origin["id"] != turn) or (kind != WAITING and origin["channel"] == "web"):
+            continue  # The web mirror already tracks terminal changes.
+        _send(db, tid, event_id, kind, payload, created_at, origin, consumer)
+
+
+def _send(db, tid, event_id, kind, payload, created_at, origin, consumer):
+    if kind in TERMINAL and (
+        heads.paused(db, origin["subject"], consumer["endpoint_id"])
+        or mirrors.owns_terminal(db, origin["subject"], tid, consumer["endpoint_id"])
+    ):
+        return
     if kind in TERMINAL and db.execute("""SELECT 1 FROM telegram_notification_deliveries d
         JOIN task_events e USING(event_id) WHERE d.task_id=? AND d.kind='public_status'
+        AND d.endpoint_id=?
         AND e.event_type IN ('task.completed','task.failed','task.operation.succeeded','task.operation.failed')
-        AND d.state NOT IN ('revoked','failed')""", (tid,)).fetchone():
+        AND d.state NOT IN ('revoked','failed')""", (tid, consumer["endpoint_id"])).fetchone():
         return
     subject, eid = origin["subject"], consumer["endpoint_id"]
     event = dict(taskId=tid, eventId=event_id, eventType=kind, payload=payload)

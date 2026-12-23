@@ -135,11 +135,12 @@ def _original_numbers(db, row, tid):
 
 def _item(db, service, row, ticket):
     from . import conversation_pending as pending
+    from . import conversation_heads
     from .conversation_tasks import _STATUS
 
     task, version = _source(db, service, row, ticket)
     kind = task["kind"]
-    label = _TYPES[kind]
+    label = task["title"] if kind == "controlled" else _TYPES[kind]
     if kind == "query":
         original = db.execute(
             """SELECT p.*,t.answer,d.reply_hash FROM conversation_pending p
@@ -147,10 +148,16 @@ def _item(db, service, row, ticket):
                WHERE p.task=? AND t.ticket=?""",
             (task["taskId"], ticket),
         ).fetchone()
-        if not original or not pending._visible(original, pending._rows(db, original, fresh=True)):
+        current = conversation_heads.enabled(db, row["subject"])
+        items = pending._rows(db, original, fresh=not current) if original else None
+        if not items or not pending._visible(original, items):
             raise ValueError(_RETRY)
         version = conv.digest(version, original["operation"], original["source_hash"])
-        label += " · " + str(len(pending._rows(db, original, fresh=True))) + " 项"
+        label += " · " + str(len(items)) + " 项"
+        if current:
+            from .conversation_oa_selection import WORKFLOW_NAMES
+            names = [WORKFLOW_NAMES.get(pending.pending_workflow(item), "未支持") for item in items[:2]]
+            label += " · " + "、".join(names)
     else:
         if task["status"] not in ACTIVE_TASK_STATUSES | {"outcome_unknown"} and not task.get("canRestore"):
             raise ValueError(_RETRY)
@@ -164,7 +171,9 @@ def _item(db, service, row, ticket):
             label += " · " + progress.split(" · ", 1)[0]
         label += " · " + _STATUS[task["status"]]
     from datetime import datetime, timezone, timedelta
-    created = db.execute("SELECT created FROM conversation_turns WHERE ticket=?", (ticket,)).fetchone()[0]
+    created, host = db.execute("SELECT created,host FROM conversation_turns WHERE ticket=?", (ticket,)).fetchone()
+    if conversation_heads.enabled(db, row["subject"]):
+        label += " · " + {"nanobot": "NanoBot", "pi": "Pi", "openclaw": "OpenClaw"}.get(host, "工作台")
     stamp = datetime.fromtimestamp(created, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
     return task["taskId"], version, f"{label} · {stamp}"
 
@@ -187,7 +196,7 @@ def _tickets(db, row, family):
              AND (b.kind!='query' OR (p.turn=t.id AND t.ticket IN (SELECT value FROM json_each(?))))
            GROUP BY l.task_id ORDER BY ticket DESC LIMIT 30""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], row["created"],
-         json.dumps(kinds.get(family, kinds["oa"] + kinds["log"])), json.dumps(list(seen))),
+         json.dumps(kinds.get(family, kinds["oa"] + kinds["log"] + ["controlled"])), json.dumps(list(seen))),
     )
 
 

@@ -32,10 +32,12 @@ def presentation_allowed(db, subject, endpoint, kind, resource):
         return True
     # Workspace details keep the owner's original web presentation even after a
     # conversation is cleared. Only the additional private-chat route is conditional.
-    if db.execute("""SELECT 1 FROM client_endpoints WHERE endpoint_id=? AND user_subject=?
+    from . import conversation_heads
+    if not conversation_heads.enabled(db, subject) and db.execute("""SELECT 1 FROM client_endpoints WHERE endpoint_id=? AND user_subject=?
         AND client_type IN ('web','webchat') AND state='active'""", (endpoint, subject)).fetchone():
         return True
-    task = db.execute("""SELECT b.task_id,b.conversation,c.epoch FROM interactions i
+    task = db.execute("""SELECT b.task_id,b.conversation,c.epoch,i.interaction_id,i.system_id,
+        b.kind,b.content_hash,b.endpoint FROM interactions i
         JOIN task_interactions l ON l.interaction_id=i.interaction_id AND i.user_subject=l.user_subject
         JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=i.user_subject
         LEFT JOIN conversations c ON c.id=b.conversation AND c.epoch=b.epoch AND c.subject=b.subject
@@ -51,7 +53,24 @@ def presentation_allowed(db, subject, endpoint, kind, resource):
     if (not task["epoch"] or not enabled("presentation-use") or not enabled("task-actions")
             or endpoint not in conv.members(db, cid) or not conv.available(db, cid, routes)):
         return False
+    if conversation_heads.enabled(db, subject):
+        if task["endpoint"] not in conv.members(db, cid) or not db.execute(
+                "SELECT 1 FROM conversation_directory WHERE conversation=? AND archived=0", (cid,)).fetchone():
+            return False
+        if task["kind"] == "controlled":
+            from .conversation_task_import import _identity
+            try:
+                if _identity(db, subject, task["task_id"], task["system_id"]) != task["content_hash"]:
+                    return False
+            except PermissionError:
+                return False
     if routes[endpoint]["channel"] == "telegram":
         from .conversation_notifications import live_chat
-        return live_chat(db, subject, task["task_id"], endpoint)
+        iid = task["interaction_id"]
+        if kind == "execution_authorization" and conversation_heads.enabled(db, subject):
+            # A combined decision receipt is read-only for every endpoint
+            # which had a view of the exact input interaction.
+            from .conversation_task_views import decision_source
+            iid = decision_source(db, subject, task["task_id"], None, iid)
+        return live_chat(db, subject, task["task_id"], endpoint, interaction=iid)
     return routes[endpoint]["channel"] == "web"

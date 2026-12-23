@@ -370,7 +370,7 @@ def choose(db, service, row, action, *, family=None, code=None, day=None, named_
         query += " AND b.code=?"
         params.append(code.upper())
     else:
-        query += " AND b.kind IN ('single','batch','fill','preview')"
+        query += " AND b.kind IN ('single','batch','fill','preview','controlled')"
     if family:
         query += (
             " AND b.kind IN ('fill','preview')" if family == "log" else " AND b.kind IN ('single','batch')"
@@ -385,7 +385,8 @@ def choose(db, service, row, action, *, family=None, code=None, day=None, named_
 
     ctx = row.get("context")
     if ctx:
-        target = conversation_context.task_for_selection(db, row, accept_handoff=not (code or day))
+        target = conversation_context.task_for_selection(db, row, accept_handoff=not (code or day),
+                                                        reopening=action in ("继续", "续办"))
         if target:
             query += " AND b.task_id=?"
             params.append(target)

@@ -160,9 +160,16 @@ def test_uncertain_claim_and_manual_continue_never_replay(lab, shared_oa):
         assert view(lab)["messages"][-1]["task"]["status"] == "outcome_unknown"
 
 
-def test_worklog_authorization_progresses_without_chat(shared, monkeypatch):
+@pytest.mark.parametrize("unified", [False, True])
+def test_worklog_authorization_progresses_without_chat(shared, monkeypatch, unified):
     service = shared.service
+    if unified:
+        from agentbridge.core import conversation_heads
+        with service.tasks._connect() as db:
+            conversation_heads.activate(db, logs.OWNER, conversations.endpoints(db, logs.OWNER))
     task = shared.ask(FILL)["task"]
+    if unified:
+        assert shared.ask(FILL)["task"]["taskId"] == task["taskId"]
     assert task["card"]["action"] == "open"
     monkeypatch.setattr(
         shared.write, "probe_session", lambda worker: {"observed_principal_ref": "Alice"}, raising=False

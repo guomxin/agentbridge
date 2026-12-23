@@ -1247,6 +1247,12 @@ class WorkspaceApplication:
         return self.task_detail(account, task_id)
 
     def continue_task(self, account: dict, task_id: str) -> dict:
+        from agentbridge.core import conversation_heads, conversations
+        subject = account["user_subject"]
+        with self.store._connect() as db:
+            if (conversation_heads.enabled(db, subject) or conversation_heads.pending(db, subject)
+                    or account.get("session_id") and conversations.endpoints(db, subject)):
+                conversations.changed()
         binding = self.require_task_origin(account, task_id)
         task = self.service.tasks.get_task(task_id, user_subject=account["user_subject"])
         if task.get("status") == "outcome_unknown":
@@ -1626,6 +1632,7 @@ class WorkspaceApplication:
             raise ValueError("chat message is empty or too long")
         effective_key = _safe_text(idempotency_key, 128) or str(uuid4())
         dispatch, _reused = self.store.accept_chat_request(
+            service=self.service,
             account_id=account["account_id"],
             user_subject=account["user_subject"],
             message=message,

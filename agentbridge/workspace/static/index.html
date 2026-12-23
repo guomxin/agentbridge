@@ -8,6 +8,7 @@
     <meta name="agentbridge-workspace-version" content="__WORKSPACE_ASSET_VERSION__">
     <title>Agent Workspace</title>
     <link rel="stylesheet" href="/assets/workspace.css?v=__WORKSPACE_ASSET_VERSION__">
+    <link rel="stylesheet" href="/assets/workspace_service_streams.css?v=__WORKSPACE_ASSET_VERSION__">
     <script src="/assets/vendor/marked.umd.js?v=__WORKSPACE_ASSET_VERSION__" defer></script>
     <script src="/assets/vendor/purify.min.js?v=__WORKSPACE_ASSET_VERSION__" defer></script>
     <script type="module" src="/assets/workspace.js?v=__WORKSPACE_ASSET_VERSION__"></script>
@@ -105,33 +106,42 @@
         <section id="thread-directory" hidden aria-label="会话目录">
           <div class="thread-start">
             <button id="thread-new" type="button">＋ 新对话</button>
-            <button type="button" id="thread-settings" aria-label="新对话默认设置" title="新对话默认设置" aria-haspopup="dialog" aria-controls="thread-defaults">
+            <button type="button" id="thread-settings" aria-label="已连接入口与消息推送" title="已连接入口与消息推送" aria-haspopup="dialog" aria-controls="thread-defaults">
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 2-.6 2.5-2 .95-2.4-.7L2 9l1.9 1.8v2.4L2 15l2.5 4.25 2.4-.7 2 .95.6 2.5h5l.6-2.5 2-.95 2.4.7L22 15l-1.9-1.8v-2.4L22 9l-2.5-4.25-2.4.7-2-.95-.6-2.5Z"/><circle cx="12" cy="12" r="3.5"/></svg>
             </button>
           </div>
+          <div id="service-streams" aria-label="通知分类"></div>
           <input id="thread-query" type="search" maxlength="100" placeholder="搜索会话和原文" aria-label="搜索会话和原文">
           <div class="thread-tools"><strong id="thread-label">最近会话</strong><button id="thread-archive" type="button">已归档</button></div>
           <button type="button" id="thread-batch" hidden></button>
           <div id="thread-list"></div>
+          <button id="thread-legacy" type="button" aria-haspopup="dialog" aria-controls="legacy-messages" hidden>查看以前的消息</button>
           <div id="thread-pages" hidden><button id="thread-prev" type="button">上一页</button><button id="thread-next" type="button">下一页</button></div>
         </section>
       </aside>
+      <dialog id="legacy-messages" class="thread-dialog" aria-labelledby="legacy-title">
+        <header><h2 id="legacy-title">以前的消息</h2>
+          <form method="dialog"><button type="submit" class="icon-command" aria-label="关闭以前的消息">×</button></form>
+        </header>
+        <p>仅显示当前网页宿主最近 200 条历史消息。这里不能发送、接续或审批，原事项请在任务记录中核对。</p>
+        <div id="legacy-content" role="log"></div>
+      </dialog>
       <dialog id="thread-defaults" class="thread-dialog" aria-labelledby="thread-defaults-title">
         <form id="thread-scope">
-          <header><h2 id="thread-defaults-title">新对话默认设置</h2>
+          <header><h2 id="thread-defaults-title">已连接入口与消息推送</h2>
             <button type="button" class="icon-command" id="thread-dismiss" aria-label="关闭新对话设置">×</button>
           </header>
           <p id="thread-scope-info"></p>
           <fieldset id="thread-participants"><legend>参与的网页宿主</legend><div id="thread-web"></div></fieldset>
           <fieldset id="thread-telegram" hidden><legend>已配对的 Telegram 私聊</legend>
             <div id="thread-private"></div>
-            <label id="thread-policy">新对话默认同步
+            <label id="thread-policy">新对话向 Telegram 推送
               <select id="template-mode"><option value="off">关闭</option><option value="results">仅回复</option><option value="all">提问和回复</option></select>
             </label>
             <p id="thread-policy-help"></p>
           </fieldset>
           <p id="thread-scope-error" role="status"></p>
-          <footer><button type="button" class="secondary" id="thread-reset">仅当前网页</button>
+          <footer><button type="button" class="secondary" id="thread-reset">取消私聊接入</button>
             <button type="submit" class="primary" id="template-save">保存默认设置</button></footer>
         </form>
       </dialog>
@@ -149,12 +159,10 @@
           <button type="button" class="secondary" id="thread-pin">置顶</button>
           <button type="button" class="secondary" id="thread-move">归档</button>
         </div>
-        <section><h3>共享成员</h3><ul id="thread-members"></ul>
-          <p>成员在创建时确定。更换范围会另开空白对话，原记录仍保留在这里。</p>
-          <button class="secondary" type="button" id="thread-fork">按其他范围新建</button>
+        <section><h3>有权查看的入口</h3><ul id="thread-members"></ul>
+          <p>连接新入口仅对之后创建的话题生效。</p>
         </section>
         <section class="thread-actions">
-          <button class="secondary" type="button" id="thread-leave">网页退出共享</button>
           <button class="secondary" type="button" id="thread-clear">清空记录</button>
           <button class="secondary" type="button" id="thread-close">永久关闭</button>
         </section>
@@ -240,8 +248,8 @@
               </form>
             </div>
             <div class="thread-header-tools">
-              <select hidden id="thread-sync-state" aria-label="当前会话的 TG 同步" title="仅更改当前宿主，不补发历史">
-                <option value="off">TG 同步关闭</option><option value="results">TG 仅回复</option><option value="all">TG 提问和回复</option>
+              <select hidden id="thread-sync-state" aria-label="当前会话的 TG 推送" title="仅更改当前宿主，不补发历史">
+                <option value="off">TG 推送关闭</option><option value="results">TG 仅回复</option><option value="all">TG 提问和回复</option>
               </select>
               <span id="thread-pause" hidden></span>
               <button type="button" class="secondary" id="conversation-open" aria-haspopup="dialog" aria-controls="conversation-panel" hidden>共享会话</button>

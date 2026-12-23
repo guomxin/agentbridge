@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 from .chat_mirror import public_mirror_text
-from . import conversation_adapter_revisions
+from . import conversation_adapter_revisions, conversation_heads as heads
 from .endpoint_instances import LEGACY_OPENCLAW, endpoint_instances
 from .workspace_query_delivery import registered
 
@@ -63,6 +63,7 @@ def initialize(db):
     conversation_directory.initialize(db)
     from . import conversation_mirrors
     conversation_mirrors.initialize(db)
+    heads.initialize(db)
 
 
 def digest(*fields):
@@ -242,6 +243,8 @@ def _generations(row, subject, end, proof, previous):
 def cursor(db, subject, surface="web"):
     from .conversation_pages import surface as resolve
     surface = resolve(surface)
+    if heads.enabled(db, subject):
+        return heads.cursor(db, subject, surface)
     row = db.execute(
         "SELECT * FROM conversation_cursors WHERE subject=? AND surface=?", (subject, surface)
     ).fetchone()
@@ -256,6 +259,11 @@ def telegram_active(store, subject, eid):
 def point(db, subject, surface, target, source_message=None, *, preserve=""):
     from .conversation_pages import surface as resolve
     surface = resolve(surface)
+    if heads.enabled(db, subject):
+        # Only authenticated selection operations can advance the account head.
+        if heads.cursor(db, subject, surface)["active"] != target:
+            changed()
+        return
     db.execute(
         """INSERT INTO conversation_cursors VALUES(?,?,?,1,?,?)
         ON CONFLICT(subject,surface) DO UPDATE SET active=excluded.active,
@@ -377,12 +385,17 @@ def view(db, subject, routes, *, service=None, before=None):
 
     cache = {"audience":"web"}
     catalog = None
-    status = cursor(db, subject)
+    unified = heads.enabled(db, subject) or (not routes and heads.waiting(db, subject))
+    status = heads.selection(db, subject, routes) if unified else cursor(db, subject)
+    if unified:
+        status["active"] = status["activeId"]
     context = earlier = None
     items, messages = [], []
     for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
         cid = row["id"]
         valid = available(db, cid, routes)
+        if unified and (not valid or not any(routes[e]["channel"] == "web" for e in members(db, cid))):
+            continue
         choice = decisions.preference(db, cid) if valid else None
         labels = {}
         if service and choice and choice.get("skill_id"):
@@ -478,8 +491,11 @@ def view(db, subject, routes, *, service=None, before=None):
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
+    approved = set(heads.approved(db, subject, routes)) if unified else set()
     return dict(
-        capabilities=capabilities(),
+        capabilities={**capabilities(), **({"unified":1} if routes or unified else {})},
+        **({"access":status["access"], "epoch":status["epoch"]} if unified else {}),
+        **({"activity":status["activity"]} if unified and "activity" in status else {}),
         defaultScope=template(db,subject,routes),
         activeDirectory=active_entry(db, subject, status["active"], routes, items),
         **({"pendingTurns":active_turns(db,subject,status["active"])} if surface()!="web"
@@ -494,13 +510,27 @@ def view(db, subject, routes, *, service=None, before=None):
         messages=messages,
         endpoints=[
             dict(
-                activeId=(pointer := cursor(db, subject, e["id"] if e["channel"] == "telegram" else "web"))["active"],
-                **({"paused": True} if e["channel"] == "telegram" and pointer["revision"] and not pointer["active"] else {}),
+                **(_participant(db, subject, e, status, approved) if unified else _old_participant(db, subject, e)),
                 **{k: e[k] for k in ("id", "instanceId", "hostType", "channel", "label")},
             )
             for e in routes.values()
         ],
     )
+
+
+def _participant(db, subject, route, status, approved):
+    eid = route["id"]
+    cid = status["active"]
+    member = bool(cid and eid in members(db, cid))
+    return dict(activeId=cid if member else None, approved=eid in approved,
+                paused=route["channel"] == "telegram" and heads.paused(db, subject, eid))
+
+
+def _old_participant(db, subject, route):
+    private = route["channel"] == "telegram"
+    pointer = cursor(db, subject, route["id"] if private else "web")
+    return dict(activeId=pointer["active"], **({"paused": True}
+        if private and pointer["revision"] and not pointer["active"] else {}))
 
 
 def create(db, subject, title, routes, ids, source_message=None, *, activate_private=True):
@@ -542,14 +572,39 @@ def workspace(store, account, body=None, *, service=None):
         if not page:
             changed()
         action=body.get("action")
+        protocol=body.pop("headProtocol", None)
+        if protocol is not None and (type(protocol) is not int or protocol != 1):
+            changed()
         if action in ("page","read") and set(body)-{"action","resume"}:
             changed()
         with store._connect() as db:
+            subject = account["user_subject"]
+            # A foreground poll must not take the writer lock or rebuild the
+            # full history. First-time conversion still takes the normal path.
+            if action == "selection" and not heads.pending(db, subject):
+                if type(body.get("desktop")) is not int or body["desktop"] != 1:
+                    changed()
+                db.execute("BEGIN")
+                with conversation_pages.activate(db, subject, account.get("session_id"), page, touch=False):
+                    return heads.selection(db, subject, endpoints(db, subject))
             db.execute("BEGIN IMMEDIATE")
+            if action == "page":
+                routes = endpoints(db, subject)
+                if protocol == 1:
+                    heads.activate(db, subject, routes)
+                elif routes or heads.enabled(db, subject) or heads.waiting(db, subject):
+                    changed()
             with conversation_pages.activate(db,account["user_subject"],account.get("session_id"),page,
-                    register=action=="page",resume=body.get("resume")):
+                    register=action=="page"):
                 db.commit()
                 return _workspace(store,account,None if action in ("read","page") else body,service=service)
+    if body is not None and account.get("session_id"):
+        # The initial authenticated GET is the capability handshake. Once any
+        # controlled route is available, writes require a verified browser page.
+        subject = account["user_subject"]
+        with store._connect() as db:
+            if heads.enabled(db, subject) or heads.waiting(db, subject) or endpoints(db, subject):
+                changed()
     return _workspace(store,account,body,service=service)
 
 
@@ -562,15 +617,56 @@ def _workspace(store,account,body,*,service=None):
     subject = account["user_subject"]
     hosts = store.hosts
     with store._connect() as db:
-        db.execute("BEGIN IMMEDIATE" if body is not None else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if body is not None or heads.pending(db, subject) else "BEGIN")
         if not db.execute(
             "SELECT 1 FROM workspace_accounts WHERE account_id=? AND user_subject=? AND state='active'",
             (account["account_id"], subject),
         ).fetchone():
             changed()
         routes = endpoints(db, subject)
+        if heads.pending(db, subject) and routes:
+            heads.activate(db, subject, routes)
+        unified = heads.enabled(db, subject)
+        if body is not None and account.get("session_id") and routes and not unified:
+            changed()
+        if isinstance(body, dict) and body.get("action") in ("taskSources", "taskClaim"):
+            from . import conversation_task_import
+            from .conversation_pages import surface
+
+            if not unified or surface() == "web" or service is None:
+                changed()
+            selection = heads.selection(db, subject, routes)
+            cid, tid = selection["activeId"], body.get("taskId")
+            claim = body["action"] == "taskClaim"
+            if (not cid or body.get("conversationId") != cid or
+                    type(body.get("expectedRevision")) is not int or
+                    body["expectedRevision"] != selection["revision"] or
+                    type(body.get("epoch")) is not int or body["epoch"] != selection["epoch"] or
+                    not isinstance(tid, str) or not tid or
+                    set(body) != {"action", "conversationId", "expectedRevision", "epoch", "taskId"} |
+                    ({"key"} if claim else set())):
+                changed()
+            item = next((r for r in conversation_task_import.available(db, service, subject, cid)
+                         if r["taskId"] == tid), None)
+            if not claim:
+                return {"source": item}
+            if not item or item["kind"] != "candidate" or item["key"] != body["key"]:
+                changed()
+            conversation_task_import.claim(db, service, subject, cid, body["key"])
+            return {"saved": True}
         if isinstance(body, dict) and "desktop" in body:
             from . import conversation_directory
+            if body.get("action") == "selection" and (unified or heads.waiting(db, subject)):
+                return heads.selection(db, subject, routes)
+            if unified and body.get("action") == "archive":
+                from .conversation_pages import surface
+                before = heads.prepare(db, subject, surface(), body.get("requestKey"),
+                                       body.get("expectedRevision"), body)
+                if before is not None:
+                    conversation_directory.handle(db, subject, routes, body, service)
+                    archived = body.get("value") and any(i["id"] == before[5] for i in body["items"])
+                    heads.move(db, before, None if archived else before[5], "archive")
+                return dict(saved=True, **heads.selection(db,subject,routes))
             return conversation_directory.handle(db, subject, routes, body, service)
         if isinstance(body, dict) and body.get("action") == "taskFocus":
             from . import conversation_task_focus
@@ -604,6 +700,33 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     from . import conversation_decisions as decisions
 
     status = cursor(db, subject)
+    before = None
+    unified = heads.enabled(db, subject)
+    if unified and isinstance(body, dict) and body.get("action") in ("create","select","clear","close","leave"):
+        from .conversation_pages import surface
+        from .conversation_directory import title
+        if body["action"] == "leave":
+            changed()
+        before = heads.prepare(db, subject, surface(), body.get("requestKey"), body.get("expectedRevision"), body)
+        if before is None:
+            return
+        if body["action"] == "create":
+            if set(body) - {"title","expectedRevision","action","requestKey"}:
+                changed()
+            cid = heads.create(db, subject, routes, title(body["title"]) if "title" in body else None)
+            heads.move(db, before, cid, "create")
+            return
+        cid = body.get("conversationId")
+        if not isinstance(cid, str) or type(body.get("epoch")) is not int:
+            changed()
+        from .conversation_directory import owner
+        target = owner(db, subject, routes, dict(id=cid,epoch=body["epoch"]))
+        if body["action"] == "select":
+            if target["archived"]:
+                changed()
+            heads.move(db, before, cid, "select")
+            return
+        body = {k:v for k,v in body.items() if k not in ("epoch","requestKey")}
     if (
         not isinstance(body, dict)
         or type(body.get("expectedRevision")) is not int
@@ -677,6 +800,10 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
         db.execute("DELETE FROM conversation_mirror_settings WHERE conversation=?", (cid,))
         db.execute("DELETE FROM conversation_members WHERE conversation=?", (cid,))
         db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+    if unified:
+        heads.move(db, before, None if action=="close" and status["active"]==cid else status["active"], action)
+        db.execute("DELETE FROM conversation_choices WHERE conversation=?", (cid,))
+        return
     for pointer in db.execute(
         "SELECT surface FROM conversation_cursors WHERE subject=? AND active=?", (subject, cid)
     ).fetchall():

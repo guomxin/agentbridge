@@ -8,6 +8,8 @@ import json
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from agentbridge.core import service_events
+from agentbridge.core.conversation_heads import paused
 from agentbridge.core.actionable_results import ActionableResultError, _telegram_endpoint
 from agentbridge.core.chat_mirror import private_bot_digest_kind
 from agentbridge.core.commit_notifications import mark_transaction_change
@@ -152,6 +154,9 @@ def is_current_digest_destination(service, delivery) -> bool:
     payload = delivery["payload"]
     if delivery["payload_type"] != "timeline_message" or "targetEndpointBinding" not in payload:
         return True
+    # The previous host may have sent before its lease expired. Never replay it.
+    if delivery.get("attempt_count", 0) > 1:
+        return False
     binding = payload["targetEndpointBinding"]
     if not isinstance(binding, str) or payload.get("entryId") != delivery["event_id"]:
         return False
@@ -160,6 +165,8 @@ def is_current_digest_destination(service, delivery) -> bool:
     owner = delivery["user_subject"]
     with service.tasks._connect() as connection:
         connection.execute("BEGIN")
+        if paused(connection, owner, delivery["endpoint_id"]):
+            return False
         setting = _setting_for_owner(connection, owner)
         run = None
         if setting is not None:
@@ -189,7 +196,7 @@ def is_current_digest_destination(service, delivery) -> bool:
                 if (not setting["enabled"] or setting["version"] != run["settings_version"]
                         or setting["telegram_endpoint_id"] != delivery["endpoint_id"]):
                     return False
-                workspace = _workspace_publication_endpoint(connection, owner, "openclaw", setting["account_id"])
+                workspace = service_events.publication_endpoint(connection, owner, setting["account_id"])
                 recipient = _scheduled_telegram(connection, setting)
                 if recipient is None:
                     return False
@@ -310,6 +317,7 @@ def publish_oa_daily_digest(service, *, user_subject, agent_host, telegram_endpo
             payload={_METADATA_KEY: {
                 "localDate": local_date,
                 "trial": trial,
+                "includesWatch": getattr(report, "includes_watch", False),
                 "watchWatermark": watch_watermark.astimezone(timezone.utc).isoformat(),
             }},
             target_endpoint_id=telegram_endpoint_id,
@@ -322,6 +330,7 @@ def publish_oa_daily_digest(service, *, user_subject, agent_host, telegram_endpo
 def initialize_digest_runs(tasks) -> None:
     """Keep a daily receipt and watch watermark even when the report is private."""
     with tasks._connect() as connection:
+        service_events.initialize(connection)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS oa_digest_runs (
                 user_subject TEXT NOT NULL,
@@ -352,9 +361,9 @@ def _current_scheduled_setting(connection, claimed, now, local_date):
     return row
 
 
-def _scheduled_telegram(connection, setting):
+def _scheduled_telegram(connection, setting, *, check_pause=True):
     endpoint_id = setting["telegram_endpoint_id"]
-    if endpoint_id is None:
+    if endpoint_id is None or (check_pause and paused(connection, setting["user_subject"], endpoint_id)):
         return None
     try:
         recipient = check_digest_telegram_endpoint(connection, setting["user_subject"], endpoint_id)
@@ -488,7 +497,7 @@ def publish_scheduled_oa_digest(service, setting, *, now, clock=None) -> dict:
         except PermissionError:
             return outcome("permission_unavailable")
         try:
-            workspace = _workspace_publication_endpoint(connection, owner, "openclaw", current["account_id"])
+            workspace = service_events.publication_endpoint(connection, owner, current["account_id"])
         except PermissionError:
             return outcome("endpoint_unavailable")
         telegram = _scheduled_telegram(connection, current)
@@ -516,7 +525,7 @@ def publish_scheduled_oa_digest(service, setting, *, now, clock=None) -> dict:
         except PermissionError:
             return outcome("permission_unavailable")
         try:
-            if _workspace_publication_endpoint(connection, owner, "openclaw", current["account_id"]) != workspace:
+            if service_events.publication_endpoint(connection, owner, current["account_id"]) != workspace:
                 return outcome("endpoint_unavailable")
         except PermissionError:
             return outcome("endpoint_unavailable")
@@ -535,9 +544,13 @@ def publish_scheduled_oa_digest(service, setting, *, now, clock=None) -> dict:
             telegram=telegram, binding=binding, message_key=_message_key(local_date.isoformat(), False),
             text=report.text, published_at=published_at, payload={_METADATA_KEY: {
                 "localDate": local_date.isoformat(), "trial": False,
+                "includesWatch": getattr(report, "includes_watch", False),
                 "watchWatermark": watermark.astimezone(timezone.utc).isoformat(),
             }},
         )
+        service_events.record(connection, service, current, kind="digest", day=local_date.isoformat(),
+                              published=published_at, text=report.text, entry=timeline_entry_id,
+                              delivery=delivery_id, selections=getattr(report, "selections", ()))
         connection.execute(
             """INSERT INTO oa_digest_runs (
                 user_subject, local_date, settings_version, published_at, watch_watermark,

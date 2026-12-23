@@ -32,14 +32,17 @@ def _next_run(send_time: str, now: datetime, *, skip_today=False) -> str:
 
 
 def _workspace_account(connection, account):
-    from agentbridge.core.oa_daily_digest import _workspace_publication_endpoint
+    from agentbridge.core.service_events import publication_endpoint
 
     try:
         owner, account_id = account.get("user_subject"), account.get("account_id")
         if not owner or not account_id:
             raise PermissionError()
-        endpoint = _workspace_publication_endpoint(connection, owner, "openclaw", account_id)
-        if endpoint != tuple(account.get(key) for key in ("endpoint_id", "endpoint_key", "openclaw_session_key")):
+        publication_endpoint(connection, owner, account_id)
+        endpoint = connection.execute("""SELECT endpoint_id,endpoint_key,openclaw_session_key
+            FROM workspace_accounts WHERE user_subject=? AND account_id=? AND state='active'""",
+            (owner, account_id)).fetchone()
+        if not endpoint or tuple(endpoint) != tuple(account.get(key) for key in ("endpoint_id", "endpoint_key", "openclaw_session_key")):
             raise PermissionError()
     except PermissionError as exc:
         raise BusinessWatchError("DIGEST_WORKSPACE_UNAVAILABLE", "当前工作台账号绑定不可用，请刷新后重试。", status=403) from exc

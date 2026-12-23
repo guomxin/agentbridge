@@ -6,7 +6,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 
-from . import conversations as conv
+from . import conversations as conv, conversation_heads as heads
 from .conversation_controls import enabled
 from .chat_mirror import public_mirror_text
 
@@ -347,6 +347,17 @@ def birth(db, subject, selection, request, endpoint):
     if type(selection["revision"]) is not int or status["revision"] != selection["revision"]:
         conv.changed()
     draft = selection["create"]
+    if heads.enabled(db, subject):
+        if status["active"] or status["choosing"] or draft:
+            conv.changed()
+        from .conversation_pages import surface
+        before = heads.prepare(db, subject, surface(), request, selection["revision"], selection)
+        if not before:
+            conv.changed()
+        cid = heads.create(db, subject, routes, required=endpoint)
+        db.execute("INSERT INTO conversation_births VALUES(?,?,?,?)", (subject, request, cid, fingerprint))
+        heads.move(db, before, cid, "first")
+        return cid
     ids = draft.get("endpointIds", [endpoint])
     mode = "off"
     if "template" in draft:

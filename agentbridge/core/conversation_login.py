@@ -181,8 +181,9 @@ def _origin(service, db, subject, tid, record, pin):
         or challenge["state"] != "succeeded"
     ):
         raise PermissionError
+    from . import conversation_heads
     if (
-        origin["channel"] == "telegram"
+        origin["channel"] == "telegram" and not conversation_heads.enabled(db, subject)
         and conv.cursor(db, subject, origin["endpoint"])["active"] != origin["conversation"]
     ):
         raise PermissionError
@@ -233,6 +234,13 @@ def resume(service, subject, tid, record, pin):
             )
         _, current = actions._source(db, subject, tid, op["operation_id"])
         answer, _ = pending._list(None, current["items"], labeled=True)
+        choice = db.execute("""SELECT json_extract(options,'$.digestSelection')
+            FROM conversation_turn_contexts WHERE turn=?""", (origin["id"],)).fetchone()
+        if choice and choice[0]:
+            import json
+            from .service_events import review_selection
+            original = dict(origin, context={"options": {"digestSelection": json.loads(choice[0])}})
+            answer += "\n" + review_selection(service, db, original, current["items"])
         # Append a separate, verifiable list. Keep the earlier login receipt immutable.
         turn = str(uuid4())
         now = time.time()

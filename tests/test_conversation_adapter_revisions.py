@@ -137,7 +137,7 @@ def test_telegram_uses_original_pairing_for_history_and_current_proof_for_choice
     assert "shared" in chat.command(6, "/threads")
     with chat.store._connect() as db:
         assert db.execute("SELECT generation FROM conversation_choices").fetchone()[0] == "now"
-    assert chat.call("receive", 8, replyTo=5)["mode"] == "shared"
+    assert chat.call("receive", 8, replyTo=5, headProtocol=1)["mode"] == "shared"
     with chat.store._connect() as db:
         assert (
             db.execute("SELECT selected FROM conversation_turn_contexts WHERE selection='reply'").fetchone()[

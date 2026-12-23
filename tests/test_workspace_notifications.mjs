@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDocument} from './workspace_dom_fixture.mjs';
+import {createDocument, descendants} from './workspace_dom_fixture.mjs';
 import {createLifecycle} from '../agentbridge/workspace/static/workspace_lifecycle.mjs';
 import {createNotifications} from '../agentbridge/workspace/static/workspace_notifications.mjs';
 import {workspaceViewPath} from '../agentbridge/workspace/static/workspace_request.mjs';
@@ -10,7 +10,7 @@ const digest = {...log, id:'2'.repeat(64), kind:'digest'};
 const watch = {...log, id:'3'.repeat(64), kind:'watch', title:'<img>审批', watchId:'w'};
 const data = (...items) => ({items, hasMore:false});
 
-function fixture(t, respond, navigate = async () => true) {
+function fixture(t, respond, navigate = async () => true, queryDigest) {
   const document = createDocument(), lifecycle = createLifecycle(), root = lifecycle.scope();
   t.after(() => lifecycle.dispose());
   const nodes = new Map(), calls = [];
@@ -21,13 +21,13 @@ function fixture(t, respond, navigate = async () => true) {
   const node = name => $('#inbox-'+name), panel = node('panel');
   panel.showModal = () => { panel.open = true; };
   panel.close = () => { panel.open = false; };
-  const controller = createNotifications({document, $, navigate, toast(){}, request:(path,scope,options) => {
+  const controller = createNotifications({document, $, navigate, queryDigest, toast(){}, request:(path,scope,options) => {
     assert.ok(scope.current());
     calls.push({path,...options});
-    return respond(options.body?.ids);
+    return respond(options.body?.ids, path);
   }});
   return {node, calls, controller, start:() => controller.start(root), click:name=>node(name).events.click(),
-    rows:node('list').children, panel};
+    rows:node('list').children, panel, directory:$('#service-streams'), page:panel.children[0]};
 }
 
 test('no host-dependent route, explicit navigation and stable unread controls',async t=>{
@@ -86,4 +86,76 @@ test('failed reads remove the previous titles and allow a new read without any w
   denied=false; await ui.click('retry');
   assert.equal(ui.rows.length,1);
   assert.ok(ui.calls.every(x=>!x.method));
+});
+
+
+test('archive and bell open a dated original without navigation or bulk read, then explicitly verify a row', async t => {
+  const original = {...digest,detail:true};
+  let seen = false;
+  const picks = [], navigated = [];
+  const ui = fixture(t, (ids, path) => {
+    if (path.includes('?detail=')) return {item:{...original,text:'<script>原始文本</script>',numbers:[1,2]}};
+    if (ids) seen = true;
+    return data({...original,read:seen});
+  }, item => navigated.push(item), (item, n) => picks.push([item.id,n]));
+  await ui.start();
+  await ui.directory.children[0].children[1].events.click();
+  assert.ok(ui.panel.open && !seen);
+  assert.equal(ui.calls.at(-1).path,'/api/notifications?feed=digest');
+  await descendants(ui.page).find(n => n.className === 'inbox-row').events.click();
+  assert.equal(ui.calls.at(-2).path,'/api/notifications?detail=' + original.id);
+  assert.deepEqual(ui.calls.at(-1).body,{ids:[original.id],feed:'digest'});
+  assert.deepEqual(navigated,[]);
+  assert.match(ui.page.textContent,/2026/);
+  assert.match(ui.page.textContent,/<script>原始文本/);
+  assert.equal(descendants(ui.page).some(n=>n.tag==='script'),false);
+  assert.ok(seen && ui.node('count').hidden);
+  await descendants(ui.page).find(n=>n.textContent === '核对第 2 项').events.click();
+  assert.deepEqual(picks,[[original.id,2]]);
+  assert.equal(ui.page.textContent,'');
+  assert.equal(ui.panel.open,false);
+});
+
+test('a closed or invalid detail cannot show a body or mark the record read', async t => {
+  let resume;
+  const item = {...digest,detail:true};
+  const ui = fixture(t, (ids,path) => path.includes('?detail=') ? new Promise(r=>{resume=r;}) : data(item));
+  await ui.start();
+  for (const finish of ['close','bad id','logout']) {
+    await ui.click('open');
+    const work = ui.rows[0].events.click();
+    if (finish==='close') ui.click('close');
+    if (finish==='logout') ui.controller.reset();
+    resume({item:{...item,id:finish==='bad id'? watch.id:item.id,text:'hidden text'}});
+    await work;
+    assert.doesNotMatch(ui.page.textContent,/hidden text/);
+    assert.ok(ui.calls.every(call=>!call.method));
+  }
+});
+
+test('an identity or permission change clears an already open body even after a successful refresh', async t => {
+  const item = {...digest, detail:true, read:true};
+  let visibility = 'old';
+  const ui = fixture(t, (ids,path) => path.includes('?detail=')
+    ? {item:{...item,text:'old body'},visibility} : {...data(item),visibility});
+  await ui.start(); await ui.click('open'); await ui.rows[0].events.click();
+  assert.match(ui.page.textContent,/old body/);
+  visibility = 'new';
+  await ui.controller.refresh();
+  assert.equal(ui.page.textContent,'');
+});
+
+test('an inconclusive connection check is not called expired and clears on recovery', async t => {
+  const item = {...log,kind:'system',system:'oa',reason:'deferred',detail:true,read:true};
+  let alerts = [item];
+  const ui = fixture(t, (ids,path) => path.includes('?detail=') ? {item:{...item,text:'连接待核验'}} : {...data(),alerts});
+  await ui.start(); await ui.click('open');
+  assert.match(ui.rows[0].textContent,/OA 连接待核验/);
+  assert.doesNotMatch(ui.rows[0].textContent,/登录已失效/);
+  await ui.rows[0].events.click();
+  assert.match(ui.page.textContent,/连接待核验/);
+  alerts = [];
+  await ui.controller.refresh();
+  assert.equal(ui.page.textContent,'');
+  assert.equal(ui.rows.length,0);
 });

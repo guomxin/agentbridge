@@ -53,6 +53,14 @@ def progress(db, tid, task=None):
             ordinal = batch[0] if batch else 1
             if 1 <= ordinal <= len(numbers):
                 source = f"原清单第 {numbers[ordinal - 1]} 项"
+                from . import conversation_heads
+                if conversation_heads.enabled(db, task["subject"]):
+                    host = db.execute("""SELECT b.host FROM agent_tasks t JOIN conversation_business_tasks b
+                        ON b.task_id=json_extract(t.summary_json,'$.command.sourceTaskId')
+                        AND b.subject=t.user_subject WHERE t.task_id=? AND b.kind='query'""", (tid,)).fetchone()
+                    name = host and {"nanobot": "NanoBot", "pi": "Pi", "openclaw": "OpenClaw"}.get(host[0])
+                    if name:
+                        source = name + " · " + source
         except (ValueError, KeyError, IndexError, TypeError):
             # Never reconstruct a missing source ordinal from chat text.
             pass
@@ -86,6 +94,9 @@ def result_label(db, task, status):
             return system + " 登录" + {"succeeded": "成功", "failed": "未完成"}.get(status, state)
     if task["kind"] == "fill":
         return "工作日志 · " + state
+    if task["kind"] == "controlled":
+        from .conversation_task_import import label
+        return label(task["request_hash"]) + " · " + state
     if task["kind"] not in ("single", "batch"):
         return state
     name = "OA 待办"

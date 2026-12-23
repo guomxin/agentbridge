@@ -1,9 +1,8 @@
-"""Session-scoped web cursors. A cursor selects a view, never owns an accepted dispatch."""
+"""Session-scoped page identity. Pages never own or restore a private selection."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 import re
-import secrets
 import time
 
 from . import conversations as conv
@@ -29,7 +28,7 @@ def _valid(db, subject, login):
 
 
 @contextmanager
-def activate(db, subject, login, page, *, register=False, resume=None):
+def activate(db, subject, login, page, *, register=False, touch=True):
     if page is None:
         yield
         return
@@ -45,40 +44,14 @@ def activate(db, subject, login, page, *, register=False, resume=None):
     row = db.execute("SELECT subject,login FROM conversation_pages WHERE surface=?", (key,)).fetchone()
     if not row and register:
         now = time.time()
-        db.execute(
-            """DELETE FROM conversation_cursors WHERE surface IN (
-            SELECT p.surface FROM conversation_pages p WHERE touched<? AND NOT EXISTS(
-            SELECT 1 FROM conversation_bound_turns b JOIN conversation_turns t ON t.id=b.turn
-            WHERE b.surface=p.surface AND t.state IN ('queued','running')))""",
-            (now - 86400 * 30,),
-        )
-        db.execute(
-            """DELETE FROM conversation_pages WHERE touched<? AND NOT EXISTS(
-            SELECT 1 FROM conversation_cursors WHERE surface=conversation_pages.surface)""",
-            (now - 86400 * 30,),
-        )
+        db.execute("""DELETE FROM conversation_pages WHERE touched<? AND subject=?
+            AND NOT EXISTS(SELECT 1 FROM conversation_bound_turns b JOIN conversation_turns t ON t.id=b.turn
+               WHERE b.surface=conversation_pages.surface AND t.state IN ('queued','running'))""",
+                   (now - 86400 * 30, subject))
         db.execute("INSERT INTO conversation_pages VALUES(?,?,?,?)", (key, subject, login, now))
-        cid = conv.cursor(db, subject)["active"]
-        if (
-            isinstance(resume, str)
-            and db.execute(
-                "SELECT 1 FROM conversations WHERE id=? AND subject=?", (resume, subject)
-            ).fetchone()
-        ):
-            cid = resume
-        if cid:
-            routes = conv.endpoints(db, subject)
-            if not conv.available(db, cid, routes) or not any(
-                routes[e]["channel"] == "web" for e in conv.members(db, cid)
-            ):
-                cid = None
-        db.execute(
-            "INSERT INTO conversation_cursors VALUES(?,?,?,?,?,NULL)",
-            (subject, key, cid, 1 + secrets.randbits(48), int(now)),
-        )
     elif not row or tuple(row) != (subject, login):
         conv.changed()
-    else:
+    elif touch:
         db.execute(
             "UPDATE conversation_pages SET touched=? WHERE surface=? AND touched<?",
             (time.time(), key, time.time() - 3600),
@@ -99,6 +72,11 @@ def live(db, row, pointer):
         ).fetchone()
         if bound:
             return _valid(db, row["subject"], bound[0])
+    # Navigation never moves or cancels an accepted Telegram turn. Membership,
+    # epoch, channel generation and permissions are rechecked by _current.
+    if row["channel"] == "telegram" and db.execute(
+            "SELECT 1 FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone():
+        return True
     if pointer["active"] != row["conversation"]:
         from .conversation_inbox import bound
         return bound(db, row, pointer)

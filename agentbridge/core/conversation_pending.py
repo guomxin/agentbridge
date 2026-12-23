@@ -339,7 +339,8 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
     previous = _previous(db, row) if not numbers and not list_only else None
     task = previous["task_id"] if previous else None
     import json
-    from . import conversation_context
+    from . import conversation_context, conversation_heads
+    unified = conversation_heads.enabled(db, row["subject"])
     ctx = row.get("context")
     if ctx:
         conversation_context.task_focus.check_revision(db, row)
@@ -358,7 +359,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
                 task = origin["sourceTaskId"]
     visible_turns = json.dumps(list(ctx["seen"])) if ctx else None
     sources = db.execute(
-        """SELECT p.*,t.answer,t.state,t.id,t.created,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
+        """SELECT p.*,t.answer,t.state,t.id,t.created,t.endpoint,t.host,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
            LEFT JOIN conversation_decisions d ON d.turn=p.turn
            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
@@ -376,7 +377,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
     # Telegram retains old presentation receipts across OA sign-ins. Discard
     # only proven read-only history behind a current list. A quoted or newer
     # invalid source must never fall back to a different list.
-    if service and ctx and row["channel"] == "telegram":
+    if service and ctx and (row["channel"] == "telegram" or unified):
         if sources[0]["authority"] != authority:
             if history(service, db, sources[0]):
                 raise PendingError("这份清单属于上次登录，仅供查看。请发送「查询我的 OA 待办」获取新清单。",
@@ -386,7 +387,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
             sources = [source for source in sources
                        if source["authority"] == authority or not history(service, db, source)]
     latest_only = list_only and ("最新" in claim.message or "最近" in claim.message)
-    if (latest_only or not list_only and selected.recent) and ctx:
+    if ctx and (latest_only or not list_only and selected.recent or unified and not (code or task)):
         newest=db.execute("""SELECT p.task FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
             WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
             AND t.ticket<? AND t.state='answered' ORDER BY t.ticket DESC LIMIT 1""",
@@ -402,6 +403,26 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
             if matching_numbers(db, service, item, rows, scope.workflow):
                 relevant.append(item)
         sources = relevant or sources[:1]
+    if unified and ctx and len(sources) > 1 and not latest_only and (list_only or not selected.recent):
+        # Compare all cohort members *before* filtering on TTL or handling
+        # state. A completed #1 and a replacement #1 are different targets.
+        maps = set()
+        for item in sources:
+            if item["authority"] != authority or item["state"] != "answered":
+                raise PendingError.changed()
+            rows = _rows(db, item, fresh=False)
+            maps.add(actions._hash([rows, sorted(_visible(item, rows))]))
+        if len(maps) != 1:
+            names = {"nanobot": "NanoBot", "pi": "Pi", "openclaw": "OpenClaw"}
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo("Asia/Shanghai")
+            labels = [names.get(item["host"], "工作台") + " " +
+                      datetime.fromtimestamp(item["created"], zone).strftime("%m-%d %H:%M")
+                      for item in sources[:3]]
+            raise ChooseList("有多份不同清单（" + "、".join(labels) +
+                             "）。请引用原清单，或明确说「最近清单第几项」。本次未办理。")
+        sources = sources[:1]
     if list_only and not latest_only and len(sources)>1:
         rows=_rows(db,sources[0],fresh=fresh)
         def identity(items):
@@ -576,7 +597,7 @@ def _show_detail(service, db, subject, claim, authority):
 
 def _duplicate(service, db, row, source, body):
     """Only an exact, visible selection can point back to its existing card."""
-    from . import conversation_context as context, conversation_tasks as tasks
+    from . import conversation_context as context, conversation_tasks as tasks, conversation_heads
 
     subject = row["subject"]
     seen = (row.get("context") or {}).get("seen")
@@ -594,15 +615,21 @@ def _duplicate(service, db, row, source, body):
     tid = ids.pop()
     task = db.execute(tasks._JOIN + """ WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?
         AND b.kind IN ('single','batch')""", (tid, subject, row["conversation"], row["epoch"])).fetchone()
-    if not task or not any(prior and prior["task_id"] == tid for prior in
-                            (context.source(db, row, ticket) for ticket in seen)):
+    if not task or (not conversation_heads.enabled(db, subject) and not any(
+            prior and prior["task_id"] == tid for prior in (context.source(db, row, ticket) for ticket in seen))):
         return
     tasks._check(db, service, task)
     key = db.execute("SELECT command FROM conversation_pending WHERE task=?", (tid,)).fetchone()
     _, command = actions._load_command(db, subject, tid, key[0])
     by_key = {actions._target_key(operation, item): item["affair_id"] for item in pending["items"]}
-    if command["affairIds"] == [by_key[key] for key in body["targetKeys"]]:
-        return tid
+    if command["affairIds"] != [by_key[key] for key in body["targetKeys"]]:
+        return
+    if command["sourceTaskId"] != source and conversation_heads.enabled(db, subject):
+        _, prior = actions._source(db, subject, command["sourceTaskId"], command["operationIdSource"], fresh=False)
+        if actions._hash(prior) != command["sourceHash"]:
+            raise PendingError.changed()
+        actions.same_targets(prior, pending, command["affairIds"])
+    return tid
 
 
 def _candidate_claim(db, subject, claim):
@@ -650,6 +677,11 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
     if candidate and not db.execute("""UPDATE conversation_candidates SET consumed=?
         WHERE code=? AND consumed IS NULL""",(claim.row["id"],candidate)).rowcount:
         raise PendingError(_EXISTING)
+    if refresh and refresh.get("existing"):
+        existing = _duplicate(service, db, claim.row, source, body)
+        if existing == refresh["existing"]:
+            return existing, None, None
+        raise PendingError.changed()
     try:
         receipt = actions._queue_preparation(service, subject, source, body, workspace, db, refresh=refresh)
     except actions.ActionableResultError as exc:
@@ -710,7 +742,13 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
             (result["operationId"], actions._hash(pending), task_id, subject, code),
         ).rowcount:
             raise PendingError.changed()
+        review = None
+        if claim.row.get("context", {}).get("options", {}).get("digestSelection"):
+            from . import service_events
+            review = service_events.review_selection(service, db, claim.row, pending["items"])
     shown, visible = _list(None, pending["items"], labeled=True)
+    if review:
+        shown += "\n" + review
     if visible:
         # Preserve the signed list prefix used by earlier ten-minute selections.
         shown += f"\n查看清单记录可发送「查看最近清单第 {min(visible)} 项详情」。"
@@ -769,7 +807,7 @@ def _prepare(service, subject, registration, task_id, command, workspace, lease_
 
 def _recheck(service, subject, registration, claim, kind, choice, still_active):
     """Do network I/O outside the write transaction. Never reinterpret an ordinal."""
-    from . import conversation_tasks as tasks, conversations as conv
+    from . import conversation_tasks as tasks, conversations as conv, conversation_heads
 
     row = claim.row
     if kind not in ("single", "batch") or not row.get("context"):
@@ -780,9 +818,12 @@ def _recheck(service, subject, registration, claim, kind, choice, still_active):
         _workspace(db, subject, registration, row)
         _check_choice(service, db, subject, kind, choice)
         claim = _candidate_claim(db, subject, claim)
+        unified = conversation_heads.enabled(db, subject)
         try:
-            _targets(db, claim, authority, service=service)
-            return
+            tid, _ = _targets(db, claim, authority, service=service)
+            if not unified or db.execute("""SELECT 1 FROM conversation_business_tasks
+                    WHERE subject=? AND task_id=? AND endpoint=?""", (subject, tid, row["endpoint"])).fetchone():
+                return
         except actions.ActionableResultError as exc:
             if exc.code != "ACTION_SOURCE_EXPIRED":
                 raise
@@ -796,6 +837,11 @@ def _recheck(service, subject, registration, claim, kind, choice, still_active):
                          tasks._pending_scopes(service))
         prepared = actions._cross_source_preparations(service, db, subject, original, source["operation"])
         if any(actions._target_key(source["operation"], items[n-1]) in prepared for n in numbers):
+            if unified:
+                tid, body = _targets(db, claim, authority, service=service, fresh=False)
+                existing = _duplicate(service, db, row, tid, body)
+                if existing:
+                    return dict(existing=existing, authority=authority)
             raise PendingError("所选待办已有办理记录，请核对原卡片，未重复提交。", outcome="decline", reason="pending_duplicate")
     return _refresh(service, claim, registration, still_active, authority, source)
 
@@ -1264,7 +1310,17 @@ def _preview(service, db, claim, source, items, refresh):
         )
         blocked = [n for n in numbers if actions._target_key(source["operation"], items[n - 1]) in conflicts]
         if blocked:
-            suffix = "第 " + "、".join(map(str, blocked)) + " 项已有任务，请核对原任务。未重复准备。"
+            from . import conversation_heads
+            if conversation_heads.enabled(db, row["subject"]):
+                for n in blocked:
+                    state = conflicts[actions._target_key(source["operation"], items[n-1])]["state"]
+                    reason = ("已办理" if state in {"succeeded", "verified_complete"} else "结果待核对"
+                              if state in {"outcome_unknown", "failed", "identity_unverified"} else "正在办理")
+                    lines[numbers.index(n) + 1] += " · " + reason
+                remaining = [str(n) for n in numbers if n not in blocked]
+                suffix = ("可另行选择原清单第 " + "、".join(remaining) + " 项。" if remaining else "") + "本次未准备或提交。"
+            else:
+                suffix = "第 " + "、".join(map(str, blocked)) + " 项已有任务，请核对原任务。未重复准备。"
         else:
             code = source["code"] + secrets.token_hex(4)
             db.execute(

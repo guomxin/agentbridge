@@ -117,6 +117,8 @@ const { api, fetchChatStreamResponse } = createWorkspaceRequests({
 const conversations = createConversations({
   document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,
   switchView, loadTaskDetail, executeChatMessage,
+  resetComposer:()=>{clearComposerAttachments();skillPicker.clear();},
+  alignHost:()=>{if (state.hostChoices) showHostChoices(state.hostChoices);},
   restoreComposer:choice=>{renderComposerAttachments();if(choice) void skillPicker.expand(choice);},
   reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),
 });
@@ -139,14 +141,17 @@ const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, resetTas
   submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery: queryOaPending, probeRecovery:probeOaPendingRecovery,
   prepareRecovery:prepareOaPendingRecovery, getScope:() => sessionScope,
   restartOaLogin:async instance => {
-    if (state.conversation?.activeId) return toast("请先退出共享会话，再登录 OA。", true);
     const scope = sessionScope;
     if (await switchView("chat") === false || !scope.current()) return;
-    if (state.hostChoices?.default_instance_id !== instance) {
+    if (!state.conversation?.activeId && state.hostChoices?.default_instance_id !== instance) {
       toast("请先切换到这张登录卡所属的宿主。", true);
       return;
     }
-    await executeChatMessage("登录 OA");
+    if (state.activeStreams.size || state.composerSkillTrial || state.hostBlocked || state.conversationBlocked)
+      return toast("请先核对当前入口，等待本轮结束后再登录。", true);
+    const context = state.conversation?.context;
+    await executeChatMessage("登录 OA", undefined, [], undefined, undefined, undefined,
+      undefined, undefined, context && {...context,detached:true});
   },
   openPreparation:(taskId,options) => preparationHandoff.start(taskId,options), viewState,
   queryRemaining:queryOaBatchRemaining,
@@ -181,19 +186,34 @@ const inbox = createNotifications({document, $, toast,
     if (data.accountId !== state.account?.accountId) throw new Error('Workspace account changed');
     return data;
   },
+  queryDigest:async (item, number) => {
+    const scope=sessionScope, view=state.conversation;
+    if (!view?.capabilities?.unified || view.access !== "active" || !view.activeId || state.hostBlocked || state.conversationBlocked ||
+        state.activeStreams.size || state.composerSkillTrial || state.hostChanging ||
+        !/^[0-9a-f]{64}$/.test(item.id) || !Number.isSafeInteger(number) || number < 1)
+      return toast("请先选择可用会话，再核对简报原项。", true);
+    if (await switchView("chat") === false || !scope.current() || state.conversation?.revision!==view.revision ||
+        state.conversation?.activeId!==view.activeId) return false;
+    const context=view.context && {...view.context,detached:true};
+    await executeChatMessage("查询我的 OA 待办", undefined, [], undefined, undefined, undefined,
+      undefined, undefined, context, {event:item.id, number});
+    return true;
+  },
   navigate:async item => {
     const alreadyInTasks = state.activeView === 'tasks';
     const current = sessionScope;
     if (await switchView('tasks', undefined, {skipPanel:true}) === false || !current.current()) return false;
     const view = viewScope;
-    const target = item.kind === 'watch' ? 'watches' : 'today';
+    const digestSettings = item.kind==="system" && item.system==="oa";
+    const target = item.kind === 'watch' || digestSettings ? 'watches' : 'today';
     if (!alreadyInTasks || state.taskPanel !== target)
       await selectTaskPanel(target);
     if (!view.current() || state.taskPanel !== target) return false;
     if (item.kind === 'watch') return businessWatches.select(item.watchId);
-    if (!todayPanel.ready()) return false;
-    const anchor = $(item.kind === 'log' ? '#log-reminder-settings' : '#today-title');
-    if (item.kind === 'log') anchor.open = true;
+    if (!digestSettings && !todayPanel.ready()) return false;
+    const log = item.kind==="log" || item.kind==="system" && item.system==="taihua";
+    const anchor = $(digestSettings ? '#oa-digest-settings' : log ? '#log-reminder-settings' : '#today-title');
+    if (digestSettings || log) anchor.open = true;
     anchor.scrollIntoView({block:'start'});
     return true;
   }});
@@ -710,6 +730,7 @@ async function enterWorkspace(account, sharedChoices) {
     state.sharedHistoryLoaded = false;
   } else await loadHostChoices(accountScope);
   if (!accountScope.current()) return;
+  if (!keepShared && state.conversation?.capabilities?.unified) conversations.directory?.restoreDraft();
   initialReading = reading || viewState.reading();
   if (await switchView("chat") === false || !accountScope.current()) return;
   loadTasks();
@@ -813,8 +834,9 @@ async function openBusinessWatch(target) {
 }
 
 async function startTrial(trial, permit) {
-  if (state.conversation?.activeId) {
-    toast("请先退出共享会话，再试用助手。", true);
+  if (state.conversation?.activeId && (state.hasTurnDraft || state.composerAttachments.length ||
+      state.composerSkillChoice || $("#chat-form").elements.message.value || state.activeStreams.size)) {
+    toast("请先处理当前草稿或等待本轮结束，再试用助手。", true);
     return false;
   }
   const scope = sessionScope;
@@ -902,7 +924,7 @@ async function loadGatewayStatus() {
 
 async function loadChat() {
   if (state.conversationBlocked) return;
-  if (state.conversation?.activeId) {
+  if (state.conversation?.activeId || state.conversation?.capabilities?.unified) {
     if (state.sharedHistoryLoaded) return conversations.refresh();
     state.sharedHistoryLoaded = true;
     conversations.render();
@@ -1118,7 +1140,7 @@ function ingestTimelineEntry(entry, render = true, advanceCursor = true) {
 
 function renderChatTimeline() {
   if (state.conversationBlocked) return;
-  if (state.conversation?.activeId) return conversations.render();
+  if (state.conversation?.activeId || state.conversation?.capabilities?.unified) return conversations.render();
   const container = $("#chat-messages");
   const stable = [
     ...state.historyMessages.values(),
@@ -1340,6 +1362,7 @@ async function executeChatMessage(
   continuationTaskId,
   skillChoice,
   contextOverride,
+  digestSelection,
 ) {
   if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId &&
       (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) return;
@@ -1351,6 +1374,7 @@ async function executeChatMessage(
     conversations.clearSendError();
     state.localMessages.clear();
   }
+  const original = state.conversation;
   const idempotencyKey = crypto.randomUUID();
   markWorkspaceTiming("send", {requestId:idempotencyKey});
   const local = messageElement({
@@ -1382,14 +1406,24 @@ async function executeChatMessage(
     if (!continuationTaskId && (!choices?.default_instance_id || choices.default_unavailable)) throw new Error("请先选择可用的默认宿主。");
     const hostSelection = continuationTaskId ? {continuationTaskId}
       : {instanceId:choices.default_instance_id, expectedRevision:choices.revision};
-    if (!skillTrial) {
+    if (!skillTrial && !continuationTaskId) {
       const context = await conversations.turn.prepare(contextOverride);
       scope.assertCurrent();
-      Object.assign(hostSelection, conversationSelection(state.conversation, context));
+      if (original?.capabilities?.unified && (original.revision !== state.conversation?.revision ||
+          original.activeId !== state.conversation?.activeId || original.epoch !== state.conversation?.epoch))
+        throw Object.assign(Error("会话已变更"), {code:"CONVERSATION_CHANGED"});
+      Object.assign(hostSelection, conversationSelection(original, context));
+      if (digestSelection) hostSelection.conversation.digestSelection = digestSelection;
     }
     await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });
     scope.assertCurrent();
     if (state.conversation?.activeId) {
+      if (skillTrial || continuationTaskId) {
+        state.localMessages.delete(idempotencyKey);
+        if (continuationTaskId) await loadTaskDetail(continuationTaskId);
+        else toast("试用结束，可在助手草稿中核对试用记录。");
+        return;
+      }
       if (state.conversation.create) {
         conversations.directory.created();
         await enterWorkspace(state.account);
@@ -1402,7 +1436,7 @@ async function executeChatMessage(
     } else scheduleChatRefresh(500, 1);
   } catch (error) {
     if (!scope.current() || (isCancellation(error) && !state.conversation?.activeId)) return;
-    if (state.webPage && state.conversation?.create) {
+    if (!skillTrial && !continuationTaskId && state.webPage && state.conversation?.create) {
       const receipt=await api("/api/conversations",{method:"POST",csrf:true,
         body:{desktop:1,action:"birthReceipt",requestKey:idempotencyKey}}).catch(()=>null);
       if (!scope.current()) return;
@@ -1414,6 +1448,19 @@ async function executeChatMessage(
       }
     }
     if (error.code === "HOST_REVISION_CONFLICT" || error.code === "CONVERSATION_CHANGED") {
+      if (original?.capabilities?.unified && !skillTrial && !continuationTaskId && !state.hostChanging) {
+        if (!contextOverride && original.activeId === state.conversation?.activeId && original.epoch === state.conversation?.epoch) {
+          const input = form.elements.message;
+          if (!input.value) input.value = message;
+          if (!state.composerAttachments.length) state.composerAttachments = attachments;
+          renderComposerAttachments();
+          if (skillChoice && !state.composerSkillChoice) state.composerSkillChoice = skillChoice;
+        }
+        conversations.directory.saveDraft(original);
+        await enterWorkspace(state.account);
+        toast("会话或入口已更新，本次未发送。请回到原会话核对。", true);
+        return;
+      }
       if (await reloadHostWorkspace(contextOverride ? {} : {message, attachments, skillTrial, skillChoice})) {
         const reason = error.code === "CONVERSATION_CHANGED"
           ? "会话已更新，草稿未发送。请核对会话后再发送。" : friendlyError(error);
@@ -1422,7 +1469,7 @@ async function executeChatMessage(
       return;
     }
     if (state.conversation?.activeId) {
-      conversations.failSend(idempotencyKey, message, error, friendlyError(error));
+      conversations.failSend(idempotencyKey, contextOverride ? "" : message, error, friendlyError(error));
       if (attachments.length && !state.composerAttachments.length && error.code === "INVALID_REQUEST") {
         state.composerAttachments = attachments;
         renderComposerAttachments();
@@ -1858,6 +1905,16 @@ async function loadTaskDetail(taskId, {fromWaiting = false} = {}) {
         upsertTaskCard(result, { render: false });
         renderChatTimeline();
         renderTaskDetail(result);
+        const view = state.conversation;
+        if (view?.capabilities?.unified && view.access === "active" &&
+            ["waiting_user","active","running","outcome_unknown"].includes(result.task?.status)) {
+          const binding = {taskId, conversationId:view.activeId, epoch:view.epoch, expectedRevision:view.revision};
+          const info = await api("/api/conversations", {method:"POST", csrf:true,
+            body:{action:"taskSources", ...binding}}).catch(() => null);
+          if (scope.current() && state.selectedTaskId === taskId && detailRequest === state.taskDetailRequest &&
+              info?.source && info.source.cid !== view.activeId && state.conversation?.revision === view.revision)
+            renderTaskDetail(result, {...info.source, binding});
+        }
       }
       else scope.timeout(() => loadTaskDetail(taskId), 80);
     }
@@ -1993,7 +2050,34 @@ async function queryOaPending(payload) {
   return result;
 }
 
-async function continueTask(task, button) {
+async function continueTask(task, button, source) {
+  if (source) {
+    if (button.disabled || state.hostChanging || state.conversationBlocked || state.activeStreams.size) return;
+    const scope = sessionScope, view = state.conversation, binding = source.binding;
+    if (view?.activeId !== binding.conversationId || view.revision !== binding.expectedRevision ||
+        view.epoch !== binding.epoch || binding.taskId !== task.task_id || state.selectedTaskId !== task.task_id)
+      return toast("会话或事项已变更，请刷新后重新选择。", true);
+    button.disabled = true;
+    try {
+      if (source.kind === "existing") {
+        if (await switchView("chat") !== false && scope.current() && state.conversation?.revision === view.revision)
+          await conversations.directory.navigate({id:source.cid, epoch:source.epoch});
+        return;
+      }
+      if (source.kind !== "candidate" || !confirm("将「" + source.title + "」接入「" +
+          (view.activeDirectory?.title || "当前会话") + "」？已获准的入口将可查看这一步。接入后仍需" + source.action + "，不会自动提交。")) return;
+      const result = await scopedApi(scope)("/api/conversations", {method:"POST", csrf:true,
+        body:{action:"taskClaim", ...binding, key:source.key}});
+      if (!result?.saved) throw Error();
+      if (await switchView("chat") !== false && scope.current()) await conversations.refresh();
+      if (scope.current()) toast(state.conversation?.activeId === binding.conversationId ?
+        "已接入原事项，请在卡片中核对。" : "已接入原会话。当前会话已变更，请从事项记录返回。");
+    } catch {
+      if (scope.current()) toast("未能确认关联结果，请刷新原事项核对。此次关联不会提交业务。", true);
+    } finally {button.disabled = false;}
+    return;
+  }
+  if (state.conversation?.capabilities?.unified && !state.conversation.activeId) return;
   if (state.conversation?.activeId) return conversations.continueTask(task.task_id, button);
   const scope = sessionScope;
   const api = scopedApi(scope);
@@ -2056,6 +2140,8 @@ function startWorkspaceObservers() {
   lifecycle.clearTimer(state.gatewayStatusTimer);
   state.gatewayStatusPolling = true;
   state.timelineReconcileTimer = sessionScope.interval(reconcileTimeline, 10000);
+  if (state.conversation?.capabilities?.unified)
+    sessionScope.interval(conversations.followSelection, 1200);
   state.clientVersionTimer = sessionScope.interval(checkClientVersion, 30000);
   loadGatewayStatus();
 }
@@ -2090,7 +2176,7 @@ function refreshWorkspaceState() {
 
 async function reconcileTimeline() {
   if (state.conversationBlocked) return;
-  if (state.conversation?.activeId) return conversations.refresh();
+  if (state.conversation?.activeId || state.conversation?.capabilities?.unified) return conversations.refresh();
   const scope = sessionScope;
   const api = scopedApi(scope);
   if (!state.account || state.timelineReconcileActive) return;
@@ -2142,7 +2228,7 @@ async function checkClientVersion() {
 }
 
 function openTimelineStream() {
-  if (!state.account || state.conversationBlocked || state.conversation?.activeId) return;
+  if (!state.account || state.conversationBlocked || state.conversation?.activeId || state.conversation?.capabilities?.unified) return;
   const scope = sessionScope.replace("timeline-stream");
   lifecycle.clearTimer(state.timelineReconnectTimer);
   state.timelineReconnectTimer = null;

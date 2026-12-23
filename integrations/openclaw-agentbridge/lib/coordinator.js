@@ -9,7 +9,7 @@ import { interactionResumeAllowed, resumeClaimAllowed } from "./recovery-policy.
 import { normalizeTrustedResultView, resultViewPresentation } from "./result-view.js";
 import { canonicalTelegramAccount, sameTelegramAccount } from "./telegram-identity.js";
 import { taskNotificationMode } from "./task-notification.js";
-import { WorkspaceQueryDelivery } from "./workspace-query-delivery.js";
+import { WorkspaceQueryDelivery, checkedReceipt, singleAttemptConfig } from "./workspace-query-delivery.js";
 import { TelegramArtifactDelivery } from "./telegram-artifact-delivery.js";
 import { TelegramNativeCards } from "./telegram-native-cards.js";
 
@@ -1706,6 +1706,7 @@ export class InteractionCoordinator {
       }
       let delivered = false;
       let artifactOutcome = null;
+      let scheduledReceipt = null;
       const sessionKey = endpoint?.conversationRef;
       const route = endpoint?.route;
       const commandHint = notification?.deliveryMode === "prepared_command";
@@ -1797,7 +1798,31 @@ export class InteractionCoordinator {
           ) &&
           typeof notification.message === "string"
         ) {
-          delivered = watchNotification
+          if (notification.scheduled === true) {
+            const peer = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/iu.exec(sessionKey)?.[1];
+            if (peer && peer === binding.senderId && binding.channel === "telegram" &&
+                endpoint.clientType === "telegram" && endpoint.externalSubject === peer && route.channel === "telegram" &&
+                String(route.to).replace(/^telegram:/u, "") === peer && [null, undefined, ""].includes(route.threadId) &&
+                sameTelegramAccount(route.accountId, endpoint.accountId) &&
+                (binding.accountId == null || sameTelegramAccount(route.accountId, binding.accountId)) &&
+                protectPayload && notification.message.length <= 3500) {
+              const direct = {to:peer, accountId:canonicalTelegramAccount(route.accountId)};
+              const adapter = await this.api.runtime.channel.outbound.loadAdapter("telegram");
+              const payload = await protectPayload({text:notification.message});
+              if (payload && adapter?.sendPayload && !signal.aborted) {
+                const receipts = new Set();
+                const capture = value => { receipts.add(checkedReceipt(value,direct)); };
+                try {
+                  const result = await this.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
+                    cfg:singleAttemptConfig(this.api.config), ...direct, text:payload.text, payload, onDeliveryResult:capture,
+                  }));
+                  if (result != null) capture(result);
+                  if (receipts.size === 1) scheduledReceipt = [...receipts][0];
+                  delivered = Boolean(scheduledReceipt);
+                } catch { /* The send may have completed. Do not retry an uncertain result. */ }
+              }
+            }
+          } else delivered = watchNotification
             ? await this.sendRoutePayload(sessionKey, this.sessionRoutes.get(sessionKey),
                 {text:notification.message}, null, null, async () => {
                   const current = await validateDelivery();
@@ -1817,7 +1842,8 @@ export class InteractionCoordinator {
             agent_host: "openclaw",
             endpoint_key: binding.key,
             delivery_id: notification.deliveryId,
-            ...(watchNotification ? {attempt_count:notification.attemptCount} : {}),
+            ...(watchNotification || notification.scheduled ? {attempt_count:notification.attemptCount} : {}),
+            ...(scheduledReceipt ? {telegram_message_id:scheduledReceipt} : {}),
             succeeded: delivered,
             ...(artifactOutcome ? {artifact_outcome:artifactOutcome,attempt_count:notification.attemptCount} : {}),
             retry_after_seconds: 5,

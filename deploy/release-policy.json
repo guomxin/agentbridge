@@ -1,6 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": "ancestor",
-  "dataCompatibility": "no-migration",
-  "reason": "Restore shared business cards, batch progress and post-authorization execution across Workspace and Telegram. Reuse existing task, interaction, resumption and notification records without schema migration or replay of historical approvals."
+  "compatibleFrom": [
+    "c0eaf1c8dffc"
+  ],
+  "dataCompatibility": "reviewed-schema-transition",
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "4e9afe8710129bc5066464f74b4cd947ffef457d6de95a2099e0324be7a5a8db",
+      "afterSha256": "3757e16e241a41db2e7b1d574f52fd028368e6dabbbe910ba58a098ae5e076b2"
+    }
+  },
+  "reason": "Add account conversation selection, delivery receipts and cross-host business claims. Preserve existing records. Never resume legacy write handling after the new tables are created. Reconcile unknown outcomes and recover forward."
 }

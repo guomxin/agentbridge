@@ -74,6 +74,7 @@ async def receive(host,record,body):
             data={**intent, "endpointKey":record["endpoint_key"], "requestKey":key}
             delivering=intent.get("kind") in ("deliver", "present", "mediaPart")
             if not delivering:
+                data["headProtocol"]=1
                 stamp=received_time(body.get("receivedAt"))
                 if current["generationScoped"] and stamp.timestamp()<=current["receptionFloor"]:
                     raise web.HTTPForbidden()
@@ -88,9 +89,14 @@ async def receive(host,record,body):
                 if intent["kind"] == "deliver" and status["allowed"] and "presentationVersion" in decision:
                     status.update(presentationVersion=decision["presentationVersion"], partCount=decision.get("partCount"))
                 return status
-            if decision.get("mode") not in ("legacy","shared","stop"):
+            if decision.get("mode") == "legacy":
+                decision={"mode":"stop","reason":"会话版本已变化，请更新服务后再试。本次未办理。"}
+            if decision.get("mode") not in ("shared","stop"):
                 raise web.HTTPServiceUnavailable()
             resolved={"conversation":decision}
+        elif intent and level=="L3":
+            # A missing protocol is not permission to call the unscoped runner.
+            resolved={"conversation":{"mode":"stop","reason":"会话入口暂不可用，本次未办理。"}}
     if not current['generationScoped']:
         return {'accepted':True,'generationScoped':False,**resolved}
     if level not in {'L2','L3'}:
@@ -154,7 +160,7 @@ def _intent(msg, bot=None):
             return {"kind":"text", "inputHash":hashlib.sha256(text.encode()).hexdigest(),
                     "replyTo":ref["message_id"]}
     if "reply_to_message" not in msg and public_mirror_text(text, maximum=20000):
-        if re.fullmatch(r"/(?:threads|private|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
+        if re.fullmatch(r"/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
             return {"kind":"command","command":text}
         if not text.startswith("/"):
             return {"kind":"text","inputHash":hashlib.sha256(text.encode()).hexdigest()}

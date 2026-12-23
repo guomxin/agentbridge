@@ -11,7 +11,8 @@ import { createTurnContext } from "./workspace_turn_context.mjs";
 export function conversationSelection(conversation, context = conversation?.context) {
   if (conversation?.create) return {conversation:{create:conversation.create,revision:conversation.revision}};
   return conversation?.revision > 0
-    ? {conversation: {id: conversation.activeId, revision: conversation.revision, ...(context ? {context} : {})}}
+    ? {conversation: {id: conversation.activeId, revision: conversation.revision,
+      ...(conversation.capabilities?.unified ? {epoch:conversation.epoch} : {}), ...(context ? {context} : {})}}
     : {};
 }
 
@@ -65,7 +66,7 @@ function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, toast, restoreComposer, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, toast, restoreComposer, resetComposer, alignHost, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -80,12 +81,16 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   let inputs = [];
-  let saving = false;
+  let saving = false, polling = false;
   const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
   const currentWeb = () => state.conversation?.endpoints.find(endpoint =>
     endpoint.channel === "web" && endpoint.instanceId === state.hostChoices?.default_instance_id);
 
   async function request(scope, body) {
+    if (state.conversation?.capabilities?.unified && ["select","create","clear","close"].includes(body?.action)) {
+      const target=state.conversation.conversations.find(c=>c.id===body.conversationId);
+      body={...body,requestKey:crypto.randomUUID(),...(target ? {epoch:body.epoch??target.epoch} : {})};
+    }
     const result = await api(path, {scope, timeoutMs:15000,
       ...(body ? {method:"POST", csrf:true, body:{...body, expectedRevision:state.conversation?.revision}} : {})});
     scope.assertCurrent();
@@ -94,7 +99,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
         || (result.activeId !== null && !result.conversations.some(item => item.id === result.activeId))) {
       throw new Error("会话状态不完整");
     }
-    return !body && directory ? directory.decorate(result) : result;
+    if (state.conversation?.capabilities?.unified && !result.capabilities?.unified)
+      throw new Error("会话协议已变化，请更新工作台。");
+    return directory && (!body || body.action==="page") ? directory.decorate(result) : result;
   }
 
   function clearSendError() {
@@ -145,7 +152,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const web = currentWeb();
     const member = active?.endpointIds.includes(web?.id);
     // Unavailable entries are excluded from the directory. Keep their exit path.
-    open.hidden = Boolean(directory && state.conversation?.capabilities?.directory && active?.available!==false)
+    open.hidden = Boolean(directory && state.conversation?.capabilities?.directory && (state.conversation.capabilities.unified || active?.available!==false))
       || (!state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web"));
     open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
     memory.sync();
@@ -157,10 +164,20 @@ export function createConversations({document, $, state, api, getScope, reload, 
     // prevent choosing a valid one. Keep the draft editable in that case.
     const form = $("#chat-form");
     form.inert = Boolean(saving || state.conversationBlocked || state.hostChanging);
-    state.hostBlocked = Boolean(!state.hostChoices?.default_instance_id || state.hostChoices.default_unavailable ||
+    state.hostBlocked = Boolean((state.conversation?.capabilities?.unified && !active) || !state.hostChoices?.default_instance_id || state.hostChoices.default_unavailable ||
       (active && (!member || !active.available)));
     $("#chat-form .send-button").disabled = Boolean(state.hostBlocked || state.turnNeedsReview || form.elements.message.disabled);
     if (state.conversationBlocked) return;
+    if (state.conversation?.capabilities?.unified) {
+      const access=state.conversation.access;
+      const warning=access==="choose" ? "升级前各端的话题不同。请选择一个会话，或新建对话，之后各端会自动跟随。" :
+        access==="unavailable" || active?.available===false ? "当前话题在此入口不可用，请选择有权访问的会话或新建对话。" :
+        active && !member ? "当前宿主未加入此会话，请切换到有权访问的宿主。" :
+        active?.skillChoice ? "会话默认 · "+preferenceLabel(active) : "";
+      notice.hidden=!warning;
+      notice.textContent=warning;
+      return;
+    }
     if (state.conversation?.create) {
       notice.hidden=false;
       const saved=state.conversation.defaultScope;
@@ -175,11 +192,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return;
     }
     notice.hidden = !active && open.hidden && !state.conversation?.revision;
-    if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请退出共享或关闭会话。";
-    else if (active && !member) notice.textContent = "当前宿主未加入此会话。请切换到已加入的宿主，或退出共享。";
+    if (active?.available === false) notice.textContent = "有成员已失效，历史与发送已暂停。请选择其他话题。";
+    else if (active && !member) notice.textContent = "当前宿主未加入此会话。请切换到已加入的宿主。";
     else notice.textContent = active
       ? "可跨端续办 OA 和工作日志。会话默认 · " + preferenceLabel(active)
-      : "私有会话的历史按宿主分开。创建或进入共享会话后，可跨宿主继续对话。";
+      : "请先选择会话。";
   }
 
   function block(message) {
@@ -201,9 +218,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
       let result = await request(scope);
       if (!state.webPage && result.capabilities?.pages && directory) {
         state.webPage=crypto.randomUUID();
-        result=await request(scope,{action:"page",resume:globalThis.history?.state?.workspaceThread});
+        result=await request(scope,{action:"page",...(result.capabilities.unified ? {headProtocol:1} : {})});
       }
       scope.assertCurrent();
+      if (result.capabilities?.unified && turn.leaving(result) && directory && state.conversation) {
+        follow(result);
+        return;
+      }
       if (turn.leaving(result) && (turn.hasDraft() || state.composerAttachments.length)
           && !confirm("会话已切换或清空。继续刷新将丢弃原会话的未发草稿和附件，继续吗？")) {
         block("已保留原草稿并暂停发送。请在原页面切回原会话，或刷新后放弃草稿。");
@@ -212,6 +233,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       turn.adopt(result);
       state.conversation = result;
       state.conversationBlocked = false;
+      if (result.capabilities?.unified) directory?.restoreDraft();
     } catch (error) {
       if (scope.current()) block("无法确认当前会话，请刷新对话后重试。");
     }
@@ -437,7 +459,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const item = state.conversation.conversations.find(c => c.id === origin.id && c.available);
         return item && {id:item.id, title:item.title, created:origin.created};
       }).filter(Boolean);
-      const key = "shared:" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const key = "shared:" + state.conversation.activeId + ":" + selected().epoch + ":" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
@@ -456,7 +478,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
           button.className = "secondary";
           const time = new Date(origin.created * 1000).toLocaleString("zh-CN", {dateStyle:"short", timeStyle:"short"});
           button.textContent = "查看原会话 · " + origin.title + " · " + time;
-          button.addEventListener("click", () => change({action:"select", conversationId:origin.id}));
+          button.addEventListener("click", () => state.conversation?.capabilities?.unified && directory
+            ? directory.navigate(origin) : change({action:"select", conversationId:origin.id}));
           node.append(button);
         }
         if (task) appendTaskActions(node, task, message);
@@ -473,9 +496,57 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     rows.push(...state.localMessages.values());
     for (const live of state.liveMessages.values()) rows.push(live.item);
-    if (!rows.length) rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始共享会话。"}));
+    if (!rows.length) rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始对话。"}));
     reconcileChildren(chat, rows);
     turn.render();
+  }
+
+  // A change notification only invalidates our view. Never accept messages,
+  // task state or a new target from the lightweight selection check.
+  async function followSelection() {
+    if (polling || saving || document.visibilityState==="hidden" || !state.webPage ||
+        state.hostChanging || directory?.isBusy() || state.composerSkillTrial || panel.open ||
+        !state.conversation?.capabilities?.unified || state.conversationBlocked) return;
+    const scope=getScope(), previous=state.conversation;
+    polling=true;
+    try {
+      const head=await api(path,{scope,timeoutMs:5000,method:"POST",csrf:true,body:{desktop:1,action:"selection"}});
+      if (!scope.current() || saving || directory?.isBusy() || state.hostChanging || state.conversation!==previous ||
+          !Number.isSafeInteger(head.revision) || head.revision<previous.revision) return;
+      const sameSelection=head.revision===previous.revision && head.access===previous.access &&
+          head.activeId===(previous.create ? null : previous.activeId);
+      if (sameSelection && (state.activeStreams.size || head.activity===previous.activity)) return;
+      if (state.activeStreams.size) {
+        // Disposing only this reader is safe once the server durably accepted
+        // the request. In particular, never forward an unacknowledged send.
+        if ([...state.activeStreams.values()].every(s=>s.durable) && state.activeView==="chat") {
+          directory?.saveDraft(previous);
+          await reload(true);
+        }
+        return;
+      }
+      await refresh();
+    } catch {
+      // Periodic full refresh, foregrounding and the atomic send precondition
+      // are independent of this optional early update.
+    } finally {polling=false;}
+  }
+  function follow(result) {
+    directory?.saveDraft(state.conversation);
+    turn.reset();
+    memory.reset();
+    nodes.clear();
+    clearSendError();
+    state.liveMessages.clear();
+    state.localMessages.clear();
+    $("#chat-form").elements.message.value="";
+    state.composerAttachments=[];
+    resetComposer?.();
+    state.conversation=result;
+    turn.adopt(result);
+    state.conversationBlocked=false;
+    alignHost?.();
+    directory?.restoreDraft();
   }
 
   async function refresh({switchingHost = false} = {}) {
@@ -488,9 +559,14 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const result = await request(scope);
       if (!scope.current() || state.activeStreams.size || saving) return false;
       const previous = state.conversation;
-      // Another tab may already have returned to this exact conversation.
-      // Never silently enter a different conversation or a cleared epoch.
-      if (recovering) {
+      if (result.capabilities?.unified && directory) {
+        if (result.revision < previous.revision) return false;
+        if (!turn.owns(result)) {
+          if (state.composerSkillTrial) return false;
+          follow(result);
+        }
+        state.conversationBlocked=false;
+      } else if (recovering) {
         if (!turn.owns(result) || !result.context) return false;
         state.conversationBlocked = false;
       } else if (result.revision !== previous.revision || !turn.owns(result)) {
@@ -499,7 +575,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       state.conversation = result;
       sync();
-      if (result.activeId) {
+      if (result.activeId || result.capabilities?.unified) {
         render();
         if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
       }
@@ -513,7 +589,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   async function change(body) {
     if (saving || state.hostChanging || state.conversationBlocked || state.activeStreams.size) return;
     const preference = body.action === "preference";
-    const switching = ["create", "select", "leave"].includes(body.action)
+    const switching = ["create", "select"].includes(body.action)
       || body.action === "close" && body.conversationId === state.conversation.activeId;
     const hasDraft = turn.hasDraft() || state.composerAttachments.length
       || state.composerSkillChoice || state.composerSkillTrial;
@@ -528,7 +604,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const result = await request(scope, body);
       scope.assertCurrent();
       if (preference) {
-        if (result.activeId !== body.conversationId || result.revision <= state.conversation.revision) {
+        if (result.activeId !== body.conversationId || result.revision < state.conversation.revision ||
+            (!result.capabilities?.unified && result.revision === state.conversation.revision)) {
           block("未能确认会话设置，请刷新对话后核对。");
           return;
         }
@@ -596,7 +673,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return button;
       }
       if (active) {
-        action("leave", "网页退出共享");
         action("clear", "清空记录", "清空「" + item.title + "」在所有成员间共享的历史？此操作无法撤销。");
       } else {
         const member = item.endpointIds.includes(web?.id);
@@ -655,6 +731,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return change({action:"create", title:title.value.trim(), endpointIds});
     });
   }
-  return {directory, bind, reset, sync, block, load, refresh, render, turn, clearSendError, failSend, savePreference,
+  return {directory, bind, reset, sync, block, load, refresh, followSelection, render, turn, clearSendError, failSend, savePreference,
     continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }

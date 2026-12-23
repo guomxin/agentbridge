@@ -13,6 +13,7 @@ import sqlite3
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from agentbridge.core.business_watches import BusinessWatchError
+from agentbridge.core.conversation_heads import paused
 from agentbridge.core.tasks import TaskIntegrityError, TaskNotFound
 
 
@@ -80,6 +81,8 @@ def on_watch_change(service, connection: sqlite3.Connection, event: dict, privat
     for endpoint in endpoints:
         if endpoint["endpoint_id"] not in selected or str(endpoint["client_type"]).lower() in {"web", "webchat"}:
             continue
+        if paused(connection, owner, endpoint["endpoint_id"]):
+            continue
         if endpoint["agent_host"] in {"nanobot", "pi"}:
             from agentbridge.core.endpoint_instances import endpoint_instances
             from agentbridge.workspace.telegram_pilot_links import mirror_binding, mirror_pair_proof, mirror_sender_ids
@@ -128,6 +131,9 @@ def _summary(watch, event, rules):
 
 
 def _current_delivery_watch(service, owner, watch_id, endpoint_id):
+    with service.tasks._connect() as db:
+        if paused(db, owner, endpoint_id):
+            return None
     watches = service.business_watch
     if watches.controls.is_paused(owner):
         return None

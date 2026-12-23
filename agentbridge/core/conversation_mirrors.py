@@ -5,7 +5,7 @@ import time
 from uuid import uuid4
 from hashlib import sha256
 
-from . import conversations as conv, workspace_query_delivery as query, workspace_text_delivery as text
+from . import conversations as conv, conversation_heads as heads, workspace_query_delivery as query, workspace_text_delivery as text
 from .conversation_controls import enabled
 from .chat_mirror import public_mirror_text
 from .endpoint_instances import endpoint_instances
@@ -81,7 +81,8 @@ def pin(db, turn, routes):
         return
     eid = targets[0]
     pointer = conv.cursor(db, row["subject"], eid)
-    if pointer["revision"] and not pointer["active"]:
+    if (heads.paused(db, row["subject"], eid) or
+            (not heads.enabled(db, row["subject"]) and pointer["revision"] and not pointer["active"])):
         return
     candidate = (eid, row["host"], routes[eid]["credential"])
     if not query._pin_destination(
@@ -209,12 +210,14 @@ def current(service, db, row):
     source = _source(db, row["question_id"])
     if (
         not source
+        or heads.paused(db, source["subject"], source["destination"])
         or source["destination"] != row["endpoint_id"]
         or source["subject"] != row["subject"]
         or (source["endpoint"] != row["source"] and not (
             source["channel"]=="telegram" and source["endpoint"]==row["endpoint_id"]
             and source["request_key"].startswith("shared-login-read:")
-            and conv.cursor(db,source["subject"],source["endpoint"])["active"]==source["conversation"]
+            and (heads.enabled(db, source["subject"]) or
+                 conv.cursor(db,source["subject"],source["endpoint"])["active"]==source["conversation"])
             and db.execute("""SELECT 1 FROM telegram_notification_consumers WHERE subject=?
                 AND endpoint_id=? AND source=? AND token_id=?""",
                 (row["subject"],row["endpoint_id"],row["source"],row["token_id"])).fetchone()))
@@ -239,6 +242,11 @@ def current(service, db, row):
         ).fetchone()
     ):
         return None
+    if row["kind"] == "update":
+        task = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?",
+                          (source["id"],)).fetchone()
+        if not task or _notification_started(db, source, task["task"], task["status"]):
+            return None
     value = _content(db, source, row["kind"])
     if not value or sha256(value.encode()).hexdigest() != row["source_hash"]:
         return None
@@ -338,6 +346,30 @@ def reply_conflict(db, route, reply, cid):
         return "请回复已完整送达的原答复，或先在工作台查看原文。本次未操作。"
 
 
+def owns_terminal(db, subject, tid, endpoint):
+    """The original web projection owns this task and destination, even
+    when a later private request to see the card added a second view."""
+    return bool(db.execute("""SELECT 1 FROM conversation_mirror_tasks w
+        JOIN conversation_mirrors m ON m.turn=w.turn
+        JOIN workspace_query_destinations p ON p.question_id=w.turn AND p.endpoint_id=m.destination
+        WHERE w.task=? AND p.subject=? AND m.destination=?""", (tid, subject, endpoint)).fetchone())
+
+
+def _notification_started(db, source, task, status):
+    # A pre-upgrade sender may already have crossed the send boundary. An
+    # unknown receipt owns this exact outcome too. A later verified correction
+    # (for example, unknown -> succeeded) is a different fact.
+    return bool(db.execute("""SELECT 1 FROM telegram_notification_deliveries d
+        JOIN task_events e ON e.event_id=d.event_id AND e.task_id=d.task_id
+        WHERE d.subject=? AND d.task_id=? AND d.endpoint_id=? AND d.kind='public_status'
+        AND d.state IN ('sending','sent','unknown') AND CASE e.event_type
+            WHEN 'task.completed' THEN 'succeeded' WHEN 'task.operation.succeeded' THEN 'succeeded'
+            WHEN 'task.failed' THEN 'failed' WHEN 'task.operation.failed' THEN 'failed'
+            WHEN 'task.canceled' THEN 'canceled' WHEN 'task.interaction.expired' THEN 'expired'
+            WHEN 'task.operation.outcome_unknown' THEN 'outcome_unknown' END=?""",
+        (source["subject"], task, source["destination"], status)).fetchone())
+
+
 def changes(db, subject, endpoint):
     if not enabled("shared-mirror"):
         return
@@ -366,6 +398,8 @@ def changes(db, subject, endpoint):
         from .task_state_rules import ACTIVE_TASK_STATUSES
         if item["latest"] in ACTIVE_TASK_STATUSES:
             continue
-        value = source and _content(db, source, "update")
+        if not source or _notification_started(db, source, item["task"], item["latest"]):
+            continue
+        value = _content(db, source, "update")
         if value:
             text._record(db, {"question_id": item["turn"]}, revision, "update", item["turn"], value)

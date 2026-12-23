@@ -1,10 +1,10 @@
 // In-memory only. Never persist drafts, attachments or signed references in browser storage.
 export function draftKey(view) {
-  return [view.activeId || "private", view.conversations.find(c=>c.id===view.activeId)?.epoch || 0].join("/");
+  return [view.activeId || "empty", view.conversations.find(c=>c.id===view.activeId)?.epoch || 0].join("/");
 }
 
 export function blankView(view, create) {
-  const endpointIds = create.endpointIds || view.endpoints.filter(e=>e.channel==="web").map(e=>e.id);
+  const endpointIds = create.endpointIds || view.endpoints.filter(e=>e.channel==="web" || e.approved).map(e=>e.id);
   const draft = {id:"draft", epoch:0, available:true, title:create.title || "新对话", endpointIds};
   const outgoing={...create};
   delete outgoing.mode;
@@ -31,7 +31,7 @@ export function syncUpdate(item, target, mode) {
 export function scopeSelection(view, selected, mode, current) {
   const members=view.endpoints.filter(e=>selected.includes(e.id));
   if (selected.length!==members.length || !members.some(e=>e.channel==="web" && e.id===current)) return;
-  if (members.length===1) return {action:"resetTemplate"};
+  if (members.length===1 && !view.capabilities?.unified) return {action:"resetTemplate"};
   const hasTelegram=members.some(e=>e.channel==="telegram") && view.capabilities?.["shared-mirror"];
   return {action:"template",endpointIds:selected,mode:hasTelegram ? mode : "off"};
 }
@@ -39,6 +39,7 @@ export function scopeSelection(view, selected, mode, current) {
 export function createDirectory({document,$,state,api,getScope,turn,toast,reload,restoreComposer,request,sync,change,refresh,confirm}) {
   const rail=$("#thread-directory");
   if (!rail?.querySelector) return;
+  const history=$("#legacy-messages"), historyContent=$("#legacy-content");
   const input=$("#chat-form").elements.message;
   const list=$("#thread-list"), query=$("#thread-query"), menu=$("#thread-edit");
   const drafts=new Map(), checks=new Map();
@@ -46,11 +47,13 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   const rename=$("#thread-rename"), inlineName=$("#thread-inline-name");
   const host=()=>state.hostChoices?.default_instance_id;
   const web=()=>state.conversation?.endpoints.find(e=>e.channel==="web" && e.instanceId===host());
-  let walking=false, renaming, oneOff=false, fields=[], changingSync=false;
+  let renaming, fields=[], changingSync=false;
   let frozenTarget, confirmingScope;
-  let archived=false, offset=0, account, editing, blank, timer, serial=0, busy=false, current, stamp;
+  let archived=false, offset=0, account, editing, timer, serial=0, busy=false, current, stamp;
   const post=async body=>{
     const scope=getScope();
+    if (body.action==="archive" && state.conversation?.capabilities?.unified)
+      body={...body,expectedRevision:state.conversation.revision,requestKey:crypto.randomUUID()};
     const result=await api("/api/conversations",{method:"POST",csrf:true,scope,body:{desktop:1,...body}});
     scope.assertCurrent();
     return result;
@@ -59,6 +62,8 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     ++serial;
     clearTimeout(timer);
     rail.hidden=true;
+    if (history.open) history.close();
+    historyContent.replaceChildren();
     if (menu.open) menu.close();
     if (defaults.open) defaults.close();
     defaults.inert=menu.inert=inline.inert=false;
@@ -75,7 +80,6 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     editing=current=stamp=null;
     if (!state.account || account!==state.account) {
       account=state.account;
-      blank=null;
       drafts.clear();
       checks.clear();
       offset=0;
@@ -85,7 +89,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   }
   function decorate(view) {
     if (account!==state.account) reset();
-    return blank && view.capabilities?.directory ? blankView(view,blank) : view;
+    // A provisional empty view has no membership or history of its own.
+    // First dispatch creates a central thread in the same transaction.
+    return view.capabilities?.unified && view.access==="empty" && !view.activeId ? blankView(view,{}) : view;
   }
   function button(label,action) {
     const el=document.createElement("button");
@@ -108,6 +114,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (offset && !result.items.length) {offset=0; return read();}
       rail.hidden=false;
       $("#thread-archive").textContent=archived?"返回最近":"已归档";
+      $("#thread-legacy").hidden=!archived || !view.capabilities.unified;
       $("#thread-label").textContent=archived?"已归档":"最近会话";
       $("#thread-prev").disabled=!offset;
       $("#thread-next").disabled=!result.more;
@@ -153,57 +160,58 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
-      if (state.webPage && view.activeId && !view.create && globalThis.history?.state?.workspaceThread!==view.activeId) {
-        const h=globalThis.history, next={...h.state,workspaceThread:view.activeId};
-        if (!walking && h.state?.workspaceThread) h.pushState(next,"");
-        else h.replaceState(next,"");
-      }
+      // Browser history is not a cursor. A reload or Back must never select
+      // an old topic on every other device.
       void read();
     }
   }
-  async function navigate(item, custom) {
+  function saveDraft(old) {
+    if (!old || account!==state.account) return;
+    if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
+      drafts.set(draftKey(old),{value:input.value, files:[...state.composerAttachments],
+        choice:state.composerSkillChoice,context:turn.saveDraft()});
+  }
+  function restoreDraft() {
+    const view=state.conversation;
+    if (!view || account!==state.account || state.conversationBlocked) return;
+    const key=draftKey(view), saved=drafts.get(key);
+    if (!saved || !view.conversations.some(c=>c.id===view.activeId && c.available)) return;
+    input.value=saved.value;
+    state.composerAttachments=saved.files;
+    turn.restoreDraft(saved.context);
+    restoreComposer(saved.choice);
+    drafts.delete(key);
+  }
+  async function navigate(item) {
     if (busy || state.conversationBlocked || state.hostChanging) return;
-    if (!item && custom && (blank || drafts.has("draft/0"))) {
-      return toast("已有未发送的新对话，请先返回该草稿。",true);
-    }
-    const detachable=state.webPage && !blank && state.activeStreams.size && [...state.activeStreams.values()].every(s=>s.durable);
+    const detachable=state.webPage && state.activeStreams.size && [...state.activeStreams.values()].every(s=>s.durable);
     if (!detachable && (state.activeStreams.size || input.disabled)) return toast("请等待本轮结束。",true);
-    if (state.composerSkillTrial) return toast("请先退出助手试用。",true);
+    if (state.composerSkillTrial) return toast("请先完成或取消助手试用。",true);
     const scope=getScope(), old=state.conversation;
-    if (old.activeId===item?.id || (!item && blank)) {
-      if (item?.ticket) await turn.locate(item.ticket);
+    if (item && old.activeId===item.id) {
+      if (item.ticket) await turn.locate(item.ticket);
       else input.focus();
       return;
     }
+    if (!old.capabilities?.unified) return toast("请更新工作台后再切换会话。",true);
     busy=true;
+    scope.replace("conversation-read").dispose();
     $("#chat-form").inert=true;
     try {
-      if (item) await request(scope,{action:"select",conversationId:item.id});
+      const result=await request(scope,item ? {action:"select",conversationId:item.id,epoch:item.epoch} : {action:"create"});
       scope.assertCurrent();
-      if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice || old.create?.title)
-        drafts.set(draftKey(old),{value:input.value,files:state.composerAttachments,choice:state.composerSkillChoice,
-          context:turn.saveDraft(),blank:old.create});
-      const template=old.defaultScope;
-      const candidate=custom || drafts.get("draft/0")?.blank || {...template};
-      if (!item && candidate.endpointIds && !candidate.endpointIds.includes(web()?.id)) {
-        toast("当前网页宿主不在范围内，请切换宿主或修改新对话默认设置。",true);
-        return;
-      }
-      blank=item ? null : candidate;
+      if (!result.activeId) throw Error("missing selection");
+      saveDraft(old);
       await reload(true);
-      if (account!==state.account || state.conversationBlocked || state.conversation?.activeId!==(item?.id||"draft")) return;
-      const key=draftKey(state.conversation), saved=drafts.get(key);
-      if (saved) {
-        input.value=saved.value;
-        state.composerAttachments=saved.files;
-        turn.restoreDraft(saved.context);
-        restoreComposer(saved.choice);
-        drafts.delete(key);
-      }
+      if (account!==state.account || state.conversationBlocked || state.conversation?.activeId!==result.activeId) return;
+      restoreDraft();
       if (item?.ticket) await turn.locate(item.ticket);
       else input.focus();
     } catch {
-      if (scope.current()) toast("未切换。请检查会话成员和当前宿主。",true);
+      if (scope.current()) {
+        toast("未能确认切换结果，正在核对当前会话。",true);
+        await refresh();
+      }
     } finally {busy=false;sync();}
   }
   function endRename() {
@@ -214,7 +222,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   }
   function updateHeader() {
     const view=state.conversation;
-    current=view.create ? view.conversations[0] : view.activeDirectory;
+    current=view.create ? null : view.activeDirectory;
     if (current?.id!==view.activeId) current=null;
     if (renaming && (renaming.id!==current?.id || renaming.epoch!==current.epoch)) endRename();
     rename.hidden=!current;
@@ -225,7 +233,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const pause=$("#thread-pause");
     pause.hidden=!target?.paused && !target?.archived;
     pause.textContent=target?.archived ? "归档中，已暂停同步" :
-      target?.paused ? "私聊已暂停，可用 /threads 恢复" : "";
+      target?.paused ? "推送已暂停，可用 /resume 恢复" : "";
     if (!target) {frozenTarget=null;return;}
     quick.title="仅更改当前宿主（"+target.instance+"），不补发历史";
     if (!changingSync) {
@@ -251,7 +259,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
         item.syncRevision++;
       }
       await refresh();
-      if (scope.current()) toast("已更新本会话当前宿主的同步设置。");
+      if (scope.current()) toast("已更新当前宿主的消息推送设置。");
     } catch {
       if (scope.current()) {
         await refresh();
@@ -278,8 +286,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       return row;
     });
     $("#thread-members").replaceChildren(...rows);
-    $("#thread-leave").hidden=$("#thread-clear").hidden=session.activeId!==item.id;
-    $("#thread-fork").disabled=!web() || !!blank || drafts.has("draft/0");
+    $("#thread-clear").hidden=session.activeId!==item.id;
     menu.showModal();
   }
   async function lifecycle(action) {
@@ -293,7 +300,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       return;
     }
     menu.close();
-    await change({action,conversationId:item.id});
+    await change({action,conversationId:item.id,epoch:item.epoch});
   }
   async function save(payload, direct=false) {
     if (busy || state.conversationBlocked) return;
@@ -301,15 +308,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     busy=inline.inert=menu.inert=true;
     try {
       if (payload.action==="rename" && !payload.title) throw Error("title");
-      if (payload.id==="draft") {
-        if (!blank || !state.conversation.create || /[\p{C}]|:\/\/|www\.|@|密码|口令|密钥|验证码|token|cookie|secret|password|[0-9]{7}/iu.test(payload.title)) {
-          toast("请输入可公开显示的名称，请勿包含链接或凭据。",true);
-          return;
-        }
-        blank.title=payload.title;
-        state.conversation.create.title=payload.title;
-        state.conversation.conversations[0].title=payload.title;
-      } else {
+      {
         await post(payload);
         if (!scope.current()) return;
         if (payload.action==="rename") {
@@ -348,34 +347,31 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   function updateScope() {
     confirmingScope=null;
     $("#thread-scope-error").textContent="";
-    $("#template-save").textContent=oneOff ? "打开空白对话" : "保存默认设置";
+    $("#template-save").textContent="保存设置";
     const paired=fields.some(({node,endpoint})=>endpoint.channel==="telegram" && node.checked);
     const mode=$("#template-mode");
-    $("#thread-policy").hidden=oneOff || !state.conversation.capabilities["shared-mirror"];
+    $("#thread-policy").hidden=!state.conversation.capabilities["shared-mirror"];
     mode.disabled=!paired;
     if (!paired) mode.value="off";
-    $("#thread-policy-help").textContent=oneOff ? "新会话默认不推送，可进入后单独开启。" :
-      paired ? "仅同步至处理本轮的宿主所对应的本人私聊，不补发历史。" : "选择本人私聊后可设置同步方式。";
+    $("#thread-policy-help").textContent=paired ?
+      "只向处理本轮的宿主对应的本人私聊推送。关闭推送仍可在已连接入口接续。" : "选择本人私聊后可设置消息推送。";
   }
-  function openDefaults(item) {
+  function openDefaults() {
     const view=state.conversation;
     if (busy || !web() || state.conversationBlocked) return;
-    oneOff=!!item;
-    const ids=oneOff ? view.conversations.find(c=>c.id===item.id)?.endpointIds : view.defaultScope?.endpointIds;
-    $("#thread-defaults-title").textContent=oneOff ? "为新对话选择成员" : "新对话默认设置";
-    $("#thread-scope-info").textContent=oneOff ? "另开空白对话，不带入原会话的消息，也不更改默认设置。" :
-      "按账号保存，已有会话不变。"+(blank ? "保存后同时更新当前未发送的新对话范围。" : "仅选当前网页时，新对话跟随所选宿主。");
-
+    const ids=view.defaultScope?.endpointIds;
+    $("#thread-defaults-title").textContent="已连接入口与消息推送";
+    $("#thread-scope-info").textContent="所有已授权入口共用当前话题。勾选私聊允许它访问之后新建的会话，不开放历史记录。";
     $("#thread-web").replaceChildren();
     $("#thread-private").replaceChildren();
     fields=view.endpoints.map(endpoint=>{
       const label=document.createElement("label"), node=document.createElement("input");
       node.type="checkbox";
-      node.disabled=endpoint.id===web().id;
-      node.checked=node.disabled || !!ids?.includes(endpoint.id);
+      node.disabled=endpoint.channel==="web";
+      node.checked=node.disabled || (ids ? ids.includes(endpoint.id) : endpoint.approved===true);
       node.onchange=updateScope;
       const text=document.createElement("span");
-      text.textContent=endpoint.label+(node.disabled ? "（当前网页）" : "");
+      text.textContent=endpoint.label+(endpoint.id===web().id ? "（当前网页）" : "");
       label.append(node,text);
       $(endpoint.channel==="telegram" ? "#thread-private" : "#thread-web").append(label);
       return {node,endpoint};
@@ -392,11 +388,6 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const policy=scopeSelection(state.conversation,ids,$("#template-mode").value,web()?.id);
     const error=$("#thread-scope-error");
     if (!policy) {error.textContent="入口已变化，请重新选择。";return;}
-    if (oneOff) {
-      defaults.close();
-      await navigate(null,{endpointIds:ids});
-      return;
-    }
     if (policy.mode && policy.mode!=="off" && confirmingScope!==JSON.stringify(policy)) {
       confirmingScope=JSON.stringify(policy);
       error.textContent="请确认向勾选的本人 Telegram 私聊同步对应宿主的"+
@@ -414,14 +405,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (policy.action==="template" && (!saved || saved.mode!==policy.mode ||
           saved.endpointIds.length!==ids.length || !ids.every(id=>saved.endpointIds.includes(id))) ||
           policy.action==="resetTemplate" && saved) throw Error("conflict");
-      const view=state.conversation;
-      view.defaultScope=saved;
-      if (blank && view.create) {
-        blank={...saved,...(blank.title ? {title:blank.title} : {})};
-        state.conversation=blankView({...view,conversations:view.conversations.filter(c=>c.id!=="draft")},blank);
-      }
+      state.conversation.defaultScope=saved;
       defaults.close();
-      toast("已保存新对话默认设置。已有会话保持不变。");
+      toast("已保存入口与消息推送设置，原会话权限保持不变。");
     } catch {
       if (scope.current()) error.textContent="未能确认保存结果，请重新打开设置核对可用入口。";
     } finally {
@@ -429,7 +415,30 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (scope.current()) sync();
     }
   }
+  async function readHistory() {
+    if (!archived || !state.conversation?.capabilities?.unified || !web() || state.hostChanging) return;
+    const selectedHost=host(), scope=getScope().replace("previous-messages");
+    historyContent.textContent="正在读取…";
+    history.showModal();
+    history.onclose=()=>{scope.dispose();historyContent.replaceChildren();};
+    try {
+      const {messages}=await api("/api/chat/history?limit=200",{scope});
+      if (!scope.current() || !history.open || selectedHost!==host()) return;
+      historyContent.replaceChildren();
+      for (const row of messages || []) {
+        if (row.instanceId!==selectedHost || !["user","assistant"].includes(row.role) || !row.text) continue;
+        const label=document.createElement("strong"), content=document.createElement("p");
+        label.textContent=(row.role==="user" ? "我" : "助手") + " · " + (row.timestamp || "");
+        content.textContent=String(row.text).replace(/https?:\/\/\S+/gi,"[历史链接已隐藏]");
+        historyContent.append(label,content);
+      }
+      if (!historyContent.childElementCount) historyContent.textContent="此宿主暂无历史消息。";
+    } catch {
+      if (scope.current()) historyContent.textContent="暂时无法读取以前的消息。";
+    }
+  }
   function bind() {
+    $("#thread-legacy").onclick=readHistory;
     $("#thread-settings").onclick=()=>openDefaults();
     $("#thread-dismiss").onclick=()=>defaults.close();
     $("#thread-reset").onclick=()=>{
@@ -438,12 +447,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     };
     $("#template-mode").onchange=updateScope;
     $("#thread-scope").onsubmit=applyScope;
-    $("#thread-fork").onclick=()=>{
-      const item=editing;
-      menu.close();
-      openDefaults(item);
-    };
-    for (const action of ["leave","clear","close"]) $("#thread-"+action).onclick=()=>lifecycle(action);
+    for (const action of ["clear","close"]) $("#thread-"+action).onclick=()=>lifecycle(action);
     quick.onchange=changeSync;
     rename.onclick=()=>{
       if (!current || busy) return;
@@ -484,16 +488,12 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       } catch {$("#thread-error").textContent="无法恢复，请刷新后重试。";}
     };
     query.oninput=()=>{offset=0;clearTimeout(timer);timer=setTimeout(read,180);};
-    globalThis.addEventListener("popstate",async e=>{
-      if (!state.webPage || !state.conversation) return;
-      const item=state.conversation.conversations.find(c=>c.id===e.state?.workspaceThread && c.available);
-      if (!item) return;
-      walking=true;
-      try {await navigate(item);} finally {walking=false;}
-    });
+    globalThis.addEventListener("popstate",()=>{if (state.webPage) void refresh();});
     globalThis.addEventListener("beforeunload",e=>{
       if (drafts.size||turn.hasDraft()||state.composerAttachments.length) {e.preventDefault();e.returnValue=true;}
     });
   }
-  return {reset,bind,decorate,update,read,created:()=>{blank=null;}};
+  return {reset,bind,decorate,update,read,saveDraft,restoreDraft,navigate,
+    isBusy:()=>busy||menu.open||defaults.open||!!renaming,
+    created:()=>{drafts.delete("draft/0");}};
 }

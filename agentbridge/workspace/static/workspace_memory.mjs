@@ -220,7 +220,7 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
       const control=button((checked?"暂停":"开启")+label,()=>{
         const change={reading:data.reading,writing:data.writing,[key]:!checked};
         if (checked) return request("settings",change);
-        review(key==="reading"?"允许在指定的共享会话、入口和用途使用已确认条目。独立会话不读取。":
+        review(key==="reading"?"允许在指定的共享会话、入口和用途使用已确认条目。历史私有记录不会自动加入。":
           "允许本人添加设置和提出记忆建议。聊天建议需要你逐项确认，不自动保存为有效记忆。","settings",change,"确认开启");
       });
       control.setAttribute("aria-pressed",String(checked));

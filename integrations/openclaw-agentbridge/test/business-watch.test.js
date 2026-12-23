@@ -149,7 +149,7 @@ test('a selected workspace skill trial cannot create or change persistent watche
   assert.equal(h.calls.length, 0);
 });
 
-function notificationHarness(validation, { pauseAdapter = false } = {}) {
+function notificationHarness(validation, { pauseAdapter = false, onSend } = {}) {
   const calls = [], sent = [], order = [];
   const adapterEntered = Promise.withResolvers(), adapterGate = Promise.withResolvers();
   const sessionKey = 'agent:main:telegram:direct:1001';
@@ -177,7 +177,7 @@ function notificationHarness(validation, { pauseAdapter = false } = {}) {
       async loadAdapter() {
         order.push('loadAdapter'); adapterEntered.resolve();
         if (pauseAdapter) await adapterGate.promise;
-        return { async sendPayload(value) { order.push('send'); sent.push(value); } };
+        return { async sendPayload(value) { order.push('send'); sent.push(value); return onSend?.(value); } };
       },
     } } } } });
   const router = { restoreSessionBinding: () => true };
@@ -337,4 +337,26 @@ test('invalid final authorization after adapter load neither sends nor acknowled
     assert.equal(h.sent.length, 0);
     assert.equal(h.calls.filter(call => call.name.endsWith('_ack')).length, 0);
   } finally { h.releaseAdapter(); await running.catch(() => {}); h.coordinator.stopAll(); }
+});
+
+test('a scheduled Telegram message has a quotable receipt only after one confirmed private send', async () => {
+  const receipt = {channel:'telegram', accountId:'default', chatId:'1001', messageId:'91'};
+  for (const [onSend, accepted] of [
+    [() => receipt, true], [() => ({...receipt,chatId:'1002'}), false],
+    [() => undefined, false], [() => { throw Error('uncertain'); }, false],
+    [args => { args.onDeliveryResult(receipt); return {...receipt,messageId:92}; }, false],
+  ]) {
+    const h = notificationHarness({allowed:true}, {onSend});
+    try {
+      await h.run({...h.notification, attemptCount:1, scheduled:true, deliveryMode:'timeline_message',
+        task:null,event:null,message:'合成定时简报',requiresRouteCheck:true});
+      const acks = h.calls.filter(c => c.name === 'agentbridge_host_notification_ack');
+      assert.equal(h.sent.length,1);
+      assert.equal(h.sent[0].cfg.channels.telegram.retry.attempts,1);
+      assert.equal(acks.length,1);
+      assert.equal(acks[0].args.succeeded,accepted);
+      assert.equal(acks[0].args.attempt_count,1);
+      assert.equal(acks[0].args.telegram_message_id, accepted ? 91 : undefined);
+    } finally { h.coordinator.stopAll(); }
+  }
 });

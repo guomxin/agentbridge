@@ -7,7 +7,7 @@ import secrets
 import time
 from uuid import uuid4
 
-from . import conversations as conv, conversation_context as context_store
+from . import conversations as conv, conversation_context as context_store, conversation_heads as heads
 from . import conversation_decisions as decisions, conversation_pages as pages
 from .chat_mirror import public_mirror_text
 from .endpoint_instances import instance_key
@@ -30,7 +30,9 @@ def web_selection(db, subject, selection):
         return None
     if (
         not isinstance(selection, dict)
-        or set(selection) - {"context"} != {"id", "revision"}
+        or set(selection) - {"context","epoch"} != {"id", "revision"}
+        or heads.enabled(db, subject) and ("epoch" not in selection or not selection["id"])
+        or "epoch" in selection and (type(selection["epoch"]) is not int or selection["epoch"] != status.get("epoch"))
         or type(selection["revision"]) is not int
         or selection["revision"] != status["revision"]
         or selection["id"] != status["active"]
@@ -43,7 +45,7 @@ def _hash(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, files=None):
+def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, files=None, digest_selection=None):
     routes = conv.endpoints(db, subject)
     eid = dispatch["origin_endpoint_id"]
     route = routes.get(eid)
@@ -62,6 +64,10 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         message,
         dispatch["dispatch_id"], context=context,
     )
+    if digest_selection is not None:
+        db.execute("UPDATE conversation_turn_bindings SET preference='null' WHERE turn=?", (turn,))
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.digestSelection',json(?))
+                      WHERE turn=?""", (json.dumps(digest_selection), turn))
     from . import conversation_mirrors
     conversation_mirrors.pin(db,turn,routes)
     if files:
@@ -101,6 +107,12 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     )
     if dispatch and pages.surface()!="web":
         db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)",(turn,pages.surface()))
+    if heads.enabled(db, subject):
+        source = pages.surface() if dispatch else eid
+        db.execute("INSERT INTO conversation_turn_bindings VALUES(?,?,?,?)",
+                   (turn, route["generation"], source, json.dumps(decisions.preference(db, cid))))
+        if route["channel"] == "telegram":
+            db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)", (turn,source))
     context_store.capture(db, turn, route, context, incoming=incoming)
     if business_reply:
         from .conversation_inbox import bind
@@ -130,6 +142,10 @@ def terminal(db, dispatch, event):
 def _current(db, row, routes, *, service=None):
     surface = "web" if row["channel"] == "web" else row["endpoint"]
     pointer = conv.cursor(db, row["subject"], surface)
+    binding = db.execute("SELECT generation FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
+    if binding and (not conv._matches(routes.get(row["endpoint"]), binding[0])
+                    or row["endpoint"] not in conv.members(db,row["conversation"])):
+        return False
     return (
         pages.live(db,row,pointer)
         and conv.available(db, row["conversation"], routes)
@@ -212,7 +228,15 @@ def web_text(store, dispatch, *, run=None, service=None):
 def _command(db, subject, routes, eid, text, message_id):
     status = conv.cursor(db, subject, eid)
     generation = routes[eid]["generation"]
+    key = conv.digest(generation, message_id)
+    if text == "/private":
+        return "网页和电报已统一会话。发送 /pause 可暂停此私聊的主动推送，发送 /resume 恢复。"
+    if text in ("/pause", "/resume"):
+        heads.pause(db, subject, eid, text == "/pause")
+        return "已暂停此私聊的主动推送。" if text == "/pause" else "已恢复此私聊后续的主动推送，不补发历史。"
     if text == "/threads":
+        db.execute("DELETE FROM conversation_head_choices WHERE subject=? AND endpoint=?", (subject, eid))
+
         db.execute("DELETE FROM conversation_choices WHERE endpoint=? AND subject=?", (eid, subject))
         rows = db.execute(
             """SELECT c.* FROM conversations c JOIN conversation_members m ON c.id=m.conversation
@@ -229,22 +253,31 @@ def _command(db, subject, routes, eid, text, message_id):
                 "INSERT INTO conversation_choices VALUES(?,?,?,?,?,?,?)",
                 (eid, subject, code, row["id"], row["epoch"], generation, time.time() + 300),
             )
+            db.execute("INSERT INTO conversation_head_choices VALUES(?,?,?,?)",
+                       (subject, eid, code, status["revision"]))
             prefix = "当前 · " if status["active"] == row["id"] else ""
             lines.append(prefix + row["title"] + "  /use " + code)
-        lines.append("/newchat 名称 创建本私聊会话，/private 返回独立模式并暂停镜像。收到其他会话的消息，请先切换再回复。")
+        lines.append("/newchat 名称 新建并切换全局会话。/pause 暂停此私聊推送，/resume 恢复。")
         lines.append("选中会话后可回复原待办清单，发送「处理上面的所有补签申请」先看候选。准备核对后仍需单独授权。")
         return "\n".join(lines)
-    if text == "/private":
-        conv.point(db, subject, eid, None, message_id)
-        db.execute("UPDATE conversation_mirrors SET paused=1 WHERE destination=?",(eid,))
-        return "本私聊已切回独立模式。"
     if text == "/newchat" or text.startswith("/newchat "):
-        title = text[8:].strip() or "Telegram 新会话"
+        if eid not in heads.approved(db,subject,routes):
+            return "请先在工作台的已连接入口确认此私聊可以加入新会话。"
+        before = heads.prepare(db,subject,eid,key,status["revision"],[generation,text])
+        if not before:
+            return "已处理本次切换。"
         try:
-            conv.create(db, subject, title, routes, [eid], message_id)
+            cid = heads.create(db, subject, routes, text[8:].strip() or None, required=eid)
         except ValueError:
-            return "无法创建。请检查名称或关闭不再使用的会话。"
-        return "已创建仅此私聊可用的文字会话，跨端共享请在网页上选择入口。"
+            return "无法创建。请检查名称或会话数量。"
+        heads.move(db, before, cid, "create", message_id)
+        return "已新建会话，工作台和已获准的电报入口会自动跟随。"
+    if not re.fullmatch(r"/use [0-9a-f]{8}",text):
+        return "请发送 /threads 查看当前可用会话。"
+    if not db.execute("""SELECT 1 FROM conversation_head_choices
+        WHERE subject=? AND endpoint=? AND code=? AND revision=?""",
+        (subject,eid,text[5:],status["revision"])).fetchone():
+        return "会话选择已更新，请发 /threads 重新选择。"
     target = db.execute(
         """SELECT c.* FROM conversation_choices t JOIN conversations c
         ON c.id=t.conversation AND c.subject=t.subject AND c.epoch=t.epoch
@@ -255,22 +288,30 @@ def _command(db, subject, routes, eid, text, message_id):
     if not target or not conv.available(db, target["id"], routes):
         return "会话不可用，请发 /threads 查看。"
     db.execute("DELETE FROM conversation_choices WHERE endpoint=? AND subject=?", (eid, subject))
-    conv.point(db, subject, eid, target["id"], message_id)
+    before = heads.prepare(db, subject, eid, key, status["revision"], [generation,text])
+    if before:
+        heads.move(db, before, target["id"], "select", message_id)
     return "已切换至文字会话「" + target["title"] + "」。"
 
 
 def _receive(db, subject, routes, route, data, service=None):
     eid = route["id"]
     key = data["requestKey"]
+    modern = type(data.get("headProtocol")) is int and data["headProtocol"] == 1
+    if modern or heads.pending(db, subject):
+        heads.activate(db, subject, routes)
+    unified = heads.enabled(db, subject)
     status = conv.cursor(db, subject, eid)
     kind = data.get("kind")
+    if not modern and (unified or kind == "command" or not status["active"]):
+        return dict(mode="stop", reason="请先更新机器人连接，再在统一会话中发送。")
     stamp = data.get("receivedAt")
     signature = conv.digest(kind, data.get("inputHash"), data.get("command"), stamp)
     if kind=="media":
         if (type(data.get("count")) is not int or not 1<=data["count"]<=decisions.media.LIMIT or "replyTo" in data
                 or stamp is None or type(stamp) is not int or stamp+decisions.media.TTL<=time.time()
                 or (data.get("album") is not None and not re.fullmatch(r"[0-9a-f]{64}",str(data["album"])))):
-            return STOP if status["active"] else LEGACY
+            return STOP
         signature=conv.digest(signature,data["count"],data.get("album"))
     if "replyTo" in data:
         if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63:
@@ -279,7 +320,7 @@ def _receive(db, subject, routes, route, data, service=None):
     pinned = (key, subject, eid, route["generation"], signature)
     prior = db.execute("SELECT * FROM conversation_intakes WHERE request_key=?", (key,)).fetchone()
     if prior:
-        if tuple(prior)[:-1] != pinned or prior["mode"] == "stop":
+        if tuple(prior)[:-1] != pinned or prior["mode"] != "shared":
             return STOP
         return dict(mode=prior["mode"])
     message_id = int(key.rsplit(":", 1)[-1])
@@ -297,17 +338,41 @@ def _receive(db, subject, routes, route, data, service=None):
         or stamp > time.time() + 60
         or (stamp == status["changed"] and previous is None)
         or (previous is not None and message_id <= previous)
+        or unified and not heads.accept_message(db,subject,route,message_id,stamp)
     ):
         result = STOP
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
+    elif kind == "text" and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
+        result = STOP
     elif (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
         _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data, business_reply=True)
         result = dict(mode="shared")
     elif conflict:
         result = dict(mode="stop",reason=conflict)
+    elif unified and status["choosing"]:
+        result = dict(mode="stop",reason="请发 /threads 选择要继续的对话，或发 /newchat 开始新对话。")
+    elif unified and not status["active"]:
+        if ("replyTo" in data or kind not in ("text","media")
+                or kind == "media" and not decisions.media.enabled("files")
+                or not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
+                or eid not in heads.approved(db,subject,routes)):
+            result = dict(mode="stop", reason="请发 /threads 选择可用会话，并在工作台确认此私聊已获准。")
+        else:
+            before = heads.prepare(db,subject,eid,conv.digest(route["generation"],message_id),
+                                   status["revision"],[route["generation"],signature])
+            if not before:
+                return STOP
+            cid = heads.create(db, subject, routes, required=eid)
+            heads.move(db,before,cid,"first",message_id)
+            turn = _enqueue(db,subject,cid,routes,eid,key,data["inputHash"],incoming=data)
+            if kind == "media":
+                decisions.media.telegram_receive(db,turn,route,data)
+            result = dict(mode="shared")
     elif not status["active"]:
-        result = LEGACY
+        result = STOP
+    elif unified and not heads.access(db,status["active"],routes,eid):
+        result = dict(mode="stop",reason="当前会话在此入口不可用，请发 /threads 选择可用会话。")
     elif kind == "media" and not decisions.media.enabled("files"):
         result = dict(mode="stop", reason="共享附件已暂停。")
     elif (
@@ -322,14 +387,13 @@ def _receive(db, subject, routes, route, data, service=None):
     else:
         result = dict(
             mode="stop",
-            reason="共享会话当前不可用或消息格式不支持。请发 /threads 查看会话或 /private 返回独立模式。",
+            reason="共享会话当前不可用或消息格式不支持。请发 /threads 查看会话。",
         )
-    if result["mode"] != "legacy":
-        # Some older receipts carry only the role-specific message key. Keep
-        # these tombstones even after a clear, a close or a new pairing.
-        for role in ("user", "assistant"):
-            projected = timeline_message_key(route["hostType"], route["instanceId"], eid, key, role)
-            db.execute("INSERT OR IGNORE INTO conversation_excluded_history VALUES(?,?)", (subject, projected))
+    # Some older receipts carry only the role-specific message key. Keep
+    # these tombstones even after a clear, a close or a new pairing.
+    for role in ("user", "assistant"):
+        projected = timeline_message_key(route["hostType"], route["instanceId"], eid, key, role)
+        db.execute("INSERT OR IGNORE INTO conversation_excluded_history VALUES(?,?)", (subject, projected))
     db.execute("INSERT INTO conversation_intakes VALUES(?,?,?,?,?,?)", (*pinned, result["mode"]))
     return result
 
@@ -466,7 +530,7 @@ def host_call(store, subject, token, host, action, data, *, service=None):
     if not isinstance(key, str) or not isinstance(endpoint, str):
         return STOP
     tg = endpoint.startswith("telegram:")
-    if tg and not re.fullmatch("tg:" + re.escape(endpoint[9:]) + ":[1-9][0-9]*", key):
+    if tg and not re.fullmatch("tg:" + re.escape(endpoint[9:]) + ":[1-9][0-9]{0,17}", key):
         return STOP
     if not tg and action == "open" and not key.startswith("shared:"):
         return LEGACY
@@ -493,18 +557,6 @@ def host_call(store, subject, token, host, action, data, *, service=None):
             None,
         )
         if not route:
-            if gateway and tg and action == "receive" and data.get("kind") != "command":
-                # First-ever private intake may precede legacy endpoint enrollment.
-                known = db.execute(
-                    "SELECT 1 FROM client_endpoints WHERE agent_host='openclaw' AND endpoint_key=?", (endpoint,)
-                ).fetchone()
-                if (
-                    not known
-                    and not db.execute(
-                        "SELECT 1 FROM conversation_intakes WHERE request_key=?", (key,)
-                    ).fetchone()
-                ):
-                    return LEGACY
             return STOP
         if gateway and tg and (not route.get("routeRef") or route["routeRef"] != data.get("routeRef")):
             return STOP
@@ -516,16 +568,6 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                           AND request_key=?""",
             (subject, eid, route["instanceId"], key),
         ).fetchone()
-        if not row and tg and action == "open":
-            intake = db.execute(
-                """SELECT mode FROM conversation_intakes WHERE request_key=? AND subject=?
-                AND endpoint=? AND generation=?""",
-                (key, subject, eid, route["generation"]),
-            ).fetchone()
-            if (intake and intake[0] == "legacy") or (
-                not intake and not conv.cursor(db, subject, eid)["revision"]
-            ):
-                return LEGACY
         if not row or not _current(db, row, routes, service=service):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):
                 conv.stop_turns(db, "id=?", (row["id"],))

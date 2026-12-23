@@ -35,6 +35,10 @@ async function fixture(data = active) {
     if (!elements.has(selector)) elements.set(selector, document.createElement("div"));
     return elements.get(selector);
   };
+  if (data.capabilities?.unified) {
+    $("#thread-directory").querySelector = () => null;
+    $("#thread-query").value = "";
+  }
   const input = $("#chat-form textarea[name='message']");
   input.value = "";
   $("#chat-form").elements = {message:input};
@@ -69,7 +73,13 @@ async function fixture(data = active) {
     reload:switching => f.reloads.push(switching),
   });
   ui.reset();
-  ui.bind();
+  const previous = globalThis.addEventListener;
+  globalThis.addEventListener ??= () => {};
+  try { ui.bind(); }
+  finally {
+    if (previous) globalThis.addEventListener = previous;
+    else delete globalThis.addEventListener;
+  }
   await ui.load(scope);
   ui.sync();
   return Object.assign(f, {ui, open:$("#conversation-open").events.click,
@@ -100,12 +110,12 @@ test("create selects the current web endpoint and only explicitly checked additi
   assert.deepEqual(f.reloads, [true]);
 });
 
-test("switching web and leaving web preserve Telegram membership; global clear and close require confirmation", async () => {
+test("web switching never offers a private fallback; global clear and close require confirmation", async () => {
   const f = await fixture();
   await f.open();
   assert.match(f.$("#conversation-list").textContent, /NanoBot · Telegram（使用中）/);
   for (const [label, action, conversationId] of [
-    ["进入会话","select","b"], ["网页退出共享","leave","a"], ["清空记录","clear","a"], ["永久关闭","close","a"],
+    ["进入会话","select","b"], ["清空记录","clear","a"], ["永久关闭","close","a"],
   ]) {
     const button = f.action(label);
     if (["clear","close"].includes(action)) {
@@ -116,7 +126,8 @@ test("switching web and leaving web preserve Telegram membership; global clear a
     await button.events.click();
     assert.deepEqual(f.posts.pop(), {action, conversationId, expectedRevision:7});
   }
-  assert.deepEqual(f.reloads, [true,true,false,true]);
+  assert.deepEqual(f.reloads, [true,false,true]);
+  assert.equal(f.action("网页退出共享"),undefined);
 });
 
 test("Telegram-only conversations are visible but cannot be selected from a web host", async () => {
@@ -130,7 +141,7 @@ test("Telegram-only conversations are visible but cannot be selected from a web 
   assert.deepEqual(f.reloads, [false]);
 });
 
-test("missing default web member blocks sending but permits exit; revoked membership also removes history", async () => {
+test("missing default web member blocks sending but permits navigation; revoked membership also removes history", async () => {
   const f = await fixture();
   f.state.hostChoices.default_instance_id = "other";
   f.ui.sync();
@@ -144,7 +155,7 @@ test("missing default web member blocks sending but permits exit; revoked member
   await f.open();
   assert.equal(f.action("请先切换宿主").disabled, true);
   assert.equal(f.$("#conversation-create").hidden, true);
-  assert.ok(f.action("网页退出共享"));
+  assert.equal(f.action("网页退出共享"),undefined);
   f.panel.close();
   f.state.hostChoices.default_instance_id = "pi1";
   f.ui.sync();
@@ -264,17 +275,17 @@ test("a late fetch after logout, malformed directory, or stale mutation cannot m
   const stale = await fixture();
   await stale.open();
   stale.postError = Object.assign(new Error(), {code:"CONVERSATION_CHANGED"});
-  await stale.action("网页退出共享").events.click();
+  await stale.action("进入会话").events.click();
   assert.equal(stale.panel.open, false);
   assert.equal(stale.state.conversationBlocked, true);
   assert.equal(stale.reloads.length, 0);
 });
 
-test("shared composer accepts personal attachments, sends OA pending requests as text, disables trials and private daily views", async () => {
+test("shared composer accepts personal attachments, sends OA pending requests as text, opens daily panel and keeps trials separate", async () => {
   const f = await fixture();
   const sent = [];
   const composer = createComposer({...f, getScope:() => f.scope, skillPicker:{},
-    executeChatMessage:message => sent.push(message), queryOaPending:assert.fail, openToday:assert.fail,
+    executeChatMessage:message => sent.push(message), queryOaPending:assert.fail, openToday:intent=>sent.push(intent),
     toast:message => f.warnings.push(message)});
   composer.renderComposerTrial();
   assert.equal(f.$("#composer-skill-picker").hidden, false);
@@ -282,6 +293,7 @@ test("shared composer accepts personal attachments, sends OA pending requests as
   assert.equal(f.$("#image-input").disabled, false);
   assert.match(f.$("#image-input").accept, /application\/pdf/);
   await composer.addComposerFiles([{}]);
+  f.input.value="未发送";
   composer.beginComposerTrial({});
   const send = () => composer.sendChat({preventDefault(){}, currentTarget:f.$("#chat-form")});
   f.input.value = "查看我的OA待办";
@@ -289,11 +301,11 @@ test("shared composer accepts personal attachments, sends OA pending requests as
   assert.equal(f.input.value, "");
   f.input.value = "今日清单";
   await send();
-  assert.equal(f.input.value, "今日清单");
+  assert.equal(f.input.value, "");
   f.input.value = "普通问题";
   await send();
-  assert.deepEqual(sent, ["查看我的OA待办", "普通问题"]);
-  assert.equal(f.warnings.length, 3);
+  assert.deepEqual(sent, ["查看我的OA待办", "today", "普通问题"]);
+  assert.equal(f.warnings.length, 2);
   const legacy = await fixture({revision:0, activeId:null, endpoints:[], conversations:[], messages:[]});
   assert.equal(legacy.$("#conversation-open").hidden, true);
   assert.equal(legacy.$("#chat-form").inert, false);
@@ -1193,4 +1205,65 @@ test("business navigation selects a verified conversation and never carries a dr
   assert.equal(f.posts[0].action, "select");
   assert.equal(f.posts[0].conversationId, "b");
   assert.deepEqual(f.sends, []);
+});
+
+function unified(activeId, revision, epoch=1) {
+  return {...active, revision, activeId, access:"active", epoch, messages:[],
+    capabilities:{unified:1,pages:1}, conversations:active.conversations.map(row=>({...row,epoch}))};
+}
+
+test("a page follows the account selection without sending its draft to the other topic",async()=>{
+  const f=await fixture(unified("a",7));
+  try {
+    assert.equal(f.posts[0].headProtocol,1);
+    assert.deepEqual(conversationSelection(f.state.conversation),{conversation:{id:"a",revision:7,epoch:1}});
+    f.input.value="核对补签";
+    f.state.composerAttachments=[{name:"草稿附件"}];
+    f.data=unified("b",8);
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.activeId,"b");
+    assert.equal(f.input.value,"");
+    assert.deepEqual(f.state.composerAttachments,[]);
+    f.input.value="其他话题";
+    f.data=unified("a",9);
+    await f.ui.followSelection();
+    assert.equal(f.input.value,"核对补签");
+    assert.equal(f.state.composerAttachments[0].name,"草稿附件");
+    f.data=unified("b",8);
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.activeId,"a","late selection cannot rewind");
+    f.data=unified("a",10,2);
+    await f.ui.followSelection();
+    assert.equal(f.input.value,"","clearing an epoch invalidates local drafts");
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
+});
+
+test("a page does not redirect or detach an unacknowledged send",async()=>{
+  const f=await fixture(unified("a",1));
+  try {
+    f.state.activeStreams.set("pending",{durable:false});
+    f.state.activeView="chat";
+    f.data=unified("b",2);
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.activeId,"a");
+    assert.deepEqual(f.reloads,[]);
+    f.state.activeStreams.get("pending").durable=true;
+    await f.ui.followSelection();
+    assert.deepEqual(f.reloads,[true]);
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
+});
+
+test("a late reply refreshes its own thread without losing an unsent draft",async()=>{
+  const f=await fixture({...unified("a",2),activity:"queued"});
+  try {
+    f.input.value="留在当前会话";
+    f.data={...f.data,activity:"answered",messages:active.messages};
+    await f.ui.followSelection();
+    assert.equal(f.state.conversation.messages.length,3);
+    assert.equal(f.input.value,"留在当前会话");
+    assert.deepEqual(f.reloads,[]);
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
 });

@@ -502,6 +502,12 @@ class WriteAuthorizationStore:
                 raise WriteAuthorizationStateError(
                     "write authorization could not be decided"
                 )
+            if decision == "approve":
+                from .business_target_claims import guard
+                try:
+                    guard(connection, self._select(connection, authorization_id))
+                except PermissionError as exc:
+                    raise WriteAuthorizationAccessDenied("business target or authority changed") from exc
             connection.execute(
                 """
                 UPDATE write_authorization_card_sessions
@@ -593,6 +599,11 @@ class WriteAuthorizationStore:
                 )
             if before_consume is not None:
                 before_consume(connection)
+            from .business_target_claims import guard
+            try:
+                guard(connection, row, commit=commit_operation_id)
+            except PermissionError as exc:
+                raise WriteAuthorizationAccessDenied("business target or authority changed") from exc
             cursor = connection.execute(
                 """
                 UPDATE write_authorizations

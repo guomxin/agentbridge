@@ -12,7 +12,7 @@ const PROVIDER = "agentbridge-shared";
 const ENGINE = "agentbridge-interactions";
 const WEB = /^agent:[^:]+:agentbridge-workspace:direct:/iu;
 const TG = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/iu;
-const COMMAND = /^\/(?:threads|private|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)$/u;
+const COMMAND = /^\/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)$/u;
 const MARKER = "[AgentBridge 已隔离的共享文字]";
 const peer = value => String(value ?? "").replace(/^telegram:/u, "");
 const text = value => typeof value === "string" ? value :
@@ -125,7 +125,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   }
 
   // Message hooks run before command dispatch. Defer all ordinary business and
-  // timeline handling until the central intake explicitly selects legacy.
+  // timeline handling until central intake verifies the original message.
   function capture(event, context, resume) {
     const key = event.sessionKey || context.sessionKey;
     if (WEB.test(key)) return isolated(key);
@@ -214,24 +214,9 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         senderForTurn = await telegramReferenceReply.sharedSender(event, context,
           {sessionKey:key,sourceId:id,routeRef,endpointKey});
       }
-      const decision = await conversationCall(identity.client,"receive",{...scope,receivedAt,...intent});
-      if (decision?.mode === "legacy" && intent.kind !== "command") {
-        // Native Telegram can rebuild a cross-session chat window from its
-        // channel cache, including messages that never reached the transcript.
-        // Drop that supplemental window in both representations before the
-        // default runner finalizes the private prompt. Keep explicit quotes.
-        const privateContext = entries => entries.filter(entry => entry?.type !== "chat_window");
-        if (input.UntrustedStructuredContext) {
-          input.UntrustedStructuredContext = privateContext(input.UntrustedStructuredContext);
-        }
-        if (input.SupplementalContext?.untrustedContext) {
-          input.SupplementalContext = {...input.SupplementalContext,
-            untrustedContext:privateContext(input.SupplementalContext.untrustedContext)};
-        }
-        install(key, {mode:"legacy", scope, bindingKey:binding.key});
-        source.resume();
-        return legacy();
-      }
+      const decision = await conversationCall(identity.client,"receive",{...scope,receivedAt,...intent,headProtocol:1});
+      // A pre-upgrade response must never release the raw Telegram update
+      // into the host's private transcript, even if the user quoted a message.
       if (decision?.mode !== "shared" || (intent.kind !== "text" && !upload)) return reply(decision?.reason);
       if (upload) await appendUpload(api,identity.client,scope,upload.files);
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,

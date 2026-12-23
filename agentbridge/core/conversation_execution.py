@@ -25,7 +25,7 @@ def enqueue(db, subject, tid, iid):
           AND t.current_operation_id=a.prepare_operation_id AND i.operation_id=a.prepare_operation_id
           AND i.interaction_type='execution_authorization' AND a.state='approved'
           AND a.consumed_at IS NULL AND a.commit_operation_id IS NULL
-          AND b.kind IN ('single','batch','fill')""",
+          AND b.kind IN ('single','batch','fill','controlled')""",
         (tid, subject, iid, iid),
     )
 
@@ -37,7 +37,7 @@ def unclaimed_paired_decision(db, task, authorization):
     if not managed(db, subject, tid):
         return False
     row = db.execute(
-        """SELECT b.conversation FROM conversation_business_tasks b
+        """SELECT b.conversation,r.interaction FROM conversation_business_tasks b
         JOIN conversation_resumptions r ON r.task_id=b.task_id
         JOIN interactions i ON i.interaction_id=r.interaction AND i.user_subject=b.subject
         JOIN business_draft_decisions d ON d.authorization_id=i.resource_id AND d.user_subject=b.subject
@@ -59,6 +59,12 @@ def unclaimed_paired_decision(db, task, authorization):
     if not endpoints <= conv.members(db, row[0]).keys() or not conv.available(db, row[0], routes):
         return False
     channels = {routes[e]["channel"]: e for e in endpoints}
+    from . import conversation_heads, conversation_task_views
+    decider = authorization["decided_endpoint_id"]
+    if (conversation_heads.enabled(db, subject) and routes[decider]["channel"] == "telegram"
+            and conversation_task_views.unclaimed_decision(db, subject, tid, decider, row["interaction"],
+                                                            authorization["decided_at"])):
+        return True
     return channels.keys() == {"web", "telegram"} and live_chat(
         db, subject, tid, channels["telegram"], web=channels["web"]
     )
@@ -92,7 +98,8 @@ def authority(db, task):
     if routes[endpoint]["channel"] == "telegram":
         from .conversation_notifications import live_chat
 
-        _require(live_chat(db, subject, task["task_id"], endpoint))
+        _require(live_chat(db, subject, task["task_id"], endpoint,
+                           interaction=task["current_interaction_id"], decision=True))
     return routes[endpoint]["credential"]
 
 

@@ -2025,7 +2025,8 @@ class CentralCapabilityService:
                             user_subject=user_subject, endpoint_id=endpoint["endpoint_id"],
                             delivery_id=delivery["delivery_id"], succeeded=False,
                             retry_after_seconds=300, expected_attempt_count=delivery["attempt_count"],
-                            terminal_failure=str(event["targetEndpointBinding"]).startswith("taihua-log:"),
+                            terminal_failure=(delivery["attempt_count"] > 1
+                                              or str(event["targetEndpointBinding"]).startswith("taihua-log:")),
                         )
                         continue
                     event = {key: value for key, value in event.items() if key != "targetEndpointBinding"}
@@ -2038,6 +2039,7 @@ class CentralCapabilityService:
                         "deliveryMode": "timeline_message",
                         "interaction": None,
                         # These validated publications already start with a business title.
+                        **({"scheduled": True} if scheduled else {}),
                         "message": event["text"] if scheduled else _timeline_notification_message(event),
                         "timeline": event,
                         "attachments": list(event.get("attachments") or []),
@@ -2245,6 +2247,7 @@ class CentralCapabilityService:
         attempt_count: int | None = None,
         host_instance_id: str | None = None,
         artifact_outcome: str | None = None,
+        telegram_message_id: int | None = None,
     ) -> dict:
         endpoint = self.tasks.endpoint_for_key(
             user_subject=user_subject,
@@ -2295,6 +2298,13 @@ class CentralCapabilityService:
                 raise ValueError('Watch notification acknowledgement requires its current attempt count')
             if validate_watch_delivery(self,pending) is None:
                 succeeded,defer_until_activity=True,False
+        scheduled = (pending["payload_type"] == "timeline_message" and
+                     "targetEndpointBinding" in pending["payload"])
+        if telegram_message_id is not None:
+            if (not scheduled or not succeeded or not host_instance_id or endpoint["client_type"] != "telegram"
+                    or type(telegram_message_id) is not int or not 0 < telegram_message_id < 2**53
+                    or type(attempt_count) is not int or attempt_count != 1):
+                raise ValueError("Invalid scheduled Telegram receipt")
         delivery = self.tasks.acknowledge_outbox(
             user_subject=user_subject,
             endpoint_id=endpoint["endpoint_id"],
@@ -2302,7 +2312,9 @@ class CentralCapabilityService:
             succeeded=succeeded,
             retry_after_seconds=retry_after_seconds,
             defer_until_activity=defer_until_activity,
-            expected_attempt_count=attempt_count if watch_delivery or artifact_outcome is not None or agent_host in PRIVATE_BOT_HOSTS else None,
+            expected_attempt_count=attempt_count if (
+                watch_delivery or scheduled or artifact_outcome is not None or agent_host in PRIVATE_BOT_HOSTS) else None,
+            **({"service_message_id": telegram_message_id} if telegram_message_id is not None else {}),
             terminal_failure=artifact_outcome == "delivery_unknown",
         )
         if delivery.get("task_id"):

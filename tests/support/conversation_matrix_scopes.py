@@ -85,7 +85,7 @@ def run(suite, users, bots, models, labels):
     (directory / "results.json").write_text(json.dumps(evidence))
 
 def check_private_reentry(suite):
-    """One stale epoch, a new eight-row list, and three different private cursors."""
+    """A pre-login list must not interfere with cross-bot continuation."""
     suite.create("重新登录后在三个私聊中定位")
     suite.check_turn("nanobot-telegram", "查看OA待办", "query")
     sessions = suite.service.sessions
@@ -95,13 +95,12 @@ def check_private_reentry(suite):
     sessions.mark_awaiting_login(sid)
     sessions.activate(sid, observed_principal_ref=session["expected_principal_ref"])
     current = suite.check_turn("nanobot-telegram", "查看OA待办", "query")
-    before = suite.task_ids()
-    for bot in ("pi", "openclaw"):
-        assert "已创建" in suite.bots[bot].send("/newchat 定位待办")
-        time.sleep(1.02 - time.time() % 1)
-        answer = suite.bots[bot].send("处理第1项待办")
-        assert "NanoBot" in answer and "回复" in answer and "未办理" in answer
-        assert "申请单" not in answer and suite.task_ids() == before
     suite.check_turn("nanobot-telegram", "查看第1项详情", "query", original=current)
+    before = suite.task_ids()
+    original = suite.check_turn("pi-telegram", "处理第1项待办", "single")
+    for bot in ("openclaw", "nanobot"):
+        task = suite.check_turn(bot+"-telegram", "处理第1项待办", "single", original=original)
+        assert task["taskId"] == original["taskId"] and task["card"]["action"] == "open"
+    assert suite.task_ids() - before == {original["taskId"]}
     assert suite.effects() == (0, 0)
-    print("Private reentry: Pi and OpenClaw located NanoBot, same-list detail verified")
+    print("Unified reentry: Pi, OpenClaw and NanoBot share one reviewed task after re-login")

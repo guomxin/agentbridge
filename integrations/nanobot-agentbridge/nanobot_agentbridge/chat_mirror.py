@@ -99,7 +99,8 @@ class ChatMirrors:
             return
         params = {"binding": binding, "deliveryId": delivery, "attempt": attempt}
         delivered = True
-        for part, chunk in enumerate(telegram_parts(role, text, scheduled=scheduled)):
+        parts = list(telegram_parts(role, text, scheduled=scheduled))
+        for part, chunk in enumerate(parts):
             segment = (*key, part)
             prior = pilot.db.execute("SELECT state FROM chat_mirror_parts WHERE bot=? AND chat=? AND delivery=? AND part=?", segment).fetchone()
             if prior:
@@ -138,4 +139,10 @@ class ChatMirrors:
                     ("delivered" if delivered else "delivery_unknown", receipt if delivered else None, *segment))
             if not delivered:
                 break
-        yield Request("telegram-chat-receipt", {**params, "delivered": bool(delivered)})
+        verified = {}
+        if scheduled and delivered and len(parts) == 1:
+            row = pilot.db.execute("""SELECT receipt FROM chat_mirror_parts
+                WHERE bot=? AND chat=? AND delivery=? AND part=0 AND state='delivered'""", key).fetchone()
+            if row and numeric(row[0]):
+                verified = {"telegramMessageId": row[0]}
+        yield Request("telegram-chat-receipt", {**params, "delivered": bool(delivered), **verified})

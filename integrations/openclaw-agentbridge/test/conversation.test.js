@@ -162,7 +162,7 @@ for (const revoked of [true,false]) {
   });
 }
 
-test("Telegram commands do not enter timeline or agent history, legacy requires central approval", async () => {
+test("Telegram commands do not enter timeline or agent history, legacy replies cannot start a second chat", async () => {
   const {plugin,calls} = fixture({receive:{mode:"stop",reason:"threads"}});
   const update = intake(plugin,"/threads");
   assert.ok((await update.dispatch()).handled);
@@ -172,8 +172,8 @@ test("Telegram commands do not enter timeline or agent history, legacy requires 
   const ordinary = fixture({receive:{mode:"legacy"}});
   const legacy = intake(ordinary.plugin);
   await legacy.dispatch();
-  assert.equal(legacy.resumed(),2);
-  assert.ok(!ordinary.plugin.isolated(TG));
+  assert.equal(legacy.resumed(),0);
+  assert.ok(ordinary.plugin.isolated(TG));
 });
 
 test("returning to private mode suppresses a late shared run and excludes its delivery records", async () => {
@@ -258,17 +258,16 @@ test("pinned plugin replies block changed models and bypass completion for direc
   assert.deepEqual(direct.calls.map(c => c.action),["open","finish"]);
 });
 
-test("private Telegram strips cached chat windows from both inbound representations", async () => {
-  const f = fixture({complete:assert.fail,receive:{mode:"legacy"}});
-  const {event,dispatch,resumed} = intake(f.plugin);
-  const cached = {type:"chat_window",source:"telegram",payload:{text:"shared text"}};
-  const other = {type:"other",payload:{}};
-  event.ctx.UntrustedStructuredContext = [cached,other];
-  event.ctx.SupplementalContext = {untrustedContext:[cached],quote:{body:"explicit"}};
-  await dispatch();
-  assert.equal(resumed(),2);
-  assert.deepEqual(event.ctx.UntrustedStructuredContext,[other]);
-  assert.deepEqual(event.ctx.SupplementalContext,{untrustedContext:[],quote:{body:"explicit"}});
+test("Telegram switches and delivery controls stay on the central protocol", async () => {
+  for (const command of ["/private","/pause","/resume","/threads","/newchat","/use aaaa1234"]) {
+    const f = fixture({complete:assert.fail,receive:{mode:"stop",reason:"handled"}});
+    const turn = intake(f.plugin,command);
+    await turn.dispatch();
+    assert.equal(turn.resumed(),0);
+    assert.equal(f.calls[0].data.headProtocol,1);
+    assert.equal(f.calls[0].data.command,command);
+    assert.equal(f.calls[0].data.kind,"command");
+  }
 });
 
 function runtimeTelegram(options = {}) {

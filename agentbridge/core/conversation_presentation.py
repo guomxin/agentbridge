@@ -268,6 +268,7 @@ def private(db, row, data, route, options):
             WHERE surface=? AND generation=? AND message_id=?)""", (*scope, route["id"], generation, target)).fetchone()
         version = source and _eligible(db, source, route["id"], generation, original, before, target)
         if not version:
+            options["unmatchedReply"] = target
             return [], None, "unavailable"
         selected = source["ticket"]
         seen[selected] = version

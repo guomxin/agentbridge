@@ -757,6 +757,12 @@ class BusinessDraftService:
              preview_id, request_key, authorization["authorization_id"], record["interaction_id"], operation["operation_id"],
              preview["plan_hash"], preview["semantic_review_hash"], _json(binding), endpoint, now.isoformat()))
         from .conversation_execution import enqueue
+        from . import business_target_claims
+        try:
+            business_target_claims.guard(connection, self.service.write_authorizations._select(
+                connection, authorization["authorization_id"]))
+        except PermissionError as exc:
+            raise BusinessDraftError("DRAFT_CONTEXT_CHANGED", "办理条件已变化或已有办理记录，请重新核对。", status=409) from exc
         enqueue(connection, source["user_subject"], task_id, record["interaction_id"])
         connection.execute("UPDATE business_drafts SET state='finalized',version=version+1,values_json='{}',updated_at=? WHERE draft_id=?",
                            (now.isoformat(), draft["draft_id"]))

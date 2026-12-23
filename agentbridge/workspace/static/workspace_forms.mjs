@@ -73,7 +73,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     card.hidden = !trial;
     const input = $("#chat-form textarea[name='message']");
     input.maxLength = trial ? 3000 : 20000;
-    input.placeholder = shared ? "发送文字到共享会话" : trial ? "输入简短的合成材料，例如：计划修复登录问题。" : "输入你的任务或问题";
+    input.placeholder = trial ? "输入简短的合成材料，例如计划修复登录问题。" : "输入你的任务或问题";
     const attach = $("#attach-image"), picker = $("#image-input");
     attach.hidden = false;
     attach.title = shared ? "添加共享附件，仅保存到本会话" : "添加图片";
@@ -98,7 +98,9 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     renderComposerTrial();
   }
   function beginComposerTrial(trial) {
-    if (state.conversation?.activeId) return toast("请先退出共享会话，再试用助手。", true);
+    if (state.conversation?.activeId && (state.hasTurnDraft || state.composerAttachments.length ||
+        $("#chat-form textarea[name='message']").value || state.composerSkillChoice))
+      return toast("请先处理当前草稿，再试用助手。", true);
     if (state.hostCapabilities && !state.hostCapabilities.includes("skill_trial")) {
       toast("当前宿主尚未开放技能试用。", true);
       return;
@@ -340,8 +342,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       toast("附件所属会话已改变，请移除后重新选择。", true);
       return;
     }
-    if (shared && (trial || (attachments.length && state.composerSkillChoice))) {
-      toast("请单独添加共享附件，试用助手草稿请先退出共享会话。", true);
+    if (shared && attachments.length && state.composerSkillChoice) {
+      toast("请单独添加共享附件。", true);
       return;
     }
     if (trial && (attachments.length || message.length > 3000)) {
@@ -367,23 +369,13 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       await executeChatMessage(message, form, attachments, undefined, undefined, undefined, undefined, choice);
       return;
     }
-    if (shared) {
-      if (!attachments.length && dayIntent(message)) {
-        toast("请先退出共享会话，再使用今日清单。", true);
-        return;
-      }
-      textarea.value = "";
-      clearComposerAttachments();
-      await executeChatMessage(message, form, attachments);
-      return;
-    }
     const intent = openToday && !attachments.length && dayIntent(message);
     if (intent) {
       textarea.value = "";
       await openToday(intent);
       return;
     }
-    if (queryOaPending && !attachments.length && isCurrentOwnOaPendingQuery(message)
+    if (!shared && queryOaPending && !attachments.length && isCurrentOwnOaPendingQuery(message)
         && (quickQueryRequest || supportsPendingQuery(state.hostChoices))) {
       await sendPendingQuery(message, form);
       return;

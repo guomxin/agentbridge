@@ -157,3 +157,17 @@ def test_ordinary_task_notification_still_acknowledges_without_attempt_parameter
     assert notification["deliveryMode"] == "origin_handled"
     result = ctx.service.acknowledge_host_notification(**parameters, delivery_id=notification["deliveryId"], succeeded=True)
     assert result["delivery"]["state"] == "acknowledged" and ctx.attempts == []
+
+
+def test_pausing_selected_endpoint_suppresses_claimed_and_later_watch_messages(context):
+    from agentbridge.core import conversation_heads
+    params, notification = prepare(context)
+    service = context.service
+    with service.tasks._connect() as db:
+        conversation_heads.pause(db, params["user_subject"], context.endpoints["user-a:selected"]["endpoint_id"], True)
+    validation = service.validate_host_notification(**params, delivery_id=notification["deliveryId"],
+                                                  attempt_count=notification["attemptCount"])
+    assert not validation["allowed"] and not validation.get("message")
+    observe(context, create_watch(context, number=2), "paused-change")
+    assert len(service.tasks.list_outbox(user_subject=params["user_subject"])) == 1
+    assert not context.attempts

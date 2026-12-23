@@ -22,16 +22,18 @@ def test_migrate_idempotent_and_directory(lab, shared_oa, monkeypatch):
             conv.initialize(db)
         assert db.execute("SELECT count(*) FROM conversation_directory").fetchone()[0] == 50
         assert not db.execute("SELECT 1 FROM conversation_turns").fetchone()
+    revision = conv.workspace(lab.service.workspace, lab.account)["revision"]
     rows = [item for i in (0, 20, 40) for item in invoke(lab, offset=i)["items"]]
     assert len(set(r["id"] for r in rows)) == 50
     assert all(r["source"] == "manual" and r["sync"] == "off" for r in rows)
     invoke(lab, "pin", items=[rows[-1]], value=True)
     assert invoke(lab)["items"][0]["id"] == lab.cid
     with pytest.raises(WorkspaceConflictError):
-        invoke(lab, "archive", items=[rows[0], rows[-1]], value=True)
+        invoke(lab, "archive", items=[rows[0], rows[-1]], value=True, requestKey="stale", expectedRevision=revision)
     assert not invoke(lab, archived=True)["items"]
-    invoke(lab, "archive", items=rows[:3], value=True)
-    invoke(lab, "archive", items=invoke(lab, archived=True)["items"], value=False)
+    invoke(lab, "archive", items=rows[:3], value=True, requestKey="archive", expectedRevision=revision)
+    invoke(lab, "archive", items=invoke(lab, archived=True)["items"], value=False,
+           requestKey="restore", expectedRevision=revision)
     assert not invoke(lab, archived=True)["items"]
     monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "directory")
     with pytest.raises(WorkspaceConflictError):

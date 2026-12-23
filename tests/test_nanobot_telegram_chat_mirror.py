@@ -280,6 +280,21 @@ def test_validated_schedule_already_has_business_title(tmp_path, host, text):
         p.poll_once()
         settle(p, reconcile=False)
         assert [sent["text"] for sent in api.sent] == [text]
+        assert gateway.acks[0]["telegramMessageId"] == 91
         assert len(gateway.validations) == 1 and gateway.acks[0]["delivered"] is True
+    finally:
+        close(p)
+
+
+def test_split_scheduled_send_does_not_create_a_quotable_single_part(tmp_path):
+    gateway, api = Gateway(), Api()
+    gateway.events = [event("汉" * 5000, role="assistant", kind="workspace_chat", scheduled=True)]
+    p = pilot(tmp_path, api, gateway)
+    try:
+        p.poll_once()
+        settle(p, reconcile=False)
+        assert len(api.sent) > 1 and len(gateway.acks) == 1
+        assert gateway.acks[0]["delivered"] is True
+        assert "telegramMessageId" not in gateway.acks[0]
     finally:
         close(p)

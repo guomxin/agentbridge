@@ -6061,8 +6061,15 @@ def create_central_mcp_server(
         host, _ = await _registered_host_context(ctx, service=service, identity=identity, minimum_level="L3")
         if host["agentHost"] not in (*PRIVATE_BOT_HOSTS, "openclaw"):
             raise PermissionError("Unsupported conversation host")
-        return await asyncio.to_thread(host_call, service.workspace, identity["user_subject"],
-                                       identity["token_id"], host, action, data, service=service)
+        telegram = str(data.get("endpointKey", "")).startswith("telegram:")
+        if telegram and action == "receive" and (type(data.get("headProtocol")) is not int
+                                                   or data["headProtocol"] != 1):
+            return {"mode": "stop", "reason": "请先更新机器人连接，再在统一会话中发送。"}
+        result = await asyncio.to_thread(host_call, service.workspace, identity["user_subject"],
+                                         identity["token_id"], host, action, data, service=service)
+        if telegram and result.get("mode") == "legacy":
+            return {"mode": "stop", "reason": "无法核实当前私聊和会话，请检查配对后重新发送。"}
+        return result
 
     @mcp.tool(name="agentbridge_host_telegram_endpoint", title="Resolve the paired private Telegram endpoint",
               description="Host-private. Resolve the authenticated user's exact deployed Telegram and Workspace endpoints.",
@@ -7075,6 +7082,7 @@ def create_central_mcp_server(
         defer_until_activity: bool = False,
         attempt_count: Annotated[int | None, Field(ge=1, le=5)] = None,
         artifact_outcome: Literal["attachment_sent", "delivery_unknown"] | None = None,
+        telegram_message_id: Annotated[int | None, Field(ge=1, lt=2**53)] = None,
     ) -> dict[str, Any]:
         identity = _request_identity(identity_store)
         host, _ = await _require_registered_host_call(
@@ -7096,6 +7104,7 @@ def create_central_mcp_server(
             attempt_count=attempt_count,
             host_instance_id=host["hostInstanceId"],
             **({"artifact_outcome": artifact_outcome} if artifact_outcome is not None else {}),
+            **({"telegram_message_id": telegram_message_id} if telegram_message_id is not None else {}),
         )
 
     @mcp.tool(

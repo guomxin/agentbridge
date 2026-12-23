@@ -129,13 +129,17 @@ def _checked_refresh(connection, subject, original, pending, proof, ids):
     op, current = _validated_list(row, fresh=True)
     if op["input_summary"] != {} or _hash(current) != proof["digest"]:
         _fail("ACTION_SOURCE_CHANGED", "本次查询范围已变化。")
+    same_targets(pending, current, ids)
+    return current
+
+
+def same_targets(pending, current, ids):
     # Position and read flags are not business identifiers.
     def index(items):
         return {r["affair_id"]: {k:v for k,v in r.items() if k != "read"} for r in items}
     before, after = index(pending["items"]), index(current["items"])
     if not ids or any(i not in before or before[i] != after.get(i) for i in ids):
         _fail("ACTION_REFRESH_CHANGED", "所选待办已变化或不再待办，请刷新后核对。")
-    return current
 
 
 def _require_grants(service, subject, items):
@@ -442,11 +446,14 @@ def oa_preparation_conflicts(service, *, user_subject, session, selections, excl
                                            exclude_task_id=exclude_task_id, connection=owned)
     if session.get("user_subject") != user_subject or session.get("system_id") != "oa":
         _fail("ACTION_ENDPOINT_INVALID", "OA 身份与当前用户不一致，请恢复原登录后核对。")
+    selections = tuple(selections)
     wanted = {(item["affairId"], item["prepareCapability"], item["commitCapability"]) for item in selections}
     principal = _principal(session)
     if not wanted:
         return []
     affairs = sorted({key[0] for key in wanted})
+    from . import conversation_heads
+    unified = conversation_heads.enabled(connection, user_subject)
     placeholders = ",".join("?" for _ in affairs)
     # Scan each owned resource collection once. Correlating a resource EXISTS
     # beneath every historical task is quadratic without a new schema index.
@@ -482,7 +489,8 @@ def oa_preparation_conflicts(service, *, user_subject, session, selections, excl
             _, command = _load_command(connection, user_subject, task["task_id"], command.get("commandKey"))
         fields, authorizations = _task_resources(service, connection, user_subject, task["task_id"])
         matching = [item for item in _selection_items(command, fields, authorizations)
-                    if (item["affairId"], item["prepareCapability"], item["commitCapability"]) in wanted]
+                    if (item["affairId"], item["prepareCapability"], item["commitCapability"]) in wanted
+                    or unified and item["affairId"] in affairs]
         if not matching:
             continue
         recorded = _recorded_principal(connection, task, command, fields, authorizations)
@@ -495,6 +503,15 @@ def oa_preparation_conflicts(service, *, user_subject, session, selections, excl
                 verified_principal=principal if identity_verified else None,
             )
             if state is None or task["task_id"] == exclude_task_id and not boundary:
+                continue
+            exact = (item["affairId"], item["prepareCapability"], item["commitCapability"]) in wanted
+            if not exact:
+                # An action or workflow change is a conflict, not a shortcut
+                # to another card or permission to prepare the same node.
+                for requested in selections:
+                    if requested["affairId"] == item["affairId"]:
+                        conflicts.append({**requested, "taskId": task["task_id"], "state": state,
+                                          "identityVerified": False})
                 continue
             conflicts.append({**item, "taskId": task["task_id"], "state": state,
                               "identityVerified": identity_verified})
@@ -987,6 +1004,8 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
                 _require_grants(service, subject, old_command["selectedItems"])
                 return {"taskId": existing["taskId"], "commandKey": old_command["commandKey"], "status": "existing"}
         _fail("ACTION_TARGET_ALREADY_PREPARED", "所选事项已有办理或结果待核对，请查看原任务；不会新建重复办理。")
+    from . import business_target_claims
+    claims = business_target_claims.available(connection, subject, identity["principalRef"], selections)
     binding_id = service.skills.bind(subject, SKILL_ID, profile, expected_version=item["manifest"]["version"], connection=connection)
     binding = service.skills.binding(subject, binding_id, connection)
     bundle = skill_bundle(binding)
@@ -1010,6 +1029,7 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
         title=(f"核对并办理{len(selected)}项OA待办" if profile == "batch" else
                "核对并办理：" + str(selected[0]["display_summary"]["title"])[:450]),
         summary={"command": command}, connection=connection)
+    business_target_claims.reserve(connection, claims, task["task_id"])
     if workspace.get("instance_id"):
         service.host_contract.acquire_coordinator_lease(task_id=task["task_id"], user_subject=subject,
             host_instance_id=workspace["instance_id"], agent_host=host_type, connection=connection)

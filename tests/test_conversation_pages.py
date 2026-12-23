@@ -15,26 +15,12 @@ def test_pages_bind_accepted_turns_to_session(gateway):
     def read(page, action="read", **body):
         return conv.workspace(store, account, dict(webPage=page, action=action, **body), service=service)
 
-    a, b = uuid4().hex, uuid4().hex
-    va, vb = read(a, "page"), read(b, "page")
-    assert va["activeId"] == vb["activeId"] and va["revision"] != vb["revision"]
-    with pytest.raises(WorkspaceConflictError):
-        read(a, "present", expectedRevision=va["revision"], context=vb["context"])
-    vb = read(
-        b,
-        "create",
-        expectedRevision=vb["revision"],
-        endpointIds=[e["id"] for e in vb["endpoints"]],
-        title="B",
-    )
-    assert read(a)["activeId"] != vb["activeId"]
-    assert next(e for e in vb["endpoints"] if e["channel"] == "telegram")["activeId"] == va["activeId"]
-    for page, view in ((a, va), (b, vb)):
-        store.accept_chat_request(
+    def ask(page, view, key):
+        return store.accept_chat_request(
             account_id=account["account_id"],
             user_subject=subject,
             message="test",
-            idempotency_key=page,
+            idempotency_key=key,
             attachments=[],
             tasks=service.tasks,
             attachment_store=service.timeline_attachments,
@@ -42,21 +28,43 @@ def test_pages_bind_accepted_turns_to_session(gateway):
             login_id=session["session_id"],
             instance_id="openclaw-default",
             conversation=dict(
-                id=view["activeId"], context=view["context"], revision=view["revision"], webPage=page
+                id=view["activeId"], epoch=view["epoch"], context=view["context"],
+                revision=view["revision"], webPage=page
             ),
         )
-        assert len(read(page)["pendingTurns"]) == 1
-    read(a, "select", conversationId=vb["activeId"], expectedRevision=va["revision"])
-    conv.workspace(
-        store,
-        account,
-        dict(action="leave", conversationId=va["activeId"], expectedRevision=initial["revision"]),
-    )
+
+    a, b = uuid4().hex, uuid4().hex
+    with pytest.raises(WorkspaceConflictError):
+        read(a, "page")
+    va, vb = read(a, "page", headProtocol=1), read(b, "page", headProtocol=1)
+    assert va["activeId"] == vb["activeId"] == initial["activeId"]
+    assert va["revision"] == vb["revision"] > initial["revision"]
+    with pytest.raises(WorkspaceConflictError):
+        read(a, "present", expectedRevision=va["revision"], context=vb["context"])
+    first, reused = ask(a, va, a)
+    assert not reused and len(read(b)["pendingTurns"]) == 1
+    vb = read(b, "create", expectedRevision=vb["revision"], requestKey="click-1", title="B")
+    assert read(a)["activeId"] == vb["activeId"] != va["activeId"]
+    assert not next(e for e in vb["endpoints"] if e["channel"] == "telegram")["activeId"]
+    with pytest.raises(WorkspaceConflictError):
+        ask(a, va, "unaccepted")
+    retry, reused = ask(a, va, a)
+    assert reused and retry["dispatch_id"] == first["dispatch_id"]
+    ask(b, vb, b)
+    with pytest.raises(WorkspaceConflictError):
+        read(a, "select", conversationId=va["activeId"], epoch=va["epoch"],
+             expectedRevision=va["revision"], requestKey="stale")
+    with pytest.raises(WorkspaceConflictError):
+        conv.workspace(
+            store, account,
+            dict(action="leave", conversationId=va["activeId"], expectedRevision=initial["revision"]),
+        )
     with store._connect() as db:
         routes = conv.endpoints(db, subject)
-        rows = list(db.execute("SELECT * FROM conversation_turns"))
+        rows = list(db.execute("SELECT * FROM conversation_turns ORDER BY ticket"))
         assert len(rows) == 2 and all(r["state"] == "queued" and turns._current(db, r, routes) for r in rows)
-    read(b, "clear", conversationId=vb["activeId"], expectedRevision=vb["revision"])
+    read(b, "clear", conversationId=vb["activeId"], expectedRevision=vb["revision"],
+         epoch=vb["epoch"], requestKey="clear-1")
     with store._connect() as db:
         assert turns._current(db, rows[0], routes)
         assert not turns._current(db, rows[1], routes)

@@ -119,6 +119,10 @@ def resume(
     with store_transaction(service.tasks) as db:
         _active(db, claim)
         _require(row["subject"] == subject)
+        from . import conversation_heads
+        if (family == "oa" and action in ("继续", "续办") and "待办" not in claim.message
+                and conversation_heads.enabled(db, subject)):
+            family = None
         task = conversation_followups.choose(
             db, service, row, action, family=family, code=code, day=day,
             named_hours=wording and wording.named_hours,
@@ -160,7 +164,7 @@ def resume(
         and service.interactions.get(iid, user_subject=subject)["interaction_type"]
         == "execution_authorization"
     ):
-        return _reply(service, claim, tid, "请在原任务核对授权和提交状态。本轮仅查看，未推进提交。")
+        return _reply(service, claim, tid, "请核对授权和提交状态。本轮仅查看，未推进提交。")
     scopes = service.interaction_required_scopes(**args)
     _, _, interaction = service._load_interaction(**args)
     readiness = interaction.get("resume") or {}

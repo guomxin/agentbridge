@@ -575,7 +575,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     list.scrollTop = top;
   }
 
-  function renderTaskDetail(result) {
+  function renderTaskDetail(result, source) {
     const task = result.task;
     const detail = $("#task-detail");
     let view = detailViews.get(detail);
@@ -634,10 +634,12 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
         view.queryRequestKey ||= makeFeedbackRequestKey();
         text(view.outcomeNotice, "正在发起只读查询，本次不会重新提交原事项。");
         try {
-          await refreshQuery({requestKey: view.queryRequestKey});
+          const receipt = await refreshQuery({requestKey: view.queryRequestKey});
           view.queryRequestKey = null;
           text(view.outcomeNotice, "已发起只读查询。原提交结果仍待核对；查询待办不等于确认办理成功。请查看最新查询卡。");
-          if (typeof switchView === "function") await switchView("chat");
+          if (state.conversation?.capabilities?.unified && receipt?.taskId) {
+            if (state.selectedTaskId === view.taskId) await loadTaskDetail(receipt.taskId);
+          } else if (typeof switchView === "function") await switchView("chat");
         } catch {
           text(view.outcomeNotice, "只读查询的受理状态尚未确认，请重试恢复本次查询；不要重新提交原事项。");
         } finally {
@@ -649,8 +651,8 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       sharedResume.type = "button";
       text(sharedResume, "继续原任务");
       sharedResume.addEventListener("click", () => {
-        if (!sharedResume.hidden && canContinueSharedTask(state.conversation, view.task)) {
-          return continueTask(view.task, sharedResume);
+        if (!sharedResume.hidden && (view.source || canContinueSharedTask(state.conversation, view.task))) {
+          return continueTask(view.task, sharedResume, view.source);
         }
       });
       actions.append(resume, resumeLink, sharedResume, queryAction);
@@ -696,7 +698,10 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       (task.status === 'succeeded' && historicalQuery(result) ? '历史查询' : task.status === 'succeeded' && result.actionableResults?.some(group => group.coverage === 'partial') ? '未取全' : statusLabel(execution?.running ? "running" : task.status)));
     view.readOnlyQuery = execution?.readOnlyQuery === true;
     view.resume.hidden = primaryAction.kind === "form";
-    view.sharedResume.hidden = !continueTask || !canContinueSharedTask(state.conversation, task);
+    view.source = source?.taskId === view.taskId ? source : null;
+    view.sharedResume.hidden = !continueTask || !(view.source || canContinueSharedTask(state.conversation, task));
+    text(view.sharedResume, view.source?.kind === "candidate" ? "接入当前会话" :
+      view.source?.kind === "existing" ? "回到原会话" : "继续原任务");
     text(view.resume, primaryAction.label);
     view.resume.disabled = primaryAction.kind === "unavailable" || primaryAction.kind === "probe" && typeof probeRecovery !== "function";
     view.resumeLink.hidden = primaryAction.kind !== "form";

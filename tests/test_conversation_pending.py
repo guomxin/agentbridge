@@ -26,20 +26,8 @@ TWO = "办理第 1、2 项待办"
 CHOICE = {"skill_id": "oa-pending", "version": "1.5.2", "profile": "single"}
 
 
-@pytest.fixture
-def lab(tmp_path, monkeypatch):
-    fixture = LatencyAcceptanceFixture(
-        tmp_path, seed=False, latency=LatencyContract(io_delay_seconds=0, worker_start_seconds=0)
-    )
+def register_fixture(fixture, monkeypatch):
     service = fixture.service
-    service.skills.save(
-        "user:" + OWNER,
-        {"oa-pending": {"profiles": ["single", "batch"]}},
-        expected_revision=0,
-        actor="test-admin",
-        reason="Synthetic OA skill assignment",
-    )
-    fixture.oa.add_affair("synthetic-attendance-choice", profile="attendance_confirmation")
     version = json.loads((ROOT / "integrations/openclaw-agentbridge/package.json").read_text())["version"]
     host = {"agentHost": "openclaw", "hostInstanceId": "openclaw-gateway", "hostVersion": version}
     profile = json.loads((ROOT / "schemas/agent-host/v1/test-vectors.json").read_text())["profiles"][0][
@@ -63,6 +51,24 @@ def lab(tmp_path, monkeypatch):
         fixture.cid = conversations.create(db, OWNER, "shared", routes, list(routes))
         conversations.point(db, OWNER, "web", fixture.cid)
     fixture.host = host
+    return host, token
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    fixture = LatencyAcceptanceFixture(
+        tmp_path, seed=False, latency=LatencyContract(io_delay_seconds=0, worker_start_seconds=0)
+    )
+    service = fixture.service
+    service.skills.save(
+        "user:" + OWNER,
+        {"oa-pending": {"profiles": ["single", "batch"]}},
+        expected_revision=0,
+        actor="test-admin",
+        reason="Synthetic OA skill assignment",
+    )
+    fixture.oa.add_affair("synthetic-attendance-choice", profile="attendance_confirmation")
+    host, token = register_fixture(fixture, monkeypatch)
 
     def attach(db, task, kind):
         assert pending.permitted(service, db, OWNER, task)
