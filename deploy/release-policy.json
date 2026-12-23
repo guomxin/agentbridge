@@ -1,8 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": [
-    "d2a1bbe3bbc0"
-  ],
+  "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Complete host admission from the confirmed unified conversation schema. The application is unchanged. Retain all conversation selections, delivery receipts and business claims."
+  "reason": "Harden unified conversation card presentations, claims, Telegram sync, tab-selected host actions and Workspace UI without schema or data migration. Retain all existing selections, delivery receipts, tasks and authorizations."
 }
