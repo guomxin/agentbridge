@@ -63,13 +63,47 @@ def test_names_and_scope(lab, shared_oa):
 
 
 @pytest.mark.parametrize(
-    "bad", [" ", "a" * 49, "ab\n", "www.example.org", "我的密码", "\u202ex", "https://example.org"]
+    ("bad", "expected"),
+    [
+        (" ", "不能为空"),
+        ("a" * 49, "最多 48 个字符"),
+        ("ab\n", "换行或不可见控制字符"),
+        ("\u202ex", "换行或不可见控制字符"),
+        ("www.example.org", "网址链接或 @ 符号"),
+        ("https://example.org", "网址链接或 @ 符号"),
+        ("alice@example", "网址链接或 @ 符号"),
+        ("我的密码", "敏感词"),
+        ("测试 token", "敏感词"),
+        ("20261223", "纯 8 位数字"),
+        ("OA待办20260230", "7 位及以上连续数字"),
+        ("OA待办20260229", "7 位及以上连续数字"),
+        ("OA待办19991231", "7 位及以上连续数字"),
+        ("单号1234567", "7 位及以上连续数字"),
+        ("联系13800138000", "7 位及以上连续数字"),
+        ("OA待办202612230", "7 位及以上连续数字"),
+        ("账号:admin", "疑似账号凭据"),
+        ("确认码 123456", "疑似账号凭据"),
+    ],
 )
-def test_title(bad):
-    with pytest.raises(ValueError):
+def test_title(bad, expected):
+    with pytest.raises(ValueError, match=expected):
         directory.title(bad)
     assert directory.topic("帮我解释一下量子力学", 0) == "量子力学"
     assert directory.topic("我的密码", 0).startswith("新对话")
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        "OA待办20261223",
+        "20261223 OA 待办",
+        "20240229 闰日汇报",
+        "20261223-20261224 周报",
+        "2026-12-23",
+    ],
+)
+def test_title_allows_calendar_dates_with_text(good):
+    assert directory.title(f"  {good}  ") == good
 
 
 def test_first_message_is_atomic_and_does_not_switch_private(gateway):

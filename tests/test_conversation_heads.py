@@ -412,6 +412,10 @@ def test_same_bot_clock_skew_jitter_rename_activity_and_threads_order(client, mo
     client.read("rename", desktop=1, **{**cur["activeDirectory"], "title": "重命名后的同步测试"})
     after_activity = client.read("selection", desktop=1)["activity"]
     assert after_activity != before_activity
+    # /newchat surfaces specific title validation reasons and allows YYYYMMDD dates with text.
+    rejected = client.receive(14, "/newchat 20261223", receivedAt=tg_now + 2)["reason"]
+    assert "无法创建" in rejected and "纯 8 位数字" in rejected
+    assert "已新建" in client.receive(15, "/newchat OA待办20261223", receivedAt=tg_now + 3)["reason"]
 
 
 def test_unified_template_keeps_remaining_approved_tg_sync_after_one_route_repairs(client, monkeypatch):

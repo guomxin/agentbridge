@@ -272,9 +272,14 @@ def _command(db, subject, routes, eid, text, message_id):
         if not before:
             return "已处理本次切换。"
         try:
-            cid = heads.create(db, subject, routes, text[8:].strip() or None, required=eid)
-        except ValueError:
-            return "无法创建。请检查名称或会话数量。"
+            name = text[8:].strip() or None
+            if name is not None:
+                from .conversation_directory import title as check_title
+
+                name = check_title(name)
+            cid = heads.create(db, subject, routes, name, required=eid)
+        except ValueError as exc:
+            return f"无法创建：{exc}"
         heads.move(db, before, cid, "create", message_id)
         return "已新建会话，工作台和已获准的电报入口会自动跟随。"
     if not re.fullmatch(r"/use [0-9a-f]{8}",text):

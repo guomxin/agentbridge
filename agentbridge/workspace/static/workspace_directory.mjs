@@ -428,8 +428,10 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     }
     const scope=getScope();
     busy=inline.inert=menu.inert=true;
+    if (menu.open) $("#thread-error").textContent="";
     try {
-      if (payload.action==="rename" && !payload.title) throw Error("title");
+      if (payload.action==="rename" && !payload.title)
+        throw Object.assign(new Error("会话名称不能为空。"), {code:"INVALID_REQUEST"});
       {
         await post(payload);
         if (!scope.current()) return;
@@ -447,19 +449,34 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (payload.action==="archive") setManaging(false);
       await refresh();
       if (scope.current()) await read();
-    } catch {
+    } catch (error) {
       if (!scope.current()) return;
-      const msg="未保存。请检查名称或重新打开以核对最新版本。";
+      const reason=error?.code==="INVALID_REQUEST" && typeof error.message==="string" &&
+        error.message && error.message!==error.code ? error.message : "";
+      let msg=reason || "未保存。请检查名称或重新打开以核对最新版本。";
       if (direct || !menu.open) {
-        toast(msg,true);
-        await refresh();
+        if (direct && payload.action==="rename" && !reason) {
+          await refresh();
+          if (!scope.current()) return;
+          if (renaming && current?.id===renaming.id && current.epoch===renaming.epoch &&
+              current.titleRevision!==renaming.titleRevision) {
+            msg="现名为「"+current.title+"」。保留现名请取消，确认覆盖请再次保存。";
+            renaming={...current};
+          }
+          toast(msg,true);
+        } else {
+          toast(msg,true);
+          if (!reason) await refresh();
+        }
       } else {
         $("#thread-error").textContent=msg;
-        const latest=await post({action:"directory",query:query.value,archived,offset}).catch(()=>null);
-        const row=latest?.items.find(r=>r.id===editing?.id);
-        if (row && row.titleRevision!==editing.titleRevision && payload.action==="rename") {
-          $("#thread-error").textContent="现名为「"+row.title+"」。保留现名请取消，确认覆盖请再次保存。";
-          editing=row;
+        if (!reason) {
+          const latest=await post({action:"directory",query:query.value,archived,offset}).catch(()=>null);
+          const row=latest?.items.find(r=>r.id===editing?.id);
+          if (row && row.titleRevision!==editing.titleRevision && payload.action==="rename") {
+            $("#thread-error").textContent="现名为「"+row.title+"」。保留现名请取消，确认覆盖请再次保存。";
+            editing=row;
+          }
         }
       }
     } finally {

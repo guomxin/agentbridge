@@ -168,3 +168,127 @@ test("directory navigate guards unsaved views via switchView, toggles batch mana
   assert.equal(rowSyncTag(viewWithTg, {id:"c1",epoch:1,archived:true,sync:"all",modes:{}}, "pi1"), null);
   scope.dispose();
 });
+
+test("rename surfaces specific INVALID_REQUEST reasons and refreshes inline titleRevision on conflict", async () => {
+  const {createDirectory} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
+  const {createDocument} = await import("./workspace_dom_fixture.mjs");
+  const document = createDocument(), elements = new Map();
+  const $ = sel => {
+    if (!elements.has(sel)) elements.set(sel, document.createElement("div"));
+    return elements.get(sel);
+  };
+  const rail = $("#thread-directory");
+  rail.querySelector = () => null;
+  const renameSpan = document.createElement("span");
+  $("#thread-rename").querySelector = () => renameSpan;
+  const inlineName = $("#thread-inline-name");
+  inlineName.select = () => {};
+  const menu = $("#thread-edit");
+  menu.open = false;
+  menu.showModal = () => { menu.open = true; };
+  menu.close = () => { menu.open = false; };
+  menu.addEventListener = () => {};
+  $("#chat-form").elements = {message: document.createElement("textarea")};
+  const scope = createLifecycle().scope();
+  const toasts = [];
+  const state = {
+    account: {accountId:"a1"},
+    activeStreams: new Map(),
+    composerAttachments: [],
+    hostChoices: {default_instance_id:"pi1"},
+    conversation: {
+      activeId:"c1", revision:3, epoch:1, access:"active",
+      capabilities:{directory:1, unified:1},
+      endpoints:[{id:"w1", channel:"web", instanceId:"pi1"}],
+      conversations:[{id:"c1", epoch:1, title:"OA 待办", available:true, endpointIds:["w1"]}],
+      activeDirectory:{id:"c1", epoch:1, title:"OA 待办", titleRevision:0, revision:0, pinned:false, archived:false, sync:"off", modes:{}, syncRevision:0},
+      messages:[],
+    },
+  };
+  const renameCalls = [];
+  let mode = "invalid", serverTitle = "OA 待办", serverTitleRev = 0;
+  const dir = createDirectory({
+    document, $, state, getScope: () => scope,
+    turn: {hasDraft:() => false, saveDraft:() => null, restoreDraft() {}, locate:async () => {}},
+    toast(msg, err) { toasts.push({msg, err}); },
+    reload: async () => {}, restoreComposer() {}, sync() { dir.update(); }, change: async () => {},
+    confirm: () => true,
+    refresh: async () => {
+      state.conversation.activeDirectory = {...state.conversation.activeDirectory, title:serverTitle, titleRevision:serverTitleRev};
+      state.conversation.conversations[0].title = serverTitle;
+      dir.update();
+      return true;
+    },
+    api: async (_path, opts) => {
+      const body = opts?.body || {};
+      if (body.action === "directory") {
+        return {items:[{...state.conversation.activeDirectory, title:serverTitle, titleRevision:serverTitleRev, activity:1700000000}], more:false};
+      }
+      if (body.action === "rename") {
+        renameCalls.push(body);
+        if (mode === "invalid") {
+          throw Object.assign(new Error("会话名称不能为纯 8 位数字（避免与确认码混淆）"), {code:"INVALID_REQUEST"});
+        }
+        if (mode === "internal") {
+          throw Object.assign(new Error("WORKSPACE_INTERNAL_ERROR"), {code:"WORKSPACE_INTERNAL_ERROR"});
+        }
+        if (mode === "conflict" && body.titleRevision === 0) {
+          serverTitle = "远端改名";
+          serverTitleRev = 1;
+          throw Object.assign(new Error("CONVERSATION_CHANGED"), {code:"CONVERSATION_CHANGED"});
+        }
+        serverTitle = body.title;
+        serverTitleRev = body.titleRevision + 1;
+        state.conversation.activeDirectory = {...state.conversation.activeDirectory, title:serverTitle, titleRevision:serverTitleRev};
+        state.conversation.conversations[0].title = serverTitle;
+        return {saved:true};
+      }
+      return {};
+    },
+    request: async () => state.conversation,
+  });
+  const origAdd = globalThis.addEventListener;
+  globalThis.addEventListener = () => {};
+  try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
+  dir.update();
+  await dir.read();
+
+  // 1. Inline rename surfaces specific INVALID_REQUEST message and keeps input open.
+  $("#thread-rename").onclick();
+  inlineName.value = "20261223";
+  $("#thread-inline").onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(toasts.at(-1).msg, "会话名称不能为纯 8 位数字（避免与确认码混淆）");
+  assert.equal($("#thread-inline").hidden, false);
+
+  // 2. Internal errors do not leak raw codes.
+  mode = "internal";
+  inlineName.value = "OA待办20261223";
+  $("#thread-inline").onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(toasts.at(-1).msg, "未保存。请检查名称或重新打开以核对最新版本。");
+
+  // 3. Inline rename conflict updates renaming.titleRevision so a second save succeeds.
+  mode = "conflict";
+  inlineName.value = "OA待办20261223";
+  $("#thread-inline").onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(toasts.at(-1).msg, "现名为「远端改名」。保留现名请取消，确认覆盖请再次保存。");
+  assert.equal($("#thread-inline").hidden, false);
+  $("#thread-inline").onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(renameCalls.at(-1).titleRevision, 1);
+  assert.equal($("#thread-inline").hidden, true);
+  assert.equal(state.conversation.activeDirectory.title, "OA待办20261223");
+
+  // 4. Modal rename surfaces specific INVALID_REQUEST reason in #thread-error without hiding dialog.
+  mode = "invalid";
+  const moreBtn = $("#thread-list").children[0].children[2];
+  moreBtn.events.click();
+  $("#thread-name").value = "20261223";
+  $("#thread-form").onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(menu.open, true);
+  assert.equal($("#thread-error").textContent, "会话名称不能为纯 8 位数字（避免与确认码混淆）");
+  scope.dispose();
+});

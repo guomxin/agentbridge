@@ -47,16 +47,51 @@ def capabilities():
     }
 
 
+def _is_calendar_date(digits: str) -> bool:
+    if len(digits) != 8:
+        return False
+    year, month, day = int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+    if not 2000 <= year <= 2099:
+        return False
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return False
+    return True
+
+
 def title(value):
-    if (
-        not isinstance(value, str)
-        or not 1 <= len(value.strip()) <= 48
-        or any(unicodedata.category(c).startswith("C") for c in value)
-        or not public_mirror_text(value)
-        or re.search(r"(?i)://|www\.|@|密码|口令|密钥|验证码|token|cookie|secret|password|[0-9]{7}", value)
+    if not isinstance(value, str):
+        raise ValueError("会话名称必须为文本。")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("会话名称不能为空。")
+    if len(cleaned) > 48:
+        raise ValueError("会话名称最多 48 个字符。")
+    if any(unicodedata.category(c).startswith("C") for c in value):
+        raise ValueError("会话名称不能包含换行或不可见控制字符。")
+    try:
+        cleaned.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("会话名称包含无效字符。") from exc
+    if re.search(r"(?i)://|www\.|@", cleaned):
+        raise ValueError("会话名称不能包含网址链接或 @ 符号。")
+    if re.search(r"(?i)密码|口令|密钥|验证码|token|cookie|secret|password", cleaned):
+        raise ValueError("会话名称不能包含密码、口令、密钥、验证码或令牌等敏感词。")
+    if re.fullmatch(r"[0-9]{8}", cleaned):
+        raise ValueError(
+            "会话名称不能为纯 8 位数字（避免与确认码混淆），请搭配文字（如 OA待办20261223）或写为 2026-12-23。"
+        )
+    if any(
+        len(match.group()) >= 7 and not _is_calendar_date(match.group())
+        for match in re.finditer(r"[0-9]+", cleaned)
     ):
-        raise ValueError("请输入可公开显示的名称，长度为 1 到 48 字，请勿包含链接或凭据。")
-    return value.strip()
+        raise ValueError(
+            "会话名称不能包含 7 位及以上连续数字（如手机号或长编号）；日期请搭配文字使用合法 YYYYMMDD 或写为 2026-12-23。"
+        )
+    if not public_mirror_text(cleaned):
+        raise ValueError("会话名称包含疑似账号凭据、确认码或私密链接格式，请修改后重试。")
+    return cleaned
 
 
 def topic(text, created):
