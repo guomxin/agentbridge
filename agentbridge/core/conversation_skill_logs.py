@@ -338,6 +338,8 @@ def read_logs(service, subject, binding, scope, authorize):
             rows, count, cursor = fetch(after=cursor)
             _require(rows and count == total)
         _require(readable(capability) and authorize())
+        if "parent" in scope and not comment and not total:
+            _require(False)
         stats.update(coverage="complete" if total else "empty", stop="end")
     except (
         KeyError,

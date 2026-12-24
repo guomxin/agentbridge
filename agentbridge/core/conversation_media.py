@@ -478,15 +478,30 @@ def restricted(db, turn):
 def _visible(db, row, item):
     # Direct numbering remains stable. A displayed receipt for this exact file
     # (including an explicitly requested list) proves what the user saw.
-    if intake.source(db, row, item["ticket"]):
+    ctx = row.get("context") or {}
+    seen = ctx.get("seen") or {}
+    allow_history = (
+        ctx.get("selection") not in ("unavailable", "unavailable_view")
+        and not (ctx.get("options") or {}).get("historyOnly")
+    )
+    if item["ticket"] in seen:
+        if intake.source(db, row, item["ticket"]):
+            return True
+    elif allow_history and intake.presentation.delivered(
+        db, row, {"id": item["turn"], "ticket": item["ticket"]}
+    ):
         return True
     for link in db.execute(
-        """SELECT t.ticket FROM conversation_media_uses u
+        """SELECT t.id, t.ticket FROM conversation_media_uses u
             JOIN conversation_turns t ON u.turn=t.id WHERE u.ref=? AND u.source_sha=?
+            AND t.subject=? AND t.conversation=? AND t.epoch=?
             AND t.state='answered' AND t.ticket<? ORDER BY t.ticket DESC LIMIT 100""",
-        (item["id"], item["sha"], row["ticket"]),
+        (item["id"], item["sha"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
     ):
-        if intake.source(db, row, link["ticket"]):
+        if link["ticket"] in seen:
+            if intake.source(db, row, link["ticket"]):
+                return True
+        elif allow_history and intake.presentation.delivered(db, row, link):
             return True
     return False
 
@@ -618,12 +633,26 @@ MORE = re.compile(
 CONFIRM = re.compile(r"(?:确认发送本页|确认发送|确认本次发送)([A-Fa-f0-9]{8})")
 RESERVED = re.compile(
     r"确认发送(?:本页|[a-z0-9]{4})|确认本次发送|[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文件|附件|图片|PDF)"
-    r"|第[0-9一二三四五六七八九十两]+(?:个|份|张)?(?:文档|图)(?:的)?(?:第|数字|字段|原文)"
+    r"|第[0-9一二三四五六七八九十两 ]+(?:个|份|张)?(?:文档|图)(?:的)?(?:第|数字|字段|原文)"
     r"|(?:提取|发送|识别|上传|读取|查看|分析|核对|核验)(?:附件|文件|图片|PDF)"
     r"|同名(?:附件|文件|图片|PDF)|\.(?:pdf|png|jpe?g)(?=$|[^\w]|第|的|中|上|里)"
     r"|(?:这页|这一页|该页)(?:的|上|中|里)?(?:数字|字段|原文)",
     re.IGNORECASE,
 )
+
+
+def _compact_question(text):
+    text = unicodedata.normalize("NFKC", text).strip().removesuffix("。")
+    text = re.sub(
+        r"(?<=[0-9A-Za-z])[ \t]+(?=[0-9A-Za-z])|(?<=[一二三四五六七八九十两])[ \t]+(?=[一二三四五六七八九十两])",
+        " ",
+        text,
+    )
+    return re.sub(
+        r"(?<![0-9A-Za-z一二三四五六七八九十两])[ \t]+|[ \t]+(?![0-9A-Za-z一二三四五六七八九十两])",
+        "",
+        text,
+    )
 
 
 def _int(raw):
@@ -718,7 +747,7 @@ def _text_decision(item, page, result, request=None):
     else:
         raise Refused(ERRORS["unclear"], outcome="decline", reason="media_uncertain")
     if request is not None:
-        content, proof["excerpt"] = exact.excerpt(plain, request, score, review)
+        content, proof["excerpt"] = exact.excerpt(plain, request, score, review, regions=result.get("regions"))
     else:
         content = f"以下为本地提取结果，仅供核对\n\n{plain}"
     return {
@@ -767,7 +796,7 @@ def _select(db, claim, question):
 
 def resolve(store, claim):
     row = claim.row
-    question = unicodedata.normalize("NFKC", claim.message).strip().removesuffix("。").replace(" ", "")
+    question = _compact_question(claim.message)
     with store._connect() as db:
         db.execute("BEGIN")
         origin = db.execute("SELECT * FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()

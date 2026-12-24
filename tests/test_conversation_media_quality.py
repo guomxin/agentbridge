@@ -215,3 +215,18 @@ def test_labeled_true_digits_are_usable(text):
     result = media._run(picture(text), "image/png", 1, "text")
     # The detector may split the field label into its own (non-numeric) box.
     assert rows(exact(result)["reply"]) == (["4628"] if text == "ID 4628" else [text])
+
+
+@pytest.mark.parametrize("text", ["AMT  -  8735", "-  8735", "RATE 37.4  %", "ID 4628\n37.4  %"])
+def test_detached_sign_or_percent_triggers_manual_review(text):
+    result = media._run(picture(text), "image/png", 1, "text")
+    checked = exact(result)
+    assert checked["evidence"][-1]["excerpt"]["result"] == "review"
+    assert not rows(checked["reply"]) and "人工核对" in checked["reply"]
+
+
+def test_field_check_rejects_label_only_hit_without_value():
+    result = media._run(picture("ID 4628"), "image/png", 1, "text")
+    checked = exact(result, "字段「ID」")
+    assert checked["evidence"][-1]["excerpt"]["result"] == "review"
+    assert "人工核对" in checked["reply"]

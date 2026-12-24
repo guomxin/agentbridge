@@ -14,7 +14,7 @@ BUSINESS = re.compile(
 READ = re.compile("查询|总结|读取|复核|重查|查一下|核实")
 # A shared verb does not identify a target. Require an object and a
 # corresponding change, independent of which operation matched first.
-_NUMBER = re.compile(r"第 *([一二三四五六七八九十]+) *版")
+_NUMBER = re.compile(r"第 *([一二三四五六七八九十百]+) *版")
 CODE = re.compile(r"(?:文稿|稿件) *(?:编号 *)?([A-Za-z0-9]+)")
 _HEX = re.compile(r"[a-fA-F0-9]{8}")
 
@@ -22,8 +22,6 @@ _HEX = re.compile(r"[a-fA-F0-9]{8}")
 def document_text(message):
     """Normalize an explicit address once for both conflict and version checks."""
     raw = unicodedata.normalize("NFKC", message)
-    if not CODE.search(raw):
-        return raw
 
     def number(match):
         try:
@@ -31,7 +29,8 @@ def document_text(message):
         except ValueError:
             return match[0]
 
-    raw = re.sub(r"(文稿|稿件) *(?:编号 *)?([0-9a-fA-F]{8})(?![0-9A-Za-z]) *的?", r"\1 \2 ", raw)
+    if CODE.search(raw):
+        raw = re.sub(r"(文稿|稿件) *(?:编号 *)?([0-9a-fA-F]{8})(?![0-9A-Za-z]) *的?", r"\1 \2 ", raw)
     return _NUMBER.sub(number, raw).strip()
 
 
@@ -51,12 +50,52 @@ SEPARATE = "本轮包含不同操作，请分开发送并分别指定目标。�
 _TYPENAME = r"通知|邮件|周报|报告|备忘录|备忘|函件|公告|方案"
 _TYPED = re.compile(_TYPENAME)
 _DOCUMENT = re.compile(_TYPENAME + r"|文稿|稿件|原稿|初稿|上一版|原文|本稿|这段文字|第[0-9]+版")
-_TITLE = re.compile(r"(?:文稿|稿件)[「“]([^」”]+)[」”]")
+_DOC_LABEL = r"(?:文稿|稿件|" + _TYPENAME + r")"
+_TITLE = re.compile(
+    rf"(?:{_DOC_LABEL}(?:「([^」]+)」|“([^”]+)”|《([^》]+)》|『([^』]+)』|\"([^\"]+)\"|'([^']+)')|《([^》]+)》)"
+)
+_QUOTED_PHRASE = re.compile(r"「[^」]+」|“[^”]+”|『[^』]+』|\"[^\"]+\"|'[^']+'")
+_CREATE_DOC = re.compile(
+    r"(?:起草|写一[份篇封段]|拟一[份篇封]|拟稿|草拟|另写一?[份篇封]?|另起一?[份篇封]?|作为新稿)"
+    r"(?:一份|一篇|一封|一段|一个)?(?:" + _TYPENAME + r"|文稿|稿件|说明|材料|草稿|内容|正文)?"
+)
+_OPINION_ONLY = re.compile(r"(?:审批|办理|处理|审核)意见")
+_META_EXPLAIN = re.compile(
+    r"^(?:请|帮我|请帮我)?(?:仅|只)?(?:解释|说明|分析|介绍)(?:一下)?|"
+    r"(?:是什么意思|的含义|的意思|是什么指令|这条指令|指什么|怎么理解)[？?]?$"
+)
+_BAD_ORDINAL = re.compile(r"第 *(?![几哪什么])[^，。,；;\s]{1,16} *版")
 _TARGET = re.compile(r"(?:办理|处理)(?:(?:刚才|最近|最新|刚刚|我的|那份|的|OA|待办|清单|列表|中|里)*)"
                      r"(?:第[^，。,；;\n]{1,12}?[条项]|[该这][条项])", re.I)
-_NEGATE_EDIT = re.compile(r"(?:不要|不必|无需|不用|禁止|请勿|别|暂不|不准|不再|不想|不(?=改|修改)).*?" + _EDIT)
-_SPLIT = re.compile(r"[，,。；;\n]|然后|同时|顺便|并且|接着|并(?=把|将|办理|处理|提交|修改|润色)")
+_NEGATE_EDIT = re.compile(
+    r"(?:不要|不必|无需|无须|不用|不需要|不需|没必要|没有必要|用不着|禁止|请勿|切勿|勿|别|先别|先不|暂不|不准|不能|不可|不得|不应|不宜|不再|不想|不(?="
+    + _EDIT
+    + r")).*?"
+    + _EDIT
+)
+_SPLIT = re.compile(r"[，,。；;\n]|然后|同时|顺便|并且|接着|并(?=把|将|办理|处理|提交|修改|润色|起草|写一|拟一|草拟|另写|另起)")
 _SUBMIT = re.compile(r"(?<!不要)(?<!不必)(?<!不用)(?<!禁止)(?<!无需)(?<!不)(?<!别)提交")
+
+
+def _extract_titles(raw, *, allow_book=False):
+    found = set()
+    for match in _TITLE.finditer(raw):
+        if match.group(7) is not None and not allow_book:
+            continue
+        for value in match.groups():
+            if value is not None:
+                found.add(value)
+                break
+    return found
+
+
+def _sub_titles(text, *, allow_book=False):
+    def repl(match):
+        if match.group(7) is not None and not allow_book:
+            return match.group(0)
+        return "文稿"
+
+    return _TITLE.sub(repl, text)
 
 
 @dataclass(frozen=True)
@@ -94,32 +133,56 @@ def parse(message):
     text = re.sub(r"[^\S\n]+", "", raw)
     actions, kinds = [], set()
     deny = False
+    creates = 0
     versions = {(code.upper() if code else "", n or v) for code, n, v in VERSION.findall(raw)}
-    titles = set(_TITLE.findall(raw))
-    codes = set(x.upper() for x in CODE.findall(_TITLE.sub("", raw)))
+    has_doc_verb = bool(
+        CHANGE.search(text)
+        or re.search("切回|切换|选择|使用|查看|命名|改名|恢复|保存|起草|另写|另起", text)
+    )
+    titles = _extract_titles(raw, allow_book=has_doc_verb)
+    stripped_titles_raw = _sub_titles(raw, allow_book=has_doc_verb)
+    codes = set(x.upper() for x in CODE.findall(stripped_titles_raw))
     targets = _TARGET.findall(text)
+    meta_explain = bool(
+        _META_EXPLAIN.search(text)
+        and not _CREATE_DOC.search(_QUOTED_PHRASE.sub("", stripped_titles_raw))
+    )
     for part in _SPLIT.split(text):
         if BUSINESS.search(part) or _HOURS.search(part) or _TARGET.search(part):
             actions.append("task")
         if _FACT.search(part):
             actions.append("fact")
-        content = _TITLE.sub("文稿", part)
-        if ((_DOCUMENT.search(content) and CHANGE.search(content))
-                or re.search("切回文稿|切换文稿|文稿命名|撤回这次修改|起草一份通知", content)):
+        content = _QUOTED_PHRASE.sub("", _sub_titles(part, allow_book=has_doc_verb))
+        if meta_explain and (_DOCUMENT.search(part) or CHANGE.search(part)):
+            deny = True
+            continue
+        is_create = bool(
+            _CREATE_DOC.search(content)
+            and (not _OPINION_ONLY.search(content) or _TYPED.search(content))
+        )
+        if (
+            (_DOCUMENT.search(content) and CHANGE.search(content))
+            or is_create
+            or re.search("切回文稿|切换文稿|文稿命名|撤回这次修改", content)
+        ):
             if _NEGATE_EDIT.search(content):
                 deny = True
             else:
                 actions.append("document")
                 kinds.update(_TYPED.findall(content))
+                if is_create:
+                    creates += 1
         if READ.search(part) and re.search(r"日志|评论|附件", part):
             actions.append("read")
         if re.match("(?:请|帮我)?(?:记住|删除记忆|清除记忆)", part):
             actions.append("memory")
     # Clauses may separate a topic, its predicate and the scope of a
     # prohibition. Quoted titles are data, never extra document types.
-    whole = _TITLE.sub("文稿", text)
-    negative = any(_NEGATE_EDIT.search(part) for part in _SPLIT.split(whole))
-    if CHANGE.search(whole) and _DOCUMENT.search(whole):
+    whole = _QUOTED_PHRASE.sub("", _sub_titles(text, allow_book=has_doc_verb))
+    negative = any(_NEGATE_EDIT.search(_QUOTED_PHRASE.sub("", _sub_titles(part, allow_book=has_doc_verb))) for part in _SPLIT.split(text))
+    if meta_explain and (_DOCUMENT.search(text) or CHANGE.search(text)):
+        deny = True
+    elif CHANGE.search(whole) and _DOCUMENT.search(whole):
         deny |= negative
         kinds.update(_TYPED.findall(whole))
         if not deny and "document" not in actions:
@@ -130,12 +193,21 @@ def parse(message):
         if re.search("解释|说明|什么|为何|为什么|意思|分析|介绍|词义", text):
             deny = True
     groups = set(actions)
-    conflict = len(groups) > 1
+    conflict = len(groups) > 1 or creates > 1
     if groups == {"memory", "fact"} and not re.search(r"同时|然后|并且|另[外再]", text):
         conflict = False
     if targets and (_SUBMIT.search(text) or len(set(targets)) > 1):
         conflict = True
-    if (titles and codes) or len(codes) > 1 or len(kinds) > 1 or len(versions) > 1 or len(titles) > 1 or (deny and "document" in actions):
+    if (
+        (titles and codes)
+        or len(codes) > 1
+        or len(kinds) > 1
+        or len(versions) > 1
+        or len(titles) > 1
+        or (deny and "document" in actions)
+    ):
+        conflict = True
+    if _BAD_ORDINAL.search(_QUOTED_PHRASE.sub("", raw)) and not versions:
         conflict = True
     # Telegram encodes the same one-turn selector that Web sends separately.
     # Inspect the payload only for closed syntax. Skill resolution still receives

@@ -48,10 +48,10 @@ _STOP = set("的是在和与请问什么怎么多少上次我们我的之前这�
 
 
 _THIS_TURN = re.compile(
-    r"(?:只|仅仅?)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:在)?)?"
-    r"(?:(?:提供|给出|写|发)的)?(?:本轮|这次|本次|这条消息|以下|如下|下[面列])"
-    r"(?:(?:我)?(?:提供|给出|写|发)的)?(?:这|以下|如下)?(?:两句(?:话)?|2句(?:话)?)?|"
-    r"(?:只|仅)(?:用|看|按|参考|使用|根据|基于|依据|限于)(?:我(?:提供|给出|写|发)的)?"
+    r"(?:(?:只|仅仅?)(?:用|看|按|参考|使用|根据|基于|依据|限于|限|凭)|(?<![上极期])限于?)(?:我(?:在)?)?"
+    r"(?:(?:提供|给出|写|发)的)?(?:本轮|这次|本次|本条(?:消息)?|这条(?:消息)?|本消息|这一条(?:消息)?|当前(?:这条|本条)?消息|以下|如下|下[面列])"
+    r"(?:(?:中|里|内)?的?)?(?:(?:我)?(?:提供|给出|写|发)的)?(?:这|以下|如下)?(?:两句(?:话)?|2句(?:话)?)?|"
+    r"(?:只|仅)(?:用|看|按|参考|使用|根据|基于|依据|限于|限|凭)(?:我(?:提供|给出|写|发)的)?"
     r"这(?:两|几|一|[0-9]+)(?:句(?:话)?|段|行|条)"
 )
 _NO_HISTORY = re.compile(
@@ -147,10 +147,23 @@ def _positions(question, answer):
     return sorted(sorted(choices, key=lambda x: (-x[3], x[0], x[1]))[:4])
 
 
+def _record_summary(db, source):
+    try:
+        spans = _positions(source["prompt"], source["answer"])
+    except (ValueError, TypeError, TimeoutError):
+        return False
+    if spans:
+        db.execute(
+            "INSERT OR IGNORE INTO conversation_summaries VALUES(?,?,?,?)",
+            (source["id"], POLICY, _hash(source), json.dumps(spans)),
+        )
+    return True
+
+
 def index(db, row, answer):
     from . import conversation_media
 
-    if not enabled("summary-index") or conversation_media.restricted(db, row["id"]):
+    if conversation_media.restricted(db, row["id"]):
         return
     if db.execute(
         """SELECT 1 FROM conversation_decisions WHERE turn=? AND (reply_hash IS NOT NULL OR skill IS NOT NULL)
@@ -163,12 +176,17 @@ def index(db, row, answer):
         (row["id"],) * 6,
     ).fetchone():
         return
+    opts = facts.options(db, row)
+    if not enabled("summary-index"):
+        facts.defer(db, dict(row, answer=answer), opts)
+        return
     try:
         spans = _positions(row["prompt"], answer)
         if not _OMIT.search(row["prompt"]) and not only_current(row["prompt"]):
-            facts.record(db, dict(row, answer=answer), facts.options(db, row))
+            facts.record(db, dict(row, answer=answer), opts)
     except (ValueError, TypeError, TimeoutError):
         return
+    facts.advance_progress(db, row)
     if spans:
         db.execute(
             "INSERT OR IGNORE INTO conversation_summaries VALUES(?,?,?,?)",
@@ -291,7 +309,7 @@ class _Excerpt:
 class _Focus:
     def __init__(self, question, project):
         self.terms = _terms(question)
-        self.fields = _fields(facts.normalize(question))
+        self.fields = _fields(facts.normalize(question), project)
         self.projects = _projects(question, project) or ({project} if project else set())
         self.project = project
         self.compare_stored = facts.compare_stored(question)
@@ -330,7 +348,7 @@ class _Focus:
         # A general history can also ask about other agreements, but cannot
         # substitute a named project's value for one of the requested fields.
         return bool(names and self.fields and (
-            not self.open_timeline or self.fields.intersection(_fields(facts.normalize(text)))
+            not self.open_timeline or self.fields.intersection(_fields(facts.normalize(text), self.project))
         ))
 
     def _keys(self, sentence):
@@ -345,7 +363,7 @@ class _Focus:
         if len(names) > 1:
             return set()
         name = next(iter(names), self.project)
-        return {(name, field) for field in _fields(sentence)}
+        return {(name, field) for field in _fields(sentence, self.project)}
 
     def describe(self, source, role, start, level, sentence):
         keys = self._keys(sentence)
@@ -437,10 +455,10 @@ class _Focus:
         names = _projects(prompt, self.project)
         if self._outside_scope(names, prompt):
             return False
-        keys = _fields(facts.normalize(prompt))
+        keys = _fields(facts.normalize(prompt), self.project)
         if not keys and "取消" in prompt:
             keys = {fact.field for fact in facts.parse(prompt, self.project)}
-        if not keys and self.fields.intersection(_fields(facts.normalize(source["answer"]))):
+        if not keys and self.fields.intersection(_fields(facts.normalize(source["answer"]), self.project)):
             return False
         if not keys:
             return True
@@ -558,7 +576,7 @@ def _general(db, row, focus, pid, before, readable):
             continue
         for role, start, end, level in json.loads(t["spans"]):
             sentence = (t["prompt"], t["answer"])[role][start:end].strip()
-            if focus.overview and (_fields(facts.normalize(sentence)) or "取消" in sentence):
+            if focus.overview and (_fields(facts.normalize(sentence), focus.project) or "取消" in sentence):
                 # Version-1 excerpts are whole sentences. Project facts must
                 # come from the checked spans, never an older unsplit copy.
                 continue
@@ -720,12 +738,42 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         elif automatic:
             focus.cover(claim.message, current=True)
             if enabled("summary-read"):
+                def _rebuild_eligible(t):
+                    if only_current(t["prompt"]) or not _verified_v1(t):
+                        return "permanent"
+                    if readable(t):
+                        return "ok"
+                    if cache.get("skipMemory") and permitted(db, service, t, {**cache, "skipMemory": False}):
+                        return "temporary"
+                    for audience in ("web", "telegram"):
+                        if audience != cache.get("audience") and permitted(
+                            db, service, t, {"skipMemory": False, "audience": audience}
+                        ):
+                            return "temporary"
+                    import time as _time
+
+                    mem_rows = db.execute(
+                        """SELECT m.state, m.expires FROM conversation_memory_sources s
+                           LEFT JOIN conversation_memory_items m
+                             ON m.id=s.item AND m.revision=s.revision
+                           WHERE s.turn=?""",
+                        (t["id"],),
+                    ).fetchall()
+                    if mem_rows and all(
+                        m["state"] in ("active", "paused") and m["expires"] > _time.time() for m in mem_rows
+                    ) and (
+                        not enabled("memory-read")
+                        or not enabled("derived-read")
+                        or cache.get("skipMemory")
+                        or any(m["state"] == "paused" for m in mem_rows)
+                    ):
+                        return "temporary"
+                    return "permanent"
+
                 incomplete = (
-                    facts.rebuild(db, row, lambda t: (
-                        not only_current(t["prompt"]) and _verified_v1(t) and readable(t)
-                    ))
+                    facts.rebuild(db, row, _rebuild_eligible, summarize=_record_summary)
                     if enabled("summary-index")
-                    else 0
+                    else facts.incomplete_watermark(db, row)
                 )
                 focus.load(db, row, pid, readable, incomplete)
             incoming = _recent(db, row, opts, focus, readable, focus.defaults(items))

@@ -22,14 +22,15 @@ _REWRITE = re.compile(
 )
 _WHEN = r"(今天|今日|昨天|昨日|前天|本周|这周|上周|[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}-[0-9]{2}-[0-9]{2})"
 _READ = re.compile(
-    r"(?:请|请帮我|帮我)?(?:把(?:上面|刚才|这个|这份)?(?:的)?(?:日志|总结|结果|日期|时间))?(?:换成|换为|改查|改成|再查一下|再查|再看一下|再看|再总结一下|换到)"
+    r"(?:请|请帮我|帮我)?(?:把(?:上面|刚才|这个|这份)?(?:的)?(?:日志|总结|结果|日期|时间))?"
+    r"(?:换成|换为|改查|改成|再查(?:一下|下)?|再看(?:一下|下|看)?|重新(?:查|查看|看)(?:一下|下)?|重查|重看|再总结一下|换到)"
     + _WHEN
     + r"(?:的)?(?:工作)?日志(?:总结)?[。!?]?"
 )
 _SHORT = re.compile(
-    r"(?:那|那就|请|请把|把)?(?:换成|换到|改成|改查|再查|看|查)?"
+    r"(?:那|那就|请|请把|把)?(?:换成|换到|改成|改查|再查(?:一下|下)?|再看(?:一下|下|看)?|重查|重看|看|查)?"
     + _WHEN
-    + r"(?:的)?(?:工作)?(?:日志)?(?:也)?(?:查下|查一下|总结一下|呢)?[?。!]?"
+    + r"(?:的)?(?:工作)?(?:日志)?(?:也)?(?:查下|查一下|看下|看一下|总结一下|呢)?[?。!]?"
 )
 _VERIFY = re.compile(
     r"(?:请|帮我)?(?:再|重新|帮我再)?(?:核实|核对|复查|重查|查|查询|查证|确认|复核)(?:下|一下|一遍)?(?:原范围|日志)?[。!?]?"
@@ -45,9 +46,13 @@ _COMMENTS = re.compile(
 # is checked by scope_for, which validates the entire original request.
 _COMMENT_EVIDENCE = re.compile(
     r"日志|[这该]条|判断|核实|补查|复核|确认是否|是否完成|办完|做完|办结|落实"
-    r"|(?:[这该那][条份篇](?:下的|的)?|依据|根据|凭|结合|参考|[只仅][看用查]|按)(?:评论|留言|评语)"
+    r"|(?:[这该那][条份篇](?:下的|的)?|依据|根据|凭|结合|参考|[只仅][看用查读]|[再重补][看查读]|(?:看|查|读)(?:一下|下|看)?|按)"
+    r"(?:最新|最近|新增|新|全部|所有|上述|原有|原)?(?:的)?(?:评论|留言|评语)"
 )
-_BODY_REQUEST = r"(?:换成|改为|改查|改看|再查|再看|再核实|重查|复核|查|看)(?:原范围的?)?(?:工作)?日志(?:正文|内容|总结)?"
+_BODY_REQUEST = (
+    r"(?:换成|改为|改查|改看|再查(?:一下|下)?|再看(?:一下|下|看)?|再核实|重新(?:查|查看|看)(?:一下|下)?|重查|重看|复核|查|看)"
+    r"(?:原范围的?|(?:这条|该条|这份|这篇)(?:的)?)?(?:工作)?日志(?:正文|内容|总结)?"
+)
 _EXCLUDE_COMMENTS = r"(?:不(?:要|用)?(?:再)?看|别看|不(?:包)?含)(?:评论|留言|评语)"
 # Match both clauses as a whole. Never strip a negative clause or a filter
 # before checking for a no-read instruction or resolving the original scope.
@@ -62,8 +67,8 @@ _CHANGE = re.compile(
     re.I,
 )
 _SUSPICIOUS = re.compile(
-    r"^(?:那|请)?(?:换个|换成|换为|换到|改查|改成昨天|改查昨天|换人|换项目|再查|再核实|按日志日期|"
-    r"只根据评论|按评论|只看评论|只查评论|(?:昨天|今天|前天|上周|本周|这周).{0,8}呢)"
+    r"^(?:那|请)?(?:换个|换成|换为|换到|改查|改成昨天|改查昨天|换人|换项目|再查|再看(?:一下|下|看)?|重查|重看|再核实|按日志日期|"
+    r"只根据评论|按评论|只看(?:最新|最近|新增|新)?(?:的)?评论|只查(?:最新|最近|新增|新)?(?:的)?评论|(?:昨天|今天|前天|上周|本周|这周).{0,8}呢)"
 )
 _CLARIFY = "请引用一条仍可查看的单人日志总结，或明确日志来源、人员编号和日期或自然周。可指定一个项目编号。未重新查询。"
 _SOURCE = "SKILL_LOG_SOURCE"
@@ -101,13 +106,13 @@ def interpret(text):
     if _COMMENTS.fullmatch(logs._COMMENT_DATE.sub("评论", text)) or _BY_LOG_DATE.fullmatch(text):
         return Followup("read", capability=logs.COMMENTS, single_parent=bool(re.search("[这该][条篇份]", text)))
     if _LOG_BODY.fullmatch(text):
-        return Followup("read", capability=logs.QUERY)
+        return Followup("read", capability=logs.QUERY, single_parent=bool(re.search("[这该][条篇份]", text)))
     if _VERIFY.fullmatch(text):
         return Followup("read")
     if (_SUSPICIOUS.search(text)
             or (logs.comments(text) and _COMMENT_EVIDENCE.search(text)
                 and not ("日志" in text and skill_turn._OWNER.search(text)))
-            or re.search(r"(?:再核实|重新查询|再查一下|再复核|改查).*(?:日志|日期|原范围)", text)):
+            or re.search(r"(?:再核实|重新查询|重新查看|重新看|再查(?:一下|下)?|再看(?:一下|下|看)?|重查|重看|再复核|改查).*(?:日志|日期|原范围)", text)):
         return Followup("unresolved")
 
 
@@ -236,7 +241,15 @@ def _source(db, service, claim):
 def resolve(service, claim, question, decision, catalog, today):
     text = skill_turn._normalize(question)
     request = interpret(text)
-    if not request or not claim or not claim.row.get("context"):
+    if not claim or not claim.row.get("context"):
+        return
+    if not request:
+        if (claim.row["context"].get("selected")
+                and re.search(r"日志|评论|留言|评语|最新|核实|复核|补查|再查|再看|重查|重看", text)):
+            with service.skills._connect() as db:
+                db.execute("BEGIN")
+                if _source(db, service, claim):
+                    _require(False, _SCOPE)
         return
     _require(request.action != "conflict" and not conversation_compaction.only_current(question), _SCOPE)
     switch = request.action == "switch"
@@ -327,6 +340,9 @@ def resolve(service, claim, question, decision, catalog, today):
             ):
                 _require(parent, _SCOPE)
                 scope["parent"] = parent
+        elif request.single_parent or (proof["pinned"] and request.action == "read"):
+            _require(parent and start <= parent["date"] < end, _SCOPE)
+            scope["parent"] = parent
         return {
             "selected": (item, "review", scope, None),
             "prior": prior["id"],

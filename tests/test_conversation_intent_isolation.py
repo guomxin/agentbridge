@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 
+from agentbridge.core import conversation_context as context
 from agentbridge.core import conversation_decisions as decisions
 from agentbridge.core import conversation_turns as turns
 from agentbridge.core import conversations
@@ -21,9 +22,15 @@ def model_turn(shared, text, answer):
     run = uuid4().hex
     with store_transaction(service.tasks) as db:
         routes = conversations.endpoints(db, OWNER)
+        snapshot = shared.view()
+        if snapshot.get("context"):
+            context.presented(db, OWNER, routes, {
+                "expectedRevision": snapshot["revision"],
+                "context": snapshot["context"],
+            })
         tid = turns._enqueue(
             db, OWNER, shared.cid, routes, endpoint, run, turns._hash(text), text,
-            context=shared.view()["context"],
+            context=snapshot["context"],
         )
         row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
         claim = decisions.claim(db, row, run, text)

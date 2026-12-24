@@ -113,13 +113,27 @@ def receipt(db, row, data):
         escaped = row["answer"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         if len(ids) != 1 or len(escaped.encode("utf-16-le")) > 7000:
             return False
-    version = db.execute("SELECT version FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
+    ctx_meta = db.execute(
+        """SELECT version, json_extract(options,'$.paired'), json_extract(options,'$.deliveryDiagnostic')
+           FROM conversation_turn_contexts WHERE turn=?""",
+        (row["id"],),
+    ).fetchone()
     endpoint = row["endpoint"]
     member = db.execute("SELECT generation FROM conversation_members WHERE conversation=? AND endpoint=?",
                         (row["conversation"], endpoint)).fetchone()
-    if not version or not version[0] or not member:
+    if not ctx_meta or not ctx_meta[0] or not member:
         return False
     generation = member[0]
+    if ctx_meta[1] and ctx_meta[1] != generation:
+        return False
+    if ctx_meta[2]:
+        try:
+            diag = json.loads(ctx_meta[2])
+        except (TypeError, ValueError):
+            return False
+        expected_proof = conv.digest(row["id"], generation, data["answerHash"], len(ids), ids[:1])
+        if diag.get("state") != "partial" or diag.get("proof") != expected_proof:
+            return False
     prior = db.execute("SELECT * FROM conversation_delivery_groups WHERE turn=?", (row["id"],)).fetchone()
     if prior:
         return _verified(db, row, prior, generation) == ids
@@ -129,9 +143,9 @@ def receipt(db, row, data):
         return False
     when = time.time()
     db.executemany("INSERT INTO conversation_presentations VALUES(?,?,?,?,?,?)",
-                   [(row["id"], endpoint, generation, n, when, version[0]) for n in ids])
+                   [(row["id"], endpoint, generation, n, when, ctx_meta[0]) for n in ids])
     db.execute("INSERT INTO conversation_delivery_groups VALUES(?,?,?,?,?,?,?)",
-               (row["id"], endpoint, generation, version[0], json.dumps(ids), data["answerHash"], when))
+               (row["id"], endpoint, generation, ctx_meta[0], json.dumps(ids), data["answerHash"], when))
     return True
 
 
@@ -225,7 +239,8 @@ def delivered(db, row, item):
     if not enabled("presentation-use"):
         return False
     if item["ticket"] in ctx["seen"]:
-        return True
+        if row["channel"] != "web" or item["ticket"] in (ctx.get("options") or {}).get("webRendered", ()):
+            return True
     opts = ctx["options"]
     before = opts.get("presentedBefore")
     if not before:

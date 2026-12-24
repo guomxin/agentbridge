@@ -66,6 +66,32 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+# Independent per-issue selector oracle. Replacing or dropping any issue's
+# original/supplement selectors fails closed with the exact mismatched issue ID.
+EXPECTED_SELECTORS = {
+    "A01": "4e74f7bbbcd7324c", "A02": "8d0e83f0d89e84b7", "A03": "b6c76746760afa98",
+    "A04": "286a4aac065eec75", "A05": "88d3e63635a521ae", "A06": "b8441ec66f4bde14",
+    "C01": "0606d606cf3cc655", "C02": "dafa99b320f10b3a", "C03": "9d14c3178f261fc8",
+    "C04": "bed906a0a5d7e0be", "C05": "a63309d14aed38fc", "C06": "0f95c4644d815b88",
+    "D01": "23d10ce79e053f4b", "D02": "20c96ce85a53a892", "D03": "02d578ec3b637fdf",
+    "D04": "63ff6f387954cd0b", "D05": "b9c762693f612d23", "D06": "5269d7c27743eee8",
+    "F01": "53540f394364e549", "F02": "08896ed78cb44d67", "F03": "a78aec6bfa124253",
+    "F04": "5c202934028d77e9", "F05": "713bbfea0609adf6", "F06": "84287310ceb50e9e",
+    "F07": "149bd8fae90380f7", "F08": "2108f3b5fedf0788", "F09": "b4707c3e228ac09d",
+    "L01": "714abe6423af52ab", "L02": "251fc8da8321b73b", "L03": "13d7521b4c9a2eb4",
+    "L04": "36f0acf5a3ceca11", "L05": "50cbd776a5646dff", "L06": "661fa22f4e640374",
+    "L07": "6d22d63f212cf951", "M01": "2b8bf70b1f274df5", "M02": "c5fdeae183894e9c",
+    "M03": "0e1f0fdb3aba7349", "M04": "035fc73f07a3aa41", "M05": "35a9ea72a332f69e",
+    "M06": "63e930bf3ad1f473", "M07": "4ace2ef3d71f0846", "Q01": "d60fe4cc48fd9d5b",
+    "Q02": "b6035e80695e01fb", "Q03": "643d5437104296e2", "Q04": "2e1e1427c55f6047",
+    "Q05": "4af8f2ebb37ff6f2", "Q06": "56692e3014fa824f", "Q07": "d5a51961a8e828c8",
+    "Q08": "643d5437104296e2", "Q09": "254cdf69cbcfa922", "T01": "1abc616e2b868f8b",
+    "T02": "1abc616e2b868f8b", "T03": "8ae58c5532fcbd2a", "T04": "305012618caa4ee7",
+    "T05": "3ba371437545450a", "T06": "908aeb5db618d06f", "T07": "a33122c68098031e",
+    "T08": "096c110f3c3aeda4", "T09": "a7c2537410e2eb6f",
+}
+
+
 def validate_spec(spec):
     require(set(spec) == IDS and {k for k, v in spec.items() if v["supplement"]} == SUPPLEMENT,
             "incorrect original or supplement coverage")
@@ -75,6 +101,13 @@ def validate_spec(spec):
         for group in (*CATEGORIES, "directions", "webTelegram"):
             require(len(set(rule[group])) == len(rule[group]), key + " duplicate " + group)
         require(set(rule["directions"]) <= PATHS and set(rule["webTelegram"]) <= set("甲乙丙丁"), key)
+        payload = json.dumps(
+            [sorted(rule["original"]), sorted(rule["supplement"])],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        require(sha256(payload.encode("utf-8")).hexdigest()[:16] == EXPECTED_SELECTORS.get(key),
+                key + " selector mismatch")
     for scope, targets in SCOPE.items():
         field = "directions" if scope in PATHS else "webTelegram"
         require({key for key, rule in spec.items() if scope in rule[field]} == set(targets.split()),
@@ -236,13 +269,36 @@ def real_turns(data, candidate):
     require(set(counts) == ROUTES and data["routes"] == dict(counts), "real six-route counts")
     for row in turns:
         require(row["state"] == "answered" and row["seen"] > 0, "unconfirmed real turn")
+        if "delivery" in row:
+            require(row["delivery"] == "complete", "incomplete real delivery")
+        if "presented" in row:
+            require(row["presented"] is True, "unpresented real turn")
+        for part_key in ("parts", "partCount"):
+            if part_key in row:
+                require(type(row[part_key]) is int and row[part_key] > 0, "invalid real delivery parts")
+        if "messageIds" in row:
+            ids = row["messageIds"]
+            require(isinstance(ids, list) and ids and all(type(n) is int and n > 0 for n in ids),
+                    "invalid real message ids")
         if row["via"].endswith(".telegram"):
             status = "not_projected_for_shared_turn" if row["via"] == "openclaw.telegram" else "confirmed"
             require(row.get("dm") is True and row.get("hostReceipt") == status, "private receipt")
     require(data["delta"] == dict(auth=0, approved=0, fields=0, commits=0, traces=0), "business counters")
     restored = data["restored"]
-    require(all(restored[k] is True for k in ("zero", "prior", "settings", "accessible"))
-            and set(restored["choices"]) == ROUTES, "restoration incomplete")
+    choices = restored["choices"]
+    if isinstance(choices, dict):
+        require(set(choices) == ROUTES and all(v is not None and v != "" and v is not False for v in choices.values()),
+                "restoration choices invalid")
+        before = restored.get("before", data.get("before"))
+        if before is not None:
+            require(isinstance(before, dict) and choices == before, "restoration mismatch")
+        else:
+            require(all(v is True for v in choices.values()), "restoration choices unverified")
+    else:
+        require(isinstance(choices, list) and len(choices) == len(ROUTES) and set(choices) == ROUTES,
+                "restoration incomplete")
+    require(all(restored[k] is True for k in ("zero", "prior", "settings", "accessible")),
+            "restoration incomplete")
     return dict(counts)
 
 

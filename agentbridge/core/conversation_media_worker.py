@@ -246,6 +246,45 @@ def _review_region(image, box, text, detector, budget):
     return False
 
 
+def _mark_uncovered_numeric_ink(image, regions, texts):
+    if not any(re.search(r"\d", text) for text in texts):
+        return
+    import cv2
+    import numpy as np
+
+    pixels = np.asarray(image.convert("L"))
+    if pixels.size == 0 or int(pixels.max()) - int(pixels.min()) < 30:
+        return
+    if float(np.median(pixels)) < 128.0:
+        pixels = 255 - pixels
+    _, mask = cv2.threshold(pixels, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    for region in regions:
+        poly = np.array(region["box"], dtype=np.int32)
+        cv2.fillPoly(mask, [poly], 0)
+        cv2.polylines(mask, [poly], True, 0, thickness=3)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    h_img, w_img = pixels.shape
+    components = [
+        (int(x), int(y), int(w), int(h))
+        for x, y, w, h, area in stats[1:]
+        if area >= 12 and max(w, h) >= 3 and w < w_img * 0.5 and h < h_img * 0.5
+    ]
+    if not components:
+        return
+    for region, text in zip(regions, texts, strict=True):
+        if region["review"] or not re.search(r"\d", text):
+            continue
+        xs = [p[0] for p in region["box"]]
+        ys = [p[1] for p in region["box"]]
+        bx1, bx2 = min(xs), max(xs)
+        by1, by2 = min(ys), max(ys)
+        band = max(1, by2 - by1) * 1.5
+        for cx, cy, cw, ch in components:
+            if cy + ch >= by1 and cy <= by2 and cx + cw >= bx1 - band and cx <= bx2 + band:
+                region["review"] = True
+                break
+
+
 def _ocr(image):
     import onnxruntime
 
@@ -293,6 +332,7 @@ def _ocr(image):
                 "review": _review_region(image, points, content, detector, budget),
             }
         )
+    _mark_uncovered_numeric_ink(image, lines, list(result.txts))
     return _text("\n".join(result.txts), "ocr", lines, image.size)
 
 

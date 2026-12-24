@@ -49,21 +49,45 @@ def screened_text(value):
 # A high OCR score cannot resolve a possible letter in the middle of a number.
 # Never silently turn an O into a 0 or strip a sign, unit or leading zero.
 _CONFUSABLE = re.compile(r"(?<![a-zA-Z])[oOiIl|BSZ]+(?=\d)|(?<=\d)[oOiIl|BSZ]+(?![a-zA-Z])")
+_NUMERIC_AFFIX = re.compile(
+    r"[-−–—+±%‰¥￥$€£.,:/]|^(?:元|万元|亿元|万|亿|角|分|美元|人民币|RMB|USD|CNY)$",
+    re.IGNORECASE,
+)
+_FIELD_PUNCT = ":：=|｜-−–—·/()（）[]【】「」『』\"'“”‘’.,、 \t"
 MIN_CONFIDENCE = 0.95
 MAX_LINES = 250
 
 
-def excerpt(plain, request, score, review=False):
+def _same_visual_line(a, b):
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 4 and len(b) == 4):
+        return False
+    ay1, ay2 = min(p[1] for p in a), max(p[1] for p in a)
+    by1, by2 = min(p[1] for p in b), max(p[1] for p in b)
+    overlap = min(ay2, by2) - max(ay1, by1)
+    height = min(ay2 - ay1, by2 - by1)
+    return height > 0 and overlap >= 0.4 * height
+
+
+def _has_field_value(line, label):
+    normalized = unicodedata.normalize("NFKC", line).replace(" ", "")
+    residual = normalized.replace(label, "", 1).strip(_FIELD_PUNCT)
+    return bool(residual)
+
+
+def excerpt(plain, request, score, review=False, regions=None):
     label = request["label"] or request["field"]
     mode = "numbers" if request["numbers"] else "field" if label else "literal"
     # A risky region elsewhere on the page can hide a second matching field.
     evidence = {"selection": mode, "lines": [], "result": "review"}
+    review_msg = "识别置信度不足、图像不清或字符容易混淆。请查看原页人工核对，未猜测或补写。"
     if score is not None and (
         review or score < MIN_CONFIDENCE or _CONFUSABLE.search(unicodedata.normalize("NFKC", plain))
     ):
-        return "识别置信度不足、图像不清或字符容易混淆。请查看原页人工核对，未猜测或补写。", evidence
+        return review_msg, evidence
+    raw_lines = plain.split("\n")
+    has_regions = score is not None and isinstance(regions, list) and len(regions) == len(raw_lines)
     rows = []
-    for number, line in enumerate(plain.split("\n"), 1):
+    for number, line in enumerate(raw_lines, 1):
         if not line.strip() or (mode == "numbers" and not re.search(r"\d", line)):
             continue
         if label and label not in unicodedata.normalize("NFKC", line).replace(" ", ""):
@@ -76,6 +100,27 @@ def excerpt(plain, request, score, review=False):
         return f"在提取的文字中未找到{what}，请查看原页核对。", evidence
     if len(rows) > MAX_LINES:
         return "命中行数过多，请指定字段名或查看原页。未截取部分结果。", evidence
+
+    if mode == "numbers" and has_regions:
+        for number, _ in rows:
+            box = regions[number - 1].get("box")
+            for idx, other in enumerate(raw_lines, 1):
+                if idx == number or not other.strip():
+                    continue
+                if (_same_visual_line(box, regions[idx - 1].get("box"))
+                        and _NUMERIC_AFFIX.search(unicodedata.normalize("NFKC", other).strip())):
+                    return review_msg, evidence
+    if mode == "field":
+        for number, line in rows:
+            if not _has_field_value(line, label):
+                return review_msg, evidence
+            if has_regions:
+                box = regions[number - 1].get("box")
+                if any(
+                    idx != number and other.strip() and _same_visual_line(box, regions[idx - 1].get("box"))
+                    for idx, other in enumerate(raw_lines, 1)
+                ):
+                    return review_msg, evidence
 
     evidence.update(lines=[number for number, _ in rows], result="found")
     kind = {"numbers": "含阿拉伯数字的行", "field": "包含字段名的行", "literal": "逐行文字"}[mode]

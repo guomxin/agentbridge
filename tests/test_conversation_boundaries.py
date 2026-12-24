@@ -268,3 +268,178 @@ def test_d03_unresolved_identifier_never_edits_a_different_version(chat, project
     a, b = versions(chat)
     assert send(chat, 30, fmt.format(a=a["id"], b=b["id"]))["directReply"]
     assert versions(chat) == [a, b]
+
+
+@pytest.mark.parametrize("damage", ["derived_prov", "self_prov", "reference", "memory_source"])
+def test_c02_c03_broken_provenance_or_derived_edges_fail_closed(chat, projection, damage):
+    from agentbridge.core import conversation_decisions as decisions
+    from tests import test_conversation_memory as mem
+
+    if damage == "memory_source":
+        mem.enable(chat)
+        mem.save(chat, "length", "short")
+        turn = send(chat, 10, "我的对话详略偏好是什么？")
+        with chat.store._connect() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn["turnId"],)).fetchone()
+            assert decisions.permitted(db, chat.service, row)
+            db.execute("DELETE FROM conversation_memory_sources WHERE turn=?", (turn["turnId"],))
+            assert not decisions.permitted(db, chat.service, row)
+        assert not any("简短" in m["text"] for m in history(chat))
+        return
+
+    projection["selection"] = {
+        "skill": {"id": "review"},
+        "proof": {"binding_id": "record"},
+        "instructions": "private",
+        "clearHistory": True,
+    }
+    src = send(chat, 10, "读取", "受限材料")
+    projection["selection"] = {}
+    derived = send(chat, 20, "重写", "受限文稿", reply=11)
+    with chat.store._connect() as db:
+        db.execute("BEGIN")
+        src_row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (src["turnId"],)).fetchone()
+        der_row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (derived["turnId"],)).fetchone()
+        assert decisions.permitted(db, chat.service, src_row)
+        assert decisions.permitted(db, chat.service, der_row)
+        if damage == "derived_prov":
+            db.execute("DELETE FROM conversation_provenance WHERE turn=?", (derived["turnId"],))
+            projection["granted"] = False
+            assert not decisions.permitted(db, chat.service, der_row)
+        elif damage == "self_prov":
+            db.execute("DELETE FROM conversation_provenance WHERE turn=?", (src["turnId"],))
+            assert not decisions.permitted(db, chat.service, src_row)
+            assert not decisions.permitted(db, chat.service, der_row)
+        elif damage == "reference":
+            db.execute("DELETE FROM conversation_references WHERE turn=?", (derived["turnId"],))
+            assert not decisions.permitted(db, chat.service, der_row)
+    assert all("受限文稿" not in m["text"] for m in history(chat))
+
+
+def test_c04_ben_tiao_xiao_xi_restricts_scope_and_strips_memory_and_history(chat, projection):
+    from agentbridge.core import conversation_compaction as compaction
+    from tests import test_conversation_memory as mem
+
+    for text in (
+        "请写周报，仅根据本条消息中的两句话。联调已完成。测试已通过。",
+        "只凭本消息的两句话写周报：联调已完成，测试已通过。",
+        "限这一条消息里的内容总结：一已完成，二已验证。",
+    ):
+        assert compaction.only_current(text)
+    mem.enable(chat)
+    mem.save(chat, "report", "first")
+    mem.save(chat, "length", "short")
+    send(chat, 10, "星桥项目交付日约定为周三。", "收到")
+    result = send(chat, 20, "请写周报，仅根据本条消息中的两句话。联调已完成。测试已通过。", "周报初稿")
+    assert result["history"] == []
+    assert "先写结论" not in str(result) and "简短" not in str(result) and "周三" not in str(result)
+
+
+def test_c06_parallel_draft_creation_meta_explain_and_negation(chat, projection):
+    parallel = send(chat, 10, "起草一份通知，同时写一份周报")
+    assert "分开" in parallel["directReply"] and not versions(chat)
+    send(chat, 20, "起草一份通知", "通知初稿")
+    before = versions(chat)
+    for n, prompt in enumerate(
+        (
+            "解释「把通知改短」是什么意思",
+            "解释一下把通知改短这条指令",
+            "这份通知不需要修改，说明一下要点",
+            "不润色上一版，只说明原意",
+        ),
+        3,
+    ):
+        reply = send(chat, n * 10, prompt, "仅解释")
+        assert "directReply" not in reply
+        assert versions(chat) == before
+
+
+def test_d03_chinese_numeral_version_guillemet_title_and_bad_ordinal(chat, projection):
+    send(chat, 10, "起草一份通知", "第一版内容")
+    send(chat, 20, "润色上一版", "第二版内容")
+    send(chat, 30, "缩短上一版", "第三版内容")
+    edited = send(chat, 40, "把第二版改短", "基于第二版修订")
+    assert [item["answer"] for item in edited["history"]] == ["第二版内容"]
+    before = versions(chat)
+    bad = send(chat, 50, "把第零版改短")
+    assert bad["directReply"] and versions(chat) == before
+    send(chat, 60, "起草一份公告", "蓝桥初稿")
+    blue_id = versions(chat)[-1]["id"]
+    assert "已命名" in send(chat, 70, "文稿命名为《蓝桥》")["directReply"]
+    send(chat, 80, "写一封邮件", "无关邮件")
+    by_book_title = send(chat, 90, "把《蓝桥》改短", "蓝桥二版")
+    assert [item["answer"] for item in by_book_title["history"]] == ["蓝桥初稿"]
+    assert versions(chat)[-1]["id"] == blue_id
+
+
+def test_d04_queued_edit_preserves_intake_head_ambiguity(chat, projection):
+    import time
+    from hashlib import sha256
+
+    send(chat, 10, "起草一份通知", "通知A")
+    send(chat, 20, "起草一份通知", "通知B")
+    a_id = versions(chat)[0]["id"]
+    p1 = f"把文稿 {a_id} 改短"
+    p2 = "把通知改短"
+    now = int(time.time()) + 10
+    assert chat.call("receive", 30, inputHash=sha256(p1.encode()).hexdigest(), receivedAt=now)["mode"] == "shared"
+    assert chat.call("receive", 40, inputHash=sha256(p2.encode()).hexdigest(), receivedAt=now + 1)["mode"] == "shared"
+    r1 = chat.call("open", 30, message=p1, skillProtocol=1)
+    docs.finish(chat, 30, r1, "通知A第二版")
+    r2 = chat.call("open", 40, message=p2, skillProtocol=1)
+    assert "唯一文稿" in r2["directReply"]
+    assert all(v["id"] == a_id or v["version"] == 1 for v in versions(chat))
+
+
+def test_d04_web_unpresented_view_cannot_authorize_document_edit_or_read(chat, projection):
+    import secrets
+    from agentbridge.core import conversation_context, conversation_decisions as decisions, conversation_turns as turns
+    from agentbridge.core.store_transactions import store_transaction
+
+    first = send(chat, 10, "起草一份通知", "通知原文", delivered=False)
+    code = versions(chat)[0]["id"]
+    with store_transaction(chat.store) as db:
+        db.execute("UPDATE conversation_turns SET channel='web' WHERE id=?", (first["turnId"],))
+
+    chat.routes["web-pi"] = dict(
+        id="web-pi",
+        instanceId="pi-1",
+        channel="web",
+        hostType="pi",
+        key="web:pi-1",
+        credential="pi",
+        generation="first",
+        label="pi",
+    )
+
+    def web_turn(prompt, *, attest):
+        run = secrets.token_hex(8)
+        with store_transaction(chat.store) as db:
+            db.execute("INSERT OR IGNORE INTO conversation_members VALUES(?,?,?)", (chat.cid, "web-pi", "first"))
+            state = conversations.view(db, "owner", chat.routes, service=chat.service)
+            if attest:
+                conversation_context.presented(
+                    db, "owner", chat.routes, {"expectedRevision": state["revision"], "context": state["context"]}
+                )
+            tid = turns._enqueue(
+                db, "owner", chat.cid, chat.routes, "web-pi", run, turns._hash(prompt), prompt,
+                dispatch="disp-" + run, context=state["context"],
+            )
+            row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+            claim = decisions.claim(db, row, run, prompt)
+        return decisions.resolve_claim(chat.store, chat.service, "pi", "pi", claim)
+
+    blocked_read = web_turn(f"查看文稿 {code} 第 1 版正文", attest=False)
+    assert "directReply" in blocked_read and "通知原文" not in blocked_read["directReply"]
+    blocked_code_edit = web_turn(f"文稿 {code} 第 1 版润色", attest=False)
+    assert "directReply" in blocked_code_edit
+    blocked_edit = web_turn("把通知改短", attest=False)
+    assert "directReply" in blocked_edit
+    allowed_read = web_turn(f"查看文稿 {code} 第 1 版正文", attest=True)
+    assert allowed_read["directReply"] == "通知原文"
+    allowed_edit = web_turn(f"文稿 {code} 第 1 版润色", attest=True)
+    assert "directReply" not in allowed_edit
+    assert [item["answer"] for item in allowed_edit["history"]] == ["通知原文"]
+
+

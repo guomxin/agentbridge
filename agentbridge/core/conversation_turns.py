@@ -139,6 +139,24 @@ def terminal(db, dispatch, event):
     )
 
 
+def _presentable(db, row, routes, *, service=None):
+    if row["channel"] != "telegram" or row["state"] != "answered":
+        return False
+    binding = db.execute("SELECT generation FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
+    if binding and (not conv._matches(routes.get(row["endpoint"]), binding[0])
+                    or row["endpoint"] not in conv.members(db, row["conversation"])):
+        return False
+    return (
+        conv.available(db, row["conversation"], routes)
+        and decisions.permitted(db, service, row)
+        and db.execute(
+            "SELECT 1 FROM conversations WHERE subject=? AND id=? AND epoch=?",
+            (row["subject"], row["conversation"], row["epoch"]),
+        ).fetchone()
+        is not None
+    )
+
+
 def _current(db, row, routes, *, service=None):
     surface = "web" if row["channel"] == "web" else row["endpoint"]
     pointer = conv.cursor(db, row["subject"], surface)
@@ -582,7 +600,8 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                           AND request_key=?""",
             (subject, eid, route["instanceId"], key),
         ).fetchone()
-        if not row or not _current(db, row, routes, service=service):
+        gate = _presentable if (tg and action == "present") else _current
+        if not row or not gate(db, row, routes, service=service):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):
                 conv.stop_turns(db, "id=?", (row["id"],))
             return STOP

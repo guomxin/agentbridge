@@ -209,6 +209,10 @@ def plan(db, service, claim):
             _reserve(db, row["id"])
         return None, None
     rename, title = scope.RENAME.fullmatch(text), scope.TITLE.search(text)
+    if title and title.groupdict().get("q7") is not None and not (
+        edit or re.search("文稿|稿件|切回|切换|选择|使用|查看|恢复|改|润色|扩写|精简|缩短|重写", text)
+    ):
+        title = None
     more = scope.MORE.fullmatch(text)
     if rename:
         edit = False
@@ -306,6 +310,12 @@ def plan(db, service, claim):
         if pointer:
             base = next((v for v in versions if v["id"] == pointer[0]), None)
     kind = routing and routing.document_kind
+    frozen_heads = ctx["options"].get("documentHeads", {})
+
+    def _intake_head(version):
+        frozen = frozen_heads.get(version["document"])
+        return version["id"] == frozen[1] if frozen else version["version_state"] == "current"
+
     if identity and not named:
         heads = [v for v in versions if v["version_state"] == "current"]
         if len(heads) != 1 or selected and heads[0]["ticket"] != selected:
@@ -314,7 +324,7 @@ def plan(db, service, claim):
     if edit and kind and not (title or named or identity):
         candidates = [
             head for head in versions
-            if head["ticket"] in visible and (head["ticket"] == selected if selected else head["version_state"] == "current")
+            if head["ticket"] in visible and (head["ticket"] == selected if selected else _intake_head(head))
             and (key := scope.root(db, row, head["document"]))
             and (kind in ("文稿", "稿件") or key["kind"] == kind)
         ]
@@ -322,13 +332,14 @@ def plan(db, service, claim):
             return direct("请查看文稿版本，按唯一文稿编号和版本选择。", "clarify", "document_choice", purpose="document"), None
         base = candidates[0]
     if title and not rename:
+        target_title = scope.matched_name(title)
         matches = [
             v
             for v in versions
             if v["ticket"] in visible
-            and v["version_state"] == "current"
+            and _intake_head(v)
             and (key := scope.root(db, row, v["document"]))
-            and key["title"] == title[1]
+            and key["title"] == target_title
             and _usable_title(db, service, row, key)
         ]
         if len(matches) != 1 or (selected and selected != matches[0]["ticket"]) or named:
@@ -338,15 +349,26 @@ def plan(db, service, claim):
         if not base or base["ticket"] not in visible or output.blocked(db, base) or not scope.expected(db, row, base, versions):
             return direct(scope.RESELECT, "reselect", "document_changed", purpose="document"), None
         key = scope.root(db, row, base["document"])
-        if not rename[1].strip() or re.search("密码|口令|密钥|验证码|令牌", rename[1]):
+        new_name = scope.matched_name(rename) or ""
+        if not new_name.strip() or re.search("密码|口令|密钥|验证码|令牌", new_name):
             return direct("请使用不含敏感信息的简短名称。", "decline", "document_label", purpose="document"), None
-        scope.bump(db, key["turn"], rename[1].strip())
+        scope.bump(db, key["turn"], new_name.strip())
         evidence.naming(db, row, key["turn"])
         _point(db, row, base, "select")
         return direct("已命名文稿 " + base["document"] + "。", "continue", "document_named", purpose="document"), base
     if named:
         code, num = named[1], int(named[2] or named[3])
-        rows = [v for v in versions if v["ordinal"] == num and (not code or v["document"] == code.upper())]
+        rows = [
+            v for v in versions
+            if v["ordinal"] == num
+            and (not code or v["document"] == code.upper())
+            and (
+                code
+                or not kind
+                or kind in ("文稿", "稿件")
+                or ((rkey := scope.root(db, row, v["document"])) and rkey["kind"] == kind)
+            )
+        ]
         if (
             len(rows) != 1
             or not scope.delivered(db, row, rows[0])
@@ -356,7 +378,7 @@ def plan(db, service, claim):
             return direct("请核对文稿编号和版本，或发送「查看文稿版本」。", "reselect", "document_version", purpose="document"), None
         base = rows[0]
     elif (first or last) and not base:
-        heads = [v for v in versions if v["ticket"] in ctx["seen"] and v["version_state"] == "current"]
+        heads = [v for v in versions if v["ticket"] in ctx["seen"] and _intake_head(v)]
         if len(heads) != 1 or quote:
             if len(heads) > 1:
                 return direct(_UNAVAILABLE, "clarify", "document_choice", purpose="document"), None

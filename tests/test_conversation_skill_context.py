@@ -66,8 +66,17 @@ def test_writing_reuses_only_the_requested_reply_and_style(lab, web_chat, mode):
 
 
 def test_skill_document_parent_and_quote_revocation(lab, web_chat):
+    from agentbridge.core import conversation_context
+
     web_chat("起草一份周报，联调进行中", "文稿 A", choose=weekly(lab))
     web_chat("聊聊其他主题", "无关内容")
+    with store_transaction(lab.service.tasks) as db:
+        routes = conversations.endpoints(db, OWNER)
+        snapshot = conversations.view(db, OWNER, routes, service=lab.service)
+        conversation_context.presented(db, OWNER, routes, {
+            "expectedRevision": snapshot["revision"],
+            "context": snapshot["context"],
+        })
     result = web_chat("只按引用润色，改成简短的周报", "文稿 B", choose=weekly(lab), reply=1)
     assert [r["answer"] for r in result["history"]] == ["文稿 A"]
     first, second = [r["document"] for r in messages(lab) if "document" in r]

@@ -421,3 +421,68 @@ def test_q07_shared_python_hosts_forward_status(chat, host, outcome, tmp_path, m
             assert evidence.origin_status(db, pin["turnId"]) == outcome
     finally:
         close(pilot)
+
+
+def test_q07_mismatched_complete_after_partial_is_rejected_and_independent_late_receipt_recorded(chat):
+    turn, receipt = _long_answer(chat)
+    partial = dict(
+        receipt,
+        presentationVersion=2,
+        partCount=2,
+        complete=False,
+        deliveryState="partial",
+        messageIds=[14],
+    )
+    assert chat.call("present", **partial) == {"allowed": False, "recorded": True}
+    # A mismatched full batch cannot claim completion after partial [14].
+    mismatched = dict(receipt, presentationVersion=2, partCount=2, complete=True, messageIds=[18, 20])
+    assert not chat.call("present", **mismatched)["allowed"]
+    with chat.store._connect() as db:
+        assert evidence.origin_status(db, turn) == "partial"
+    matching = dict(receipt, presentationVersion=2, partCount=2, complete=True, messageIds=[14, 16])
+    assert chat.call("present", **matching)["allowed"]
+    with chat.store._connect() as db:
+        assert evidence.origin_status(db, turn) == "complete"
+
+    # Switching to independent mode still accepts a legitimate late receipt
+    # for an already-answered shared turn without granting new quote eligibility.
+    proof2 = chat.start(20)
+    assert chat.call("check", 20, attempt=1, **proof2)["allowed"]
+    answer2 = "合" * 4100 + "晚到回执"
+    assert chat.call("finish", 20, answer=answer2, **proof2)["allowed"]
+    with store_transaction(chat.store) as db:
+        conv.point(db, "owner", "pi", None)
+    late = dict(answerHash=turns._hash(answer2), messageIds=[24, 26], complete=True)
+    assert chat.call("present", 20, **late)["allowed"]
+    with chat.store._connect() as db:
+        assert evidence.origin_status(db, proof2["turnId"]) == "complete"
+        source = db.execute("SELECT * FROM conversation_turns WHERE id=?", (proof2["turnId"],)).fetchone()
+        assert not evidence._eligible(db, source, "pi", "new-gen", 30, time.time(), 24)
+
+
+def test_t04_both_lists_beyond_window_still_detects_recent_list_conflict(lab, shared_oa):
+    _, a = shared_oa("查询我的 OA 待办")
+    first = cases.view(lab)["messages"][-1]["seq"] // 2
+    choices.displayed(lab)
+    prior = lab.oa.data["affairs"].pop("synthetic-attendance-choice")
+    lab.oa.add_affair("synthetic-new-approval", profile="missed_punch")
+    _, b = shared_oa("查询我的 OA 待办")
+    lab.oa.data["affairs"]["synthetic-attendance-choice"] = prior
+    assert _items(lab, a)[1]["affair_id"] != _items(lab, b)[1]["affair_id"]
+    choices.displayed(lab)
+    for _ in range(100):
+        shared_oa("查看文稿版本")
+    page = cases.view(lab)
+    assert first not in dict(page["context"]["seen"])
+    old = _workspace(
+        lab, action="history", conversationId=lab.cid, expectedRevision=page["revision"], before=first + 1
+    )
+    active = _render(lab, page, 1)
+    historic = _render(lab, old, 2, visible=[first])
+    ctx = dict(active, quotation=historic, reply=first)
+    before = len(lab.service.tasks.list_tasks(user_subject=OWNER))
+    answer, task = cases.run(lab, cases.queued(lab, "办理最近清单第二条", context=ctx))
+    assert not task and "最近清单不同" in answer
+    assert len(lab.service.tasks.list_tasks(user_subject=OWNER)) == before
+
+

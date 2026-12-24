@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Harden unified conversation card presentations, claims, Telegram sync, tab-selected host actions and Workspace UI without schema or data migration. Retain all existing selections, delivery receipts, tasks and authorizations."
+  "reason": "Resolve remaining 2026-12-21 shared conversation review items across facts, memory, indexing, derived provenance, OCR exactness, log followups, intent, documents, web rendering, delivery receipts, quality metrics and manifest checks without schema or data migration."
 }

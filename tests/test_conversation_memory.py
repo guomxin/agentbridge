@@ -428,3 +428,38 @@ def test_offline_restore_requires_independent_current_epochs(
         with pytest.raises(WorkspaceConflictError):
             enable(chat)
         assert not manage(chat, "reset")["reading"]
+
+
+def test_m02_m05_disabled_skill_choice_still_enforces_memory_commands(chat, projection):
+    from agentbridge.core import conversation_decisions as decisions, conversation_turns as turns
+
+    enable(chat)
+    one = manage(chat, "createProject", label="系统更新")["currentProject"]
+    save(chat, "period", "year", "project")
+    manage(chat, "createProject", label="系统 更新")
+    save(chat, "period", "month", "project")
+    manage(chat, "detach")
+
+    def web_disabled_turn(prompt):
+        import json
+
+        run = secrets.token_hex(8)
+        with store_transaction(chat.store) as db:
+            tid = turns._enqueue(
+                db, "owner", chat.cid, chat.routes, "pi", run, turns._hash(prompt), prompt
+            )
+            db.execute(
+                "INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)",
+                (tid, json.dumps({"disabled": True})),
+            )
+            row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+            claim = decisions.claim(db, row, run, prompt)
+        return decisions.resolve_claim(chat.store, chat.service, "pi", "tok", claim)
+
+    ambiguous = web_disabled_turn("系统更新项目统计周期是什么？")
+    assert "选择项目" in ambiguous["directReply"]
+    assert "自然年" not in ambiguous["directReply"] and "自然月" not in ambiguous["directReply"]
+    manage(chat, "attach", id=one)
+    archived = web_disabled_turn("我保存的项目统计周期是什么？")
+    assert archived["directReply"] == "项目统计周期 · 自然年"
+

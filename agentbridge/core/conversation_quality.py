@@ -177,6 +177,9 @@ def events(db, subject, *, after=0, limit=1000, as_of=None):
         yield dict(
             ticket=r["ticket"],
             entry=r["host"] + "-" + r["channel"],
+            host=r["host"],
+            channel=r["channel"],
+            origin=("unknown" if not r["decision"] else (data.get("origin") or "none")),
             state=r["state"],
             intent=data.get("intent", "unknown"),
             outcome=data.get("outcome", "unknown"),
@@ -208,7 +211,14 @@ def measure(rows, *, observations=None):
         fact = (observations or {}).get(ticket, {})
         group = groups[r["entry"], r["intent"], r["outcome"]]
         group["turns"] += 1
-        group.setdefault("reasons", Counter())[r.get("reason") or "unknown"] += 1
+        reason = r.get("reason") or "unknown"
+        group.setdefault("reasons", Counter())[reason] += 1
+        origin = r.get("origin") or "unknown"
+        host = r.get("host") or (r["entry"].split("-", 1)[0] if "-" in r.get("entry", "") else "unknown")
+        policy = r.get("policy") or "unknown"
+        group.setdefault("dimensions", Counter())[
+            f"{origin}|{r['intent']}|{host}|{reason}|{policy}"
+        ] += 1
         if r["outcome"] not in OUTCOMES or not r.get("reason"):
             group["unclassified"] += 1
         group["attempts"] += r["attempts"]
@@ -218,9 +228,19 @@ def measure(rows, *, observations=None):
         group["expectedDelivery"] += int(delivery != "notRequired")
         group["anyPresented"] += int(r.get("anyPresented", r["presented"]))
         group["missingDelivery"] += int(delivery in {"partial", "failed", "unknown"})
-        for name in ("elapsedMs", "inputBytes", "logicalReads", "physicalReads", "firstByteMs"):
-            value = r.get(name, fact.get(name))
+        for name in (
+            "elapsedMs",
+            "inputBytes",
+            "inputTokens",
+            "outputTokens",
+            "logicalReads",
+            "physicalReads",
+            "firstByteMs",
+        ):
+            value = r.get(name)
             if value is None:
+                value = fact.get(name)
+            if value is None or type(value) is bool:
                 group[name + "Missing"] += 1
             else:
                 group[name] += value

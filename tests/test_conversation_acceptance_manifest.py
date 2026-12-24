@@ -127,3 +127,56 @@ def test_three_host_wire_checks_reject_a_substitution():
     for damaged in [rows[:5], rows[:5] + rows[:1], rows[:5] + [[*rows[-1][:2], 470, "b" * 64]]]:
         with pytest.raises(ValueError, match="wire probes"):
             gate.validate_wires(damaged)
+
+
+def test_spec_selector_swap_is_rejected_and_real_turns_validates_delivery_and_choices():
+    spec = gate.read(gate.SPEC)
+    spec["Q07"]["supplement"], spec["T04"]["supplement"] = spec["T04"]["supplement"], spec["Q07"]["supplement"]
+    with pytest.raises(ValueError, match="selector mismatch"):
+        gate.validate_spec(spec)
+
+    base_turns = [
+        dict(
+            n=n,
+            via=route,
+            state="answered",
+            seen=1,
+            dm=True,
+            delivery="complete",
+            presented=True,
+            parts=1,
+            messageIds=[100 + n],
+            hostReceipt="not_projected_for_shared_turn" if route == "openclaw.telegram" else "confirmed",
+        )
+        for n, route in enumerate(sorted(gate.ROUTES), 1)
+    ]
+    data = dict(
+        commit="now",
+        turns=base_turns,
+        sameThreadAndEpoch=True,
+        total=6,
+        webLabelsMatched=6,
+        routes=dict.fromkeys(gate.ROUTES, 1),
+        delta=dict(auth=0, approved=0, fields=0, commits=0, traces=0),
+        restored=dict(
+            zero=True,
+            prior=True,
+            choices={route: True for route in gate.ROUTES},
+            settings=True,
+            accessible=True,
+        ),
+    )
+    assert gate.real_turns(data, "now") == data["routes"]
+    for mutation in (
+        lambda d: d["turns"][0].__setitem__("delivery", "partial"),
+        lambda d: d["turns"][0].__setitem__("delivery", "unknown"),
+        lambda d: d["turns"][0].__setitem__("presented", False),
+        lambda d: d["turns"][0].__setitem__("parts", 0),
+        lambda d: d["turns"][0].__setitem__("messageIds", []),
+        lambda d: d["restored"]["choices"].__setitem__(next(iter(gate.ROUTES)), False),
+    ):
+        sample = json.loads(json.dumps(data))
+        mutation(sample)
+        with pytest.raises(ValueError):
+            gate.real_turns(sample, "now")
+

@@ -497,3 +497,30 @@ def test_exact_rows_screen_the_whole_page_before_filtering(secret):
     extracted = {"text": "金额 001.00\n" + secret, "method": "pdf"}
     with pytest.raises(media.Refused, match="未在聊天显示"):
         media._text_decision({"slot": 1}, 1, extracted, request)
+
+
+def test_spaced_page_numbers_never_merge_and_old_attachment_code_stays_accessible(chat, projection):
+    upload(chat, 10, [attachment(pdf("TOTAL 0012"))])
+    spaced = send(chat, 20, "提取第1个文件第1 2页")
+    assert "一次请选择一个文件的一页" in spaced["directReply"] and not projection["calls"]
+    # Push the original upload past the 100-turn recent window while still valid and delivered.
+    with chat.store._connect() as db:
+        first_turn = db.execute("SELECT id, ticket FROM conversation_turns ORDER BY ticket LIMIT 1").fetchone()
+        for idx in range(105):
+            tid = f"filler-{idx}"
+            db.execute(
+                """INSERT INTO conversation_turns
+                   (id,subject,conversation,epoch,endpoint,channel,instance,host,request_key,
+                    input_hash,prompt,state,cursor_revision,created,deadline,run,snapshot,answer)
+                   SELECT ?,subject,conversation,epoch,endpoint,channel,instance,host,?,
+                          input_hash,'闲聊','answered',cursor_revision,created+?,deadline+?,
+                          ?,'snap','收到'
+                   FROM conversation_turns WHERE id=?""",
+                (tid, f"filler-key-{idx}", idx + 1, idx + 1, f"filler-run-{idx}", first_turn["id"]),
+            )
+            db.execute(
+                "INSERT INTO conversation_turn_contexts(turn,sources,options,version) VALUES(?,'[]','{}','v')",
+                (tid,),
+            )
+    found = send(chat, 200, "提取第1个文件第1页的字段「TOTAL」")
+    assert "TOTAL 0012" in found["directReply"] and not projection["calls"]

@@ -13,9 +13,26 @@ from . import conversation_document_evidence as evidence
 from .conversation_presentation import delivered
 
 MORE = re.compile(r"(?:请)?(?:继续查看|下一页)文稿版本(?: *(\d{1,18}))?")
-RENAME = re.compile(r"(?:请)?(?:将|把)?(?:当前|这份|本份)?文稿(?:重?命名|改名)为[「“]([\w ·-]{1,32})[」”]")
-TITLE = re.compile(r"(?:文稿|稿件)[「“]([\w ·-]{1,32})[」”]")
+_NAME_CHARS = r"[\w ·-]{1,32}"
+_QUOTED_NAME = (
+    rf"(?:「(?P<q1>{_NAME_CHARS})」|“(?P<q2>{_NAME_CHARS})”|《(?P<q3>{_NAME_CHARS})》"
+    rf"|『(?P<q4>{_NAME_CHARS})』|\"(?P<q5>{_NAME_CHARS})\"|'(?P<q6>{_NAME_CHARS})')"
+)
+RENAME = re.compile(rf"(?:请)?(?:将|把)?(?:当前|这份|本份)?文稿(?:重?命名|改名)为{_QUOTED_NAME}")
+TITLE = re.compile(
+    rf"(?:文稿|稿件|通知|邮件|周报|报告|备忘录|备忘|函件|公告|方案){_QUOTED_NAME}|《(?P<q7>{_NAME_CHARS})》"
+)
 RESELECT = "文稿或当前版本已变化，请查看文稿版本后重新选择。"
+
+
+def matched_name(match):
+    if not match:
+        return None
+    for key in ("q1", "q2", "q3", "q4", "q5", "q6", "q7"):
+        value = match.groupdict().get(key)
+        if value is not None:
+            return value
+    return None
 
 
 def initialize(db):

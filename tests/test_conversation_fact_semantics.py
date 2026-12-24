@@ -454,3 +454,107 @@ def test_m02_m05_polite_prefix_cannot_hide_a_colliding_project_alias(chat, proje
     mem.manage(chat, "attach", id=other)
     correct = send(chat, 30, "请问更正星桥项目已保存的默认统计周期是什么？")
     assert correct["directReply"] == "项目统计周期 · 自然月"
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "交付日是周五，对吗？",
+        "星桥项目交付日是周五，对吗？",
+        "星桥项目交付日是周五，例会日是周四，对吗？",
+        "请问，星桥项目交付日是周五。",
+        "取消原定周三交付，是否属实？",
+    ],
+)
+def test_f02_tag_questions_and_tentative_clauses_never_assert_or_cancel(chat, projection, sentence):
+    assert not list(facts.parse(sentence))
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, sentence, "待核对")
+    idle(chat, 21)
+    current = content(send(chat, 400, NOW, "答", host="nanobot"))
+    assert INITIAL in current and "周五" not in current and "已取消" not in current
+
+
+def test_f03_open_vocabulary_cancellation_matches_active_value(chat, projection):
+    send(chat, 10, "星桥项目负责人约定为张三。", "收到")
+    send(chat, 20, "星桥项目负责人改为李四。", "好")
+    send(chat, 30, "取消星桥项目负责人张三。", "收到")
+    send(chat, 40, "取消星桥项目原负责人张三。", "收到")
+    idle(chat, 21)
+    ask = "星桥项目负责人是谁？"
+    current = content(send(chat, 400, ask, "答"))
+    assert "李四" in current and "已取消" not in current
+    send(chat, 410, "取消星桥项目原定负责人李四。", "收到")
+    assert "已取消" in content(send(chat, 420, ask, "答"))
+    send(chat, 430, "星桥项目负责人改为王五。", "好")
+    send(chat, 440, "取消星桥项目负责人。", "收到")
+    assert "已取消" in content(send(chat, 450, ask, "答"))
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "更正星桥项目交付日为周五，更正星桥项目交付日为周六。",
+        "更正星桥项目交付日为周五，改为周六。",
+    ],
+)
+def test_f04_conflicting_same_turn_changes_require_confirmation(chat, projection, conflict):
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, conflict, "请确认")
+    idle(chat, 21)
+    result = content(send(chat, 400, NOW, "请确认", host="nanobot"))
+    assert facts.GAP in result and all(v not in result for v in ("周三", "周五", "周六"))
+    send(chat, 410, "星桥项目交付日约定为周一，最终更正星桥项目交付日为周二。", "收到")
+    resolved = content(send(chat, 420, NOW, "答"))
+    assert "周二" in resolved and all(v not in resolved for v in ("周一", "周三", "周五", "周六"))
+
+
+def test_f07_fullwidth_space_attribution_never_registers_independent_fact(chat, projection):
+    prompt = "星桥项目交付日是周五，以\u3000上仅为你刚给我的回答。"
+    assert not list(facts.parse(prompt))
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, prompt, "收到")
+    idle(chat, 21)
+    current = content(send(chat, 400, NOW, "答", host="nanobot"))
+    assert INITIAL in current and "周五" not in current
+
+
+@pytest.mark.parametrize("phrase", ["本轮禁止使用记忆", "本轮严禁参考记忆", "请本轮忽略记忆"])
+def test_m03_prohibition_skip_memory_variants(chat, projection, phrase):
+    from agentbridge.core import conversation_memory as memory
+
+    assert not memory.skip_requested("不要记住回复简短")
+    mem.enable(chat)
+    mem.save(chat, "length", "short")
+    reply = send(chat, 10, f"{phrase}，我的对话详略偏好是什么？")
+    assert "未设置" in reply["directReply"] and usage(chat, reply)["memorySkipped"]
+
+
+def test_m04_project_name_with_field_keyword_does_not_inject_unrelated_field(chat, projection):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="交付平台")
+    delivery_item = mem.save(chat, "delivery", "5", "project")
+    mem.save(chat, "period", "week", "project")
+    result = send(chat, 10, "交付平台项目统计周期是什么？", "按自然周统计")
+    assert "自然周" in content(result) and "周五" not in content(result)
+    assert usage(chat, result)["memoryFields"] == ["项目统计周期"]
+    mem.manage(chat, "delete", id=delivery_item["id"])
+    assert "按自然周统计" in str(mem.visible(chat))
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        "星桥项目保存的默认统计周期是什么？",
+        "星桥项目保存的统计周期默认值是什么？",
+    ],
+)
+def test_m05_saved_default_without_yi_prefix_resolves_archive(chat, projection, ask):
+    mem.enable(chat)
+    mem.manage(chat, "createProject", label="星桥")
+    mem.save(chat, "period", "week", "project")
+    send(chat, 10, "星桥项目统计周期改为自然季度。", "好")
+    saved = send(chat, 20, ask, host="nanobot")
+    assert saved["directReply"] == "项目统计周期 · 自然周" and not saved["history"]
+    assert usage(chat, saved)["memoryFields"] == ["项目统计周期"]
+

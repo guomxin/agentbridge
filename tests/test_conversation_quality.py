@@ -259,3 +259,27 @@ def test_static_replies_distinguish_choice_reselection_and_refusal(lab, chat):
         ("decline", "memory_write_disabled"),
     ]
     assert not lab.queries and all(not r["attempts"] for r in rows)
+
+
+def test_measure_tracks_tokens_none_fallback_and_cross_dimensional_buckets(lab, chat):
+    chat(skills.LOGS, "日志结论")
+    chat("改三条", "改写结论")
+    with lab.service.skills._connect() as db:
+        rows = list(quality.events(db, OWNER))
+    assert all(r["host"] == "openclaw" and r["channel"] == "web" and "origin" in r for r in rows)
+    events = [
+        dict(rows[0], firstByteMs=None, inputTokens=None, outputTokens=None),
+        dict(rows[1], firstByteMs=None, inputTokens=120, outputTokens=45),
+    ]
+    obs = {
+        rows[0]["ticket"]: {"firstByteMs": 25, "inputTokens": 300, "outputTokens": 80},
+        rows[1]["ticket"]: {},
+    }
+    groups = quality.measure(events, observations=obs)
+    assert _totals(groups, "firstByteMs") == 25 and _totals(groups, "firstByteMsMissing") == 1
+    assert _totals(groups, "inputTokens") == 420 and _totals(groups, "inputTokensMissing") == 0
+    assert _totals(groups, "outputTokens") == 125 and _totals(groups, "outputTokensMissing") == 0
+    dim_total = sum(sum(g["dimensions"].values()) for g in groups)
+    assert dim_total == 2
+    assert all(len(key.split("|")) == 5 for g in groups for key in g["dimensions"])
+

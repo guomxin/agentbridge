@@ -688,3 +688,38 @@ def test_identically_named_projects_of_two_people_share_neither_defaults_nor_cor
         answer = content(send(client, 400, "星桥项目统计周期如何约定？", "好", host="nanobot"))
         assert own in answer and foreign not in answer and "自然周" not in answer and "自然月" not in answer
         assert send(client, 410, "我保存的项目统计周期是什么？")["directReply"] == "项目统计周期 · " + saved
+
+
+def test_outage_summary_index_and_read_disabled_catches_up_after_restore(chat, projection, monkeypatch):
+    from agentbridge.core.conversation_controls import ENV
+
+    send(chat, 10, INITIAL, "好")
+    monkeypatch.setenv(ENV, "summary-read,summary-index")
+    send(chat, 20, CHANGED + "。", "好")
+    idle(chat, 21)
+    monkeypatch.delenv(ENV)
+    restored = content(send(chat, 400, NOW, "答", host="nanobot"))
+    assert "周五" in restored and "周三" not in restored
+    with chat.store._connect() as db:
+        assert not db.execute(
+            "SELECT 1 FROM conversation_turn_contexts WHERE json_extract(options,'$.pendingFacts') IS NOT NULL"
+        ).fetchone()
+
+
+def test_legacy_rebuild_on_skip_memory_turn_defers_instead_of_permanent_incomplete(chat, projection):
+    mem.enable(chat)
+    mem.save(chat, "length", "short")
+    send(chat, 10, INITIAL, "好")
+    send(chat, 20, CHANGED + "。", "好")
+    idle(chat, 21)
+    with chat.store._connect() as db:
+        db.execute("DELETE FROM conversation_fact_index")
+        db.execute("DELETE FROM conversation_fact_progress")
+    skipped = content(send(chat, 400, "本轮不用记忆，" + NOW, "暂不核对", host="nanobot"))
+    assert facts.GAP in skipped and "周三" not in skipped and "周五" not in skipped
+    with chat.store._connect() as db:
+        prog = db.execute("SELECT incomplete FROM conversation_fact_progress").fetchone()
+        assert prog is None or prog[0] == 0
+    normal = content(send(chat, 410, NOW, "答", host="nanobot"))
+    assert "周五" in normal and "周三" not in normal and facts.GAP not in normal
+

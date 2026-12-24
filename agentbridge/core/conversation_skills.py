@@ -389,6 +389,13 @@ def resolve(
             "日志" in normalized or log_followups.interpret(normalized)
         ):
             return notice("本轮已禁用助手，没有读取评论，不能判断是否完成。", "decline", "skill_disabled")
+        if claim and (disabled or auto_disabled) and (claim.row.get("context") or {}).get("selected"):
+            follow_req = log_followups.interpret(normalized)
+            if follow_req and follow_req.action != "rewrite":
+                with service.skills._connect() as db:
+                    db.execute("BEGIN")
+                    if log_followups._source(db, service, claim):
+                        return notice("本轮已禁用助手，没有重新读取日志或评论。", "decline", "skill_disabled")
         if disabled:
             if original:
                 return notice("请取消本轮禁用后，单独发送原任务指令。", "decline", "skill_disabled")

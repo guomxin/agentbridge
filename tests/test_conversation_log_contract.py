@@ -473,3 +473,33 @@ def test_scoped_hint_respects_numeric_boundaries_before_date_and_format_parsing(
         assert not skill_turn._scope(skill_turn._normalize(selector), skills.SOURCE)
     valid = skill_turn._normalize("人员编号17 2026-08-30 的工作日志，请总结成三点")
     assert skill_turn._scope(valid, skills.SOURCE)["owner_id"] == "17"
+
+
+def test_quoted_log_summary_reread_variants_never_reuse_old_summary(lab, chat, reads):
+    flow.grant_comments(lab)
+    chat(skills.LOGS, "旧日志总结内容")
+    assert len(reads) == 1
+    reread = chat("再看下昨天的工作日志", "昨天的新总结", reply=1)
+    assert len(reads) == 2 and reads[-1][0] == LOGS and "旧日志总结内容" not in str(reread)
+    latest_comments = chat("请只看最新的评论", reply=1)
+    assert "directReply" in latest_comments and len(reads) == 2 and "旧日志总结内容" not in str(latest_comments)
+    disabled_reread = chat("再看下昨天的工作日志", choose={"disabled": True}, reply=1)
+    assert "directReply" in disabled_reread and len(reads) == 2 and "旧日志总结内容" not in str(disabled_reread)
+
+
+def test_switching_back_to_body_from_pinned_comment_preserves_parent_log_filter(lab, chat, reads, monkeypatch):
+    flow.grant_comments(lab)
+    # Initial query returns only log 71.
+    only_71 = [scenarios.RECORDS[0]]
+    monkeypatch.setattr(scenarios, "RECORDS", only_71)
+    chat(skills.LOGS, "单条日志总结")
+    assert len(reads) == 1
+    # Later log 72 appears for the same day/owner/project.
+    monkeypatch.setattr(scenarios, "RECORDS", [only_71[0], only_71[0] | {"log_id": 72, "content": "新增同日日志72"}])
+    # Checking comments on "这条日志" pins parent log 71.
+    chat("按这条日志的评论判断是否完成", "评论结论")
+    assert len(reads) == 2 and reads[-1][0] == COMMENTS and reads[-1][1].get("log_id") == "71"
+    # Switching back to log body must retain parent log 71 filter and exclude newly added log 72.
+    body_turn = chat("改查日志正文，不看评论", "正文结论")
+    assert len(reads) == 3 and reads[-1][0] == LOGS and reads[-1][1].get("log_id") == "71"
+    assert "新增同日日志72" not in body_turn["skillSystem"]

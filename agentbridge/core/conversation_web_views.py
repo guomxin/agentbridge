@@ -112,6 +112,22 @@ def capture(db, row, view, options):
         if view["skipMemory"] is not True:
             conv.changed()
         options["skipMemory"] = True
+    rendered = []
+    allowed_views = {view["viewId"]}
+    if "quotation" in view:
+        allowed_views.add(view["quotation"]["viewId"])
+    for ticket, ver in seen:
+        params = [row["subject"], row["conversation"], row["epoch"], ticket, ver, row["created"]]
+        sql = """SELECT 1 FROM conversation_renderings r
+                 JOIN conversation_turns t ON t.id=r.turn
+                 WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket=?
+                   AND r.version=? AND r.presented<?"""
+        if view.get("page"):
+            sql += " AND r.view_id IN (" + ",".join("?" for _ in allowed_views) + ")"
+            params.extend(sorted(allowed_views))
+        if db.execute(sql + " LIMIT 1", params).fetchone():
+            rendered.append(ticket)
+    options["webRendered"] = rendered
     if "detached" in view:
         if view["detached"] is not True or "reply" in view or "focus" in view:
             conv.changed()

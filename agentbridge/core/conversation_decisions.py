@@ -81,42 +81,215 @@ def erase(db, cid):
         )
 
 
-def permitted(db, service, row, cache=None):
-    """A paraphrase remains dependent on all the material the model could read."""
-    if cache is None:
-        cache = {}
-    if (not media.valid(db, row, cache) or not memory.valid(db,row,cache) or not conversation_documents.valid(db, row, cache)
-            or not compaction.valid(db, row, cache)):
-        return False
-    if not enabled("derived-read") and db.execute(
-        "SELECT 1 FROM conversation_dependencies WHERE turn=? UNION ALL SELECT 1 FROM conversation_references WHERE turn=?",
-        (row["id"], row["id"]),
-    ).fetchone():
-        return False
-    if not evidence.directory(db, service, row, cache):
-        return False
-    if service or row["snapshot"]:
-        try:
-            conversation_tasks.describe(db, service, row, cache)
-        except Exception:
-            return False
-    for source, proof in db.execute(
-        """SELECT p.source,d.proof FROM conversation_provenance p
-        LEFT JOIN conversation_decisions d ON d.turn=p.source WHERE p.turn=?""",
-        (row["id"],),
+def _check_single_permitted(db, service, cur, cache):
+    if (
+        not media.valid(db, cur, cache)
+        or not memory.valid(db, cur, cache)
+        or not conversation_documents.valid(db, cur, cache)
+        or not compaction.valid(db, cur, cache)
     ):
+        return False, ()
+    refs = db.execute(
+        "SELECT kind, source FROM conversation_references WHERE turn=?", (cur["id"],)
+    ).fetchall()
+    deps = db.execute(
+        "SELECT source, digest FROM conversation_dependencies WHERE turn=?", (cur["id"],)
+    ).fetchall()
+    if not enabled("derived-read") and (refs or deps):
+        return False, ()
+    if not evidence.directory(db, service, cur, cache):
+        return False, ()
+    if service or cur["snapshot"]:
+        try:
+            conversation_tasks.describe(db, service, cur, cache)
+        except Exception:
+            return False, ()
+    dec_row = db.execute(
+        "SELECT skill, proof, system_hash, reply_hash FROM conversation_decisions WHERE turn=?",
+        (cur["id"],),
+    ).fetchone()
+    prov_rows = dict(
+        db.execute(
+            """SELECT p.source, d.proof FROM conversation_provenance p
+            LEFT JOIN conversation_decisions d ON d.turn=p.source WHERE p.turn=?""",
+            (cur["id"],),
+        ).fetchall()
+    )
+    if (
+        dec_row
+        and dec_row["skill"] is not None
+        and (dec_row["reply_hash"] is None or dec_row["system_hash"] is not None)
+        and cur["id"] not in prov_rows
+    ):
+        return False, ()
+    for source, proof in prov_rows.items():
         if source not in cache:
             try:
                 receipt = json.loads(proof)
                 cache[source] = bool(
                     service
                     and receipt["turn_id"] == source
-                    and skills.revalidate(service, row["subject"], receipt, db=db)
+                    and skills.revalidate(service, cur["subject"], receipt, db=db)
                 )
             except Exception:
                 cache[source] = False
         if not cache[source]:
+            return False, ()
+
+    dep_sources = {d["source"] for d in deps}
+    for ref in refs:
+        if ref["source"] not in dep_sources:
+            return False, ()
+
+    ctx_row = db.execute(
+        "SELECT usage, options FROM conversation_turn_contexts WHERE turn=?", (cur["id"],)
+    ).fetchone()
+    usage = {}
+    options = {}
+    if ctx_row:
+        try:
+            usage = json.loads(ctx_row["usage"] or "{}") if ctx_row["usage"] else {}
+            options = json.loads(ctx_row["options"] or "{}") if ctx_row["options"] else {}
+        except (TypeError, ValueError):
+            return False, ()
+
+    if dec_row and dec_row["system_hash"] == digest(compaction.GUARD + log_followups.REWRITE_GUARD):
+        if not enabled("derived-read") or not any(r["kind"] == "log-summary" for r in refs):
+            return False, ()
+
+    def _source_ticket(src_id):
+        key = ("turn-ticket", src_id)
+        if key not in cache:
+            found = db.execute(
+                """SELECT ticket FROM conversation_turns
+                   WHERE id=? AND subject=? AND conversation=? AND epoch=? AND state='answered' AND ticket<?""",
+                (src_id, cur["subject"], cur["conversation"], cur["epoch"], cur["ticket"]),
+            ).fetchone()
+            cache[key] = found["ticket"] if found else None
+        return cache[key]
+
+    if usage.get("rewriteSource"):
+        if not enabled("derived-read") or not any(
+            r["kind"] == "log-summary" and _source_ticket(r["source"]) and 2 * _source_ticket(r["source"]) == usage["rewriteSource"]
+            for r in refs
+        ):
+            return False, ()
+    if usage.get("quoteSource"):
+        if not enabled("derived-read") or not any(
+            _source_ticket(r["source"]) and 2 * _source_ticket(r["source"]) == usage["quoteSource"]
+            for r in refs
+        ):
+            return False, ()
+    if usage.get("summarySources"):
+        if not db.execute("SELECT 1 FROM conversation_summary_reads WHERE turn=?", (cur["id"],)).fetchone():
+            return False, ()
+        dep_tickets = {_source_ticket(d["source"]) for d in deps}
+        for seq in usage["summarySources"]:
+            if not isinstance(seq, int) or ((seq + 1) // 2) not in dep_tickets:
+                return False, ()
+    if usage.get("memoryFields"):
+        mem_fields = {
+            memory.FIELDS[row_f[0]][0]
+            for row_f in db.execute(
+                """SELECT m.field FROM conversation_memory_sources s
+                   JOIN conversation_memory_items m ON m.id=s.item AND m.revision=s.revision
+                   WHERE s.turn=?""",
+                (cur["id"],),
+            ).fetchall()
+            if row_f[0] in memory.FIELDS
+        }
+        if not set(usage["memoryFields"]).issubset(mem_fields):
+            return False, ()
+
+    if isinstance(options.get("decision"), dict):
+        decision_meta = options["decision"]
+        materials = set(decision_meta.get("materials") or ())
+        intent_name = decision_meta.get("intent")
+        if (
+            "reference" in materials
+            or intent_name in ("log-summary", "log-date", "quote", "edit", "select", "read", "restore")
+        ) and (not refs or not enabled("derived-read")):
+            return False, ()
+        if (
+            (materials & {"logs", "comments"})
+            or ("skill" in materials and "task" not in materials and (not dec_row or dec_row["reply_hash"] is None))
+        ) and (
+            not dec_row or dec_row["skill"] is None or cur["id"] not in prov_rows
+        ):
+            return False, ()
+        if "facts" in materials and (
+            not deps
+            or not db.execute("SELECT 1 FROM conversation_summary_reads WHERE turn=?", (cur["id"],)).fetchone()
+        ):
+            return False, ()
+        if "memory" in materials and not db.execute(
+            "SELECT 1 FROM conversation_memory_sources WHERE turn=?", (cur["id"],)
+        ).fetchone():
+            return False, ()
+        if "media" in materials and not db.execute(
+            "SELECT 1 FROM conversation_media_uses WHERE turn=?", (cur["id"],)
+        ).fetchone():
+            return False, ()
+        if "task" in materials and not db.execute(
+            "SELECT 1 FROM conversation_task_turns WHERE turn=?", (cur["id"],)
+        ).fetchone():
+            return False, ()
+
+    ancestors = {r["source"] for r in refs} | {
+        d["source"] for d in deps if not str(d["digest"]).startswith("[")
+    }
+    return True, tuple(ancestors)
+
+
+def permitted(db, service, row, cache=None):
+    """A paraphrase remains dependent on all the material the model could read."""
+    if cache is None:
+        cache = {}
+    root_key = ("permitted", row["id"])
+    if root_key in cache:
+        return cache[root_key]
+    stack = [row]
+    visiting = set()
+    checked = []
+    while stack:
+        cur = stack.pop()
+        tid = cur["id"]
+        ckey = ("permitted", tid)
+        if ckey in cache:
+            if not cache[ckey]:
+                cache[root_key] = False
+                return False
+            continue
+        if tid in visiting:
+            continue
+        visiting.add(tid)
+        ok, ancestors = _check_single_permitted(db, service, cur, cache)
+        if not ok:
+            cache[ckey] = False
+            cache[root_key] = False
             return False
+        checked.append(ckey)
+        for src_id in ancestors:
+            skey = ("permitted", src_id)
+            if skey in cache:
+                if not cache[skey]:
+                    cache[root_key] = False
+                    return False
+                continue
+            if src_id in visiting:
+                continue
+            src = db.execute(
+                """SELECT * FROM conversation_turns
+                   WHERE id=? AND subject=? AND conversation=? AND epoch=? AND state='answered' AND ticket<?""",
+                (src_id, cur["subject"], cur["conversation"], cur["epoch"], cur["ticket"]),
+            ).fetchone()
+            if not src:
+                cache[skey] = False
+                cache[root_key] = False
+                return False
+            stack.append(src)
+    for ckey in checked:
+        cache[ckey] = True
     return True
 
 
@@ -422,6 +595,10 @@ def resolve_claim(store, service, host, token, claim):
             selection = quality.direct("请明确原清单和待办序号，未执行任何操作。", "clarify", "task_scope")
         with store_transaction(store) as db:
             if _live(db, claim):
+                if claim.choice and not selection and not routing.target:
+                    notice = memory.command(db, claim)
+                    if notice:
+                        selection = notice
                 return _prepare(db, service, claim, selection)
     except Exception:
         # No SDK or database exception (which can contain private material)

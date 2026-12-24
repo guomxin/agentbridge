@@ -40,7 +40,11 @@ REMEMBER = re.compile(
     r"^(?:请|帮我|请帮我|麻烦)?(?:长期|永久|一直)?(?:记住|记一下|记下来|保存为长期记忆|设为我的偏好)[，,:： ]*(.+)"
 )
 SKIP = re.compile(
-    r"(?:本轮|本次|这一次|这次)?(?:请)?(?:不使用|不参考|不带入|不要使用|不用|不要用|别用|禁用|跳过)(?:我的|个人|长期|任何|已有|历史|以前的|过去的|已保存的)*(?:记忆|偏好)"
+    r"(?:请)?(?:本轮|本次|这一次|这次)?(?:请)?"
+    r"(?:(?:禁止|严禁|不要|别|勿|请勿|不)(?:使用|参考|带入|读取|读|启用|采用|用)"
+    r"|禁止|严禁|禁用|停用|暂停使用|跳过|忽略|屏蔽)"
+    r"(?:我的|个人|长期|任何|已有|历史|以前的|过去的|项目|默认|已?保存的|已?确认的)*"
+    r"(?:记忆|偏好)"
 )
 NO_WRITE = re.compile(
     r"(?:不要|不必|不|不用|禁止|别)(?:再|长期|永久)?(?:记住|保存|记录|记下来|记忆|新增记忆)"
@@ -366,7 +370,9 @@ def projection(db, claim, cache, *, writing=None):
     ):
         fields.add("report")
     if not writing:
-        requested = facts.fields(facts.normalize(text))
+        pid = (claim.row.get("context") or {}).get("options", {}).get("project")
+        label = bound_label(db, claim.row["subject"], pid)
+        requested = facts.fields(facts.normalize(text), label)
         if requested:
             fields.update(PROJECT.intersection(requested))
         elif report:
@@ -503,7 +509,7 @@ _FIELD_LABELS = {label: key for key, (label, _) in FIELDS.items()}
 _FIELD_LABELS.update({"回复详略": "length", "回复长度": "length", "项目统计口径": "period"})
 _SETTING_QUESTION = re.compile(
     r"(?:请|请帮我|帮我)?(?P<verb>告诉我|查看|查询|查一下|说出|显示|核对|给出)?"
-    r"(?P<scope>(?:我(?:已|曾经)?(?:设置|确认|保存|记录)的|我的|当前|本轮|现在|已确认的|已保存的)?)"
+    r"(?P<scope>(?:我(?:已|曾经)?(?:设置|确认|保存|记录)的|我的|当前|本轮|现在|已确认的|已保存的|(?<![不未没别勿])保存的)?)"
     r"(?P<field>" + "|".join(map(re.escape, _FIELD_LABELS)) + r")"
     r"(?P<kind>设置|偏好|选项|记忆)?(?:是(?:什么|哪个|哪一项|怎样的|多少)|怎么设置的|是什么设置|呢)?"
 )
@@ -615,7 +621,7 @@ def command(db, claim):
             "memory_status",
             purpose="memory",
         )
-    if len(message) < 120 and SKIP.fullmatch(message.rstrip("。！!")):
+    if len(message) < 120 and SKIP.fullmatch(re.sub(r"\s+", "", message.rstrip("。！!"))):
         return direct("本轮已跳过记忆。请在问题前加上「本轮不用记忆」，或到网页「记忆与偏好」暂停后续读取。", "continue", "memory_skipped", purpose="memory")
     answer = _setting_query(db, row, message)
     if answer:
