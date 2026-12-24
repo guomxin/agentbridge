@@ -185,3 +185,36 @@ export function pendingCoverageHtml(report) {
     <p>实际节点未判定 ${count("unknown_node_count")} 项次。候选仅表示命中当前初筛规则，未核验权限、表单或节点。无法据此判断是否转人工。</p></div></div>
     ${table(["模板候选或类别", "登记节点或动作", "列表记录节点", "初筛结果", "原因", "出现次数"], rows)}`;
 }
+
+export function unifiedConversationHtml(report) {
+  if (!report) return "";
+  const ctx = report.context || {};
+  const deliv = report.delivery || {};
+  const claims = report.target_claims || {};
+  const drops = report.lock_drops?.dropped || {};
+  const clientDiag = report.client_diagnostics || {};
+  const entryRows = (report.by_entry || []).map(item => [
+    item.host || "--",
+    item.channel || "--",
+    item.turns ?? 0,
+    item.answered ?? 0,
+    item.stopped ?? 0,
+    item.expired ?? 0,
+    item.retries ?? 0,
+    item.e2e_p50_ms != null ? fmtDuration(item.e2e_p50_ms) : "--",
+    item.e2e_p95_ms != null ? fmtDuration(item.e2e_p95_ms) : "--",
+    item.queue_p95_ms != null ? fmtDuration(item.queue_p95_ms) : "--",
+  ].map(cell => `<td>${escapeHtml(cell)}</td>`).join("")).map(row => `<tr>${row}</tr>`);
+  const diagSummary = Object.entries(clientDiag.by_event || {})
+    .map(([ev, reasons]) => `${ev}: ${Object.entries(reasons).map(([r, c]) => `${r}=${c}`).join(", ")}`)
+    .join("；") || "无";
+  const outcomesSummary = Object.entries(report.outcomes || {})
+    .map(([k, v]) => `${k}=${v}`).join(" · ") || "无";
+  return `<div class="view-head section-spaced"><div><h2>统一会话与上下文健康</h2>
+    <p>近 ${escapeHtml(report.window_hours ?? 24)} 小时总轮次 ${escapeHtml(report.total_turns ?? 0)}，全局切换 ${escapeHtml(report.switches_24h ?? 0)} 次，服务事件 ${escapeHtml(report.service_events?.total ?? 0)} 条（回执 ${escapeHtml(report.service_events?.receipts ?? 0)} 条）。</p>
+    <p>上下文：摘要压缩 ${escapeHtml(ctx.compacted ?? 0)} · 超预算拒绝 ${escapeHtml(ctx.input_budget_refused ?? 0)} · 输入字节均值/P95 ${escapeHtml(ctx.input_bytes_avg ?? "--")}/${escapeHtml(ctx.input_bytes_p95 ?? "--")} · 记忆命中/跳过 ${escapeHtml(ctx.memory_hits ?? 0)}/${escapeHtml(ctx.memory_skipped ?? 0)} · 事实缺口会话 ${escapeHtml(ctx.fact_incomplete_conversations ?? 0)}。</p>
+    <p>投递回执：完整 ${escapeHtml(deliv.complete ?? 0)} · 部分 ${escapeHtml(deliv.partial ?? 0)} · 失败 ${escapeHtml(deliv.failed ?? 0)} · 未知 ${escapeHtml(deliv.unknown ?? 0)} · 等待 ${escapeHtml(deliv.waiting ?? 0)}。</p>
+    <p>目标占用：活跃 ${escapeHtml(claims.active ?? 0)} · 已消费 ${escapeHtml(claims.consumed ?? 0)} · 终态未释放 ${escapeHtml(claims.dead ?? 0)}。SQLite 埋点锁丢弃：${escapeHtml(drops.total ?? 0)}（action=${escapeHtml(drops.action ?? 0)} / dispatch=${escapeHtml(drops.dispatch ?? 0)}）。</p>
+    <p>结果分布：${escapeHtml(outcomesSummary)}。前端脱敏诊断（共 ${escapeHtml(clientDiag.total ?? 0)} 条）：${escapeHtml(diagSummary)}。</p></div></div>
+    ${table(["宿主", "入口", "总轮次", "完成", "停止", "过期", "重试", "端到端 P50", "端到端 P95", "排队 P95"], entryRows)}`;
+}

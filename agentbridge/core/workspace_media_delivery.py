@@ -119,8 +119,11 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
     now=actions._now()
     with service.tasks._connect() as db:
         candidate = db.execute(
-            "SELECT 1 FROM workspace_media_deliveries WHERE state IN ('pending','leased','retry_wait','sending') AND due<=? LIMIT 1",
-            (now.isoformat(),),
+            """SELECT 1 FROM workspace_media_deliveries d
+               JOIN workspace_query_destinations p USING(question_id)
+               WHERE p.subject=? AND p.host=? AND p.instance=? AND p.endpoint_key=? AND p.token_id=?
+                 AND d.state IN ('pending','leased','retry_wait','sending') AND d.due<=? LIMIT 1""",
+            (subject, host, scope[1], endpoint, token, now.isoformat()),
         ).fetchone()
     if candidate is None:
         return []

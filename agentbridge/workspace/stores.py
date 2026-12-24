@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Callable, Iterator
 from uuid import uuid4
 
 from agentbridge.core.timeline_attachments import public_attachment
-from agentbridge.core.commit_notifications import track_transaction, transaction_closed, transaction_committed
+from agentbridge.core.commit_notifications import (
+    mark_transaction_change,
+    track_transaction,
+    transaction_closed,
+    transaction_committed,
+)
 from agentbridge.workspace.host_instances import LEGACY_INSTANCE_ID, WorkspaceHostInstances
 
 if TYPE_CHECKING:
@@ -896,6 +901,18 @@ class WorkspaceStore:
         from agentbridge.core import conversation_turns
         shared_key = conversation_turns.web_key(idempotency_key)
         message_key = f"workspace:user:{idempotency_key}"
+        prepared_shared_files = None
+        if (
+            attachments
+            and isinstance(conversation, dict)
+            and (conversation.get("id") or "create" in conversation)
+            and skill_trial is None
+            and not continuation_task_id
+            and skill_choice is None
+        ):
+            # Decode and validate shared uploads before acquiring the global SQLite writer lock.
+            from agentbridge.core import conversation_media
+            prepared_shared_files = conversation_media.prepare(attachments)
         created_paths: list[Path] = []
         try:
             with self._connect() as connection:
@@ -993,8 +1010,11 @@ class WorkspaceStore:
                         if attachments:
                             if skill_choice:
                                 raise ValueError("请单独上传共享附件。")
-                            from agentbridge.core import conversation_media
-                            shared_files=conversation_media.prepare(attachments)
+                            if prepared_shared_files is not None:
+                                shared_files = prepared_shared_files
+                            else:
+                                from agentbridge.core import conversation_media
+                                shared_files=conversation_media.prepare(attachments)
                             # The host receives only a text receipt request. No private
                             # timeline URL, mirrored upload or SDK attachment is created.
                             attachments=[]
@@ -1786,6 +1806,8 @@ class WorkspaceStore:
                 "SELECT * FROM agent_host_dispatches WHERE dispatch_id = ?",
                 (dispatch_id,),
             ).fetchone()
+            if row is not None:
+                mark_transaction_change(connection, user_subject=row["user_subject"], topics=("dispatch",))
         return _host_dispatch_from_row(row)
 
     def mark_host_dispatch_waiting(
@@ -2265,6 +2287,7 @@ class WorkspaceStore:
             payload=event,
             created_at=now,
         )
+        mark_transaction_change(connection, user_subject=row["user_subject"], topics=("dispatch",))
 
     def _append_host_dispatch_event(
         self,

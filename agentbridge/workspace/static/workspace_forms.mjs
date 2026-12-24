@@ -2,6 +2,7 @@ import { dayIntent } from "./workspace_today.mjs";
 import { isCancellation, cancellationError } from "./workspace_lifecycle.mjs";
 import { skillTrialTitle, skillTrialBinding } from "./workspace_skill_trial.mjs";
 import { isCurrentOwnOaPendingQuery } from "./workspace_quick_query.mjs";
+import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
 
 const MAX_COMPOSER_IMAGES = 4;
 const MAX_COMPOSER_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -326,7 +327,20 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     event.preventDefault();
     const form = event.currentTarget;
     const textarea = form.elements.message;
-    if (textarea.disabled || form.inert || state.hostChanging || state.hostBlocked || state.conversationBlocked) return;
+    if (textarea.disabled || form.inert || state.hostChanging || state.hostBlocked || state.conversationBlocked) {
+      const reason = state.hostChanging ? "host_changing" :
+        state.conversationBlocked ? "conversation_blocked" :
+        state.hostBlocked ? "host_blocked" :
+        form.inert ? "form_inert" : "textarea_disabled";
+      const text = state.hostChanging ? "正在切换宿主，请稍候再发送。" :
+        state.conversationBlocked ? "会话状态尚未确认，请刷新后再发送。" :
+        state.hostBlocked ? "当前宿主未加入此会话或暂不可用，请切换宿主后再发送。" :
+        "当前正在处理上一操作，请稍候再发送。";
+      markWorkspaceTiming("send_blocked", {status: reason});
+      reportClientDiagnostic({event: "send_blocked", reason});
+      toast?.(text, true, "send-blocked");
+      return;
+    }
     if (state.turnNeedsReview) {
       toast("草稿的原文或事项已变化，请先重新选择。", true);
       return;

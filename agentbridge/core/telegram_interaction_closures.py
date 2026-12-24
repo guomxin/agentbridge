@@ -4,8 +4,11 @@ Only new authoritative observations are captured. There is no historical scan:
 an acknowledgement can release an already captured observation, never invent one.
 """
 import json
+from datetime import timedelta
 
 from . import actionable_results as actions
+
+COOLDOWN_SECONDS = 15
 
 
 STATES = {"completed", "failed", "expired", "superseded", "declined"}
@@ -162,14 +165,17 @@ def poll(service, *, subject, host, instance, endpoint, token, pairing_protocol)
     from agentbridge.workspace.telegram_pair_migration import permits_delivery
     from .interactions import InteractionIntegrityError
     scope = instance_key(host, instance)
-    now_iso = actions._now().isoformat()
+    now_dt = actions._now()
+    now_iso = now_dt.isoformat()
+    cutoff_iso = (now_dt - timedelta(seconds=COOLDOWN_SECONDS)).isoformat()
     with service.tasks._connect() as db:
         candidate = db.execute("""SELECT 1 FROM telegram_notification_deliveries d
             JOIN telegram_interaction_card_watches w ON w.card_delivery_id=d.delivery_id
             WHERE d.subject=? AND d.host=? AND d.instance=? AND d.endpoint_key=? AND d.token_id=?
               AND ((d.state='sent' AND d.receipt>0) OR (d.state IN ('sending','unknown') AND d.expires_at>?))
+              AND (w.checked_at<=? OR w.checked_at=w.armed_at)
               AND NOT EXISTS(SELECT 1 FROM telegram_interaction_closures c WHERE c.card_delivery_id=d.delivery_id)
-            LIMIT 1""", (subject, host, scope[1], endpoint, token, now_iso)).fetchone()
+            LIMIT 1""", (subject, host, scope[1], endpoint, token, now_iso, cutoff_iso)).fetchone()
     if candidate is None:
         return
     with store_transaction(service.tasks) as db:
@@ -180,9 +186,10 @@ def poll(service, *, subject, host, instance, endpoint, token, pairing_protocol)
             JOIN telegram_interaction_card_watches w ON w.card_delivery_id=d.delivery_id
             WHERE d.subject=? AND d.host=? AND d.instance=? AND d.endpoint_key=? AND d.token_id=?
               AND ((d.state='sent' AND d.receipt>0) OR (d.state IN ('sending','unknown') AND d.expires_at>?))
+              AND (w.checked_at<=? OR w.checked_at=w.armed_at)
               AND NOT EXISTS(SELECT 1 FROM telegram_interaction_closures c WHERE c.card_delivery_id=d.delivery_id)
             ORDER BY w.checked_at,d.rowid LIMIT 16""",
-            (subject,host,scope[1],endpoint,token,actions._now().isoformat())).fetchall()
+            (subject,host,scope[1],endpoint,token,actions._now().isoformat(),cutoff_iso)).fetchall()
         ownership = endpoint_instances(db,subject)
         allowed = []
         for row in rows:

@@ -1,4 +1,4 @@
-// In-memory only. Never persist drafts, attachments or signed references in browser storage.
+// Mirror only safe ordinary plain-text drafts (never attachments, trusted form fields, or signed references) in sessionStorage.
 export function draftKey(view) {
   return [view.activeId || "empty", view.conversations.find(c=>c.id===view.activeId)?.epoch || 0].join("/");
 }
@@ -257,24 +257,54 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       void read();
     }
   }
+  function storageKey(key) {
+    const accountId = state.account?.account_id || state.account?.accountId;
+    return accountId && key ? `agentbridge:draft:${accountId}:${key}` : null;
+  }
   function saveDraft(old) {
     if (!old || account!==state.account) return;
     const key=draftKey(old);
-    if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice)
+    const sKey=storageKey(key);
+    if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice) {
       drafts.set(key,{value:input.value, files:[...state.composerAttachments],
         choice:state.composerSkillChoice,context:turn.saveDraft()});
-    else drafts.delete(key);
+      // Mirror only safe ordinary plain text (never attachments, trusted form fields, or signed refs).
+      try {
+        if (sKey && input.value && input.value.length <= 20000 && !state.composerAttachments.length) {
+          globalThis.sessionStorage?.setItem(sKey, input.value);
+        } else if (sKey) {
+          globalThis.sessionStorage?.removeItem(sKey);
+        }
+      } catch {}
+    } else {
+      drafts.delete(key);
+      try { if (sKey) globalThis.sessionStorage?.removeItem(sKey); } catch {}
+    }
   }
   function restoreDraft() {
     const view=state.conversation;
     if (!view || account!==state.account || state.conversationBlocked) return;
     const key=draftKey(view), saved=drafts.get(key);
-    if (!saved || !view.conversations.some(c=>c.id===view.activeId && c.available)) return;
-    input.value=saved.value;
-    state.composerAttachments=saved.files;
-    turn.restoreDraft(saved.context);
-    restoreComposer(saved.choice);
-    drafts.delete(key);
+    if (!view.conversations.some(c=>c.id===view.activeId && c.available)) return;
+    const sKey=storageKey(key);
+    if (saved) {
+      input.value=saved.value;
+      state.composerAttachments=saved.files;
+      turn.restoreDraft(saved.context);
+      restoreComposer(saved.choice);
+      drafts.delete(key);
+      try { if (sKey) globalThis.sessionStorage?.removeItem(sKey); } catch {}
+      return;
+    }
+    if (!input.value && sKey) {
+      try {
+        const stored = globalThis.sessionStorage?.getItem(sKey);
+        if (stored && stored.length <= 20000) {
+          input.value = stored;
+          globalThis.sessionStorage?.removeItem(sKey);
+        }
+      } catch {}
+    }
   }
   async function navigate(item) {
     if (busy || state.conversationBlocked || state.hostChanging) return;

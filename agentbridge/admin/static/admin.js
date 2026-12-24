@@ -1,6 +1,6 @@
 import { createHostDirectoryView } from "./admin_hosts.mjs";
 import { renderSkillReviewList } from "./admin_skill_reviews.mjs";
-import { statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml } from "./admin_presentation.mjs";
+import { statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from "./admin_presentation.mjs";
 import { createViewScope, createTimerSlot } from "./admin_lifecycle.mjs";
 import { createAdminApi, restoreAdminSession } from "./admin_request.mjs";
 import { createModalController, skillReviewDecision } from "./admin_forms.mjs";
@@ -580,6 +580,7 @@ async function renderIncidents(evaluate = false) {
     </div></section>
     <section id="governance-panel-observations" data-governance-panel="observations" role="tabpanel" aria-labelledby="governance-tab-observations"><div class="view-head"><div><h2>影子观察</h2><p>按小时采集中央账本与 SLO，不调用业务系统。</p></div></div>${table(["观察批次", "状态", "开始", "计划结束", "快照", "最近采样", "发起人"], observationRows)}</section>
     <section id="governance-panel-slo" data-governance-panel="slo" role="tabpanel" aria-labelledby="governance-tab-slo"><div class="view-head"><div><h2>24 小时 SLO</h2><p>零隔离异常、写后核验覆盖率与关键阶段延迟。</p></div></div>${table(["指标", "样本", "当前值", "目标", "状态"], sloRows)}
+      ${unifiedConversationHtml(governance.unified_conversations)}
       ${messageLatencyHtml(governance.message_latency)}
       ${pendingCoverageHtml(governance.oa_pending_coverage)}</section>
     <section id="governance-panel-signals" data-governance-panel="signals" role="tabpanel" aria-labelledby="governance-tab-signals"><div class="view-head"><h2>最近信号</h2></div>${table(["时间", "信号", "来源", "状态", "用户", "系统/宿主"], signalRows)}</section>

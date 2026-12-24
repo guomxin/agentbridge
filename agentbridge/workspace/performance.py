@@ -13,6 +13,25 @@ class WorkspacePerformance:
         self.governance = governance
         self._lock = threading.Lock()
         self._seen = set()
+        self._dropped_counts = {"action": 0, "dispatch": 0}
+        self._last_error = None
+        self._last_at = None
+
+    def _record_drop(self, bucket: str, exc: Exception) -> None:
+        with self._lock:
+            self._dropped_counts[bucket] = self._dropped_counts.get(bucket, 0) + 1
+            self._last_error = type(exc).__name__
+            self._last_at = datetime.now(timezone.utc).isoformat()
+
+    def diagnostics(self) -> dict:
+        with self._lock:
+            action = int(self._dropped_counts.get("action", 0))
+            dispatch = int(self._dropped_counts.get("dispatch", 0))
+            return {
+                "dropped": {"action": action, "dispatch": dispatch, "total": action + dispatch},
+                "last_error": self._last_error,
+                "last_at": self._last_at,
+            }
 
     def record_action(self, account, kind, request_key, *, started, started_at, task_id=None, status="succeeded"):
         if kind not in {"query", "selection", "recovery_probe", "recovery_prepare", "open_original"} or not isinstance(request_key, str) or not re.fullmatch(r"[A-Za-z0-9_:-]{16,128}", request_key):
@@ -30,6 +49,7 @@ class WorkspacePerformance:
                 connection.execute("UPDATE runtime_traces SET status=?,finished_at=?,updated_at=? WHERE trace_id=? AND user_subject=?",
                     (status, finished_at, finished_at, trace["trace_id"], account["user_subject"]))
         except Exception as exc:
+            self._record_drop("action", exc)
             _LOG.debug("Workspace action timing unavailable: %s", type(exc).__name__)
 
     def record(self, dispatch, stage, *, started=None, status="succeeded", terminal=False):
@@ -67,4 +87,5 @@ class WorkspacePerformance:
                 self.governance.update_trace(trace["trace_id"], status=status, finished=True)
         except Exception as exc:
             # Telemetry cannot fail a request or disclose request contents.
+            self._record_drop("dispatch", exc)
             _LOG.debug("Workspace timing unavailable: %s", type(exc).__name__)

@@ -1299,3 +1299,76 @@ test("unified choose state renders guidance card and marks notice with warn tone
     assert.match(f.$("#chat-messages").textContent, /请选择要继续的会话/);
   } finally { f.scope.dispose(); }
 });
+
+test("host switching disables send button, marks form switching, and surfaces toast instead of silent drop", async () => {
+  const f = await fixture();
+  try {
+    const form = f.$("#chat-form");
+    form.dataset = {};
+    const sendButton = f.$("#chat-form .send-button");
+    f.state.hostChanging = Symbol("switching");
+    f.ui.sync();
+    assert.equal(form.inert, true);
+    assert.equal(form.dataset.switching, "1");
+    assert.equal(sendButton.disabled, true);
+    f.input.value = "切宿主时的草稿";
+    const notices = [];
+    const composer = createComposer({
+      state: f.state,
+      toast: (msg, isErr) => notices.push([msg, isErr]),
+      executeChatMessage: () => assert.fail("blocked send must not dispatch"),
+    });
+    await composer.sendChat({preventDefault(){}, currentTarget: form});
+    assert.equal(f.input.value, "切宿主时的草稿");
+    assert.ok(notices.some(([msg, isErr]) => isErr && /切换宿主/.test(msg)));
+    f.state.hostChanging = null;
+    f.ui.sync();
+    assert.equal(form.inert, false);
+    assert.equal(form.dataset.switching, undefined);
+    assert.equal(sendButton.disabled, false);
+  } finally { f.scope.dispose(); }
+});
+
+test("head BroadcastChannel uses camelCase accountId and closes cleanly on reset", async () => {
+  const OriginalBroadcastChannel = globalThis.BroadcastChannel;
+  const created = [];
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.messages = [];
+      this.closed = false;
+      this.unreffed = false;
+      this.onmessage = null;
+      created.push(this);
+    }
+    unref() { this.unreffed = true; }
+    postMessage(data) { this.messages.push(data); }
+    close() { this.closed = true; }
+  }
+  globalThis.BroadcastChannel = FakeBroadcastChannel;
+  try {
+    const f = await fixture(unified("a", 3));
+    try {
+      f.state.account = {accountId: "acct-camel"};
+      f.ui.sync();
+      assert.equal(created.length, 1);
+      assert.equal(created[0].name, "agentbridge-workspace-head");
+      assert.equal(created[0].unreffed, true);
+      f.ui.broadcastHead({revision: 4, activeId: "b", epoch: 1, access: "ok", activity: "idle"});
+      assert.deepEqual(created[0].messages, [{
+        accountId: "acct-camel",
+        revision: 4,
+        activeId: "b",
+        epoch: 1,
+        access: "ok",
+        activity: "idle",
+      }]);
+      f.ui.reset();
+      assert.equal(created[0].closed, true);
+    } finally {
+      f.scope.dispose();
+    }
+  } finally {
+    globalThis.BroadcastChannel = OriginalBroadcastChannel;
+  }
+});

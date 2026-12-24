@@ -10,6 +10,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from .business_content_identity import principal_binding
+from .commit_notifications import mark_transaction_change
 from .endpoint_instances import endpoint_instances
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -116,6 +117,7 @@ def record(db, service, setting, *, kind, day, published, text, entry, delivery,
         setting["telegram_endpoint_id"] if delivery else None,
         setting["telegram_binding"] if delivery else None,
         _hash(text), authority, json.dumps(selections if authority else [])))
+    mark_transaction_change(db, user_subject=subject, topics=("notifications", "conversation"))
 
 
 def record_receipt(db, delivery, message, attempt):

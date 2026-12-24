@@ -10,6 +10,7 @@ from uuid import uuid4
 from agentbridge.workspace.telegram_pair_migration import grant_generation, permits_delivery
 
 from . import actionable_results as actions
+from .commit_notifications import mark_transaction_change
 from . import telegram_interaction_closures as closures
 from .endpoint_instances import LEGACY_OPENCLAW, endpoint_instances, instance_key
 from .store_transactions import store_transaction
@@ -183,6 +184,8 @@ def enqueue(db, *, subject, source, endpoint, event, ownership, created_at):
          "awaiting_card_receipt" if card and card["state"] != "sent" else "pending",created_at,observation_hash)).rowcount
     if closed and inserted:
         closures.attach(db,delivery_id,card,closed)
+    if inserted:
+        mark_transaction_change(db, user_subject=subject, topics=("notifications",))
     return True
 
 

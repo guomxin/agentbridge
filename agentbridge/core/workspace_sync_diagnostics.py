@@ -295,3 +295,211 @@ def snapshot(db, subject, now):
             # Existing rows before this diagnostic was installed stay unclassified.
             # This is missing observation, never evidence of sending or failure.
             "paired_questions_without_decision": unclassified}}
+
+
+def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagnostics=None):
+    """Content-free aggregate observability over unified conversations, context, and delivery.
+
+    Never reads or returns prompt text, answers, titles, filenames, or raw receipts.
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    cutoff_ts = (now_dt - timedelta(hours=24)).timestamp()
+    cutoff_iso = (now_dt - timedelta(hours=24)).isoformat()
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    result = {
+        "window_hours": 24,
+        "available": "conversation_turns" in tables,
+        "total_turns": 0,
+        "by_entry": [],
+        "outcomes": {},
+        "reasons": {},
+        "context": {
+            "compacted": 0,
+            "input_budget_refused": 0,
+            "input_bytes_avg": None,
+            "input_bytes_p95": None,
+            "memory_hits": 0,
+            "memory_skipped": 0,
+            "fact_incomplete_conversations": 0,
+        },
+        "delivery": {
+            "complete": 0,
+            "partial": 0,
+            "failed": 0,
+            "unknown": 0,
+            "waiting": 0,
+        },
+        "switches_24h": 0,
+        "service_events": {"total": 0, "receipts": 0},
+        "target_claims": {"active": 0, "consumed": 0, "dead": 0},
+        "lock_drops": lock_drops or {"dropped": {"action": 0, "dispatch": 0, "total": 0}, "last_error": None, "last_at": None},
+        "client_diagnostics": client_diagnostics or {"total": 0, "by_event": {}, "recent": []},
+    }
+    if "conversation_turns" not in tables:
+        return result
+
+    has_contexts = "conversation_turn_contexts" in tables
+    entry_stats = defaultdict(
+        lambda: {"turns": 0, "answered": 0, "stopped": 0, "expired": 0, "retries": 0,
+                   "e2e": [], "queue": [], "exec": []}
+    )
+    outcomes = defaultdict(int)
+    reasons = defaultdict(int)
+    input_bytes_samples = []
+    subjects = set()
+    now_ts = now_dt.timestamp()
+    ctx_join = "LEFT JOIN conversation_turn_contexts c ON c.turn=t.id" if has_contexts else ""
+    ctx_cols = (
+        "c.completed AS completed, c.usage AS usage, json_extract(c.options,'$.startedAt') AS started_at, "
+        "json_extract(c.options,'$.decision') AS decision"
+        if has_contexts
+        else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS decision"
+    )
+    rows = db.execute(
+        f"""SELECT t.id, t.subject, t.host, t.channel, t.state, t.attempt, t.created, t.deadline, {ctx_cols}
+            FROM conversation_turns t {ctx_join}
+            WHERE t.created >= ?
+            ORDER BY t.created DESC LIMIT ?""",
+        (cutoff_ts, _TAIL_LIMIT),
+    ).fetchall()
+    result["total_turns"] = len(rows)
+    for row in rows:
+        subjects.add(row["subject"])
+        key = (row["host"], row["channel"])
+        stat = entry_stats[key]
+        stat["turns"] += 1
+        state = row["state"]
+        if state in ("queued", "running") and row["deadline"] is not None and row["deadline"] <= now_ts:
+            state = "expired"
+        if state == "answered":
+            stat["answered"] += 1
+        elif state == "stopped":
+            stat["stopped"] += 1
+        elif state == "expired":
+            stat["expired"] += 1
+        attempts = int(row["attempt"] or 0)
+        stat["retries"] += max(0, attempts - 1)
+        created = row["created"]
+        started_at = row["started_at"]
+        completed = row["completed"]
+        if isinstance(created, (int, float)) and isinstance(completed, (int, float)) and completed >= created:
+            stat["e2e"].append(round((completed - created) * 1000))
+        if isinstance(created, (int, float)) and isinstance(started_at, (int, float)) and started_at >= created:
+            stat["queue"].append(round((started_at - created) * 1000))
+        if isinstance(started_at, (int, float)) and isinstance(completed, (int, float)) and completed >= started_at:
+            stat["exec"].append(round((completed - started_at) * 1000))
+        if row["decision"]:
+            try:
+                dec = json.loads(row["decision"])
+            except (TypeError, ValueError):
+                dec = {}
+            outcome = dec.get("outcome") or "unknown"
+            reason = dec.get("reason") or "unknown"
+            outcomes[str(outcome)] += 1
+            reasons[str(reason)] += 1
+            if reason == "input_budget":
+                result["context"]["input_budget_refused"] += 1
+            ib = dec.get("inputBytes")
+            if isinstance(ib, int) and not isinstance(ib, bool) and ib >= 0:
+                input_bytes_samples.append(ib)
+            if dec.get("skipMemory"):
+                result["context"]["memory_skipped"] += 1
+        if row["usage"]:
+            try:
+                usage = json.loads(row["usage"])
+            except (TypeError, ValueError):
+                usage = {}
+            if usage.get("compacted"):
+                result["context"]["compacted"] += 1
+            if usage.get("memoryFields"):
+                result["context"]["memory_hits"] += 1
+            if usage.get("memorySkipped") and not row["decision"]:
+                result["context"]["memory_skipped"] += 1
+
+    for (host, channel), stat in sorted(entry_stats.items()):
+        result["by_entry"].append({
+            "host": host,
+            "channel": channel,
+            "turns": stat["turns"],
+            "answered": stat["answered"],
+            "stopped": stat["stopped"],
+            "expired": stat["expired"],
+            "retries": stat["retries"],
+            "e2e_p50_ms": _percentile(stat["e2e"], 0.50) if stat["e2e"] else None,
+            "e2e_p95_ms": _percentile(stat["e2e"], 0.95) if stat["e2e"] else None,
+            "queue_p95_ms": _percentile(stat["queue"], 0.95) if stat["queue"] else None,
+            "exec_p95_ms": _percentile(stat["exec"], 0.95) if stat["exec"] else None,
+        })
+    result["outcomes"] = dict(sorted(outcomes.items()))
+    result["reasons"] = dict(sorted(reasons.items()))
+    if input_bytes_samples:
+        result["context"]["input_bytes_avg"] = round(sum(input_bytes_samples) / len(input_bytes_samples))
+        result["context"]["input_bytes_p95"] = _percentile(input_bytes_samples, 0.95)
+
+    if {"conversation_quality", "conversation_presentations"} & tables or (
+        {"conversation_presentations", "conversation_decisions", "conversation_turn_contexts"} <= tables
+    ):
+        from . import conversation_quality as quality
+        try:
+            quality_rows = []
+            for subject in sorted(subjects):
+                for ev in quality.events(db, subject, limit=500, as_of=now_ts):
+                    quality_rows.append(ev)
+                    deliv = ev.get("delivery")
+                    if deliv in result["delivery"]:
+                        result["delivery"][deliv] += 1
+            if quality_rows:
+                result["quality_groups"] = len(quality.measure(quality_rows))
+        except Exception:
+            # Keep summary resilient against minimal fixture schemas.
+            pass
+
+    if "conversation_fact_progress" in tables:
+        if "conversation_directory" in tables:
+            result["context"]["fact_incomplete_conversations"] = db.execute(
+                """SELECT count(*) FROM conversation_fact_progress p
+                   LEFT JOIN conversation_directory d ON d.conversation=p.conversation
+                   WHERE p.incomplete > 0 AND COALESCE(d.archived, 0) = 0"""
+            ).fetchone()[0]
+        else:
+            result["context"]["fact_incomplete_conversations"] = db.execute(
+                "SELECT count(*) FROM conversation_fact_progress WHERE incomplete > 0"
+            ).fetchone()[0]
+
+    if "conversation_switches" in tables:
+        result["switches_24h"] = db.execute(
+            "SELECT count(*) FROM conversation_switches WHERE created >= ?",
+            (cutoff_ts,),
+        ).fetchone()[0]
+
+    if "service_events" in tables:
+        result["service_events"]["total"] = db.execute(
+            "SELECT count(*) FROM service_events WHERE published >= ?",
+            (cutoff_iso,),
+        ).fetchone()[0]
+    if "service_delivery_receipts" in tables:
+        result["service_events"]["receipts"] = db.execute(
+            "SELECT count(*) FROM service_delivery_receipts WHERE recorded >= ?",
+            (cutoff_ts,),
+        ).fetchone()[0]
+
+    if "business_target_claims" in tables:
+        result["target_claims"]["consumed"] = db.execute(
+            "SELECT count(*) FROM business_target_claims WHERE consumed IS NOT NULL"
+        ).fetchone()[0]
+        if "agent_tasks" in tables:
+            result["target_claims"]["dead"] = db.execute(
+                """SELECT count(*) FROM business_target_claims c
+                   JOIN agent_tasks t ON t.task_id=c.owner
+                   WHERE c.consumed IS NULL AND t.status IN ('expired','canceled','failed')"""
+            ).fetchone()[0]
+            result["target_claims"]["active"] = db.execute(
+                """SELECT count(*) FROM business_target_claims c
+                   LEFT JOIN agent_tasks t ON t.task_id=c.owner
+                   WHERE c.consumed IS NULL AND COALESCE(t.status,'active') NOT IN ('expired','canceled','failed')"""
+            ).fetchone()[0]
+        else:
+            result["target_claims"]["active"] = db.execute(
+                "SELECT count(*) FROM business_target_claims WHERE consumed IS NULL"
+            ).fetchone()[0]
+    return result

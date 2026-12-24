@@ -15,7 +15,7 @@ import { createSkillForms, profileLabel } from "./workspace_skills.mjs";
 import { renderSkillTrialStatus } from "./workspace_skill_trial.mjs";
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { replyHostLabel } from "./workspace_hosts.mjs";
-import { markWorkspaceTiming, clearWorkspaceTimings } from "./workspace_performance.mjs";
+import { markWorkspaceTiming, clearWorkspaceTimings, configureClientDiagnostics, reportClientDiagnostic } from "./workspace_performance.mjs";
 import { createProjectionQueue, createProjectionOrder, applyCurrentSnapshot, enqueueActionableSources } from "./workspace_projection.mjs";
 import { createWorkspaceViewState, createReadingScroll, createPreparationHandoff, timelineNodeMatchesKey } from './workspace_navigation.mjs';
 import { createNotifications } from './workspace_notifications.mjs';
@@ -114,6 +114,15 @@ const preparationHandoff = createPreparationHandoff({getScope:() => sessionScope
 const { api, fetchChatStreamResponse } = createWorkspaceRequests({
   document, getScope: () => sessionScope, getPage:()=>state.webPage, getViewInstance: () => state.hostChoices?.default_instance_id,
   addLiveProgress: (...args) => addLiveProgress(...args),
+});
+configureClientDiagnostics((payload) => {
+  if (!state.account) return;
+  return api("/api/client-diagnostics", {
+    method: "POST",
+    csrf: true,
+    timeoutMs: 5000,
+    body: payload,
+  });
 });
 const conversations = createConversations({
   document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,
@@ -439,8 +448,8 @@ function bindActions() {
   $$(".nav-item").forEach((button) => {
     button.addEventListener("click", () => switchView(button.dataset.view));
   });
-  document.addEventListener("visibilitychange", refreshWorkspaceState);
-  window.addEventListener("focus", refreshWorkspaceState);
+  document.addEventListener("visibilitychange", scheduleWorkspaceRefresh);
+  window.addEventListener("focus", scheduleWorkspaceRefresh);
   $("#image-viewer-close").addEventListener("click", closeImageViewer);
   $("#image-viewer-backdrop").addEventListener("click", closeImageViewer);
   document.addEventListener("keydown", (event) => {
@@ -676,6 +685,7 @@ async function changeDefaultHost() {
           form.elements.message.focus({preventScroll:true});
         }
       }
+      conversations.sync();
     }
   }
 }
@@ -751,6 +761,14 @@ async function enterWorkspace(account, sharedChoices) {
   initialReading = reading || viewState.reading();
   if (await switchView("chat") === false || !accountScope.current()) return;
   loadTasks();
+  if (keepShared) {
+    await loadChat();
+    if (!accountScope.current()) return;
+    openTimelineStream();
+    startWorkspaceObservers();
+    loadGatewayStatus();
+    return;
+  }
   loadChat().finally(() => {
     if (!accountScope.current()) return;
     openTimelineStream();
@@ -763,6 +781,13 @@ async function logout() {
   const scope = sessionScope;
   if (!await canLeaveSkillEditor() || !scope.current()) return;
   viewState.clear(); readingScroll?.dispose(); readingScroll = null;
+  try {
+    if (viewStorage) {
+      for (const key of Object.keys(viewStorage)) {
+        if (key.startsWith("agentbridge:draft:")) viewStorage.removeItem(key);
+      }
+    }
+  } catch {}
   stopWorkspaceObservers();
   sessionScope.dispose();
   sessionScope = lifecycle.scope();
@@ -1385,7 +1410,21 @@ async function executeChatMessage(
   digestSelection,
 ) {
   if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId &&
-      (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) return;
+      (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) {
+    const reason = state.hostChanging ? "host_changing" :
+      state.conversationBlocked ? "conversation_blocked" :
+      state.hostBlocked ? "host_blocked" :
+      state.turnNeedsReview && !contextOverride ? "turn_needs_review" : "form_inert";
+    const text = state.hostChanging ? "正在切换宿主，请稍候再发送。" :
+      state.conversationBlocked ? "会话状态尚未确认，请刷新后再发送。" :
+      state.hostBlocked ? "当前宿主未加入此会话或暂不可用，请切换宿主后再发送。" :
+      state.turnNeedsReview && !contextOverride ? "草稿的原文或事项已变化，请先重新选择。" :
+      "当前正在处理上一操作，请稍候再发送。";
+    markWorkspaceTiming("send_blocked", {status: reason});
+    reportClientDiagnostic({event: "send_blocked", reason});
+    toast?.(text, true, "send-blocked");
+    return;
+  }
   const scope = sessionScope;
   const api = scopedApi(scope);
   dismissTerminalLiveMessages();
@@ -2154,16 +2193,70 @@ async function loadEndpoints() {
   }
 }
 
+function openConversationStream() {
+  if (!state.account || state.conversationBlocked || !state.conversation?.capabilities?.unified) return;
+  if (typeof globalThis.EventSource !== "function") return;
+  const scope = sessionScope.replace("conversation-stream");
+  lifecycle.clearTimer(state.conversationReconnectTimer);
+  state.conversationReconnectTimer = null;
+  state.conversationEventSource?.close();
+  const params = new URLSearchParams();
+  if (Number.isSafeInteger(state.conversation?.revision)) params.set("knownRevision", String(state.conversation.revision));
+  if (state.conversation?.activity) params.set("knownActivity", String(state.conversation.activity));
+  if (state.webPage) params.set("webPage", state.webPage);
+  const source = new EventSource(`/api/conversations/stream?${params.toString()}`);
+  scope.defer(() => {
+    source.close();
+    if (state.conversationEventSource === source) {
+      state.conversationEventSource = null;
+      state.conversationStreamOpen = false;
+    }
+  });
+  source.onopen = () => {
+    if (!scope.current() || state.conversationEventSource !== source) return;
+    state.conversationStreamOpen = true;
+    state.conversationReconnectFailures = 0;
+  };
+  source.addEventListener("head", (event) => {
+    if (!scope.current() || state.conversationEventSource !== source) return;
+    let head;
+    try { head = JSON.parse(event.data || "{}"); } catch { return; }
+    conversations.broadcastHead?.(head);
+    void conversations.handleHeadEvent?.(head);
+  });
+  const reconnect = (planned) => {
+    if (!scope.current() || state.conversationEventSource !== source) return;
+    source.close();
+    state.conversationEventSource = null;
+    state.conversationStreamOpen = false;
+    lifecycle.clearTimer(state.conversationReconnectTimer);
+    const delay = planned ? 0 : Math.min(10000, 500 * 2 ** Math.min(state.conversationReconnectFailures || 0, 5));
+    state.conversationReconnectFailures = planned ? 0 : (state.conversationReconnectFailures || 0) + 1;
+    state.conversationReconnectTimer = sessionScope.timeout(openConversationStream, delay);
+  };
+  source.addEventListener("reconnect", () => reconnect(true));
+  source.onerror = () => reconnect(false);
+  state.conversationEventSource = source;
+}
+
 function startWorkspaceObservers() {
   lifecycle.clearTimer(state.timelineReconcileTimer);
+  lifecycle.clearTimer(state.conversationPollTimer);
   lifecycle.clearTimer(state.clientVersionTimer);
   lifecycle.clearTimer(state.gatewayStatusTimer);
   state.gatewayStatusPolling = true;
   state.timelineReconcileTimer = sessionScope.interval(() => {
-    if (document.visibilityState !== "hidden") reconcileTimeline();
-  }, 10000);
-  if (state.conversation?.capabilities?.unified)
-    sessionScope.interval(conversations.followSelection, 1200);
+    if (document.visibilityState === "hidden") return;
+    if (state.conversationStreamOpen) return;
+    reconcileTimeline();
+  }, 15000);
+  if (state.conversation?.capabilities?.unified) {
+    openConversationStream();
+    state.conversationPollTimer = sessionScope.interval(() => {
+      if (state.conversationStreamOpen) return;
+      void conversations.followSelection();
+    }, 15000);
+  }
   state.clientVersionTimer = sessionScope.interval(() => {
     if (document.visibilityState !== "hidden") checkClientVersion();
   }, 30000);
@@ -2174,10 +2267,17 @@ function stopWorkspaceObservers() {
   historyAutoload?.dispose(); historyAutoload = null;
   state.eventSource?.close();
   state.eventSource = null;
+  state.conversationEventSource?.close();
+  state.conversationEventSource = null;
+  state.conversationStreamOpen = false;
+  lifecycle.clearTimer(state.conversationReconnectTimer);
+  lifecycle.clearTimer(state.conversationPollTimer);
   lifecycle.clearTimer(state.timelineReconnectTimer);
   lifecycle.clearTimer(state.gatewayStatusTimer);
   lifecycle.clearTimer(state.timelineReconcileTimer);
   lifecycle.clearTimer(state.clientVersionTimer);
+  state.conversationReconnectTimer = null;
+  state.conversationPollTimer = null;
   state.timelineReconnectTimer = null;
   state.gatewayStatusTimer = null;
   state.timelineReconcileTimer = null;
@@ -2185,6 +2285,16 @@ function stopWorkspaceObservers() {
   state.gatewayStatusPolling = false;
   state.timelineReconcileActive = false;
   state.clientVersionCheckActive = false;
+}
+
+let workspaceRefreshTimer = null;
+function scheduleWorkspaceRefresh() {
+  if (!state.account || document.visibilityState === "hidden") return;
+  lifecycle.clearTimer(workspaceRefreshTimer);
+  workspaceRefreshTimer = sessionScope.timeout(() => {
+    workspaceRefreshTimer = null;
+    refreshWorkspaceState();
+  }, 150);
 }
 
 function refreshWorkspaceState() {
@@ -2196,6 +2306,7 @@ function refreshWorkspaceState() {
   if (state.activeView === 'tasks' && state.taskPanel === 'watches') dailyDigestSettings.refresh();
   if (state.activeView === 'tasks' && state.taskPanel === 'today') todayPanel.resume();
   if (!state.eventSource) openTimelineStream();
+  if (!state.conversationEventSource && state.conversation?.capabilities?.unified) openConversationStream();
 }
 
 async function reconcileTimeline() {

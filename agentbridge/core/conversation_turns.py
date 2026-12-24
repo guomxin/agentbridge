@@ -10,6 +10,7 @@ from uuid import uuid4
 from . import conversations as conv, conversation_context as context_store, conversation_heads as heads
 from . import conversation_decisions as decisions, conversation_pages as pages
 from .chat_mirror import public_mirror_text
+from .commit_notifications import mark_transaction_change
 from .endpoint_instances import instance_key
 from .store_transactions import store_transaction
 from .telegram_delivery_diagnostics import timeline_message_key
@@ -120,6 +121,7 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     if prompt:
         from .conversation_directory import name_first
         name_first(db,cid,subject,row["epoch"])
+    mark_transaction_change(db, user_subject=subject, topics=("conversation",))
     return turn
 
 
@@ -550,8 +552,10 @@ def _operate(db, row, action, data, service):
             conversation_mirrors.project(db,row["id"])
         from . import conversation_notifications
         conversation_notifications.answered(db, row["id"])
+        mark_transaction_change(db, user_subject=row["subject"], topics=("conversation", "notifications"))
     elif action == "stop":
         conv.stop_turns(db, "id=?", (row["id"],))
+        mark_transaction_change(db, user_subject=row["subject"], topics=("conversation", "notifications"))
     else:
         return dict(allowed=False)
     return dict(allowed=True)
@@ -575,7 +579,13 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         # Keep their receipt namespace distinct from Pi and NanoBot.
         key = "oc:" + key
         data = {**data, "requestKey": key}
-    with store_transaction(store) as db:
+    # deliver checks perform no SQL writes; avoid taking the global writer lock.
+    read_only = action == "deliver"
+    stop_turn_id = None
+    tx = store._connect() if read_only else store_transaction(store)
+    with tx as db:
+        if read_only:
+            db.execute("BEGIN")
         routes = conv.endpoints(db, subject)
         route = next(
             (
@@ -603,18 +613,27 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         gate = _presentable if (tg and action == "present") else _current
         if not row or not gate(db, row, routes, service=service):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):
-                conv.stop_turns(db, "id=?", (row["id"],))
-            return STOP
-        if tg and action=="mediaPart":
-            db.execute("SAVEPOINT media_part")
-            try:
-                allowed=decisions.media.telegram_part(db,row,data,route)
-            except (ValueError,TypeError):
-                db.execute("ROLLBACK TO media_part")
-                allowed=False
-            db.execute("RELEASE media_part")
-            return {"allowed":allowed}
-        result = _operate(db, row, action, data, service)
+                if read_only:
+                    stop_turn_id = row["id"]
+                else:
+                    conv.stop_turns(db, "id=?", (row["id"],))
+            if not stop_turn_id:
+                return STOP
+        else:
+            if tg and action=="mediaPart":
+                db.execute("SAVEPOINT media_part")
+                try:
+                    allowed=decisions.media.telegram_part(db,row,data,route)
+                except (ValueError,TypeError):
+                    db.execute("ROLLBACK TO media_part")
+                    allowed=False
+                db.execute("RELEASE media_part")
+                return {"allowed":allowed}
+            result = _operate(db, row, action, data, service)
+    if stop_turn_id:
+        with store_transaction(store) as db:
+            conv.stop_turns(db, "id=?", (stop_turn_id,))
+        return STOP
     if isinstance(result, decisions.Claim):
         return decisions.resolve_claim(store, service, host, token, result)
     return result

@@ -8,6 +8,7 @@ from hashlib import sha256
 from . import conversations as conv, conversation_heads as heads, workspace_query_delivery as query, workspace_text_delivery as text
 from .conversation_controls import enabled
 from .chat_mirror import public_mirror_text
+from .commit_notifications import mark_transaction_change
 from .endpoint_instances import endpoint_instances
 
 
@@ -199,6 +200,7 @@ def project(db, turn):
             ).fetchone()
         ):
             text._record(db, pin, turn if kind == "user" else str(uuid4()), kind, turn, value)
+    mark_transaction_change(db, user_subject=source["subject"], topics=("notifications", "conversation"))
 
 
 def current(service, db, row):

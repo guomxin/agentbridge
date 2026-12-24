@@ -1300,6 +1300,7 @@ class RuntimeGovernanceStore:
         self,
         *,
         task_diagnostics: Mapping[str, Any] | None = None,
+        workspace_diagnostics: Mapping[str, Any] | None = None,
         task_stalled_seconds: int = 120,
         operation_stalled_seconds: int = 180,
         delivery_stalled_seconds: int = 300,
@@ -1465,6 +1466,181 @@ class RuntimeGovernanceStore:
                 recommended_action="立即暂停相关写能力并检查身份、任务和端点关联。",
             )
 
+        # Unified conversation & observability rules (strictly content-free).
+        now_ts = now_dt.timestamp()
+        cutoff_1h_iso = (now_dt - timedelta(hours=1)).isoformat()
+        cutoff_24h_iso = (now_dt - timedelta(hours=24)).isoformat()
+        cutoff_24h_ts = (now_dt - timedelta(hours=24)).timestamp()
+        cutoff_10m_iso = (now_dt - timedelta(minutes=10)).isoformat()
+        with self._connect() as connection:
+            if _table_exists(connection, "runtime_signals"):
+                resolve_errors = connection.execute(
+                    """SELECT user_subject, host_type, count(*) AS cnt, max(observed_at) AS latest
+                       FROM runtime_signals
+                       WHERE signal_type='unified_turn_resolve_exception' AND observed_at >= ?
+                       GROUP BY user_subject, host_type""",
+                    (cutoff_1h_iso,),
+                ).fetchall()
+                for row in resolve_errors:
+                    detect(
+                        rule_id="unified_turn_resolve_exception",
+                        severity="P2",
+                        symptom_code="UNIFIED_TURN_RESOLVE_EXCEPTION",
+                        actionability="current",
+                        title="统一会话轮次裁决发生未预期异常",
+                        user_subject=row["user_subject"],
+                        host_type=row["host_type"],
+                        object_type="conversation_resolver",
+                        object_id=f"{row['user_subject'] or 'unknown'}:{row['host_type'] or 'unknown'}",
+                        evidence={"count": int(row["cnt"]), "latestAt": row["latest"]},
+                        recommended_action="检查服务端脱敏异常类型与对应宿主状态，勿重复提交受影响业务。",
+                    )
+
+            if {
+                "conversation_turns",
+                "conversation_presentations",
+                "conversation_delivery_groups",
+            } <= {
+                r[0]
+                for r in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }:
+                from .conversation_presentation import origin_status
+                degraded = {}
+                tg_rows = connection.execute(
+                    """SELECT t.*, c.completed
+                       FROM conversation_turns t
+                       LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+                       WHERE t.channel='telegram' AND t.state='answered' AND t.created >= ?
+                       ORDER BY t.created DESC LIMIT 500""",
+                    (cutoff_24h_ts,),
+                ).fetchall()
+                for row in tg_rows:
+                    status = origin_status(connection, row, as_of=now_ts)
+                    if status in {"partial", "failed", "unknown"}:
+                        key = (row["subject"], row["host"])
+                        degraded[key] = degraded.get(key, 0) + 1
+                for (subj, host), cnt in degraded.items():
+                    if cnt >= 2:
+                        detect(
+                            rule_id="unified_delivery_receipt_degraded",
+                            severity="P2",
+                            symptom_code="TG_RECEIPT_DEGRADED",
+                            actionability="current",
+                            title="统一会话电报投递回执异常",
+                            user_subject=subj,
+                            host_type=host,
+                            object_type="conversation_delivery",
+                            object_id=f"{subj}:{host}",
+                            evidence={"degradedCount": cnt, "windowHours": 24},
+                            recommended_action="检查 Telegram 分片发送与回执记录，勿重放已受理业务。",
+                        )
+
+            if _table_exists(connection, "notification_outbox") and _table_exists(connection, "service_events"):
+                failed_service = connection.execute(
+                    """SELECT o.delivery_id, o.user_subject, o.state, o.updated_at, e.kind
+                       FROM notification_outbox o
+                       JOIN service_events e ON e.delivery = o.delivery_id AND e.subject = o.user_subject
+                       WHERE o.state IN ('failed', 'unknown', 'dead')
+                         AND o.updated_at >= ?""",
+                    (cutoff_24h_iso,),
+                ).fetchall()
+                for row in failed_service:
+                    detect(
+                        rule_id="service_event_delivery_failed",
+                        severity="P2",
+                        symptom_code="SERVICE_EVENT_DELIVERY_FAILED",
+                        actionability="current",
+                        title="定时简报或日志提醒投递失败",
+                        user_subject=row["user_subject"],
+                        object_type="service_delivery",
+                        object_id=row["delivery_id"],
+                        evidence={"state": row["state"], "kind": row["kind"], "updatedAt": row["updated_at"]},
+                        recommended_action="核对目标私聊绑定和投递回执，必要时由用户手动重新查询。",
+                    )
+
+            budget_refusals = 0
+            incomplete_facts = 0
+            if _table_exists(connection, "conversation_turn_contexts") and _table_exists(connection, "conversation_turns"):
+                budget_refusals = int(
+                    connection.execute(
+                        """SELECT count(*) FROM conversation_turn_contexts c
+                           JOIN conversation_turns t ON t.id=c.turn
+                           WHERE t.created >= ? AND json_extract(c.options,'$.decision.reason')='input_budget'""",
+                        (cutoff_24h_ts,),
+                    ).fetchone()[0]
+                )
+            if _table_exists(connection, "conversation_fact_progress"):
+                if _table_exists(connection, "conversation_directory"):
+                    incomplete_facts = int(
+                        connection.execute(
+                            """SELECT count(*) FROM conversation_fact_progress p
+                               LEFT JOIN conversation_directory d ON d.conversation=p.conversation
+                               WHERE p.incomplete > 0 AND COALESCE(d.archived, 0) = 0"""
+                        ).fetchone()[0]
+                    )
+                else:
+                    incomplete_facts = int(
+                        connection.execute(
+                            "SELECT count(*) FROM conversation_fact_progress WHERE incomplete > 0"
+                        ).fetchone()[0]
+                    )
+            if budget_refusals >= 3 or incomplete_facts > 0:
+                detect(
+                    rule_id="context_budget_refusal_spike",
+                    severity="P3",
+                    symptom_code="CONTEXT_BUDGET_OR_FACT_GAP",
+                    actionability="current",
+                    title="上下文超预算拒绝或事实索引缺口",
+                    object_type="conversation_context",
+                    object_id="global",
+                    evidence={"inputBudgetRefusals24h": budget_refusals, "incompleteFactConversations": incomplete_facts},
+                    recommended_action="检查会话压缩配置与事实重建进度，引导用户缩小引用范围。",
+                )
+
+            if _table_exists(connection, "business_target_claims") and _table_exists(connection, "agent_tasks"):
+                stuck_claims = connection.execute(
+                    """SELECT c.target, c.owner, t.user_subject, t.status, t.updated_at
+                       FROM business_target_claims c
+                       JOIN agent_tasks t ON t.task_id=c.owner
+                       WHERE c.consumed IS NULL AND t.status IN ('expired','canceled','failed')
+                         AND t.updated_at <= ?""",
+                    (cutoff_10m_iso,),
+                ).fetchall()
+                for row in stuck_claims:
+                    detect(
+                        rule_id="target_claim_stuck",
+                        severity="P2",
+                        symptom_code="TARGET_CLAIM_STUCK",
+                        actionability="manual_reconciliation",
+                        title="业务目标占用长期未释放",
+                        user_subject=row["user_subject"],
+                        object_type="business_target_claim",
+                        object_id=row["owner"],
+                        evidence={"taskStatus": row["status"], "updatedAt": row["updated_at"]},
+                        recommended_action="核对原任务是否发生授权消费或下游写入，确认无未知结果后方可释放。",
+                    )
+
+        lock_drop_total = int(
+            ((workspace_diagnostics or {}).get("lock_drops") or {}).get("dropped", {}).get("total", 0) or 0
+        )
+        if lock_drop_total >= 5:
+            detect(
+                rule_id="sqlite_lock_drop_spike",
+                severity="P3",
+                symptom_code="SQLITE_LOCK_DROP_SPIKE",
+                actionability="current",
+                title="SQLite 写锁争用导致性能埋点丢弃",
+                object_type="sqlite_pool",
+                object_id="workspace_performance",
+                evidence={
+                    "droppedTotal": lock_drop_total,
+                    "lastError": ((workspace_diagnostics or {}).get("lock_drops") or {}).get("last_error"),
+                },
+                recommended_action="排查并发写事务持锁时间与后台轮询压力。",
+            )
+
         resolved = 0
         with self._connect() as connection:
             active = connection.execute(
@@ -1473,7 +1649,13 @@ class RuntimeGovernanceStore:
                 WHERE state IN ('open', 'acknowledged', 'investigating')
                   AND rule_id IN (
                     'operation_stalled', 'task_stalled', 'delivery_stalled',
-                    'identity_isolation_violation'
+                    'identity_isolation_violation',
+                    'unified_turn_resolve_exception',
+                    'unified_delivery_receipt_degraded',
+                    'service_event_delivery_failed',
+                    'context_budget_refusal_spike',
+                    'target_claim_stuck',
+                    'sqlite_lock_drop_spike'
                   )
                 """
             ).fetchall()

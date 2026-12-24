@@ -1,5 +1,5 @@
 import { cancellationError } from "./workspace_lifecycle.mjs";
-import { markWorkspaceTiming } from "./workspace_performance.mjs";
+import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
 
 export function createChatStream({ state, getScope, fetchChatStreamResponse, adoptLiveMessage, addLiveProgress, ensureLiveMessage, handleChatProgress, handleChatDelta, attachDispatchCancel, agentFailureMessage, renderRunFailure }) {
   async function consumeChatStream({ message, idempotencyKey, attachments = [], skillTrial, skillChoice, hostSelection, onAccepted, onCanceled }) {
@@ -56,9 +56,8 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         throw error;
       }
       activeStream.durable = shared;
+      activeStream.creating = Boolean(hostSelection?.conversation?.create);
       reader = response.body.getReader();
-      // Headers arrive only after the dispatch and its new conversation commit.
-      if (state.webPage && hostSelection?.conversation?.create) return;
       const decoder = new TextDecoder();
       let buffer = "";
       let stopReading = false;
@@ -164,6 +163,8 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         throw error;
       }
       if (!activeStream.terminal && !activeStream.timelineCompleted) {
+        markWorkspaceTiming("stream_incomplete", {requestId: idempotencyKey, runId});
+        reportClientDiagnostic({event: "stream_incomplete", reason: "stream_eof", requestId: idempotencyKey});
         const error = new Error("未收到完整处理结果，请刷新查看请求状态；系统不会自动重新发送。");
         error.code = "WORKSPACE_STREAM_INCOMPLETE";
         error.runId = runId;

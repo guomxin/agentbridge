@@ -1,3 +1,5 @@
+import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
+
 // Tab-local draft ownership. The server validates the signed projection again.
 export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage}) {
   const input = $("#chat-form textarea[name='message']");
@@ -84,17 +86,28 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const target = old.reply || old.focus;
     const sameRevision = pinned.revision === latest().revision;
     if (pinned.historyPage) return sameRevision && old.viewId === view.viewId;
-    if (sameRevision && old.viewId === view.viewId) return true;
+    if (sameRevision && old.viewId === view.viewId) {
+      if (pinned.receipt && !pinned.receipt.scope?.current?.() && receipt?.id === view.viewId && receipt.scope?.current?.()) {
+        pinned = {...pinned, receipt};
+      }
+      return true;
+    }
     const anchor = target || (!old.detached && old.seen.at(-1)?.[0]);
     if (anchor) {
       const version = old.seen.find(([id]) => id === anchor)?.[1];
       if (!version || !view.seen.some(([id, hash]) => id === anchor && hash === version)) return false;
     }
     // Preserve the signed, original window on normal polling. Only replace
-    // its signature after a cursor change and verification of the same source.
+    // its signature after a cursor change, or when the pinned receipt was
+    // disposed (e.g. host switch) and the new view matches the same seen set.
+    const receiptDisposed = Boolean(pinned.receipt && !pinned.receipt.scope?.current?.());
     if (!sameRevision) {
       if (!target && !old.detached && JSON.stringify(old.seen) !== JSON.stringify(view.seen)) return false;
       pin({...old, ...view});
+    } else if (receiptDisposed && old.viewId !== view.viewId) {
+      if (target || old.detached || JSON.stringify(old.seen) === JSON.stringify(view.seen)) {
+        pin({...old, ...view});
+      }
     }
     return true;
   }
@@ -125,9 +138,14 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         }
       }
       resolve();
+      markWorkspaceTiming("present_ack_timeout", {status: "ack_failed"});
+      reportClientDiagnostic({event: "present_ack_timeout", reason: "ack_failed"});
       toast("未能确认网页展示记录。请刷新后重新选择。", true);
     }
     receipt = {id:view.viewId, scope, ready};
+    if (pinned && pinned.context.viewId === view.viewId) {
+      pinned = {...pinned, receipt};
+    }
     void report();
   }
   async function prepare(override) {
@@ -136,6 +154,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const original = receipt?.id === view.viewId ? receipt : pinned?.receipt;
     const ack = original?.id === view.viewId && await original.ready;
     if (!ack || (!(await intents) && (view.focus || pinned?.taskId))) {
+      markWorkspaceTiming("receipt_disposed", {status: "missing_ack"});
+      reportClientDiagnostic({event: "receipt_disposed", reason: "missing_ack"});
       throw new Error("未能确认本页的展示或事项选择，请刷新后重新核对。");
     }
     return {...view,...ack};
@@ -234,7 +254,10 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const view = conversation.context;
     state.turnNeedsReview = !verified(view);
     state.hasTurnDraft = hasDraft() || Boolean(focus || detached);
-    $("#chat-form .send-button").disabled = Boolean(state.turnNeedsReview || state.hostBlocked || input.disabled);
+    const form = $("#chat-form");
+    const locked = Boolean(form.inert || state.conversationBlocked || state.hostChanging);
+    const sendButton = $("#chat-form .send-button");
+    if (sendButton) sendButton.disabled = Boolean(locked || state.turnNeedsReview || state.hostBlocked || input.disabled);
     const frozen = pinned?.context;
     const active = frozen?.focus || frozen?.reply || (!frozen?.detached && frozen?.seen.at(-1)?.[0]);
     const selected = pinned ? conversation.messages.find(m => m.seq === active * 2) : current();

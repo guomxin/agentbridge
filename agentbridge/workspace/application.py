@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from urllib.parse import urlsplit
 
 from agentbridge.core.central_service import CentralCapabilityService
+from agentbridge.core.commit_notifications import current_version, wait_for_change
 from agentbridge.core.user_grants import UserGrantConflict
 from agentbridge.core.task_plans import task_plan_response
 from agentbridge.core.task_projections import workspace_batch_projection
@@ -163,6 +164,10 @@ class WorkspaceApplication:
         self.host_routes = dict(host_routes or {})
         self.gateway = gateway
         self.performance = WorkspacePerformance(service.runtime_governance)
+        self._client_diag_lock = threading.Lock()
+        self._client_diag_counts: dict[tuple[str, str], int] = {}
+        self._client_diag_recent: list[dict[str, Any]] = []
+        self._client_diag_total = 0
         self._comparison_lock = threading.Lock()
         self._comparing: set[str] = set()
         self._dispatch_instance_id = f"workspace-{uuid4()}"
@@ -176,6 +181,87 @@ class WorkspaceApplication:
         if gateway is not None or self.host_routes:
             for account_id, instance_id in self.store.recover_host_dispatches():
                 self._ensure_dispatch_worker(account_id, instance_id)
+
+    def observability_diagnostics(self) -> dict[str, Any]:
+        return {
+            "lock_drops": self.performance.diagnostics(),
+            "client_diagnostics": self.client_diagnostics_summary(),
+        }
+
+    def client_diagnostics_summary(self) -> dict[str, Any]:
+        with self._client_diag_lock:
+            by_event: dict[str, dict[str, int]] = {}
+            for (event_name, reason), count in sorted(self._client_diag_counts.items()):
+                by_event.setdefault(event_name, {})[reason] = count
+            return {
+                "total": self._client_diag_total,
+                "by_event": by_event,
+                "recent": list(self._client_diag_recent[-20:]),
+            }
+
+    def record_client_diagnostic(self, account: dict, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("无效的诊断数据。")
+        allowed_keys = {"event", "reason", "durationMs", "requestId", "host"}
+        if set(payload) - allowed_keys:
+            raise ValueError("诊断数据包含未允许的字段。")
+        allowed_events = {
+            "send_blocked",
+            "present_ack_timeout",
+            "stream_incomplete",
+            "head_sync_lag",
+            "receipt_disposed",
+        }
+        event_name = payload.get("event")
+        reason = payload.get("reason")
+        if event_name not in allowed_events:
+            raise ValueError("不支持的诊断事件。")
+        if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_:-]{1,64}", reason):
+            raise ValueError("无效的诊断原因。")
+        host = payload.get("host", "")
+        if not isinstance(host, str) or host not in {"", "openclaw", "nanobot", "pi"}:
+            raise ValueError("无效的宿主标识。")
+        duration_ms = payload.get("durationMs")
+        if duration_ms is not None and (
+            type(duration_ms) is not int or not 0 <= duration_ms <= 600000
+        ):
+            raise ValueError("无效的耗时数值。")
+        request_id = payload.get("requestId")
+        if request_id is not None and (
+            not isinstance(request_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_:-]{8,128}", request_id)
+        ):
+            raise ValueError("无效的请求标识。")
+        entry: dict[str, Any] = {
+            "observedAt": datetime.now(timezone.utc).isoformat(),
+            "event": event_name,
+            "reason": reason,
+            "host": host or None,
+        }
+        if duration_ms is not None:
+            entry["durationMs"] = duration_ms
+        if request_id is not None:
+            entry["requestId"] = request_id
+        with self._client_diag_lock:
+            self._client_diag_total += 1
+            key = (event_name, reason)
+            self._client_diag_counts[key] = self._client_diag_counts.get(key, 0) + 1
+            self._client_diag_recent.append(entry)
+            if len(self._client_diag_recent) > 256:
+                del self._client_diag_recent[:-256]
+        if event_name in {"present_ack_timeout", "stream_incomplete", "receipt_disposed"}:
+            try:
+                self.service.runtime_governance.record_signal(
+                    signal_type=f"client.{event_name}",
+                    source="workspace.client_diagnostics",
+                    status="warning",
+                    user_subject=account.get("user_subject"),
+                    host_type=host or None,
+                    value={"reason": reason, **({"durationMs": duration_ms} if duration_ms is not None else {})},
+                )
+            except Exception:
+                pass
+        return {"recorded": True}
 
     @property
     def hosts(self):
@@ -1968,6 +2054,43 @@ class WorkspaceApplication:
                             status="succeeded",
                         )
                     continue
+                if shared and item_type == "progress":
+                    if accepted and dispatch["instance_id"] == LEGACY_INSTANCE_ID:
+                        from agentbridge.core.conversation_turns import gateway_result
+                        final = gateway_result(self.store, dispatch, run_id, service=self.service, ended=False)
+                        if final:
+                            self._finish_accepted_dispatch(dispatch, account, final)
+                            terminal = True
+                            return
+                    phase_labels = {
+                        "queued": "已受理，等待宿主处理",
+                        "waiting_host": "正在等待宿主就绪",
+                        "dispatching": "正在交给宿主处理",
+                        "reconciling_acceptance": "正在确认受理状态",
+                        "thinking": "正在核验与思考",
+                        "tool": "正在执行受控读取",
+                        "reading": "正在读取授权材料",
+                        "generating": "正在生成回复",
+                    }
+                    raw_phase = item.get("phase") if isinstance(item.get("phase"), str) else ""
+                    raw_kind = item.get("kind") if isinstance(item.get("kind"), str) else ""
+                    safe_kind = raw_kind if raw_kind in {"tool", "phase", "status", "thinking"} else "status"
+                    safe_phase = raw_phase if raw_phase in phase_labels else ("tool" if safe_kind == "tool" else "thinking")
+                    if safe_kind == "tool":
+                        self.performance.record(dispatch, "workspace.host.first_tool")
+                    self.store.append_host_dispatch_stream_event(
+                        dispatch["dispatch_id"],
+                        claim_token=dispatch["claim_token"],
+                        event_name="host_progress",
+                        payload={
+                            "type": "progress",
+                            "kind": safe_kind,
+                            "phase": safe_phase,
+                            "label": phase_labels[safe_phase],
+                        },
+                        had_tool_activity=(safe_kind == "tool"),
+                    )
+                    continue
                 if shared and accepted and dispatch["instance_id"] == LEGACY_INSTANCE_ID:
                     from agentbridge.core.conversation_turns import gateway_result
                     final = gateway_result(self.store, dispatch, run_id, service=self.service, ended=item_type == "chat")
@@ -2476,6 +2599,7 @@ class WorkspaceApplication:
                     "instanceId": dispatch["instance_id"]}
 
         while True:
+            wake_version = current_version(self.store.db_path, user_subject=user_subject, topic="dispatch")
             events = self.store.list_host_dispatch_events(
                 dispatch_id,
                 after_sequence=sequence,
@@ -2501,7 +2625,13 @@ class WorkspaceApplication:
                         sequence = event["sequence"]
                         yield public_event(event)
                 return
-            time.sleep(0.1)
+            wait_for_change(
+                self.store.db_path,
+                user_subject=user_subject,
+                topic="dispatch",
+                after_version=wake_version,
+                timeout=1.0,
+            )
 
     def _record_gateway_recovery(
         self,

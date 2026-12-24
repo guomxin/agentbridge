@@ -3,8 +3,24 @@ const STAGES = new Set(["send", "accepted", "first_tool", "first_text", "host_te
   "selection_sent", "selection_queued", "batch_selection_sent", "batch_selection_queued", "quick_query_sent", "quick_query_queued",
   "recovery_probe_sent", "recovery_probe_received", "recovery_prepare_sent", "recovery_prepare_received", "form_opened",
   "phase_received", "phase_rendered", "form_ready", "decision_recorded", "result_rendered",
-  "quick_query_failed", "selection_failed", "recovery_probe_failed", "recovery_prepare_failed"]);
+  "quick_query_failed", "selection_failed", "recovery_probe_failed", "recovery_prepare_failed",
+  "send_blocked", "present_ack_timeout", "stream_incomplete", "head_sync_lag", "receipt_disposed"]);
 const samples = [];
+let diagnosticReporter = null;
+export function configureClientDiagnostics(reporter) {
+  diagnosticReporter = typeof reporter === "function" ? reporter : null;
+}
+export function reportClientDiagnostic({event, reason, durationMs, requestId, host} = {}) {
+  if (!diagnosticReporter || typeof event !== "string" || typeof reason !== "string") return;
+  const payload = {event, reason};
+  if (Number.isInteger(durationMs) && durationMs >= 0 && durationMs <= 600000) payload.durationMs = durationMs;
+  if (typeof requestId === "string" && /^[A-Za-z0-9_:-]{8,128}$/.test(requestId)) payload.requestId = requestId;
+  if (typeof host === "string" && ["", "openclaw", "nanobot", "pi"].includes(host)) payload.host = host;
+  try {
+    const result = diagnosticReporter(payload);
+    result?.catch?.(() => {});
+  } catch {}
+}
 const PAIRS = {quick_query_sent:"quick_query_queued", selection_sent:"selection_queued",
   recovery_probe_sent:"recovery_probe_received", recovery_prepare_sent:"recovery_prepare_received"};
 export function workspaceTimingSnapshot() {

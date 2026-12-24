@@ -5,6 +5,7 @@ Raw instructions and database rows exist only in the response to the claiming ad
 """
 
 from dataclasses import dataclass, replace
+import logging
 
 from . import conversation_quality as quality, conversation_intent as intents
 from . import conversation_document_evidence as evidence, conversation_document_output
@@ -23,6 +24,8 @@ from . import conversation_skills as skills
 from . import conversation_media as media
 from . import conversation_media_consent as consent
 
+
+_LOG = logging.getLogger(__name__)
 
 GUARD = (
     "你是工作台的共享会话助手。以下为中央核准的本轮业务助手及只读材料。"
@@ -600,10 +603,34 @@ def resolve_claim(store, service, host, token, claim):
                     if notice:
                         selection = notice
                 return _prepare(db, service, claim, selection)
-    except Exception:
+    except Exception as exc:
         # No SDK or database exception (which can contain private material)
         # is exposed to the model or saved in a conversation.
-        pass
+        _LOG.warning(
+            "Shared turn resolution stopped on %s (turn=%s host=%s channel=%s)",
+            type(exc).__name__,
+            claim.row.get("id"),
+            claim.row.get("host"),
+            claim.row.get("channel"),
+        )
+        governance = getattr(service, "runtime_governance", None) if service is not None else None
+        if governance is not None:
+            try:
+                governance.record_signal(
+                    signal_type="unified_turn_resolve_exception",
+                    source="conversation_decisions.resolve_claim",
+                    status="warning",
+                    user_subject=claim.row.get("subject"),
+                    host_type=claim.row.get("host"),
+                    value={
+                        "exceptionType": type(exc).__name__,
+                        "host": claim.row.get("host"),
+                        "channel": claim.row.get("channel"),
+                        "turnId": claim.row.get("id"),
+                    },
+                )
+            except Exception:
+                pass
     with store_transaction(store) as db:
         conv.stop_turns(db, "id=? AND run=? AND state='running' AND snapshot IS NULL",
             (claim.row["id"], claim.run),

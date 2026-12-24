@@ -749,8 +749,10 @@ class CentralRuntimeGovernanceWorker:
             Reports(IndependentDatabase(self.service.home)).cleanup()
         task_plans = self.service.recover_task_plans(limit=100)
         task_diagnostics = self.service.tasks.runtime_diagnostics()
+        workspace_diag_fn = getattr(self.service, "workspace_observability", None)
         evaluation = self.service.runtime_governance.evaluate_incidents(
             task_diagnostics=task_diagnostics,
+            workspace_diagnostics=workspace_diag_fn() if callable(workspace_diag_fn) else None,
         )
         slo = self.service.runtime_governance.refresh_slo_rollups(hours=24)
         observations = self.service.runtime_governance.capture_observation_snapshots(
@@ -7452,6 +7454,7 @@ def serve_central_mcp(
                          else {alias: client for alias, _, client in configured_adapters()}),
             gateway=workspace_gateway,
         )
+        service.workspace_observability = workspace_application.observability_diagnostics
         workspace_server = create_workspace_http_server(
             config=workspace_config,
             application=workspace_application,

@@ -83,7 +83,9 @@ class WorkspaceServerConfig:
 class WorkspaceHTTPServer(ThreadedTLSHTTPServer):
     def __init__(self, *args, **kwargs):
         self._stream_counts: dict[str, int] = {}
+        self._head_stream_counts: dict[str, int] = {}
         self._stream_lock = threading.Lock()
+        self._client_diag_limiter = _RateLimiter(attempts=60, window_seconds=60)
         super().__init__(*args, **kwargs)
 
     def serve_forever(self, poll_interval=0.5):
@@ -112,6 +114,21 @@ class WorkspaceHTTPServer(ThreadedTLSHTTPServer):
                 self._stream_counts[subject] = count
             else:
                 del self._stream_counts[subject]
+
+    def acquire_head_stream(self, subject: str) -> bool:
+        with self._stream_lock:
+            if self._head_stream_counts.get(subject, 0) >= 8:
+                return False
+            self._head_stream_counts[subject] = self._head_stream_counts.get(subject, 0) + 1
+            return True
+
+    def release_head_stream(self, subject: str) -> None:
+        with self._stream_lock:
+            count = self._head_stream_counts[subject] - 1
+            if count:
+                self._head_stream_counts[subject] = count
+            else:
+                del self._head_stream_counts[subject]
 
 
 def _bounded_user_stream(method):
@@ -552,6 +569,14 @@ def create_workspace_http_server(
                 if route.path == "/api/credential-health":
                     self._json(200, application.credential_health(account))
                     return
+                if route.path == "/api/conversations/stream":
+                    self._conversation_stream(
+                        account,
+                        known_revision=_query_value(query, "knownRevision"),
+                        known_activity=_query_value(query, "knownActivity"),
+                        web_page=_query_value(query, "webPage"),
+                    )
+                    return
                 if route.path == "/api/conversations":
                     from agentbridge.core.conversations import workspace
                     self._json(200, workspace(application.store, account, service=application.service))
@@ -660,6 +685,12 @@ def create_workspace_http_server(
                         else MAX_BODY_BYTES
                     )
                 )
+                if route.path == "/api/client-diagnostics":
+                    if not self.server._client_diag_limiter.allowed(account["user_subject"]):
+                        self._json(429, {"error": {"code": "RATE_LIMITED"}})
+                        return
+                    self._json(200, application.record_client_diagnostic(account, body))
+                    return
                 if route.path == "/api/conversations":
                     from agentbridge.core.conversations import workspace
                     self._json(200, workspace(application.store, account, body, service=application.service))
@@ -1049,6 +1080,113 @@ def create_workspace_http_server(
                 # Headers have already been sent: never append a second HTTP
                 # response or expose internal messages to a live event stream.
                 return
+
+        def _conversation_stream(
+            self,
+            account: dict,
+            *,
+            known_revision: str | None = None,
+            known_activity: str | None = None,
+            web_page: str | None = None,
+        ) -> None:
+            subject = account["user_subject"]
+            if not self.server.acquire_head_stream(subject):
+                try:
+                    self._json(429, {"error": {"code": "HEAD_STREAM_LIMIT_REACHED"}})
+                except _CLIENT_DISCONNECT_ERRORS:
+                    pass
+                return
+            try:
+                session_token = self._cookie(SESSION_COOKIE)
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(b"retry: 1000\n\n")
+                self.wfile.flush()
+                from agentbridge.core import conversations as conv_mod, conversation_heads as heads_mod
+                namespace = application.store.db_path
+                deadline = time.monotonic() + WORKSPACE_STREAM_LIFETIME_SECONDS
+                next_recheck = 0.0
+                next_heartbeat = time.monotonic() + WORKSPACE_STREAM_HEARTBEAT_SECONDS
+                wake_version = current_version(namespace, user_subject=subject, topic="conversation")
+                last_state: tuple | None = None
+                if known_revision and known_revision.isdigit():
+                    last_state = (int(known_revision), None, None, None, known_activity or None)
+                first_emit = True
+                while time.monotonic() < deadline:
+                    if peer_disconnected(self.connection):
+                        return
+                    now = time.monotonic()
+                    latest_wake = current_version(namespace, user_subject=subject, topic="conversation")
+                    if now >= next_recheck or latest_wake != wake_version:
+                        wake_version = latest_wake
+                        if not self._stream_session_matches(account, session_token):
+                            return
+                        if web_page and re.fullmatch(r"[0-9a-f-]{36}", web_page):
+                            head = conv_mod.workspace(
+                                application.store,
+                                account,
+                                {"desktop": 1, "action": "selection", "webPage": web_page},
+                                service=application.service,
+                            )
+                        else:
+                            with application.store._connect() as db:
+                                db.execute("BEGIN")
+                                head = heads_mod.selection(db, subject, conv_mod.endpoints(db, subject))
+                        state_key = (
+                            head.get("revision"),
+                            head.get("activeId"),
+                            head.get("epoch"),
+                            head.get("access"),
+                            head.get("activity"),
+                        )
+                        if first_emit or state_key != last_state:
+                            # Emit full state on first tick unless client already matches exactly.
+                            if not first_emit or (
+                                last_state is None
+                                or head.get("revision") != last_state[0]
+                                or head.get("activity") != last_state[4]
+                            ):
+                                payload = json.dumps(head, ensure_ascii=False, separators=(",", ":"))
+                                self.wfile.write(f"event: head\ndata: {payload}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+                            last_state = state_key
+                            first_emit = False
+                        next_recheck = time.monotonic() + 15.0
+                    now = time.monotonic()
+                    if now >= next_heartbeat:
+                        if not self._stream_session_matches(account, session_token):
+                            return
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        next_heartbeat = time.monotonic() + WORKSPACE_STREAM_HEARTBEAT_SECONDS
+                    wait = min(
+                        WORKSPACE_STREAM_PEER_CHECK_SECONDS,
+                        next_recheck - now,
+                        next_heartbeat - now,
+                        deadline - now,
+                    )
+                    wait_for_change(
+                        namespace,
+                        user_subject=subject,
+                        topic="conversation",
+                        after_version=wake_version,
+                        timeout=max(0.0, wait),
+                    )
+                if self._stream_session_matches(account, session_token) and not peer_disconnected(self.connection):
+                    self.wfile.write(b"event: reconnect\ndata: {\"planned\":true}\n\n")
+                    self.wfile.flush()
+            except _CLIENT_DISCONNECT_ERRORS:
+                return
+            except (KeyError, PermissionError, ValueError, RuntimeError, sqlite3.Error):
+                return
+            finally:
+                self.server.release_head_stream(subject)
 
         @_bounded_user_stream
         def _chat_send_stream(self, account: dict, body: dict) -> None:

@@ -17,7 +17,7 @@ from agentbridge.core.mcp_identities import McpIdentityTokenStore
 from agentbridge.core.oa_pending_diagnostics import pending_coverage_report
 from agentbridge.core.user_grants import PERMISSIONS
 from agentbridge.core.runtime_diagnostics import HOST_CONTROL_DIAGNOSTICS
-from agentbridge.core.workspace_sync_diagnostics import message_latency
+from agentbridge.core.workspace_sync_diagnostics import message_latency, unified_conversation_summary
 from agentbridge.core.sessions import SessionPrincipalMismatch
 from agentbridge.workspace.gateway import OpenClawGatewayClient
 from agentbridge.workspace.host_provision import WorkspaceHostProvision
@@ -40,6 +40,7 @@ class AdminControlPlane:
         identity_store: McpIdentityTokenStore,
         workspace_gateway: OpenClawGatewayClient | None = None,
         started_at: str | None = None,
+        workspace_diagnostics_provider=None,
     ) -> None:
         self.service = service
         self.identity_store = identity_store
@@ -49,6 +50,7 @@ class AdminControlPlane:
         self.audit = AdminAuditStore(self.db_path)
         self.policies = service.governance_policies
         self.workspace_gateway = workspace_gateway
+        self.workspace_diagnostics_provider = workspace_diagnostics_provider
         self.workspace_hosts = WorkspaceHostProvision(service, self.audit, workspace_gateway)
         self.started_at = started_at or _utc_now()
         self.release_id = os.environ.get("AGENTBRIDGE_RELEASE_ID") or "development"
@@ -167,6 +169,8 @@ class AdminControlPlane:
                 "isolation_violations": task_summary.get("isolation_violation_count", 0),
                 "open_incidents": runtime["governance"]["open_incidents"],
                 "critical_incidents": runtime["governance"]["critical_incidents"],
+                "lock_drops": ((self._workspace_diagnostics() or {}).get("lock_drops") or {}).get("dropped", {}).get("total", 0),
+                "client_diagnostic_events": ((self._workspace_diagnostics() or {}).get("client_diagnostics") or {}).get("total", 0),
             },
             "operation_statuses_24h": dict(status_counts),
             "systems": systems,
@@ -218,17 +222,36 @@ class AdminControlPlane:
     def readiness(self) -> dict:
         return self.service.runtime_governance.readiness()
 
+    def _workspace_diagnostics(self) -> dict | None:
+        provider = self.workspace_diagnostics_provider or getattr(
+            self.service, "workspace_observability", None
+        )
+        if not callable(provider):
+            return None
+        try:
+            value = provider()
+            return value if isinstance(value, dict) else None
+        except Exception:
+            return None
+
     def runtime_governance(self, *, evaluate: bool = False) -> dict:
+        ws_diag = self._workspace_diagnostics()
         evaluation = None
         if evaluate:
             evaluation = self.service.runtime_governance.evaluate_incidents(
                 task_diagnostics=self.service.tasks.runtime_diagnostics(),
+                workspace_diagnostics=ws_diag,
             )
         slo = self.service.runtime_governance.refresh_slo_rollups(hours=24)
         with self.service.tasks._connect() as db:
             db.execute("BEGIN")
             pending_coverage = pending_coverage_report(db, self.service.registry)
             latency = message_latency(db)
+            unified = unified_conversation_summary(
+                db,
+                lock_drops=(ws_diag or {}).get("lock_drops"),
+                client_diagnostics=(ws_diag or {}).get("client_diagnostics"),
+            )
         return {
             "generated_at": _utc_now(),
             "summary": self.service.runtime_governance.summary(),
@@ -236,6 +259,7 @@ class AdminControlPlane:
             "slo": slo,
             "oa_pending_coverage": pending_coverage,
             "message_latency": latency,
+            "unified_conversations": unified,
             "observations": self.service.runtime_governance.list_observations(limit=20),
             "recent_signals": self.service.runtime_governance.list_signals(limit=30),
             "recent_recoveries": self.service.runtime_governance.list_recovery_actions(limit=30),
@@ -349,6 +373,7 @@ class AdminControlPlane:
             else:
                 after = self.service.runtime_governance.evaluate_incidents(
                     task_diagnostics=self.service.tasks.runtime_diagnostics(),
+                    workspace_diagnostics=self._workspace_diagnostics(),
                 )
         except Exception as exc:
             finished = self.service.runtime_governance.finish_recovery_action(

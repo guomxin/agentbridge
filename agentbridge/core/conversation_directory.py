@@ -7,6 +7,7 @@ import unicodedata
 from datetime import datetime, timezone
 
 from . import conversations as conv, conversation_heads as heads
+from .commit_notifications import mark_transaction_change
 from .conversation_controls import enabled
 from .chat_mirror import public_mirror_text
 
@@ -321,6 +322,7 @@ def handle(db, subject, routes, body, service):
             "UPDATE conversation_directory SET source=?,title_revision=title_revision+1 WHERE conversation=?",
             ("auto" if auto else "manual", row["id"]),
         )
+        mark_transaction_change(db, user_subject=subject, topics=("conversation",))
     elif action in ("pin", "archive"):
         items = body.get("items")
         if not isinstance(items, list) or not 1 <= len(items) <= 50 or type(body.get("value")) is not bool:
@@ -353,6 +355,7 @@ def handle(db, subject, routes, body, service):
                 f"UPDATE conversation_directory SET {field}=?,revision=revision+1 WHERE conversation=?",
                 (value, row["id"]),
             )
+        mark_transaction_change(db, user_subject=subject, topics=("conversation",))
     else:
         raise ValueError("未知的工作台会话操作。")
     return {"saved": True}

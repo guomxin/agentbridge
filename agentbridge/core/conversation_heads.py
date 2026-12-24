@@ -4,6 +4,7 @@ import json
 import time
 
 from . import conversations as conv
+from .commit_notifications import mark_transaction_change
 
 
 def initialize(db):
@@ -250,6 +251,7 @@ def move(db, prepared, target, reason, message=None):
             conv.changed()
     db.execute("INSERT INTO conversation_switches VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                (subject, origin, key, fingerprint, expected, previous, target, epoch, revision, reason, now))
+    mark_transaction_change(db, user_subject=subject, topics=("conversation",))
 
 
 def accept_message(db, subject, route, number, issued):

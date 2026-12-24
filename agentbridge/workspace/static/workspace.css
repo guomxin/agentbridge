@@ -1968,6 +1968,18 @@ code {
   min-height: 36px;
   height: auto;
 }
+#chat-form[inert],
+#chat-form[data-switching="1"] {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+#chat-form[inert] .send-button,
+#chat-form[data-switching="1"] .send-button,
+#chat-form .send-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  filter: grayscale(0.25);
+}
 .chat-new-content {flex:0 0 auto;align-self:center;margin:8px 0;white-space:normal;}
 
 .task-layout, .business-watch-layout, .table-wrap {

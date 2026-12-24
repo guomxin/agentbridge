@@ -64,6 +64,27 @@ function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
   return [skillName || choice.skill_id, choice.version, profileLabel(choice.profile), sourceName || choice.source_id].filter(Boolean).join(" · ");
 }
 
+export function syncComposerGuard(state, form, {saving = false} = {}) {
+  if (!form) return;
+  const locked = Boolean(saving || state.conversationBlocked || state.hostChanging);
+  form.inert = locked;
+  if (form.dataset) {
+    if (state.hostChanging || saving) form.dataset.switching = "1";
+    else delete form.dataset.switching;
+  }
+  const sendButton = form.querySelector?.(".send-button");
+  if (sendButton) {
+    const busy = locked || Boolean(state.hostBlocked || state.turnNeedsReview || form.elements?.message?.disabled);
+    sendButton.disabled = busy;
+    sendButton.setAttribute?.("aria-busy", state.hostChanging || saving ? "true" : "false");
+    sendButton.title = state.hostChanging ? "正在切换宿主，请稍候…" :
+      saving ? "正在保存会话设置…" :
+      state.conversationBlocked ? "会话状态尚未确认，请刷新后再发送。" :
+      state.hostBlocked ? "当前宿主不可用或未加入此会话。" :
+      state.turnNeedsReview ? "原文或事项已变化，请先重新选择。" : "";
+  }
+}
+
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
   scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, alignHost, confirm = message => globalThis.confirm(message)}) {
@@ -128,7 +149,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
     directory?.reset();
     memory.reset();
     if (state.refreshingWorkspace) turn.suspend();
-    else turn.reset();
+    else {
+      turn.reset();
+      closeHeadChannel();
+    }
     if (panel.open) panel.close();
     panel.inert = false;
     saving = false;
@@ -148,6 +172,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function sync() {
+    openHeadChannel();
     const active = selected();
     const web = currentWeb();
     const member = active?.endpointIds.includes(web?.id);
@@ -163,10 +188,14 @@ export function createConversations({document, $, state, api, getScope, reload, 
     // The selector is inside the composer: an unusable route must not
     // prevent choosing a valid one. Keep the draft editable in that case.
     const form = $("#chat-form");
-    form.inert = Boolean(saving || state.conversationBlocked || state.hostChanging);
     state.hostBlocked = Boolean((state.conversation?.capabilities?.unified && !active) || !state.hostChoices?.default_instance_id || state.hostChoices.default_unavailable ||
       (active && (!member || !active.available)));
-    $("#chat-form .send-button").disabled = Boolean(state.hostBlocked || state.turnNeedsReview || form.elements.message.disabled);
+    syncComposerGuard(state, form, {saving});
+    const sendButton = $("#chat-form .send-button");
+    if (sendButton && sendButton !== form?.querySelector?.(".send-button")) {
+      sendButton.disabled = Boolean(form.inert || state.hostBlocked || state.turnNeedsReview || form.elements?.message?.disabled);
+      sendButton.setAttribute?.("aria-busy", state.hostChanging || saving ? "true" : "false");
+    }
     if (state.conversationBlocked) return;
     if (state.conversation?.capabilities?.unified) {
       const access=state.conversation.access;
@@ -558,6 +587,76 @@ export function createConversations({document, $, state, api, getScope, reload, 
     turn.render();
   }
 
+  let headChannel = null;
+
+  function currentAccountId() {
+    return state.account?.accountId || state.account?.account_id || "";
+  }
+
+  function openHeadChannel() {
+    if (headChannel || typeof globalThis.BroadcastChannel !== "function") return headChannel;
+    try {
+      headChannel = new globalThis.BroadcastChannel("agentbridge-workspace-head");
+      headChannel.unref?.();
+      headChannel.onmessage = event => {
+        const msg = event?.data;
+        const accountId = currentAccountId();
+        if (!msg || !accountId || msg.accountId !== accountId) return;
+        void handleHeadEvent(msg);
+      };
+    } catch {
+      headChannel = null;
+    }
+    return headChannel;
+  }
+
+  function closeHeadChannel() {
+    if (!headChannel) return;
+    try { headChannel.close(); } catch {}
+    headChannel = null;
+  }
+
+  function broadcastHead(head) {
+    const accountId = currentAccountId();
+    const channel = openHeadChannel();
+    if (!channel || !accountId || !head) return;
+    try {
+      channel.postMessage({
+        accountId,
+        revision: head.revision,
+        activeId: head.activeId,
+        epoch: head.epoch,
+        access: head.access,
+        activity: head.activity,
+      });
+    } catch {}
+  }
+
+  async function handleHeadEvent(head) {
+    if (!head || saving || document.visibilityState === "hidden" || !state.webPage ||
+        state.hostChanging || directory?.isBusy() || state.composerSkillTrial || panel.open ||
+        $("#memory-panel")?.open || $("#conversation-history")?.open ||
+        !state.conversation?.capabilities?.unified || state.conversationBlocked) return;
+    const previous = state.conversation;
+    if (!Number.isSafeInteger(head.revision) || head.revision < previous.revision) return;
+    const sameSelection = head.revision === previous.revision && head.access === previous.access &&
+        head.activeId === (previous.create ? null : previous.activeId);
+    if (sameSelection && (state.activeStreams.size || head.activity === previous.activity)) return;
+    if (state.activeStreams.size) {
+      // Wait for an in-flight blank-conversation creation stream to finish so
+      // its own head event does not tear down live progress and cancel controls.
+      if ([...state.activeStreams.values()].some(s => s.creating)) return;
+      // Disposing only this reader is safe once the server durably accepted
+      // the request. In particular, never forward an unacknowledged send.
+      if ([...state.activeStreams.values()].every(s => s.durable) && state.activeView === "chat") {
+        directory?.saveDraft(previous);
+        await reload(true);
+      }
+      return;
+    }
+    await refresh();
+  }
+
   // A change notification only invalidates our view. Never accept messages,
   // task state or a new target from the lightweight selection check.
   async function followSelection() {
@@ -569,21 +668,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     polling=true;
     try {
       const head=await api(path,{scope,timeoutMs:5000,method:"POST",csrf:true,body:{desktop:1,action:"selection"}});
-      if (!scope.current() || saving || directory?.isBusy() || state.hostChanging || state.conversation!==previous ||
-          !Number.isSafeInteger(head.revision) || head.revision<previous.revision) return;
-      const sameSelection=head.revision===previous.revision && head.access===previous.access &&
-          head.activeId===(previous.create ? null : previous.activeId);
-      if (sameSelection && (state.activeStreams.size || head.activity===previous.activity)) return;
-      if (state.activeStreams.size) {
-        // Disposing only this reader is safe once the server durably accepted
-        // the request. In particular, never forward an unacknowledged send.
-        if ([...state.activeStreams.values()].every(s=>s.durable) && state.activeView==="chat") {
-          directory?.saveDraft(previous);
-          await reload(true);
-        }
-        return;
-      }
-      await refresh();
+      if (!scope.current() || state.conversation !== previous) return;
+      broadcastHead(head);
+      await handleHeadEvent(head);
     } catch {
       // Periodic full refresh, foregrounding and the atomic send precondition
       // are independent of this optional early update.
@@ -777,6 +864,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     directory?.bind();
     turn.bind();
     memory.bind();
+    openHeadChannel();
     open.addEventListener("click", async () => {
       if (state.activeStreams.size) return toast("请等待当前回复完成后再管理会话。", true);
       if (!await refresh()) return;
@@ -799,6 +887,6 @@ export function createConversations({document, $, state, api, getScope, reload, 
       return change({action:"create", title:title.value.trim(), endpointIds});
     });
   }
-  return {directory, bind, reset, sync, block, load, refresh, followSelection, render, turn, clearSendError, failSend, savePreference,
+  return {directory, bind, reset, sync, block, load, refresh, followSelection, handleHeadEvent, broadcastHead, render, turn, clearSendError, failSend, savePreference,
     continueTask:(taskId, button) => taskAction(taskId, button, "继续原任务")};
 }

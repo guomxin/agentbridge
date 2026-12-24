@@ -5,6 +5,7 @@ import json
 from . import conversation_mirrors as mirrors
 from . import conversations as conv
 from . import conversation_heads as heads
+from .commit_notifications import mark_transaction_change
 from . import conversation_task_views as views
 from . import telegram_notification_delivery as delivery
 from .conversation_controls import enabled
@@ -222,3 +223,4 @@ def _send(db, tid, event_id, kind, payload, created_at, origin, consumer):
         ownership=endpoint_instances(db, subject),
         created_at=created_at,
     )
+    mark_transaction_change(db, user_subject=subject, topics=("notifications",))
