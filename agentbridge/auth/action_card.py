@@ -414,7 +414,7 @@ def _document(
     button:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
     button:disabled {{ cursor: wait; opacity: .62; box-shadow: none; }}
     @media (max-width: 560px) {{
-      .shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .shell {{ justify-content: flex-start; padding: 20px 12px; }}
       .card {{ padding: 22px 18px; }}
       h1 {{ font-size: 20px; }}
       .detail-list div {{ grid-template-columns: 78px minmax(0, 1fr); }}

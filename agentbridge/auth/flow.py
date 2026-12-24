@@ -313,15 +313,23 @@ class TrustedFlowApplication:
         )
         body = rf"""
 <style nonce="{escape(nonce)}">
-  #flow-continue {{display:inline-flex;align-items:center;justify-content:center;min-height:44px;margin-top:16px;padding:10px 22px;border:1px solid var(--primary-btn-border);border-radius:10px;background:var(--primary-btn-bg);color:var(--button-ink);font-size:14px;font-weight:650;text-decoration:none;box-shadow:var(--primary-btn-shadow);transition:background .16s ease-out,box-shadow .16s ease-out,transform .14s ease-out}}
+  .flow-card {{width:min(100%,520px)}}
+  .flow-actions {{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:12px;margin-top:22px}}
+  .flow-actions:not(:has(> :not([hidden]))) {{display:none}}
+  .flow-actions #agentbridge-back {{margin-top:0;min-height:44px;padding:10px 20px;font-size:14px}}
+  #flow-continue {{display:inline-flex;align-items:center;justify-content:center;min-height:44px;margin-top:0;padding:10px 22px;border:1px solid var(--primary-btn-border);border-radius:10px;background:var(--primary-btn-bg);color:var(--button-ink);font-size:14px;font-weight:650;text-decoration:none;box-shadow:var(--primary-btn-shadow);transition:background .16s ease-out,box-shadow .16s ease-out,transform .14s ease-out}}
   #flow-continue:hover {{background:var(--primary-btn-hover-bg);box-shadow:var(--primary-btn-hover-shadow)}}
   #flow-continue:active {{transform:scale(.985)}}
   #flow-continue:focus-visible {{outline:2px solid var(--focus-ring);outline-offset:2px}}
   #flow-continue[hidden] {{display:none}}
   .business-batch-list {{margin:16px auto 0;max-width:420px;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle-bg);text-align:left}}
   .business-batch-items {{margin:8px 0 0;padding-left:20px;line-height:1.75;font-size:13px}}
+  @media (max-width:480px) {{
+    .flow-actions {{flex-direction:column;align-items:stretch}}
+    .flow-actions a {{width:100%}}
+  }}
 </style>
-<main class="shell"><section class="card status-card processing" aria-labelledby="flow-title">
+<main class="shell"><section class="card status-card processing flow-card" aria-labelledby="flow-title">
   <div class="status-mark" aria-hidden="true"></div>
   <p class="eyebrow">AGENTBRIDGE · 连续办理</p>
   <h1 id="flow-title">正在读取办理状态</h1>
@@ -329,9 +337,11 @@ class TrustedFlowApplication:
   <p class="status-copy" id="flow-recovery"></p>
   <p class="status-copy" id="flow-batch" hidden></p>
   <section id="flow-batch-list" hidden></section>
-  <a id="flow-continue" hidden>核对下一项</a>
-  {back}
-  <noscript><p>请启用 JavaScript 后刷新此页查看办理状态；页面不会自行提交业务。</p></noscript>
+  <div class="flow-actions">
+    <a id="flow-continue" hidden>核对下一项</a>
+    {back}
+  </div>
+  <noscript><p class="status-copy">请启用 JavaScript 后刷新此页查看办理状态；页面不会自行提交业务。</p></noscript>
 </section></main>
 <script nonce="{escape(nonce)}">
 {script}

@@ -55,8 +55,13 @@ class TrustedResultViewApplication:
         nonce = secrets.token_urlsafe(18)
         return AuthCardResponse(status, _security_headers(nonce), _document(
             title="待办入口不可用", nonce=nonce,
-            body='<main class="shell"><section class="card"><h1>待办入口不可用</h1>'
-                 f'<p>{escape(message)}</p><p>请回到原 Telegram 私聊继续。关闭页面不会取消任务。</p></section></main>',
+            body='<main class="shell"><section class="card status-card error" aria-labelledby="status-title">'
+                 '<div class="status-mark" aria-hidden="true"></div>'
+                 '<p class="eyebrow">TELEGRAM · 原查询结果</p>'
+                 '<h1 id="status-title">待办入口不可用</h1>'
+                 f'<p class="status-copy">{escape(message)}</p>'
+                 '<p class="status-copy">请回到原 Telegram 私聊继续。关闭页面不会取消任务。</p>'
+                 '</section></main>',
         ).encode())
 
     def get_card(self, token, *, secure_cookie=False):
@@ -88,31 +93,44 @@ class TrustedResultViewApplication:
 <div class="actions"><button id="result-prepare" type="button" disabled>请选择待办</button>
 <button id="result-recover" type="button" hidden>恢复同一准备请求</button></div>
 <div id="result-resume"></div>
-<p class="muted">关闭或返回仅离开页面，不会取消任务。若需取消，请回到原聊天要求取消对应任务。</p>
+<p class="muted result-footnote">关闭或返回仅离开页面，不会取消任务。若需取消，请回到原聊天要求取消对应任务。</p>
 </section></main>'''
             body += f'<script nonce="{nonce}" type="application/json" id="result-data">{data}</script>'
             script = _BATCH_SCRIPT.read_text() + _SCRIPT.read_text().replace("import {renderBatchChecklist} from './batch_view.mjs';", "")
             body += f'<script nonce="{nonce}" type="module">{script}</script>'
             body += f'''<style nonce="{nonce}">
               .result-lead {{ margin:0 0 14px; color:var(--muted); font-size:14px; line-height:1.65; }}
-              #result-status {{ margin:0 0 12px; color:var(--teal-dark); font-size:13px; font-weight:600; line-height:1.6; }}
-              .result-choice {{ display:flex; align-items:center; gap:12px; min-height:48px; padding:10px 12px; margin:6px 0; border:1px solid var(--line); border-radius:10px; background:var(--field-bg); cursor:pointer; transition:background-color .16s ease-out,border-color .16s ease-out; }}
+              #result-status {{ margin:0 0 12px; padding:9px 12px; border:1px solid var(--line); border-radius:10px; background:var(--subtle-bg); color:var(--teal-dark); font-size:13px; font-weight:600; line-height:1.55; }}
+              #result-status:empty {{ display:none; }}
+              #result-validity {{ margin:0 0 12px; font-size:12.5px; line-height:1.6; }}
+              #result-validity:empty {{ display:none; }}
+              #result-refresh,#result-query-recover,.result-select-current,#result-recover,#result-resume button,.result-recovery button {{ background:var(--secondary-bg); color:var(--secondary-ink); border:1px solid var(--line-strong); box-shadow:none; }}
+              #result-refresh:hover:not(:disabled),#result-query-recover:hover:not(:disabled),.result-select-current:hover:not(:disabled),#result-recover:hover:not(:disabled),#result-resume button:hover:not(:disabled),.result-recovery button:hover:not(:disabled) {{ background:var(--selected-bg); border-color:var(--selected-border); color:var(--selected-ink); box-shadow:none; }}
+              #result-refresh:disabled,#result-query-recover:disabled,.result-select-current:disabled,#result-recover:disabled,#result-resume button:disabled,.result-recovery button:disabled {{ background:var(--disabled-bg); color:var(--disabled-ink); border-color:var(--line); box-shadow:none; }}
+              .result-choice {{ display:flex; align-items:center; gap:12px; min-height:48px; padding:11px 14px; margin:10px 0 0; border:1px solid var(--line); border-radius:10px; background:var(--field-bg); cursor:pointer; transition:background-color .16s ease-out,border-color .16s ease-out; }}
               .result-choice:hover {{ border-color:var(--selected-border); }}
-              .result-choice input[type=checkbox] {{ width:22px; height:22px; min-height:22px; flex:0 0 22px; margin:0; accent-color:var(--teal); }}
-              .result-choice span {{ overflow-wrap:anywhere; font-size:15px; line-height:1.5; }}
+              .result-choice input[type=checkbox] {{ width:20px; height:20px; min-height:20px; flex:0 0 20px; margin:0; accent-color:var(--teal); }}
+              .result-choice span {{ overflow-wrap:anywhere; font-size:14.5px; font-weight:600; line-height:1.5; }}
               #result-groups section {{ border-top:1px solid var(--line); margin-top:18px; padding-top:14px; }}
-              #result-groups h2 {{ margin:0 0 10px; font-size:16px; color:var(--ink-strong); }}
-              #result-groups p {{ font-size:14px; overflow-wrap:anywhere; }}
-              #result-resume {{ display:grid; gap:12px; margin-top:16px; }}
-              .result-filters {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--subtle-bg); }}
+              #result-groups h2 {{ margin:0 0 6px; font-size:16px; color:var(--ink-strong); }}
+              #result-groups section > p {{ margin:4px 0 8px; font-size:12.5px; color:var(--muted); line-height:1.55; overflow-wrap:anywhere; }}
+              #result-groups .result-choice + p {{ margin:4px 0 4px 36px; font-size:12.5px; color:var(--muted); line-height:1.5; }}
+              #result-count {{ margin:16px 0 0; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--subtle-bg); color:var(--muted); font-size:13px; line-height:1.6; }}
+              #result-count:empty {{ display:none; }}
+              #result-resume {{ display:grid; gap:10px; margin-top:14px; }}
+              #result-resume:empty {{ display:none; }}
+              #result-resume button {{ text-align:left; white-space:normal; line-height:1.5; padding:11px 14px; font-size:13.5px; }}
+              .result-filters {{ display:grid; grid-template-columns:minmax(0,1fr) minmax(0,176px) auto; align-items:end; gap:12px; margin:14px 0 16px; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--subtle-bg); }}
               .result-filters label {{ display:grid; gap:6px; font-size:13px; font-weight:650; min-width:0; margin:0; }}
               .result-filters input,.result-filters select {{ width:100%; min-width:0; }}
-              .result-filters .result-selected-filter {{ display:flex; align-items:center; gap:8px; font-weight:600; }}
-              .result-selected-filter input[type=checkbox] {{ width:20px; height:20px; min-height:20px; margin:0; accent-color:var(--teal); }}
-              .result-query-actions {{ display:flex; flex-wrap:wrap; gap:10px; margin-bottom:12px; }}
-              .result-query-actions button {{ width:auto; flex:1 1 180px; }}
-              .actions {{ display:grid; gap:10px; margin-top:16px; }}
-              .result-select-current {{ font-size:13px; width:auto; min-height:38px; padding:7px 14px; margin-bottom:10px; }}
+              .result-filters .result-selected-filter {{ display:inline-flex; align-items:center; gap:8px; min-height:44px; padding:0 12px; border:1px solid var(--field-border); border-radius:10px; background:var(--field-bg); font-weight:600; white-space:nowrap; cursor:pointer; transition:border-color .16s ease-out,background-color .16s ease-out,color .16s ease-out; }}
+              .result-filters .result-selected-filter:hover {{ border-color:var(--selected-border); }}
+              .result-filters .result-selected-filter:has(input:checked) {{ background:var(--selected-bg); border-color:var(--selected-border); color:var(--selected-ink); }}
+              .result-selected-filter input[type=checkbox] {{ width:18px; height:18px; min-height:18px; margin:0; accent-color:var(--teal); }}
+              .result-query-actions {{ display:flex; flex-wrap:wrap; gap:10px; margin-bottom:10px; }}
+              .result-query-actions button {{ width:auto; flex:0 1 auto; min-height:40px; padding:8px 16px; font-size:13px; }}
+              .actions {{ display:grid; gap:10px; margin-top:14px; }}
+              .result-select-current {{ font-size:13px; width:auto; min-height:36px; padding:6px 13px; margin:6px 0 8px; }}
               .result-choice[hidden],#result-groups p[hidden] {{ display:none; }}
               .result-choice:has(input:checked) {{ background:var(--selected-bg); border-color:var(--selected-border); color:var(--selected-ink); }}
               .result-choice:has(input:disabled) {{ color:var(--muted); background:var(--disabled-bg); cursor:default; }}
@@ -123,7 +141,9 @@ class TrustedResultViewApplication:
               .result-recovery [hidden] {{ display:none!important; }}
               .result-risk {{ display:flex; align-items:flex-start; gap:10px; margin-top:16px; padding:13px 14px; border:1px solid var(--warning-border); border-left:4px solid var(--amber); border-radius:10px; background:var(--warning-bg); color:var(--warning-ink); line-height:1.65; }}
               .result-risk input {{ width:20px; height:20px; min-height:20px; flex:0 0 20px; margin-top:2px; accent-color:var(--teal); }}
-              @media(max-width:480px) {{ .result-filters {{ grid-template-columns:1fr; }} }}
+              .result-footnote {{ margin:16px 0 0; font-size:12px; line-height:1.6; text-align:center; }}
+              @media(max-width:620px) {{ .result-filters {{ grid-template-columns:1fr; }} .result-filters .result-selected-filter {{ justify-content:flex-start; }} #result-groups .result-choice + p {{ margin-left:14px; }} }}
+              @media(max-width:480px) {{ .result-query-actions button {{ flex:1 1 100%; }} }}
             </style>'''
             return AuthCardResponse(200, headers, _document(title="选择待办并核对办理", body=body, nonce=nonce).encode())
         except Exception as error:

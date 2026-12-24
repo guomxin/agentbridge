@@ -40,7 +40,7 @@ html[data-agent-host="telegram"] body {
 html[data-agent-host="telegram"] .shell,
 html[data-agent-host="telegram"] .auth-shell {
   min-height: calc(var(--agent-viewport-height, 100dvh) - 64px);
-  align-items: flex-start;
+  justify-content: flex-start;
   padding: 12px 0 20px;
 }
 html[data-agent-host="telegram"] .card,

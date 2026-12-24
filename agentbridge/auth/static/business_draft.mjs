@@ -1430,7 +1430,7 @@ export function mountBusinessDraft(config, document, window) {
       const target = new URL(returnTo.href); if (!workspaceReturn) target.hash = window.location.hash;
       window.location.replace(target.href);
     });
-    form.append(back);
+    (node('draft-submit-actions') || form).append(back);
   }
   form.addEventListener("input", event => { if (fieldNames.includes(event.target.name)) edited(event.target.name); });
   form.addEventListener("submit", event => { event.preventDefault(); if (!contentIntent) void controller.approve(); });

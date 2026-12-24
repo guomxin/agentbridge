@@ -608,7 +608,7 @@ def _document(
     button.secondary:hover:not(:disabled) {{background:var(--selected-bg);border-color:var(--selected-border);color:var(--selected-ink);box-shadow:none}}
     a {{color:var(--teal-dark);text-underline-offset:3px}}
     .muted {{color:var(--muted)}}
-    @media (max-width:620px) {{ .shell {{ align-items:flex-start; padding:18px 10px; }}
+    @media (max-width:620px) {{ .shell {{ justify-content:flex-start; padding:18px 10px; }}
       .card {{ padding:22px 16px; }} h1 {{ font-size:20px; }}
       .form-grid,.review dl {{ grid-template-columns:1fr; }} .field.wide {{ grid-column:auto; }}
       input:not([type="radio"]):not([type="checkbox"]),select,textarea {{ font-size:16px; }}

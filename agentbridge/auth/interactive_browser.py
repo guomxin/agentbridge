@@ -160,7 +160,7 @@ def _render_interactive_card(
   <style nonce="{nonce}">
     {AUTH_THEME_TOKENS_CSS}
     {AUTH_BASE_CHROME_CSS}
-    .shell {{ align-items: flex-start; padding: 24px 16px; }}
+    .shell {{ justify-content: flex-start; padding: 24px 16px; }}
     .card {{ width: min(100%, 780px); padding: 24px 26px; }}
     .card-header {{ margin-bottom: 16px; }}
     .identity {{ margin: 6px 0 0; color: var(--muted); font-size: 13px; }}

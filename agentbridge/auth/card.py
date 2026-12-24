@@ -412,7 +412,7 @@ def _document(
       box-shadow: none;
     }}
     @media (max-width: 520px) {{
-      .auth-shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .auth-shell {{ justify-content: flex-start; padding: 20px 12px; }}
       .auth-card {{ padding: 22px 18px; }}
       h1 {{ font-size: 20px; }}
       .identity-strip div {{ grid-template-columns: 72px minmax(0, 1fr); }}

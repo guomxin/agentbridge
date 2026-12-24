@@ -436,7 +436,7 @@ def _document(*, title: str, nonce: str, body: str) -> str:
     button:active {{ transform: scale(.985); }}
     button:focus-visible {{ outline: 2px solid var(--focus-ring); outline-offset: 2px; }}
     @media (max-width: 560px) {{
-      .shell {{ align-items: flex-start; padding: 20px 12px; }}
+      .shell {{ justify-content: flex-start; padding: 20px 12px; }}
       .card {{ padding: 24px 18px; }}
       h1 {{ font-size: 20px; }}
     }}

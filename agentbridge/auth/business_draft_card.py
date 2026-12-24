@@ -132,7 +132,10 @@ class BusinessDraftApplication:
             message = json.loads(response.body)["error"]["message"]
             return AuthCardResponse(response.status, _security_headers(nonce), _document(
                 title="办理页面不可用", nonce=nonce,
-                body='<main class="shell"><section class="card status-card"><h1>办理页面不可用</h1>'
+                body='<main class="shell"><section class="card status-card error" aria-labelledby="status-title">'
+                     '<div class="status-mark" aria-hidden="true"></div>'
+                     '<p class="eyebrow">AGENTBRIDGE · 可信办理</p>'
+                     '<h1 id="status-title">办理页面不可用</h1>'
                      f'<p class="status-copy">{escape(message)}</p></section></main>',
             ).encode())
 
@@ -324,9 +327,10 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     </section>''' if kind == "work_log" else "")
     body = f"""
 <style nonce="{nonce}">
+  html {{scroll-padding-bottom:112px}}
   [hidden] {{display:none!important}} .draft-card {{width:760px}} .draft-lead {{color:var(--muted);font-size:14px;line-height:1.65;margin:0 0 10px}}
   .draft-card button:disabled,.draft-card input:disabled,.draft-card select:disabled,.draft-card textarea:disabled {{background:var(--disabled-bg);color:var(--disabled-ink);opacity:1;cursor:not-allowed}}
-  .draft-card .field:has(#project) {{grid-column:1/-1}} .draft-status {{margin:18px 0 10px;color:var(--teal-dark);font-size:13px;font-weight:600;line-height:1.6}}
+  .draft-card .field:has(#project) {{grid-column:1/-1}} .draft-status {{margin:16px 0 12px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--subtle-bg);color:var(--teal-dark);font-size:13px;font-weight:600;line-height:1.55}} .draft-status:empty {{display:none}}
   .draft-fields {{margin:22px 0}} .draft-fields h2 {{font-size:16px;color:var(--ink-strong);margin:0 0 14px}} .draft-fields .form-grid {{margin-top:0}}
   .draft-outcome,.draft-batch {{padding:13px 15px;background:var(--subtle-bg);color:var(--subtle-ink);border:1px solid var(--line);border-left:4px solid var(--teal);border-radius:10px;font-size:13px;line-height:1.65}}
   .draft-outcome {{margin:14px 0}} .draft-outcome strong {{margin-right:6px;color:var(--ink-strong)}} #review-effect-scope {{display:block}} .material-excerpt {{font-size:13px;color:var(--muted);line-height:1.7;white-space:pre-wrap}}
@@ -374,11 +378,12 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     .material-side-by-side #draft-material-previews {{position:sticky;top:var(--draft-nav-clearance,100px);max-height:calc(100vh - var(--draft-nav-clearance,100px) - 20px);overflow:auto;padding-right:4px;scroll-padding-top:10px}}}}
   .material-attachments p,.material-completeness {{font-size:12px;line-height:1.6;color:var(--muted)}}
   .review-expense .review-key-facts,.review-attendance .review-key-facts {{background:var(--subtle-bg);color:var(--subtle-ink);border:1px solid var(--line);padding:14px;border-radius:10px}}
-  .draft-nav {{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0;position:sticky;top:0;z-index:2;background:var(--surface);padding:10px 0;border-bottom:1px solid var(--line)}}
-  .draft-nav a {{padding:8px 13px;border-radius:8px;border:1px solid var(--line);background:var(--subtle-bg);color:var(--ink);font-size:13px;font-weight:600;text-decoration:none;transition:background-color .16s ease-out,border-color .16s ease-out,color .16s ease-out}}
+  .draft-nav {{display:flex;gap:8px;flex-wrap:wrap;margin:14px -30px 18px;padding:10px 30px;position:sticky;top:0;z-index:2;background:var(--surface);background:color-mix(in srgb,var(--surface) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}}
+  .draft-nav a {{display:inline-flex;align-items:center;min-height:36px;padding:6px 13px;border-radius:8px;border:1px solid var(--line);background:var(--subtle-bg);color:var(--ink);font-size:13px;font-weight:600;text-decoration:none;transition:background-color .16s ease-out,border-color .16s ease-out,color .16s ease-out}}
   .draft-nav a:hover {{background:var(--selected-bg);border-color:var(--selected-border);color:var(--selected-ink)}}
   #draft-form,#draft-evidence,#card-title {{scroll-margin-top:var(--draft-nav-clearance,100px)}}
   .draft-expiry,.field-count,#draft-submit-hint {{font-size:12px;color:var(--muted);line-height:1.6}}
+  .draft-expiry:empty {{display:none}}
   .draft-expiry.urgent {{color:var(--warning-ink);background:var(--warning-bg);border:1px solid var(--warning-border);border-radius:8px;padding:10px 12px}}
   .draft-content {{margin:16px 0;padding:15px;background:var(--subtle-bg);color:var(--ink);border:1px solid var(--line);border-radius:12px}}
   .draft-content p {{font-size:13px;line-height:1.7;overflow-wrap:anywhere}}
@@ -392,8 +397,12 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
   .material-pdf-text-body {{max-height:60vh;overflow:auto;line-height:1.75;user-select:text;font-size:14px}}
   .material-pdf-display {{background:#ffffff;color:#0f1b2d;border:1px solid var(--line-strong);border-radius:10px}}
   .draft-content-confirmation {{margin-top:14px;padding:14px;border:1px solid var(--selected-border);border-radius:10px;background:var(--selected-bg);color:var(--selected-ink)}}
-  .draft-submit-bar {{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding:12px 0 max(12px,env(safe-area-inset-bottom));z-index:3}}
-  #draft-submit-hint {{display:block;margin-bottom:8px}} .draft-submit-bar button {{margin:0}}
+  .draft-submit-bar {{position:sticky;bottom:0;margin:18px -30px 0;padding:14px 30px max(14px,env(safe-area-inset-bottom));background:var(--surface);background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-top:1px solid var(--line);border-bottom:1px solid var(--line);box-shadow:0 -10px 24px -18px rgb(15 23 42 / 24%);z-index:3}}
+  #draft-submit-hint {{display:block;margin-bottom:8px}} #draft-submit-hint:empty {{display:none}}
+  .draft-submit-actions {{display:flex;align-items:center;gap:10px}}
+  .draft-submit-actions #draft-submit {{flex:1 1 auto;width:auto;margin:0}}
+  .draft-submit-actions #agentbridge-back {{flex:0 0 auto;width:auto;min-width:132px;min-height:46px;margin:0;padding:10px 18px;font-size:14px;white-space:nowrap}}
+  .draft-card footer {{margin-top:14px}}
   .draft-field-summary {{padding:13px 14px;border:1px solid var(--warning-border);border-left:4px solid var(--amber);background:var(--warning-bg);color:var(--warning-ink);border-radius:10px;font-size:13px;line-height:1.8}}
   .draft-field-summary a {{color:var(--teal-dark)}} .material-reading-toggle {{width:auto!important;font-size:12px!important;margin:10px 0!important;padding:8px 12px!important}}
   .material-body.expanded {{max-height:none}} #draft-material-diff {{font-size:13px}} #draft-material-diff pre {{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}}
@@ -403,7 +412,8 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
   .material-preview-image-frame {{max-height:70vh;overflow:auto;border-radius:8px}} .material-preview-image {{display:block;max-width:100%;height:auto;transform-origin:top left}}
   .material-preview-pdf {{width:100%;min-height:520px;border:1px solid var(--line);border-radius:10px}} .material-preview-archive-item {{padding:12px 0;border-top:1px solid var(--line)}}
   .oa-query-history {{padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:var(--subtle-bg)}}
-  @media(max-width:620px) {{.draft-review dl {{grid-template-columns:85px 1fr}} .draft-difference,.material-primary-grid {{grid-template-columns:1fr}}}}
+  @media(max-width:620px) {{.draft-nav,.draft-submit-bar {{margin-inline:-16px;padding-inline:16px}} .draft-review dl {{grid-template-columns:85px 1fr}} .draft-difference,.material-primary-grid {{grid-template-columns:1fr}}}}
+  @media(max-width:520px) {{.draft-submit-actions {{flex-direction:column;align-items:stretch}} .draft-submit-actions #draft-submit,.draft-submit-actions #agentbridge-back {{width:100%}}}}
 </style>
 <main class="shell"><section class="card draft-card" aria-labelledby="card-title">
   <header class="card-header"><div class="brand-mark" aria-hidden="true"><span></span></div><div>
@@ -439,8 +449,8 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
     </section>
     {log_check}
     <p class="draft-outcome"><strong>执行后果</strong><span id="review-effect" data-fallback="{escape(default_effect, quote=True)}">{escape(effect)}</span>{scope_html}</p>
-    <div class="draft-submit-bar"><span id="draft-submit-hint"></span><button id="draft-submit" data-agentbridge-action-label="{escape(submit_label)}" type="submit" disabled>{escape(submit_label)}</button></div>
     <button id="draft-retry" type="button" class="secondary" hidden>重新检查</button>
+    <div class="draft-submit-bar"><span id="draft-submit-hint"></span><div id="draft-submit-actions" class="draft-submit-actions"><button id="draft-submit" data-agentbridge-action-label="{escape(submit_label)}" type="submit" disabled>{escape(submit_label)}</button></div></div>
   </form>
   <footer>草稿仅保存在可信办理服务中。页面到期后，请从原任务重新打开。</footer>
   <noscript><p class="notice">此办理页需要 JavaScript。请启用后刷新；页面不会自动提交。</p></noscript>

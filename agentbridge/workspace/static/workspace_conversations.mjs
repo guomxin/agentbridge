@@ -375,7 +375,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     share.className="secondary";
     share.textContent="同步选择";
     button.type="button";
-    button.className="secondary";
+    button.className="primary";
     const chosen=()=>checks.filter(c=>c.checked&&!c.disabled).map(c=>c.value);
     function update() {
       button.textContent="准备核对（"+chosen().length+" 项）";
@@ -402,7 +402,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
       try {await executeChatMessage(prefix+" 第 "+chosen().join("、")+" 项待办");}
       finally {update();}
     });
-    panel.append(share," ",button," 仅准备核对，不提交审批");
+    const actions=document.createElement("div");
+    actions.className="oa-choices-actions";
+    const hint=document.createElement("span");
+    hint.className="oa-choices-hint";
+    hint.textContent="仅准备核对，不提交审批";
+    actions.append(button,share,hint);
+    panel.append(actions);
   }
 
   function appendTaskActions(node, task, message) {
@@ -419,6 +425,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (task.card?.action === "open" && !message.cancelConfirmation) {
       const button = document.createElement("button");
       button.type = "button";
+      button.className = "primary";
       button.textContent = task.card.label;
       button.addEventListener("click", () => openCard(message, button));
       group.append(button);

@@ -155,13 +155,19 @@ AUTH_BASE_CHROME_CSS = """
     }
     .shell, .auth-shell {
       min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
+      flex-direction: column;
       align-items: center;
+      align-items: safe center;
       justify-content: center;
+      justify-content: safe center;
+      gap: 14px;
       padding: 32px 18px;
     }
     .card, .auth-card {
       position: relative;
+      flex: 0 0 auto;
       max-width: 100%;
       background: var(--card-bg);
       border: 1px solid var(--line);
@@ -240,6 +246,7 @@ AUTH_BASE_CHROME_CSS = """
       letter-spacing: -0.02em;
       overflow-wrap: anywhere;
     }
+    .card.status-card { width: min(100%, 520px); }
     .status-card { text-align: center; padding-block: 42px; }
     .status-card .eyebrow { justify-content: center; }
     .status-mark {
@@ -290,13 +297,14 @@ AUTH_BASE_CHROME_CSS = """
       line-height: 1.7;
       font-size: 14px;
     }
+    .status-copy:empty { display: none; }
     #agentbridge-back {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       min-height: 40px;
       margin-top: 18px;
-      padding: 8px 16px;
+      padding: 8px 18px;
       border-radius: 10px;
       border: 1px solid var(--line-strong);
       background: var(--secondary-bg);
@@ -306,6 +314,7 @@ AUTH_BASE_CHROME_CSS = """
       text-decoration: none;
       transition: background-color .16s ease-out, border-color .16s ease-out, color .16s ease-out;
     }
+    .shell > #agentbridge-back, .auth-shell > #agentbridge-back { margin-top: 0; }
     #agentbridge-back:hover {
       background: var(--selected-bg);
       border-color: var(--selected-border);
