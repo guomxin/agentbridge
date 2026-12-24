@@ -178,3 +178,23 @@ def test_development_runs_module_tests_and_reports_unmapped_changes(repo):
     assert partial['stages'] == ['python-development', 'public-content']
     write(repo, suite, 'def test_ledger():\n    assert False\n')
     assert changed(repo, '--changed', expected_code=2)['status'] == 'failed'
+
+
+def test_all_conversation_core_modules_and_native_mappings_resolve_cleanly():
+    sys.path.insert(0, str(ROOT / 'scripts/native'))
+    import validation
+
+    for source, mapped in validation.NATIVE_TESTS.items():
+        assert (ROOT / source).is_file(), f'missing mapped source: {source}'
+        assert mapped, f'empty test mapping for {source}'
+        for suite in mapped:
+            assert (ROOT / suite).is_file(), f'missing mapped test {suite} for {source}'
+
+    conversation_files = sorted(
+        str(p.relative_to(ROOT)) for p in (ROOT / 'agentbridge/core').glob('conversation*.py')
+    )
+    conversation_files.append('tests/support/conversation_acceptance_manifest.py')
+    stages, selected, unmapped = validation._development_checks(ROOT, conversation_files, 'output/tmp')
+    assert unmapped == []
+    assert selected and any(stage['id'] == 'python-development' for stage in stages)
+

@@ -45,6 +45,124 @@ NATIVE_TESTS = {
     'scripts/native/openclaw_plugin.py': ('tests/test_openclaw_plugin_release.py', 'tests/test_native_maintenance.py'),
     'scripts/ci_validation.py': ('tests/test_ci_validation.py',),
     'scripts/ci_validation_plan.py': ('tests/test_ci_validation_plan.py',),
+    'agentbridge/core/conversations.py': (
+        'tests/test_conversation_turns.py',
+        'tests/test_conversation_heads.py',
+        'tests/test_conversation_directory.py',
+        'tests/test_conversation_boundaries.py',
+        'tests/test_conversation_pages.py',
+    ),
+    'agentbridge/core/conversation_decisions.py': (
+        'tests/test_conversation_turns.py',
+        'tests/test_conversation_boundaries.py',
+        'tests/test_conversation_skill_context.py',
+        'tests/test_conversation_opinions.py',
+        'tests/test_conversation_memory.py',
+    ),
+    'agentbridge/core/conversation_document_evidence.py': (
+        'tests/test_conversation_documents.py',
+        'tests/test_conversation_document_output.py',
+        'tests/test_conversation_boundaries.py',
+    ),
+    'agentbridge/core/conversation_document_scope.py': (
+        'tests/test_conversation_documents.py',
+        'tests/test_conversation_boundaries.py',
+        'tests/test_conversation_document_output.py',
+    ),
+    'agentbridge/core/conversation_execution.py': (
+        'tests/test_conversation_cards.py',
+        'tests/test_conversation_controlled_actions.py',
+        'tests/test_conversation_lifecycle.py',
+    ),
+    'agentbridge/core/conversation_facts.py': (
+        'tests/test_conversation_fact_semantics.py',
+        'tests/test_conversation_fact_scope.py',
+        'tests/test_conversation_compaction.py',
+    ),
+    'agentbridge/core/conversation_inbox.py': (
+        'tests/test_conversation_heads.py',
+        'tests/test_conversation_terminal_delivery.py',
+        'tests/test_telegram_oa_reentry.py',
+    ),
+    'agentbridge/core/conversation_intent.py': (
+        'tests/test_conversation_intent_isolation.py',
+        'tests/test_conversation_boundaries.py',
+        'tests/test_conversation_documents.py',
+        'tests/test_conversation_quality.py',
+    ),
+    'agentbridge/core/conversation_log_evidence.py': (
+        'tests/test_conversation_log_contract.py',
+        'tests/test_conversation_log_followups.py',
+        'tests/test_conversation_log_source_history.py',
+    ),
+    'agentbridge/core/conversation_login.py': (
+        'tests/test_conversation_oa_flow.py',
+        'tests/test_conversation_tasks.py',
+    ),
+    'agentbridge/core/conversation_media_consent.py': (
+        'tests/test_conversation_media.py',
+        'tests/test_conversation_media_quality.py',
+    ),
+    'agentbridge/core/conversation_media_exact.py': (
+        'tests/test_conversation_media.py',
+        'tests/test_conversation_media_quality.py',
+    ),
+    'agentbridge/core/conversation_media_worker.py': (
+        'tests/test_conversation_media_quality.py',
+        'tests/test_conversation_media.py',
+    ),
+    'agentbridge/core/conversation_notifications.py': (
+        'tests/test_conversation_terminal_delivery.py',
+        'tests/test_conversation_heads.py',
+        'tests/test_conversation_mirrors.py',
+    ),
+    'agentbridge/core/conversation_opinion_facts.py': (
+        'tests/test_conversation_opinion_text.py',
+        'tests/test_conversation_opinions.py',
+    ),
+    'agentbridge/core/conversation_resume.py': (
+        'tests/test_conversation_lifecycle.py',
+        'tests/test_conversation_tasks.py',
+        'tests/test_conversation_cards.py',
+    ),
+    'agentbridge/core/conversation_skill_logs.py': (
+        'tests/test_conversation_log_contract.py',
+        'tests/test_conversation_log_followups.py',
+        'tests/test_conversation_log_source_history.py',
+        'tests/test_conversation_skills.py',
+    ),
+    'agentbridge/core/conversation_task_cancellation.py': (
+        'tests/test_conversation_lifecycle.py',
+        'tests/test_conversation_task_choices.py',
+        'tests/test_conversation_controlled_actions.py',
+    ),
+    'agentbridge/core/conversation_task_focus.py': (
+        'tests/test_conversation_presentation.py',
+        'tests/test_conversation_task_choices.py',
+        'tests/test_conversation_opinions.py',
+        'tests/test_telegram_oa_reentry.py',
+    ),
+    'agentbridge/core/conversation_task_import.py': (
+        'tests/test_conversation_business_views.py',
+        'tests/test_conversation_tasks.py',
+    ),
+    'agentbridge/core/conversation_task_scope.py': (
+        'tests/test_conversation_business_views.py',
+        'tests/test_conversation_oa_selection.py',
+    ),
+    'agentbridge/core/conversation_task_views.py': (
+        'tests/test_conversation_business_views.py',
+        'tests/test_conversation_terminal_delivery.py',
+        'tests/test_conversation_cards.py',
+    ),
+    'agentbridge/core/conversation_web_views.py': (
+        'tests/test_conversation_presentation.py',
+        'tests/test_conversation_boundaries.py',
+        'tests/test_conversation_pages.py',
+    ),
+    'tests/support/conversation_acceptance_manifest.py': (
+        'tests/test_conversation_acceptance_manifest.py',
+    ),
 }
 
 
