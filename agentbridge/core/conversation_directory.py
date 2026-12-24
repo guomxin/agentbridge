@@ -391,6 +391,19 @@ def template(db, subject, routes):
     if not saved or not enabled("directory"):
         return
     members = json.loads(saved["members"])
+    if heads.enabled(db, subject):
+        matched = {e: g for e, g in members.items() if conv._matches(routes.get(e), g)}
+        if not any(routes[e]["channel"] == "web" for e in matched):
+            web = {e: routes[e]["generation"] for e, r in routes.items() if r["channel"] == "web"}
+            if not web:
+                return
+            matched = {**web, **matched}
+        has_tg = any(routes[e]["channel"] == "telegram" for e in matched)
+        mode = saved["sync"] if has_tg else "off"
+        if mode != "off" and not enabled("shared-mirror"):
+            return
+        serialized = json.dumps(matched)
+        return dict(template=conv.digest(serialized, mode), mode=mode, endpointIds=list(matched))
     if not all(conv._matches(routes.get(e), g) for e, g in members.items()):
         return
     if saved["sync"] != "off" and not enabled("shared-mirror"):

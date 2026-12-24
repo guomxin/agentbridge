@@ -610,3 +610,73 @@ def test_current_rendered_scope_outranks_previous_private_delivery(lab, shared_o
     assert result.task == latest and latest != before.task and "匹配 2 项" in result.text, result.text
     assert not chats("办理所有补签单").task
     assert not lab.oa.writes
+
+
+def test_failed_oa_query_sets_boundary_and_closes_task(lab, shared_oa, chats, monkeypatch):
+    from agentbridge.core import conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        conversation_heads.activate(db, OWNER, conversations.endpoints(db, OWNER))
+    original = chats(QUERY)
+    assert original.task
+    real_invoke = lab.service.invoke
+
+    def timed_out(**kwargs):
+        if kwargs.get("capability_name") == "oa.workflow.pending.list":
+            return {"status": "failed", "error": {"code": "OA_TIMEOUT", "message": "timeout"}}
+        return real_invoke(**kwargs)
+
+    monkeypatch.setattr(lab.service, "invoke", timed_out)
+    failed = chats(QUERY)
+    assert not failed.task and "未取得完整待办清单" in failed.text
+    with lab.service.tasks._connect() as db:
+        failed_row = db.execute(
+            """SELECT p.task, p.code, p.operation, a.status,
+                      (SELECT count(*) FROM conversation_task_turns l WHERE l.turn=p.turn AND l.task_id=p.task) AS links
+               FROM conversation_pending p JOIN agent_tasks a ON a.task_id=p.task
+               WHERE p.subject=? AND p.profile='query' AND p.task!=?""",
+            (OWNER, original.task),
+        ).fetchone()
+        assert failed_row is not None
+        assert failed_row["code"] is None and failed_row["operation"] is None
+        assert failed_row["status"] == "failed" and failed_row["links"] == 0
+    monkeypatch.setattr(lab.service, "invoke", real_invoke)
+    blocked = chats("办理第 1 项待办")
+    assert not blocked.task and "查询" in blocked.text
+    assert not chats("办理第 1 项待办", reply=original.mid).task
+    assert not lab.oa.writes
+
+
+def test_unified_stale_list_on_other_bot_asks_before_using_new_conversation_list(lab, shared_oa, chats):
+    from agentbridge.core import conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        routes = conversations.endpoints(db, OWNER)
+        conversation_heads.activate(db, OWNER, routes)
+        eid_one = next(e for e, r in routes.items() if r.get("routeRef") == "one")
+        eid_two = next(e for e, r in routes.items() if r.get("routeRef") == "two")
+        db.execute("INSERT OR IGNORE INTO conversation_members VALUES(?,?,?)",
+                   (lab.cid, eid_two, routes[eid_two]["generation"]))
+    # Bot "one" receives an open list in conversation A.
+    first = chats(QUERY)
+    assert first.task
+    # Switch unified head to conversation B (includes web + both bots).
+    with lab.service.tasks._connect() as db:
+        routes = conversations.endpoints(db, OWNER)
+        conv_b = conversations.create(db, OWNER, "New Topic", routes, list(routes), activate_private=False)
+        head = conversation_heads.cursor(db, OWNER, "web")
+        prepared = conversation_heads.prepare(db, OWNER, "web", "switch-b", head["revision"], {"to": conv_b})
+        conversation_heads.move(db, prepared, conv_b, "select")
+    lab.cid = conv_b
+    # Conversation B gets a list on Web (not delivered on bot "one").
+    _, list_b = shared_oa(QUERY)
+    displayed(lab)
+    assert list_b and list_b != first.task
+    # Unquoted ordinal on bot "one" still showing Conv A's open list must clarify, not act on Conv B.
+    ambiguous = chats("办理第 1 项待办")
+    assert not ambiguous.task and "回复" in ambiguous.text and "本次未办理" in ambiguous.text, ambiguous.text
+    # Explicit "最近清单" bypasses ambiguity and uses Conv B's list.
+    explicit = chats("办理最近清单第 1 项待办")
+    assert explicit.task
+    assert lab.service.tasks.get_task(explicit.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"] == list_b
+    assert not lab.oa.writes

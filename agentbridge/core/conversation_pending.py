@@ -746,7 +746,28 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
                 and (result.get("error") or {}).get("code") == "LOGIN_REQUIRED"):
             from . import conversation_login
             return conversation_login.begin(service,host,claim,"oa",read=True,existing=task_id)
-        return direct("未取得完整待办清单，请检查登录状态后重新查询。", "decline", "pending_incomplete")
+        message = "未取得完整待办清单，请检查登录状态后重新查询。"
+        error_code = (result.get("error") or {}).get("code") or "OA_PENDING_QUERY_FAILED"
+        with store_transaction(service.tasks) as db:
+            row_task = db.execute(
+                "SELECT status FROM agent_tasks WHERE task_id=? AND user_subject=?",
+                (task_id, subject),
+            ).fetchone()
+            if row_task and row_task["status"] in ("active", "running", "waiting_user"):
+                service.tasks.fail_task(
+                    task_id=task_id,
+                    user_subject=subject,
+                    error_code=error_code,
+                    message=message,
+                    causation_ref=claim.row["id"],
+                    connection=db,
+                )
+            db.execute("""UPDATE conversation_pending SET code=NULL
+                WHERE task=? AND subject=? AND turn=? AND profile='query' AND operation IS NULL""",
+                (task_id, subject, claim.row["id"]))
+            db.execute("DELETE FROM conversation_task_turns WHERE turn=? AND task_id=?",
+                       (claim.row["id"], task_id))
+        return direct(message, "decline", "pending_incomplete")
     service.finish_host_task(
         user_subject=subject,
         task_id=task_id,

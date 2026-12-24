@@ -222,6 +222,49 @@ def _local_match(db, service, row, workflow):
     return False
 
 
+def _has_open_local(db, service, row, kind, family):
+    if kind == "list":
+        for source in db.execute(
+            """SELECT p.*,t.answer,d.reply_hash FROM conversation_pending p
+               JOIN conversation_turns t ON p.turn=t.id JOIN conversation_decisions d ON d.turn=t.id
+               WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+               AND p.operation IS NOT NULL AND t.state='answered'
+               AND t.ticket IN (SELECT json_extract(value,'$[0]') FROM conversation_turn_contexts c,
+                                json_each(c.sources) WHERE c.turn=?)""",
+            (row["subject"], row["conversation"], row["epoch"], row["id"]),
+        ):
+            try:
+                if not pending.permitted(service, db, row["subject"], source["task"]):
+                    continue
+                if _open_rows(db, service, source, family):
+                    return True
+            except (actions.ActionableResultError, ValueError, PermissionError):
+                continue
+        return False
+    if kind == "candidate":
+        return bool(db.execute(
+            """SELECT 1 FROM conversation_candidates x JOIN conversation_turns t ON x.turn=t.id
+               WHERE x.subject=? AND x.conversation=? AND x.epoch=? AND x.consumed IS NULL
+               AND t.state='answered'
+               AND t.ticket IN (SELECT json_extract(value,'$[0]') FROM conversation_turn_contexts c,
+                                json_each(c.sources) WHERE c.turn=?) LIMIT 1""",
+            (row["subject"], row["conversation"], row["epoch"], row["id"]),
+        ).fetchone())
+    return bool(db.execute(
+        """SELECT 1 FROM conversation_business_tasks b
+           JOIN agent_tasks a ON a.task_id=b.task_id AND a.user_subject=b.subject
+           JOIN conversation_task_turns l ON l.task_id=b.task_id
+           JOIN conversation_turns t ON t.id=l.turn
+           WHERE b.subject=? AND b.conversation=? AND b.epoch=?
+           AND b.kind IN ('single','batch','fill','controlled')
+           AND a.status IN ('active','waiting_user')
+           AND (? IS NULL OR (?='log' AND b.kind='fill') OR (?!='log' AND b.kind IN ('single','batch')))
+           AND t.ticket IN (SELECT json_extract(value,'$[0]') FROM conversation_turn_contexts c,
+                            json_each(c.sources) WHERE c.turn=?) LIMIT 1""",
+        (row["subject"], row["conversation"], row["epoch"], family, family, family, row["id"]),
+    ).fetchone())
+
+
 def locate(db, service, row, prompt):
     """A receive contains a hash only. Decide once on open, before claiming any work."""
     kind, family = _kind(prompt)
@@ -247,10 +290,19 @@ def locate(db, service, row, prompt):
         # Never relocate implicit instructions to another conversation.
         newest = next(_delivered(db, service, subject, routes, eid, incoming,
                                  before=min(before, opts["presentedBefore"]), kind=kind), None)
-        if (newest and newest["conversation"] != row["conversation"]
-                and newest["presented"] >= conv.cursor(db, subject, eid)["changed"]):
-            db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.listConflict',?)
-                       WHERE turn=?""", (kind, row["id"]))
+        if newest and newest["conversation"] != row["conversation"]:
+            conflict = newest["presented"] >= conv.cursor(db, subject, eid)["changed"]
+            if not conflict and _has_open_local(db, service, row, kind, family):
+                if kind == "list":
+                    try:
+                        conflict = _open_rows(db, service, newest, family)
+                    except (actions.ActionableResultError, ValueError, PermissionError):
+                        conflict = False
+                else:
+                    conflict = True
+            if conflict:
+                db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.listConflict',?)
+                           WHERE turn=?""", (kind, row["id"]))
         return row
     if kind == "list":
         # Explicit references to this view outrank older deliveries in other

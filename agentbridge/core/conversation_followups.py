@@ -274,29 +274,49 @@ def parse(message):
 def last_reference(db, row):
     from .conversation_context import previous_ticket
 
+    ctx = row.get("context")
     ticket = previous_ticket(row)
-    previous = db.execute(
-        """SELECT b.kind,b.code,b.task_id,t.prompt,t.input_hash,t.answer,t.state,d.reply_hash,c.version,
-            (c.resolved_task=l.task_id) AS linked_task
-        FROM conversation_turns t LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
-        LEFT JOIN conversation_decisions d ON d.turn=t.id
-        LEFT JOIN conversation_task_turns l ON l.turn=t.id
-        LEFT JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
-            AND b.conversation=t.conversation AND b.epoch=t.epoch
-        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND (? IS NULL OR t.ticket=?)
-        ORDER BY t.ticket DESC LIMIT 1""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], ticket, ticket),
-    ).fetchone()
-    if not previous or not previous["task_id"]:
+    if ticket == 0:
         return None
-    if (
-        previous["state"] != "answered"
-        or not previous["answer"]
-        or sha256(previous["answer"].encode()).hexdigest() != previous["reply_hash"]
-        or sha256(previous["prompt"].strip().encode()).hexdigest() != previous["input_hash"]
-    ):
-        raise Clarify("上一次回复尚未核实，请打开原任务核对。", outcome="reselect", reason="task_receipt")
-    return previous
+    before_ticket = row["ticket"]
+    target = ticket
+    while True:
+        previous = db.execute(
+            """SELECT t.ticket,b.kind,b.code,b.task_id,t.prompt,t.input_hash,t.answer,t.state,d.reply_hash,c.version,
+                (c.resolved_task=l.task_id) AS linked_task,
+                (json_type(c.options,'$.digestSelection') IS NOT NULL) AS is_digest
+            FROM conversation_turns t LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+            LEFT JOIN conversation_decisions d ON d.turn=t.id
+            LEFT JOIN conversation_task_turns l ON l.turn=t.id
+            LEFT JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
+                AND b.conversation=t.conversation AND b.epoch=t.epoch
+            WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND (? IS NULL OR t.ticket=?)
+            ORDER BY t.ticket DESC LIMIT 1""",
+            (row["subject"], row["conversation"], row["epoch"], before_ticket, target, target),
+        ).fetchone()
+        if not previous or not previous["task_id"]:
+            return None
+        if (
+            previous["state"] != "answered"
+            or not previous["answer"]
+            or sha256(previous["answer"].encode()).hexdigest() != previous["reply_hash"]
+            or sha256(previous["prompt"].strip().encode()).hexdigest() != previous["input_hash"]
+        ):
+            raise Clarify("上一次回复尚未核实，请打开原任务核对。", outcome="reselect", reason="task_receipt")
+        if previous["is_digest"] and previous["kind"] == "query" and ctx and not ctx.get("selected"):
+            before_ticket = previous["ticket"]
+            target = None
+            earlier = db.execute(
+                """SELECT ticket FROM conversation_turns
+                   WHERE subject=? AND conversation=? AND epoch=? AND ticket<?
+                   ORDER BY ticket DESC LIMIT 1""",
+                (row["subject"], row["conversation"], row["epoch"], before_ticket),
+            ).fetchone()
+            if not earlier or earlier["ticket"] not in ctx["seen"]:
+                return None
+            target = earlier["ticket"]
+            continue
+        return previous
 
 
 def focus(db, row, ref):

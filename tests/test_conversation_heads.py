@@ -412,3 +412,29 @@ def test_same_bot_clock_skew_jitter_rename_activity_and_threads_order(client, mo
     client.read("rename", desktop=1, **{**cur["activeDirectory"], "title": "重命名后的同步测试"})
     after_activity = client.read("selection", desktop=1)["activity"]
     assert after_activity != before_activity
+
+
+def test_unified_template_keeps_remaining_approved_tg_sync_after_one_route_repairs(client, monkeypatch):
+    with client.store._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+    routes["pi-telegram"] = dict(routes[client.tg], id="pi-telegram", generation="pi-gen-1",
+                                 generations=("pi-gen-1",), key="telegram:2:10101",
+                                 hostType="pi", credential="pi-cred", instanceId="pi-1")
+    monkeypatch.setattr(conv, "endpoints", lambda db, subject: routes if subject == OWNER else {})
+    a = client.start()
+    client.read("template", desktop=1, endpointIds=[client.web, client.tg, "pi-telegram"], mode="results")
+    assert client.read()["defaultScope"]["mode"] == "results"
+    # Re-pair only pi-telegram (its generation rotates while client.tg stays valid).
+    routes["pi-telegram"] = dict(routes["pi-telegram"], generation="pi-gen-2", generations=("pi-gen-2",))
+    view = client.read()
+    assert view["defaultScope"]["mode"] == "results"
+    assert set(view["defaultScope"]["endpointIds"]) == {client.web, client.tg}
+    b = client.create(view, "重绑后新建", requestKey="create-after-one-repair")
+    assert b["activeDirectory"]["sync"] == "results"
+    # Once the last approved TG also rotates, sync safely drops to off without re-approving rotated routes.
+    routes[client.tg] = dict(routes[client.tg], generation="oc-gen-2", generations=("oc-gen-2",))
+    view2 = client.read()
+    assert view2["defaultScope"]["mode"] == "off"
+    assert view2["defaultScope"]["endpointIds"] == [client.web]
+    c = client.create(view2, "全部重绑后新建", requestKey="create-after-all-repair")
+    assert c["activeDirectory"]["sync"] == "off"

@@ -348,3 +348,67 @@ def test_connection_checks_merge_until_recovery_without_rearming_telegram(http_c
     expired, = _get(http)["alerts"]
     assert expired["reason"] == "expired" and expired["id"] != again["id"]
     assert not http.workers and not http.read.called and not http.service.tasks.list_outbox(user_subject=OWNER)
+
+
+def test_digest_receipt_allows_same_second_and_brief_ack_lag_but_rejects_stale_turns(context, monkeypatch):
+    service, target, _, _, run = _schedule(context, monkeypatch, web=True)
+    result = run()
+    kwargs = {**arguments_for_claim(target), "host_instance_id": "openclaw-default"}
+    service.claim_host_notifications(**kwargs)
+    service.acknowledge_host_notification(**kwargs, delivery_id=result["deliveryId"], attempt_count=1,
+                                          succeeded=True, telegram_message_id=91)
+    with service.tasks._connect() as db:
+        recorded = db.execute("SELECT recorded FROM service_delivery_receipts").fetchone()[0]
+        endpoint = target["endpoint_id"]
+        same_second = int(recorded)
+        # Same-second Telegram integer receivedAt (recorded has fractional seconds > presentedBefore).
+        same_sec_row = {"subject": OWNER, "channel": "telegram", "endpoint": endpoint,
+                        "created": recorded + 0.2,
+                        "context": {"options": {"inbound": 92, "presentedBefore": same_second}}}
+        assert events.digest_selection(service, db, same_sec_row, 91, "办理第 1 项")["number"] == 1
+        # Host ACK recorded briefly after inbound turn creation, with strict message ID order 91 < 92.
+        late_ack_row = {"subject": OWNER, "channel": "telegram", "endpoint": endpoint,
+                        "created": recorded - 2.0,
+                        "context": {"options": {"inbound": 92, "presentedBefore": same_second - 2}}}
+        assert events.digest_selection(service, db, late_ack_row, 91, "办理第 1 项")["number"] == 1
+        # Much older turn cannot retroactively bind to a much later receipt.
+        stale_row = {"subject": OWNER, "channel": "telegram", "endpoint": endpoint,
+                     "created": recorded - 120.0,
+                     "context": {"options": {"inbound": 92, "presentedBefore": same_second - 120}}}
+        assert events.digest_selection(service, db, stale_row, 91, "办理第 1 项")["error"]
+        # Non-monotonic message id still fails closed.
+        reordered_row = {"subject": OWNER, "channel": "telegram", "endpoint": endpoint,
+                         "created": recorded + 1.0,
+                         "context": {"options": {"inbound": 91, "presentedBefore": same_second + 1}}}
+        assert events.digest_selection(service, db, reordered_row, 91, "办理第 1 项")["error"]
+
+
+def test_publication_endpoint_stays_anchored_when_alphabetically_earlier_host_is_added(context):
+    service = context[0]
+    account = _workspace_account(service)
+    aid = account["account_id"]
+    with service.tasks._connect() as db:
+        db.execute("UPDATE workspace_accounts SET endpoint_id=NULL WHERE account_id=?", (aid,))
+        db.execute("UPDATE client_endpoints SET state='revoked' WHERE endpoint_id=?", (account["endpoint_id"],))
+    directory = service.workspace.hosts
+    directory.save_instance("pi-office", host_type="pi", display_name="Pi", route_ref="route-pi",
+        adapter_version="0.1.28", state="enabled", subjects=[OWNER], expected_revision=0,
+        actor="admin", reason="synthetic test")
+    pi_ep, _ = service.tasks.ensure_endpoint(user_subject=OWNER, agent_host="pi", account_id=aid, token_id="tok-pi",
+        client_type="web", external_subject=aid, endpoint_key="pi-web", conversation_ref="pi-session")
+    directory.bind(aid, "pi-office", endpoint_id=pi_ep["endpoint_id"], credential_ref="cred-pi")
+    with service.tasks._connect() as db:
+        before = events.publication_endpoint(db, OWNER, aid)
+    assert before[0] == pi_ep["endpoint_id"]
+    # Later bind an alphabetically earlier instance ("nanobot-office" < "pi-office").
+    directory.save_instance("nanobot-office", host_type="nanobot", display_name="NanoBot", route_ref="route-nb",
+        adapter_version="0.3.20", state="enabled", subjects=[OWNER], expected_revision=0,
+        actor="admin", reason="synthetic test")
+    nb_ep, _ = service.tasks.ensure_endpoint(user_subject=OWNER, agent_host="nanobot", account_id=aid, token_id="tok-nb",
+        client_type="web", external_subject=aid, endpoint_key="nb-web", conversation_ref="nb-session")
+    directory.bind(aid, "nanobot-office", endpoint_id=nb_ep["endpoint_id"], credential_ref="cred-nb")
+    with service.tasks._connect() as db:
+        after = events.publication_endpoint(db, OWNER, aid)
+        all_eps = [ep[0] for ep in events.web_endpoints(db, OWNER, aid)]
+    assert after == before
+    assert all_eps == [pi_ep["endpoint_id"], nb_ep["endpoint_id"]]

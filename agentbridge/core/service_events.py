@@ -69,7 +69,8 @@ def web_endpoints(db, subject, account_id):
     if directory:
         for row in db.execute("""SELECT b.endpoint_id,b.endpoint_key,b.session_key FROM workspace_host_bindings b
             JOIN workspace_host_instances h ON h.instance_id=b.instance_id AND h.state='enabled'
-            WHERE b.account_id=? ORDER BY b.instance_id""", (account_id,)):
+            JOIN client_endpoints e ON e.endpoint_id=b.endpoint_id
+            WHERE b.account_id=? ORDER BY e.created_at, b.rowid, b.instance_id""", (account_id,)):
             if row[0] in valid and tuple(row) not in result:
                 result.append(tuple(row))
     return result
@@ -183,8 +184,11 @@ def digest_selection(service, db, row, reply_id, prompt):
         return None
     event = _source(db, service, row["subject"], source["id"])
     opts = row["context"]["options"]
-    if (not event or source["recorded"] >= min(row["created"], opts.get("presentedBefore", 0))
-            or reply_id >= opts.get("inbound", 0) or _hash(json.loads(source["payload_json"]).get("text")) != event["body_hash"]):
+    presented_before = opts.get("presentedBefore", 0)
+    if (not event or not presented_before
+            or source["recorded"] > max(row["created"], presented_before) + 30
+            or reply_id >= opts.get("inbound", 0)
+            or _hash(json.loads(source["payload_json"]).get("text")) != event["body_hash"]):
         return {"error": UNAVAILABLE}
     try:
         recipient = check_digest_telegram_endpoint(db, row["subject"], row["endpoint"])
