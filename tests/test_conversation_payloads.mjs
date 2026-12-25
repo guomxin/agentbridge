@@ -65,10 +65,37 @@ test("Pi sharedPayload allows only the single virtual proposal tool and rejects 
     tool_choice:"auto",
   });
 
-  // Tampered tool name, extra tool, missing tool, or media page + proposalTool MUST throw.
+  // Pi SDK 1.6.0 openai-codex/gpt-6.2-sol declares tools in a leading additional_tools input item.
+  const candAdditional={
+    model:codex.id,stream:true,store:false,
+    input:[
+      {type:"additional_tools",role:"developer",tools:[{type:"function",name:"agentbridge_propose_action",parameters:{},strict:null}]},
+      {role:"user",content:"ignored"},
+    ],
+  };
+  assert.deepEqual(sharedPayload(reqCodex,codex,candAdditional),{
+    model:codex.id,stream:true,store:false,
+    input:[
+      {
+        type:"additional_tools",
+        role:"developer",
+        tools:[{type:"function",name:proposalTool.name,description:proposalTool.description,parameters:proposalTool.parameters,strict:null}],
+      },
+      {role:"developer",content:system},
+      {role:"user",content:"查一下验收样本甲"},
+    ],
+    tool_choice:"auto",
+    parallel_tool_calls:false,
+  });
+
+  // Tampered tool name, extra tool, missing tool, mixed top+additional tools, tool-free additional_tools, or media page + proposalTool MUST throw.
   assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[]}));
   assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[{type:"function",name:"other"}]}));
   assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[candCodex.tools[0],candCodex.tools[0]]}));
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candAdditional,tools:[{type:"function",name:"agentbridge_propose_action"}]}));
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candAdditional,input:[candAdditional.input[0],candAdditional.input[0]]}));
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candAdditional,input:[{type:"additional_tools",role:"developer",tools:[{type:"function",name:"other"}]}]}));
+  assert.throws(()=>sharedPayload({system,history:[],message:"普通聊天"},codex,candAdditional));
   assert.throws(()=>sharedPayload({...reqCodex,proposalTool:{...proposalTool,name:"other"}},codex,candCodex));
   assert.throws(()=>sharedPayload({...reqCodex,page:make("openai-codex/gpt-5.6-sol","responses")},codex,candCodex));
 });

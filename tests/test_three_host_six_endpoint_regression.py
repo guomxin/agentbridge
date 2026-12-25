@@ -1,6 +1,6 @@
 """Three-host six-endpoint regression suite on the modularized Workspace + unified streaming baseline.
 
-Covers OpenClaw (0.4.156), NanoBot (0.3.22), and Pi (0.1.30) across Web and Telegram:
+Covers OpenClaw (0.4.156), NanoBot (0.3.22), and Pi (0.1.31) across Web and Telegram:
 1. Six-endpoint unified conversation history continuity, streamable gate, host_delta TTFT,
    zero persisted shared deltas, and honest Admin SLO aggregation.
 2. Read-only skill / directReply / Telegram turns strictly suppress streaming deltas.
@@ -418,7 +418,7 @@ def test_workspace_dispatch_streams_ordinary_web_and_blocks_non_streamable_delta
 @pytest.mark.parametrize(("agent_host", "host_version", "instance_id"), [
     ("openclaw", "0.4.156", "openclaw-gateway"),
     ("nanobot", "0.3.22", "nanobot-office"),
-    ("pi", "0.1.30", "pi-office"),
+    ("pi", "0.1.31", "pi-office"),
 ])
 def test_three_host_work_log_fill_repeat_dedupe_and_original_card_recovery_zero_writes(
     tmp_path, monkeypatch, agent_host, host_version, instance_id

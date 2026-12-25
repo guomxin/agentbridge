@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Batch B1-2 + B1-3: enable single-step host semantic proposals (proposalProtocol: 1) across all three adapters — NanoBot 0.3.22 (single virtual tool agentbridge_propose_action), Pi 0.1.30 (Responses/Completions virtual tool interception), and OpenClaw 0.4.156 (text-sentinel proposal envelope compatible with Gateway 2026.7.1, L3 conformance pinned). Zero SQLite schema changes; 100% backward compatible."
+  "reason": "Hotfix Pi 0.1.31: support Pi SDK 1.6.0 additional_tools input item format emitted by openai-codex/gpt-6.2-sol in sharedPayload() and preserve proposal turn usage across session.abort(). Pi-only adapter fix; zero SQLite schema changes; OpenClaw 0.4.156 and NanoBot 0.3.22 untouched."
 }

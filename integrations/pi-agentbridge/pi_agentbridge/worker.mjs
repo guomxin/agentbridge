@@ -38,17 +38,31 @@ export function sharedPayload(request, model, candidate) {
   const responses = model.api === "openai-codex-responses";
   const proposalTool = request.proposalTool ? validateProposalTool(request.proposalTool) : null;
   if (proposalTool && request.page) throw failWith("invalid_data");
-  const candidateToolsValid = proposalTool
-    ? (Array.isArray(candidate?.tools) && candidate.tools.length === 1 && (
-        responses
-          ? (candidate.tools[0]?.type === "function" && candidate.tools[0]?.name === PROPOSAL_TOOL_NAME)
-          : (candidate.tools[0]?.type === "function" && candidate.tools[0]?.function?.name === PROPOSAL_TOOL_NAME)
-      ))
-    : (candidate?.tools === undefined || (Array.isArray(candidate.tools) && !candidate.tools.length));
+  const candidateInput = responses ? candidate?.input : candidate?.messages;
   if (!(["openai-completions","openai-codex-responses"].includes(model.api)) || candidate?.model !== model.id || candidate.stream !== true || candidate.store === true
       || "previous_response_id" in candidate || "conversation" in candidate
-      || !candidateToolsValid
-      || !Array.isArray(responses ? candidate.input : candidate.messages)) {
+      || !Array.isArray(candidateInput)) {
+    throw failWith("invalid_data");
+  }
+  const topToolsEmpty = candidate.tools === undefined || (Array.isArray(candidate.tools) && !candidate.tools.length);
+  const additionalItems = responses
+    ? candidateInput.filter(item => item && typeof item === "object" && item.type === "additional_tools")
+    : [];
+  const isProposalFn = (item) => Boolean(
+    item && typeof item === "object" && item.type === "function" && item.name === PROPOSAL_TOOL_NAME
+  );
+  const candidateTopValid = Array.isArray(candidate.tools) && candidate.tools.length === 1 && (
+    responses
+      ? isProposalFn(candidate.tools[0])
+      : (candidate.tools[0]?.type === "function" && candidate.tools[0]?.function?.name === PROPOSAL_TOOL_NAME)
+  );
+  const candidateAdditionalValid = responses && topToolsEmpty && additionalItems.length === 1
+    && Array.isArray(additionalItems[0].tools) && additionalItems[0].tools.length === 1
+    && isProposalFn(additionalItems[0].tools[0]);
+  const candidateToolsValid = proposalTool
+    ? (responses ? ((candidateTopValid && additionalItems.length === 0) || candidateAdditionalValid) : candidateTopValid)
+    : (topToolsEmpty && additionalItems.length === 0);
+  if (!candidateToolsValid) {
     throw failWith("invalid_data");
   }
   // Responses uses a leading developer item for the system prompt. Plain
@@ -89,6 +103,27 @@ export function sharedPayload(request, model, candidate) {
   }
   if (responses) {
     if (proposalTool) {
+      if (candidateAdditionalValid) {
+        return {
+          model: model.id, stream: true, store: false,
+          input: [
+            {
+              type: "additional_tools",
+              role: "developer",
+              tools: [{
+                type: "function",
+                name: proposalTool.name,
+                description: proposalTool.description,
+                parameters: proposalTool.parameters,
+                strict: null,
+              }],
+            },
+            ...messages,
+          ],
+          tool_choice: "auto",
+          parallel_tool_calls: false,
+        };
+      }
       return {
         model: model.id, stream: true, store: false, input: messages,
         tools: [{
@@ -193,6 +228,7 @@ async function main() {
   const overloadBudget = 3;
   let called = false, continuations = 0, answerOnly = !!request.shared && !proposalTool, streamed = false;
   let capturedProposal = null;
+  let capturedProposalUsage = null;
   let proposalInvalid = false;
   const captureProposal = args => {
     if (
@@ -336,7 +372,9 @@ async function main() {
         if (proposalTool && (m.stopReason === "toolUse" || toolCalls.length)) {
           dropDelta();
           if (toolCalls.length === 1 && toolCalls[0].name === PROPOSAL_TOOL_NAME) {
-            captureProposal(toolCalls[0].arguments);
+            if (captureProposal(toolCalls[0].arguments) && m.usage) {
+              capturedProposalUsage = m.usage;
+            }
           } else {
             proposalInvalid = true;
           }
@@ -375,7 +413,7 @@ async function main() {
     const last = session.messages.at(-1);
     if (capturedProposal) {
       dropDelta();
-      send("proposal", { proposal: capturedProposal, usage: last?.usage });
+      send("proposal", { proposal: capturedProposal, usage: capturedProposalUsage ?? last?.usage });
       return;
     }
     if (proposalInvalid) {
