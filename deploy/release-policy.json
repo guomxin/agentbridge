@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Batch B1-1: central single-step host semantic proposal protocol (proposalProtocol: 1, action='propose') with 6 permission-filtered bounded actions (4 read-only + 2 prepare-only), hard read-only downgrade guard, snapshot rotation, synthesize attempt/loadedHash gate, filtered OA list visibility verification, and content-free proposal diagnostics. Zero SQLite schema or adapter version changes; 100% backward compatible."
+  "reason": "Batch B1-2 + B1-3: enable single-step host semantic proposals (proposalProtocol: 1) across all three adapters — NanoBot 0.3.22 (single virtual tool agentbridge_propose_action), Pi 0.1.30 (Responses/Completions virtual tool interception), and OpenClaw 0.4.156 (text-sentinel proposal envelope compatible with Gateway 2026.7.1, L3 conformance pinned). Zero SQLite schema changes; 100% backward compatible."
 }

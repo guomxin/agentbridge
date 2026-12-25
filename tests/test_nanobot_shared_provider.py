@@ -62,12 +62,14 @@ def sdk(monkeypatch):
         if getattr(route.provider, "revoked", False) and len(events) > 1:
             raise PermissionError()
 
-    def run(*, on_delta=None, page=None):
+    def run(*, on_delta=None, page=None, proposal_tool=None):
         kwargs = {}
         if on_delta is not None:
             kwargs["on_delta"] = on_delta
         if page is not None:
             kwargs["page"] = page
+        if proposal_tool is not None:
+            kwargs["proposal_tool"] = proposal_tool
         return asyncio.run(bridge.conversation_completion(config, "中央约束", HISTORY, "本次问题", check, **kwargs))
 
     route.run, route.events, route.defaults, route.bridge = run, events, defaults, bridge
@@ -199,3 +201,82 @@ def test_non_streamable_rejects_injected_stream_callbacks(sdk, retry):
     with pytest.raises(ValueError, match="Unexpected"):
         sdk.run()
     assert len(sdk.events) == 2
+
+
+def test_virtual_proposal_tool_preserves_streaming_and_captures_single_proposal(sdk):
+    tool = {
+        "name": "agentbridge_propose_action",
+        "description": "受控单步提案工具",
+        "parameters": {
+            "type": "object",
+            "required": ["action", "arguments"],
+            "properties": {
+                "action": {"type": "string", "enum": ["oa_pending_lookup"]},
+                "arguments": {"type": "object"},
+            },
+        },
+    }
+    emitted = []
+
+    async def single_call(**options):
+        return await sdk.provider.chat_stream(**options)
+
+    # 1. Ordinary reply WITH proposal_tool + on_delta streams first token immediately (0ms TTFT impact).
+    async def ordinary_stream(**options):
+        sdk.events.append(options)
+        assert options["tool_choice"] == "auto"
+        assert len(options["tools"]) == 1
+        assert options["tools"][0]["function"]["name"] == "agentbridge_propose_action"
+        cb = options["on_content_delta"]
+        await cb("普")
+        assert emitted == ["普"]
+        await cb("通回答")
+        return SimpleNamespace(finish_reason="stop", tool_calls=[], content="普通回答", provider_state="native")
+
+    sdk.provider.chat_stream = ordinary_stream
+    sdk.provider.chat_stream_with_retry = single_call
+    assert sdk.run(on_delta=emitted.append, proposal_tool=tool) == "普通回答"
+    assert emitted[0] == "普" and "".join(emitted) == "普通回答"
+
+    # 2. Model invokes single virtual proposal tool -> returns ProposalCall without flushing deltas.
+    emitted.clear()
+
+    async def propose_call(**options):
+        sdk.events.append(options)
+        return SimpleNamespace(
+            finish_reason="tool_calls",
+            tool_calls=[SimpleNamespace(
+                name="agentbridge_propose_action",
+                arguments='{"action":"oa_pending_lookup","arguments":{"title_keyword":"验收样本甲"}}',
+            )],
+            content="",
+            provider_state="native",
+        )
+
+    sdk.provider.chat_stream = propose_call
+    outcome = sdk.run(on_delta=emitted.append, proposal_tool=tool)
+    assert outcome.action == "oa_pending_lookup"
+    assert outcome.arguments == {"title_keyword": "验收样本甲"}
+    assert emitted == []
+
+    # 3. Wrong tool name, multiple tool calls, malformed args, or page+proposal_tool fail closed.
+    for bad_calls, finish in [
+        ([SimpleNamespace(name="other_tool", arguments={"action": "oa_pending_lookup", "arguments": {}})], "tool_calls"),
+        ([
+            SimpleNamespace(name="agentbridge_propose_action", arguments={"action": "oa_pending_lookup", "arguments": {}}),
+            SimpleNamespace(name="agentbridge_propose_action", arguments={"action": "oa_pending_lookup", "arguments": {}}),
+        ], "tool_calls"),
+        ([SimpleNamespace(name="agentbridge_propose_action", arguments="not-json")], "tool_calls"),
+        ([SimpleNamespace(name="agentbridge_propose_action", arguments={"action": "oa_pending_lookup", "arguments": {}})], "length"),
+    ]:
+        async def bad_stream(**options):
+            return SimpleNamespace(finish_reason=finish, tool_calls=bad_calls, content="", provider_state="native")
+
+        sdk.provider.chat_stream = bad_stream
+        with pytest.raises(RuntimeError):
+            sdk.run(proposal_tool=tool)
+
+    with pytest.raises(ValueError, match="media pages cannot propose"):
+        sdk.run(page={"prompt": "x", "proof": {}}, proposal_tool=tool)
+    with pytest.raises(ValueError, match="Invalid shared proposal tool"):
+        sdk.run(proposal_tool={"name": "other", "description": "x", "parameters": {}})

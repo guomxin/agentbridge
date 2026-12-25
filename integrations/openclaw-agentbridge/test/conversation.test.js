@@ -4,6 +4,7 @@ import { TelegramReferenceReply } from "../lib/telegram-reference-reply.js";
 import { registerConversations } from "../lib/conversation.js";
 import { OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "../lib/host-contract.js";
 import { openConversation, digest, UNAVAILABLE } from "../lib/conversation-turn.js";
+import { parseProposalSentinel } from "../lib/conversation-provider.js";
 
 const WEB = "agent:main:agentbridge-workspace:direct:entry";
 const TG = "agent:main:telegram:direct:501";
@@ -27,6 +28,7 @@ function fixture(options = {}) {
     calls.push(args);
     if (args.action === "present" && options.present) return options.present(entry);
     if (args.action === "open") return options.open ?? SHARED;
+    if (args.action === "propose" && options.propose) return options.propose(args.data);
     if (args.action === "receive") return options.receive ?? {mode:"shared"};
     return {allowed:options.reject !== args.action};
   }};
@@ -104,7 +106,7 @@ test("shared web turns require an approved gateway route, fresh credentials and 
   assert.equal(ticket.history,undefined);
   assert.deepEqual(calls.map(a=>a.action),["open","check","check","finish"]);
   assert.deepEqual(calls[0].data,{endpointKey:"workspace:user",requestKey:ctx.runId,
-    runId:ctx.runId,message:MESSAGE,hasExtras:false,skillProtocol:1,inputBudget:88000,contextProtocol:1});
+    runId:ctx.runId,message:MESSAGE,hasExtras:false,skillProtocol:1,inputBudget:88000,contextProtocol:1,proposalProtocol:1});
 });
 
 for (const failure of ["provider","run","missing_engine","mixed_history","prompt"]) {
@@ -398,4 +400,135 @@ test("shared presentation recovery retries only an unchanged confirmed receipt",
     assert.deepEqual(f.calls.filter(c => c.action !== "present").map(c => c.action),
       ["receive", "open", "finish", "deliver"]);
   }
+});
+
+test("parseProposalSentinel parses only strict single-line structured JSON envelopes", () => {
+  assert.deepEqual(
+    parseProposalSentinel('[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{"title_keyword":"验收样本甲"}}]]'),
+    { action: "oa_pending_lookup", arguments: { title_keyword: "验收样本甲" } },
+  );
+  assert.deepEqual(
+    parseProposalSentinel('  [[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup"}]]\n'),
+    { action: "oa_pending_lookup", arguments: {} },
+  );
+  for (const invalid of [
+    "普通回复，不含协议标记",
+    '前缀文字 [[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{}}]]',
+    '[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{}}]] 后缀文字',
+    '[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{},"extra":1}]]',
+    '[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":"bad"}]]',
+    '[[AGENTBRIDGE_PROPOSE:not-json]]',
+    `[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{"k":"${"x".repeat(4200)}"}}]]`,
+  ]) {
+    assert.equal(parseProposalSentinel(invalid), null);
+  }
+});
+
+test("pinned runtimeReply executes single-step sentinel proposal (direct & synthesize) and rejects abuse", async () => {
+  const proposals = {
+    version: 1,
+    toolName: "agentbridge_propose_action",
+    promptHint: '[[AGENTBRIDGE_PROPOSE:{"action":"<动作>","arguments":{...}}]]',
+    actions: [
+      { action: "oa_pending_lookup", effect: "read" },
+      { action: "taihua_log_query", effect: "read" },
+    ],
+  };
+
+  // 1. Direct resolution: 1 model call -> propose -> rotated S2 -> finish(directReply).
+  const seenDirect = [];
+  const fDirect = fixture({
+    open: { ...SHARED, proposals },
+    complete: async args => {
+      seenDirect.push(args);
+      return {
+        provider: GATEWAY,
+        model: "test",
+        text: '[[AGENTBRIDGE_PROPOSE:{"action":"oa_pending_lookup","arguments":{"title_keyword":"验收样本甲"}}]]',
+      };
+    },
+    propose: data => {
+      assert.equal(data.snapshotId, "snapshot");
+      assert.deepEqual(data.proposal, { action: "oa_pending_lookup", arguments: { title_keyword: "验收样本甲" } });
+      return { mode: "direct", turnId: "turn", snapshotId: "snapshot-2", directReply: "已查完：0 项匹配，未建卡。" };
+    },
+  });
+  await fDirect.bind();
+  const resDirect = await fDirect.plugin.beforeReply({ cleanedBody: MESSAGE }, fDirect.context(), assert.fail);
+  assert.equal(resDirect.reply.text, "已查完：0 项匹配，未建卡。");
+  assert.equal(seenDirect.length, 1);
+  assert.ok(seenDirect[0].messages[0].content.includes("[[AGENTBRIDGE_PROPOSE:"));
+  assert.deepEqual(fDirect.calls.map(c => c.action), ["open", "check", "propose", "finish"]);
+  assert.equal(fDirect.calls[3].data.snapshotId, "snapshot-2");
+
+  // 2. Synthesize resolution: propose -> rotated S2 + skillSystem -> check(2, loadedHash) -> tool-free synth -> finish.
+  const synthSystem = "中央核准日志证据：蓝湾资料";
+  const synthBytes = 2048 + Buffer.byteLength(MESSAGE) + Buffer.byteLength(synthSystem);
+  const seenSynth = [];
+  const fSynth = fixture({
+    open: { ...SHARED, proposals },
+    complete: async args => {
+      seenSynth.push(args);
+      if (seenSynth.length === 1) {
+        return {
+          provider: GATEWAY,
+          model: "test",
+          text: '[[AGENTBRIDGE_PROPOSE:{"action":"taihua_log_query","arguments":{"date":"2026-08-30","purpose":"review"}}]]',
+        };
+      }
+      return { provider: GATEWAY, model: "test", text: "总结：已完成蓝湾资料整理。" };
+    },
+    propose: () => ({
+      mode: "synthesize",
+      turnId: "turn",
+      snapshotId: "snapshot-2",
+      history: [],
+      skillSystem: synthSystem,
+      inputBytes: synthBytes,
+      streamable: false,
+    }),
+  });
+  await fSynth.bind();
+  const resSynth = await fSynth.plugin.beforeReply({ cleanedBody: MESSAGE }, fSynth.context(), assert.fail);
+  assert.equal(resSynth.reply.text, "总结：已完成蓝湾资料整理。");
+  assert.equal(seenSynth.length, 2);
+  assert.equal(seenSynth[1].messages[0].content, synthSystem);
+  assert.deepEqual(fSynth.calls.map(c => c.action), ["open", "check", "propose", "check", "finish"]);
+  assert.equal(fSynth.calls[3].data.attempt, 2);
+  assert.equal(fSynth.calls[3].data.snapshotId, "snapshot-2");
+  assert.equal(fSynth.calls[3].data.loadedHash, digest(synthSystem));
+  assert.equal(fSynth.calls[4].data.snapshotId, "snapshot-2");
+
+  // 3. Unoffered action OR unchanged snapshot OR second sentinel during synthesis MUST stop cleanly!
+  const fUnauthorized = fixture({
+    open: { ...SHARED, proposals },
+    complete: async () => ({
+      provider: GATEWAY,
+      model: "test",
+      text: '[[AGENTBRIDGE_PROPOSE:{"action":"authorize","arguments":{}}]]',
+    }),
+  });
+  await fUnauthorized.bind();
+  assert.equal((await fUnauthorized.plugin.beforeReply({ cleanedBody: MESSAGE }, fUnauthorized.context(), assert.fail)).reply.text, UNAVAILABLE);
+  assert.deepEqual(fUnauthorized.calls.map(c => c.action), ["open", "check", "stop"]);
+
+  const fLoop = fixture({
+    open: { ...SHARED, proposals },
+    complete: async () => ({
+      provider: GATEWAY,
+      model: "test",
+      text: '[[AGENTBRIDGE_PROPOSE:{"action":"taihua_log_query","arguments":{}}]]',
+    }),
+    propose: () => ({
+      mode: "synthesize",
+      turnId: "turn",
+      snapshotId: "snapshot-2",
+      history: [],
+      skillSystem: synthSystem,
+      inputBytes: synthBytes,
+    }),
+  });
+  await fLoop.bind();
+  assert.equal((await fLoop.plugin.beforeReply({ cleanedBody: MESSAGE }, fLoop.context(), assert.fail)).reply.text, UNAVAILABLE);
+  assert.deepEqual(fLoop.calls.map(c => c.action), ["open", "check", "propose", "check", "stop"]);
 });

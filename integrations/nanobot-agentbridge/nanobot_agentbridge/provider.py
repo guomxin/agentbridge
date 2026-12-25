@@ -3,6 +3,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import replace
 import inspect
+import json
 import time
 
 from nanobot.providers.factory import make_provider
@@ -96,12 +97,55 @@ class _DeltaCoalescer:
         self._buf_len = 0
 
 
-async def conversation_completion(config, system, history, prompt, check, *, page=None, on_delta=None):
-    """Run the SDK provider without a local session, agent loop or tool catalog."""
+def _proposal_types():
+    try:
+        from .shared_conversation import PROPOSAL_TOOL_NAME, ProposalCall
+        return PROPOSAL_TOOL_NAME, ProposalCall
+    except ImportError:
+        try:
+            from nanobot_agentbridge.shared_conversation import PROPOSAL_TOOL_NAME, ProposalCall
+            return PROPOSAL_TOOL_NAME, ProposalCall
+        except ImportError:
+            from importlib.util import module_from_spec, spec_from_file_location
+            from pathlib import Path
+
+            spec = spec_from_file_location("_nanobot_shared_conversation", Path(__file__).with_name("shared_conversation.py"))
+            mod = module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.PROPOSAL_TOOL_NAME, mod.ProposalCall
+
+
+async def conversation_completion(
+    config, system, history, prompt, check, *, page=None, on_delta=None, proposal_tool=None
+):
+    """Run the SDK provider without a local session, agent loop or arbitrary tool catalog."""
     from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+
+    PROPOSAL_TOOL_NAME, ProposalCall = _proposal_types()
 
     if page is not None and on_delta is not None:
         raise ValueError("Shared media pages cannot stream deltas")
+    if page is not None and proposal_tool is not None:
+        raise ValueError("Shared media pages cannot propose actions")
+
+    expected_tools = None
+    if proposal_tool is not None:
+        if (
+            not isinstance(proposal_tool, dict)
+            or proposal_tool.get("name") != PROPOSAL_TOOL_NAME
+            or not isinstance(proposal_tool.get("description"), str)
+            or not proposal_tool["description"].strip()
+            or not isinstance(proposal_tool.get("parameters"), dict)
+        ):
+            raise ValueError("Invalid shared proposal tool")
+        expected_tools = [{
+            "type": "function",
+            "function": {
+                "name": proposal_tool["name"],
+                "description": proposal_tool["description"],
+                "parameters": proposal_tool["parameters"],
+            },
+        }]
 
     config.agents.defaults.fallback_models = []
     model = config.resolve_preset().model
@@ -117,7 +161,9 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
         if (type(provider) is not OpenAICodexProvider or provider.provider_name != "openai_codex"
                 or model != "openai-codex/gpt-5.6-sol" or provider.get_default_model() != model):
             raise ValueError("Unsupported shared conversation provider")
-        options["tool_choice"] = "none"
+        options["tool_choice"] = "auto" if expected_tools is not None else "none"
+    elif expected_tools is not None:
+        options["tool_choice"] = "auto"
     if provider._extra_body:
         raise ValueError("Unsupported shared conversation provider")
     coalescer = _DeltaCoalescer(on_delta) if on_delta is not None else None
@@ -147,7 +193,8 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
                 raise ValueError("Shared conversations require chat completions")
         delta_cb = kwargs.get("on_content_delta")
         bad_delta = (delta_cb is not None) if coalescer is None else (not callable(delta_cb))
-        if (kwargs.get("messages") != messages or kwargs.get("model") != model or kwargs.get("tools")
+        if (kwargs.get("messages") != messages or kwargs.get("model") != model
+                or kwargs.get("tools") != expected_tools
                 or kwargs.get("provider_context") is not None or provider._extra_body
                 or kwargs.get("tool_choice") != options.get("tool_choice")
                 or bad_delta
@@ -161,7 +208,7 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
     from copy import deepcopy
     send = checked_attempt if page else provider.chat_stream_with_retry
     try:
-        result = await send(messages=deepcopy(messages), tools=None, model=model, **options)
+        result = await send(messages=deepcopy(messages), tools=deepcopy(expected_tools), model=model, **options)
     except BaseException:
         if coalescer is not None:
             await coalescer.close(flush=False)
@@ -171,6 +218,32 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
         provider.chat_stream = attempt
         if callable(close := getattr(provider, "aclose", None)):
             await close()
+    if expected_tools is not None and result.tool_calls:
+        if coalescer is not None:
+            await coalescer.close(flush=False)
+        if result.finish_reason not in ("tool_calls", "stop") or len(result.tool_calls) != 1:
+            raise RuntimeError("Invalid shared proposal response")
+        call = result.tool_calls[0]
+        if getattr(call, "name", None) != PROPOSAL_TOOL_NAME:
+            raise RuntimeError("Unexpected shared proposal tool")
+        raw_args = getattr(call, "arguments", None)
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args)
+            except ValueError as exc:
+                raise RuntimeError("Malformed shared proposal arguments") from exc
+        if (
+            not isinstance(raw_args, dict)
+            or not isinstance(raw_args.get("action"), str)
+            or not raw_args["action"].strip()
+        ):
+            raise RuntimeError("Invalid shared proposal payload")
+        proposal_args = raw_args.get("arguments")
+        if proposal_args is None:
+            proposal_args = {}
+        if not isinstance(proposal_args, dict):
+            raise RuntimeError("Invalid shared proposal arguments")
+        return ProposalCall(action=raw_args["action"], arguments=proposal_args)
     if result.finish_reason != "stop" or result.tool_calls:
         if coalescer is not None:
             await coalescer.close(flush=False)

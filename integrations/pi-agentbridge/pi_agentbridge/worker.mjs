@@ -18,13 +18,36 @@ function failWith(category) {
   return err;
 }
 
+const PROPOSAL_TOOL_NAME = "agentbridge_propose_action";
+
+function validateProposalTool(tool) {
+  if (
+    !tool || typeof tool !== "object" || Array.isArray(tool)
+    || tool.name !== PROPOSAL_TOOL_NAME
+    || typeof tool.description !== "string" || !tool.description.trim()
+    || !tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters)
+  ) {
+    throw failWith("invalid_data");
+  }
+  return tool;
+}
+
 // Only transport fields and the central snapshot cross the provider boundary.
 // In particular, never forward Pi's native instructions, ids or cached transcript.
 export function sharedPayload(request, model, candidate) {
   const responses = model.api === "openai-codex-responses";
+  const proposalTool = request.proposalTool ? validateProposalTool(request.proposalTool) : null;
+  if (proposalTool && request.page) throw failWith("invalid_data");
+  const candidateToolsValid = proposalTool
+    ? (Array.isArray(candidate?.tools) && candidate.tools.length === 1 && (
+        responses
+          ? (candidate.tools[0]?.type === "function" && candidate.tools[0]?.name === PROPOSAL_TOOL_NAME)
+          : (candidate.tools[0]?.type === "function" && candidate.tools[0]?.function?.name === PROPOSAL_TOOL_NAME)
+      ))
+    : (candidate?.tools === undefined || (Array.isArray(candidate.tools) && !candidate.tools.length));
   if (!(["openai-completions","openai-codex-responses"].includes(model.api)) || candidate?.model !== model.id || candidate.stream !== true || candidate.store === true
       || "previous_response_id" in candidate || "conversation" in candidate
-      || (candidate.tools !== undefined && (!Array.isArray(candidate.tools) || candidate.tools.length))
+      || !candidateToolsValid
       || !Array.isArray(responses ? candidate.input : candidate.messages)) {
     throw failWith("invalid_data");
   }
@@ -64,8 +87,34 @@ export function sharedPayload(request, model, candidate) {
       messages[1].content = prompt;
     }
   }
-  if (responses) return { model: model.id, stream: true, store: false, input: messages };
+  if (responses) {
+    if (proposalTool) {
+      return {
+        model: model.id, stream: true, store: false, input: messages,
+        tools: [{
+          type: "function",
+          name: proposalTool.name,
+          description: proposalTool.description,
+          parameters: proposalTool.parameters,
+        }],
+        tool_choice: "auto",
+        parallel_tool_calls: false,
+      };
+    }
+    return { model: model.id, stream: true, store: false, input: messages };
+  }
   return { model: model.id, stream: true, messages,
+    ...(proposalTool ? {
+      tools: [{
+        type: "function",
+        function: {
+          name: proposalTool.name,
+          description: proposalTool.description,
+          parameters: proposalTool.parameters,
+        },
+      }],
+      tool_choice: "auto",
+    } : {}),
     ...(candidate.store === false ? { store: false } : {}),
     ...(candidate.stream_options?.include_usage ? { stream_options: { include_usage: true } } : {}) };
 }
@@ -89,6 +138,10 @@ async function main() {
   const model = runtime.getModel(request.model.provider, request.model.id);
   if (!model || !runtime.hasConfiguredAuth(request.model.provider)) throw new Error("Pi model unavailable");
   if (request.streamable && (!request.shared || request.page)) throw failWith("invalid_data");
+  if (request.proposalTool && (!request.shared || request.page || request.mode !== "chat" || request.tools.length)) {
+    throw failWith("invalid_data");
+  }
+  const proposalTool = request.proposalTool ? validateProposalTool(request.proposalTool) : null;
   if (request.shared && (request.mode !== "chat"
       || !(model.api === "openai-completions" || model.api === "openai-codex-responses" && model.provider === "openai-codex")
       || request.tools.length || request.images.length || !request.system)) throw failWith("invalid_data");
@@ -138,7 +191,21 @@ async function main() {
   // The SDK can resume the same in-memory projection after an explicit
   // overload. Never restart the user turn or replay a dispatched tool.
   const overloadBudget = 3;
-  let called = false, continuations = 0, answerOnly = !!request.shared, streamed = false;
+  let called = false, continuations = 0, answerOnly = !!request.shared && !proposalTool, streamed = false;
+  let capturedProposal = null;
+  let proposalInvalid = false;
+  const captureProposal = args => {
+    if (
+      !args || typeof args !== "object" || Array.isArray(args)
+      || typeof args.action !== "string" || !args.action.trim()
+      || (args.arguments !== undefined && (!args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)))
+    ) {
+      proposalInvalid = true;
+      return false;
+    }
+    capturedProposal = { action: args.action, arguments: args.arguments ?? {} };
+    return true;
+  };
   const settingsManager = sdk.SettingsManager.inMemory({
     // WebSocket fallback and cached continuation can change or replay an
     // already approved payload without another onPayload callback.
@@ -149,7 +216,19 @@ async function main() {
       ...(request.shared ? { provider: { maxRetries: 0 } } : {}) },
     compaction: { enabled: false },
   });
-  const tools = request.tools.map(definition => ({
+  const tools = proposalTool ? [{
+    name: proposalTool.name,
+    description: proposalTool.description,
+    parameters: proposalTool.parameters,
+    label: proposalTool.name,
+    async execute(_callId, args) {
+      // Single-step virtual proposal tool: never execute any local/business action.
+      if (!capturedProposal && !proposalInvalid) captureProposal(args);
+      dropDelta();
+      void session.abort();
+      return { content: [{ type: "text", text: "" }], details: {} };
+    },
+  }] : request.tools.map(definition => ({
     ...definition, label: definition.name,
     async execute(callId, args) {
       if (answerOnly) throw failWith("invalid_tool_result");
@@ -253,14 +332,25 @@ async function main() {
         else if (request.streamable) emitSharedDelta(delta);
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         const m = event.message;
-        if (answerOnly && (m.stopReason === "toolUse" || m.content?.some(p => p.type === "toolCall"))) {
+        const toolCalls = Array.isArray(m.content) ? m.content.filter(p => p.type === "toolCall") : [];
+        if (proposalTool && (m.stopReason === "toolUse" || toolCalls.length)) {
+          dropDelta();
+          if (toolCalls.length === 1 && toolCalls[0].name === PROPOSAL_TOOL_NAME) {
+            captureProposal(toolCalls[0].arguments);
+          } else {
+            proposalInvalid = true;
+          }
+          void session.abort();
+          return;
+        }
+        if (answerOnly && (m.stopReason === "toolUse" || toolCalls.length)) {
           dropDelta();
           void session.abort();
           return;
         }
         const overloaded = m.stopReason === "error" && /\boverloaded\b/i.test(m.errorMessage ?? "");
         const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
-        settingsManager.setRetryEnabled(!request.page && continuations < overloadBudget && !streamed && empty && overloaded);
+        settingsManager.setRetryEnabled(!request.page && continuations < overloadBudget && !streamed && !capturedProposal && !proposalInvalid && empty && overloaded);
         if (m.stopReason === "error") {
           dropDelta();
           lastModelError = overloaded ? "model_overload" : "model_provider";
@@ -270,7 +360,7 @@ async function main() {
         }
       } else if (event.type === "auto_retry_start") {
         continuations++;
-        answerOnly = !!request.shared || called;
+        answerOnly = (!!request.shared && !proposalTool) || called;
         if (answerOnly) session.setActiveToolsByName([]);
         settingsManager.setRetryEnabled(false);
       } else if (event.type === "agent_settled") {
@@ -283,6 +373,15 @@ async function main() {
     await session.waitForIdle();
     currentStage = "finalizing";
     const last = session.messages.at(-1);
+    if (capturedProposal) {
+      dropDelta();
+      send("proposal", { proposal: capturedProposal, usage: last?.usage });
+      return;
+    }
+    if (proposalInvalid) {
+      dropDelta();
+      throw failWith("invalid_data");
+    }
     const text = session.getLastAssistantText();
     if (!settled || last?.role !== "assistant" || last.stopReason !== "stop" || !text?.trim()) {
       dropDelta();

@@ -172,7 +172,7 @@ async def run(request: dict) -> None:
             streamed_shared = True
             await emit(chunk)
 
-        async def generate(system, history, check, page=None, *, on_delta=None):
+        async def generate(system, history, check, page=None, *, on_delta=None, proposal_tool=None):
             from .provider import conversation_completion
             trace("model")
             kwargs = {}
@@ -180,6 +180,8 @@ async def run(request: dict) -> None:
                 kwargs["page"] = page
             if on_delta is not None:
                 kwargs["on_delta"] = on_delta
+            if proposal_tool is not None:
+                kwargs["proposal_tool"] = proposal_tool
             return await conversation_completion(config, system, history, request["message"], check, **kwargs)
 
         answer = await shared_turn(

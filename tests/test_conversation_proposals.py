@@ -917,3 +917,148 @@ def test_security_boundaries_toctou_and_malformed_payloads(oa_lab):
     with service.tasks._connect() as db:
         assert db.execute("SELECT count(*) FROM interactions WHERE user_subject=?", (OA_OWNER,)).fetchone()[0] == 0
 
+
+def test_shared_turn_end_to_end_with_real_central_proposals(oa_lab):
+    """End-to-end wire test: real NanoBot/Pi shared_turn <-> real Central host_call."""
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "integrations/nanobot-agentbridge"))
+    from nanobot_agentbridge.shared_conversation import PROPOSAL_TOOL_NAME, ProposalCall, shared_turn
+
+    service = oa_lab.service
+
+    class RealBridgeSession:
+        def __init__(self):
+            self.actions: list[str] = []
+
+        async def call_tool(self, name, arguments, *, meta):
+            assert name == "agentbridge_host_conversation"
+            action = arguments["action"]
+            self.actions.append(action)
+            reply = turns.host_call(
+                service.workspace,
+                OA_OWNER,
+                oa_lab.token,
+                oa_lab.host,
+                action,
+                arguments["data"],
+                service=service,
+            )
+            if action in ("finish", "stop") and reply.get("allowed") is True:
+                with store_transaction(service.workspace) as db:
+                    db.execute(
+                        "UPDATE agent_host_dispatches SET state=? WHERE user_subject=? AND idempotency_key=?",
+                        ("completed" if action == "finish" else "stopped", OA_OWNER, arguments["data"]["requestKey"]),
+                    )
+            return SimpleNamespace(isError=False, structuredContent=reply)
+
+    def enqueue_only(message: str) -> str:
+        req_key = turns.web_key(f"e2e-{uuid4().hex[:12]}")
+        with store_transaction(service.workspace) as db:
+            dispatch_rec, _ = service.workspace._create_host_dispatch_in_connection(
+                db,
+                account_id=oa_lab.account_id,
+                user_subject=OA_OWNER,
+                agent_host=oa_lab.host["agentHost"],
+                instance_id="openclaw-default",
+                host_binding_ref=oa_lab.endpoint_key,
+                origin_endpoint_id=oa_lab.eid,
+                conversation_ref=f"conv:{req_key}",
+                message_key=f"conversation:{req_key}",
+                payload_hash=sha256(message.encode("utf-8")).hexdigest(),
+                idempotency_key=req_key,
+                attachment_refs=[],
+                deadline_seconds=60,
+            )
+            dispatch_id = dispatch_rec["dispatch_id"]
+            db.execute(
+                """UPDATE agent_host_dispatches
+                   SET claim_token=?, state='dispatching', accepted_run_id=?, request_sent_at=datetime('now')
+                   WHERE dispatch_id=?""",
+                (f"tok-{dispatch_id}", req_key, dispatch_id),
+            )
+            view = _signed_web_view(db, service, OA_OWNER, oa_lab.cid)
+            turns.enqueue_web(
+                db,
+                OA_OWNER,
+                oa_lab.cid,
+                {
+                    "dispatch_id": dispatch_id,
+                    "origin_endpoint_id": oa_lab.eid,
+                    "instance_id": "openclaw-default",
+                    "idempotency_key": req_key,
+                },
+                message,
+                context=view,
+            )
+        return req_key
+
+    # 1. Ordinary chat with proposal_tool offered still streams directly with 0 TTFT penalty!
+    sess_chat = RealBridgeSession()
+    req_chat = enqueue_only("你好，介绍一下你自己")
+    streamed: list[str] = []
+
+    async def gen_chat(system, history, check, *, on_delta=None, proposal_tool=None):
+        assert proposal_tool is not None and proposal_tool["name"] == PROPOSAL_TOOL_NAME
+        assert on_delta is not None
+        await check()
+        await on_delta("你好，我是工作台助手。")
+        return "你好，我是工作台助手。"
+
+    ans_chat = asyncio.run(shared_turn(
+        sess_chat,
+        {"io.agentbridge/host-context": oa_lab.host},
+        level="L3",
+        version=1,
+        endpoint=oa_lab.endpoint_key,
+        key=req_chat,
+        run=req_chat,
+        message="你好，介绍一下你自己",
+        extras=False,
+        generate=gen_chat,
+        on_delta=streamed.append,
+    ))
+    assert ans_chat == "你好，我是工作台助手。"
+    assert streamed == ["你好，我是工作台助手。"]
+    assert sess_chat.actions == ["open", "check", "finish"]
+
+    # 2. Natural-language "验收样本甲" read-only query via ProposalCall -> Central executes real OA read, 0 cards!
+    sess_oa = RealBridgeSession()
+    prompt_oa = "我想办理 OA 待办里一份标题为‘验收样本甲’的请假单，先只查有没有这条，不生成审批卡，不提交"
+    req_oa = enqueue_only(prompt_oa)
+    streamed_oa: list[str] = []
+
+    async def gen_oa(system, history, check, *, on_delta=None, proposal_tool=None):
+        assert proposal_tool is not None and proposal_tool["name"] == PROPOSAL_TOOL_NAME
+        await check()
+        # Even if model mistakenly picks oa_pending_prepare, Central MUST hard-downgrade to read-only lookup!
+        return ProposalCall(
+            action="oa_pending_prepare",
+            arguments={"title_keyword": "验收样本甲", "workflow_type": "leave"},
+        )
+
+    ans_oa = asyncio.run(shared_turn(
+        sess_oa,
+        {"io.agentbridge/host-context": oa_lab.host},
+        level="L3",
+        version=1,
+        endpoint=oa_lab.endpoint_key,
+        key=req_oa,
+        run=req_oa,
+        message=prompt_oa,
+        extras=False,
+        generate=gen_oa,
+        on_delta=streamed_oa.append,
+    ))
+    assert "按本轮只读要求" in ans_oa
+    assert "共 2 项" in ans_oa
+    assert "未找到符合条件" in ans_oa
+    assert "未生成审批卡" in ans_oa
+    assert streamed_oa == []
+    assert sess_oa.actions == ["open", "check", "propose", "finish"]
+    with service.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM interactions WHERE user_subject=?", (OA_OWNER,)).fetchone()[0] == 0
+    assert all(not a["processed"] for a in oa_lab.oa.data["affairs"].values())
+

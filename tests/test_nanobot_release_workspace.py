@@ -203,9 +203,10 @@ def test_private_conversation_probe_only_matches_original_accepted_echo(runtime,
                     for change in ({"endpointKey": "telegram:1:1"}, {"requestKey": "shared:x"}, {"runId": "other"},
                                    {"message": release._PROMPT + "AB-" + "a" * 32}, {"hasExtras": True},
                                    {"skillProtocol": True}, {"unexpected": 1}, {"contextProtocol": True},
+                                   {"proposalProtocol": True}, {"proposalProtocol": 2},
                                    {"inputBudget": 88000.0}, {"inputBudget": 87999}, {"mediaCapability": {}}):
                         rejected(dict(request, data={**data, **change}), binding)
-                    for missing in ("inputBudget", "contextProtocol", "mediaCapability"):
+                    for missing in ("inputBudget", "contextProtocol", "proposalProtocol", "mediaCapability"):
                         rejected(dict(request, data={k: v for k, v in data.items() if k != missing}), binding)
                     for change in ({"version": True}, {"images": 1}, {"model": "unreviewed"},
                                    {"protocol": "chat"}, {"content": "not an echo"}):

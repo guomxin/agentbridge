@@ -58,7 +58,7 @@ class PiRuntime:
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
                      trace=None, message="", images=(), system=None, conversation_check=None, page=None,
-                     streamable=False):
+                     streamable=False, proposal_tool=None):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -79,6 +79,21 @@ class PiRuntime:
             if conversation_check is None or page is not None or central is not None or images or mode != "chat":
                 raise ValueError("Invalid streamable shared request")
             payload["streamable"] = True
+        if proposal_tool is not None:
+            if (
+                conversation_check is None
+                or page is not None
+                or central is not None
+                or images
+                or mode != "chat"
+                or not isinstance(proposal_tool, dict)
+                or proposal_tool.get("name") != "agentbridge_propose_action"
+                or not isinstance(proposal_tool.get("description"), str)
+                or not proposal_tool["description"].strip()
+                or not isinstance(proposal_tool.get("parameters"), dict)
+            ):
+                raise ValueError("Invalid proposal shared request")
+            payload["proposalTool"] = proposal_tool
         if central and central.skill and central.skill.turn_material:
             # The in-memory model gets this turn's data only. Public history retains the original question.
             from nanobot_agentbridge.skill_turn import with_material
@@ -118,6 +133,17 @@ class PiRuntime:
                         if trace is not None:
                             trace("answer_generated")
                         final = event
+                    elif kind == "proposal" and conversation_check is not None and proposal_tool is not None:
+                        prop = event.get("proposal")
+                        if (
+                            attempts < 1
+                            or not isinstance(prop, dict)
+                            or not isinstance(prop.get("action"), str)
+                            or not prop["action"].strip()
+                            or not isinstance(prop.get("arguments"), dict)
+                        ):
+                            raise RuntimeError("Invalid Pi proposal frame")
+                        final = {"proposal": prop, "usage": event.get("usage")}
                     elif kind == "stage" and mode == "chat" and isinstance(event.get("stage"), str):
                         if event["stage"] in ("tool_result_sent", "model_after_tool"):
                             last_stage = event["stage"]

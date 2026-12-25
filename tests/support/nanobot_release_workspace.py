@@ -59,7 +59,7 @@ def _echo_context(data):
     """Only the pinned adapter's routing metadata. No page, file or model request."""
     if not isinstance(data, dict) or set(data) != {
         "endpointKey", "requestKey", "runId", "message", "hasExtras", "skillProtocol",
-        "inputBudget", "contextProtocol", "mediaCapability",
+        "inputBudget", "contextProtocol", "proposalProtocol", "mediaCapability",
     }:
         return False
     media = data["mediaCapability"]
@@ -67,6 +67,7 @@ def _echo_context(data):
         data["hasExtras"] is False
         and type(data["skillProtocol"]) is int and data["skillProtocol"] == 1
         and type(data["contextProtocol"]) is int and data["contextProtocol"] == 1
+        and type(data["proposalProtocol"]) is int and data["proposalProtocol"] == 1
         and type(data["inputBudget"]) is int and data["inputBudget"] == 88_000
         and isinstance(media, dict) and set(media) == {"version", "model", "images", "protocol"}
         and type(media["version"]) is int and media["version"] == 1

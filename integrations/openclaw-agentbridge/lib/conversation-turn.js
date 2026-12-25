@@ -6,6 +6,8 @@ import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } fro
 import { telegramBotRouteRef } from "./telegram-identity.js";
 
 const INPUT_BYTES = 88000;
+const PROPOSAL_PROTOCOL = 1;
+const PROPOSAL_TOOL_NAME = "agentbridge_propose_action";
 export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。";
 export const digest = text => createHash("sha256").update(text).digest("hex");
 const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max && !s.includes("\0") && s.isWellFormed();
@@ -50,9 +52,22 @@ function validHistory(history) {
   return size <= 64000;
 }
 
+function validProposals(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  if (value.version !== PROPOSAL_PROTOCOL || value.toolName !== PROPOSAL_TOOL_NAME) return null;
+  if (!valid(value.promptHint, 4000)) return null;
+  if (!Array.isArray(value.actions) || !value.actions.length) return null;
+  const actions = [];
+  for (const entry of value.actions) {
+    if (!entry || typeof entry !== "object" || !valid(entry.action, 64)) return null;
+    actions.push(entry.action);
+  }
+  return { version: value.version, toolName: value.toolName, promptHint: value.promptHint, actions };
+}
+
 export async function openConversation({client, scope, message, active, mediaCapability}) {
   let projection = {};
-  let reserved = false, completed = false, refused = false, attempts = 0;
+  let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
   const call = (action, data, timeout) => conversationCall(client, action, {...scope, ...data}, timeout);
   async function stop() {
@@ -72,8 +87,57 @@ export async function openConversation({client, scope, message, active, mediaCap
     refused = false;
     return true;
   }
+  async function propose(proposal) {
+    if (
+      !active() || completed || refused || proposed || !projection.proposals || !attempts
+      || !proposal || typeof proposal !== "object" || Array.isArray(proposal)
+      || !projection.proposals.actions.includes(proposal.action)
+      || !proposal.arguments || typeof proposal.arguments !== "object" || Array.isArray(proposal.arguments)
+    ) {
+      return stopTicket();
+    }
+    proposed = true;
+    refused = true;
+    const oldSnapshot = scope.snapshotId;
+    const reply = await call("propose", { proposal: { action: proposal.action, arguments: proposal.arguments } }, 60_000);
+    if (!active()) return stopTicket();
+    if (reply?.mode === "stop") return stopTicket(reply.reason);
+    if (
+      reply?.turnId !== scope.turnId
+      || !valid(reply?.snapshotId, 256)
+      || reply.snapshotId === oldSnapshot
+    ) {
+      return stopTicket();
+    }
+    scope = { ...scope, snapshotId: reply.snapshotId };
+    if (reply.mode === "direct") {
+      if (!valid(reply.directReply, 24000) || [...reply.directReply].length > 12000) return stopTicket();
+      projection = { directReply: reply.directReply };
+      refused = false;
+      return { mode: "direct", directReply: reply.directReply };
+    }
+    if (reply.mode === "synthesize") {
+      const synthHistory = reply.history ?? [];
+      if (
+        !validHistory(synthHistory)
+        || !valid(reply.skillSystem, 98000)
+        || [...reply.skillSystem].length > 49000
+      ) {
+        return stopTicket();
+      }
+      const charged = synthHistory.reduce((size, p) =>
+        size + 96 + Buffer.byteLength(p.prompt) + Buffer.byteLength(p.answer),
+        2048 + Buffer.byteLength(message) + Buffer.byteLength(reply.skillSystem));
+      if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) return stopTicket();
+      projection = { skillSystem: reply.skillSystem };
+      minAttempt = attempts + 1;
+      refused = false;
+      return { mode: "synthesize", history: synthHistory, skillSystem: reply.skillSystem, nextAttempt: minAttempt };
+    }
+    return stopTicket();
+  }
   async function finish(answer) {
-    if (!active() || completed || refused || (projection.directReply ? answer !== projection.directReply : !attempts) || !valid(answer, 80000) || [...answer].length > 40000) return false;
+    if (!active() || completed || refused || (projection.directReply ? answer !== projection.directReply : attempts < minAttempt) || !valid(answer, 80000) || [...answer].length > 40000) return false;
     refused = true;
     const decision = await call("finish", {answer});
     if (decision?.allowed !== true) return false;
@@ -83,7 +147,7 @@ export async function openConversation({client, scope, message, active, mediaCap
   }
   try {
     while (active() && Date.now() < deadline) {
-      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1, ...(mediaCapability?{mediaCapability}:{})}, Math.max(1, deadline - Date.now()));
+      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1, proposalProtocol:PROPOSAL_PROTOCOL, ...(mediaCapability?{mediaCapability}:{})}, Math.max(1, deadline - Date.now()));
       if (reply?.mode === "stop") return stopTicket(reply.reason);
       if (reply?.mode === "wait") {
         reserved = true;
@@ -95,15 +159,19 @@ export async function openConversation({client, scope, message, active, mediaCap
       reserved = true;
       if (!active() || !validHistory(reply.history)) break;
       if ("directReply" in reply) {
-        if ("skillSystem" in reply || reply.history.length || !valid(reply.directReply,24000)
+        if ("skillSystem" in reply || "proposals" in reply || reply.history.length || !valid(reply.directReply,24000)
             || [...reply.directReply].length > 12000) break;
         projection = {directReply:reply.directReply};
       } else if ("skillSystem" in reply) {
-        if (!valid(reply.skillSystem,98000) || [...reply.skillSystem].length > 49000) break;
+        if ("proposals" in reply || !valid(reply.skillSystem,98000) || [...reply.skillSystem].length > 49000) break;
         projection = {skillSystem:reply.skillSystem};
+      } else if ("proposals" in reply) {
+        const proposals = validProposals(reply.proposals);
+        if (!proposals) break;
+        projection = {proposals};
       }
       if ("media" in reply) {
-        if (!mediaCapability || reply.history.length || projection.directReply || !projection.skillSystem) break;
+        if (!mediaCapability || reply.history.length || projection.directReply || !projection.skillSystem || projection.proposals) break;
         validatePage(reply.media,mediaCapability);
         projection.media=reply.media;
       }
@@ -113,7 +181,7 @@ export async function openConversation({client, scope, message, active, mediaCap
           2048 + Buffer.byteLength(projection.media?.prompt ?? message) + Buffer.byteLength(projection.skillSystem || ""));
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
-      return {mode:"shared", message, history:reply.history, ...projection, check, finish, stop,
+      return {mode:"shared", message, history:reply.history, ...projection, check, propose, finish, stop,
         async deliver(answer) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
           const result = await call("deliver", {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1}, 1500);

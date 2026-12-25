@@ -33,6 +33,46 @@ test("Pi Responses sends just the selected page and rejects substituted transpor
   }
 });
 
+test("Pi sharedPayload allows only the single virtual proposal tool and rejects tampering",()=>{
+  const proposalTool={
+    name:"agentbridge_propose_action",
+    description:"受控单步提案",
+    parameters:{type:"object",required:["action","arguments"],properties:{action:{type:"string"},arguments:{type:"object"}}},
+  };
+  const codex={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-5.6-sol"};
+  const reqCodex={history:[],message:"查一下验收样本甲",system,proposalTool};
+  const candCodex={
+    model:codex.id,stream:true,store:false,input:[{role:"user",content:"x"}],
+    tools:[{type:"function",name:"agentbridge_propose_action",description:"ignored",parameters:{}}],
+  };
+  assert.deepEqual(sharedPayload(reqCodex,codex,candCodex),{
+    model:codex.id,stream:true,store:false,
+    input:[{role:"developer",content:system},{role:"user",content:"查一下验收样本甲"}],
+    tools:[{type:"function",name:proposalTool.name,description:proposalTool.description,parameters:proposalTool.parameters}],
+    tool_choice:"auto",
+    parallel_tool_calls:false,
+  });
+
+  const compat={api:"openai-completions",provider:"custom",id:"test-model"};
+  const candCompat={
+    model:compat.id,stream:true,messages:[{role:"user",content:"x"}],
+    tools:[{type:"function",function:{name:"agentbridge_propose_action"}}],
+  };
+  assert.deepEqual(sharedPayload(reqCodex,compat,candCompat),{
+    model:compat.id,stream:true,
+    messages:[{role:"system",content:system},{role:"user",content:"查一下验收样本甲"}],
+    tools:[{type:"function",function:{name:proposalTool.name,description:proposalTool.description,parameters:proposalTool.parameters}}],
+    tool_choice:"auto",
+  });
+
+  // Tampered tool name, extra tool, missing tool, or media page + proposalTool MUST throw.
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[]}));
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[{type:"function",name:"other"}]}));
+  assert.throws(()=>sharedPayload(reqCodex,codex,{...candCodex,tools:[candCodex.tools[0],candCodex.tools[0]]}));
+  assert.throws(()=>sharedPayload({...reqCodex,proposalTool:{...proposalTool,name:"other"}},codex,candCodex));
+  assert.throws(()=>sharedPayload({...reqCodex,page:make("openai-codex/gpt-5.6-sol","responses")},codex,candCodex));
+});
+
 test("OpenClaw standard media SDK verifies the selected model and transforms exactly once", async ()=>{
   const model="gpt-5.6-sol", pinned="openai/"+model, api={config:{}};
   const selected={provider:"openai",id:model,input:["text","image"],api:"openai-responses"};

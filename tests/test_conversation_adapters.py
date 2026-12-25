@@ -78,8 +78,8 @@ def test_one_snapshot_and_recheck_for_every_retry():
     scope = dict(endpointKey="telegram:1:2", requestKey="tg:1:2:3", runId="run")
     turn = dict(scope, turnId="turn", snapshotId="snapshot")
     assert session.calls == [
-        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1)),
-        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1)),
+        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1, proposalProtocol=1)),
+        ("open", dict(scope, message="当前问题", hasExtras=False, skillProtocol=1, inputBudget=88000, contextProtocol=1, proposalProtocol=1)),
         ("check", dict(turn, attempt=1)),
         ("check", dict(turn, attempt=2)),
         ("finish", dict(turn, answer="确认结果")),
@@ -860,3 +860,148 @@ def test_nanobot_and_pi_events_http_wait_ms_validation_and_long_poll(tmp_path, m
             await ledger.close()
 
     asyncio.run(exercise())
+
+
+def test_shared_turn_single_step_proposal_direct_synthesize_and_guards():
+    from hashlib import sha256
+    from nanobot_agentbridge.shared_conversation import PROPOSAL_TOOL_NAME, ProposalCall, SYSTEM_WITH_PROPOSAL
+
+    proposal_bundle = {
+        "version": 1,
+        "toolName": PROPOSAL_TOOL_NAME,
+        "actions": [
+            {"action": "oa_pending_lookup", "effect": "read"},
+            {"action": "taihua_log_query", "effect": "read"},
+        ],
+        "tool": {
+            "name": PROPOSAL_TOOL_NAME,
+            "description": "受控单步提案",
+            "parameters": {"type": "object", "required": ["action", "arguments"], "properties": {}},
+        },
+        "promptHint": "hint",
+    }
+
+    # 1. Ordinary chat with proposals + streamable=True streams immediately and keeps firstTokenAt.
+    opened_stream = dict(OPENED, streamable=True, proposals=proposal_bundle)
+    session_chat = Session(opened_stream, ALLOWED, ALLOWED)
+    deltas = []
+
+    async def gen_ordinary(system, history, check, *, on_delta=None, proposal_tool=None):
+        assert system == SYSTEM_WITH_PROPOSAL
+        assert proposal_tool == proposal_bundle["tool"]
+        assert on_delta is not None
+        await check()
+        await on_delta("你好")
+        return "你好"
+
+    assert run(
+        session_chat, endpoint="workspace:nanobot-office:u1", key="shared:web-1",
+        generate=gen_ordinary, on_delta=deltas.append,
+    ) == "你好"
+    assert deltas == ["你好"]
+    assert session_chat.actions == ["open", "check", "finish"]
+    assert "firstTokenAt" in session_chat.calls[-1][1]
+
+    # 2. Proposal -> Central returns mode="direct" with rotated snapshot S2 -> single model call, finishes on S2.
+    session_direct = Session(
+        opened_stream,
+        ALLOWED,
+        {"mode": "direct", "turnId": "turn", "snapshotId": "snapshot-2", "directReply": "已查完：0条匹配"},
+        ALLOWED,
+    )
+
+    async def gen_propose_direct(system, history, check, *, on_delta=None, proposal_tool=None):
+        assert proposal_tool == proposal_bundle["tool"]
+        await check()
+        return ProposalCall(action="oa_pending_lookup", arguments={"title_keyword": "验收样本甲"})
+
+    assert run(
+        session_direct, endpoint="workspace:nanobot-office:u1", key="shared:web-2",
+        generate=gen_propose_direct, on_delta=deltas.append,
+    ) == "已查完：0条匹配"
+    assert session_direct.actions == ["open", "check", "propose", "finish"]
+    assert session_direct.calls[2][1]["snapshotId"] == "snapshot"
+    assert session_direct.calls[3][1]["snapshotId"] == "snapshot-2"
+    assert "firstTokenAt" not in session_direct.calls[3][1]
+
+    # 3. Proposal -> Central returns mode="synthesize" -> check(attempt=2, S2, loadedHash) + tool-free synth pass.
+    synth_sys = "中央核准日志证据：蓝湾资料"
+    synth_bytes = 2048 + len("当前问题".encode()) + len(synth_sys.encode())
+    session_synth = Session(
+        opened_stream,
+        ALLOWED,
+        {
+            "mode": "synthesize",
+            "turnId": "turn",
+            "snapshotId": "snapshot-2",
+            "history": [],
+            "skillSystem": synth_sys,
+            "inputBytes": synth_bytes,
+            "streamable": False,
+        },
+        ALLOWED,
+        ALLOWED,
+    )
+    gen_calls = []
+
+    async def gen_propose_synth(system, history, check, *, on_delta=None, proposal_tool=None):
+        gen_calls.append((system, history, on_delta is not None, proposal_tool is not None))
+        await check()
+        if len(gen_calls) == 1:
+            return ProposalCall(action="taihua_log_query", arguments={"date": "2026-08-30", "purpose": "review"})
+        return "总结：推进了蓝湾资料。"
+
+    assert run(
+        session_synth, endpoint="workspace:nanobot-office:u1", key="shared:web-3",
+        generate=gen_propose_synth, on_delta=deltas.append,
+    ) == "总结：推进了蓝湾资料。"
+    assert session_synth.actions == ["open", "check", "propose", "check", "finish"]
+    assert session_synth.calls[3][1]["attempt"] == 2
+    assert session_synth.calls[3][1]["snapshotId"] == "snapshot-2"
+    assert session_synth.calls[3][1]["loadedHash"] == sha256(synth_sys.encode("utf-8")).hexdigest()
+    assert gen_calls == [
+        (SYSTEM_WITH_PROPOSAL, HISTORY, True, True),
+        (synth_sys, [], False, False),
+    ]
+
+    # 4. Security guards: unoffered action, unchanged snapshot, or 2nd proposal in synthesize -> STOPPED!
+    session_unoffered = Session(opened_stream, ALLOWED, ALLOWED)
+
+    async def gen_unoffered(system, history, check, *, on_delta=None, proposal_tool=None):
+        await check()
+        return ProposalCall(action="authorize", arguments={})
+
+    assert run(session_unoffered, generate=gen_unoffered) == STOPPED
+    assert session_unoffered.actions == ["open", "check", "stop"]
+
+    session_same_snap = Session(
+        opened_stream,
+        ALLOWED,
+        {"mode": "direct", "turnId": "turn", "snapshotId": "snapshot", "directReply": "伪造未轮换"},
+        ALLOWED,
+    )
+    assert run(session_same_snap, generate=gen_propose_direct) == STOPPED
+    assert session_same_snap.actions == ["open", "check", "propose", "stop"]
+
+    session_loop = Session(
+        opened_stream,
+        ALLOWED,
+        {
+            "mode": "synthesize",
+            "turnId": "turn",
+            "snapshotId": "snapshot-2",
+            "history": [],
+            "skillSystem": synth_sys,
+            "inputBytes": synth_bytes,
+            "streamable": False,
+        },
+        ALLOWED,
+        ALLOWED,
+    )
+
+    async def gen_recursive(system, history, check, *, on_delta=None, proposal_tool=None):
+        await check()
+        return ProposalCall(action="taihua_log_query", arguments={})
+
+    assert run(session_loop, generate=gen_recursive) == STOPPED
+    assert session_loop.actions == ["open", "check", "propose", "check", "stop"]

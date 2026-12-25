@@ -209,7 +209,7 @@ class Host:
                 central.binding_check = original_pair
             version = getattr(central, "conversation_version", None)
             if version is not None or require_shared or (request_key or "").startswith("shared:"):
-                from nanobot_agentbridge.shared_conversation import shared_turn
+                from nanobot_agentbridge.shared_conversation import ProposalCall, shared_turn
 
                 runtime=getattr(self,"runtime",None)
                 selected=getattr(runtime,"model",None)
@@ -226,10 +226,12 @@ class Host:
                     streamed_shared = True
                     emit("delta", chunk)
 
-                async def generate(system, shared_history, check, page=None, *, on_delta=None):
+                async def generate(system, shared_history, check, page=None, *, on_delta=None, proposal_tool=None):
                     invoke_kwargs = {}
                     if page is not None:
                         invoke_kwargs["page"] = page
+                    if proposal_tool is not None:
+                        invoke_kwargs["proposal_tool"] = proposal_tool
                     if on_delta is not None:
                         async def shared_emit(kind, text):
                             if kind == "delta":
@@ -243,6 +245,9 @@ class Host:
                         **invoke_kwargs,
                     )
                     self.ledger.record_usage(run, event.get("usage"))
+                    if "proposal" in event:
+                        prop = event["proposal"]
+                        return ProposalCall(action=prop["action"], arguments=prop.get("arguments") or {})
                     return event["text"]
 
                 answer = await shared_turn(
