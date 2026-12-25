@@ -175,6 +175,27 @@ def reserve(db, keys, tid):
         authorization=NULL,version=NULL,generation=NULL,consumed=NULL""", ((k, tid) for k in keys))
 
 
+def release_dead_owner(db, subject, owner):
+    """Release an unconsumed, unauthorized target reservation only after proving
+    the owning task reached a terminal non-success state with zero unknown or
+    succeeded downstream operations."""
+    if not owner or not _dead_reservation(db, subject, owner):
+        return 0
+    if db.execute(
+        """SELECT 1 FROM task_operations t JOIN operations o
+        ON o.operation_id=t.operation_id AND o.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=? AND o.status IN ('unknown','succeeded')
+        LIMIT 1""",
+        (owner, subject),
+    ).fetchone():
+        return 0
+    return db.execute(
+        """DELETE FROM business_target_claims
+        WHERE owner=? AND authorization IS NULL AND consumed IS NULL""",
+        (owner,),
+    ).rowcount
+
+
 def _target(row, plan, principal):
     subject, system = row["user_subject"], row["system_id"]
     target = plan.get("target") or {}

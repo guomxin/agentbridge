@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Workspace backend modularization (splitting application.py into ephemeral_deltas, formatting, business_actions, projections, and dispatch_pipeline with decomposed shared-dispatch helpers) and 3-host 6-endpoint unified-conversation, streaming, TTFT, and original-card recovery regression coverage. Zero SQLite schema or adapter version changes."
+  "reason": "Release A: unified-conversation OA pending cross-bot fixes (remove cross-conversation implicit listConflict lookup in unified mode, surface WORKFLOW_NOT_SUPPORTED and LOGIN_REQUIRED clearly on prepare failure, and release dead zero-authorization business_target_claims on clean pre-card prepare failure). Zero SQLite schema or adapter version changes."
 }

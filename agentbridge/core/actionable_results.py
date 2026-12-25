@@ -563,6 +563,54 @@ def _cross_source_preparations(service, connection, subject, pending, operation_
     return result
 
 
+def _clean_failed_preparation(connection, subject, task_id):
+    """Return (True, error_code) only when a failed prepare task ended before any
+    authorization, field submission, or unknown/succeeded operation existed."""
+    task = connection.execute(
+        "SELECT status,summary_json FROM agent_tasks WHERE task_id=? AND user_subject=?",
+        (task_id, subject),
+    ).fetchone()
+    if not task or task["status"] != "failed":
+        return False, None
+    if connection.execute(
+        """SELECT 1 FROM task_operations t JOIN write_authorizations a
+        ON a.prepare_operation_id=t.operation_id AND a.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=? LIMIT 1""",
+        (task_id, subject),
+    ).fetchone():
+        return False, None
+    if connection.execute(
+        """SELECT 1 FROM task_operations t JOIN field_submissions f
+        ON f.create_operation_id=t.operation_id AND f.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=? LIMIT 1""",
+        (task_id, subject),
+    ).fetchone():
+        return False, None
+    if connection.execute(
+        """SELECT 1 FROM task_operations t JOIN operations o
+        ON o.operation_id=t.operation_id AND o.user_subject=t.user_subject
+        WHERE t.task_id=? AND t.user_subject=?
+          AND o.status IN ('pending','running','succeeded','unknown')
+        LIMIT 1""",
+        (task_id, subject),
+    ).fetchone():
+        return False, None
+    summary = json.loads(task["summary_json"] or "{}")
+    cmd_err = (summary.get("command") or {}).get("error") or {}
+    code = str(cmd_err.get("code") or "").strip().upper() or None
+    if not code:
+        op_err = connection.execute(
+            """SELECT o.error_code FROM task_operations t JOIN operations o
+            ON o.operation_id=t.operation_id AND o.user_subject=t.user_subject
+            WHERE t.task_id=? AND t.user_subject=? AND o.error_code IS NOT NULL
+            ORDER BY o.rowid DESC LIMIT 1""",
+            (task_id, subject),
+        ).fetchone()
+        if op_err and op_err["error_code"]:
+            code = str(op_err["error_code"]).strip().upper() or None
+    return True, code
+
+
 def _source_preparations(connection, subject, source_task_id, operation_id):
     """Project owned, frozen preparation records; never infer a write result."""
     rows = connection.execute(
@@ -947,6 +995,18 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
         "SELECT task_id FROM agent_tasks WHERE user_subject=? AND agent_host=? AND host_task_key=?", (subject, host_type, host_key),
     ).fetchone()
     if existing:
+        clean_failed, err_code = _clean_failed_preparation(connection, subject, existing[0])
+        if clean_failed:
+            from . import business_target_claims
+            business_target_claims.release_dead_owner(connection, subject, existing[0])
+            if err_code == "WORKFLOW_NOT_SUPPORTED":
+                _fail(
+                    "WORKFLOW_NOT_SUPPORTED",
+                    "所选待办包含暂未适配的表单字段或审批节点，暂不支持自动办理，请前往 OA 人工处理（本次未提交）。",
+                )
+            host_key = f"{host_key}:retry:{uuid4().hex[:12]}"
+            existing = None
+    if existing:
         row = _owned_task(connection, subject, existing[0])
         old = json.loads(row["summary_json"]).get("command") or {}
         _, command = _load_command(connection, subject, existing[0], old.get("commandKey"))
@@ -979,7 +1039,21 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
     if scoped is not None and set(affair_ids) - {row["affair_id"] for row in scoped[0]}:
         _fail("BATCH_REMAINING_SELECTION_INVALID", "只能选择这次重新核对后仍匹配的未触达事项。")
     prepared = _source_preparations(connection, subject, source_task_id, body["operationId"])
-    if any(key in prepared for key in body["targetKeys"]):
+    from . import business_target_claims
+    for key in body["targetKeys"]:
+        entry = prepared.get(key)
+        if not entry:
+            continue
+        if entry.get("state") == "failed":
+            clean_failed, err_code = _clean_failed_preparation(connection, subject, entry["taskId"])
+            if clean_failed:
+                business_target_claims.release_dead_owner(connection, subject, entry["taskId"])
+                if err_code == "WORKFLOW_NOT_SUPPORTED":
+                    _fail(
+                        "WORKFLOW_NOT_SUPPORTED",
+                        "所选待办包含暂未适配的表单字段或审批节点，暂不支持自动办理，请前往 OA 人工处理（本次未提交）。",
+                    )
+                continue
         _fail("ACTION_TARGET_ALREADY_PREPARED", "所选事项已有办理任务，请查看原任务；重新办理前请重新查询待办。")
     selected = _select(service, pending, affair_ids)
     _require_grants(service, subject, selected)
@@ -1155,6 +1229,10 @@ def execute_preparation(service, subject, task_id, command_key, *, runtime_conte
                     host_instance_id=context.get("hostInstanceId"), host_run_id=context.get("hostRunId"),
                     origin_endpoint_id=context.get("endpointId"))
             _record_result(service, subject, task_id, command_key, response)
+            if response.get("status") == "failed":
+                from . import business_target_claims
+                with store_transaction(service.tasks) as connection:
+                    business_target_claims.release_dead_owner(connection, subject, task_id)
             if response.get("status") in {"succeeded", "requires_user_action"}:
                 # Initial invocation and recovery expose the same validated command identity.
                 return {**response, "commandKind": COMMAND_KIND, "capability": command["capabilityName"]}
@@ -1167,6 +1245,9 @@ def execute_preparation(service, subject, task_id, command_key, *, runtime_conte
             if task["status"] in {"active", "running", "waiting_user"}:
                 service.fail_host_task(user_subject=subject, task_id=task_id, error_code=code, message=message,
                     causation_ref=command_key)
+            from . import business_target_claims
+            with store_transaction(service.tasks) as connection:
+                business_target_claims.release_dead_owner(connection, subject, task_id)
             return response
 
 

@@ -647,13 +647,12 @@ def test_failed_oa_query_sets_boundary_and_closes_task(lab, shared_oa, chats, mo
     assert not lab.oa.writes
 
 
-def test_unified_stale_list_on_other_bot_asks_before_using_new_conversation_list(lab, shared_oa, chats):
+def test_unified_new_conversation_list_ignores_stale_list_on_other_bot(lab, shared_oa, chats):
     from agentbridge.core import conversation_heads, conversations
 
     with lab.service.tasks._connect() as db:
         routes = conversations.endpoints(db, OWNER)
         conversation_heads.activate(db, OWNER, routes)
-        eid_one = next(e for e, r in routes.items() if r.get("routeRef") == "one")
         eid_two = next(e for e, r in routes.items() if r.get("routeRef") == "two")
         db.execute("INSERT OR IGNORE INTO conversation_members VALUES(?,?,?)",
                    (lab.cid, eid_two, routes[eid_two]["generation"]))
@@ -668,15 +667,164 @@ def test_unified_stale_list_on_other_bot_asks_before_using_new_conversation_list
         prepared = conversation_heads.prepare(db, OWNER, "web", "switch-b", head["revision"], {"to": conv_b})
         conversation_heads.move(db, prepared, conv_b, "select")
     lab.cid = conv_b
-    # Conversation B gets a list on Web (not delivered on bot "one").
+    # Conversation B gets a list on Web (not mirrored on bot "one").
     _, list_b = shared_oa(QUERY)
     displayed(lab)
     assert list_b and list_b != first.task
-    # Unquoted ordinal on bot "one" still showing Conv A's open list must clarify, not act on Conv B.
-    ambiguous = chats("办理第 1 项待办")
-    assert not ambiguous.task and "回复" in ambiguous.text and "本次未办理" in ambiguous.text, ambiguous.text
-    # Explicit "最近清单" bypasses ambiguity and uses Conv B's list.
-    explicit = chats("办理最近清单第 1 项待办")
-    assert explicit.task
-    assert lab.service.tasks.get_task(explicit.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"] == list_b
+    # In unified mode, unquoted ordinal on bot "one" targets Conv B's active list
+    # without being blocked by an older list from Conv A.
+    prepared_turn = chats("办理第 1 项待办")
+    assert prepared_turn.task, prepared_turn.text
+    assert lab.service.tasks.get_task(prepared_turn.task, user_subject=OWNER)["summary"]["command"]["sourceTaskId"] == list_b
     assert not lab.oa.writes
+
+
+def test_unified_unsupported_workflow_prepare_surfaces_reason_releases_claim_and_avoids_duplicate_deadlock(
+    lab, shared_oa, chats, monkeypatch
+):
+    from agentbridge.core import conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        routes = conversations.endpoints(db, OWNER)
+        conversation_heads.activate(db, OWNER, routes)
+    _, list_task = shared_oa(QUERY)
+    displayed(lab)
+    assert list_task
+
+    real_invoke = lab.service.invoke
+
+    def fake_invoke(*args, **kwargs):
+        cap = kwargs.get("capability_name") or (args[1] if len(args) > 1 else "")
+        if str(cap).endswith(".prepare"):
+            task_id = kwargs.get("task_id")
+            if task_id:
+                lab.service.fail_host_task(
+                    user_subject=OWNER,
+                    task_id=task_id,
+                    error_code="WORKFLOW_NOT_SUPPORTED",
+                    message="The pending workflow exposes fields outside the registered profile.",
+                    causation_ref=kwargs.get("request_id") or "unsupported",
+                )
+            return {
+                "status": "failed",
+                "operationId": "op-unsupported-test",
+                "error": {
+                    "code": "WORKFLOW_NOT_SUPPORTED",
+                    "message": "The pending workflow exposes fields outside the registered profile.",
+                },
+                "result": None,
+            }
+        return real_invoke(*args, **kwargs)
+
+    monkeypatch.setattr(lab.service, "invoke", fake_invoke)
+
+    first = chats("办理第 1 项待办")
+    assert "暂不支持自动办理" in first.text and "OA 人工处理" in first.text, first.text
+    assert "查看原任务" not in first.text
+    with lab.service.tasks._connect() as db:
+        reason1 = db.execute(
+            "SELECT json_extract(options,'$.decision.reason') FROM conversation_turn_contexts WHERE turn=?",
+            (first.turn,),
+        ).fetchone()[0]
+        assert reason1 == "pending_unsupported"
+        # Dead target claim for the failed prepare must be released immediately.
+        dead_claims = db.execute(
+            """SELECT count(*) FROM business_target_claims c
+               JOIN agent_tasks t ON t.task_id=c.owner
+               WHERE c.consumed IS NULL AND t.status='failed'"""
+        ).fetchone()[0]
+        assert dead_claims == 0
+        task_count_after_first = db.execute("SELECT count(*) FROM agent_tasks").fetchone()[0]
+
+    # Repeat attempt on the same list must ALSO report unsupported workflow cleanly,
+    # never falsely claiming "已有办理任务，请从原任务继续", and without spawning a second failed task.
+    second = chats("办理第 1 项待办")
+    assert "暂不支持自动办理" in second.text and "OA 人工处理" in second.text, second.text
+    assert "已有办理任务" not in second.text and "原任务继续" not in second.text
+    with lab.service.tasks._connect() as db:
+        reason2 = db.execute(
+            "SELECT json_extract(options,'$.decision.reason') FROM conversation_turn_contexts WHERE turn=?",
+            (second.turn,),
+        ).fetchone()[0]
+        assert reason2 == "pending_unsupported"
+        assert db.execute("SELECT count(*) FROM agent_tasks").fetchone()[0] == task_count_after_first
+        assert db.execute("SELECT count(*) FROM business_target_claims WHERE consumed IS NULL").fetchone()[0] == 0
+
+    # Cross-endpoint attempt (Web after Telegram) on the same list must ALSO report
+    # unsupported workflow cleanly via _source_preparations without duplicate tasks.
+    web_reply, web_task = shared_oa("办理第 1 项待办")
+    assert web_task is None
+    assert "暂不支持自动办理" in web_reply and "OA 人工处理" in web_reply, web_reply
+    assert "已有办理任务" not in web_reply and "原任务继续" not in web_reply
+    with lab.service.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM agent_tasks").fetchone()[0] == task_count_after_first
+        assert db.execute("SELECT count(*) FROM business_target_claims WHERE consumed IS NULL").fetchone()[0] == 0
+    assert not lab.oa.writes
+
+
+def test_clean_failed_prepare_releases_claim_and_allows_retry_while_unknown_keeps_lock(
+    lab, shared_oa, chats, monkeypatch
+):
+    from agentbridge.core import business_target_claims, conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        routes = conversations.endpoints(db, OWNER)
+        conversation_heads.activate(db, OWNER, routes)
+    _, list_task = shared_oa(QUERY)
+    displayed(lab)
+    assert list_task
+
+    real_invoke = lab.service.invoke
+    fail_once = {"remaining": 1}
+
+    def flaky_invoke(*args, **kwargs):
+        cap = kwargs.get("capability_name") or (args[1] if len(args) > 1 else "")
+        if str(cap).endswith(".prepare") and fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            task_id = kwargs.get("task_id")
+            if task_id:
+                lab.service.fail_host_task(
+                    user_subject=OWNER,
+                    task_id=task_id,
+                    error_code="TRANSIENT_UPSTREAM_TIMEOUT",
+                    message="temporary timeout before card creation",
+                    causation_ref=kwargs.get("request_id") or "flaky",
+                )
+            return {
+                "status": "failed",
+                "operationId": "op-transient-test",
+                "error": {"code": "TRANSIENT_UPSTREAM_TIMEOUT", "message": "temporary timeout"},
+                "result": None,
+            }
+        return real_invoke(*args, **kwargs)
+
+    monkeypatch.setattr(lab.service, "invoke", flaky_invoke)
+
+    first = chats("办理第 1 项待办")
+    assert "未完成" in first.text and "未提交" in first.text
+    with lab.service.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM business_target_claims WHERE consumed IS NULL").fetchone()[0] == 0
+
+    # Retrying after a clean pre-card transient failure succeeds instead of hitting pending_duplicate.
+    retry = chats("办理第 1 项待办")
+    assert retry.task and "发起核对" in retry.text, retry.text
+    assert not lab.oa.writes
+
+    # Guard check: release_dead_owner NEVER deletes a claim if the task has an unknown operation.
+    with lab.service.tasks._connect() as db:
+        op_id = db.execute(
+            "SELECT operation_id FROM task_operations WHERE task_id=? AND user_subject=? LIMIT 1",
+            (retry.task, OWNER),
+        ).fetchone()[0]
+        db.execute("UPDATE agent_tasks SET status='failed' WHERE task_id=?", (retry.task,))
+        db.execute("UPDATE operations SET status='unknown' WHERE operation_id=?", (op_id,))
+        # Ensure an unconsumed claim exists for retry.task and confirm release_dead_owner refuses to release it.
+        db.execute(
+            "INSERT OR REPLACE INTO business_target_claims(target,owner) VALUES('t-unknown-guard',?)",
+            (retry.task,),
+        )
+        assert business_target_claims.release_dead_owner(db, OWNER, retry.task) == 0
+        assert db.execute(
+            "SELECT 1 FROM business_target_claims WHERE target='t-unknown-guard' AND owner=?",
+            (retry.task,),
+        ).fetchone() is not None

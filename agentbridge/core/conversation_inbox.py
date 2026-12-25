@@ -285,24 +285,10 @@ def locate(db, service, row, prompt):
     before = row["created"]
     from . import conversation_heads
     if conversation_heads.enabled(db, subject):
-        # The authenticated head has already chosen a conversation. Its
-        # frozen context contains eligible receipts from all member routes.
-        # Never relocate implicit instructions to another conversation.
-        newest = next(_delivered(db, service, subject, routes, eid, incoming,
-                                 before=min(before, opts["presentedBefore"]), kind=kind), None)
-        if newest and newest["conversation"] != row["conversation"]:
-            conflict = newest["presented"] >= conv.cursor(db, subject, eid)["changed"]
-            if not conflict and _has_open_local(db, service, row, kind, family):
-                if kind == "list":
-                    try:
-                        conflict = _open_rows(db, service, newest, family)
-                    except (actions.ActionableResultError, ValueError, PermissionError):
-                        conflict = False
-                else:
-                    conflict = True
-            if conflict:
-                db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.listConflict',?)
-                           WHERE turn=?""", (kind, row["id"]))
+        # The authenticated head has already chosen the active conversation.
+        # Unquoted instructions stay strictly scoped to the active conversation
+        # instead of pulling older lists or tasks from other conversations into
+        # conflict. Explicit replyTo references are handled earlier by quoted().
         return row
     if kind == "list":
         # Explicit references to this view outrank older deliveries in other

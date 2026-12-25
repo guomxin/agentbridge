@@ -43,6 +43,7 @@ _CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA �
 _EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
 _UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
 _CLARIFY = "请说明要查看或办理哪一项，例如「查看第 2 条详情」或「办理第 2 项待办」。"
+_UNSUPPORTED_WORKFLOW = "所选待办包含暂未适配的表单字段或审批节点，暂不支持自动办理，请前往 OA 人工处理（本次未提交）。"
 INCOMPLETE = "未能核实完整的 OA 待办清单，本次未办理。请重新发送「查询我的 OA 待办」后再选择。"
 
 
@@ -853,6 +854,12 @@ def _prepare(service, subject, registration, task_id, command, workspace, lease_
         },
     )
     if result["status"] not in {"succeeded", "requires_user_action"}:
+        err = result.get("error") or {}
+        code = str(err.get("code") or "").strip().upper()
+        if code == "WORKFLOW_NOT_SUPPORTED":
+            raise PendingError(_UNSUPPORTED_WORKFLOW, outcome="decline", reason="pending_unsupported")
+        if code == "LOGIN_REQUIRED":
+            raise PendingError("OA 登录状态已失效，请发送「登录 OA」验证后重新核对待办（本次未提交）。", outcome="decline", reason="oa_login")
         raise PendingError("本次准备未完成，请查看原任务，未提交办理。", outcome="decline", reason="pending_incomplete")
     return f"已为所选 {len(command['selectedItems'])} 项 OA 待办发起核对，尚未提交。"
 
@@ -1003,6 +1010,8 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
             )
         return {"taskId": task_id, "profile": kind, "reply": reply, "skill": skill}
     except actions.ActionableResultError as exc:
+        if exc.code == "WORKFLOW_NOT_SUPPORTED":
+            raise PendingError(_UNSUPPORTED_WORKFLOW, outcome="decline", reason="pending_unsupported") from exc
         if exc.code == "ACTION_REFRESH_CHANGED":
             raise PendingError("所选待办已变化或不再待办，请重新查询核对。本次没有提交。", outcome="reselect", reason="pending_changed")
         if exc.code == "ACTION_TARGET_ALREADY_PREPARED":
