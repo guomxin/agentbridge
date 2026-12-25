@@ -167,6 +167,8 @@ class Ledger:
             raise
         self.active = {}
         self.locks = {}
+        self._waiters = {}
+        self._closed = False
 
     def lookup(self, binding, key):
         return self.db.execute("SELECT * FROM runs WHERE binding=? AND key=?", (binding, key)).fetchone()
@@ -186,10 +188,12 @@ class Ledger:
         row = self.snapshot(run, subject=subject, endpoint=endpoint, conversation=conversation)
         answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id,
                                  empty_plan=empty_plan, expected_plan_id=expected_plan_id)
+        notified = False
         with self.db:
             changed = self.db.execute("UPDATE runs SET state='completed',answer=? WHERE id=? AND binding=? AND state='unknown'",
                                       (answer, run, row["binding"]))
             if changed.rowcount:
+                notified = True
                 self.event(run, "completed", "")
                 self.db.execute(
                     """UPDATE run_diagnostics
@@ -201,6 +205,8 @@ class Ledger:
                        WHERE run=?""",
                     (task_id, time.time(), run),
                 )
+        if notified:
+            self._notify(run)
 
     def accept(self, subject, binding, key, digest, prompt, execute):
         with self.db:
@@ -356,6 +362,7 @@ class Ledger:
                         stage = kind
                     with self.db:
                         self.event(run, kind, text)
+                    self._notify(run)
                     if kind in ("tool_started", "tool_finished"):
                         self.record_step(run, kind, tool=text)
                 answer = await execute(run, history[::-1], emit)
@@ -377,6 +384,12 @@ class Ledger:
                                                run, stage, category)
         else:
             self.finish(run, "completed", answer)
+
+    def _notify(self, run):
+        waiters = self._waiters.get(run)
+        if waiters:
+            for waiter in tuple(waiters):
+                waiter.set()
 
     def event(self, run, kind, text):
         self.db.execute("INSERT INTO events(run,kind,text) VALUES(?,?,?)", (run, kind, text))
@@ -400,9 +413,11 @@ class Ledger:
     def finish(self, run, state, answer=None, *, failure_stage=None, failure_category=None):
         tt = _transport_helpers()
         now = time.time()
+        notified = False
         with self.db:
             changed = self.db.execute("UPDATE runs SET state=?,answer=? WHERE id=? AND state='accepted'", (state, answer, run))
             if changed.rowcount:
+                notified = True
                 self.event(run, state, "")
                 diag = self.db.execute(
                     "SELECT last_confirmed_stage, task_id FROM run_diagnostics WHERE run=?",
@@ -433,10 +448,39 @@ class Ledger:
                        WHERE run=?""",
                     (final_stage, f_stage, f_cat, state, rec, now, run),
                 )
+        if notified:
+            self._notify(run)
 
     def events(self, run, after):
         rows = self.db.execute("SELECT sequence,kind,text FROM events WHERE run=? AND sequence>? ORDER BY sequence LIMIT 200", (run, after))
         return [dict(row) for row in rows]
+
+    async def wait_for_events(self, binding, key, run, after, *, wait_ms=0):
+        row = self.lookup(binding, key)
+        items = self.events(run, after)
+        timeout_ms = min(max(int(wait_ms), 0), 250)
+        if items or not row or row["state"] != "accepted" or timeout_ms <= 0 or self._closed:
+            return row, items
+        waiter = asyncio.Event()
+        bucket = self._waiters.setdefault(run, set())
+        bucket.add(waiter)
+        try:
+            row = self.lookup(binding, key)
+            items = self.events(run, after)
+            if not items and row and row["state"] == "accepted" and not self._closed:
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=timeout_ms / 1000.0)
+                except TimeoutError:
+                    pass
+                if self._closed:
+                    return row, items
+                row = self.lookup(binding, key)
+                items = self.events(run, after)
+            return row, items
+        finally:
+            bucket.discard(waiter)
+            if not bucket:
+                self._waiters.pop(run, None)
 
     async def stop(self, run, state, *, failure_category=None):
         job = self.active.get(run)
@@ -447,6 +491,9 @@ class Ledger:
             await asyncio.gather(job, return_exceptions=True)
 
     async def close(self):
+        self._closed = True
+        for run in tuple(self._waiters):
+            self._notify(run)
         await asyncio.gather(*(self.stop(run, "unknown", failure_category="process_restart") for run in tuple(self.active)))
         self.db.close()
         self.lock.close()

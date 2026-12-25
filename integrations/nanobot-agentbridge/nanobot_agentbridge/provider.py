@@ -1,12 +1,107 @@
 """Keep provider diagnostics outside SDK text, history and Workspace events."""
+import asyncio
+from contextlib import suppress
 from dataclasses import replace
+import inspect
+import time
 
 from nanobot.providers.factory import make_provider
 
 
-async def conversation_completion(config, system, history, prompt, check, *, page=None):
+_STREAM_FLUSH_INTERVAL = 0.065
+_STREAM_FLUSH_CHARS = 256
+
+
+class _DeltaCoalescer:
+    """Emit the first visible token immediately, then coalesce subsequent chunks."""
+
+    def __init__(self, emit, *, interval: float = _STREAM_FLUSH_INTERVAL, max_chars: int = _STREAM_FLUSH_CHARS):
+        self._emit = emit
+        self._interval = interval
+        self._max_chars = max_chars
+        self._buf: list[str] = []
+        self._buf_len = 0
+        self._last_flush = 0.0
+        self._emitted_any = False
+        self._has_visible = False
+        self._timer: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self._closed = False
+
+    @property
+    def emitted(self) -> bool:
+        return self._emitted_any
+
+    async def _send(self, text: str) -> None:
+        if not text:
+            return
+        self._emitted_any = True
+        self._last_flush = time.monotonic()
+        res = self._emit(text)
+        if inspect.isawaitable(res):
+            await res
+
+    async def push(self, text: str) -> None:
+        if not isinstance(text, str) or not text or self._closed:
+            return
+        if not self._has_visible:
+            if text.strip():
+                self._has_visible = True
+            async with self._lock:
+                if self._closed:
+                    return
+                await self._send(text)
+            return
+        self._buf.append(text)
+        self._buf_len += len(text)
+        now = time.monotonic()
+        if now - self._last_flush >= self._interval or self._buf_len >= self._max_chars:
+            self._wake.set()
+            await self.flush()
+        elif self._timer is None or self._timer.done():
+            self._wake.clear()
+            self._timer = asyncio.create_task(self._delayed_flush())
+
+    async def _delayed_flush(self) -> None:
+        delay = max(0.0, self._interval - (time.monotonic() - self._last_flush))
+        if delay > 0:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+        if not self._closed:
+            await self.flush()
+
+    async def flush(self) -> None:
+        async with self._lock:
+            if self._closed or not self._buf:
+                return
+            chunk = "".join(self._buf)
+            self._buf.clear()
+            self._buf_len = 0
+            await self._send(chunk)
+
+    async def close(self, *, flush: bool) -> None:
+        if not flush:
+            self._closed = True
+        self._wake.set()
+        timer = self._timer
+        self._timer = None
+        if timer is not None and not timer.done():
+            with suppress(asyncio.CancelledError):
+                await timer
+        if flush:
+            await self.flush()
+        self._closed = True
+        self._buf.clear()
+        self._buf_len = 0
+
+
+async def conversation_completion(config, system, history, prompt, check, *, page=None, on_delta=None):
     """Run the SDK provider without a local session, agent loop or tool catalog."""
     from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+
+    if page is not None and on_delta is not None:
+        raise ValueError("Shared media pages cannot stream deltas")
 
     config.agents.defaults.fallback_models = []
     model = config.resolve_preset().model
@@ -25,6 +120,9 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
         options["tool_choice"] = "none"
     if provider._extra_body:
         raise ValueError("Unsupported shared conversation provider")
+    coalescer = _DeltaCoalescer(on_delta) if on_delta is not None else None
+    if coalescer is not None:
+        options["on_content_delta"] = coalescer.push
     messages = [{"role": "system", "content": system}]
     for pair in history:
         messages.append({"role": "user", "content": pair["prompt"]})
@@ -41,13 +139,20 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
     attempt = provider.chat_stream
 
     async def checked_attempt(**kwargs):
+        if coalescer is not None and coalescer.emitted:
+            raise RuntimeError("Cannot retry after streaming shared delta")
         if chat:
             api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
             if api.preferred_api != "chat_completions" or provider._hosted_web_search_enabled():
                 raise ValueError("Shared conversations require chat completions")
+        delta_cb = kwargs.get("on_content_delta")
+        bad_delta = (delta_cb is not None) if coalescer is None else (not callable(delta_cb))
         if (kwargs.get("messages") != messages or kwargs.get("model") != model or kwargs.get("tools")
                 or kwargs.get("provider_context") is not None or provider._extra_body
-                or kwargs.get("tool_choice") != options.get("tool_choice")):
+                or kwargs.get("tool_choice") != options.get("tool_choice")
+                or bad_delta
+                or kwargs.get("on_thinking_delta") is not None
+                or kwargs.get("on_tool_call_delta") is not None):
             raise ValueError("Unexpected shared conversation input")
         await check()
         return await attempt(**kwargs)
@@ -57,13 +162,21 @@ async def conversation_completion(config, system, history, prompt, check, *, pag
     send = checked_attempt if page else provider.chat_stream_with_retry
     try:
         result = await send(messages=deepcopy(messages), tools=None, model=model, **options)
+    except BaseException:
+        if coalescer is not None:
+            await coalescer.close(flush=False)
+        raise
     finally:
         # A provider retaining the wrapper also retains the selected page.
         provider.chat_stream = attempt
         if callable(close := getattr(provider, "aclose", None)):
             await close()
     if result.finish_reason != "stop" or result.tool_calls:
+        if coalescer is not None:
+            await coalescer.close(flush=False)
         raise RuntimeError("Incomplete shared reply")
+    if coalescer is not None:
+        await coalescer.close(flush=True)
     return result.content
 
 

@@ -62,10 +62,15 @@ def sdk(monkeypatch):
         if getattr(route.provider, "revoked", False) and len(events) > 1:
             raise PermissionError()
 
-    def run():
-        return asyncio.run(bridge.conversation_completion(config, "中央约束", HISTORY, "本次问题", check))
+    def run(*, on_delta=None, page=None):
+        kwargs = {}
+        if on_delta is not None:
+            kwargs["on_delta"] = on_delta
+        if page is not None:
+            kwargs["page"] = page
+        return asyncio.run(bridge.conversation_completion(config, "中央约束", HISTORY, "本次问题", check, **kwargs))
 
-    route.run, route.events, route.defaults = run, events, defaults
+    route.run, route.events, route.defaults, route.bridge = run, events, defaults, bridge
     return route
 
 
@@ -119,3 +124,78 @@ def test_generic_responses_and_hosted_tools_remain_blocked(sdk, search):
     with pytest.raises(ValueError, match="chat completions"):
         sdk.run()
     assert not sdk.events
+
+
+def test_streamable_oauth_emits_first_delta_immediately_throttles_and_blocks_retry(sdk):
+    emitted = []
+
+    async def chat_stream_once(**options):
+        sdk.events.append(options)
+        cb = options["on_content_delta"]
+        assert callable(cb)
+        await cb("首")
+        # Immediate first visible delta must already be delivered before later chunks.
+        assert emitted == ["首"]
+        await cb("段")
+        await cb("后")
+        await cb("续")
+        return SimpleNamespace(finish_reason="stop", tool_calls=[], content="首段后续", provider_state="native")
+
+    async def single_call(**options):
+        return await sdk.provider.chat_stream(**options)
+
+    sdk.provider.chat_stream = chat_stream_once
+    sdk.provider.chat_stream_with_retry = single_call
+    assert sdk.run(on_delta=emitted.append) == "首段后续"
+    assert emitted[0] == "首"
+    assert "".join(emitted) == "首段后续"
+    # Coalesced rapid chunks into at most 2 emits (immediate first + flushed tail).
+    assert len(emitted) == 2
+
+    # Retrying after any delta has streamed MUST fail closed before a second request.
+    emitted.clear()
+    sdk.events.clear()
+
+    async def retry_after_stream(**options):
+        await sdk.provider.chat_stream(**options)
+        return await sdk.provider.chat_stream(**options)
+
+    sdk.provider.chat_stream_with_retry = retry_after_stream
+    with pytest.raises(RuntimeError, match="Cannot retry after streaming"):
+        sdk.run(on_delta=emitted.append)
+    assert emitted == ["首"]
+    assert sdk.events.count("check") == 1
+
+
+def test_streamable_drops_tail_on_incomplete_and_rejects_media_page(sdk):
+    emitted = []
+
+    async def incomplete_stream(**options):
+        cb = options["on_content_delta"]
+        await cb("首")
+        await cb("残片")
+        return SimpleNamespace(finish_reason="length", tool_calls=[], content="首残片", provider_state="native")
+
+    async def single_call(**options):
+        return await sdk.provider.chat_stream(**options)
+
+    sdk.provider.chat_stream = incomplete_stream
+    sdk.provider.chat_stream_with_retry = single_call
+    with pytest.raises(RuntimeError, match="Incomplete shared reply"):
+        sdk.run(on_delta=emitted.append)
+    assert emitted == ["首"]
+
+    with pytest.raises(ValueError, match="media pages cannot stream"):
+        sdk.run(on_delta=emitted.append, page={"prompt": "x", "proof": {}})
+
+
+@pytest.mark.parametrize("retry", [
+    {"on_content_delta": lambda _x: None},
+    {"on_thinking_delta": lambda _x: None},
+    {"on_tool_call_delta": lambda _x: None},
+])
+def test_non_streamable_rejects_injected_stream_callbacks(sdk, retry):
+    sdk.provider.retry = retry
+    with pytest.raises(ValueError, match="Unexpected"):
+        sdk.run()
+    assert len(sdk.events) == 2

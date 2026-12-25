@@ -28,6 +28,7 @@ class RunCoordinator:
             self._lock.close()
             raise RuntimeError("NanoBot instance already has a run coordinator") from None
         self._tasks: dict[str, asyncio.Task] = {}
+        self._waiters: dict[str, set[asyncio.Event]] = {}
         self._closed = False
         try:
             self._db = sqlite3.connect(directory / "runs.sqlite3")
@@ -169,9 +170,11 @@ class RunCoordinator:
             if not isinstance(public_text, str):
                 raise TypeError("Only public text may enter the Workspace stream")
             with self._db:
-                self._db.execute("""INSERT INTO run_events(run_id,kind,text)
+                inserted = self._db.execute("""INSERT INTO run_events(run_id,kind,text)
                     SELECT run_id,'delta',? FROM runs WHERE run_id=? AND state='accepted'""",
                     (public_text, run_id))
+            if inserted.rowcount:
+                self._notify(run_id)
         try:
             answer = await execute(run_id, emit)
             if not isinstance(answer, str):
@@ -189,6 +192,12 @@ class RunCoordinator:
                 run_id, f_stage, f_cat)
         else:
             self._finish(run_id, "completed", answer)
+
+    def _notify(self, run_id: str) -> None:
+        waiters = self._waiters.get(run_id)
+        if waiters:
+            for waiter in tuple(waiters):
+                waiter.set()
 
     def _event(self, run_id: str, kind: str, text: str = "") -> None:
         self._db.execute("INSERT INTO run_events(run_id,kind,text) VALUES (?,?,?)",
@@ -312,11 +321,13 @@ class RunCoordinator:
                 failure_stage: str | None = None, failure_category: str | None = None) -> None:
         from .turn_transport import recovery_policy, sanitize_category, sanitize_stage
         now = time.time()
+        notified = False
         with self._db:
             updated = self._db.execute(
                 "UPDATE runs SET state=?, answer=? WHERE run_id=? AND state='accepted'",
                 (state, answer, run_id))
             if updated.rowcount:
+                notified = True
                 self._event(run_id, state)
                 diag = self._db.execute(
                     "SELECT last_confirmed_stage, task_id FROM run_diagnostics WHERE run_id=?",
@@ -347,6 +358,8 @@ class RunCoordinator:
                        WHERE run_id=?""",
                     (final_stage, f_stage, f_cat, state, rec, now, run_id),
                 )
+        if notified:
+            self._notify(run_id)
 
     def reconcile_verified(self, run_id: str, *, subject: str, endpoint: str, conversation: str,
                            task_id: str, operation: dict | None=None, expected_capability: str="oa.leave.save_draft",
@@ -358,11 +371,13 @@ class RunCoordinator:
         answer = verified_answer(subject, endpoint, task_id, operation, expected_capability, batch_snapshot, expected_batch_id,
                                  empty_plan=empty_plan, expected_plan_id=expected_plan_id)
         if original["state"] == "unknown":
+            notified = False
             with self._db:
                 updated = self._db.execute("""UPDATE runs SET state='completed',answer=? WHERE run_id=? AND
                     subject=? AND endpoint=? AND conversation=? AND state='unknown'""",
                     (answer,run_id,subject,endpoint,conversation))
                 if updated.rowcount:
+                    notified = True
                     self._event(run_id, "completed")
                     self._db.execute(
                         """UPDATE run_diagnostics
@@ -374,6 +389,8 @@ class RunCoordinator:
                            WHERE run_id=?""",
                         (task_id, time.time(), run_id),
                     )
+            if notified:
+                self._notify(run_id)
         return self.snapshot(run_id, **binding)
 
     @staticmethod
@@ -407,6 +424,43 @@ class RunCoordinator:
             """SELECT sequence,kind,text FROM run_events WHERE run_id=? AND sequence>?
                ORDER BY sequence LIMIT 200""", (run_id, after))]
 
+    async def wait_for_events(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        wait_ms: int = 0,
+        subject: str,
+        endpoint: str,
+        conversation: str,
+    ) -> tuple[dict, list[dict]]:
+        binding = dict(subject=subject, endpoint=endpoint, conversation=conversation)
+        snap = self.snapshot(run_id, **binding)
+        items = self.events(run_id, after=after, **binding)
+        timeout_ms = min(max(int(wait_ms), 0), 250)
+        if items or snap["state"] != "accepted" or timeout_ms <= 0 or self._closed:
+            return snap, items
+        waiter = asyncio.Event()
+        bucket = self._waiters.setdefault(run_id, set())
+        bucket.add(waiter)
+        try:
+            snap = self.snapshot(run_id, **binding)
+            items = self.events(run_id, after=after, **binding)
+            if not items and snap["state"] == "accepted" and not self._closed:
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=timeout_ms / 1000.0)
+                except TimeoutError:
+                    pass
+                if self._closed:
+                    return snap, items
+                snap = self.snapshot(run_id, **binding)
+                items = self.events(run_id, after=after, **binding)
+            return snap, items
+        finally:
+            bucket.discard(waiter)
+            if not bucket:
+                self._waiters.pop(run_id, None)
+
     async def cancel(self, run_id: str, *, subject: str, endpoint: str, conversation: str) -> dict:
         binding = dict(subject=subject, endpoint=endpoint, conversation=conversation)
         self.snapshot(run_id, **binding)
@@ -422,6 +476,8 @@ class RunCoordinator:
         if self._closed:
             return
         self._closed = True
+        for run_id in tuple(self._waiters):
+            self._notify(run_id)
         pending = list(self._tasks.items())
         for run_id, task in pending:
             self._finish(run_id, "unknown", failure_stage="host", failure_category="process_restart")

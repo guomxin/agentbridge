@@ -4,6 +4,8 @@ import asyncio
 import base64
 from hashlib import sha256
 from contextlib import suppress
+import inspect
+import time
 
 
 INPUT_BYTES = 88_000
@@ -76,7 +78,7 @@ async def _call(session, meta, action, data):
 
 
 async def shared_turn(session, meta, *, level, version, endpoint, key, run, message, extras, generate,
-                      require_shared=False, media_capability=None):
+                      require_shared=False, media_capability=None, on_delta=None):
     """Return None only for an isolated legacy request. Never stream unverified output."""
     explicit = require_shared or (isinstance(key, str) and key.startswith("shared:"))
     if version is None and not explicit:
@@ -92,6 +94,7 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
     completed = False
     attempts = 0
     denied = False
+    first_token_at = None
 
     receipt = {}
 
@@ -133,6 +136,14 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
         opened = True
         if extras:
             return STOPPED
+        streamable = (
+            reply.get("streamable") is True
+            and "directReply" not in reply
+            and "skillSystem" not in reply
+            and "media" not in reply
+            and not extras
+            and not endpoint.startswith("telegram:")
+        )
         history = _history(reply.get("history"))
         if "directReply" in reply:
             answer = reply["directReply"]
@@ -154,10 +165,29 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
             charged += sum(96 + len(p["prompt"].encode()) + len(p["answer"].encode()) for p in history)
             if charged > INPUT_BYTES or reply.get("inputBytes", charged) != charged:
                 return STOPPED
-            answer = await generate(system, history, check, page) if page else await generate(system, history, check)
+            if page:
+                answer = await generate(system, history, check, page)
+            elif streamable and on_delta is not None:
+                async def handle_delta(chunk):
+                    nonlocal first_token_at
+                    if not attempts or denied or not isinstance(chunk, str) or not chunk:
+                        return
+                    if first_token_at is None and chunk.strip():
+                        first_token_at = time.time()
+                    emitted = on_delta(chunk)
+                    if inspect.isawaitable(emitted):
+                        await emitted
+
+                answer = await generate(system, history, check, on_delta=handle_delta)
+            else:
+                answer = await generate(system, history, check)
             if not attempts or denied or not _text(answer, 40_000):
                 return STOPPED
-        result = await _call(session, meta, "finish", {**scope, "answer": answer})
+        finish_data = {**scope, "answer": answer}
+        if first_token_at is not None:
+            finish_data["firstTokenAt"] = first_token_at
+            finish_data["firstTokenSource"] = "host_delta"
+        result = await _call(session, meta, "finish", finish_data)
         if result.get("allowed") is not True:
             return STOPPED
         completed = True

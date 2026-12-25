@@ -88,6 +88,7 @@ async function main() {
   });
   const model = runtime.getModel(request.model.provider, request.model.id);
   if (!model || !runtime.hasConfiguredAuth(request.model.provider)) throw new Error("Pi model unavailable");
+  if (request.streamable && (!request.shared || request.page)) throw failWith("invalid_data");
   if (request.shared && (request.mode !== "chat"
       || !(model.api === "openai-completions" || model.api === "openai-codex-responses" && model.provider === "openai-codex")
       || request.tools.length || request.images.length || !request.system)) throw failWith("invalid_data");
@@ -189,6 +190,40 @@ async function main() {
     tools: names, customTools: tools, sessionManager: manager, thinkingLevel: "off",
     settingsManager,
   });
+  let pendingDelta = "";
+  let deltaTimer = null;
+  let hasVisibleDelta = false;
+  const dropDelta = () => {
+    if (deltaTimer) {
+      clearTimeout(deltaTimer);
+      deltaTimer = null;
+    }
+    pendingDelta = "";
+  };
+  const flushDelta = () => {
+    if (deltaTimer) {
+      clearTimeout(deltaTimer);
+      deltaTimer = null;
+    }
+    if (!pendingDelta) return;
+    const text = pendingDelta;
+    pendingDelta = "";
+    send("delta", { text });
+  };
+  const emitSharedDelta = delta => {
+    if (!delta) return;
+    if (!hasVisibleDelta) {
+      if (delta.trim()) hasVisibleDelta = true;
+      send("delta", { text: delta });
+      return;
+    }
+    pendingDelta += delta;
+    if (pendingDelta.length >= 256) {
+      flushDelta();
+    } else if (!deltaTimer) {
+      deltaTimer = setTimeout(flushDelta, 65);
+    }
+  };
   try {
     if (session.getActiveToolNames().sort().join(",") !== [...names].sort().join(",")) throw new Error("Unexpected tools");
     if (request.shared) {
@@ -212,11 +247,14 @@ async function main() {
     let settled;
     session.subscribe(event => {
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        streamed ||= !!event.assistantMessageEvent.delta;
-        if (!request.shared) send("delta", { text: event.assistantMessageEvent.delta });
+        const delta = event.assistantMessageEvent.delta;
+        streamed ||= !!delta;
+        if (!request.shared) send("delta", { text: delta });
+        else if (request.streamable) emitSharedDelta(delta);
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         const m = event.message;
         if (answerOnly && (m.stopReason === "toolUse" || m.content?.some(p => p.type === "toolCall"))) {
+          dropDelta();
           void session.abort();
           return;
         }
@@ -224,8 +262,11 @@ async function main() {
         const empty = Array.isArray(m.content) && m.content.every(p => p.type === "text" && !p.text);
         settingsManager.setRetryEnabled(!request.page && continuations < overloadBudget && !streamed && empty && overloaded);
         if (m.stopReason === "error") {
+          dropDelta();
           lastModelError = overloaded ? "model_overload" : "model_provider";
           send("model_error", { reason: overloaded ? "overload" : "provider" });
+        } else if (m.stopReason === "stop" && request.shared && request.streamable) {
+          flushDelta();
         }
       } else if (event.type === "auto_retry_start") {
         continuations++;
@@ -244,13 +285,16 @@ async function main() {
     const last = session.messages.at(-1);
     const text = session.getLastAssistantText();
     if (!settled || last?.role !== "assistant" || last.stopReason !== "stop" || !text?.trim()) {
+      dropDelta();
       const reason = !settled ? "model_aborted"
         : last?.stopReason === "error" ? (lastModelError || "model_provider")
         : "model_incomplete";
       throw failWith(reason);
     }
+    if (request.shared && request.streamable) flushDelta();
     send("final", { text, usage: last.usage });
   } finally {
+    dropDelta();
     session.dispose();
   }
 }

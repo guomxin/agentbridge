@@ -219,11 +219,28 @@ class Host:
                         "protocol":"responses" if selected["provider"]=="openai-codex" else "chat",
                         "images":runtime.images is True}
 
-                async def generate(system, shared_history, check, page=None):
+                streamed_shared = False
+
+                def emit_shared_delta(chunk):
+                    nonlocal streamed_shared
+                    streamed_shared = True
+                    emit("delta", chunk)
+
+                async def generate(system, shared_history, check, page=None, *, on_delta=None):
+                    invoke_kwargs = {}
+                    if page is not None:
+                        invoke_kwargs["page"] = page
+                    if on_delta is not None:
+                        async def shared_emit(kind, text):
+                            if kind == "delta":
+                                await on_delta(text)
+
+                        invoke_kwargs["streamable"] = True
+                        invoke_kwargs["emit"] = shared_emit
                     event = await self.invoke_model(
                         "chat", run=run, subject=record["user_subject"], history=shared_history,
                         message=message, system=system, trace=trace, conversation_check=check,
-                        **({"page": page} if page else {}),
+                        **invoke_kwargs,
                     )
                     self.ledger.record_usage(run, event.get("usage"))
                     return event["text"]
@@ -232,11 +249,12 @@ class Host:
                     central.session, central.meta, level=central.level, version=version,
                     endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
                     extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
-                    media_capability=capability,
+                    media_capability=capability, on_delta=emit_shared_delta,
                 )
                 if answer is not None:
                     self.ledger.exclude_from_history(run)
-                    emit("delta", answer)
+                    if not streamed_shared:
+                        emit("delta", answer)
                     return answer
             if trial is not None:
                 if central.level != "L3":
@@ -615,7 +633,32 @@ class Host:
             after = body.get("after", 0)
             if type(after) is not int or not 0 <= after <= 2**63 - 1:
                 raise HTTPException(400)
-            return {"events": self.ledger.events(row["id"], after), "answer": row["answer"], **flags}
+            raw_wait = body.get("waitMs", 0)
+            if type(raw_wait) is not int or raw_wait < 0:
+                raise HTTPException(400)
+            wait_ms = min(raw_wait, 250)
+            if wait_ms > 0:
+                row, events = await self.ledger.wait_for_events(
+                    binding, request_key, row["id"], after, wait_ms=wait_ms
+                )
+                waiting = self.cards.waiting(row["id"]) if row and row["state"] == "accepted" else None
+                governed = self.coordinator.waiting(record, row["id"]) if row and self.coordinator else None
+                waiting = governed or waiting
+                pending = None
+                if (row and row["state"] in {"accepted", "completed"}
+                        and self.level == "L3" and self.coordinator and key[2].startswith("telegram:")):
+                    from nanobot_agentbridge.task_context import pending_query_for_run
+                    pending = pending_query_for_run(self.user_directory(record), row["id"], key[1])
+                flags = {"hasPrivateCard": bool(waiting), "cardRevision": waiting["revision"] if waiting else 0,
+                         "hasResultView": bool(pending)}
+            else:
+                events = self.ledger.events(row["id"], after)
+            return {
+                "events": events,
+                "answer": row["answer"],
+                **flags,
+                **({"longPoll": True} if wait_ms > 0 else {}),
+            }
         if action == "card" and waiting:
             async with self.bound_session(record, catalog=False) as central:
                 if central.level in {"L2", "L3"}:

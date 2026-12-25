@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -56,7 +57,8 @@ class PiRuntime:
         self.ready = False
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
-                     trace=None, message="", images=(), system=None, conversation_check=None, page=None):
+                     trace=None, message="", images=(), system=None, conversation_check=None, page=None,
+                     streamable=False):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -73,6 +75,10 @@ class PiRuntime:
             if mode != "chat" or central is not None or images or not system:
                 raise ValueError("Invalid shared text request")
             payload["shared"] = True
+        if streamable:
+            if conversation_check is None or page is not None or central is not None or images or mode != "chat":
+                raise ValueError("Invalid streamable shared request")
+            payload["streamable"] = True
         if central and central.skill and central.skill.turn_material:
             # The in-memory model gets this turn's data only. Public history retains the original question.
             from nanobot_agentbridge.skill_turn import with_material
@@ -128,6 +134,12 @@ class PiRuntime:
                         if conversation_check is None and (not central or not central.governed_result and not (central.repair and central.repair.source)
                                 and not (central.skill and (central.skill.work_log_profile or central.skill.exclusive_id))):
                             emit("delta", event["text"])
+                        elif conversation_check is not None and streamable and page is None and emit is not None:
+                            if attempts < 1:
+                                raise RuntimeError("Pi streamed delta before conversation check")
+                            res = emit("delta", event["text"])
+                            if inspect.isawaitable(res):
+                                await res
                     elif kind == "tool" and mode == "chat" and central:
                         call_id, name = event["callId"], event["name"]
                         if not isinstance(call_id, str) or not 0 < len(call_id) < 256 or call_id in tool_ids or len(tool_ids) >= 64:

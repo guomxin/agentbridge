@@ -396,9 +396,11 @@ class NanoBotGatewayClient:
         text = ""
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
+            poll_started = time.monotonic()
             page = self._request(
-                "events", {**payload, "runId": run_id, "after": cursor}
+                "events", {**payload, "runId": run_id, "after": cursor, "waitMs": 200}
             )
+            poll_elapsed = time.monotonic() - poll_started
             revision=page.get("cardRevision",1) if page.get("hasPrivateCard") else 0
             if type(revision) is not int or revision<0:
                 raise GatewayRequestError("GATEWAY_RESPONSE_INVALID","宿主返回的可信卡版本无效。")
@@ -453,7 +455,13 @@ class NanoBotGatewayClient:
                         {"stage": "observe"},
                     )
             if len(page["events"]) < 200:
-                time.sleep(0.25)
+                if page.get("longPoll") is True:
+                    if not page["events"]:
+                        remaining = 0.05 - poll_elapsed
+                        if remaining > 0:
+                            time.sleep(remaining)
+                else:
+                    time.sleep(0.25)
         raise GatewayRequestError(
             "GATEWAY_TIMEOUT", "等待宿主答复超时。", {"stage": "observe"}
         )

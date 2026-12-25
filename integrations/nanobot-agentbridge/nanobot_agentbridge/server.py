@@ -518,11 +518,32 @@ class Host:
             after = body.get("after", 0)
             if type(after) is not int or after < 0:
                 raise web.HTTPBadRequest()
+            raw_wait = body.get("waitMs", 0)
+            if type(raw_wait) is not int or raw_wait < 0:
+                raise web.HTTPBadRequest()
+            wait_ms = min(raw_wait, 250)
+            if wait_ms > 0:
+                entry, events = await self.runs.wait_for_events(
+                    entry["run_id"], after=after, wait_ms=wait_ms, **binding
+                )
+                if self.card_origins and entry["state"] in {"accepted", "unknown", "completed"}:
+                    work = work or self.worker_payload(record, entry["run_id"])
+                    waiting = (
+                        CredentialCards(Path(work["userDir"])).waiting_card(entry["run_id"], key[1])
+                        if entry["state"] == "accepted"
+                        else None
+                    )
+                    if self.coordinator:
+                        task_card = coordinated_waiting(Path(work["userDir"]), entry["run_id"], key[1])
+                    card_revision = (task_card or waiting or {}).get("revision", 0)
+            else:
+                events = self.runs.events(entry["run_id"], after=after, **binding)
             return {
-                "events": self.runs.events(entry["run_id"], after=after, **binding),
+                "events": events,
                 "answer": entry["answer"],
                 "hasPrivateCard": bool(waiting or task_card),
                 "cardRevision": card_revision,
+                **({"longPoll": True} if wait_ms > 0 else {}),
             }
         if action == "card":
             if not waiting and not task_card:

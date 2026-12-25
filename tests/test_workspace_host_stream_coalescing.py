@@ -167,3 +167,19 @@ def test_finished_original_uses_authoritative_lookup_without_replaying_old_delta
     assert [action for action, _ in calls] == ["accept", "lookup"]
     assert rows[-1] == {"type": "chat", "state": "final", "runId": "original-run", "text": "原运行权威终答"}
     sleep.assert_not_called()
+
+
+def test_long_poll_events_pass_wait_ms_and_skip_fixed_poll_sleep(stream_client):
+    _, connect, sleep = stream_client
+    stream, calls = connect([
+        (0, {"longPoll": True, "events": [event(2, "delta", "首段")]}),
+        (2, {"longPoll": True, "events": [event(5, "delta", "续段")]}),
+        (5, {"longPoll": True, "events": [event(9, "completed")]}),
+    ], answer="首段续段")
+    rows = list(stream)
+    assert [row["text"] for row in rows if row.get("state") == "delta"] == ["首段", "首段续段"]
+    assert rows[-1] == {"type": "chat", "state": "final", "runId": "original-run", "text": "首段续段"}
+    event_calls = [body for action, body in calls if action == "events"]
+    assert len(event_calls) == 3
+    assert all(body.get("waitMs") == 200 for body in event_calls)
+    sleep.assert_not_called()

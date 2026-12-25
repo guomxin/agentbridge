@@ -165,19 +165,33 @@ async def run(request: dict) -> None:
                 capability={"version":1,"model":target,"images":True,
                             "protocol":"responses" if target.startswith("openai-codex/") else "chat"}
 
-        async def generate(system, history, check, page=None):
+        streamed_shared = False
+
+        async def emit_shared_delta(chunk: str) -> None:
+            nonlocal streamed_shared
+            streamed_shared = True
+            await emit(chunk)
+
+        async def generate(system, history, check, page=None, *, on_delta=None):
             from .provider import conversation_completion
             trace("model")
-            return await conversation_completion(config, system, history, request["message"], check, **({"page":page} if page else {}))
+            kwargs = {}
+            if page is not None:
+                kwargs["page"] = page
+            if on_delta is not None:
+                kwargs["on_delta"] = on_delta
+            return await conversation_completion(config, system, history, request["message"], check, **kwargs)
 
         answer = await shared_turn(
             session, meta, level=level, version=session_request.get("conversationVersion"),
             endpoint=request["endpointKey"], key=request.get("requestKey"), run=request["runId"],
             message=request["message"], extras=bool(request.get("media")) or request.get("trial") is not None,
             generate=generate, require_shared=request.get("requireShared", False), media_capability=capability,
+            on_delta=emit_shared_delta,
         )
         if answer is not None:
-            await emit(answer)
+            if not streamed_shared:
+                await emit(answer)
             print(json.dumps({"kind": "final", "text": answer}, ensure_ascii=False), flush=True)
             return
 
