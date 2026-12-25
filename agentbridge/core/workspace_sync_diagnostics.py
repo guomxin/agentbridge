@@ -346,7 +346,7 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
     outcomes = defaultdict(int)
     reasons = defaultdict(int)
     input_bytes_samples = []
-    subjects = set()
+    recent_tickets_by_subject = defaultdict(set)
     now_ts = now_dt.timestamp()
     ctx_join = "LEFT JOIN conversation_turn_contexts c ON c.turn=t.id" if has_contexts else ""
     ctx_cols = (
@@ -356,7 +356,7 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
         else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS decision"
     )
     rows = db.execute(
-        f"""SELECT t.id, t.subject, t.host, t.channel, t.state, t.attempt, t.created, t.deadline, {ctx_cols}
+        f"""SELECT t.id, t.ticket, t.subject, t.host, t.channel, t.state, t.attempt, t.created, t.deadline, {ctx_cols}
             FROM conversation_turns t {ctx_join}
             WHERE t.created >= ?
             ORDER BY t.created DESC LIMIT ?""",
@@ -364,7 +364,7 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
     ).fetchall()
     result["total_turns"] = len(rows)
     for row in rows:
-        subjects.add(row["subject"])
+        recent_tickets_by_subject[row["subject"]].add(row["ticket"])
         key = (row["host"], row["channel"])
         stat = entry_stats[key]
         stat["turns"] += 1
@@ -442,8 +442,13 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
         from . import conversation_quality as quality
         try:
             quality_rows = []
-            for subject in sorted(subjects):
-                for ev in quality.events(db, subject, limit=500, as_of=now_ts):
+            for subject, tickets in sorted(recent_tickets_by_subject.items()):
+                if not tickets:
+                    continue
+                after_ticket = max(0, min(tickets) - 1)
+                for ev in quality.events(db, subject, after=after_ticket, limit=_TAIL_LIMIT, as_of=now_ts):
+                    if ev.get("ticket") not in tickets:
+                        continue
                     quality_rows.append(ev)
                     deliv = ev.get("delivery")
                     if deliv in result["delivery"]:

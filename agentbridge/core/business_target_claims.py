@@ -16,7 +16,119 @@ def initialize(db):
             target TEXT PRIMARY KEY, owner TEXT NOT NULL, authorization TEXT UNIQUE,
             version TEXT, generation TEXT, consumed TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS business_target_owners ON business_target_claims(owner);
+        CREATE TABLE IF NOT EXISTS business_target_completed(
+            operation_id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL,
+            system TEXT NOT NULL,
+            principal TEXT NOT NULL,
+            target TEXT NOT NULL,
+            version TEXT,
+            finished_at TEXT NOT NULL,
+            op_rowid INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS business_target_completed_lookup
+            ON business_target_completed(subject, system, target, op_rowid DESC);
+        CREATE INDEX IF NOT EXISTS business_target_completed_watermark
+            ON business_target_completed(subject, system, op_rowid DESC);
     """)
+    _backfill_completed(db)
+
+
+def _completed_entry(row):
+    from .write_authorizations import _json_hash
+
+    if _json_hash(row["plan_json"]) != row["plan_hash"]:
+        return None
+    try:
+        plan = json.loads(row["plan_json"])
+        principal = actions._principal(plan.get("session_binding") or {}) or ""
+        key, version = _target(row, plan, principal)
+    except (ValueError, TypeError, AttributeError, PermissionError):
+        return None
+    return (
+        row["commit_operation_id"],
+        row["user_subject"],
+        row["system_id"],
+        principal,
+        key,
+        version,
+        row["finished_at"],
+        int(row["op_rowid"]),
+    )
+
+
+def _backfill_completed(db):
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"write_authorizations", "operations", "business_target_completed"} <= tables:
+        return
+    rows = db.execute(
+        """SELECT a.user_subject, a.system_id, a.capability_name, a.commit_operation_id,
+                  a.plan_json, a.plan_hash, o.finished_at, o.rowid AS op_rowid
+           FROM write_authorizations a
+           JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
+           LEFT JOIN business_target_completed b ON b.operation_id=o.operation_id
+           WHERE o.status='succeeded' AND o.finished_at IS NOT NULL AND b.operation_id IS NULL"""
+    ).fetchall()
+    entries = [entry for row in rows if (entry := _completed_entry(row)) is not None]
+    if entries:
+        db.executemany(
+            """INSERT OR IGNORE INTO business_target_completed(
+                   operation_id, subject, system, principal, target, version, finished_at, op_rowid)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            entries,
+        )
+
+
+def _sync_completed(db, subject, system):
+    last_rowid = db.execute(
+        """SELECT COALESCE(MAX(op_rowid), 0) FROM business_target_completed
+           WHERE subject=? AND system=?""",
+        (subject, system),
+    ).fetchone()[0]
+    rows = db.execute(
+        """SELECT a.user_subject, a.system_id, a.capability_name, a.commit_operation_id,
+                  a.plan_json, a.plan_hash, o.finished_at, o.rowid AS op_rowid
+           FROM write_authorizations a
+           JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
+           WHERE a.user_subject=? AND a.system_id=? AND o.status='succeeded'
+             AND o.finished_at IS NOT NULL AND o.rowid > ?
+           ORDER BY o.rowid ASC""",
+        (subject, system, last_rowid),
+    ).fetchall()
+    entries = [entry for row in rows if (entry := _completed_entry(row)) is not None]
+    if entries:
+        db.executemany(
+            """INSERT OR IGNORE INTO business_target_completed(
+                   operation_id, subject, system, principal, target, version, finished_at, op_rowid)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            entries,
+        )
+
+
+def record_succeeded(db, operation_id, finished_at):
+    """Index a succeeded write operation inside the same transaction as operations._update()."""
+    if not operation_id or not finished_at:
+        return
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"write_authorizations", "operations", "business_target_completed"} <= tables:
+        return
+    row = db.execute(
+        """SELECT a.user_subject, a.system_id, a.capability_name, a.commit_operation_id,
+                  a.plan_json, a.plan_hash, ? AS finished_at, o.rowid AS op_rowid
+           FROM write_authorizations a
+           JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
+           WHERE a.commit_operation_id=? AND o.operation_id=?""",
+        (finished_at, operation_id, operation_id),
+    ).fetchone()
+    if not row:
+        return
+    entry = _completed_entry(row)
+    if entry is not None:
+        db.execute(
+            """INSERT OR REPLACE INTO business_target_completed(
+                   operation_id, subject, system, principal, target, version, finished_at, op_rowid)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            entry,
+        )
 
 
 def _key(subject, principal, system, family, identifier):
@@ -213,38 +325,26 @@ def _latest_succeeded_conflict(db, subject, system, principal, key, version, pla
     """Retain verified terminal proof even if an intermediate new_snapshot approval expired."""
     if not version:
         return False
-    from .write_authorizations import _json_hash
-
-    for row in db.execute(
-        """SELECT a.*,o.finished_at FROM write_authorizations a
-        JOIN operations o ON o.operation_id=a.commit_operation_id AND o.user_subject=a.user_subject
-        WHERE a.user_subject=? AND a.system_id=? AND o.status='succeeded'
-        ORDER BY julianday(o.finished_at) DESC, o.rowid DESC""",
-        (subject, system),
-    ):
-        if _json_hash(row["plan_json"]) != row["plan_hash"]:
-            continue
-        try:
-            prev_plan = json.loads(row["plan_json"])
-            identity = actions._principal(prev_plan.get("session_binding") or {})
-            if identity and identity != principal:
-                continue
-            prev_key, prev_version = _target(row, prev_plan, principal)
-        except (ValueError, TypeError, AttributeError, PermissionError):
-            continue
-        if prev_key != key:
-            continue
-        if prev_version == version:
-            return True
-        if version.startswith("create:"):
-            source = (plan.get("_business_draft") or {}).get("source_submission_id")
-            if not source or not db.execute(
-                """SELECT 1 FROM field_submissions
-                WHERE submission_id=? AND user_subject=? AND julianday(created_at)>julianday(?)""",
-                (source, subject, row["finished_at"]),
-            ).fetchone():
-                return True
+    _sync_completed(db, subject, system)
+    row = db.execute(
+        """SELECT version, finished_at FROM business_target_completed
+           WHERE subject=? AND system=? AND target=? AND (principal='' OR principal=?)
+           ORDER BY julianday(finished_at) DESC, op_rowid DESC
+           LIMIT 1""",
+        (subject, system, key, principal),
+    ).fetchone()
+    if not row:
         return False
+    if row["version"] == version:
+        return True
+    if version.startswith("create:"):
+        source = (plan.get("_business_draft") or {}).get("source_submission_id")
+        if not source or not db.execute(
+            """SELECT 1 FROM field_submissions
+               WHERE submission_id=? AND user_subject=? AND julianday(created_at)>julianday(?)""",
+            (source, subject, row["finished_at"]),
+        ).fetchone():
+            return True
     return False
 
 

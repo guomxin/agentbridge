@@ -109,6 +109,10 @@ class RuntimeGovernanceStore:
                 CREATE INDEX IF NOT EXISTS runtime_traces_request
                 ON runtime_traces (user_subject, request_id, started_at DESC);
 
+                CREATE INDEX IF NOT EXISTS runtime_traces_status_finished
+                ON runtime_traces (status, finished_at)
+                WHERE finished_at IS NOT NULL;
+
                 CREATE TABLE IF NOT EXISTS runtime_spans (
                     span_id TEXT PRIMARY KEY,
                     trace_id TEXT NOT NULL,
@@ -2263,6 +2267,153 @@ class RuntimeGovernanceStore:
                     deleted += int(legacy_cursor.rowcount)
                 counts[table] = deleted
         return counts
+
+    def prune_storage_ledgers(
+        self,
+        *,
+        trace_days: int = 30,
+        dispatch_event_days: int = 30,
+        presentation_days: int = 90,
+        batch_limit: int = 2000,
+    ) -> dict[str, int]:
+        """Bounded retention cleanup for terminal traces, dispatch events, and archived renderings.
+
+        Strictly never deletes conversations, conversation_turns, conversation_intakes,
+        conversation_excluded_history, business_target_claims, business_target_completed,
+        operations, write_authorizations, or admin_audit_events.
+        """
+        now = self._clock().astimezone(timezone.utc)
+        trace_cutoff = (now - timedelta(days=max(trace_days, 1))).isoformat()
+        event_cutoff = (now - timedelta(days=max(dispatch_event_days, 1))).isoformat()
+        presentation_cutoff_ts = (now - timedelta(days=max(presentation_days, 1))).timestamp()
+        limit = max(int(batch_limit), 1)
+        counts: dict[str, int] = {
+            "runtime_traces": 0,
+            "agent_host_dispatch_events": 0,
+            "conversation_renderings": 0,
+            "conversation_presentations": 0,
+        }
+        with self._connect() as connection:
+            tables = {
+                r[0]
+                for r in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "runtime_traces" in tables:
+                if "runtime_incidents" in tables:
+                    cursor = connection.execute(
+                        """
+                        DELETE FROM runtime_traces
+                        WHERE rowid IN (
+                            SELECT t.rowid FROM runtime_traces t
+                            WHERE t.status IN ('succeeded','failed','canceled','expired')
+                              AND t.finished_at IS NOT NULL
+                              AND t.finished_at < ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM runtime_incidents i
+                                  WHERE i.trace_id = t.trace_id
+                                    AND i.state IN ('open','acknowledged','investigating')
+                              )
+                            LIMIT ?
+                        )
+                        """,
+                        (trace_cutoff, limit),
+                    )
+                else:
+                    cursor = connection.execute(
+                        """
+                        DELETE FROM runtime_traces
+                        WHERE rowid IN (
+                            SELECT rowid FROM runtime_traces
+                            WHERE status IN ('succeeded','failed','canceled','expired')
+                              AND finished_at IS NOT NULL
+                              AND finished_at < ?
+                            LIMIT ?
+                        )
+                        """,
+                        (trace_cutoff, limit),
+                    )
+                counts["runtime_traces"] = int(cursor.rowcount)
+
+            if {"agent_host_dispatch_events", "agent_host_dispatches"} <= tables:
+                cursor = connection.execute(
+                    """
+                    DELETE FROM agent_host_dispatch_events
+                    WHERE rowid IN (
+                        SELECT e.rowid FROM agent_host_dispatch_events e
+                        JOIN agent_host_dispatches d ON d.dispatch_id = e.dispatch_id
+                        WHERE e.created_at < ?
+                          AND d.state IN ('completed','failed','expired','failed_before_accept','stopped','canceled')
+                        LIMIT ?
+                    )
+                    """,
+                    (event_cutoff, limit),
+                )
+                counts["agent_host_dispatch_events"] = int(cursor.rowcount)
+
+            if {"conversation_directory", "conversation_turns"} <= tables:
+                for table in ("conversation_renderings", "conversation_presentations"):
+                    if table not in tables:
+                        continue
+                    cursor = connection.execute(
+                        f"""
+                        DELETE FROM {table}
+                        WHERE rowid IN (
+                            SELECT p.rowid FROM {table} p
+                            JOIN conversation_turns t ON t.id = p.turn
+                            JOIN conversation_directory d ON d.conversation = t.conversation
+                            WHERE d.archived = 1
+                              AND t.created < ?
+                              AND p.presented < ?
+                            LIMIT ?
+                        )
+                        """,
+                        (presentation_cutoff_ts, presentation_cutoff_ts, limit),
+                    )
+                    counts[table] = int(cursor.rowcount)
+        return counts
+
+    def maintain_wal(
+        self,
+        *,
+        truncate_threshold_bytes: int = 32 * 1024 * 1024,
+        optimize: bool = True,
+    ) -> dict[str, Any]:
+        """Run bounded non-blocking WAL checkpoint (TRUNCATE only over threshold) and PRAGMA optimize."""
+        wal_path = Path(f"{self.db_path}-wal")
+        bytes_before = wal_path.stat().st_size if wal_path.exists() else 0
+        mode = "PASSIVE"
+        busy = 0
+        log_frames = 0
+        checkpointed = 0
+        optimized = False
+        connection = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+        try:
+            row = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row:
+                busy, log_frames, checkpointed = int(row[0]), int(row[1]), int(row[2])
+            current_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+            if current_bytes >= truncate_threshold_bytes:
+                mode = "TRUNCATE"
+                row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if row:
+                    busy, log_frames, checkpointed = int(row[0]), int(row[1]), int(row[2])
+            if optimize:
+                connection.execute("PRAGMA optimize")
+                optimized = True
+        finally:
+            connection.close()
+        bytes_after = wal_path.stat().st_size if wal_path.exists() else 0
+        return {
+            "mode": mode,
+            "busy": busy,
+            "logFrames": log_frames,
+            "checkpointedFrames": checkpointed,
+            "walBytesBefore": bytes_before,
+            "walBytesAfter": bytes_after,
+            "optimized": optimized,
+        }
 
     def _now(self) -> str:
         return self._clock().astimezone(timezone.utc).isoformat()

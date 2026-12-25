@@ -240,6 +240,9 @@ class WorkspaceStore:
 
                 CREATE INDEX IF NOT EXISTS agent_host_dispatch_events_dispatch
                 ON agent_host_dispatch_events (dispatch_id, sequence);
+
+                CREATE INDEX IF NOT EXISTS agent_host_dispatch_events_created
+                ON agent_host_dispatch_events (created_at);
                 """
             )
             dispatch_columns = {

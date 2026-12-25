@@ -63,6 +63,9 @@ def test_unified_summary_and_admin_panel_are_strictly_content_free(tmp_path):
         )
         _seed_unified_turn(db, subject=subject, cid=cid, host="pi", channel="web", compacted=True, memory_fields=["周报结构"])
         _seed_unified_turn(db, subject=subject, cid=cid, host="nanobot", channel="telegram", state="stopped", reason="input_budget", outcome="decline", skip_memory=True)
+        # Historical answered turn (>24h ago) must NOT inflate the 24h delivery.unknown count.
+        old_ts = time.time() - 48 * 3600
+        _seed_unified_turn(db, subject=subject, cid=cid, host="pi", channel="telegram", state="answered", created=old_ts, completed=old_ts + 1.0)
         db.execute(
             "INSERT INTO conversation_switches VALUES(?,'web','sw-1','fp',0,NULL,?,1,1,'select',?)",
             (subject, cid, time.time()),
@@ -88,6 +91,8 @@ def test_unified_summary_and_admin_panel_are_strictly_content_free(tmp_path):
     assert summary["context"]["memory_skipped"] == 1
     assert summary["context"]["fact_incomplete_conversations"] == 1
     assert summary["switches_24h"] == 1
+    assert summary["delivery"]["unknown"] == 0
+    assert sum(summary["delivery"].values()) == 2
     assert summary["client_diagnostics"]["total"] == 1
     assert overview["summary"]["client_diagnostic_events"] == 1
 

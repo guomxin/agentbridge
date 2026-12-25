@@ -14,6 +14,32 @@ export function workspaceViewPath(path, instanceId) {
   return path + (path.includes("?") ? "&" : "?") + "view_instance=" + encodeURIComponent(instanceId);
 }
 
+function readCookieValue(name, document) {
+  const prefix = `${name}=`;
+  return (
+    (document?.cookie || "")
+      .split(";")
+      .map((item) => item.trim())
+      .find((item) => item.startsWith(prefix))
+      ?.slice(prefix.length) || ""
+  );
+}
+
+export function sendClientDiagnostic(payload, { fetch = globalThis.fetch, document = globalThis.document } = {}) {
+  const csrf = readCookieValue("agentbridge_workspace_csrf", document);
+  return fetch("/api/client-diagnostics", {
+    method: "POST",
+    keepalive: true,
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...(csrf ? { "X-AgentBridge-CSRF": csrf } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function createWorkspaceRequests({ fetch = globalThis.fetch, document, getScope, getViewInstance = () => null,
   addLiveProgress, getPage=()=>null, timers = globalThis }) {
   async function api(path, options = {}) {
@@ -81,14 +107,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
   }
 
   function cookieValue(name) {
-    const prefix = `${name}=`;
-    return (
-      document.cookie
-        .split(";")
-        .map((item) => item.trim())
-        .find((item) => item.startsWith(prefix))
-        ?.slice(prefix.length) || ""
-    );
+    return readCookieValue(name, document);
   }
 
   async function fetchChatStreamResponse({

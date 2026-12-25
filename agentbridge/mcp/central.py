@@ -763,12 +763,20 @@ class CentralRuntimeGovernanceWorker:
         retention["agent_host_runtime_snapshots"] = (
             self.service.host_contract.prune_runtime_snapshots()
         )
+        retention["storage_ledgers"] = (
+            self.service.runtime_governance.prune_storage_ledgers()
+        )
+        try:
+            wal = self.service.runtime_governance.maintain_wal()
+        except Exception as exc:
+            wal = {"status": "skipped", "errorType": type(exc).__name__}
         return {
             "taskPlans": task_plans,
             "evaluation": evaluation,
             "slo": slo,
             "observations": observations,
             "retention": retention,
+            "wal": wal,
         }
 
     def _run(self) -> None:

@@ -34,6 +34,10 @@ def initialize(db):
             PRIMARY KEY(turn,surface,message_id));
         CREATE UNIQUE INDEX IF NOT EXISTS conversation_receipt_identity
             ON conversation_presentations(surface,generation,message_id) WHERE message_id>0;
+        CREATE INDEX IF NOT EXISTS conversation_presentations_presented
+            ON conversation_presentations(presented);
+        CREATE INDEX IF NOT EXISTS conversation_turn_contexts_completed
+            ON conversation_turn_contexts(completed) WHERE completed IS NOT NULL;
     """)
 
 

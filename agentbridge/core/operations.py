@@ -251,6 +251,9 @@ class OperationStore:
             )
             if cursor.rowcount != 1:
                 raise KeyError(f"operation not found: {operation_id}")
+            if status == "succeeded" and finished:
+                from .business_target_claims import record_succeeded
+                record_succeeded(connection, operation_id, now)
             row = connection.execute(
                 "SELECT * FROM operations WHERE operation_id = ?",
                 (operation_id,),

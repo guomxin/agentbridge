@@ -408,6 +408,12 @@ class AdminAuditStore(_SqliteStore):
             )
             connection.execute(
                 """
+                CREATE INDEX IF NOT EXISTS admin_audit_target
+                ON admin_audit_events (target_type, target_id)
+                """
+            )
+            connection.execute(
+                """
                 CREATE TRIGGER IF NOT EXISTS immutable_admin_audit
                 BEFORE UPDATE ON admin_audit_events
                 BEGIN

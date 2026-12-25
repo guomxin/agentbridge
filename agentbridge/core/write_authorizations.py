@@ -81,6 +81,13 @@ class WriteAuthorizationStore:
                 CREATE INDEX IF NOT EXISTS write_authorizations_subject_state
                 ON write_authorizations (user_subject, state, created_at);
 
+                CREATE INDEX IF NOT EXISTS write_authorizations_subject_system_state
+                ON write_authorizations (user_subject, system_id, state, commit_operation_id);
+
+                CREATE INDEX IF NOT EXISTS write_authorizations_commit_op
+                ON write_authorizations (commit_operation_id)
+                WHERE commit_operation_id IS NOT NULL;
+
                 CREATE TRIGGER IF NOT EXISTS immutable_write_authorization_plan
                 BEFORE UPDATE OF user_subject, system_id, session_id,
                     capability_name, capability_version, prepare_operation_id,

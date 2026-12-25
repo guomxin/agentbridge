@@ -34,6 +34,10 @@ def initialize(db):
             message INTEGER NOT NULL, attempt INTEGER NOT NULL, recorded REAL NOT NULL,
             UNIQUE(subject,endpoint,message)
         );
+        CREATE INDEX IF NOT EXISTS service_events_published
+            ON service_events(published);
+        CREATE INDEX IF NOT EXISTS service_events_account_kind_published
+            ON service_events(account, kind, published);
     """)
 
 

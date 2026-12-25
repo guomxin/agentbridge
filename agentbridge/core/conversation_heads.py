@@ -33,6 +33,10 @@ def initialize(db):
             PRIMARY KEY(subject,endpoint,code));
         CREATE TABLE IF NOT EXISTS conversation_turn_bindings(
             turn TEXT PRIMARY KEY, generation TEXT NOT NULL, surface TEXT NOT NULL, preference TEXT);
+        CREATE INDEX IF NOT EXISTS conversation_switches_created
+            ON conversation_switches(created);
+        CREATE INDEX IF NOT EXISTS conversation_switches_subject_created
+            ON conversation_switches(subject, created);
         INSERT OR IGNORE INTO conversation_head_upgrades
             SELECT subject FROM conversation_cursors c
             WHERE (c.active IS NOT NULL OR (c.surface!='web' AND c.surface NOT LIKE 'page:%')

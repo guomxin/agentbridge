@@ -2,7 +2,7 @@ import { loadTelegramLinks } from "./workspace_telegram.mjs";
 import { historyPresentation, loadHistoryPage, applyHistoryPage, appendMessageImages, timelineEntryMedia } from "./workspace_history.mjs";
 import { createHistoryAutoload, restoreHistoryAnchor } from "./workspace_history_autoload.mjs";
 import { createLifecycle, isCancellation } from "./workspace_lifecycle.mjs";
-import { createWorkspaceRequests, workspaceViewPath } from "./workspace_request.mjs";
+import { createWorkspaceRequests, workspaceViewPath, sendClientDiagnostic } from "./workspace_request.mjs";
 import { createResultView, formatTime, parseTimestampMilliseconds, textHash, historyMessageKey, endpointType } from "./workspace_results.mjs";
 import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
@@ -117,12 +117,7 @@ const { api, fetchChatStreamResponse } = createWorkspaceRequests({
 });
 configureClientDiagnostics((payload) => {
   if (!state.account) return;
-  return api("/api/client-diagnostics", {
-    method: "POST",
-    csrf: true,
-    timeoutMs: 5000,
-    body: payload,
-  });
+  return sendClientDiagnostic(payload, { document });
 });
 const conversations = createConversations({
   document, $, state, api, getScope: () => sessionScope, messageElement, scrollChat, toast,

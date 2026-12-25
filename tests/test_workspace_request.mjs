@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createLifecycle, isCancellation } from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
-import { createWorkspaceRequests, workspaceViewPath } from "../agentbridge/workspace/static/workspace_request.mjs";
+import { createWorkspaceRequests, workspaceViewPath, sendClientDiagnostic } from "../agentbridge/workspace/static/workspace_request.mjs";
 import { createChatStream } from "../agentbridge/workspace/static/workspace_stream.mjs";
 
 const deferred = () => {
@@ -305,4 +305,28 @@ test("chat binds one skill or explicit opt-out to the original message and safe 
   }
   assert.equal(sent.length,2);
   scope.dispose();
+});
+
+test("sendClientDiagnostic uses keepalive and CSRF without an abort signal", async () => {
+  const calls = [];
+  await sendClientDiagnostic(
+    {event: "send_blocked", reason: "host_changing", host: "pi"},
+    {
+      document: {cookie: "agentbridge_workspace_csrf=csrf-token-123"},
+      fetch: async (url, options) => {
+        calls.push({url, options});
+        return {ok: true, status: 200};
+      },
+    },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/client-diagnostics");
+  assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.keepalive, true);
+  assert.equal(calls[0].options.credentials, "same-origin");
+  assert.equal(calls[0].options.signal, undefined);
+  assert.equal(calls[0].options.headers["X-AgentBridge-CSRF"], "csrf-token-123");
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    event: "send_blocked", reason: "host_changing", host: "pi",
+  });
 });

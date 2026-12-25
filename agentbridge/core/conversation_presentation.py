@@ -17,6 +17,8 @@ def initialize(db):
             turn TEXT NOT NULL, generation TEXT NOT NULL, page TEXT NOT NULL, sequence INTEGER NOT NULL,
             window INTEGER NOT NULL, view_id TEXT NOT NULL, version TEXT NOT NULL, presented REAL NOT NULL,
             PRIMARY KEY(turn,generation,page,version,window));
+        CREATE INDEX IF NOT EXISTS conversation_renderings_presented
+            ON conversation_renderings(presented);
     """)
 
 
