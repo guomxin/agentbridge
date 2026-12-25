@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Release 4 (Batch B2): Coordinated streamable shared-text delta activation and host_delta TTFT reporting on NanoBot 0.3.21 and Pi 0.1.29 (OpenClaw stays 0.4.155 untouched), plus bounded /v1/events short long-poll (<=250ms) and gateway wakeup support. Zero SQLite schema or index changes."
+  "reason": "Workspace backend modularization (splitting application.py into ephemeral_deltas, formatting, business_actions, projections, and dispatch_pipeline with decomposed shared-dispatch helpers) and 3-host 6-endpoint unified-conversation, streaming, TTFT, and original-card recovery regression coverage. Zero SQLite schema or adapter version changes."
 }
