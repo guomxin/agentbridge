@@ -310,7 +310,17 @@ class Claim:
     intent: intents.Intent | None = None
 
 
-def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context_protocol=0, media_capability=None):
+def claim(
+    db,
+    row,
+    run,
+    message,
+    *,
+    input_budget=compaction.INPUT_BYTES,
+    context_protocol=0,
+    media_capability=None,
+    proposal_protocol=0,
+):
     from .conversation_turns import STOP
 
     # A load may perform an authorized external read. Never repeat an uncertain
@@ -327,8 +337,8 @@ def claim(db, row, run, message, *, input_budget=compaction.INPUT_BYTES, context
     if memory.skip_requested(message) or routing.limited:
         context["options"]["skipMemory"] = True
     return Claim(
-        dict(row, context=context, input_budget=input_budget,context_protocol=context_protocol,
-             media_capability=consent.capability(media_capability)),
+        dict(row, context=context, input_budget=input_budget, context_protocol=context_protocol,
+             media_capability=consent.capability(media_capability), proposal_protocol=proposal_protocol),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -478,15 +488,22 @@ def _prepare(db, service, claim, decision):
             ),
         )
     if has_skill:
-        db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
+        db.execute("INSERT OR IGNORE INTO conversation_provenance VALUES(?,?)", (tid, tid))
     if not permitted(db, service, row, cache):
         raise PermissionError("Skill changed")
     if decision and decision.get("requestedCard"):
         from . import conversation_task_views
         conversation_task_views.request(db, service, row, decision["requestedCard"])
     decision_event = quality.record(db, claim, decision, payload, proof, reference)
+    opts = row.get("context", {}).get("options") or {}
+    already_proposed = int(opts.get("proposalCount") or 0) >= 1
+    skill_disabled = bool(
+        (claim.choice and claim.choice.get("disabled"))
+        or (not claim.choice and claim.preference and claim.preference.get("disabled"))
+    )
     streamable = bool(
         row["channel"] == "web"
+        and not already_proposed
         and decision_event.get("intent") == "ordinary"
         and decision_event.get("outcome") == "ordinary"
         and "directReply" not in payload
@@ -505,6 +522,40 @@ def _prepare(db, service, claim, decision):
             (tid,),
         )
         payload["streamable"] = True
+    if (
+        row.get("proposal_protocol") == 1
+        and not already_proposed
+        and not skill_disabled
+        and decision_event.get("intent") == "ordinary"
+        and decision_event.get("outcome") == "ordinary"
+        and "directReply" not in payload
+        and "media" not in payload
+        and "skillSystem" not in payload
+        and reference is None
+    ):
+        from . import conversation_proposals
+
+        proposals = conversation_proposals.available_proposals(service, db, row, row["subject"])
+        if proposals:
+            offered = [entry["action"] for entry in proposals["actions"]]
+            db.execute(
+                """UPDATE conversation_turn_contexts
+                   SET options=json_set(
+                       options,
+                       '$.proposalProtocol', 1,
+                       '$.proposalsOffered', json(?),
+                       '$.inputBudget', ?,
+                       '$.contextProtocol', ?
+                   )
+                   WHERE turn=?""",
+                (
+                    json.dumps(offered, ensure_ascii=False),
+                    int(row.get("input_budget") or compaction.INPUT_BYTES),
+                    int(row.get("context_protocol") or 0),
+                    tid,
+                ),
+            )
+            payload["proposals"] = proposals
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
     if "media" in payload:
         snapshot=conv.digest(snapshot,payload["media"]["proof"])

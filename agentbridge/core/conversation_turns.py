@@ -523,11 +523,24 @@ def _open(db, row, data, run, service):
             return STOP
         budget = data.get("inputBudget", decisions.compaction.INPUT_BYTES)
         protocol = data.get("contextProtocol", 0)
-        if type(budget) is not int or budget < 1 or type(protocol) is not int or protocol not in (0,1):
+        proposal_protocol = data.get("proposalProtocol", 0)
+        if (
+            type(budget) is not int or budget < 1
+            or type(protocol) is not int or protocol not in (0, 1)
+            or type(proposal_protocol) is not int or proposal_protocol not in (0, 1)
+        ):
             conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
-        return decisions.claim(db, row, run, prompt, input_budget=budget, context_protocol=protocol,
-                               media_capability=data.get("mediaCapability"))
+        return decisions.claim(
+            db,
+            row,
+            run,
+            prompt,
+            input_budget=budget,
+            context_protocol=protocol,
+            media_capability=data.get("mediaCapability"),
+            proposal_protocol=proposal_protocol,
+        )
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
         for r in conv.recent(db, row["conversation"], row["epoch"])
@@ -598,6 +611,12 @@ def _operate(db, row, action, data, service):
         return dict(allowed=row["answer"] == data.get("answer"))
     if row["state"] != "running":
         return dict(allowed=False)
+    if action == "propose":
+        if service is None:
+            return dict(allowed=False)
+        from . import conversation_proposals
+
+        return conversation_proposals.claim_proposal(db, row, run, data)
     decision = db.execute(
         "SELECT system_hash,reply_hash FROM conversation_decisions WHERE turn=?", (row["id"],)
     ).fetchone()
@@ -606,6 +625,11 @@ def _operate(db, row, action, data, service):
         direct or not decisions.consent.check(db,row,data) or data.get("loadedHash") != (decision["system_hash"] if decision else None)
     ):
         return dict(allowed=False)
+    min_attempt_row = db.execute(
+        "SELECT json_extract(options,'$.proposalMinAttempt') FROM conversation_turn_contexts WHERE turn=?",
+        (row["id"],),
+    ).fetchone()
+    min_attempt = int(min_attempt_row[0]) if min_attempt_row and min_attempt_row[0] is not None else 1
     if action == "check" and type(data.get("attempt")) is int and data["attempt"] == row["attempt"] + 1:
         db.execute("UPDATE conversation_turns SET attempt=attempt+1 WHERE id=?", (row["id"],))
         db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(
@@ -613,7 +637,7 @@ def _operate(db, row, action, data, service):
     elif (
         action == "finish"
         and public_mirror_text(data.get("answer"), maximum=40000)
-        and ((not direct and row["attempt"] > 0) or (direct and decisions.digest(data["answer"]) == direct))
+        and ((not direct and row["attempt"] >= min_attempt) or (direct and decisions.digest(data["answer"]) == direct))
     ):
         db.execute(
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
@@ -732,4 +756,8 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         return STOP
     if isinstance(result, decisions.Claim):
         return decisions.resolve_claim(store, service, host, token, result)
+    from . import conversation_proposals
+
+    if isinstance(result, conversation_proposals.ProposalClaim):
+        return conversation_proposals.resolve_proposal(store, service, host, token, result)
     return result

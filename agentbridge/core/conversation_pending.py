@@ -275,8 +275,19 @@ def _list(code, items, *, legacy=False, labeled=False):
     return "\n".join(lines), visible
 
 
+def _labeled_line(number, item):
+    title = _public_label(item.get("title"))
+    if not title:
+        return None, f"第 {number} 项　标题不可显示，暂不能选择"
+    title = title[:59] + "…" if len(title) > 60 else title
+    name = WORKFLOW_NAMES.get(pending_workflow(item))
+    return number, f"第 {number} 项　〔{name or '暂不支持办理'}〕{title}"
+
+
 def _visible(source, items):
     answer = source["answer"] or ""
+    if source["reply_hash"] != sha256(answer.encode()).hexdigest():
+        raise PendingError.changed()
     # Old signed replies must still match the original numbered format exactly.
     shown, visible = _list(None, items, labeled=True)
     if not (answer == shown or answer.startswith(shown + "\n")):
@@ -284,12 +295,28 @@ def _visible(source, items):
             source["code"] if answer.startswith("OA 待办清单 ") else None, items,
             legacy="\n10 分钟内勾选或回复" in answer,
         )
-    if (
-        not (answer == shown or answer.startswith(shown + "\n"))
-        or source["reply_hash"] != sha256(answer.encode()).hexdigest()
+    if answer == shown or answer.startswith(shown + "\n"):
+        return visible
+    # Central-signed filtered lookup replies expose only the exact canonical
+    # rows shown to the user; unseen items remain unselectable.
+    filtered_prefix = f"已查询你的 OA 待办（共 {len(items)} 项），"
+    lines = answer.splitlines()
+    if lines and (
+        lines[0].startswith(filtered_prefix)
+        or (
+            len(lines) >= 2
+            and lines[0] == "按本轮只读要求已先查询 OA 待办，未生成审批卡。"
+            and lines[1].startswith(filtered_prefix)
+        )
     ):
-        raise PendingError.changed()
-    return visible
+        shown_lines = set(lines)
+        matched_visible = set()
+        for number, item in enumerate(items, 1):
+            num, line = _labeled_line(number, item)
+            if num is not None and line in shown_lines:
+                matched_visible.add(num)
+        return matched_visible
+    raise PendingError.changed()
 
 
 def _detail(code, number, item):

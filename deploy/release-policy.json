@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Release A: unified-conversation OA pending cross-bot fixes (remove cross-conversation implicit listConflict lookup in unified mode, surface WORKFLOW_NOT_SUPPORTED and LOGIN_REQUIRED clearly on prepare failure, and release dead zero-authorization business_target_claims on clean pre-card prepare failure). Zero SQLite schema or adapter version changes."
+  "reason": "Batch B1-1: central single-step host semantic proposal protocol (proposalProtocol: 1, action='propose') with 6 permission-filtered bounded actions (4 read-only + 2 prepare-only), hard read-only downgrade guard, snapshot rotation, synthesize attempt/loadedHash gate, filtered OA list visibility verification, and content-free proposal diagnostics. Zero SQLite schema or adapter version changes; 100% backward compatible."
 }

@@ -334,6 +334,15 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
         "target_claims": {"active": 0, "consumed": 0, "dead": 0},
         "lock_drops": lock_drops or {"dropped": {"action": 0, "dispatch": 0, "total": 0}, "last_error": None, "last_at": None},
         "client_diagnostics": client_diagnostics or {"total": 0, "by_event": {}, "recent": []},
+        "proposals": {
+            "offered": 0,
+            "invoked": 0,
+            "direct": 0,
+            "synthesize": 0,
+            "rejected": 0,
+            "downgraded_readonly": 0,
+            "by_action": {},
+        },
     }
     if "conversation_turns" not in tables:
         return result
@@ -353,9 +362,11 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
         "c.completed AS completed, c.usage AS usage, json_extract(c.options,'$.startedAt') AS started_at, "
         "CASE WHEN json_valid(c.options) AND json_type(c.options,'$.firstTokenAt') IN ('integer','real') "
         "THEN json_extract(c.options,'$.firstTokenAt') END AS first_token_at, "
-        "json_extract(c.options,'$.decision') AS decision"
+        "json_extract(c.options,'$.decision') AS decision, "
+        "json_extract(c.options,'$.proposalsOffered') AS proposals_offered, "
+        "json_extract(c.options,'$.proposal') AS proposal_meta"
         if has_contexts
-        else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS first_token_at, NULL AS decision"
+        else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS first_token_at, NULL AS decision, NULL AS proposals_offered, NULL AS proposal_meta"
     )
     rows = db.execute(
         f"""SELECT t.id, t.ticket, t.subject, t.host, t.channel, t.state, t.attempt, t.created, t.deadline, {ctx_cols}
@@ -379,8 +390,28 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
             stat["stopped"] += 1
         elif state == "expired":
             stat["expired"] += 1
+        proposal_meta = None
+        if row["proposals_offered"]:
+            result["proposals"]["offered"] += 1
+        if row["proposal_meta"]:
+            try:
+                proposal_meta = json.loads(row["proposal_meta"])
+            except (TypeError, ValueError):
+                proposal_meta = None
+            if isinstance(proposal_meta, dict):
+                result["proposals"]["invoked"] += 1
+                pmode = proposal_meta.get("mode")
+                if pmode in ("direct", "synthesize", "rejected"):
+                    result["proposals"][pmode] += 1
+                if proposal_meta.get("downgradedReadOnly"):
+                    result["proposals"]["downgraded_readonly"] += 1
+                paction = proposal_meta.get("effectiveAction") or proposal_meta.get("action")
+                if isinstance(paction, str) and paction:
+                    by_action = result["proposals"]["by_action"]
+                    by_action[paction] = by_action.get(paction, 0) + 1
         attempts = int(row["attempt"] or 0)
-        stat["retries"] += max(0, attempts - 1)
+        expected_attempts = 2 if (isinstance(proposal_meta, dict) and proposal_meta.get("mode") == "synthesize") else 1
+        stat["retries"] += max(0, attempts - expected_attempts)
         created = row["created"]
         started_at = row["started_at"]
         completed = row["completed"]
