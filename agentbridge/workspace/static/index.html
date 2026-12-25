@@ -116,6 +116,10 @@
           </div>
           <div id="service-streams" aria-label="通知分类"></div>
           <input id="thread-query" type="search" maxlength="100" placeholder="搜索会话和原文" aria-label="搜索会话和原文">
+          <label id="thread-search-scope" class="thread-search-scope" hidden>
+            <input id="thread-search-archived" type="checkbox">
+            <span>含已归档</span>
+          </label>
           <div class="thread-tools">
             <strong id="thread-label">最近会话</strong>
             <span class="thread-tools-actions">
@@ -126,6 +130,10 @@
           <div id="thread-batch-bar" class="thread-batch-bar" hidden>
             <button type="button" id="thread-select-all">全选本页</button>
             <button type="button" id="thread-batch" hidden></button>
+          </div>
+          <div id="thread-drafts-bar" class="thread-drafts-bar" hidden>
+            <button type="button" id="thread-drafts-toggle" aria-expanded="false"></button>
+            <div id="thread-drafts-list" class="thread-drafts-list" hidden></div>
           </div>
           <div id="thread-list"></div>
           <button id="thread-legacy" type="button" aria-haspopup="dialog" aria-controls="legacy-messages" hidden>查看以前的消息</button>

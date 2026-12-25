@@ -235,15 +235,22 @@ def test_prune_storage_ledgers_and_maintain_wal(tmp_path):
     assert wal["optimized"] is True
 
 
-def test_release_policy_authorizes_exact_batch4_transition(tmp_path):
+def test_release_policy_and_schema_transition_helper(tmp_path):
     policy = json.loads((__import__("pathlib").Path("deploy/release-policy.json")).read_text())
-    assert policy["dataCompatibility"] == "reviewed-schema-transition"
-    assert policy["compatibleFrom"] == ["3102e81f8874"]
-    t = policy["schemaTransitions"]["agentbridge.db"]
-    # Verify helper accepts matching before/after hashes.
+    assert policy["schemaVersion"] == "agentbridge.release-policy.v1"
+    assert policy["dataCompatibility"] in {"no-migration", "reviewed-schema-transition", "reviewed-forward-only"}
+    # Verify helper rejects non-matching hashes under reviewed-schema-transition.
+    sample = {
+        "dataCompatibility": "reviewed-schema-transition",
+        "schemaTransitions": {
+            "agentbridge.db": {
+                "beforeSha256": "3757e16e241a41db2e7b1d574f52fd028368e6dabbbe910ba58a098ae5e076b2",
+                "afterSha256": "a7c07fb4e80316b5f083df80cca544bc888208e3034ba7a8565921bf4f1a2da5",
+            }
+        },
+    }
     assert authorized_schema_transition(
-        {"dataCompatibility": "reviewed-schema-transition",
-         "schemaTransitions": {"agentbridge.db": {"beforeSha256": t["beforeSha256"], "afterSha256": t["afterSha256"]}}},
-        {"agentbridge.db": {"_placeholder": True}} if False else {"agentbridge.db": {"schema": [], "userVersion": 0}},
+        sample,
+        {"agentbridge.db": {"schema": [], "userVersion": 0}},
         {"agentbridge.db": {"schema": [], "userVersion": 0}},
     ) is False

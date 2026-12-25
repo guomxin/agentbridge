@@ -1,14 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": [
-    "3102e81f8874"
-  ],
-  "dataCompatibility": "reviewed-schema-transition",
-  "schemaTransitions": {
-    "agentbridge.db": {
-      "beforeSha256": "3757e16e241a41db2e7b1d574f52fd028368e6dabbbe910ba58a098ae5e076b2",
-      "afterSha256": "a7c07fb4e80316b5f083df80cca544bc888208e3034ba7a8565921bf4f1a2da5"
-    }
-  },
-  "reason": "Release 2 Batch 4: add additive hot-path secondary indexes, business_target_completed O(1) conflict index with idempotent backfill and watermark sync, bounded retention pruning for terminal traces/dispatch events/archived renderings, periodic WAL checkpoint/PRAGMA optimize maintenance, 24h delivery receipt window alignment, and keepalive client-diagnostics delivery. Preserve all existing data and audit/dedupe ledgers."
+  "compatibleFrom": "ancestor",
+  "dataCompatibility": "no-migration",
+  "reason": "Release 3 (Workstream C1 + C2 + B1): workspace.js modularization, host-switch toast preservation, parked draft sessionStorage & sidebar management, bounded unified conversation search with snippets and optional archived scope, Central streamable gate, Workspace ephemeral in-memory shared delta streaming hub, and Admin TTFT P50/P95 observability. Zero SQLite schema or index changes."
 }

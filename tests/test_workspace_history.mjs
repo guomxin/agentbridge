@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {createDocument, descendants} from './workspace_dom_fixture.mjs';
 import {historyPresentation, loadHistoryPage, applyHistoryPage, appendMessageImages, timelineEntryMedia} from '../agentbridge/workspace/static/workspace_history.mjs';
 import {createProjectionOrder} from '../agentbridge/workspace/static/workspace_projection.mjs';
+import {createTaskActions} from '../agentbridge/workspace/static/workspace_task_actions.mjs';
 
 test('a unified page applies text and cards before advancing its shared cursor without moving SSE replay', () => {
   const cursor={createdAt:'2026-11-05T00:00:00+00:00',kind:'message',id:'older'};
@@ -153,15 +153,14 @@ test('expired and missing media remain named records, while network failure is n
 });
 
 test('download renewal notice uses the returned entry deadline rather than a fixed lifetime', async () => {
-  const source=readFileSync(new URL('../agentbridge/workspace/static/workspace.js',import.meta.url),'utf8');
-  const start=source.indexOf('async function reissueArtifact('),end=source.indexOf('\n}',start)+2;
   const notices=[],scope={assertCurrent(){}};
   const artifact={artifact_id:'artifact',state:'ready',download_url:'/safe-download',expires_at:'ten-minute-deadline'};
-  const bindings={state:{selectedTaskId:null},sessionScope:scope,
+  const {reissueArtifact:renew}=createTaskActions({
+    state:{selectedTaskId:null},getScope:()=>scope,
     scopedApi:()=>async()=>({artifacts:[artifact]}),projectionOrder:{begin:()=>1,accept:()=>true},
     upsertTaskCard(){},renderTaskDetail(){},scheduleTaskSync(){},toast:text=>notices.push(text),
-    formatTime:value=>value,isCancellation:()=>false,friendlyError:error=>error.message};
-  const renew=new Function(...Object.keys(bindings),source.slice(start,end)+';return reissueArtifact;')(...Object.values(bindings));
+    formatTime:value=>value,isCancellation:()=>false,friendlyError:error=>error.message,
+  });
   const button={disabled:false,isConnected:true,textContent:'续取原报告下载'};
   await renew('task','artifact',button);
   assert.match(notices[0],/ten-minute-deadline/);

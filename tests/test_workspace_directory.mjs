@@ -292,3 +292,205 @@ test("rename surfaces specific INVALID_REQUEST reasons and refreshes inline titl
   assert.equal($("#thread-error").textContent, "会话名称不能为纯 8 位数字（避免与确认码混淆）");
   scope.dispose();
 });
+
+test("search snippets highlight safely, includeArchived opt-in works, and archived hits open manage modal", async () => {
+  const {createDirectory, highlightSnippetParts} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
+  const {createDocument, descendants} = await import("./workspace_dom_fixture.mjs");
+  // Pure safe split handles case-insensitive match without HTML injection.
+  assert.deepEqual(highlightSnippetParts("关于 <script>Alpha</script> 的记录", "alpha"), [
+    {text: "关于 <script>", mark: false},
+    {text: "Alpha", mark: true},
+    {text: "</script> 的记录", mark: false},
+  ]);
+
+  const document = createDocument(), elements = new Map();
+  const $ = sel => {
+    if (!elements.has(sel)) elements.set(sel, document.createElement("div"));
+    return elements.get(sel);
+  };
+  const rail = $("#thread-directory");
+  rail.querySelector = () => null;
+  $("#thread-rename").querySelector = () => document.createElement("span");
+  const menu = $("#thread-edit");
+  menu.open = false;
+  menu.showModal = () => { menu.open = true; };
+  menu.close = () => { menu.open = false; };
+  menu.addEventListener = () => {};
+  $("#chat-form").elements = {message: document.createElement("textarea")};
+  const scope = createLifecycle().scope();
+  const calls = [], toasts = [];
+  let selected = 0;
+  const state = {
+    account: {accountId: "a1"},
+    activeStreams: new Map(),
+    composerAttachments: [],
+    hostChoices: {default_instance_id: "pi1"},
+    conversation: {
+      activeId: "c1", revision: 3, epoch: 1, access: "active",
+      capabilities: {directory: 1, unified: 1},
+      endpoints: [{id: "w1", channel: "web", instanceId: "pi1"}],
+      conversations: [{id: "c1", epoch: 1, title: "主会话", available: true, endpointIds: ["w1"]}],
+      messages: [],
+    },
+  };
+  const dir = createDirectory({
+    document, $, state, getScope: () => scope,
+    turn: {hasDraft: () => false, saveDraft: () => null, restoreDraft() {}, locate: async () => {}},
+    toast: msg => toasts.push(msg),
+    reload: async () => {}, restoreComposer() {}, sync() {}, change: async () => {}, refresh: async () => {},
+    confirm: () => true,
+    request: async () => { selected++; return state.conversation; },
+    api: async (_path, opts) => {
+      calls.push(opts.body);
+      const items = [{
+        id: "c1", epoch: 1, title: "主会话", activity: 1700000000, pinned: false, archived: false,
+        ticket: 2, matchCount: 3, matchRole: "assistant", matchSnippet: "…关于星辰计划的进展总结…",
+      }];
+      if (opts.body.includeArchived) {
+        items.push({
+          id: "c-arch", epoch: 1, title: "旧归档", activity: 1690000000, pinned: false, archived: true,
+          ticket: 1, matchCount: 1, matchRole: "user", matchSnippet: "归档里的星辰计划记录",
+        });
+      }
+      return {items, more: false};
+    },
+  });
+  const origAdd = globalThis.addEventListener;
+  globalThis.addEventListener = () => {};
+  try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
+
+  // Empty query hides the includeArchived toggle.
+  $("#thread-query").value = "";
+  await dir.read();
+  assert.equal($("#thread-search-scope").hidden, true);
+  assert.equal(calls.at(-1).includeArchived, undefined);
+
+  // Non-empty query reveals toggle, renders <mark> snippet and matchCount.
+  $("#thread-query").value = "星辰计划";
+  await dir.read();
+  assert.equal($("#thread-search-scope").hidden, false);
+  const marks = descendants($("#thread-list")).filter(n => n.tag === "mark");
+  assert.equal(marks.length, 1);
+  assert.equal(marks[0].textContent, "星辰计划");
+  assert.match($("#thread-list").textContent, /3 处匹配/);
+  assert.match($("#thread-list").textContent, /助手：/);
+
+  // Checking includeArchived passes flag, renders archived tag, and clicking opens edit modal instead of select.
+  $("#thread-search-archived").checked = true;
+  $("#thread-search-archived").onchange();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls.at(-1).includeArchived, true);
+  assert.equal($("#thread-label").textContent, "全部匹配");
+  assert.match($("#thread-list").textContent, /已归档/);
+  const archivedRowOpen = $("#thread-list").children[1].children[1];
+  await archivedRowOpen.events.click();
+  assert.equal(selected, 0);
+  assert.equal(menu.open, true);
+  assert.match(toasts.at(-1), /已归档/);
+  scope.dispose();
+});
+
+test("parked drafts mirror plain text to sessionStorage, support jump/discard, prune stale epochs, and show restore banner", async () => {
+  const {createDirectory} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
+  const {createDocument} = await import("./workspace_dom_fixture.mjs");
+  const backing = new Map();
+  const fakeStorage = new Proxy({}, {
+    get(_t, prop) {
+      if (prop === "getItem") return k => (backing.has(k) ? backing.get(k) : null);
+      if (prop === "setItem") return (k, v) => { backing.set(k, String(v)); };
+      if (prop === "removeItem") return k => { backing.delete(k); };
+      return backing.get(prop);
+    },
+    ownKeys() { return [...backing.keys()]; },
+    getOwnPropertyDescriptor(_t, prop) {
+      return backing.has(prop) ? {enumerable: true, configurable: true, value: backing.get(prop)} : undefined;
+    },
+  });
+  const origStorage = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, "sessionStorage", {value: fakeStorage, configurable: true, writable: true});
+  try {
+    const document = createDocument(), elements = new Map();
+    const $ = sel => {
+      if (!elements.has(sel)) elements.set(sel, document.createElement("div"));
+      return elements.get(sel);
+    };
+    const rail = $("#thread-directory");
+    rail.querySelector = () => null;
+    $("#thread-rename").querySelector = () => document.createElement("span");
+    $("#composer-context").hidden = true;
+    const input = document.createElement("textarea");
+    input.focus = () => {};
+    $("#chat-form").elements = {message: input};
+    const scope = createLifecycle().scope();
+    const state = {
+      account: {accountId: "acc-draft"},
+      activeStreams: new Map(),
+      composerAttachments: [],
+      composerSkillTrial: null,
+      hostChoices: {default_instance_id: "pi1"},
+      conversation: {
+        activeId: "c1", revision: 2, epoch: 1, access: "active",
+        capabilities: {directory: 1, unified: 1},
+        endpoints: [{id: "w1", channel: "web", instanceId: "pi1"}],
+        conversations: [
+          {id: "c1", epoch: 1, title: "当前会话", available: true, endpointIds: ["w1"]},
+          {id: "c2", epoch: 2, title: "另一个会话", available: true, endpointIds: ["w1"]},
+        ],
+        messages: [],
+      },
+    };
+    const dir = createDirectory({
+      document, $, state, getScope: () => scope,
+      turn: {hasDraft: () => Boolean(input.value), saveDraft: () => ({}), restoreDraft() {}, locate: async () => {}},
+      toast() {}, reload: async () => {}, restoreComposer() {}, sync() {}, change: async () => {}, refresh: async () => {},
+      confirm: () => true,
+      api: async () => ({items: [
+        {id: "c1", epoch: 1, title: "当前会话", activity: 1700000001, pinned: false, archived: false},
+        {id: "c2", epoch: 2, title: "另一个会话", activity: 1700000000, pinned: false, archived: false},
+      ], more: false}),
+      request: async () => state.conversation,
+    });
+    const origAdd = globalThis.addEventListener;
+    globalThis.addEventListener = () => {};
+    try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
+
+    // Seed a valid parked draft on c2/2 and a stale-epoch draft on c2/1.
+    backing.set("agentbridge:draft:acc-draft:c2/2", "明天记得提交季度计划");
+    backing.set("agentbridge:draft:acc-draft:c2/1", "旧代次残留草稿");
+    dir.update();
+    // Stale epoch draft is automatically pruned!
+    assert.equal(backing.has("agentbridge:draft:acc-draft:c2/1"), false);
+    assert.equal(backing.has("agentbridge:draft:acc-draft:c2/2"), true);
+    // Sidebar parked drafts bar shows count 1 and expands with jump + discard controls.
+    assert.equal($("#thread-drafts-bar").hidden, false);
+    assert.equal($("#thread-drafts-toggle").textContent, "暂存草稿 (1)");
+    $("#thread-drafts-toggle").onclick();
+    assert.equal($("#thread-drafts-list").hidden, false);
+    assert.match($("#thread-drafts-list").textContent, /另一个会话.*明天记得提交季度计划/);
+
+    // Flush active input mirrors plain text, but skips when attachments exist.
+    input.value = "活跃会话里的草稿";
+    dir.flushDraft();
+    assert.equal(backing.get("agentbridge:draft:acc-draft:c1/1"), "活跃会话里的草稿");
+    state.composerAttachments = [{id: "att1"}];
+    dir.flushDraft();
+    assert.equal(backing.has("agentbridge:draft:acc-draft:c1/1"), false);
+    state.composerAttachments = [];
+
+    // Discarding c2/2 removes storage and hides drafts bar.
+    dir.discardDraft("c2/2");
+    assert.equal(backing.has("agentbridge:draft:acc-draft:c2/2"), false);
+    assert.equal($("#thread-drafts-bar").hidden, true);
+
+    // Restoring a stored draft onto c1/1 shows the lightweight clearable banner in #composer-context.
+    input.value = "";
+    backing.set("agentbridge:draft:acc-draft:c1/1", "刷新后恢复的草稿");
+    dir.restoreDraft();
+    assert.equal(input.value, "刷新后恢复的草稿");
+    assert.equal($("#composer-context").hidden, false);
+    assert.match($("#composer-context").textContent, /已恢复暂存草稿/);
+    scope.dispose();
+  } finally {
+    Object.defineProperty(globalThis, "sessionStorage", {value: origStorage, configurable: true, writable: true});
+  }
+});

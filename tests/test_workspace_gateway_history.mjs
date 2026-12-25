@@ -6,6 +6,7 @@ import { historyEvidenceForRun } from "../agentbridge/workspace/gateway_run_guar
 import { createDocument } from "./workspace_dom_fixture.mjs";
 import { createChatStream } from "../agentbridge/workspace/static/workspace_stream.mjs";
 import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
+import { createLegacyTimeline } from "../agentbridge/workspace/static/workspace_legacy_timeline.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./fixtures/workspace_gateway_history_vectors.json", import.meta.url), "utf8"));
 for (const vector of vectors) {
@@ -14,30 +15,18 @@ for (const vector of vectors) {
   });
 }
 
-const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
-function handler(name, nextName) {
-  const start = source.indexOf(`function ${name}(`);
-  const next = source.indexOf(`function ${nextName}(`, start);
-  const end = source.lastIndexOf("\n}", next) + 2;
-  assert.ok(start >= 0 && end > start, `load the actual ${name} handler`);
-  return source.slice(start, end);
-}
-
 test("a timed-out reply opens only the original task from the stream or restored timeline", async () => {
   const document = createDocument(), scope = createLifecycle().scope(), opened = [];
   const state = {activeStreams:new Map(), liveMessages:new Map(), syncedMessages:new Map()};
   const live = {item:document.createElement("article"), text:document.createElement("p"), actions:document.createElement("div")};
   const bindings = {document, state, renderSkillTrialStatus() {}, ensureLiveMessage:() => live,
-    scrollChat() {}, addLiveProgress() {}, renderChatTimeline() {}, setTimelineNode() {},
-    messageElement:() => document.createElement("article"), removeMatchingHistoryMessage() {},
+    scrollChat() {}, addLiveProgress() {}, customRenderChatTimeline() {},
+    customMessageElement:() => document.createElement("article"),
     switchView:async view => assert.equal(view, "tasks"), loadTaskDetail:async (id, options) => {
       assert.deepEqual(options, {fromWaiting: true});
       opened.push(id);
     }};
-  const code = [handler("reconcileOriginChatMessage", "timelineEntryImages"),
-    handler("appendWaitingTaskButton", "renderRunFailure"), handler("renderRunFailure", "attachDispatchCancel")].join("\n");
-  const ui = new Function(...Object.keys(bindings),
-    code + "\nreturn {renderRunFailure, reconcileOriginChatMessage};")(...Object.values(bindings));
+  const ui = createLegacyTimeline(bindings);
   const waitingTaskId = "01234567-89ab-cdef-abcd-0123456789ab";
   const terminal = {runId:"original", state:"error", text:"智能体回复未确认", safeToRetry:false, waitingTaskId};
   const stream = createChatStream({...bindings, ...ui, getScope:() => scope, agentFailureMessage:text => text,
@@ -64,24 +53,19 @@ function fixture() {
   const state = {historyMessages: new Map(), syncedMessages: new Map(), localMessages: new Map()};
   let history = [];
   const scope = {assertCurrent() {}, current: () => true};
-  const bindings = {
-    state, document, parseTimestampMilliseconds, textHash, historyMessageKey,
+  const functions = createLegacyTimeline({
+    state, document,
     switchView: async view => assert.equal(view, "tasks"), loadTaskDetail: async id => opened.push(id),
-    sessionScope: {replace: () => scope},
+    getScope: () => ({replace: () => scope}),
     scopedApi: () => async () => ({messages: history}),
-    messageElement: message => Object.assign(document.createElement("article"),
+    customMessageElement: message => Object.assign(document.createElement("article"),
       {dataset: {messageRole: message.role, messageTextHash: textHash(message.text)}}),
-    timelineEntryImages: () => [], renderChatTimeline() {},
-    markWorkspaceTiming() {}, scrollChat() {}, scheduleTaskSync() {},
-    hydrateSkillCards: async () => {}, isCancellation: () => false, readingScroll:null,
+    customRenderChatTimeline() {},
+    markWorkspaceTiming() {}, scheduleTaskSync() {},
+    customHydrateSkillCards: async () => {}, isCancellation: () => false,
+    getReadingScroll: () => null,
     toast: message => assert.fail(message),
-  };
-  const code = [handler("setTimelineNode", "ingestTimelineEntry"),
-    handler("ingestTimelineEntry", "renderChatTimeline"),
-    "async " + handler("loadLegacyHistory", "loadTaskHistory"),
-    handler("reconcileOriginChatMessage", "timelineEntryImages"),
-    handler("removeMatchingHistoryMessage", "renderRunFailure")].join("\n");
-  const functions = new Function(...Object.keys(bindings), `${code}\nreturn {loadLegacyHistory,reconcileOriginChatMessage,ingestTimelineEntry};`)(...Object.values(bindings));
+  });
   return {state, opened, receive: functions.reconcileOriginChatMessage, ingest: functions.ingestTimelineEntry,
     async load(messages) {
       history = messages;

@@ -29,6 +29,17 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
       reader = null;
       return current ? current.cancel().catch(() => {}) : Promise.resolve();
     };
+    const clearProvisionalPreview = () => {
+      if (!shared) return;
+      for (const id of activeStream.runIds) {
+        const live = state.liveMessages?.get(id);
+        if (live?.provisional || live?.item?.dataset?.provisional === "true") {
+          live.text?.replaceChildren?.();
+          live.item?.remove?.();
+          state.liveMessages.delete(id);
+        }
+      }
+    };
     scope.defer(closeReader);
     try {
       const response = await fetchChatStreamResponse({
@@ -131,6 +142,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         await closeReader();
       }
       if (streamFailure) {
+        clearProvisionalPreview();
         const code = streamFailure.code || "GATEWAY_STREAM_FAILED";
         const error = new Error(code);
         error.code = code;
@@ -140,6 +152,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         throw error;
       }
       if (terminalFailure) {
+        clearProvisionalPreview();
         const effectiveToolActivity =
           hadToolActivity || terminalFailure.hadToolActivity === true;
         const safeToRetry =
@@ -163,6 +176,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
         throw error;
       }
       if (!activeStream.terminal && !activeStream.timelineCompleted) {
+        clearProvisionalPreview();
         markWorkspaceTiming("stream_incomplete", {requestId: idempotencyKey, runId});
         reportClientDiagnostic({event: "stream_incomplete", reason: "stream_eof", requestId: idempotencyKey});
         const error = new Error("未收到完整处理结果，请刷新查看请求状态；系统不会自动重新发送。");
@@ -178,6 +192,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
       ) {
         return;
       }
+      clearProvisionalPreview();
       if (!scope.current()) throw cancellationError();
       if (shared) error.runId = runId;
       throw error;

@@ -1,22 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {createDocument} from './workspace_dom_fixture.mjs';
-import {applyHistoryPage, historyPresentation, loadHistoryPage} from '../agentbridge/workspace/static/workspace_history.mjs';
+import {historyPresentation} from '../agentbridge/workspace/static/workspace_history.mjs';
 import {createLifecycle, isCancellation} from '../agentbridge/workspace/static/workspace_lifecycle.mjs';
 import {createReadingScroll, timelineNodeMatchesKey} from '../agentbridge/workspace/static/workspace_navigation.mjs';
-import {createProjectionOrder, applyCurrentSnapshot} from '../agentbridge/workspace/static/workspace_projection.mjs';
-import {restoreHistoryAnchor} from '../agentbridge/workspace/static/workspace_history_autoload.mjs';
-import {createResultView, historyMessageKey, parseTimestampMilliseconds, textHash} from '../agentbridge/workspace/static/workspace_results.mjs';
+import {createProjectionOrder} from '../agentbridge/workspace/static/workspace_projection.mjs';
+import {createResultView, parseTimestampMilliseconds} from '../agentbridge/workspace/static/workspace_results.mjs';
+import {createLegacyTimeline} from '../agentbridge/workspace/static/workspace_legacy_timeline.mjs';
+import {createObservers} from '../agentbridge/workspace/static/workspace_observers.mjs';
 
-const source = readFileSync(new URL('../agentbridge/workspace/static/workspace.js', import.meta.url), 'utf8');
-function implementation(name, async = true) {
-  const start = source.indexOf(`${async ? 'async ' : ''}function ${name}(`);
-  assert.notEqual(start, -1, `missing integration function ${name}`);
-  const end = source.indexOf('\n}', start);
-  assert.notEqual(end, -1);
-  return source.slice(start, end + 2);
-}
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve, reject;
@@ -50,7 +42,9 @@ function harness({initialReading = null, realSkills = false, realHistoryGroups =
   const reading = createReadingScroll({container, notice});
   const {groupQueryCards, restoreHistoryCardState} = createResultView({document,state,openTask(){}});
   container.events.scroll();
-  const readingScroll = {snapshot:() => reading.snapshot(), restore(value) { restores.push(value); reading.restore(value); }};
+  let currentScope = scope;
+  let currentReadingScroll = {snapshot:() => reading.snapshot(), restore(value) { restores.push(value); reading.restore(value); }};
+  let currentInitialReading = initialReading;
   const renderChatTimeline = () => {
     let rows = [...cards.values(), ...timeline.values(), ...state.historyMessages.values(), ...state.skillCards.values()];
     if (realHistoryGroups) rows = groupQueryCards(rows.sort((a,b) => Number(a.dataset.timelineAt || 0)-Number(b.dataset.timelineAt || 0)));
@@ -62,13 +56,18 @@ function harness({initialReading = null, realSkills = false, realHistoryGroups =
     renders.push({cards:cards.size, messages:timeline.size, loading:state.historyLoading,
       restoring:state.historyRestoring, cursor:state.historyCursor});
   };
-  const bindings = {state, sessionScope:scope, readingScroll, initialReading,
-    projectionOrder:createProjectionOrder(), applyHistoryPage, historyPresentation, loadHistoryPage,
-    applyCurrentSnapshot, restoreHistoryAnchor, timelineNodeMatchesKey, isCancellation,
-    scopedApi:requestScope => path => {
-      const response = deferred(); requests.push({path, scope:requestScope, ...response}); return response.promise;
-    },
-    renderChatTimeline,
+  const scopedApi = requestScope => path => {
+    const response = deferred(); requests.push({path, scope:requestScope, ...response}); return response.promise;
+  };
+  const customIngest = (entry, render, advance) => {
+    assert.equal(render, false); assert.equal(advance, false);
+    const node = document.createElement('article'); node.dataset.timelineKey = `timeline:${entry.entry_id}`;
+    timeline.set(entry.entry_id, node);
+  };
+  const legacy = createLegacyTimeline({
+    document, state, getScope:() => currentScope, scopedApi,
+    projectionOrder:createProjectionOrder(), isCancellation,
+    customRenderChatTimeline:renderChatTimeline,
     upsertTaskCard(detail, options) {
       assert.equal(options.render, false);
       const node = document.createElement('article'); node.dataset.timelineKey = `task:${detail.task.task_id}`;
@@ -79,37 +78,38 @@ function harness({initialReading = null, realSkills = false, realHistoryGroups =
       });
       cards.set(detail.task.task_id, node);
     },
-    ingestTimelineEntry(entry, render, advance) {
-      assert.equal(render, false); assert.equal(advance, false);
-      const node = document.createElement('article'); node.dataset.timelineKey = `timeline:${entry.entry_id}`;
-      timeline.set(entry.entry_id, node);
-    },
+    customIngestTimelineEntry:customIngest,
     retireTaskCard:id => cards.delete(id),
     friendlyError:error => error.message,
     toast:message => errors.push(message),
-    loadOlderChatMessages:() => assert.fail('separate message paging must not be used'),
-    loadTaskHistory:() => assert.fail('separate task paging must not be used'),
+    customLoadOlderChatMessages:() => assert.fail('separate message paging must not be used'),
+    customLoadTaskHistory:() => assert.fail('separate task paging must not be used'),
     $:selector => selector === '#chat-messages' ? container : draft,
-    messageElement(message) { const node = document.createElement('article'); node.textContent = message.text; return node; },
-    historyMessageKey, parseTimestampMilliseconds, textHash,
-    hydrateSkillCards:async() => {}, addVisibleSkillCards:() => false,
+    customMessageElement(message) { const node = document.createElement('article'); node.textContent = message.text; return node; },
+    customHydrateSkillCards:realSkills ? null : (async() => {}),
+    customAddVisibleSkillCards:realSkills ? null : (() => false),
     renderSkillCard(event) {
       const node = document.createElement('article'); node.dataset.timelineKey = `skill:${event.event_id}`;
       return node;
     },
-    dismissTerminalLiveMessages() {}, restoreActiveDispatches() {},
+    restoreActiveDispatches() {},
     markWorkspaceTiming:name => timings.push(name),
-  };
-  const implementations = [implementation('setTimelineNode', false), implementation('loadLegacyHistory'),
-    implementation('loadMoreHistory'), implementation('loadChat'), implementation('reconcileTimeline')];
-  if (realSkills) {
-    delete bindings.hydrateSkillCards; delete bindings.addVisibleSkillCards;
-    implementations.push(implementation('hydrateSkillCards'), implementation('addVisibleSkillCards', false));
-  }
-  const functions = new Function(...Object.keys(bindings), implementations.join('\n') +
-    ';return {loadMoreHistory,loadChat,reconcileTimeline,hydrateSkillCards,replaceAccount(scope,scroll){sessionScope=scope;readingScroll=scroll;}};')(...Object.values(bindings));
+    getReadingScroll:() => currentReadingScroll,
+    getInitialReading:() => currentInitialReading,
+    setInitialReading:val => { currentInitialReading = val; },
+  });
+  const obs = createObservers({
+    state, getScope:() => currentScope, scopedApi,
+    ingestTimelineEntry:customIngest,
+    hydrateSkillCards:realSkills ? legacy.hydrateSkillCards : (async() => {}),
+  });
   return {state, scope, lifecycle, cards, timeline, renders, restores, requests, errors, timings, draft,
-    container, document, existing, ...functions,
+    container, document, existing,
+    loadMoreHistory:legacy.loadMoreHistory,
+    loadChat:legacy.loadChat,
+    reconcileTimeline:obs.reconcileTimeline,
+    hydrateSkillCards:legacy.hydrateSkillCards,
+    replaceAccount(nextScope, scroll) { currentScope = nextScope; currentReadingScroll = scroll; },
     scroll(top) { container.scrollTop = top; container.events.scroll(); },
   };
 }
@@ -363,17 +363,14 @@ test('workspace:assistant:error reconciles by workspaceDispatch.runId without du
   };
   const failures=[], timelineNodes=[];
   let rendered=0;
-  const bindings={
+  const { reconcileOriginChatMessage: fn } = createLegacyTimeline({
     document, state,
-    messageElement({role,text}){const el=document.createElement('article');el.dataset.role=role;el.textContent=text;return el;},
-    setTimelineNode(node,meta){timelineNodes.push({node,meta});},
-    renderChatTimeline(){rendered+=1;},
-    renderRunFailure(runId,text,canRetry){failures.push({runId,text,canRetry});},
+    customMessageElement({role,text}){const el=document.createElement('article');el.dataset.role=role;el.textContent=text;return el;},
+    customRenderChatTimeline(){rendered+=1;},
+    customRenderRunFailure(runId,text,canRetry){failures.push({runId,text,canRetry});},
     handleChatDelta(){},
-    removeMatchingHistoryMessage(){},
     renderSkillTrialStatus(){},
-  };
-  const fn=new Function(...Object.keys(bindings),`${implementation('reconcileOriginChatMessage',false)}\nreturn reconcileOriginChatMessage;`)(...Object.values(bindings));
+  });
 
   let aborted=false;
   state.activeStreams.set('run-101',{

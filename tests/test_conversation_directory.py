@@ -169,3 +169,122 @@ def test_personal_defaults_and_active_controls_are_independent(gateway, monkeypa
     assert request()["activeDirectory"] is None
     with pytest.raises(WorkspaceConflictError):
         request("resetTemplate")
+
+
+def _insert_ordinary_turn(db, *, subject, cid, endpoint_id, instance_id, host_type, epoch, prompt, answer):
+    from uuid import uuid4
+    import time as _time
+
+    tid = str(uuid4())
+    ticket = db.execute("SELECT COALESCE(MAX(ticket), 0) + 1 FROM conversation_turns").fetchone()[0]
+    now = _time.time() + ticket
+    db.execute(
+        """INSERT INTO conversation_turns(
+               id,subject,conversation,epoch,endpoint,channel,instance,host,
+               request_key,input_hash,prompt,answer,state,ticket,attempt,created,deadline,cursor_revision)
+           VALUES(?,?,?,?,?,'web',?,?,?,?,?,?,'answered',?,1,?,?,1)""",
+        (tid, subject, cid, epoch, endpoint_id, instance_id, host_type, f"shared:req-{tid}", "0" * 64, prompt, answer, ticket, now, now + 300),
+    )
+    db.execute(
+        "INSERT INTO conversation_turn_contexts(turn,sources,options,usage,completed) VALUES(?,'[]','{}','{}',?)",
+        (tid, now + 0.5),
+    )
+    return tid, ticket
+
+
+def test_bounded_search_returns_snippets_match_count_role_and_respects_privacy(lab, shared_oa):
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        web_eid = lab.account["endpoint_id"]
+        web_route = routes[web_eid]
+        # Seed two ordinary turns in active epoch 1 plus one stale epoch 0 turn and one unsafe turn.
+        long_answer = "这是一段很长的背景说明文字用于测试摘要窗口居中截取效果，" * 2 + "核心结论包含星辰计划里程碑评审记录，" + "后续补充内容继续延伸。" * 3
+        _, t1 = _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="请整理星辰计划第一版要点", answer="好的，已整理。",
+        )
+        _, t2 = _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="补充一下最新进展", answer=long_answer,
+        )
+        # Stale cleared epoch (epoch=0) must never match.
+        _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=0, prompt="已清空代次绝密词条", answer="不应被检索到",
+        )
+        # Sensitive secret pattern rejected by public_mirror_text must never match.
+        _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="普通提问", answer="泄露测试 Bearer eyJsecret123 专属令牌词",
+        )
+        # OA task turn must remain excluded from full-text search.
+        task_tid, _ = _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="OA专属密语查询", answer="OA待办返回",
+        )
+        db.execute("INSERT INTO conversation_task_turns(turn,task_id) VALUES(?,?)", (task_tid, "task-secret-1"))
+
+    hits = invoke(lab, query="星辰计划")["items"]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit["ticket"] == t2
+    assert hit["matchCount"] == 2
+    assert hit["matchRole"] == "assistant"
+    assert "星辰计划" in hit["matchSnippet"]
+    assert len(hit["matchSnippet"]) <= 82
+
+    # User prompt hit sets matchRole == "user".
+    user_hits = invoke(lab, query="第一版要点")["items"]
+    assert len(user_hits) == 1
+    assert user_hits[0]["ticket"] == t1
+    assert user_hits[0]["matchRole"] == "user"
+    assert "第一版要点" in user_hits[0]["matchSnippet"]
+
+    # Privacy boundaries: cleared epoch, unsafe mirror text, and OA task turns stay invisible.
+    assert not invoke(lab, query="已清空代次绝密词条")["items"]
+    assert not invoke(lab, query="专属令牌词")["items"]
+    assert not invoke(lab, query="OA专属密语查询")["items"]
+
+
+def test_search_include_archived_opt_in_and_default_isolation(lab, shared_oa):
+    with lab.service.tasks._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        web_eid = lab.account["endpoint_id"]
+        web_route = routes[web_eid]
+        cid_archived = conv.create(db, OWNER, "旧季度复盘", routes, list(routes))
+        _insert_ordinary_turn(
+            db, subject=OWNER, cid=lab.cid, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="活跃会话里的银河关键字", answer="收到。",
+        )
+        _insert_ordinary_turn(
+            db, subject=OWNER, cid=cid_archived, endpoint_id=web_eid,
+            instance_id=web_route["instanceId"], host_type=web_route["hostType"],
+            epoch=1, prompt="归档会话里的银河关键字和归档独有词", answer="归档已记录。",
+        )
+    revision = conv.workspace(lab.service.workspace, lab.account)["revision"]
+    arch_row = next(r for r in invoke(lab)["items"] if r["id"] == cid_archived)
+    invoke(lab, "archive", items=[arch_row], value=True, requestKey="arch-search-1", expectedRevision=revision)
+
+    # Default search excludes archived bucket.
+    assert not invoke(lab, query="归档独有词")["items"]
+    active_only = invoke(lab, query="银河关键字")["items"]
+    assert [item["id"] for item in active_only] == [lab.cid]
+
+    # Opt-in includeArchived merges active first, then archived with archived=True flag.
+    merged = invoke(lab, query="银河关键字", includeArchived=True)["items"]
+    assert [item["id"] for item in merged] == [lab.cid, cid_archived]
+    assert merged[0]["archived"] is False
+    assert merged[1]["archived"] is True
+    assert "银河关键字" in merged[1]["matchSnippet"]
+
+    arch_only = invoke(lab, query="归档独有词", includeArchived=True)["items"]
+    assert len(arch_only) == 1 and arch_only[0]["archived"] is True
+
+    with pytest.raises(WorkspaceConflictError):
+        invoke(lab, query="银河关键字", includeArchived="yes")

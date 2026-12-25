@@ -48,24 +48,47 @@ export function scopeSelection(view, selected, mode, current) {
   return {action:"template",endpointIds:selected,mode:hasTelegram ? mode : "off"};
 }
 
+export function highlightSnippetParts(text, needle) {
+  const source = String(text || "");
+  const term = String(needle || "").trim();
+  if (!source || !term) return source ? [{ text: source, mark: false }] : [];
+  const lowerSource = source.toLowerCase();
+  const lowerTerm = term.toLowerCase();
+  const parts = [];
+  let cursor = 0;
+  while (cursor < source.length) {
+    const idx = lowerSource.indexOf(lowerTerm, cursor);
+    if (idx < 0) {
+      parts.push({ text: source.slice(cursor), mark: false });
+      break;
+    }
+    if (idx > cursor) parts.push({ text: source.slice(cursor, idx), mark: false });
+    parts.push({ text: source.slice(idx, idx + term.length), mark: true });
+    cursor = idx + term.length;
+  }
+  return parts;
+}
+
 export function createDirectory({document,$,state,api,getScope,turn,toast,reload,switchView,restoreComposer,request,sync,change,refresh,confirm}) {
   const rail=$("#thread-directory");
   if (!rail?.querySelector) return;
   const history=$("#legacy-messages"), historyContent=$("#legacy-content");
   const input=$("#chat-form").elements.message;
   const list=$("#thread-list"), query=$("#thread-query"), menu=$("#thread-edit");
+  const searchScope=$("#thread-search-scope"), searchArchived=$("#thread-search-archived");
   const drafts=new Map(), checks=new Map();
   const defaults=$("#thread-defaults"), inline=$("#thread-inline"), quick=$("#thread-sync-state");
   const rename=$("#thread-rename"), inlineName=$("#thread-inline-name");
   const manageBtn=$("#thread-manage"), drawerOpen=$("#thread-drawer-open");
   const drawerClose=$("#thread-drawer-close"), drawerBackdrop=$("#thread-drawer-backdrop");
   const batchBar=$("#thread-batch-bar"), selectAllBtn=$("#thread-select-all");
+  const draftsBar=$("#thread-drafts-bar"), draftsToggle=$("#thread-drafts-toggle"), draftsList=$("#thread-drafts-list");
   const membersMeta=$("#thread-members-meta");
   const host=()=>state.hostChoices?.default_instance_id;
   const hostDisplay=id=>state.hostChoices?.items?.find(i=>i.instance_id===id)?.display_name || id;
   const web=()=>state.conversation?.endpoints.find(e=>e.channel==="web" && e.instanceId===host());
   let renaming, fields=[], changingSync=false, managing=false, visibleItems=[];
-  let frozenTarget, confirmingScope;
+  let frozenTarget, confirmingScope, draftsExpanded=false, draftTimer=null;
   let archived=false, offset=0, account, editing, timer, serial=0, busy=false, current, stamp;
   function setManaging(next) {
     managing=Boolean(next);
@@ -97,10 +120,16 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   function reset() {
     ++serial;
     clearTimeout(timer);
+    clearTimeout(draftTimer);
+    draftTimer=null;
+    draftsExpanded=false;
     setDrawer(false);
     setManaging(false);
     rail.hidden=true;
     if (drawerOpen) drawerOpen.hidden=true;
+    if (draftsBar) draftsBar.hidden=true;
+    if (draftsList) { draftsList.hidden=true; draftsList.replaceChildren(); }
+    if (draftsToggle) draftsToggle.setAttribute("aria-expanded","false");
     if (history.open) history.close();
     historyContent.replaceChildren();
     if (menu.open) menu.close();
@@ -126,6 +155,8 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       offset=0;
       query.value="";
       archived=false;
+      if (searchArchived) searchArchived.checked=false;
+      if (searchScope) searchScope.hidden=true;
     }
   }
   function decorate(view) {
@@ -155,15 +186,20 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     const view=state.conversation;
     if (!view?.capabilities?.directory || state.conversationBlocked) return;
     const id=++serial;
+    const activeQuery=String(query.value || "").trim();
+    const includeArchived=Boolean(activeQuery && !archived && searchArchived?.checked);
+    if (searchScope) searchScope.hidden=!activeQuery || archived;
     try {
-      const result=await post({action:"directory",query:query.value,archived,offset});
+      const payload={action:"directory",query:query.value,archived,offset};
+      if (includeArchived) payload.includeArchived=true;
+      const result=await post(payload);
       if (id!==serial) return;
       if (offset && !result.items.length) {offset=0; return read();}
       rail.hidden=false;
       if (drawerOpen) drawerOpen.hidden=false;
       $("#thread-archive").textContent=archived?"返回最近":"已归档";
       $("#thread-legacy").hidden=!archived || !view.capabilities.unified;
-      $("#thread-label").textContent=archived?"已归档":"最近会话";
+      $("#thread-label").textContent=archived?"已归档":includeArchived?"全部匹配":"最近会话";
       visibleItems=result.items;
       if (manageBtn) manageBtn.hidden=!result.items.length;
       if (!result.items.length && managing) setManaging(false);
@@ -197,7 +233,14 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
         const time=new Date(item.activity*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
         open.title=item.title+" · "+time;
         const info=document.createElement("small");
-        info.textContent=(item.ticket?"匹配原文 · ":"")+time;
+        const matchLabel=item.ticket ? (item.matchCount > 1 ? item.matchCount+" 处匹配 · " : "匹配原文 · ") : "";
+        info.textContent=matchLabel+time;
+        if (item.archived && !archived) {
+          const archTag=document.createElement("span");
+          archTag.className="thread-archived-tag";
+          archTag.textContent="已归档";
+          info.append(archTag);
+        }
         const syncTag=rowSyncTag(view,item,host());
         if (syncTag) {
           const badge=document.createElement("span");
@@ -206,13 +249,36 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
           badge.textContent=syncTag.label;
           info.append(badge);
         }
-        if (drafts.has(item.id+"/"+item.epoch)) {
+        const itemKey=item.id+"/"+item.epoch;
+        if (item.id!==view.activeId && hasParkedDraft(itemKey)) {
           const tag=document.createElement("span");
           tag.className="thread-draft-tag";
+          tag.dataset.draftKey=itemKey;
           tag.textContent="草稿";
+          const preview=parkedDraftPreview(itemKey);
+          if (preview) tag.title=preview.slice(0,80);
           info.append(tag);
         }
-        open.append(label,info);
+        if (activeQuery && item.matchSnippet) {
+          const snippet=document.createElement("span");
+          snippet.className="thread-row-snippet";
+          const rolePrefix=item.matchRole==="user" ? "我：" : item.matchRole==="assistant" ? "助手：" : "";
+          if (rolePrefix) {
+            const roleNode=document.createElement("span");
+            roleNode.className="thread-snippet-role";
+            roleNode.textContent=rolePrefix;
+            snippet.append(roleNode);
+          }
+          for (const part of highlightSnippetParts(item.matchSnippet, activeQuery)) {
+            const segment=document.createElement(part.mark ? "mark" : "span");
+            if (part.mark) segment.className="thread-search-mark";
+            segment.textContent=part.text;
+            snippet.append(segment);
+          }
+          open.append(label,snippet,info);
+        } else {
+          open.append(label,info);
+        }
         if (item.id===view.activeId) open.setAttribute("aria-current","true");
         const more=button("⋯",()=>edit(item));
         more.setAttribute("aria-label","管理 "+item.title);
@@ -249,6 +315,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     $("#thread-settings").disabled=!web() || !!state.hostChanging;
     updateHeader();
     const view=state.conversation;
+    if (!account && state.account) account=state.account;
+    pruneStaleDrafts(view);
+    renderDraftsBar();
     const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
@@ -257,53 +326,242 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       void read();
     }
   }
-  function storageKey(key) {
+  function storagePrefix() {
     const accountId = state.account?.account_id || state.account?.accountId;
-    return accountId && key ? `agentbridge:draft:${accountId}:${key}` : null;
+    return accountId ? `agentbridge:draft:${accountId}:` : null;
+  }
+  function storageKey(key) {
+    const prefix = storagePrefix();
+    return prefix && key ? `${prefix}${key}` : null;
+  }
+  function readStoredDraft(key) {
+    const sKey = storageKey(key);
+    if (!sKey) return "";
+    try {
+      const value = globalThis.sessionStorage?.getItem(sKey);
+      return typeof value === "string" && value.length > 0 && value.length <= 20000 ? value : "";
+    } catch { return ""; }
+  }
+  function writeStoredDraft(key, text) {
+    const sKey = storageKey(key);
+    if (!sKey) return;
+    try {
+      if (text && text.length <= 20000) globalThis.sessionStorage?.setItem(sKey, text);
+      else globalThis.sessionStorage?.removeItem(sKey);
+    } catch {}
+  }
+  function removeStoredDraft(key) {
+    const sKey = storageKey(key);
+    if (!sKey) return;
+    try { globalThis.sessionStorage?.removeItem(sKey); } catch {}
+  }
+  function hasParkedDraft(key) {
+    return drafts.has(key) || Boolean(readStoredDraft(key));
+  }
+  function parkedDraftPreview(key) {
+    const mem = drafts.get(key)?.value;
+    return String(mem || readStoredDraft(key) || "").replace(/\s+/g, " ").trim();
+  }
+  function syncActiveDraftStorage() {
+    const view = state.conversation;
+    if (!view || account !== state.account || state.conversationBlocked || view.create || !view.activeId || state.composerSkillTrial) return;
+    const key = draftKey(view);
+    const text = input?.value || "";
+    if (text && text.length <= 20000 && !state.composerAttachments.length) writeStoredDraft(key, text);
+    else removeStoredDraft(key);
+  }
+  function pruneStaleDrafts(view) {
+    if (!view?.capabilities?.unified || !Array.isArray(view.conversations) || account !== state.account) return;
+    const valid = new Map();
+    for (const conv of view.conversations) {
+      if (conv?.available) valid.set(conv.id, String(conv.epoch ?? 0));
+    }
+    const isValidKey = key => {
+      if (key === "draft/0") return Boolean(view.create);
+      const slash = key.lastIndexOf("/");
+      if (slash <= 0) return false;
+      const id = key.slice(0, slash), epoch = key.slice(slash + 1);
+      return valid.has(id) && valid.get(id) === epoch;
+    };
+    for (const key of [...drafts.keys()]) {
+      if (!isValidKey(key)) {
+        drafts.delete(key);
+        removeStoredDraft(key);
+      }
+    }
+    const prefix = storagePrefix();
+    if (prefix) {
+      try {
+        const storage = globalThis.sessionStorage;
+        if (storage) {
+          for (const fullKey of Object.keys(storage)) {
+            if (!fullKey.startsWith(prefix)) continue;
+            const key = fullKey.slice(prefix.length);
+            if (!isValidKey(key)) storage.removeItem(fullKey);
+          }
+        }
+      } catch {}
+    }
+  }
+  function collectParkedDrafts() {
+    const view = state.conversation;
+    if (!view?.capabilities?.unified || !Array.isArray(view.conversations) || account !== state.account) return [];
+    const activeKey = view.activeId ? draftKey(view) : "";
+    const byId = new Map(view.conversations.filter(c => c?.available).map(c => [c.id, c]));
+    const keys = new Set(drafts.keys());
+    const prefix = storagePrefix();
+    if (prefix) {
+      try {
+        const storage = globalThis.sessionStorage;
+        if (storage) {
+          for (const fullKey of Object.keys(storage)) {
+            if (fullKey.startsWith(prefix)) keys.add(fullKey.slice(prefix.length));
+          }
+        }
+      } catch {}
+    }
+    const items = [];
+    for (const key of keys) {
+      if (!key || key === activeKey || key === "draft/0") continue;
+      const slash = key.lastIndexOf("/");
+      if (slash <= 0) continue;
+      const id = key.slice(0, slash), epoch = Number(key.slice(slash + 1));
+      const conv = byId.get(id);
+      if (!conv || conv.epoch !== epoch) continue;
+      const preview = parkedDraftPreview(key);
+      const mem = drafts.get(key);
+      if (!preview && !mem?.files?.length && !mem?.choice) continue;
+      items.push({ key, id, epoch, title: conv.title || "未命名会话", preview: preview || "含暂存附件或设置" });
+    }
+    return items;
+  }
+  function discardDraft(key) {
+    drafts.delete(key);
+    removeStoredDraft(key);
+    for (const tag of list.querySelectorAll?.(".thread-draft-tag") || []) {
+      if (tag.dataset?.draftKey === key) tag.remove();
+    }
+    renderDraftsBar();
+  }
+  function renderDraftsBar() {
+    if (!draftsBar) return;
+    const parked = collectParkedDrafts();
+    if (!parked.length) {
+      draftsBar.hidden = true;
+      draftsExpanded = false;
+      if (draftsList) { draftsList.hidden = true; draftsList.replaceChildren(); }
+      if (draftsToggle) draftsToggle.setAttribute("aria-expanded", "false");
+      return;
+    }
+    draftsBar.hidden = false;
+    if (draftsToggle) {
+      draftsToggle.textContent = "暂存草稿 (" + parked.length + ")";
+      draftsToggle.setAttribute("aria-expanded", draftsExpanded ? "true" : "false");
+    }
+    if (!draftsList) return;
+    draftsList.hidden = !draftsExpanded;
+    draftsList.replaceChildren();
+    if (!draftsExpanded) return;
+    for (const item of parked) {
+      const row = document.createElement("div");
+      row.className = "thread-draft-item";
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "thread-draft-jump";
+      const titleEl = document.createElement("strong");
+      titleEl.textContent = item.title;
+      const previewEl = document.createElement("small");
+      previewEl.textContent = item.preview.length > 36 ? item.preview.slice(0, 36) + "…" : item.preview;
+      jump.append(titleEl, previewEl);
+      jump.addEventListener("click", () => {
+        draftsExpanded = false;
+        renderDraftsBar();
+        void navigate({ id: item.id, epoch: item.epoch });
+      });
+      const drop = document.createElement("button");
+      drop.type = "button";
+      drop.className = "thread-draft-discard";
+      drop.textContent = "×";
+      drop.title = "丢弃草稿";
+      drop.setAttribute("aria-label", "丢弃草稿 " + item.title);
+      drop.addEventListener("click", () => discardDraft(item.key));
+      row.append(jump, drop);
+      draftsList.append(row);
+    }
+  }
+  function clearDraft(view = state.conversation) {
+    state.restoredDraftNotice = null;
+    if (!view) return;
+    const key = draftKey(view);
+    drafts.delete(key);
+    removeStoredDraft(key);
+    renderDraftsBar();
   }
   function saveDraft(old) {
     if (!old || account!==state.account) return;
     const key=draftKey(old);
-    const sKey=storageKey(key);
     if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice) {
       drafts.set(key,{value:input.value, files:[...state.composerAttachments],
         choice:state.composerSkillChoice,context:turn.saveDraft()});
       // Mirror only safe ordinary plain text (never attachments, trusted form fields, or signed refs).
-      try {
-        if (sKey && input.value && input.value.length <= 20000 && !state.composerAttachments.length) {
-          globalThis.sessionStorage?.setItem(sKey, input.value);
-        } else if (sKey) {
-          globalThis.sessionStorage?.removeItem(sKey);
-        }
-      } catch {}
+      if (input.value && input.value.length <= 20000 && !state.composerAttachments.length && !state.composerSkillTrial) {
+        writeStoredDraft(key, input.value);
+      } else {
+        removeStoredDraft(key);
+      }
     } else {
       drafts.delete(key);
-      try { if (sKey) globalThis.sessionStorage?.removeItem(sKey); } catch {}
+      removeStoredDraft(key);
     }
+    renderDraftsBar();
+  }
+  function showRestoredDraftHint(key) {
+    state.restoredDraftNotice = input?.value?.trim() ? key : null;
+    const bar = $("#composer-context");
+    if (!bar || !bar.hidden || !input?.value?.trim()) return;
+    const label = document.createElement("span");
+    label.textContent = "已恢复暂存草稿";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "secondary";
+    clearBtn.textContent = "清空草稿";
+    clearBtn.addEventListener("click", () => {
+      state.restoredDraftNotice = null;
+      input.value = "";
+      drafts.delete(key);
+      removeStoredDraft(key);
+      bar.replaceChildren();
+      bar.hidden = true;
+      input.dispatchEvent?.(new Event("input"));
+      input.focus?.();
+    });
+    bar.replaceChildren(label, clearBtn);
+    bar.hidden = false;
   }
   function restoreDraft() {
     const view=state.conversation;
     if (!view || account!==state.account || state.conversationBlocked) return;
     const key=draftKey(view), saved=drafts.get(key);
     if (!view.conversations.some(c=>c.id===view.activeId && c.available)) return;
-    const sKey=storageKey(key);
     if (saved) {
       input.value=saved.value;
       state.composerAttachments=saved.files;
       turn.restoreDraft(saved.context);
       restoreComposer(saved.choice);
       drafts.delete(key);
-      try { if (sKey) globalThis.sessionStorage?.removeItem(sKey); } catch {}
+      removeStoredDraft(key);
+      renderDraftsBar();
+      showRestoredDraftHint(key);
       return;
     }
-    if (!input.value && sKey) {
-      try {
-        const stored = globalThis.sessionStorage?.getItem(sKey);
-        if (stored && stored.length <= 20000) {
-          input.value = stored;
-          globalThis.sessionStorage?.removeItem(sKey);
-        }
-      } catch {}
+    if (!input.value) {
+      const stored = readStoredDraft(key);
+      if (stored) {
+        input.value = stored;
+        removeStoredDraft(key);
+        renderDraftsBar();
+        showRestoredDraftHint(key);
+      }
     }
   }
   async function navigate(item) {
@@ -315,6 +573,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     if (switchView && await switchView("chat") === false) return;
     if (!scope.current() || state.conversation !== old) return;
     setDrawer(false);
+    if (item?.archived && old.capabilities?.unified) {
+      toast("该会话已归档，请先恢复后再进入。");
+      edit(item);
+      return;
+    }
     if (item && old.activeId===item.id) {
       if (item.ticket) await turn.locate(item.ticket);
       else input.focus();
@@ -637,6 +900,12 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
         void save({...renaming,action:"rename",title:inlineName.value.trim()},true);
     };
     $("#thread-new").onclick=()=>navigate();
+    if (draftsToggle) draftsToggle.onclick=()=>{draftsExpanded=!draftsExpanded;renderDraftsBar();};
+    input?.addEventListener?.("input",()=>{
+      state.restoredDraftNotice=null;
+      clearTimeout(draftTimer);
+      draftTimer=setTimeout(syncActiveDraftStorage,300);
+    });
     if (manageBtn) manageBtn.onclick=()=>setManaging(!managing);
     if (selectAllBtn) selectAllBtn.onclick=()=>{
       if (!managing || !visibleItems.length) return;
@@ -673,7 +942,14 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
         query.select?.();
       }
     });
-    $("#thread-archive").onclick=()=>{archived=!archived;offset=0;setManaging(false);void read();};
+    $("#thread-archive").onclick=()=>{
+      archived=!archived;
+      if (archived && searchArchived) searchArchived.checked=false;
+      offset=0;
+      setManaging(false);
+      void read();
+    };
+    if (searchArchived) searchArchived.onchange=()=>{offset=0;void read();};
     $("#thread-prev").onclick=()=>{offset=Math.max(0,offset-20);void read();};
     $("#thread-next").onclick=()=>{offset+=20;void read();};
     $("#thread-batch").onclick=()=>save({action:"archive",value:!archived,items:[...checks.values()]});
@@ -695,13 +971,17 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     };
     query.oninput=()=>{offset=0;clearTimeout(timer);timer=setTimeout(read,180);};
     globalThis.addEventListener("popstate",()=>{if (state.webPage) void refresh();});
+    globalThis.addEventListener("pagehide",()=>{clearTimeout(draftTimer);syncActiveDraftStorage();});
     globalThis.addEventListener("beforeunload",e=>{
+      pruneStaleDrafts(state.conversation);
       if (drafts.size||turn.hasDraft()||state.composerAttachments.length) {e.preventDefault();e.returnValue=true;}
     });
   }
-  return {reset,bind,decorate,update,read,saveDraft,restoreDraft,navigate,
+  return {reset,bind,decorate,update,read,saveDraft,restoreDraft,clearDraft,discardDraft,navigate,
+    flushDraft:()=>{clearTimeout(draftTimer);syncActiveDraftStorage();},
+    listParkedDrafts:collectParkedDrafts,
     openDrawer:()=>setDrawer(true),
     closeDrawer:()=>setDrawer(false),
     isBusy:()=>busy||menu.open||defaults.open||!!renaming,
-    created:()=>{drafts.delete("draft/0");}};
+    created:()=>{drafts.delete("draft/0");removeStoredDraft("draft/0");renderDraftsBar();}};
 }

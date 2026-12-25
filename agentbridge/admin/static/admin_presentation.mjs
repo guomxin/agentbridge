@@ -201,6 +201,8 @@ export function unifiedConversationHtml(report) {
     item.stopped ?? 0,
     item.expired ?? 0,
     item.retries ?? 0,
+    item.ttft_p50_ms != null ? fmtDuration(item.ttft_p50_ms) : "--",
+    item.ttft_p95_ms != null ? fmtDuration(item.ttft_p95_ms) : "--",
     item.e2e_p50_ms != null ? fmtDuration(item.e2e_p50_ms) : "--",
     item.e2e_p95_ms != null ? fmtDuration(item.e2e_p95_ms) : "--",
     item.queue_p95_ms != null ? fmtDuration(item.queue_p95_ms) : "--",
@@ -216,5 +218,5 @@ export function unifiedConversationHtml(report) {
     <p>投递回执：完整 ${escapeHtml(deliv.complete ?? 0)} · 部分 ${escapeHtml(deliv.partial ?? 0)} · 失败 ${escapeHtml(deliv.failed ?? 0)} · 未知 ${escapeHtml(deliv.unknown ?? 0)} · 等待 ${escapeHtml(deliv.waiting ?? 0)}。</p>
     <p>目标占用：活跃 ${escapeHtml(claims.active ?? 0)} · 已消费 ${escapeHtml(claims.consumed ?? 0)} · 终态未释放 ${escapeHtml(claims.dead ?? 0)}。SQLite 埋点锁丢弃：${escapeHtml(drops.total ?? 0)}（action=${escapeHtml(drops.action ?? 0)} / dispatch=${escapeHtml(drops.dispatch ?? 0)}）。</p>
     <p>结果分布：${escapeHtml(outcomesSummary)}。前端脱敏诊断（共 ${escapeHtml(clientDiag.total ?? 0)} 条）：${escapeHtml(diagSummary)}。</p></div></div>
-    ${table(["宿主", "入口", "总轮次", "完成", "停止", "过期", "重试", "端到端 P50", "端到端 P95", "排队 P95"], entryRows)}`;
+    ${table(["宿主", "入口", "总轮次", "完成", "停止", "过期", "重试", "首字 P50", "首字 P95", "端到端 P50", "端到端 P95", "排队 P95"], entryRows)}`;
 }

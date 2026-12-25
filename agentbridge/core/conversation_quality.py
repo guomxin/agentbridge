@@ -137,6 +137,7 @@ def record(db, claim, decision, payload, proof, reference):
               WHERE turn=?""",
         (json.dumps(event), tid),
     )
+    return event
 
 
 def events(db, subject, *, after=0, limit=1000, as_of=None):

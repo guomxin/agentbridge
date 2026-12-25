@@ -141,10 +141,23 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
   function handleChatDelta(payload) {
     if (!payload.runId) return;
     const live = ensureLiveMessage(payload.runId, payload);
+    if (payload.provisionalReset) {
+      live.text.replaceChildren();
+      live.provisional = false;
+      if (live.item?.dataset) delete live.item.dataset.provisional;
+      scrollChat();
+      return;
+    }
+    if (payload.provisional) {
+      live.provisional = true;
+      if (live.item?.dataset) live.item.dataset.provisional = "true";
+    }
     if (typeof payload.text === "string") {
       renderMarkdown(live.text, payload.text);
     }
     if (payload.state === "final") {
+      live.provisional = false;
+      if (live.item?.dataset) delete live.item.dataset.provisional;
       renderSkillTrialStatus(document, live, payload.skillTrial || live.requestSkillTrial);
       live.progress.replaceChildren();
       live.actions.replaceChildren();

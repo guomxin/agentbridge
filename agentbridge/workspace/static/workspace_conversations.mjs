@@ -203,6 +203,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const warning=access==="choose" ? "升级前各端的话题不同。请选择一个会话，或新建对话，之后各端会自动跟随。" :
         access==="unavailable" || active?.available===false ? "当前话题在此入口不可用，请选择有权访问的会话或新建对话。" :
         active && !member ? "当前宿主未加入此会话，请切换到有权访问的宿主。" :
+        state.hostChanging ? "正在切换宿主，请稍候…" :
         active?.skillChoice ? "会话默认 · "+preferenceLabel(active) : "";
       notice.hidden=!warning;
       notice.textContent=warning;

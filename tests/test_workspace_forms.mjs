@@ -8,6 +8,9 @@ import { createSkillForms, skillPublicationCoverage, skillCandidateDiff, skillCa
 import {createPersonalMethods} from "../agentbridge/workspace/static/workspace_personal_methods.mjs";
 import { createSkillLibrary, createSkillPicker, skillDirectory } from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
 import { createSkillLeaveGuard } from "../agentbridge/workspace/static/workspace_skill_leave.mjs";
+import { createTaskActions } from "../agentbridge/workspace/static/workspace_task_actions.mjs";
+import { createLegacyTimeline } from "../agentbridge/workspace/static/workspace_legacy_timeline.mjs";
+import { createObservers } from "../agentbridge/workspace/static/workspace_observers.mjs";
 
 test('catalog distinguishes an actionable source choice from a missing business permission', () => {
   const [blocked, select] = skillCatalogModes({a: {description: '逐条核对', available: false, missing: ['流程查询'], needs_source: true},
@@ -60,8 +63,8 @@ function workspaceHandler(name, nextName, bindings) {
 test("quick query acknowledges only a valid task receipt so malformed success keeps its recovery request", async () => {
   const scope = createLifecycle().scope(), calls = [], timings = [], projected = [], synced = [];
   let receipt;
-  const query = workspaceHandler('queryOaPending', 'continueTask', {
-    sessionScope: scope, projectionOrder: {begin: () => 1, accept: () => true},
+  const { queryOaPending: query } = createTaskActions({
+    getScope: () => scope, projectionOrder: {begin: () => 1, accept: () => true},
     scopedApi: () => async (_url, options) => {calls.push(options.body);return receipt;},
     markWorkspaceTiming: name => timings.push(name), upsertTaskCard: value => projected.push(value),
     scheduleTaskSync: id => synced.push(id),
@@ -104,8 +107,8 @@ function composerFixture(options = {}) {
 test("typed query projects only its saved original message without advancing the SSE cursor", async () => {
   const scope = createLifecycle().scope(), ingested = [], projected = [], synced = [];
   let receipt;
-  const query = workspaceHandler('queryOaPending', 'continueTask', {
-    sessionScope: scope, projectionOrder: {begin: () => 1, accept: () => true},
+  const { queryOaPending: query } = createTaskActions({
+    getScope: () => scope, projectionOrder: {begin: () => 1, accept: () => true},
     scopedApi: () => async () => receipt, markWorkspaceTiming() {},
     ingestTimelineEntry: (...args) => ingested.push(args), upsertTaskCard: value => projected.push(value),
     scheduleTaskSync: id => synced.push(id),
@@ -417,7 +420,7 @@ test("canceling a dispatch clears only its original trial intent after success a
     const form = trialForm(f); form.elements.message.value = '计划修复登录问题';
     await f.forms.sendChat({preventDefault() {}, currentTarget: form});
     const request = f.messages[0], cancelTrial = request[5];
-    const attachCancel = workspaceHandler('attachDispatchCancel', 'dismissTerminalLiveMessages', {
+    const { attachDispatchCancel: attachCancel } = createLegacyTimeline({
       state: {activeStreams: new Map([['run', {onCanceled: cancelTrial}]])}, ensureLiveMessage: () => live,
       document: f.document, api: async () => {await gate.promise;if(scenario === 'failed cancel')throw Error('cancel failed');},
       addLiveProgress() {}, isCancellation: () => false, toast() {}, friendlyError: error => error.message,
@@ -1572,8 +1575,8 @@ test("leaving a replacement preview cancels its late target response and prevent
 
 test('remaining query handler keeps request identity and failed denominator without projecting malformed receipts',async()=>{
  const scope=createLifecycle().scope(),marks=[],projected=[],synced=[],calls=[];let receipt={taskId:'invalid'};
- const query=workspaceHandler('queryOaBatchRemaining','prepareOaPendingRecovery',{
-  sessionScope:scope,projectionOrder:{begin:()=>4,accept:()=>true},scopedApi:()=>async(url,options)=>{calls.push([url,options]);return receipt;},
+ const { queryOaBatchRemaining: query } = createTaskActions({
+  getScope:()=>scope,projectionOrder:{begin:()=>4,accept:()=>true},scopedApi:()=>async(url,options)=>{calls.push([url,options]);return receipt;},
   markWorkspaceTiming:(stage,data)=>marks.push([stage,data]),upsertTaskCard:value=>projected.push(value),scheduleTaskSync:id=>synced.push(id),
   isCancellation:()=>false,
  });
@@ -1718,11 +1721,15 @@ test('automatic version refresh waits for unsaved evaluation inputs and pending 
   let reloads=0,allowed=false;
   const state={activeStreams:new Set(),clientVersionCheckActive:false,composerAttachments:[]};
   const message={value:""};
-  const start=workspaceSource.indexOf('async function checkClientVersion()');
-  const end=workspaceSource.indexOf('\n}',start)+2;
-  const check=new Function('sessionScope','scopedApi','CLIENT_VERSION','state','canAutoReloadSkillEditor','location','$',
-    workspaceSource.slice(start,end)+';return checkClientVersion;')(f.view,()=>async()=>({version:'new'}),'old',state,()=>allowed,{reload(){reloads++;}},
-      () => ({elements:{message}}));
+  const { checkClientVersion: check } = createObservers({
+    getScope: () => f.view,
+    scopedApi: () => async () => ({version:'new'}),
+    clientVersion: 'old',
+    state,
+    canAutoReloadSkillEditor: () => allowed,
+    location: {reload(){reloads++;}},
+    $: () => ({elements:{message}}),
+  });
   await check();assert.equal(reloads,0);assert.equal(state.clientVersionCheckActive,false);
   allowed=true;
   state.hostChanging=Symbol();await check();assert.equal(reloads,0);

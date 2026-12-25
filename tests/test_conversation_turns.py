@@ -390,3 +390,73 @@ def test_private_delivery_proof_is_not_a_delivery_check_or_a_forwarded_quote(cha
     with chat.store._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_presentations").fetchone()
         assert not db.execute("SELECT 1 FROM conversation_turn_contexts").fetchone()
+
+
+def test_streamable_gate_and_first_token_at_validation(chat):
+    import json as _json
+    import time as _time
+
+    # Register an active web member on the shared conversation.
+    chat.routes["web-pi"] = dict(
+        id="web-pi",
+        instanceId="pi-1",
+        channel="web",
+        hostType="pi",
+        key="web:pi-1",
+        credential="pi",
+        generation="first",
+        label="web-pi",
+    )
+    with store_transaction(chat.store) as db:
+        db.execute("INSERT INTO conversation_members VALUES(?,?,?)", (chat.cid, "web-pi", "first"))
+        conv.point(db, "owner", "web-pi", chat.cid)
+        req_key = turns.web_key("stream-web-1")
+        turns._enqueue(
+            db, "owner", chat.cid, chat.routes, "web-pi", req_key,
+            sha256("普通问答测试流式".encode()).hexdigest(), prompt="普通问答测试流式",
+        )
+
+    # 1. Ordinary web turn gets streamable=True on open and accepts validated firstTokenAt on finish.
+    ctx = dict(hostInstanceId="pi-1", agentHost="pi")
+    web_base = dict(endpointKey="web:pi-1", requestKey=req_key, runId="run-web-1")
+    opened = turns.host_call(
+        chat.store, "owner", "pi", ctx, "open",
+        {**web_base, "message": "普通问答测试流式", "hasExtras": False},
+    )
+    assert opened["mode"] == "shared"
+    assert opened.get("streamable") is True
+    pin = {k: opened[k] for k in ("turnId", "snapshotId")}
+    assert turns.host_call(
+        chat.store, "owner", "pi", ctx, "check",
+        {**web_base, "attempt": 1, "loadedHash": None, **pin},
+    )["allowed"]
+    ft_ts = _time.time()
+    assert turns.host_call(
+        chat.store, "owner", "pi", ctx, "finish",
+        {**web_base, "answer": "这是普通回答", "firstTokenAt": ft_ts, "firstTokenSource": "host_delta", **pin},
+    )["allowed"]
+    with chat.store._connect() as db:
+        opts = _json.loads(
+            db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (opened["turnId"],)).fetchone()[0]
+        )
+    assert opts.get("streamable") is True
+    assert isinstance(opts.get("firstTokenAt"), (int, float))
+    assert opts.get("firstTokenSource") == "host_delta"
+
+    # 2. Telegram turn never receives streamable=True, and out-of-range firstTokenAt is ignored.
+    assert chat.call("receive", 50)["mode"] == "shared"
+    tg_opened = chat.call("open", 50)
+    assert tg_opened["mode"] == "shared"
+    assert "streamable" not in tg_opened
+    tg_pin = {k: tg_opened[k] for k in ("turnId", "snapshotId")}
+    assert chat.call("check", 50, attempt=1, loadedHash=None, **tg_pin)["allowed"]
+    assert chat.call(
+        "finish", 50, answer="电报回答",
+        firstTokenAt=1.0, firstTokenSource="host_delta", **tg_pin,
+    )["allowed"]
+    with chat.store._connect() as db:
+        tg_opts = _json.loads(
+            db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (tg_opened["turnId"],)).fetchone()[0]
+        )
+    assert "streamable" not in tg_opts
+    assert "firstTokenAt" not in tg_opts

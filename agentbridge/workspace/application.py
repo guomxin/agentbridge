@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -17,7 +18,7 @@ from uuid import UUID, uuid4
 from urllib.parse import urlsplit
 
 from agentbridge.core.central_service import CentralCapabilityService
-from agentbridge.core.commit_notifications import current_version, wait_for_change
+from agentbridge.core.commit_notifications import current_version, publish_change, wait_for_change
 from agentbridge.core.user_grants import UserGrantConflict
 from agentbridge.core.task_plans import task_plan_response
 from agentbridge.core.task_projections import workspace_batch_projection
@@ -77,6 +78,75 @@ class WorkspaceArtifactError(RuntimeError):
 class WorkspaceChatResult:
     run_id: str | None
     status: str
+
+
+class _EphemeralDeltaHub:
+    """Process-local in-memory buffer for provisional shared text deltas.
+
+    Shared conversation text MUST NEVER be persisted into agent_host_dispatch_events.
+    Entries are bounded, coalesced per dispatch_id, and purged on terminal/cancel/TTL.
+    """
+
+    def __init__(self, *, max_entries: int = 256, ttl_seconds: float = 360.0) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._ttl_seconds
+        expired = [k for k, v in self._entries.items() if v["updated_at"] < cutoff]
+        for key in expired:
+            self._entries.pop(key, None)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def publish(self, dispatch_id: str, *, db_path, user_subject: str, run_id: str, text: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            prev = self._entries.get(dispatch_id)
+            seq = (prev["seq"] if prev else 0) + 1
+            self._entries[dispatch_id] = {
+                "seq": seq,
+                "run_id": run_id,
+                "text": text,
+                "reset": False,
+                "updated_at": now,
+            }
+            self._entries.move_to_end(dispatch_id)
+            self._prune_locked(now)
+        publish_change(db_path, user_subject=user_subject, topic="dispatch")
+        return seq
+
+    def revoke(self, dispatch_id: str, *, db_path, user_subject: str, run_id: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            prev = self._entries.get(dispatch_id)
+            if not prev or prev.get("reset"):
+                return False
+            self._entries[dispatch_id] = {
+                "seq": prev["seq"] + 1,
+                "run_id": run_id or prev["run_id"],
+                "text": "",
+                "reset": True,
+                "updated_at": now,
+            }
+            self._entries.move_to_end(dispatch_id)
+        publish_change(db_path, user_subject=user_subject, topic="dispatch")
+        return True
+
+    def latest(self, dispatch_id: str, *, after_seq: int) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._entries.get(dispatch_id)
+            if not entry or entry["seq"] <= after_seq:
+                return None
+            return dict(entry)
+
+    def clear(self, dispatch_id: str) -> None:
+        with self._lock:
+            self._entries.pop(dispatch_id, None)
+            self._prune_locked(time.monotonic())
 
 
 class WorkspaceApplication:
@@ -178,6 +248,7 @@ class WorkspaceApplication:
         self._preparation_queue: dict[str, tuple[dict, dict]] = {}
         self._readiness_lock = threading.Lock()
         self._readiness_cache: tuple[float, dict] | None = None
+        self._ephemeral_deltas = _EphemeralDeltaHub()
         if gateway is not None or self.host_routes:
             for account_id, instance_id in self.store.recover_host_dispatches():
                 self._ensure_dispatch_worker(account_id, instance_id)
@@ -1815,6 +1886,7 @@ class WorkspaceApplication:
         account: dict,
         dispatch_id: str,
     ) -> dict:
+        self._ephemeral_deltas.clear(dispatch_id)
         dispatch = self.store.cancel_host_dispatch(
             dispatch_id,
             user_subject=account["user_subject"],
@@ -1832,6 +1904,13 @@ class WorkspaceApplication:
             raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
         binding = self.store.dispatch_binding(dispatch)
         state = self._bound_client(binding).stop_generation(binding, dispatch)
+        if state == "stopped":
+            self._ephemeral_deltas.revoke(
+                dispatch_id,
+                db_path=self.store.db_path,
+                user_subject=account["user_subject"],
+                run_id=dispatch["accepted_run_id"],
+            )
         return {"dispatchId": dispatch_id, "runState": state}
 
     def close(self) -> None:
@@ -2004,6 +2083,8 @@ class WorkspaceApplication:
         terminal = False
         run_id = ""
         source = None
+        shared_delta_suppressed = False
+        shared_first_text_recorded = False
         try:
             binding = self.store.dispatch_binding(dispatch)
             if binding["instance_id"] == LEGACY_INSTANCE_ID:
@@ -2099,7 +2180,55 @@ class WorkspaceApplication:
                         terminal = True
                         return
                     continue
-                if shared and (item_type != "chat" or item.get("state") not in {"final", "error", "aborted"}):
+                if shared and item_type == "chat" and item.get("state") not in {"final", "error", "aborted"}:
+                    raw_delta = item.get("text")
+                    if (
+                        accepted
+                        and not shared_delta_suppressed
+                        and isinstance(raw_delta, str)
+                        and raw_delta.strip()
+                    ):
+                        from agentbridge.core.chat_mirror import public_mirror_text
+                        from agentbridge.core.conversation_turns import record_first_token, shared_streamable
+
+                        if shared_streamable(self.store, dispatch, run=run_id, service=self.service):
+                            safe_delta = public_mirror_text(raw_delta, maximum=40000)
+                            if safe_delta:
+                                self._ephemeral_deltas.publish(
+                                    dispatch["dispatch_id"],
+                                    db_path=self.store.db_path,
+                                    user_subject=dispatch["user_subject"],
+                                    run_id=run_id,
+                                    text=safe_delta,
+                                )
+                                if not shared_first_text_recorded:
+                                    shared_first_text_recorded = True
+                                    self.performance.record(dispatch, "workspace.host.first_text")
+                                    record_first_token(
+                                        self.store,
+                                        dispatch,
+                                        run_id,
+                                        time.time(),
+                                        source="workspace_delta",
+                                    )
+                            else:
+                                shared_delta_suppressed = True
+                                self._ephemeral_deltas.revoke(
+                                    dispatch["dispatch_id"],
+                                    db_path=self.store.db_path,
+                                    user_subject=dispatch["user_subject"],
+                                    run_id=run_id,
+                                )
+                        else:
+                            shared_delta_suppressed = True
+                            self._ephemeral_deltas.revoke(
+                                dispatch["dispatch_id"],
+                                db_path=self.store.db_path,
+                                user_subject=dispatch["user_subject"],
+                                run_id=run_id,
+                            )
+                    continue
+                if shared and item_type != "chat":
                     continue
                 if item_type == "progress":
                     if item.get("kind") == "tool":
@@ -2171,6 +2300,8 @@ class WorkspaceApplication:
                     text=_workspace_gateway_failure_text(exc),
                 )
         finally:
+            if shared and terminal:
+                self._ephemeral_deltas.clear(dispatch["dispatch_id"])
             close = getattr(source, "close", None)
             if callable(close):
                 close()
@@ -2382,6 +2513,7 @@ class WorkspaceApplication:
         self._finish_result_unknown(dispatch, account, evidence)
 
     def _finish_result_unknown(self, dispatch: dict, account: dict, evidence: dict | None = None) -> None:
+        self._ephemeral_deltas.clear(dispatch["dispatch_id"])
         run_id = dispatch["accepted_run_id"] or dispatch["idempotency_key"]
         text = (
             "请求已接收，但在结果恢复时限内未能确认最终结果。"
@@ -2441,6 +2573,7 @@ class WorkspaceApplication:
         account: dict,
         item: dict,
     ) -> None:
+        self._ephemeral_deltas.clear(dispatch["dispatch_id"])
         # Only the central verifier below may issue a durable preview receipt.
         item = {key: value for key, value in item.items() if key != 'agentbridgeWorkLogPreview'}
         item = self._verified_trial_event(dispatch, item)
@@ -2496,6 +2629,7 @@ class WorkspaceApplication:
         code: str,
         text: str,
     ) -> None:
+        self._ephemeral_deltas.clear(dispatch["dispatch_id"])
         self.store.finish_host_dispatch(
             dispatch["dispatch_id"],
             claim_token=dispatch["claim_token"],
@@ -2517,6 +2651,7 @@ class WorkspaceApplication:
         dispatch: dict,
         account: dict,
     ) -> None:
+        self._ephemeral_deltas.clear(dispatch["dispatch_id"])
         queued_only = not dispatch["attempt_count"] and not dispatch["retry_count"] and not dispatch["last_error_code"]
         from agentbridge.workspace.workspace_dispatch_terminal import QUEUE_TIMEOUT_TEXT, TEXT
         text = QUEUE_TIMEOUT_TEXT if queued_only else TEXT["expired"]
@@ -2577,14 +2712,16 @@ class WorkspaceApplication:
         dispatch_id: str,
     ) -> Iterator[dict[str, Any]]:
         sequence = 0
+        ephemeral_seq = 0
         dispatch = self.store.get_host_dispatch(dispatch_id, user_subject=user_subject)
+        is_shared = dispatch.get("idempotency_key", "").startswith("shared:")
 
         def public_event(event):
             payload = {key: value for key, value in event['payload'].items() if key not in {'skillTrial', 'agentbridgeWorkLogPreview'}}
             if payload.get('type') == 'accepted' and dispatch["agent_host"] == "pi":
                 payload['canStopGeneration'] = True
             if payload.get('type') == 'chat' and payload.get('state') in {'final', 'error', 'aborted'}:
-                if dispatch.get("idempotency_key", "").startswith("shared:"):
+                if is_shared:
                     if payload.get("state") == "final":
                         from agentbridge.core.conversation_turns import web_text
                         text = web_text(self.store, dispatch, service=self.service, run=payload["runId"])
@@ -2625,6 +2762,21 @@ class WorkspaceApplication:
                         sequence = event["sequence"]
                         yield public_event(event)
                 return
+            if is_shared:
+                delta = self._ephemeral_deltas.latest(dispatch_id, after_seq=ephemeral_seq)
+                if delta is not None:
+                    ephemeral_seq = delta["seq"]
+                    yield {
+                        "type": "chat",
+                        "runId": delta["run_id"],
+                        "state": "delta",
+                        "text": "" if delta["reset"] else delta["text"],
+                        "provisional": True,
+                        **({"provisionalReset": True} if delta["reset"] else {}),
+                        "dispatchId": dispatch_id,
+                        "hostType": dispatch["agent_host"],
+                        "instanceId": dispatch["instance_id"],
+                    }
             wait_for_change(
                 self.store.db_path,
                 user_subject=user_subject,

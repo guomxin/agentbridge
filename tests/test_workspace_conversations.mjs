@@ -9,6 +9,8 @@ import {createChatStream} from "../agentbridge/workspace/static/workspace_stream
 import {createChatProgress} from "../agentbridge/workspace/static/workspace_progress.mjs";
 import {replyHostLabel} from "../agentbridge/workspace/static/workspace_hosts.mjs";
 import {createSkillPicker, createSkillLibrary} from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
+import {createLegacyTimeline} from "../agentbridge/workspace/static/workspace_legacy_timeline.mjs";
+import {createObservers} from "../agentbridge/workspace/static/workspace_observers.mjs";
 import {createDocument, descendants} from "./workspace_dom_fixture.mjs";
 
 const endpoints = [
@@ -229,14 +231,22 @@ test("changing the web host revalidates the same shared cursor and keeps old rep
 
 test("actual chat, history, SSE and refresh entry points show only the selected shared history", async () => {
   const f = await fixture();
-  const source = readFileSync(new URL("../agentbridge/workspace/static/workspace.js", import.meta.url), "utf8");
-  const functions = ["loadChat", "loadMoreHistory", "openTimelineStream", "reconcileTimeline", "renderChatTimeline"];
-  const code = functions.map(name => {
-    const start = source.lastIndexOf("\n", source.indexOf("function " + name + "(")) + 1;
-    return source.slice(start, source.indexOf("\n}", start) + 2);
+  const timeline = createLegacyTimeline({
+    state: f.state,
+    conversations: f.ui,
+    markWorkspaceTiming: () => {},
   });
-  const ui = new Function("state", "conversations", "readingScroll", "markWorkspaceTiming",
-    code.join("\n") + "\nlet initialReading = null; return {" + functions.join(",") + "};")(f.state, f.ui, null, () => {});
+  const observers = createObservers({
+    state: f.state,
+    conversations: f.ui,
+  });
+  const ui = {
+    loadChat: timeline.loadChat,
+    loadMoreHistory: timeline.loadMoreHistory,
+    openTimelineStream: observers.openTimelineStream,
+    reconcileTimeline: observers.reconcileTimeline,
+    renderChatTimeline: timeline.renderChatTimeline,
+  };
   const chat = f.$("#chat-messages");
   chat.append(Object.assign(f.document.createElement("article"), {textContent:"私有对话"}));
   f.state.historyMessages = new Map([["legacy", "旧历史"]]);
@@ -1370,5 +1380,101 @@ test("head BroadcastChannel uses camelCase accountId and closes cleanly on reset
     }
   } finally {
     globalThis.BroadcastChannel = OriginalBroadcastChannel;
+  }
+});
+
+test("host-switch preserves connected toasts across keepShared reset and surfaces inline switching notice", async () => {
+  const {createFeedback} = await import("../agentbridge/workspace/static/workspace_feedback.mjs");
+  const document = createDocument();
+  const region = document.createElement("div");
+  const state = {toasts: new Map()};
+  const lifecycle = createLifecycle();
+  let currentScope = lifecycle.scope();
+  const fb = createFeedback({
+    document,
+    $: sel => (sel === "#toast-region" ? region : document.createElement("div")),
+    state,
+    lifecycle,
+    getScope: () => currentScope,
+  });
+  fb.toast("正在切换宿主，请稍候再发送。", true, "send-blocked");
+  assert.equal(region.children.length, 1);
+  const toastNode = region.children[0];
+  Object.defineProperty(toastNode, "isConnected", {get: () => region.children.includes(toastNode), configurable: true});
+
+  // Simulate enterWorkspace(account, sharedChoices) disposing old sessionScope and preserving toasts.
+  currentScope.dispose();
+  currentScope = lifecycle.scope();
+  fb.preserveToasts(currentScope);
+  assert.equal(region.children.length, 1);
+  assert.equal(state.toasts.get("send-blocked"), toastNode);
+
+  // Full reset (keepShared=false) clears both DOM and Map.
+  fb.clearToasts();
+  assert.equal(region.children.length, 0);
+  assert.equal(state.toasts.size, 0);
+  currentScope.dispose();
+
+  // Inline switching notice appears in #conversation-notice while hostChanging is set, keeping form.inert=true.
+  const f = await fixture(unified("a", 3));
+  f.state.hostChanging = Symbol("switching");
+  f.ui.sync();
+  assert.equal(f.$("#chat-form").inert, true);
+  assert.equal(f.$("#conversation-notice").hidden, false);
+  assert.match(f.$("#conversation-notice").textContent, /正在切换宿主/);
+  f.state.hostChanging = null;
+  f.ui.sync();
+  assert.equal(f.$("#chat-form").inert, false);
+  f.scope.dispose();
+});
+
+test("provisional shared delta preview resets cleanly and is cleared on stream error or abort", async () => {
+  for (const outcome of ["reset", "error", "eof"]) {
+    const f = await fixture();
+    const {state, document, $, scope} = f;
+    const newNode = document.createElement;
+    document.createElement = tag => {
+      const node = newNode(tag);
+      node.prepend = item => node.insertBefore(item, node.children[0]);
+      node.classList.remove = value => { node.className = node.className.replace(value, ""); };
+      Object.defineProperties(node, {
+        isConnected: {get: () => Boolean(node.parentNode)},
+        lastElementChild: {get: () => node.children.at(-1)},
+      });
+      return node;
+    };
+    const progress = createChatProgress({
+      state, document, $, scrollChat() {}, attachDispatchCancel() {},
+      scheduleChatRefresh() {}, renderMarkdown: (node, text) => { node.textContent = text; },
+    });
+    const events = [
+      ["accepted", {runId: "host-provisional"}],
+      ["chat", {runId: "host-provisional", state: "delta", text: "半截未审核预览", provisional: true}],
+    ];
+    if (outcome === "reset") {
+      events.push(["chat", {runId: "host-provisional", state: "delta", text: "", provisional: true, provisionalReset: true}]);
+      events.push(["chat", {runId: "host-provisional", state: "final", text: "最终权威回答"}]);
+    } else if (outcome === "error") {
+      events.push(["chat", {runId: "host-provisional", state: "error", text: "运行中止"}]);
+    }
+    const stream = createChatStream({
+      ...progress, state, getScope: () => scope, attachDispatchCancel() {},
+      agentFailureMessage: text => text, renderRunFailure: () => assert.fail("shared should not call private renderRunFailure"),
+      fetchChatStreamResponse: async () => new Response(events.map(([kind, data]) =>
+        `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`).join("")),
+    });
+    const call = stream.consumeChatStream({
+      message: "测试", idempotencyKey: "req-prov", hostSelection: {conversation: {id: "a", revision: 7}},
+    });
+    if (outcome === "reset") {
+      await call;
+      assert.match($("#chat-messages").textContent, /最终权威回答/);
+      assert.doesNotMatch($("#chat-messages").textContent, /半截未审核预览/);
+    } else {
+      await assert.rejects(call);
+      assert.equal(state.liveMessages.size, 0);
+      assert.doesNotMatch($("#chat-messages").textContent, /半截未审核预览/);
+    }
+    scope.dispose();
   }
 });

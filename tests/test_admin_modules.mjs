@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createViewScope, createTimerSlot } from '../agentbridge/admin/static/admin_lifecycle.mjs';
 import { createAdminApi, csrfToken, restoreAdminSession } from '../agentbridge/admin/static/admin_request.mjs';
 import { createModalController, skillReviewDecision } from '../agentbridge/admin/static/admin_forms.mjs';
-import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, pendingCoverageHtml, messageLatencyHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
+import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
 
 test('latency distinguishes missing replies, fast measurements and complete mirror receipts', () => {
   const row = {host: 'nanobot', entry: 'workspace', stage: 'reply', sample_count: 2, unmeasured_count: 3};
@@ -366,4 +366,27 @@ test('OA diagnostics separate query coverage, unsupported observations and missi
   assert.match(html, /采购类.*未判定.*未支持.*未匹配模板规则&lt;script&gt;/);
   assert.doesNotMatch(html, /private-title|<script>/);
   assert.equal(pendingCoverageHtml(undefined), "");
+});
+
+test('unified conversation panel renders TTFT P50/P95 columns and displays -- for non-streaming hosts', () => {
+  const html = unifiedConversationHtml({
+    window_hours: 24,
+    total_turns: 4,
+    switches_24h: 1,
+    by_entry: [
+      {
+        host: 'pi', channel: 'web', turns: 2, answered: 2, stopped: 0, expired: 0, retries: 0,
+        ttft_p50_ms: 420, ttft_p95_ms: 1200, ttft_samples: 2,
+        e2e_p50_ms: 1800, e2e_p95_ms: 3000, queue_p95_ms: 80,
+      },
+      {
+        host: 'openclaw', channel: 'web', turns: 2, answered: 2, stopped: 0, expired: 0, retries: 0,
+        ttft_p50_ms: null, ttft_p95_ms: null, ttft_samples: 0,
+        e2e_p50_ms: 2100, e2e_p95_ms: 2500, queue_p95_ms: 120,
+      },
+    ],
+  });
+  assert.match(html, /<th[^>]*>首字 P50<\/th><th[^>]*>首字 P95<\/th>/);
+  assert.match(html, /<td>pi<\/td><td>web<\/td>[\s\S]*<td>420 ms<\/td><td>1.2 秒<\/td>/);
+  assert.match(html, /<td>openclaw<\/td><td>web<\/td>[\s\S]*<td>--<\/td><td>--<\/td><td>2.1 秒<\/td>/);
 });

@@ -484,7 +484,27 @@ def _prepare(db, service, claim, decision):
     if decision and decision.get("requestedCard"):
         from . import conversation_task_views
         conversation_task_views.request(db, service, row, decision["requestedCard"])
-    quality.record(db, claim, decision, payload, proof, reference)
+    decision_event = quality.record(db, claim, decision, payload, proof, reference)
+    streamable = bool(
+        row["channel"] == "web"
+        and decision_event.get("intent") == "ordinary"
+        and decision_event.get("outcome") == "ordinary"
+        and "directReply" not in payload
+        and "media" not in payload
+        and not decision.get("skill")
+        and not decision.get("material")
+        and not decision.get("restatement")
+        and not decision.get("requestedCard")
+        and reference is None
+    )
+    if streamable:
+        db.execute(
+            """UPDATE conversation_turn_contexts
+               SET options=json_set(options,'$.streamable',json('true'))
+               WHERE turn=?""",
+            (tid,),
+        )
+        payload["streamable"] = True
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
     if "media" in payload:
         snapshot=conv.digest(snapshot,payload["media"]["proof"])

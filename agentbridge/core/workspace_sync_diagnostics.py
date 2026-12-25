@@ -341,7 +341,7 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
     has_contexts = "conversation_turn_contexts" in tables
     entry_stats = defaultdict(
         lambda: {"turns": 0, "answered": 0, "stopped": 0, "expired": 0, "retries": 0,
-                   "e2e": [], "queue": [], "exec": []}
+                   "ttft": [], "e2e": [], "queue": [], "exec": []}
     )
     outcomes = defaultdict(int)
     reasons = defaultdict(int)
@@ -351,9 +351,11 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
     ctx_join = "LEFT JOIN conversation_turn_contexts c ON c.turn=t.id" if has_contexts else ""
     ctx_cols = (
         "c.completed AS completed, c.usage AS usage, json_extract(c.options,'$.startedAt') AS started_at, "
+        "CASE WHEN json_valid(c.options) AND json_type(c.options,'$.firstTokenAt') IN ('integer','real') "
+        "THEN json_extract(c.options,'$.firstTokenAt') END AS first_token_at, "
         "json_extract(c.options,'$.decision') AS decision"
         if has_contexts
-        else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS decision"
+        else "NULL AS completed, NULL AS usage, NULL AS started_at, NULL AS first_token_at, NULL AS decision"
     )
     rows = db.execute(
         f"""SELECT t.id, t.ticket, t.subject, t.host, t.channel, t.state, t.attempt, t.created, t.deadline, {ctx_cols}
@@ -382,6 +384,15 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
         created = row["created"]
         started_at = row["started_at"]
         completed = row["completed"]
+        first_token_at = row["first_token_at"]
+        if (
+            isinstance(created, (int, float))
+            and isinstance(first_token_at, (int, float))
+            and not isinstance(first_token_at, bool)
+            and first_token_at >= created
+            and (completed is None or (isinstance(completed, (int, float)) and first_token_at <= completed))
+        ):
+            stat["ttft"].append(round((first_token_at - created) * 1000))
         if isinstance(created, (int, float)) and isinstance(completed, (int, float)) and completed >= created:
             stat["e2e"].append(round((completed - created) * 1000))
         if isinstance(created, (int, float)) and isinstance(started_at, (int, float)) and started_at >= created:
@@ -425,6 +436,9 @@ def unified_conversation_summary(db, now=None, *, lock_drops=None, client_diagno
             "stopped": stat["stopped"],
             "expired": stat["expired"],
             "retries": stat["retries"],
+            "ttft_p50_ms": _percentile(stat["ttft"], 0.50) if stat["ttft"] else None,
+            "ttft_p95_ms": _percentile(stat["ttft"], 0.95) if stat["ttft"] else None,
+            "ttft_samples": len(stat["ttft"]),
             "e2e_p50_ms": _percentile(stat["e2e"], 0.50) if stat["e2e"] else None,
             "e2e_p95_ms": _percentile(stat["e2e"], 0.95) if stat["e2e"] else None,
             "queue_p95_ms": _percentile(stat["queue"], 0.95) if stat["queue"] else None,

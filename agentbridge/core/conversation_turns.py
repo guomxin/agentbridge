@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import time
@@ -245,6 +246,68 @@ def web_text(store, dispatch, *, run=None, service=None):
     return None
 
 
+def _validated_first_token_at(created, completed, value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    upper = completed if isinstance(completed, (int, float)) else time.time()
+    if value < created - 0.5 or value > upper + 0.5:
+        return None
+    return max(float(created), min(float(value), float(upper)))
+
+
+def shared_streamable(store, dispatch, *, run=None, service=None) -> bool:
+    """Return True only when this live web shared turn was opened as ordinary streamable text."""
+    with store._connect() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            """SELECT t.*,
+                      CASE WHEN json_valid(c.options) THEN json_extract(c.options,'$.streamable') END AS streamable
+               FROM conversation_turns t
+               LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+               WHERE t.subject=? AND t.dispatch=?""",
+            (dispatch["user_subject"], dispatch["dispatch_id"]),
+        ).fetchone()
+        if (
+            not row
+            or row["channel"] != "web"
+            or row["state"] != "running"
+            or row["deadline"] <= time.time()
+            or (run and row["run"] != run)
+            or not bool(row["streamable"])
+        ):
+            return False
+        return bool(_current(db, row, conv.endpoints(db, row["subject"]), service=service))
+
+
+def record_first_token(store, dispatch, run_id, first_token_at, *, source="workspace_delta") -> bool:
+    """Record first-token timestamp once in conversation_turn_contexts.options (no-migration JSON)."""
+    if source not in ("host_delta", "workspace_delta"):
+        return False
+    if type(first_token_at) not in (int, float) or not math.isfinite(first_token_at):
+        return False
+    try:
+        with store_transaction(store) as db:
+            row = db.execute(
+                """SELECT id, created, state, run FROM conversation_turns
+                   WHERE subject=? AND dispatch=?""",
+                (dispatch["user_subject"], dispatch["dispatch_id"]),
+            ).fetchone()
+            if not row or row["state"] != "running" or (run_id and row["run"] != run_id):
+                return False
+            clamped = _validated_first_token_at(row["created"], time.time(), first_token_at)
+            if clamped is None:
+                return False
+            db.execute(
+                """UPDATE conversation_turn_contexts
+                   SET options=json_insert(options,'$.firstTokenAt',?,'$.firstTokenSource',?)
+                   WHERE turn=?""",
+                (clamped, source, row["id"]),
+            )
+            return True
+    except Exception:
+        return False
+
+
 def _command(db, subject, routes, eid, text, message_id):
     status = conv.cursor(db, subject, eid)
     generation = routes[eid]["generation"]
@@ -476,7 +539,16 @@ def _open(db, row, data, run, service):
         """UPDATE conversation_turns SET state='running',run=?,prompt=?,snapshot=? WHERE id=?""",
         (run, prompt, snapshot, row["id"]),
     )
-    return dict(mode="shared", turnId=row["id"], snapshotId=snapshot, history=history)
+    opened = dict(mode="shared", turnId=row["id"], snapshotId=snapshot, history=history)
+    if row["channel"] == "web":
+        db.execute(
+            """UPDATE conversation_turn_contexts
+               SET options=json_set(options,'$.streamable',json('true'))
+               WHERE turn=?""",
+            (row["id"],),
+        )
+        opened["streamable"] = True
+    return opened
 
 
 def _operate(db, row, action, data, service):
@@ -547,6 +619,30 @@ def _operate(db, row, action, data, service):
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
         context_store.completed(db, row, data["answer"])
+        if "firstTokenAt" in data:
+            completed_row = db.execute(
+                "SELECT completed FROM conversation_turn_contexts WHERE turn=?", (row["id"],)
+            ).fetchone()
+            completed_ts = completed_row[0] if completed_row and completed_row[0] is not None else time.time()
+            ft_at = _validated_first_token_at(row["created"], completed_ts, data.get("firstTokenAt"))
+            ft_src = data.get("firstTokenSource")
+            if ft_src not in ("host_delta", "workspace_delta"):
+                ft_src = "host_delta"
+            if ft_at is not None:
+                if ft_src == "host_delta":
+                    db.execute(
+                        """UPDATE conversation_turn_contexts
+                           SET options=json_set(options,'$.firstTokenAt',?,'$.firstTokenSource',?)
+                           WHERE turn=? AND COALESCE(json_extract(options,'$.firstTokenSource'),'') <> 'host_delta'""",
+                        (ft_at, ft_src, row["id"]),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE conversation_turn_contexts
+                           SET options=json_insert(options,'$.firstTokenAt',?,'$.firstTokenSource',?)
+                           WHERE turn=?""",
+                        (ft_at, ft_src, row["id"]),
+                    )
         if row["channel"]=="web":
             from . import conversation_mirrors
             conversation_mirrors.project(db,row["id"])

@@ -148,22 +148,105 @@ def reset(db, cid):
         db.execute("UPDATE conversations SET title='新对话' WHERE id=?", (cid,))
 
 
+_SEARCH_CANDIDATE_LIMIT = 200
+_SNIPPET_MAX_CHARS = 80
+
+
+def _build_snippet(text: str, query_cf: str, max_len: int = _SNIPPET_MAX_CHARS) -> str:
+    flat = re.sub(r"\s+", " ", text).strip()
+    if not flat:
+        return ""
+    if len(flat) <= max_len:
+        return flat
+    pos = flat.casefold().find(query_cf)
+    if pos < 0:
+        return flat[:max_len] + "…"
+    lead = max(0, (max_len - len(query_cf)) // 2)
+    start = max(0, pos - lead)
+    end = min(len(flat), start + max_len)
+    start = max(0, end - max_len)
+    excerpt = flat[start:end]
+    if start > 0:
+        excerpt = "…" + excerpt
+    if end < len(flat):
+        excerpt = excerpt + "…"
+    return excerpt
+
+
+def _can_sql_casefold_prefilter(query: str) -> bool:
+    return all(ord(ch) < 128 or ch.lower() == ch.upper() for ch in query)
+
+
 def _match(db, service, row, query, cache):
     from . import conversation_decisions as decisions
 
-    # Only ordinary public text is searchable. Recheck dependencies even for exact matches.
-    for turn in conv.recent(
-        db, row["id"], row["epoch"], limit=10000, budget=10000000, ordinary=True, ordinary_sources=True
-    ):
-        if (
-            not turn["skill"]
-            and not turn["reply_hash"]
-            and not decisions.media.restricted(db, turn["id"])
-            and not db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=?", (turn["id"],)).fetchone()
-            and any(query in (public_mirror_text(turn[k]) or "").casefold() for k in ("prompt", "answer"))
-            and decisions.permitted(db, service, turn, cache)
-        ):
-            return turn["ticket"]
+    # Bounded SQL pre-filter keeps strictly ordinary public turns within the
+    # active conversation epoch and owner scope, then rechecks sanitization and
+    # dependency permissions in Python before returning any hit metadata.
+    sql_prefilter = _can_sql_casefold_prefilter(query)
+    text_clause = (
+        " AND (instr(lower(t.prompt), lower(?)) > 0 OR instr(lower(t.answer), lower(?)) > 0)"
+        if sql_prefilter
+        else ""
+    )
+    params = [row["id"], row["subject"], row["epoch"]]
+    if sql_prefilter:
+        params.extend([query, query])
+    params.append(_SEARCH_CANDIDATE_LIMIT if sql_prefilter else 500)
+    rows = db.execute(
+        """SELECT t.*,d.skill,d.reply_hash,c.usage,
+        CASE WHEN json_valid(c.options) THEN json_extract(c.options,'$.decision.reason')='document_no_draft'
+        END AS declined_document FROM conversation_turns t
+        LEFT JOIN conversation_decisions d ON d.turn=t.id
+        LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+        WHERE t.conversation=? AND t.subject=? AND t.epoch=? AND t.state='answered'
+        AND d.reply_hash IS NULL
+        AND d.skill IS NULL
+        AND (CASE WHEN json_valid(c.options) THEN json_extract(c.options,'$.decision.reason')='document_no_draft' END) IS NOT 1
+        AND NOT EXISTS (SELECT 1 FROM conversation_task_turns tt WHERE tt.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources ms WHERE ms.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads sr WHERE sr.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)"""
+        + text_clause
+        + " ORDER BY t.ticket DESC LIMIT ?",
+        params,
+    )
+    best_ticket = None
+    best_role = None
+    best_snippet = None
+    match_count = 0
+    for turn in rows:
+        if decisions.media.restricted(db, turn["id"]):
+            continue
+        prompt_safe = public_mirror_text(turn["prompt"]) or ""
+        answer_safe = public_mirror_text(turn["answer"]) or ""
+        prompt_hit = query in prompt_safe.casefold()
+        answer_hit = query in answer_safe.casefold()
+        if not prompt_hit and not answer_hit:
+            continue
+        if not decisions.permitted(db, service, turn, cache):
+            continue
+        match_count += 1
+        if best_ticket is None:
+            best_ticket = turn["ticket"]
+            if prompt_hit:
+                best_role = "user"
+                best_snippet = _build_snippet(prompt_safe, query)
+            else:
+                best_role = "assistant"
+                best_snippet = _build_snippet(answer_safe, query)
+    if not match_count:
+        return None
+    return {
+        "ticket": best_ticket,
+        "matchCount": match_count,
+        "matchRole": best_role,
+        "matchSnippet": best_snippet,
+    }
 
 
 def entry(db, row):
@@ -196,35 +279,62 @@ def active_entry(db, subject, cid, routes, items):
 
 def directory(db, subject, routes, body, service):
     query, offset = body.get("query", ""), body.get("offset", 0)
+    archived = body.get("archived", False)
+    include_archived = body.get("includeArchived", False)
+    scope = body.get("scope")
     if (
         not isinstance(query, str)
         or len(query) > 100
         or type(offset) is not int
         or offset < 0
-        or type(body.get("archived", False)) is not bool
+        or type(archived) is not bool
+        or type(include_archived) is not bool
+        or (scope is not None and scope not in ("bucket", "all"))
     ):
         conv.changed()
     query = query.casefold().strip()
+    search_all = bool(query) and not archived and (include_archived or scope == "all")
     cache, result = {"audience": "web"}, []
-    for row in db.execute(
-        """SELECT c.*,d.*,COALESCE((SELECT MAX(created) FROM conversation_turns t
-        WHERE t.conversation=c.id AND t.subject=c.subject AND t.epoch=c.epoch
-        AND state IN ('answered','running','queued')),c.created) activity
-        FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
-        WHERE subject=? AND archived=? ORDER BY pinned DESC,activity DESC,c.id""",
-        (subject, body.get("archived", False)),
-    ):
+    if search_all:
+        rows = db.execute(
+            """SELECT c.*,d.*,COALESCE((SELECT MAX(created) FROM conversation_turns t
+            WHERE t.conversation=c.id AND t.subject=c.subject AND t.epoch=c.epoch
+            AND state IN ('answered','running','queued')),c.created) activity
+            FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+            WHERE subject=? ORDER BY d.archived ASC, pinned DESC, activity DESC, c.id""",
+            (subject,),
+        )
+    else:
+        rows = db.execute(
+            """SELECT c.*,d.*,COALESCE((SELECT MAX(created) FROM conversation_turns t
+            WHERE t.conversation=c.id AND t.subject=c.subject AND t.epoch=c.epoch
+            AND state IN ('answered','running','queued')),c.created) activity
+            FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+            WHERE subject=? AND archived=? ORDER BY pinned DESC,activity DESC,c.id""",
+            (subject, archived),
+        )
+    for row in rows:
         cid = row["id"]
         if not conv.available(db, cid, routes) or not any(
             routes[e]["channel"] == "web" for e in conv.members(db, cid)
         ):
             continue
-        ticket = None
-        if query and query not in row["title"].casefold():
-            ticket = _match(db, service, row, query, cache)
-            if not ticket:
+        hit = None
+        if query:
+            title_hit = query in row["title"].casefold()
+            hit = _match(db, service, row, query, cache)
+            if not title_hit and not hit:
                 continue
-        result.append({**entry(db, row), "activity": row["activity"], "ticket": ticket})
+        item_out = {
+            **entry(db, row),
+            "activity": row["activity"],
+            "ticket": hit["ticket"] if hit else None,
+        }
+        if hit:
+            item_out["matchCount"] = hit["matchCount"]
+            item_out["matchRole"] = hit["matchRole"]
+            item_out["matchSnippet"] = hit["matchSnippet"]
+        result.append(item_out)
     return dict(
         items=result[offset : offset + 20], more=len(result) > offset + 20, capabilities=capabilities()
     )

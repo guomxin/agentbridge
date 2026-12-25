@@ -70,6 +70,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     drafts.clear();
     skip.checked=false;
     state.turnNeedsReview = state.hasTurnDraft = false;
+    state.restoredDraftNotice = null;
     detached = false;
     focus = quote = pinned = owner = switching = null;
   }
@@ -286,6 +287,18 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       if (state.turnNeedsReview && !quote && !focus) {
         bar.append(button("不关联事项", () => { detached = true; intent(null); pin(); render(); }));
       }
+    } else if (state.restoredDraftNotice && input.value.trim()) {
+      const label = document.createElement("span");
+      label.textContent = "已恢复暂存草稿";
+      bar.hidden = false;
+      bar.append(label, button("清空草稿", () => {
+        state.restoredDraftNotice = null;
+        input.value = "";
+        pinned = null;
+        render();
+        input.dispatchEvent?.(new Event("input"));
+        input.focus?.();
+      }));
     }
     acknowledge(view);
   }
