@@ -271,6 +271,11 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
     # Never contains write execution actions.
     assert not (offered & {"authorize", "commit", "approve", "reject", "submit"})
     assert "[[AGENTBRIDGE_PROPOSE:" in prop["promptHint"]
+    assert "title_keyword" in prop["promptHint"]
+    assert "item_numbers" in prop["promptHint"]
+    assert "oa_pending_detail" not in prop["promptHint"]
+    assert "taihua_log_query" not in prop["promptHint"]
+    assert "project_hint" not in prop["promptHint"]
     _host_op(service, OA_OWNER, oa_lab.token, oa_lab.host, oa_lab.endpoint_key, req1, "stop",
              turnId=opened1["turnId"], snapshotId=opened1["snapshotId"])
 
@@ -310,6 +315,21 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
 
 def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
     service = oa_lab.service
+
+    # Verify keyword/query aliases also filter safely via _keyword_arg (e.g. text-sentinel models).
+    req_q, opened_q = _enqueue_and_open(
+        service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
+        "帮我找一下有没有和验收样本甲相关的待办", proposal_protocol=1,
+    )
+    res_q = _host_op(
+        service, OA_OWNER, oa_lab.token, oa_lab.host, oa_lab.endpoint_key, req_q, "propose",
+        turnId=opened_q["turnId"], snapshotId=opened_q["snapshotId"],
+        proposal={"action": "oa_pending_lookup", "arguments": {"query": "验收样本甲"}},
+    )
+    assert res_q["mode"] == "direct"
+    assert "未找到符合条件（标题包含「验收样本甲」）的待办" in res_q["directReply"]
+    assert _host_op(service, OA_OWNER, oa_lab.token, oa_lab.host, oa_lab.endpoint_key, req_q, "finish",
+                    turnId=opened_q["turnId"], snapshotId=res_q["snapshotId"], answer=res_q["directReply"]) == {"allowed": True}
 
     # Case A: Natural-language 0-match query ("验收样本甲") -> executes real OA read, 0 cards, 0 writes.
     prompt = "我想办理 OA 待办里一份标题为‘验收样本甲’的请假单，先只查有没有这条，不生成审批卡，不提交"

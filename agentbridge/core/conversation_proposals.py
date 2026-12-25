@@ -256,11 +256,14 @@ def available_proposals(service, db, row: dict, subject: str) -> dict | None:
             },
         },
     }
+    action_hints = "；".join(_PROMPT_ARG_HINTS[name] for name in action_names)
     prompt_hint = (
         "若用户要求查询本人 OA 待办、OA 工作日志草稿、泰华日志，或打开核对/填写卡（绝不自动提交），"
         "请勿声称无法访问业务系统，而应仅输出单行结构化提案："
         '[[AGENTBRIDGE_PROPOSE:{"action":"<动作>","arguments":{...}}]]。'
-        "可用动作：" + "、".join(action_names) + "。普通问答直接正常回复，勿输出该标记。"
+        f"可用动作及参数：{action_hints}。"
+        "用户提及具体标题、关键字或筛选条件时必须填入对应参数（如 title_keyword）。"
+        "普通问答直接正常回复，勿输出该标记。"
     )
     return {
         "version": PROTOCOL_VERSION,
@@ -271,6 +274,16 @@ def available_proposals(service, db, row: dict, subject: str) -> dict | None:
     }
 
 
+_PROMPT_ARG_HINTS = {
+    "oa_pending_lookup": "oa_pending_lookup（参数：title_keyword 标题关键字、workflow_type 流程类别，均可选）",
+    "oa_pending_detail": "oa_pending_detail（参数：item_number 序号 或 title_keyword 标题关键字）",
+    "oa_pending_prepare": "oa_pending_prepare（参数：item_numbers 序号数组 或 title_keyword 标题关键字）",
+    "oa_work_log_preview": "oa_work_log_preview（参数：date 如 today/yesterday/YYYY-MM-DD、collections 如 [\"done\",\"sent\"]）",
+    "oa_work_log_prepare": "oa_work_log_prepare（参数：date、hours 0.5..16、project、collections）",
+    "taihua_log_query": "taihua_log_query（参数：date、purpose 如 review/track/search/comments、source_id、project_hint）",
+}
+
+
 def _clean_text(value, *, max_len: int) -> str | None:
     if not isinstance(value, str):
         return None
@@ -278,6 +291,14 @@ def _clean_text(value, *, max_len: int) -> str | None:
     if not text or len(text) > max_len or "\0" in text:
         return None
     return text
+
+
+def _keyword_arg(args: dict) -> str | None:
+    for key in ("title_keyword", "keyword", "query"):
+        value = _clean_text(args.get(key), max_len=_MAX_KEYWORD_LEN)
+        if value:
+            return value
+    return None
 
 
 def _validate_proposal_payload(raw_proposal, offered: tuple[str, ...]) -> dict | None:
@@ -484,7 +505,7 @@ def _format_filtered_lookup(
 def _execute_oa_pending_lookup(
     service, subject, token, host, claim, args, still_active, *, notice_kind: str | None = None
 ):
-    keyword = _clean_text(args.get("title_keyword"), max_len=_MAX_KEYWORD_LEN)
+    keyword = _keyword_arg(args)
     workflow = _normalize_workflow_type(args.get("workflow_type"))
     if args.get("workflow_type") and workflow is None and not keyword:
         # Preserve an unrecognized workflow label as a safe title keyword fallback.
@@ -549,7 +570,7 @@ def _execute_oa_pending_detail(service, subject, host, claim, args, still_active
             )
         items = pending._rows(db, {**src, "subject": subject}, fresh=False)
     num = args.get("item_number")
-    keyword = _clean_text(args.get("title_keyword"), max_len=_MAX_KEYWORD_LEN)
+    keyword = _keyword_arg(args)
     target_num = None
     if isinstance(num, int) and not isinstance(num, bool) and 1 <= num <= len(items):
         target_num = num
@@ -612,7 +633,7 @@ def _execute_oa_pending_prepare(service, subject, token, host, claim, args, stil
         )
 
     raw_nums = args.get("item_numbers")
-    keyword = _clean_text(args.get("title_keyword"), max_len=_MAX_KEYWORD_LEN)
+    keyword = _keyword_arg(args)
     selected_nums: list[int] = []
     if isinstance(raw_nums, list) and raw_nums:
         if (

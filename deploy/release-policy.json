@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Hotfix Pi 0.1.31: support Pi SDK 1.6.0 additional_tools input item format emitted by openai-codex/gpt-6.2-sol in sharedPayload() and preserve proposal turn usage across session.abort(). Pi-only adapter fix; zero SQLite schema changes; OpenClaw 0.4.156 and NanoBot 0.3.22 untouched."
+  "reason": "Polish central proposal promptHint with per-action structured parameter hints for OpenClaw text-sentinel proposals (permission-filtered) and safe keyword/query fallback for OA pending lookup/detail/prepare. Zero SQLite schema or adapter version changes; 100% backward compatible."
 }
