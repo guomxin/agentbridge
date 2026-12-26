@@ -2652,3 +2652,19 @@ test('switching account while sharing cannot display a late private preview', as
   await waiting;
   assert.equal(issueChild(panel, '确认只共享以上摘要'), undefined);
 });
+
+test("candidate display compares complete lines, never a fragment that reverses the meaning", async () => {
+  const initial = editableDraft();
+  initial.bundle.resources["SKILL.md"] = "不得自动提交。\n\n核对来源。";
+  const job = replacementJob();
+  job.result.candidate.instructions = "自动提交。\n\n核对来源。";
+  const f = skillFixture({jobs:[job],initial});
+  const jobs = mountCandidateJobs(f.$("#skill-jobs"));
+  await f.forms.refreshSkillJobs();
+  await jobs()[0].previewButton.onclick();
+  const options = f.$("#skill-candidate-preview").innerHTML.split("</fieldset>")[0];
+  assert.match(options, /<pre>自动提交。<\/pre>/);
+  assert.doesNotMatch(options, /<pre>核对来源。<\/pre>/);
+  assert.equal(f.calls.some(c => c.action === "save"), false);
+  f.view.dispose();
+});

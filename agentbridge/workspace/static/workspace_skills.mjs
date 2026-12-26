@@ -69,7 +69,8 @@ function proposalFromBundle(bundle) {
 
 // Offer the exact displayed text. A selected line never replaces metadata or a dependency.
 function candidateAdditions(bundle, candidate) {
-  const seen = new Set(bundle.resources["SKILL.md"].split(/\r?\n/).map(s => s.trim()));
+  const original = bundle.resources["SKILL.md"];
+  const seen = new Set([...original.split(/\r?\n/), ...original.split(/\n\s*\n/)].map(s => s.trim()));
   const rows = [];
   function add(label, text) {
     const value = text.trim();
@@ -79,7 +80,7 @@ function candidateAdditions(bundle, candidate) {
   }
   for (const paragraph of candidate.instructions.split(/\n\s*\n/)) {
     // Keep indented blocks and Markdown lists intact when a paragraph is structured.
-    if (paragraph.trim() && !bundle.resources["SKILL.md"].includes(paragraph.trim())) add("规则", paragraph);
+    add("规则", paragraph);
   }
   for (const [key, label] of [["inputs","输入"], ["steps","步骤"], ["exceptions","例外"], ["acceptance","验收条件"]]) {
     for (const value of candidate.method?.[key] || []) add(label, value);
@@ -754,7 +755,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       ${j.kind==='evaluation' && j.result?.rows ? `<details data-report-job="${escapeHtml(j.job_id)}"><summary>查看本次报告</summary>${skillReportHtml(j.result)}</details>` : ''}
       ${j.result?.draft_id?`<button type="button" class="secondary" data-open-draft="${escapeHtml(j.result.draft_id)}">查看草稿</button>`:''}
       ${(j.result?.similar||[]).map(x=>`<button type="button" class="secondary" data-open-draft="${escapeHtml(x.draft_id)}">相似草稿：${escapeHtml(x.name)}</button>`).join('')}
-      ${j.result?.candidate?`<details data-candidate-job="${escapeHtml(j.job_id)}"><summary>查看候选方法并采用</summary><pre>${escapeHtml(j.result.candidate.instructions)}</pre><button type="button" class="secondary" data-adopt-job="${j.job_id}">另存为新草稿</button>${(j.result.similar||[]).map(x=>`<button type="button" class="secondary" data-preview-adopt="${escapeHtml(j.job_id)}" data-adopt-target="${escapeHtml(x.draft_id)}">查看替换“${escapeHtml(x.name)}”的差异</button>`).join('')}</details>`:''}
+      ${j.result?.candidate?`<details data-candidate-job="${escapeHtml(j.job_id)}"><summary>查看候选方法并采用</summary><pre>${escapeHtml(j.result.candidate.instructions)}</pre><button type="button" class="secondary" data-adopt-job="${j.job_id}">另存为新草稿</button>${(j.result.similar||[]).map(x=>`<button type="button" class="secondary" data-preview-adopt="${escapeHtml(j.job_id)}" data-adopt-target="${escapeHtml(x.draft_id)}">对比并更新“${escapeHtml(x.name)}”</button>`).join('')}</details>`:''}
       ${['queued','running'].includes(j.state)?`<button type="button" class="secondary" data-job-action="cancel_job" data-job="${j.job_id}">取消</button>`:''}
       ${j.state==='failed'&&j.attempts<3?`<button type="button" class="secondary" data-job-action="retry_job" data-job="${j.job_id}">重试</button>`:''}</article>`).join('')||'<p>暂无后台任务。</p>';
     root.querySelectorAll('[data-report-job]').forEach(d => {d.open = openReports.has(d.dataset.reportJob);});
