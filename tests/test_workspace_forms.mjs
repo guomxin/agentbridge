@@ -2559,3 +2559,96 @@ test("selective adoption only appends checked content to the reviewed revision",
   assert.equal(f.calls.some(c => ["adopt","submit"].includes(c.action)),false);
   f.view.dispose();
 });
+
+const issueChild = (node, label) => {
+  if (node.textContent === label) return node;
+  for (const child of node.children || []) {
+    const match = issueChild(child, label);
+    if (match) return match;
+  }
+};
+
+test('sharing a summary requires a separate preview and confirmation and never posts the original text', async () => {
+  const requests = [], info = {version:'1.0.0', profile:'use', summary:'事实或结论有误'};
+  const f = skillFixture({onRequest:(path, options) => {
+    if (path !== '/api/skill-issues') return;
+    assert.ok(options.csrf && options.method === 'POST');
+    requests.push(options.body);
+    if (options.body.action === 'mine') return {items:[{...info, name:'共享周报', feedback_id:'private',
+      created_at:'2026-10-01T00:00:00Z', options:{facts:info.summary}}]};
+    if (options.body.action === 'preview') return {preview_id:'review', summary:info};
+    if (options.body.action === 'share') return {...info, state:'new'};
+  }, onAction: action => action === 'feedback' ? {status:'recorded'} : undefined});
+  const card = new SkillElement();
+  f.forms.addSkillFeedback(card, {id:'usr-123',version:info.version,profiles:{use:{available:true}}});
+  const [feedback, panel] = card.children;
+  feedback.querySelector('[name=profile]').value='use';
+  feedback.querySelector('[name=rating]').value='incorrect';
+  feedback.querySelector('textarea').value='private comment';
+  await feedback.querySelector('button').onclick();
+  assert.deepEqual(requests, []);
+  panel.open = true; await panel.ontoggle();
+  assert.equal(issueChild(panel, '确认只共享以上摘要'), undefined);
+  await issueChild(panel, '预览共享内容').onclick();
+  assert.ok(issueChild(panel, '版本 1.0.0 · 模式 use · 事实或结论有误'));
+  issueChild(panel, '取消，保持私密').onclick();
+  assert.equal(issueChild(panel, '确认只共享以上摘要'), undefined);
+  assert.deepEqual(requests.map(c => c.action), ['mine','preview']);
+  await issueChild(panel, '预览共享内容').onclick();
+  await issueChild(panel, '确认只共享以上摘要').onclick();
+  assert.deepEqual(requests.at(-1), {action:'share', preview_id:'review', confirmed:true});
+  assert.doesNotMatch(JSON.stringify(requests), /private comment/);
+  assert.ok(issueChild(panel, '待作者查看'));
+  f.view.dispose();
+});
+
+test('author processing reuses only a synthetic case and sends checked draft, issue and release revisions', async () => {
+  const calls = [];
+  const row = {summary:'事实或结论有误',version:'1.0.0',profile:'preview',issue_id:'independent',revision:1,state:'new',
+    example:{profile:'preview',prompt:'合成题',contains:['计划'],excludes:['已完成']},fix_candidate:'1.0.1'};
+  const f = skillFixture({onAction:action=>action === 'inspect' ? {...quality('方法检查'),published_version:'1.0.1'} : undefined,
+    onRequest:(path, {body})=>{
+      if (path !== '/api/skill-issues') return;
+      calls.push(body);
+      if (body.action === 'inbox') return {items:[row]};
+      return {...row,state:body.state,revision:body.expected_issue_revision+1,fixed_version:body.fixed_version};
+    }});
+  await f.forms.showSkillDraft('draft');
+  const panel = f.$('#skill-quality-panel').children.find(node => node.className === 'skill-issues');
+  panel.open = true; await panel.ontoggle();
+  assert.equal(issueChild(panel, '转为回归用例'), undefined);
+  await issueChild(panel, '开始处理').onclick();
+  assert.deepEqual(calls.at(-1), {action:'handle', draft_id:'draft', expected_revision:3, issue_id:'independent',
+    expected_issue_revision:1, state:'working'});
+  issueChild(panel, '转为回归用例').onclick();
+  issueChild(panel, '转为回归用例').onclick();
+  const cases = f.$('#skill-eval-cases').children;
+  assert.equal(cases.length,1);
+  assert.equal(cases[0].querySelector('[name=prompt]').value, '合成题');
+  assert.equal(cases[0].querySelector('[name=contains]').value, '计划');
+  assert.equal(cases[0].dataset.feedbackId, '');
+  assert.doesNotMatch(cases[0].querySelector('[data-case-source]').textContent, /independent/);
+  await issueChild(panel, '标记在 1.0.1 修复').onclick();
+  assert.equal(calls.at(-1).fixed_version,'1.0.1');
+  assert.equal(calls.at(-1).expected_issue_revision,2);
+  assert.ok(issueChild(panel, '作者已标记修复 · 版本 1.0.1，效果待验证'));
+  f.view.dispose();
+});
+
+test('switching account while sharing cannot display a late private preview', async () => {
+  const pending = deferred();
+  const f = skillFixture({onRequest:(path,{body})=>{
+    if(path !== '/api/skill-issues') return;
+    if(body.action === 'preview') return pending.promise;
+    return {items:[{version:'1.0.0', profile:'use', name:'共享周报', feedback_id:'private',
+      created_at:'2026-10-01T00:00:00Z', options:{facts:'事实或结论有误'}}]};
+  }});
+  await f.forms.loadSkillDrafts();
+  const panel = f.$('#skill-member-issues').children[0];
+  panel.open = true; await panel.ontoggle();
+  const waiting = issueChild(panel, '预览共享内容').onclick();
+  f.view.dispose();
+  pending.resolve({preview_id:'late',summary:{summary:'私人摘要'}});
+  await waiting;
+  assert.equal(issueChild(panel, '确认只共享以上摘要'), undefined);
+});

@@ -2748,6 +2748,11 @@ td {
   overflow-wrap: anywhere;
 }
 .skill-example:hover { border-color: var(--accent-border); }
+.skill-issues { margin-block: 12px; }
+.skill-issues section { padding-block: 12px; border-top: 1px solid var(--line); }
+.skill-issues section p { margin: 6px 0; }
+.skill-issues select, .skill-issues button { margin: 4px 6px 4px 0; max-width: 100%; white-space: normal; }
+.skill-issues section > div:not(:empty) { margin-top: 8px; padding: 10px; background: var(--accent-soft); border-radius: 8px; }
 #skill-authoring, #skill-list { min-width: 0; overflow-wrap: anywhere; }
 #skill-authoring, .skill-card { font-size: 14px; }
 #skill-authoring h3, .skill-card h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; color: var(--ink-strong); }

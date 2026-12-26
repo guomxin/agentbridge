@@ -758,6 +758,10 @@ def create_workspace_http_server(
                         application.check_business_watch(account,watch_id,body)
                     self._json(200,result)
                     return
+                if route.path == "/api/skill-issues":
+                    from agentbridge.workspace.skill_issues import action
+                    self._json(200, action(application.service.skill_authoring, account["user_subject"], body))
+                    return
                 if route.path == "/api/skill-regressions":
                     if not isinstance(body, dict) or set(body) != {'draft_id', 'expected_revision', 'job_id'}:
                         raise ValueError('常用回归题需要草稿、修订和报告标识')

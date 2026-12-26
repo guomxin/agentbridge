@@ -1,4 +1,5 @@
 import { personalCommand } from "./workspace_personal_methods.mjs";
+import { issuePanel } from "./workspace_skill_issues.mjs";
 import { isCancellation } from "./workspace_lifecycle.mjs";
 import { createSkillLeaveGuard } from "./workspace_skill_leave.mjs";
 import { skillReportHtml, skillProgressHtml, skillOriginHtml, comparisonText, skillReviewSummary } from "./workspace_skill_report.mjs";
@@ -241,11 +242,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">从对话保存方法</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
         <label class="draft-auto skill-create"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
         <div id="skill-workbench-home"></div><p id="draft-error" role="status"></p><div id="skill-candidate-preview"></div>
+        <div class="skill-manage" id="skill-member-issues"></div>
         <div class="skill-manage"><h3>我的草稿</h3><div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
         <div id="draft-list"></div><button id="draft-more" class="secondary" type="button" hidden>加载更多草稿</button><p id="draft-page-status" role="status"></p></div>
         </section><div id="draft-detail" class="skill-manage"></div>`;
       $("#draft-generate").onclick=()=>{$("#skill-generate-form").hidden=false;$("#skill-generate-material").focus();};
       renderSkillWorkbenchHome(data);
+      issuePanel({document, root:$('#skill-member-issues'), api:request, scope});
       $("#draft-auto").onchange=async e=>{try { const result = await navigateAfterAction(scope, async permit => {await draftAction("preferences",{value:{auto_draft:e.target.checked},expected_revision:data.preferences.revision}); await loadSkillDrafts(permit);}); if (result === false) e.target.checked=!e.target.checked; } catch(err){if(!scope.current()||isCancellation(err))return;$("#draft-error").textContent=err.message;e.target.checked=!e.target.checked;} };
       $("#draft-import").onclick=()=>{
         const input=document.createElement("input");input.type="file";input.accept="application/json,.json";
@@ -1013,6 +1016,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         evalNotice(`已${clear ? '填入' : '追加'} ${additions.length} 道题，尚未运行或保存。请核对模式和验收条件。`);
       } catch (error) { evalError(error); }
     };
+    if (quality.published_version) issuePanel({document, root, api:request, scope, draft:d, reuse});
     const carried = controls.evaluation();
     const stored = quality.pending_cases;
     const feedbackItems = [...(quality.feedback?.items || [])];
@@ -1246,11 +1250,20 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const status=details.querySelector('[role=status]'),button=details.querySelector('button');
       if(!eligible(profile)){status.textContent='请选择本次使用的具体可用模式。';return;}
       saving=true;button.disabled=true;
-      try{await draftAction('feedback',{skill_id:item.id,version:item.version,profile,rating:details.querySelector('[name=rating]').value,comment:details.querySelector('textarea').value});scope.assertCurrent();status.textContent='已保存反馈。';}
+      try{
+        await draftAction('feedback',{skill_id:item.id,version:item.version,profile,rating:details.querySelector('[name=rating]').value,comment:details.querySelector('textarea').value});
+        scope.assertCurrent();
+        status.textContent='已保存私密反馈。';
+        if (issues) {
+          status.textContent += ' 若是其他作者共享给你的助手，可在下方预览要共享的分类。';
+          issues.open = false;
+        }
+      }
       catch(e){if(scope.current()&&!isCancellation(e))status.textContent=e.message;}
       finally{saving=false;if(scope.current())button.disabled=false;}
     };
     card.append(details);
+    const issues = item.id.startsWith('usr-') && issuePanel({document, root:card, api:request, scope, skillId:item.id});
   }
 
   return { loadSkillDrafts, syncSkillSources: () => checkTurns?.(), showSkillDraft, refreshSkillJobs, addSkillFeedback, canLeaveSkillEditor: leaveGuard.request, canAutoReloadSkillEditor: leaveGuard.canAutoReload };
