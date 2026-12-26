@@ -3,7 +3,7 @@
 import logging
 import threading
 
-from . import conversations as conv
+from . import conversations as conv, task_expiry
 from .conversation_controls import enabled
 from .conversation_task_scope import _available, managed
 from .store_transactions import store_transaction
@@ -141,11 +141,12 @@ def execute(service, tid, iid):
     _perform(service, tid, iid, args)
 
 
-def cycle(service, *, expire=True):
+def cycle(service, *, expire=True, after=0):
     """Only unclaimed decisions survive a restart. Expiry observation cannot dispatch."""
     with service.tasks._connect() as db:
         if not _available(db):
-            return
+            return 0
+        detached = task_expiry.detached_candidates(db, after) if expire else []
         jobs = list(
             db.execute("""SELECT task_id,interaction FROM conversation_resumptions
             WHERE state='queued' ORDER BY rowid LIMIT 16""")
@@ -184,6 +185,12 @@ def cycle(service, *, expire=True):
             service.get_interaction(user_subject=subject, interaction_id=iid)
         except (KeyError, ValueError, PermissionError, RuntimeError):
             continue
+    for task in detached:
+        try:
+            task_expiry.observe_detached(service, task)
+        except (KeyError, ValueError, PermissionError, RuntimeError):
+            logging.getLogger(__name__).warning("Detached card expiry could not be verified")
+    return detached[-1]["position"] if detached else 0
 
 
 class Worker:
@@ -193,10 +200,13 @@ class Worker:
         self.thread = threading.Thread(target=self.run, name="shared-interactions", daemon=True)
 
     def run(self):
-        iteration = 0
+        iteration = after = 0
         while not self.stop_event.is_set():
             try:
-                cycle(self.service, expire=iteration % 10 == 0)
+                if iteration % 10 == 0:
+                    after = cycle(self.service, after=after)
+                else:
+                    cycle(self.service, expire=False)
             except Exception:
                 logging.getLogger(__name__).warning("Shared interaction check unavailable")
             iteration += 1

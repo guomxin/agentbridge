@@ -5,6 +5,7 @@ import re
 from . import conversations as conv
 from .conversation_controls import enabled
 from .task_state_rules import ACTIVE_TASK_STATUSES
+from .task_expiry import unsubmitted_input
 
 
 def public_prompt(text, task=None):
@@ -88,6 +89,10 @@ def result_label(db, task, status):
     from .conversation_tasks import _STATUS
 
     state = _STATUS[status]
+    if status in ("expired", "failed"):
+        proof = unsubmitted_input(db, task)
+        if proof and proof[1]:
+            state = "核对卡已过期，未提交"
     if task["kind"] == "login":
         system = SYSTEMS.get(task["request_hash"])
         if system:
@@ -170,6 +175,10 @@ def describe(db, task, status):
             if state == "approved" or state == "expired" and kind == "execution_authorization"
             else "当前卡已失效，请核对办理记录"
         )
+        if kind == "business_input":
+            proof = unsubmitted_input(db, task)
+            if proof and proof[1]:
+                card["label"] = "核对卡已过期，未提交"
     elif state == "approved":
         if row["dispatch"] == "queued":
             card.update(label="已授权，等待提交")

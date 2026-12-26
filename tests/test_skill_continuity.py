@@ -198,7 +198,10 @@ def test_changed_contract_and_same_version_edits_do_not_qualify(case):
     assert review["blocked"] == [{
         "skill": "oa-work-log", "profile": "fill",
         "previous": old["manifest"]["version"], "current": wrong["manifest"]["version"],
-        "reason": "contract_changed", "bindings": 1, "tasks": {"total": 1, "active": 1, "unknown": 0},
+        "reason": "contract_changed", "bindings": 1, "tasks": {
+            "total": 1, "active": 1, "waiting": 1, "expired": 0,
+            "unsubmitted": 0, "succeeded": 0, "unknown": 0,
+        },
     }]
     assert case.task_id not in json.dumps(review)
 
@@ -219,7 +222,7 @@ def test_source_change_and_reassignment_never_restore_old_result(read_lab):
 
 
 @pytest.mark.parametrize("stage,label", [
-    ("pending", "等待本人核对"), ("approved", "已授权，尚未提交"),
+    ("pending", "等待本人核对"), ("expired", "核对卡已过期，未提交"), ("approved", "已授权，尚未提交"),
     ("uncertain", "结果未知"), ("succeeded", "办理成功"),
 ])
 def test_incompatible_oa_contract_projects_status_only(lab, shared_oa, monkeypatch, stage, label):
@@ -232,7 +235,10 @@ def test_incompatible_oa_contract_projects_status_only(lab, shared_oa, monkeypat
     lab.oa.add_affair("synthetic-single", profile="missed_punch")
     shared_oa(cards.QUERY)
     _, tid = shared_oa("办理第1项待办")
-    if stage != "pending":
+    if stage == "expired":
+        from tests.test_conversation_lifecycle import expire
+        expire(service, tid, observe=False)
+    elif stage != "pending":
         cards.approve(lab, tid)
     if stage == "uncertain":
         with patch.object(service, "resume_interaction", side_effect=TimeoutError):
@@ -254,6 +260,7 @@ def test_incompatible_oa_contract_projects_status_only(lab, shared_oa, monkeypat
     impact = sc.overview(service.skills)["blocked"][0]["tasks"]
     assert impact["total"] == 1
     assert impact["unknown"] == int(stage == "uncertain")
+    assert impact["unsubmitted"] == int(stage == "expired")
     assert len(lab.oa.writes) == int(stage == "succeeded")
     cfg = service.skills.config("user:" + cards.OWNER)
     service.skills.save("user:" + cards.OWNER, {}, expected_revision=cfg["revision"], actor="qa", reason="撤回")

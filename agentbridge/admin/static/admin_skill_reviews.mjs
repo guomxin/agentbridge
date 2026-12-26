@@ -1,5 +1,17 @@
 import {empty, escapeHtml, fmtTime, table} from './admin_presentation.mjs';
 
+export function taskImpactText(tasks) {
+  if (!tasks) return "任务统计不可用";
+  const {total, active, waiting, expired, unsubmitted, succeeded, unknown} = tasks;
+  if (waiting == null) return `关联任务 ${total} 个，进行中 ${active} 个，结果待核实 ${unknown} 个`;
+  const other = total - active - expired - succeeded - unknown;
+  const counts = [`关联任务 ${total} 个`, `等待用户 ${waiting} 个`, `执行中 ${active - waiting} 个`,
+    `已成功 ${succeeded} 个`, `已过期 ${expired} 个`, `结果待核实 ${unknown} 个`];
+  if (other > 0) counts.push(`其他已结束 ${other} 个`);
+  const note = unsubmitted ? `其中 ${unsubmitted} 个任务的核对卡已过期，未提交。无需确认旧卡，实际办理结果以业务系统为准。` : "";
+  return counts.join("，") + "。" + note;
+}
+
 export function renderSkillUsage(usage) {
   if (!usage?.loads) return '<p>暂无助手使用记录。</p>';
   const label = value => value === 'unknown' ? '未核实' : escapeHtml(value);
@@ -9,13 +21,13 @@ export function renderSkillUsage(usage) {
       [row.skill_id, row.version, row.profile].map(label).join(' · '),
       [row.host, row.channel].map(label).join(' / '),
       [row.loads, row.rejected].join(' / '), [row.partial_reads, row.empty_reads].join(' / '),
-      row.optional_reads, [row.waiting, row.succeeded, row.failed, row.other].join(' / '), time
+      row.optional_reads, [row.waiting, row.succeeded, row.expired ?? 0, row.unknown ?? 0, row.failed, row.other].join(' / '), time
     ];
     return '<tr>' + cells.map(value => '<td>' + value + '</td>').join('') + '</tr>';
   });
   return '<p>最近 ' + usage.loads + ' 条加载记录' + (usage.truncated ? '，已省略更早记录' : '') +
     '。入口按关联任务统计，一次加载可关联多个任务。读取范围只统计每次加载的最后一页。任务结束不代表已送达。</p>' +
-    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','部分 / 空页','选读文件','等待 / 成功 / 失败 / 其他','平均任务时长'], rows);
+    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','部分 / 空页','选读文件','等待 / 成功 / 过期 / 待核实 / 失败 / 其他','平均任务时长'], rows);
 }
 
 export async function renderSkillReviewList({content, api, openReview, onError, openCompatibility}) {

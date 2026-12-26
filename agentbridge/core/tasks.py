@@ -1642,6 +1642,7 @@ class TaskHubStore:
         item_state: str,
         error_code: str,
         expected_interaction_id: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> dict:
         if item_state not in {
             "failed",
@@ -1652,8 +1653,7 @@ class TaskHubStore:
         }:
             raise ValueError("unsupported terminal batch item state")
         now = _utc_now()
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with store_transaction(self, connection) as connection:
             task = self._select_owned_task(
                 connection,
                 parent_task_id,
@@ -1831,6 +1831,15 @@ class TaskHubStore:
             ).fetchone()
             if linked is not None and linked["task_id"] != task_id:
                 raise TaskIntegrityError("operation is already linked to another task")
+            # A delayed observation of the same prepare is not a fresh card.
+            # Explicit restoration installs a new interaction under its own checks.
+            if (linked and status == "requires_user_action" and task["status"] == "expired"
+                    and operation_id == task["current_operation_id"] and connection.execute(
+                        """SELECT 1 FROM task_interactions WHERE task_id=? AND user_subject=?
+                           AND interaction_id=? AND last_state='expired'""",
+                        (task_id, user_subject, task["current_interaction_id"]),
+                    ).fetchone()):
+                return _task_from_row(task)
             decision = operation_observation(
                 task_status=task["status"], operation_status=status,
                 batch_state=batch["state"] if batch is not None else None,
@@ -2123,6 +2132,10 @@ class TaskHubStore:
             ).fetchone()
             if linked is not None and linked["task_id"] != task_id:
                 raise TaskIntegrityError("interaction is already linked to another task")
+            # An immutable card cannot become pending again after expiry. A
+            # stale poll must not erase the terminal fact used by the ledger.
+            if linked and linked["last_state"] == "expired" and state in {"pending", "processing"}:
+                return _task_from_row(task)
             decision = interaction_observation(
                 task=task, interaction_id=interaction_id, state=state,
                 interaction_type=str(interaction.get("type") or ""),
@@ -3971,6 +3984,7 @@ class TaskHubStore:
     def inspect_runtime(db_path: Path | str) -> dict[str, Any]:
         """Read task-hub health without exposing message or business payloads."""
         from .workspace_sync_diagnostics import snapshot as workspace_sync_snapshot
+        from .task_expiry import admin_stage
 
         resolved = Path(db_path).resolve().as_posix()
         now = _utc_now()
@@ -4031,6 +4045,7 @@ class TaskHubStore:
                 )
 
             user_records = []
+            stage = admin_stage(connection)
             for user_subject in sorted(users):
                 endpoint_rows = connection.execute(
                     """
@@ -4044,14 +4059,18 @@ class TaskHubStore:
                     (user_subject,),
                 ).fetchall()
                 task_rows = connection.execute(
-                    """
-                    SELECT status, COUNT(*) AS count
-                    FROM agent_tasks
-                    WHERE user_subject = ?
-                    GROUP BY status ORDER BY status
+                    f"""
+                    SELECT {stage} AS status, COUNT(*) AS count
+                    FROM agent_tasks t
+                    WHERE t.user_subject = ?
+                    GROUP BY 1 ORDER BY 1
                     """,
                     (user_subject,),
                 ).fetchall()
+                counts = {row["status"]: int(row["count"]) for row in task_rows}
+                expired_inputs = counts.pop("input_expired", 0)
+                if expired_inputs:
+                    counts["expired"] = counts.get("expired", 0) + expired_inputs
                 outbox_rows = connection.execute(
                     """
                     SELECT state, COUNT(*) AS count
@@ -4158,10 +4177,8 @@ class TaskHubStore:
                         "active_workspace_accounts": workspace_count,
                         "host_dispatch_states": host_dispatch_states,
                         "oldest_host_dispatch_wait_at": oldest_host_wait_at,
-                        "task_statuses": {
-                            str(row["status"]): int(row["count"])
-                            for row in task_rows
-                        },
+                        "task_statuses": counts,
+                        "expired_inputs": expired_inputs,
                         "timeline_entries": int(timeline["count"] or 0),
                         "latest_timeline_sequence": int(
                             timeline["latest_sequence"] or 0

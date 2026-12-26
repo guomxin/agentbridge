@@ -312,7 +312,7 @@ class TaskPlanRuntime:
                             None,
                         )
                         if step is not None and step.get("interaction_id"):
-                            _record, _resource, interaction = self.service._load_interaction(
+                            record, _resource, interaction = self.service._load_interaction(
                                 user_subject=plan["user_subject"],
                                 interaction_id=step["interaction_id"],
                             )
@@ -325,6 +325,13 @@ class TaskPlanRuntime:
                                     interaction_state=interaction["state"],
                                 )
                                 if result is not None:
+                                    if interaction["state"] == "expired" and result["status"] == "failed":
+                                        # Recovery can win the race with the regular poller.
+                                        # Keep the plan's terminal reason and reconcile its card.
+                                        self.service.tasks.link_interaction(
+                                            task_id=plan["parent_task_id"], user_subject=plan["user_subject"],
+                                            interaction_record=record, interaction=interaction,
+                                        )
                                     outcome = (
                                         "canceled"
                                         if result["status"] == "canceled"

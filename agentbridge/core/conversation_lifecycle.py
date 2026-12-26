@@ -17,82 +17,15 @@ from .conversation_tasks import _authorize, _pending_scopes, _require
 from .field_submissions import FieldSubmissionIntegrityError, FieldSubmissionStateError
 from .interactions import _interaction_from_row
 from .store_transactions import store_transaction
+from .task_expiry import unsubmitted_input
 from .write_catalog import _TRUSTED_WRITE_DEFINITIONS, resolve_write_function
 
 
 def _card(db, task):
-    """A deadline alone is not evidence that a decision was never taken."""
-    if (
-        task["kind"] not in ("single", "batch", "fill")
-        or not task["current_interaction_id"]
-        or task["status"] not in ("waiting_user", "expired", "failed")
-    ):
-        return None
-    row = db.execute(
-        """SELECT f.submission_id, f.create_operation_id, f.state,
-                  EXISTS (SELECT 1 FROM business_drafts d WHERE d.source_submission_id=f.submission_id
-                          AND d.revision>1) AS edited,
-                  julianday(f.expires_at)<=julianday('now') AS elapsed
-           FROM agent_tasks t JOIN task_interactions l ON l.task_id=t.task_id
-                AND l.user_subject=t.user_subject AND l.interaction_id=t.current_interaction_id
-           JOIN interactions i ON i.interaction_id=l.interaction_id AND i.user_subject=t.user_subject
-                AND i.interaction_type='business_input' AND i.operation_id=t.current_operation_id
-           JOIN field_submissions f ON f.submission_id=i.resource_id AND f.user_subject=t.user_subject
-                AND f.session_id=i.session_id AND f.system_id=i.system_id AND f.create_operation_id=i.operation_id
-           JOIN task_operations o ON o.task_id=t.task_id AND o.operation_id=i.operation_id
-           JOIN operations p ON p.operation_id=o.operation_id AND p.user_subject=t.user_subject
-                AND p.capability_name=f.capability_name AND p.capability_version=f.capability_version
-           WHERE t.task_id=? AND t.user_subject=? AND t.current_interaction_id=? AND t.status=?
-             AND p.status='requires_user_action' AND f.state IN ('pending','expired')
-             AND f.submitted_at IS NULL AND f.consumed_at IS NULL AND f.consume_operation_id IS NULL
-             AND f.values_json IS NULL AND f.values_hash IS NULL
-             AND NOT EXISTS (SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id)
-             AND NOT EXISTS (SELECT 1 FROM business_draft_decisions d WHERE d.task_id=t.task_id)
-             AND NOT EXISTS (SELECT 1 FROM task_operations a JOIN write_authorizations w
-                  ON w.prepare_operation_id=a.operation_id WHERE a.task_id=t.task_id)
-             AND NOT EXISTS (SELECT 1 FROM task_operations a JOIN operations b ON a.operation_id=b.operation_id
-                  WHERE a.task_id=t.task_id AND a.operation_id!=i.operation_id AND b.status!='succeeded')""",
-        (task["task_id"], task["subject"], task["current_interaction_id"], task["status"]),
-    ).fetchone()
-    if not row:
-        return None
-    expired = row["state"] == "expired" or bool(row["elapsed"])
-    if not expired and task["status"] != "waiting_user":
-        return None
-    target = (task["task_id"], task["subject"], row["create_operation_id"], task["current_interaction_id"])
-    if task["kind"] == "batch":
-        # Polling can have already closed the item. Reopen only the initial
-        # untouched item, never an executed or partially successful batch.
-        owned = db.execute(
-            """SELECT 1 FROM task_batches b JOIN task_batch_items i ON i.batch_id=b.batch_id
-               AND b.current_ordinal=i.ordinal WHERE b.parent_task_id=? AND b.user_subject=?
-               AND i.operation_id=? AND i.interaction_id=? AND i.ordinal=1
-               AND b.succeeded_count=0 AND b.skipped_count=0 AND (
-                (b.state='waiting_user' AND i.state='waiting_user' AND b.failed_count=0)
-                OR (? AND b.state='expired' AND b.failed_count=1 AND i.state='expired'
-                    AND i.error_code='INTERACTION_EXPIRED'))""",
-            (*target, expired),
-        ).fetchone()
-        if not owned:
-            return None
-    if task["kind"] == "fill":
-        # An expiry observed by the plan reconciler clears the step pointer.
-        # Its exact operation, step and terminal reason must still agree.
-        owned = db.execute(
-            """SELECT p.state FROM task_plans p JOIN task_plan_steps s ON s.plan_id=p.plan_id
-               AND s.step_key=p.current_step_key WHERE p.parent_task_id=? AND p.user_subject=?
-               AND s.operation_id=? AND s.capability_name='taihua.work_log.create.prepare'
-               AND p.commit_operation_id IS NULL AND p.effect_outcome IS NULL AND (
-                (p.state='waiting_user' AND s.state='waiting_user' AND s.interaction_id=?)
-                OR (? AND p.state='failed' AND s.state='failed' AND s.interaction_id IS NULL
-                    AND s.error_code='INTERACTION_EXPIRED' AND p.terminal_reason='INTERACTION_EXPIRED'))""",
-            (*target, expired),
-        ).fetchone()
-        if not owned or task["status"] == "failed" and owned["state"] != "failed":
-            return None
-    elif task["status"] == "failed":
-        return None
-    return row, expired
+    # Only these shared commands allow explicit restoration or cancellation.
+    if task["kind"] in ("single", "batch", "fill"):
+        return unsubmitted_input(db, task)
+    return None
 
 
 def describe(db, task):

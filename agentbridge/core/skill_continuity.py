@@ -244,13 +244,9 @@ def _task_impact(db, sid, version, profile):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_tasks'").fetchone():
         return None
     from .task_state_rules import ACTIVE_TASK_STATUSES
-    uncertain = ""
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_resumptions'").fetchone():
-        uncertain = """WHEN EXISTS (SELECT 1 FROM conversation_resumptions r
-            WHERE r.task_id=t.task_id AND r.interaction=t.current_interaction_id AND r.state='uncertain')
-            THEN 'outcome_unknown'"""
+    from .task_expiry import admin_stage
     rows = dict(db.execute(f"""
-        SELECT CASE WHEN t.status='outcome_unknown' THEN t.status {uncertain} ELSE t.status END AS stage,
+        SELECT {admin_stage(db)} AS stage,
                count(*) FROM skill_bindings b
           JOIN skill_task_bindings x USING(binding_id, user_subject)
           JOIN agent_tasks t ON t.task_id=x.task_id AND t.user_subject=b.user_subject
@@ -259,6 +255,10 @@ def _task_impact(db, sid, version, profile):
     return {
         "total": sum(rows.values()),
         "active": sum(rows.get(state, 0) for state in ACTIVE_TASK_STATUSES),
+        "waiting": rows.get("waiting_user", 0),
+        "expired": rows.get("expired", 0) + rows.get("input_expired", 0),
+        "unsubmitted": rows.get("input_expired", 0),
+        "succeeded": rows.get("succeeded", 0),
         "unknown": rows.get("outcome_unknown", 0),
     }
 

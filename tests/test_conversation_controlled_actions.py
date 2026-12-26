@@ -52,21 +52,8 @@ def decide(service, case, presentation):
     return decision["receipt"]["authorizationId"]
 
 
-@pytest.mark.parametrize("capability", (*MATRIX_CAPABILITIES, "oa.meeting.reply.prepare", *sorted(BATCH_PREPARES)))
-@pytest.mark.parametrize("scenario", ["success", "revoke", "lost", "legacy_unknown"])
-def test_existing_controlled_action(lab, other, chats, capability, scenario, monkeypatch):
+def claim_original(lab, tid):
     service = lab.service
-    if capability == "oa.meeting.reply.prepare":
-        case = lab.add_meeting_case()
-    elif capability == "oa.workflow.pending.batch.prepare":
-        case = lab.add_material_batch(("business_settlement",))
-    elif capability == "oa.missed_punch.approval.batch.prepare":
-        lab.oa.add_affair("batch-missed", profile="missed_punch")
-        case = lab._prepare(capability, {}, key="batch-missed",
-                            profile="missed_punch", title="合成补签批次")
-    else:
-        case = lab.add_matrix_case(capability)
-    tid = case["task_id"]
     service.host_contract.acquire_coordinator_lease(
         task_id=tid, user_subject=OWNER, host_instance_id="openclaw-gateway", agent_host="openclaw")
     store = service.workspace
@@ -89,6 +76,24 @@ def test_existing_controlled_action(lab, other, chats, capability, scenario, mon
     assert request("taskSources", **original)["source"]["kind"] == "existing"
     displayed(lab)
     assert view(lab)["messages"][-1]["task"]["card"]["action"] == "open"
+
+
+@pytest.mark.parametrize("capability", (*MATRIX_CAPABILITIES, "oa.meeting.reply.prepare", *sorted(BATCH_PREPARES)))
+@pytest.mark.parametrize("scenario", ["success", "revoke", "lost", "legacy_unknown"])
+def test_existing_controlled_action(lab, other, chats, capability, scenario, monkeypatch):
+    service = lab.service
+    if capability == "oa.meeting.reply.prepare":
+        case = lab.add_meeting_case()
+    elif capability == "oa.workflow.pending.batch.prepare":
+        case = lab.add_material_batch(("business_settlement",))
+    elif capability == "oa.missed_punch.approval.batch.prepare":
+        lab.oa.add_affair("batch-missed", profile="missed_punch")
+        case = lab._prepare(capability, {}, key="batch-missed",
+                            profile="missed_punch", title="合成补签批次")
+    else:
+        case = lab.add_matrix_case(capability)
+    tid = case["task_id"]
+    claim_original(lab, tid)
     linked = chats("继续原任务", "two")
     assert linked.task == tid, linked.text
     presentation = other()["interaction"]["presentation"]["presentationId"]
@@ -105,3 +110,31 @@ def test_existing_controlled_action(lab, other, chats, capability, scenario, mon
     assert authorization["state"] == "consumed"
     assert service.operations.get(authorization["commit_operation_id"])["status"] == "succeeded"
     assert view(lab)["messages"][-1]["task"]["card"]["action"] is None
+
+
+@pytest.mark.parametrize("capability", [
+    "smartlight.alarm.remark.update.prepare", "smartlight.alarm.dispose.prepare",
+    "taihua.work_log.create.prepare",
+])
+def test_detached_import_expires_without_business_call(lab, other, chats, capability):
+    from datetime import datetime, timedelta
+    from unittest.mock import patch
+
+    from tests.test_task_expiry import detach, observe, side_effects
+
+    service = lab.service
+    case = lab.add_matrix_case(capability)
+    tid = case["task_id"]
+    claim_original(lab, tid)
+    detach(service, tid)
+    task = service.tasks.get_task(tid, user_subject=OWNER)
+    rec = service.interactions.get(task["current_interaction_id"], user_subject=OWNER)
+    resource = service.field_submissions if rec["interaction_type"] == "business_input" else service.write_authorizations
+    with patch.object(resource, "clock", return_value=datetime.fromisoformat(rec["expires_at"]) + timedelta(seconds=1)):
+        assert resource.get(rec["resource_id"])["state"] == "expired"
+    before = side_effects(service)
+    execution.cycle(service)
+    execution.cycle(service)
+    assert observe(service, tid)[:2] == ("expired", "expired")
+    assert observe(service, tid)[5] == 1
+    assert side_effects(service) == before and effects(lab) == 0

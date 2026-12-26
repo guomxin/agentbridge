@@ -390,3 +390,20 @@ test('unified conversation panel renders TTFT P50/P95 columns and displays -- fo
   assert.match(html, /<td>pi<\/td><td>web<\/td>[\s\S]*<td>420 ms<\/td><td>1.2 秒<\/td>/);
   assert.match(html, /<td>openclaw<\/td><td>web<\/td>[\s\S]*<td>--<\/td><td>--<\/td><td>2.1 秒<\/td>/);
 });
+
+test('legacy task impact separates expired inputs from live and uncertain tasks', async () => {
+  const {taskImpactText, renderSkillUsage} = await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
+  const counts = {total: 33, active: 3, waiting: 2, expired: 14, unsubmitted: 13, succeeded: 10, unknown: 1};
+  const text = taskImpactText(counts);
+  assert.match(text, /等待用户 2 个，执行中 1 个/);
+  assert.match(text, /已过期 14 个，结果待核实 1 个/);
+  assert.match(text, /其他已结束 5 个/);
+  assert.match(text, /13 个任务的核对卡已过期，未提交/);
+  assert.doesNotMatch(taskImpactText({...counts, unsubmitted: 0}), /未提交/);
+  assert.doesNotMatch(taskImpactText({total: 1, active: 0, unknown: 0}), /undefined|NaN|未提交/);
+  assert.equal(taskImpactText(null), '任务统计不可用');
+  const usage = renderSkillUsage({loads: 1, groups: [{skill_id:'oa-pending', profile:'single', version:'1.5.2',
+    host:'pi', channel:'workspace', loads:1, rejected:0, partial_reads:0, empty_reads:0, optional_reads:0,
+    mean_elapsed_ms:null, waiting:2, succeeded:3, failed:4, expired:5, unknown:6, other:7}]});
+  assert.match(usage, /2 \/ 3 \/ 5 \/ 6 \/ 4 \/ 7/);
+});

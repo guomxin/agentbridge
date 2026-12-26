@@ -16,6 +16,7 @@ from agentbridge.core.central_service import CentralCapabilityService, session_r
 from agentbridge.core.mcp_identities import McpIdentityTokenStore
 from agentbridge.core.oa_pending_diagnostics import pending_coverage_report
 from agentbridge.core.user_grants import PERMISSIONS
+from agentbridge.core.task_expiry import admin_stage
 from agentbridge.core.runtime_diagnostics import HOST_CONTROL_DIAGNOSTICS
 from agentbridge.core.workspace_sync_diagnostics import message_latency, unified_conversation_summary
 from agentbridge.core.sessions import SessionPrincipalMismatch
@@ -444,22 +445,32 @@ class AdminControlPlane:
             endpoints.extend(
                 self._endpoint_projection(item) for item in subject_endpoints
             )
-            subject_tasks = self.service.tasks.list_tasks(
-                user_subject=subject,
-                limit=limit,
-            )
-            if task_status:
-                subject_tasks = [
-                    item for item in subject_tasks
-                    if item["status"] == task_status
-                ]
-            tasks.extend(
-                self._task_projection(
-                    item,
-                    origin_endpoint=endpoint_index.get(item["origin_endpoint_id"]),
+            # This is a read-only administrative view. Load only the visible
+            # columns and classify them in the same snapshot as the task row.
+            with self.service.tasks._connect() as db:
+                db.execute("BEGIN")
+                query = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
+                               t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
+                               t.created_at, t.updated_at, t.finished_at, {admin_stage(db)} AS stage
+                        FROM agent_tasks t WHERE t.user_subject=?"""
+                params = [subject]
+                if task_status:
+                    # Filter before limiting the page, even for old unobserved cards.
+                    query = f"""SELECT * FROM ({query})
+                        WHERE (CASE stage WHEN 'input_expired' THEN 'expired' ELSE stage END)=?"""
+                    params.append(task_status)
+                subject_tasks = db.execute(
+                    query + " ORDER BY updated_at DESC, task_id DESC LIMIT ?", (*params, limit),
+                ).fetchall()
+            for item in subject_tasks:
+                stage = item["stage"]
+                effective = "expired" if stage == "input_expired" else stage
+                task = self._task_projection(
+                    dict(item), origin_endpoint=endpoint_index.get(item["origin_endpoint_id"]),
                 )
-                for item in subject_tasks
-            )
+                task["effective_status"] = effective
+                task["input_expired"] = stage == "input_expired"
+                tasks.append(task)
             deliveries.extend(
                 self._delivery_projection(item)
                 for item in self.service.tasks.list_outbox(
@@ -563,6 +574,8 @@ class AdminControlPlane:
                     for status in {"active", "waiting_user", "running"}
                 ),
                 "waiting_tasks": task_statuses.get("waiting_user", 0),
+                "expired_tasks": task_statuses.get("expired", 0),
+                "unsubmitted_tasks": sum(item.get("expired_inputs", 0) for item in scoped_users),
                 "active_plans": sum(
                     1
                     for item in plans

@@ -88,12 +88,14 @@ def directory_usage(db, owner, catalog):
 
 def observed_usage(db, owner, *, limit=1000):
     """Bounded sample, no raw rejected skill labels, prompts or subject identifiers."""
+    from .task_expiry import admin_stage
+
     scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())
     rows = db.execute(f"""WITH recent AS (
           SELECT e.rowid AS event,e.user_subject,e.dedupe_key,e.payload_json
           FROM skill_load_events e {scope} ORDER BY e.rowid DESC LIMIT ?)
         SELECT r.event,r.payload_json,b.skill_id,b.version,b.profile,t.task_id,
-          t.agent_host,t.status,c.client_type,
+          t.agent_host,{admin_stage(db)} AS status,c.client_type,
           round((julianday(t.finished_at)-julianday(t.created_at))*86400000) AS elapsed
         FROM recent r LEFT JOIN skill_bindings b ON b.binding_id=r.dedupe_key AND b.user_subject=r.user_subject
         LEFT JOIN skill_task_bindings s ON s.binding_id=b.binding_id AND s.user_subject=b.user_subject
@@ -112,7 +114,7 @@ def observed_usage(db, owner, *, limit=1000):
                host if host in HOSTS else 'unknown', channel)
         group = groups.setdefault(key, dict(zip(('skill_id', 'version', 'profile', 'host', 'channel'), key),
             loads=0, rejected=0, partial_reads=0, empty_reads=0, optional_reads=0, tasks=0,
-            waiting=0, succeeded=0, failed=0, other=0, elapsed_ms=0, timed_tasks=0, seen=set()))
+            waiting=0, succeeded=0, failed=0, expired=0, unknown=0, other=0, elapsed_ms=0, timed_tasks=0, seen=set()))
         if row['event'] not in group['seen']:
             group['seen'].add(row['event'])
             group['loads'] += 1
@@ -123,7 +125,9 @@ def observed_usage(db, owner, *, limit=1000):
             group['optional_reads'] += len(payload.get('optional_resources_read') or [])
         if row['task_id']:
             group['tasks'] += 1
-            outcome = {'waiting_user': 'waiting', 'succeeded': 'succeeded', 'failed': 'failed'}.get(row['status'], 'other')
+            outcome = {'waiting_user': 'waiting', 'succeeded': 'succeeded', 'failed': 'failed',
+                       'expired': 'expired', 'input_expired': 'expired',
+                       'outcome_unknown': 'unknown'}.get(row['status'], 'other')
             group[outcome] += 1
             if row['elapsed'] is not None and row['elapsed'] >= 0:
                 group['timed_tasks'] += 1

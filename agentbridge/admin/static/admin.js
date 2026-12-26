@@ -1,5 +1,5 @@
 import { createHostDirectoryView } from "./admin_hosts.mjs";
-import { renderSkillReviewList } from "./admin_skill_reviews.mjs";
+import { renderSkillReviewList, taskImpactText } from "./admin_skill_reviews.mjs";
 import { statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from "./admin_presentation.mjs";
 import { createViewScope, createTimerSlot } from "./admin_lifecycle.mjs";
 import { createAdminApi, restoreAdminSession } from "./admin_request.mjs";
@@ -647,7 +647,12 @@ async function renderCoordination() {
   data.artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
   data.plans = Array.isArray(data.plans) ? data.plans : [];
   const summary = data.summary;
-  const taskRows = data.tasks.map(item => filterRow(`${item.task_id} ${item.user_subject} ${item.title} ${item.origin_client_type} ${item.origin_label} ${item.current_operation_id} ${item.current_interaction_id}`, item.status, `<td class="code">${shortId(item.task_id)}</td><td>${escapeHtml(item.user_subject)}</td><td class="truncate" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</td><td>${badge(item.status)}</td><td>${escapeHtml(item.origin_label || item.origin_client_type || "--")}</td><td class="code">${shortId(item.current_operation_id)}</td><td class="code">${shortId(item.current_interaction_id)}</td><td>${fmtTime(item.updated_at)}</td><td>${fmtTime(item.finished_at)}</td>`));
+  const taskRows = data.tasks.map(item => {
+    const status = item.effective_status || item.status;
+    const search = [item.task_id, item.user_subject, item.title, item.origin_client_type, item.origin_label,
+      item.current_operation_id, item.current_interaction_id, item.input_expired ? "核对卡已过期，未提交" : ""];
+    return filterRow(search.join(" "), status, `<td class="code">${shortId(item.task_id)}</td><td>${escapeHtml(item.user_subject)}</td><td class="truncate" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</td><td>${badge(status)}${item.input_expired ? ' <small>核对卡已过期，未提交</small>' : ''}</td><td>${escapeHtml(item.origin_label || item.origin_client_type || "--")}</td><td class="code">${shortId(item.current_operation_id)}</td><td class="code">${shortId(item.current_interaction_id)}</td><td>${fmtTime(item.updated_at)}</td><td>${fmtTime(item.finished_at)}</td>`);
+  });
   const planRows = data.plans.map(item => { const completed = Number(item.step_counts?.succeeded || 0) + Number(item.step_counts?.skipped || 0); const range = item.temporal_range ? `${item.temporal_range.start || "?"} 至 ${item.temporal_range.end || "?"}` : "--"; const result = item.result_kind ? `${item.result_kind} · ${item.included_count || 0}/${item.excluded_count || 0}` : "--"; return filterRow(`${item.plan_id} ${item.task_id} ${item.user_subject} ${item.current_step_key} ${(item.systems || []).join(" ")} ${item.effect_outcome} ${item.coverage_status} ${range} ${item.terminal_reason}`, item.state, `<td class="code">${shortId(item.plan_id)}</td><td>${escapeHtml(item.user_subject)}</td><td>${badge(item.state)}</td><td>${escapeHtml(item.schema_version || `v${item.revision}`)}</td><td>${escapeHtml((item.systems || []).join(" → ") || "--")}</td><td>${completed}/${item.step_count}</td><td class="code">${escapeHtml(item.current_step_key || "--")}</td><td>${escapeHtml(item.effect_outcome || "--")}</td><td>${escapeHtml(item.coverage_status || "--")}</td><td>${escapeHtml(range)}</td><td>${escapeHtml(result)}</td><td>${item.write_sink_count}</td><td>${escapeHtml(item.terminal_reason || "--")}</td><td>${fmtTime(item.updated_at)}</td>`); });
   const endpointRows = data.endpoints.map(item => filterRow(`${item.endpoint_id} ${item.user_subject} ${item.client_type} ${item.label} ${item.capabilities.join(" ")} ${item.delivery_state}`, item.state, `<td class="code">${shortId(item.endpoint_id)}</td><td>${escapeHtml(item.user_subject)}</td><td>${escapeHtml(item.client_type)}</td><td>${badge(item.delivery_mode)}</td><td>${escapeHtml(item.label || "--")}</td><td>${scopeBadges(item.capabilities)}</td><td>${badge(item.state)}</td><td>${badge(item.delivery_state)}${item.deferred_delivery_count ? ` <span class="muted">${item.deferred_delivery_count}</span>` : ""}</td><td>${fmtTime(item.last_seen_at)}</td>`));
   const continuationRows = data.continuations.map(item => filterRow(`${item.endpoint_id} ${item.user_subject} ${item.client_type} ${item.selected_task_id} ${item.reason}`, item.state, `<td class="code">${shortId(item.endpoint_id)}</td><td>${escapeHtml(item.user_subject)}</td><td>${escapeHtml(item.client_type || "--")}</td><td>${badge(item.state)}</td><td>${badge(item.execution_mode)}</td><td class="code">${shortId(item.selected_task_id)}</td><td>${item.candidate_count}</td><td>${escapeHtml(item.reason || "--")}</td><td>${fmtTime(item.expires_at)}</td>`));
@@ -658,6 +663,7 @@ async function renderCoordination() {
     ${metric("涉及用户", summary.users, "Task Hub 用户")}
     ${metric("活动任务", summary.active_tasks, "尚未进入终态")}
     ${metric("等待用户", summary.waiting_tasks, "卡片或确认节点")}
+    ${metric("已过期任务", summary.expired_tasks ?? 0, `其中核对卡未提交 ${summary.unsubmitted_tasks ?? 0} 个`)}
     ${metric("活动计划", summary.active_plans || 0, `等待用户 ${summary.waiting_plans || 0}`)}
     ${metric("活动端点", summary.active_endpoints, "网页与聊天通道")}
     ${metric("投递模式", `${summary.pull_endpoints} / ${summary.direct_endpoints}`, "拉取 / 直推")}
@@ -677,7 +683,7 @@ async function renderCoordination() {
     <button role="tab" data-coordination-tab="artifacts">文件 <span>${data.artifacts.length}</span></button>
     <button role="tab" data-coordination-tab="isolation">隔离 <span>${summary.isolation_violations}</span></button>
   </div>
-  <section data-coordination-panel="tasks">${filteredTable(["Task ID", "用户", "任务", "状态", "发起端", "当前操作", "当前交互", "更新", "结束"], taskRows, "搜索任务、用户、端点或关联 ID", ["active", "waiting_user", "running", "completed", "partially_succeeded", "failed", "outcome_unknown", "canceled", "superseded"])}</section>
+  <section data-coordination-panel="tasks">${filteredTable(["Task ID", "用户", "任务", "状态", "发起端", "当前操作", "当前交互", "更新", "结束"], taskRows, "搜索任务、用户、端点或关联 ID", ["active", "waiting_user", "running", "succeeded", "partially_succeeded", "expired", "failed", "outcome_unknown", "canceled", "superseded"])}</section>
   <section data-coordination-panel="plans">${filteredTable(["Plan ID", "用户", "状态", "协议", "系统", "步骤", "当前步骤", "效果结果", "覆盖", "时间范围", "结果摘要", "写终点", "终止原因", "更新"], planRows, "搜索计划、用户、系统、结果、覆盖或终止原因", ["validated", "running", "waiting_user", "succeeded", "failed", "outcome_unknown", "canceled"])}</section>
   <section data-coordination-panel="endpoints">${filteredTable(["Endpoint ID", "用户", "客户端", "投递方式", "标签", "能力", "状态", "同步状态", "最近活动"], endpointRows, "搜索端点、用户、客户端或能力", ["active", "inactive"])}</section>
   <section data-coordination-panel="continuations">${filteredTable(["Endpoint ID", "用户", "客户端", "状态", "执行模式", "选中任务", "候选", "原因", "到期"], continuationRows, "搜索用户、端点、任务或原因", ["selected", "awaiting_selection", "expired", "canceled"])}</section>
@@ -1013,11 +1019,10 @@ async function openCompatibilityReview() {
   const rows = [...result.pending, ...result.active];
   const blocked = (result.blocked || []).map(item => {
     const why = item.reason === "contract_changed" ? "执行范围或必读资源已变更" : "无法核实版本或执行范围";
-    const tasks = item.tasks;
-    const impact = tasks ? `关联任务 ${tasks.total} 个，进行中 ${tasks.active} 个，结果待核实 ${tasks.unknown} 个` : "任务统计不可用";
+    const impact = taskImpactText(item.tasks);
     const title = `${item.skill} · ${item.profile} · ${item.previous} → ${item.current || "不可用"}`;
     return `<article><strong>${escapeHtml(title)}</strong><p>${escapeHtml(why)}，涉及 ${escapeHtml(String(item.bindings))} 个绑定。
-      ${escapeHtml(impact)}。</p></article>`;
+      ${escapeHtml(impact)}</p></article>`;
   }).join("");
   const review = (item,index) => {
     const purpose = item.purpose === "resume" ? "原任务使用原版续办" : "仅查看旧结果";
