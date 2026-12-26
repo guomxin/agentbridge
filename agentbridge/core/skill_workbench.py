@@ -52,7 +52,6 @@ class SkillWorkbench:
                     error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     UNIQUE(owner_subject,request_key));
                 CREATE INDEX IF NOT EXISTS skill_jobs_pending ON skill_jobs(state,created_at);
-                CREATE INDEX IF NOT EXISTS skill_jobs_owner_created ON skill_jobs(owner_subject,created_at,job_id);
                 CREATE TABLE IF NOT EXISTS skill_auto_scopes (
                     owner_subject TEXT NOT NULL, scope TEXT NOT NULL, enabled INTEGER NOT NULL,
                     PRIMARY KEY(owner_subject,scope));
@@ -131,9 +130,12 @@ class SkillWorkbench:
         boundary = _page_boundary(cursor, limit, scope)
         where, args = 'j.owner_subject=?', [owner]
         if pending:
+            # Materialize this owner's recorded adoptions once, without a
+            # correlated scan of the event log per historical candidate.
             where += """ AND state='succeeded' AND json_type(result_json,'$.candidate')='object'
-                AND NOT EXISTS (SELECT 1 FROM skill_authoring_events e WHERE e.owner_subject=j.owner_subject
-                    AND e.kind='candidate.adopted' AND e.object_id=j.job_id)"""
+                AND j.job_id NOT IN (SELECT object_id FROM skill_authoring_events
+                    WHERE owner_subject=? AND kind='candidate.adopted' AND object_id IS NOT NULL)"""
+            args.append(owner)
         if query:
             where += """ AND instr(lower(job_id || ' ' || kind || ' ' || coalesce(json_extract(payload_json,
                 '$.bundle.manifest.name'),'') || ' ' || coalesce(json_extract(result_json, '$.candidate.name'),'')),?)"""

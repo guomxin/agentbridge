@@ -168,7 +168,6 @@ class SkillAuthoring:
                 CREATE TABLE IF NOT EXISTS skill_authoring_events (
                     event_id TEXT PRIMARY KEY, owner_subject TEXT NOT NULL, kind TEXT NOT NULL,
                     object_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS skill_authoring_object ON skill_authoring_events(owner_subject,kind,object_id);
             """)
         from agentbridge.core.skill_workbench import SkillWorkbench
         self.workbench = SkillWorkbench(self)
