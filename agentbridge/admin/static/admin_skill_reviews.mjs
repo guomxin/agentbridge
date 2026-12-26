@@ -14,8 +14,37 @@ export function skillAssignmentCheckHtml(check) {
     ${rows.length ? table(["用户", "提交时分配", "当前分配"], rows) : ""}</section>`;
 }
 
-export function skillReviewChoicesHtml(check) {
-  const canApprove = check?.blocked === false;
+export function skillSimulationHtml(quality, error) {
+  const alert = error ? `<p role="alert" class="form-error">${escapeHtml(error)}</p>` : "";
+  const report = quality?.routing_simulation;
+  if (!report) {
+    if (alert) return alert;
+    return quality && Object.hasOwn(quality, 'routing_simulation')
+      ? '<p>个人纯文字使用，未运行发布前选择与权限模拟。</p>' : '<p>未记录发布前选择与权限模拟。</p>';
+  }
+  const reasons = {shared:"共享", expanded:"扩大受众", business:"涉及业务"};
+  const labels = {authorized:"已分配且满足依赖时可选", explicit:"统一会话按指定版本和模式选中",
+    disabled:"本轮禁用不触发", unrelated:"无关问题不触发", ambiguous:"同名时停止并澄清", ambiguous_profile:"多模式未指定时要求选择",
+    unassigned:"未分配时拒绝", outdated:"旧版本选择失效", no_grant:"无业务权限或数据源时拒绝",
+    separate:"业务模式不进入统一会话"};
+  const states = {passed:"通过", failed:"未通过", untested:"未测"};
+  const cases = quality.evaluation?.cases?.filter(c => c.kind === 'trigger') || [];
+  const count = expected => cases.filter(c => c.expected_trigger === expected).length || "未测";
+  return `<section><h3>发布前选择与权限模拟</h3>${alert}
+    <p>${report.reasons.map(key => escapeHtml(reasons[key])).join("、")} · 目标版本 ${escapeHtml(report.version)}</p>
+    ${report.profiles.map(row => {
+      const passed = row.cases.filter(c => c.status === 'passed').length;
+      const untested = row.cases.filter(c => c.status === 'untested').length;
+      const failed = row.cases.length - passed - untested;
+      return `<details ${failed || untested ? 'open' : ''}><summary>${escapeHtml(row.profile)} · 通过 ${passed} 项，未通过 ${failed} 项，未测 ${untested} 项</summary>
+        <ul>${row.cases.map(c => `<li>${escapeHtml(labels[c.key] || c.key)} · ${escapeHtml(states[c.status] || '未测')}</li>`).join("")}</ul></details>`;
+    }).join("")}
+    <p>使用合成目录和权限核对选择规则。业务模式只核对独立入口选择和统一会话隔离。未验证真实用户权限、登录会话、模型回答或业务执行，未调用下游。</p>
+    <p>另计的模型适用场景样例数，应该触发 ${count(true)}，不应触发 ${count(false)}。模拟结果不计入模型评测。</p></section>`;
+}
+
+export function skillReviewChoicesHtml(check, simulationError) {
+  const canApprove = check?.blocked === false && !simulationError;
   return `<label>决定<select name="decision"><option value="changes_requested">退回修改</option>
     ${canApprove ? '<option value="approve">通过并发布</option>' : ''}<option value="rejected">拒绝</option></select></label>
     ${canApprove ? '<label class="check"><input type="checkbox" name="reviewed_tests">我已检查方法、依赖、脱敏、发布范围和全部样例结果</label>' : ''}`;

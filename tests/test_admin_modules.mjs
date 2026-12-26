@@ -321,6 +321,26 @@ test('skill reviews distinguish proposed changes from live assignment conflicts 
   assert.match(skillReviewChoicesHtml({blocked:false}),/通过并发布/);
 });
 
+test('release simulations separate untested cases and block approval if the evidence has changed',async()=>{
+  const {skillSimulationHtml, skillReviewChoicesHtml}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
+  const report = {reasons:['shared','business'],version:'1.0.2',profiles:[{profile:'<restricted>',cases:[
+    {key:'explicit',status:'untested'}, {key:'unassigned',status:'failed'}, {key:'outdated',status:'passed'}]}]};
+  const html=skillSimulationHtml({routing_simulation:report,evaluation:{cases:[{kind:'trigger',expected_trigger:true}]}},'模拟未通过<原因>');
+  assert.match(html,/共享、涉及业务 · 目标版本 1.0.2/);
+  assert.match(html,/&lt;restricted&gt; · 通过 1 项，未通过 1 项，未测 1 项/);
+  assert.match(html,/未分配时拒绝 · 未通过/);
+  assert.match(html,/按指定版本和模式选中 · 未测/);
+  assert.match(html,/应该触发 1，不应触发 未测/);
+  assert.match(html,/未调用下游/);
+  assert.match(html,/模拟未通过&lt;原因&gt;/);
+  assert.doesNotMatch(html,/<restricted>|<原因>/);
+  assert.match(skillSimulationHtml({routing_simulation:null}),/个人纯文字使用/);
+  assert.match(skillSimulationHtml({}),/未记录/);
+  const choices=skillReviewChoicesHtml({blocked:false},'模拟结果已变化');
+  assert.doesNotMatch(choices,/approve|reviewed_tests/);
+  assert.match(choices,/退回修改.*拒绝/s);
+});
+
 test('skill reviews keep pending visible and history can load further pages and retry failures',async()=>{
   const {renderSkillReviewList}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
   const nodes=new Map();

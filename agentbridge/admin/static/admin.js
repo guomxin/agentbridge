@@ -1,5 +1,5 @@
 import { createHostDirectoryView } from "./admin_hosts.mjs";
-import { renderSkillReviewList, skillAssignmentCheckHtml, skillReviewChoicesHtml, taskImpactText } from "./admin_skill_reviews.mjs";
+import { renderSkillReviewList, skillAssignmentCheckHtml, skillReviewChoicesHtml, skillSimulationHtml, taskImpactText } from "./admin_skill_reviews.mjs";
 import { taskPageControls, statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from "./admin_presentation.mjs";
 import { createViewScope, createTimerSlot } from "./admin_lifecycle.mjs";
 import { createAdminApi, restoreAdminSession } from "./admin_request.mjs";
@@ -1091,15 +1091,16 @@ async function openSkillReview(id) {
   const read = beginModalRead();
   const r=await read("/api/skill-reviews?id="+encodeURIComponent(id));const m=r.bundle.manifest;
   const canReview=state.account.role==="admin"&&r.state==="submitted";
-  const canApprove=canReview&&r.assignment_check?.blocked===false;
+  const canApprove=canReview&&r.assignment_check?.blocked===false&&!r.simulation_error;
   openModal({title:`${m.name} · 修订 ${r.draft_revision}`,submit:canReview?"提交审批决定":"关闭",body:`
     <p>${escapeHtml(m.description)}</p><p>申请人：${escapeHtml(r.owner_subject)} · 使用范围：${escapeHtml(r.audience.join("、"))}</p><p>发布说明：${escapeHtml(r.reason)}</p>
     <p>适用：${escapeHtml(m.selection.use_when)}<br>不适用：${escapeHtml(m.selection.not_for)}<br>输出：${escapeHtml(m.selection.output)}</p>
     <p>本次发布模式：${escapeHtml(r.profiles.join('、'))}</p>${skillAssignmentCheckHtml(r.assignment_check)}
-    ${conversationModesHtml(r.conversation_modes)}${skillReviewQualityHtml(r.quality,r.profiles,{canReview:canApprove})}
+    ${conversationModesHtml(r.conversation_modes)}${skillSimulationHtml(r.quality,r.simulation_error)}
+    ${skillReviewQualityHtml(r.quality,r.profiles,{canReview:canApprove})}
     <details open><summary>方法与依赖</summary><pre class="skill-review-text">${escapeHtml(JSON.stringify(m.profiles,null,2))}\n${escapeHtml(r.bundle.resources["SKILL.md"])}</pre></details>
     ${Object.entries(r.bundle.resources).filter(([k])=>k!=="SKILL.md").map(([k,v])=>`<details><summary>${escapeHtml(k)}</summary><pre class="skill-review-text">${escapeHtml(v)}</pre></details>`).join("")}
     <h3>样例结果（模型生成，待人工复核）</h3>${r.tests.map(t=>`<details open><summary>${escapeHtml(t.profile)} · ${escapeHtml(t.prompt)}</summary><pre class="skill-review-text">${escapeHtml(t.output)}</pre></details>`).join("")}
-    ${canReview?skillReviewChoicesHtml(r.assignment_check)+reasonField("审批意见"):`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
+    ${canReview?skillReviewChoicesHtml(r.assignment_check,r.simulation_error)+reasonField("审批意见"):`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
     action:async f=>{if(canReview)await api("/api/skill-reviews",{method:"POST",body:JSON.stringify(skillReviewDecision(f,id,r.quality?.candidate_problems || []))});closeModal();await loadView("skillReviews");}});
 }

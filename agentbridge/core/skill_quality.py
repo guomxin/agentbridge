@@ -266,7 +266,7 @@ def publication_evidence(bundle, revision, tested_profiles, report):
     return {'schema': 'agentbridge.skill-publication-evidence.v1', 'revision': revision,
             'content_hash': bundle['content_hash'], 'report_job_id': report.get('job_id') if report else None,
             'basis': 'latest_complete_report_only',
-            'shared': {'passed': not bool(reason), 'blocked': bool(reason), 'reason': reason,
+            'shared': {'passed': bool(shared_indexes) and not reason, 'blocked': bool(reason), 'reason': reason,
                        'case_indexes': shared_indexes}, 'profiles': profiles}
 
 

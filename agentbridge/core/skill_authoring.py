@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from agentbridge.core.business_skills import PROTOCOL, _json, validate_skill_bundle
 from agentbridge.core.skill_actions import dispatch_skill_action
+from agentbridge.core import skill_release_simulation
 from agentbridge.core.skill_quality import (candidate_review_problems, normalize_standard_metadata,
     proposal_from_bundle, publication_evidence, report_score_counts, standard_document, _standard_name)
 from agentbridge.core.user_grants import UserGrantConflict
@@ -91,6 +92,20 @@ def _assignment_check(db, sid, snapshot):
                for user in sorted(submitted.keys() | current.keys()) if submitted.get(user) != current.get(user)]
     return {'blocked': bool(changes), 'changes': changes,
             'reason': '提交后助手分配已变化，不能批准。请核对差异并退回修改，由作者重新申请。' if changes else ''}
+
+
+def _simulation_check(service, bundle, request, snapshot):
+    try:
+        current = skill_release_simulation.simulate(
+            service, bundle, json.loads(request['profiles_json']), request['owner_subject'],
+            json.loads(request['audience_json']), snapshot['assignment_snapshot'], request['expected_publication_revision'])
+    except ValueError as exc:
+        return str(exc)
+    if current != snapshot.get('routing_simulation'):
+        return '助手选择与权限模拟记录缺失或结果已变化，不能批准。请退回修改后重新申请。'
+    if current and current['blocked']:
+        return '助手选择与权限模拟未通过，不能批准。请核对失败项并退回修改。'
+    return None
 
 
 class SkillAuthoring:
@@ -462,6 +477,8 @@ class SkillAuthoring:
             from agentbridge.core.skill_quality import diagnostics, bundle_diff
             prior = self.store.current(draft['skill_id'], db) if current else None
             assignments = _skill_assignments(db, draft['skill_id'])
+            simulation = skill_release_simulation.simulate(self.service, bundle, profiles, owner, audience,
+                                                           assignments, current[0] if current else 0)
             target_profiles = sorted(profiles)
             profile_changes = [{'subject': user, 'before': assignments[user]['profiles'], 'after': target_profiles}
                                for user in audience if user in assignments and assignments[user]['profiles'] != target_profiles]
@@ -469,6 +486,7 @@ class SkillAuthoring:
                        'publication_evidence': {**evidence, 'selected_profiles': profiles},
                        'candidate_problems': candidate_review_problems(report, profiles),
                        'assignment_snapshot': assignments,
+                       'routing_simulation': simulation,
                        'audience_diff': {'added': sorted(set(audience) - assignments.keys()),
                                          'removed': sorted(assignments.keys() - set(audience)),
                                          'profile_changes': profile_changes}}
@@ -530,9 +548,11 @@ class SkillAuthoring:
                 if report and isinstance(report.get('scores'), dict):
                     snapshot['evaluation'] = {**report, 'display_scores': report_score_counts(report)}
             check = _assignment_check(db, bundle['manifest']['id'], snapshot) if r['state'] == 'submitted' else None
+            simulation_error = _simulation_check(self.service, bundle, r, snapshot) if check and not check['blocked'] else None
             modes = preview(self.service, bundle, json.loads(r["profiles_json"]))
             return {**self._review_public(r),'bundle':bundle, 'quality': snapshot,
                     'assignment_check': check,
+                    'simulation_error': simulation_error,
                     'conversation_modes': modes, 'tests':[dict(t) for t in db.execute(
                 "SELECT t.profile,t.prompt,t.output,t.status FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) WHERE e.request_id=?",(request_id,))]}
 
@@ -565,6 +585,8 @@ class SkillAuthoring:
                 check = _assignment_check(db, sid, snapshot)
                 if check['blocked']:
                     raise UserGrantConflict(check['reason'] + ('重新打开申请可查看最新差异。' if check['changes'] else ''))
+                if error := _simulation_check(self.service, bundle, r, snapshot):
+                    raise UserGrantConflict(error)
                 profiles=json.loads(r['profiles_json']); audience=json.loads(r['audience_json'])
                 tested = {t[0] for t in db.execute(
                     "SELECT t.profile FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) "
