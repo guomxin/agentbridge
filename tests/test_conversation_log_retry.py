@@ -55,6 +55,23 @@ def test_reusable_explicit_source_and_absolute_dates(lab, chat, prompt, expected
     assert _retry(lab) == command
 
 
+def test_telegram_empty_date_change_records_read_without_model_and_allows_comment_followup(lab, chat):
+    flow.grant_comments(lab)
+    routes = flow.conv.endpoints(None, skills.OWNER)
+    routes["lab"]["channel"] = "telegram"
+    chat(skills.LOGS, "合成摘要", choose=skills.MODE, admitted_at=DAY)
+    chat("不要查，只改写成三点", "三点", admitted_at=DAY)
+    empty = chat("换成昨天", admitted_at=DAY + timedelta(days=20))
+    assert len(lab.queries) == 2 and "skillSystem" not in empty
+    message = _messages(lab)[-1]
+    assert message["contextUsage"]["newLogRead"] is True
+    assert message["skill"]["read"]["matching"] == 0
+    assert "2026-09-19" in message["logRetry"] and empty["directReply"].endswith(message["logRetry"])
+    result = chat("按评论复核", "不能判断", admitted_at=DAY + timedelta(days=20))
+    assert not result["history"] and len(lab.queries) == 3
+    assert lab.queries[-1]["capability"] == "database.comments.analyze"
+
+
 def test_edited_command_preserves_project_and_can_be_followed_up(lab, chat):
     chat(DAILY, "空结果", admitted_at=DAY)
     command = _retry(lab)

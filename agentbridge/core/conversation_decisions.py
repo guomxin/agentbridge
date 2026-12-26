@@ -438,6 +438,12 @@ def _prepare(db, service, claim, decision):
                     or not proof["source_id"] or any(proof[key] != descriptor[key]
                         for key in ("version", "profile", "content_hash", "source_id"))):
                 raise ValueError("Inconsistent log receipt")
+            # A verified direct response still performed the scoped follow-up
+            # read. It has no model context batch to record this observation.
+            if decision.get("logPrior"):
+                db.execute("""UPDATE conversation_turn_contexts
+                    SET usage=json_set(COALESCE(usage,'{}'),'$.newLogRead',json('true'))
+                    WHERE turn=?""", (tid,))
     elif decision.get("material"):
         material=decision["material"]
         payload["media"]=material
