@@ -47,6 +47,8 @@ def test_mcp_identity_budget_attributes_subject_vs_global_429_and_bounded_catalo
         )
         peak = 0
         active = 0
+        slots_full = asyncio.Event()
+        release_slots = asyncio.Event()
 
         @mcp.tool()
         async def agentbridge_task_plan_catalog(name: str = "x") -> dict:
@@ -54,7 +56,12 @@ def test_mcp_identity_budget_attributes_subject_vs_global_429_and_bounded_catalo
             active += 1
             peak = max(peak, active)
             try:
-                await asyncio.sleep(0.05)
+                if name.startswith("hold-"):
+                    if active == 8:
+                        slots_full.set()
+                    await release_slots.wait()
+                else:
+                    await asyncio.sleep(0.05)
                 return {"name": name}
             finally:
                 active -= 1
@@ -69,10 +76,17 @@ def test_mcp_identity_budget_attributes_subject_vs_global_429_and_bounded_catalo
                               "params": {"name": "agentbridge_task_plan_catalog", "arguments": {"name": name}}},
                     )
 
-                # Unbounded 12-way burst from one user exceeds per_subject=8 -> HTTP 429 scope="subject".
-                burst = await asyncio.gather(*(post(f"burst-{i}") for i in range(12)))
-                rejected = [r for r in burst if r.status_code == 429]
-                assert rejected, "Expected per-subject 429 on 12 unbounded parallel calls"
+                # Hold all eight slots until the four overflow requests have returned.
+                # Concurrent client starts alone don't guarantee overlap after authentication.
+                held = [asyncio.create_task(post(f"hold-{i}")) for i in range(8)]
+                try:
+                    await asyncio.wait_for(slots_full.wait(), timeout=10)
+                    rejected = await asyncio.gather(*(post(f"overflow-{i}") for i in range(4)))
+                finally:
+                    release_slots.set()
+                    admitted = await asyncio.gather(*held)
+                assert all(r.status_code == 200 for r in admitted)
+                assert all(r.status_code == 429 for r in rejected)
                 assert all(r.json().get("scope") == "subject" for r in rejected)
                 assert all("alice" not in r.text for r in rejected)
 
