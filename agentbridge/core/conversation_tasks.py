@@ -10,7 +10,7 @@ from . import conversation_worklog as worklog
 from . import conversation_task_choices as choices
 from . import conversation_task_focus as focus
 from .conversation_controls import enabled
-from . import skill_continuity
+from . import skill_continuity, work_log_guard
 from .business_skills import skill_bundle, validate_binding
 from .endpoint_instances import instance_key
 from .store_transactions import store_transaction
@@ -249,6 +249,13 @@ def describe(db, service, row, cache=None):
         if task["kind"] in ("single", "batch", "fill", "login", "controlled"):
             from . import conversation_cards
             result["card"] = conversation_cards.describe(db, task, status)
+            if task["kind"] == "fill" and (status in ACTIVE_TASK_STATUSES or result.get("canRestore")):
+                # An older active card must not keep offering a write after
+                # a different entry point lost its result. Preserve its own status.
+                if work_log_guard.unknown_day(db, task["subject"], task["log_date"]):
+                    result.update(canRestore=False, canModify=False)
+                    result["card"] = dict(action=None, inactive=True, progress="",
+                                          label="同日有日志结果待核实，请先核对原任务，不要重复提交")
             if status in ACTIVE_TASK_STATUSES and task["current_interaction_id"]:
                 from .conversations import digest
                 result["cardRevision"] = digest(task["task_id"], task["current_interaction_id"])[:16]
@@ -347,18 +354,26 @@ def _existing_log(db, service, row, request, signature):
             "continue", "worklog_duplicate", purpose="task",
         )
 
-    # Different projects or source scopes can legitimately share a date.
-    # An uncertain dispatch fences the entire day, ahead of any exact match.
-    prior = db.execute(
-        _JOIN + """LEFT JOIN conversation_resumptions r ON r.task_id=b.task_id
-            AND r.interaction=t.current_interaction_id AND r.state!='observed'
-        WHERE b.subject=? AND b.kind='fill' AND b.log_date=?
-        AND (t.status='outcome_unknown' OR r.task_id IS NOT NULL OR
-             (b.request_hash=? AND t.status NOT IN ('failed','expired','canceled','superseded')))
-        ORDER BY (t.status='outcome_unknown' OR r.state='uncertain') DESC,
-                 (r.task_id IS NOT NULL) DESC,t.created_at DESC LIMIT 1""",
-        (subject, day, signature),
-    ).fetchone()
+    endpoint = row["endpoint"] if "endpoint" in row.keys() else None
+    conflict = work_log_guard.conflict(db, subject, day, endpoint=endpoint)
+    if conflict:
+        # Only the original conversation may attach a task to this reply.
+        prior = db.execute(
+            _JOIN + """WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?
+            AND b.log_date=? AND b.kind='fill'""",
+            (conflict.task_id, *same_scope[:-1]),
+        ).fetchone()
+        if not prior:
+            if conflict.unknown:
+                return direct(conflict.message, "lookup", "task_outcome_unknown", purpose="task")
+            return direct(conflict.message, "decline", "worklog_duplicate", purpose="task")
+    else:
+        prior = db.execute(
+            _JOIN + """WHERE b.subject=? AND b.kind='fill' AND b.log_date=? AND b.request_hash=?
+            AND t.status NOT IN ('failed','expired','canceled','superseded')
+            ORDER BY t.created_at DESC LIMIT 1""",
+            (subject, day, signature),
+        ).fetchone()
     if not prior:
         # A swept, untouched card can still be restored on the original task.
         prior = db.execute(
@@ -374,7 +389,7 @@ def _existing_log(db, service, row, request, signature):
         _check(db, service, prior)
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], prior["task_id"]))
         task = describe(db, service, row)
-    if prior["status"] == "outcome_unknown" or task and task["status"] == "outcome_unknown":
+    if (conflict and conflict.unknown) or (task and task["status"] == "outcome_unknown"):
         return direct("当天的日志提交结果尚未核实，未重复发起。请核对原任务，不要重复提交。",
                       "lookup", "task_outcome_unknown", purpose="task")
     message = "已有填报任务或结果待核实，未重复发起。请在工作台核对原任务。"

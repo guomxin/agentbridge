@@ -45,7 +45,7 @@ def public_answer(text, task):
 
 def progress(db, tid, task=None):
     batch = db.execute(
-        """SELECT current_ordinal,total_count,succeeded_count,failed_count
+        """SELECT current_ordinal,total_count,succeeded_count,state,batch_id
         FROM task_batches WHERE parent_task_id=?""",
         (tid,),
     ).fetchone()
@@ -73,15 +73,19 @@ def progress(db, tid, task=None):
             pass
     if not batch:
         return source
-    current, total, done, failed = batch
+    from .task_projections import stopped_batch_text
+
+    current, total, done, state, batch_id = batch
+    counts = stopped_batch_text(state, total, db.execute(
+        "SELECT ordinal,state FROM task_batch_items WHERE batch_id=?", (batch_id,)
+    )) if state not in ("running", "waiting_user", "paused", "succeeded") else ""
     return " · ".join(
         filter(
             None,
             (
                 f"第 {current}/{total} 项",
                 source,
-                f"已核验成功 {done} 项",
-                f"未完成 {failed} 项" if failed else "",
+                counts or f"已核验成功 {done} 项",
             ),
         )
     )

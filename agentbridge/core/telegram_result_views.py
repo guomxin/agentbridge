@@ -385,7 +385,7 @@ class ResultViewService:
             result["batch"] = trusted_batch_projection(batch)
             result["oaBatchRemaining"] = remaining_presentation(service, subject, task_id)
             if batch["state"] in _TERMINAL:
-                result.update(terminal=True, state=batch["state"], message=_status_message(batch["state"]))
+                result.update(terminal=True, state=batch["state"], message=_batch_message(result["batch"]))
         if not result["terminal"] and interaction_id and referenced:
             record = service.interactions.get(interaction_id, user_subject=subject)
             result["canOpen"] = record["interaction_type"] in {"business_input", "execution_authorization"}
@@ -457,6 +457,7 @@ class ResultViewService:
         if batch:
             from agentbridge.core.oa_batch_remaining import remaining_presentation
             result["batch"] = trusted_batch_projection(batch)
+            result["message"] = _batch_message(result["batch"])
             result["oaBatchRemaining"] = remaining_presentation(self.service, context["subject"], task["task_id"])
         return result
 
@@ -661,6 +662,11 @@ class ResultViewService:
             envelope["presentation"].update(url=presentation["card_url"], endpointId=context["endpointId"],
                 presentationId=presentation["presentation_id"], individualized=True)
             return continuous_flow_presentation(envelope, task_id=task_id, enabled=True)
+
+
+def _batch_message(batch):
+    outcome = batch.get("outcomeText")
+    return (outcome + "。" if outcome else "") + _status_message(batch["state"])
 
 
 def _status_message(state):

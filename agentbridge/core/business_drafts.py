@@ -31,7 +31,7 @@ from agentbridge.core.field_values import _normalize_submission
 from agentbridge.core.interactions import _interaction_from_row, build_interaction_envelope
 from agentbridge.core.sessions import _session_from_row
 from agentbridge.core.store_transactions import store_transaction
-from agentbridge.core.write_authorizations import _authorization_from_row
+from agentbridge.core.write_authorizations import WriteAuthorizationAccessDenied, _authorization_from_row
 from agentbridge.core.write_catalog import _TRUSTED_WRITE_DEFINITIONS
 
 
@@ -720,11 +720,14 @@ class BusinessDraftService:
         operation, _ = self.service.operations.create(user_subject=source["user_subject"], capability_name=source["capability_name"],
             capability_version=source["capability_version"], input_summary={"input_submission_id": source_submission_id},
             input_identity=interaction["resume_spec"]["arguments"], idempotency_key="draft-decision:" + draft["draft_id"], connection=connection)
-        authorization = self.service.write_authorizations.create(user_subject=source["user_subject"], system_id=source["system_id"],
-            session_id=source["session_id"], capability_name=profile.commit, capability_version=binding["commitVersion"],
-            prepare_operation_id=operation["operation_id"], supersession_key=source["supersession_key"],
-            plan=json.loads(preview["plan_json"]), summary=json.loads(preview["summary_json"]),
-            card_base_url=self.service.trusted_card_base_url, ttl_seconds=ttl, connection=connection)
+        try:
+            authorization = self.service.write_authorizations.create(user_subject=source["user_subject"], system_id=source["system_id"],
+                session_id=source["session_id"], capability_name=profile.commit, capability_version=binding["commitVersion"],
+                prepare_operation_id=operation["operation_id"], supersession_key=source["supersession_key"],
+                plan=json.loads(preview["plan_json"]), summary=json.loads(preview["summary_json"]),
+                card_base_url=self.service.trusted_card_base_url, ttl_seconds=ttl, connection=connection)
+        except WriteAuthorizationAccessDenied as exc:
+            raise BusinessDraftError("DRAFT_CONTEXT_CHANGED", "同日日志结果尚未核实，请先核对原任务。", status=409) from exc
         connection.execute("UPDATE write_authorizations SET state='approved',decided_at=?,updated_at=?,decided_endpoint_id=? WHERE authorization_id=?",
                            (now.isoformat(), now.isoformat(), endpoint, authorization["authorization_id"]))
         authorization = _authorization_from_row(self.service.write_authorizations._select(connection, authorization["authorization_id"]), include_plan=False)

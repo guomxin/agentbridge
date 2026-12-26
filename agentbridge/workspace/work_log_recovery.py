@@ -78,6 +78,10 @@ def candidates(db, subject, endpoint_id, created_at, target):
 
 
 def _current_form(service, db, subject, row):
+    from agentbridge.core.work_log_guard import unknown_day
+
+    if unknown_day(db, subject, json.loads(row["arguments_json"]).get("log_date")):
+        return "unknown"
     interaction_id = row["interaction_id"]
     if (row["status"] != "waiting_user" or row["state"] != "waiting_user" or row["commit_operation_id"]
             or not interaction_id or row["current_interaction_id"] != interaction_id

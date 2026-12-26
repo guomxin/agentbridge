@@ -503,6 +503,17 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
     return schema
 
 
+def check_refresh(db, task):
+    from .work_log_guard import conflict
+
+    prior = conflict(db, task["subject"], task["log_date"], endpoint=task["endpoint"], exclude=task["task_id"])
+    if prior:
+        raise WorkLogRequestError(
+            prior.message, outcome="lookup" if prior.unknown else "decline",
+            reason="task_outcome_unknown" if prior.unknown else "worklog_duplicate",
+        )
+
+
 def apply_refresh(db, task, submission, form_schema, *, hours=None):
     """Move only the duplicate-request guard. The original plan and evidence stay immutable."""
     import json
@@ -525,12 +536,11 @@ def apply_refresh(db, task, submission, form_schema, *, hours=None):
     signature = task["request_hash"]
     if hours is not None:
         signature = digest(day, [s[0] for s in rows[:-3]], float(hours), arguments.get("project"))
+    check_refresh(db, task)
     conflict = db.execute(
         """SELECT 1 FROM conversation_business_tasks b JOIN agent_tasks t ON t.task_id=b.task_id
         WHERE b.subject=? AND b.kind='fill' AND b.log_date=? AND b.task_id<>?
-        AND ((b.request_hash=? AND t.status NOT IN ('failed','expired','canceled','superseded'))
-            OR t.status='outcome_unknown' OR EXISTS (SELECT 1 FROM conversation_resumptions r
-                WHERE r.task_id=b.task_id AND r.state<>'observed')) LIMIT 1""",
+        AND b.request_hash=? AND t.status NOT IN ('failed','expired','canceled','superseded') LIMIT 1""",
         (subject, day, tid, signature),
     ).fetchone()
     if conflict:

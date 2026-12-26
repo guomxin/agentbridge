@@ -68,3 +68,15 @@ test('remaining query view detach and reset release old detail subscriptions',()
  f.ui.detach(detail);assert.equal(model.views.size,1);assert.equal(detail._batchRemaining,undefined);
  f.ui.reset();assert.equal(model.views.size,0);
 });
+
+test('a terminal trusted checklist displays exact stop counts and does not merge skipped with queued',()=>{
+ const document=dom(),root=document.createElement('section');
+ const batch={totalCount:4,items:["succeeded","expired","queued","queued"].map((state,index)=>({ordinal:index+1,state})),
+  outcomeText:"已核验成功 1 项，已过期 1 项，失败 0 项，结果未知 0 项，未开始 2 项"};
+ renderBatchChecklist(document,root,batch);
+ assert.match(root.children[0].children[0].textContent,/成功 1 项.*已过期 1 项.*失败 0 项.*未开始 2 项/);
+ batch.items[3].state="skipped";delete batch.outcomeText;
+ renderBatchChecklist(document,root,batch);
+ assert.match(root.textContent,/尚未处理.*已跳过/);
+ assert.doesNotMatch(root.children[0].children[0].textContent,/已过期 1 项/);
+});

@@ -769,3 +769,26 @@ test("OA login cards keep one usable login action in chat and detail, and retire
     assert.equal(descendants(view).filter(node => node.tag === "button" && !node.hidden && node.textContent === "重新登录 OA").length, 1);
   }
 });
+
+test("batch summary and detail display the same stopped-item breakdown only for the bound batch", () => {
+  for (const [state, label] of [["expired","已过期"], ["canceled","已取消"]]) {
+    const f = fixture(), r = result(1, "partially_succeeded", []);
+    const counts = `已核验成功 1 项，${label} 1 项，失败 0 项，结果未知 0 项，未开始 2 项`;
+    const summary = {batchId:"original", state:"partially_succeeded", currentOrdinal:2, totalCount:4,
+      succeededCount:1, failedCount:1, currentItem:{ordinal:2,state}};
+    r.task.summary = {batch: summary};
+    r.batch = {...summary, outcomeText:counts, items:["succeeded",state,"queued","queued"]
+      .map((state,index)=>({state,ordinal:index+1,itemId:String(index)}))};
+    f.upsertTaskCard(r);
+    f.renderTaskDetail(r);
+    for (const view of [f.chat, f.detail]) {
+      assert.ok(view.textContent.includes(counts));
+      assert.doesNotMatch(view.textContent, /失败 1 [项条]|全部完成/);
+      assert.equal(links(view).length, 0);
+    }
+    r.batch.batchId = "different";
+    r.batch.outcomeText = "不应采用的其他批次汇总";
+    f.renderTaskDetail(r);
+    assert.doesNotMatch(f.detail.textContent,/其他批次汇总/);
+  }
+});

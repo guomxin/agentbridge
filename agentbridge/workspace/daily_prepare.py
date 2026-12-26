@@ -2,7 +2,7 @@
 from datetime import timedelta
 from hashlib import sha256
 
-from agentbridge.core import actionable_results as actions
+from agentbridge.core import actionable_results as actions, work_log_guard
 from agentbridge.core.endpoint_instances import instance_key, endpoint_instances
 from agentbridge.core.store_transactions import store_transaction
 from .daily_comparison import _hash
@@ -44,12 +44,7 @@ def _authority(service, host):
 
 
 def _in_progress(db, subject, day):
-    return db.execute("""SELECT 1 FROM agent_tasks t LEFT JOIN task_plan_steps s ON
-        s.plan_id IN (SELECT plan_id FROM task_plans WHERE parent_task_id=t.task_id)
-        AND s.capability_name='taihua.work_log.create.prepare'
-        WHERE t.user_subject=? AND t.status IN ('active','running','waiting_user','outcome_unknown')
-        AND (json_extract(s.arguments_json,'$.log_date')=?
-          OR json_extract(t.summary_json,'$.dailyWorkDate')=?) LIMIT 1""", (subject, day, day)).fetchone()
+    return work_log_guard.conflict(db, subject, day)
 
 
 def available(service, host, report):
@@ -60,8 +55,8 @@ def available(service, host, report):
     try:
         _authority(service, host)
         with service.tasks._connect() as db:
-            if _in_progress(db, host["user_subject"], report["date"]):
-                return False, "当天已有未结束的日志任务，请先核对原任务。"
+            if conflict := _in_progress(db, host["user_subject"], report["date"]):
+                return False, conflict.message
     except (KeyError, PermissionError, RuntimeError, ValueError):
         return False, "当前宿主或权限暂不支持填写，仅供预览。"
     return True, ""
@@ -96,14 +91,17 @@ def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, 
         prior = db.execute("SELECT task_id FROM agent_tasks WHERE user_subject=? AND agent_host=? AND host_task_key=?",
                            (subject, host["host_type"], key)).fetchone()
     if not prior:
-        if not available(service, host, report)[0] or _facts(refresh()) != _facts(report):
+        allowed, hint = available(service, host, report)
+        if not allowed:
+            raise WorkspaceConflictError(hint)
+        if _facts(refresh()) != _facts(report):
             raise WorkspaceConflictError("当日工作或原任务已变化，请重新汇总。")
         verify()
         if expires <= actions._now().isoformat() or _authority(service, host)[0]["token_id"] != identity["token_id"]:
             raise WorkspaceConflictError("请重新汇总当日工作。")
         with store_transaction(service.tasks, None) as db:
-            if _in_progress(db, subject, day):
-                raise WorkspaceConflictError("当天已有日志任务，请核对原任务。")
+            if conflict := _in_progress(db, subject, day):
+                raise WorkspaceConflictError(conflict.message)
             task, reused = service.tasks.ensure_task(user_subject=subject, agent_host=host["host_type"],
                 host_task_key=key, origin_endpoint_id=host["endpoint_id"], active_conversation_ref=host["session_key"],
                 title=day + " · 核对工作日志", summary={"dailyWorkDate": day}, connection=db)

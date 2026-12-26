@@ -7,7 +7,7 @@ export function renderBatchChecklist(document,target,batch) {
   if (!items.length) return;
   const labels = {queued:'尚未处理',preparing:'正在准备材料',waiting_user:'等待填写并确认',running:'正在提交与核验',
     succeeded:'已核验完成',failed:'本项未完成',outcome_unknown:'结果待核对',unknown:'结果待核对',
-    skipped:'尚未处理',canceled:'已取消',expired:'已过期',superseded:'已被替换'};
+    skipped:'已跳过',canceled:'已取消',expired:'已过期',superseded:'已被替换'};
   let view = target._batchChecklist;
   if (!view) {
     const root=document.createElement('details'),summary=document.createElement('summary'),list=document.createElement('ol'),note=document.createElement('p');
@@ -16,7 +16,7 @@ export function renderBatchChecklist(document,target,batch) {
     root.append(summary,note,list);target.append(root);view={root,summary,list,rows:new Map()};target._batchChecklist=view;
   }
   const count=Number.isSafeInteger(batch.totalCount) ? batch.totalCount : items.length;
-  view.summary.textContent=`本批次清单（${count} 项）`;
+  view.summary.textContent=`本批次清单（${count} 项）` + (batch.outcomeText ? " · " + batch.outcomeText : "");
   const children=[];
   for(const item of items) {
     let row=view.rows.get(item.ordinal);

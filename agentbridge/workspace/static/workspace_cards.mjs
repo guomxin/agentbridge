@@ -514,7 +514,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     if (oaQuery) text(view.title, scopedQueryCopy ? '原批次剩余事项查询' : "OA 待办查询");
     const execution = businessExecutionPresentation(result);
     const statusCopy = oaQuery && cardStatus === "succeeded" ?
-      queryResultCopy(result) || "查询已完成，请查看本次查询结果。" : taskCardStatusMessage(cardStatus, task.summary);
+      queryResultCopy(result) || "查询已完成，请查看本次查询结果。" : taskCardStatusMessage(cardStatus, task.summary, result.batch);
     text(view.description, result.preparationHealth?.message || recovered?.message || failure?.message || queryWait?.message || scopedQueryCopy || (execution?.message ?
       task.summary?.batch ? `${statusCopy} ${execution.message}` : execution.message : statusCopy));
     if (historyQuery) {
@@ -714,7 +714,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const sharedQuery = linkedTask(state.conversation, task.task_id)?.kind === "query";
     view.queryAction.hidden = sharedQuery || !view.readOnlyQuery || Boolean(recovered?.completed);
     view.queryAction.disabled = Boolean(view.queryPending) || !view.readOnlyQuery || typeof refreshQuery !== "function";
-    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || expired?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary));
+    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || expired?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary, result.batch));
     if (sharedQuery && task.status === "succeeded" && !historicalQuery(result) &&
         result.actionableResults?.some(group => group.coverage === "complete" && group.targets.length)) {
       text(view.outcomeNotice, queryResultCopy(result) + "请回到共享会话，按原清单中的编号选择待办。");
@@ -732,7 +732,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       ["办理阶段", recovered?.label || execution?.phase], ["提交观察", recovered?.completed || recovered?.recoveryTaskId ? null : execution?.submission],
       ["最近核验", recovered?.observedAt ? formatTime(recovered.observedAt) : execution?.observedAt ? formatTime(execution.observedAt) : null],
       ["状态记录更新", execution?.updatedAt ? formatTime(execution.updatedAt) : null],
-      ["批量结果", task.summary?.batch ? taskCardStatusMessage(task.status, task.summary) : null]]);
+      ["批量结果", task.summary?.batch ? taskCardStatusMessage(task.status, task.summary, result.batch) : null]]);
     const planSignature = JSON.stringify(result.plan || null);
     if (planSignature !== view.planSignature) {
       view.planSignature = planSignature;

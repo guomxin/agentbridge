@@ -297,7 +297,7 @@ export function taskCardStatusForInteraction(state, fallback) {
   );
 }
 
-export function taskCardStatusMessage(status, summary = null) {
+export function taskCardStatusMessage(status, summary = null, detail = null) {
   if (status === "expired" && summary?.preparation?.kind === "oa_pending_prepare" && !summary?.batch) {
     return "原卡片已过期。请查看任务详情并核对 OA 状态，避免重复提交。";
   }
@@ -313,23 +313,31 @@ export function taskCardStatusMessage(status, summary = null) {
   const batch = summary?.batch;
   if (batch && Number.isInteger(batch.totalCount) && batch.totalCount > 0) {
     const done = Number(batch.succeededCount) || 0;
-    // The durable batch stops at its first unsuccessful item. failedCount also
-    // includes that item when its outcome is unknown; do not call it a failure.
+    // The durable counter includes a stopped card even after earlier
+    // successes. The current item's recorded state explains that stop.
     const unsuccessful = Number(batch.failedCount) || 0;
+    const current = batch.currentItem;
+    const known = current && current.ordinal === batch.currentOrdinal;
     const unknown = batch.state === "outcome_unknown" ? 1 : 0;
-    const failed = Math.max(0, unsuccessful - unknown);
+    const reason = known && !unknown && unsuccessful > 0 &&
+      ["expired", "canceled", "superseded"].includes(current.state) ? batchItemStatusLabel(current.state) : "";
+    const failed = Math.max(0, unsuccessful - unknown - (reason ? 1 : 0));
     const skipped = Number(batch.skippedCount) || 0;
-    const remaining = Math.max(0, batch.totalCount - done - failed - unknown - skipped);
+    const remaining = Math.max(0, batch.totalCount - done - Math.max(unsuccessful, unknown) - skipped);
     if (batch.state === "succeeded") return `批量事项全部完成，共 ${batch.totalCount} 条。`;
     if (["running", "waiting_user"].includes(batch.state)) {
       return `已确认成功 ${done}/${batch.totalCount} 条，待处理 ${remaining} 条。正在处理第 ${batch.currentOrdinal} 条。`;
     }
-    const progress = `共 ${batch.totalCount} 条：已确认成功 ${done} 条，失败 ${failed} 条，结果未知 ${unknown} 条，未处理 ${remaining} 条${skipped ? `，已跳过 ${skipped} 条` : ""}。`;
-    const current = batch.currentItem;
+    const sameBatch = batch.batchId && detail?.batchId === batch.batchId && detail.state === batch.state &&
+      detail.totalCount === batch.totalCount && detail.currentOrdinal === batch.currentOrdinal;
+    const progress = sameBatch && detail.outcomeText
+      ? `共 ${batch.totalCount} 项，${detail.outcomeText}。`
+      : `共 ${batch.totalCount} 条，已确认成功 ${done} 条${reason ? "，" + reason + " 1 条" : ""}，失败 ${failed} 条，结果未知 ${unknown} 条，未处理 ${remaining} 条${skipped ? `，已跳过 ${skipped} 条` : ""}。`;
     const title = current?.display?.title;
-    const target = title ? `第 ${current.ordinal || batch.currentOrdinal} 条「${title}」` : "当前事项";
-    if (batch.systemId === "oa" && batch.state === "expired" && current?.state === "expired") {
-      return `共 ${batch.totalCount} 条，已确认成功 ${done} 条。${target}的卡片已过期，批次已停止。`;
+    const ordinal = current?.ordinal || batch.currentOrdinal;
+    const target = ordinal ? `第 ${ordinal} 条${title ? "「" + title + "」" : ""}` : "当前事项";
+    if (reason) {
+      return `${progress}${target}的卡片${reason}，批次已停止。`;
     }
     if (unknown) {
       return `${progress}批次已停止，${target}结果待核对；请先到业务系统核对，核对前不要重复提交。`;

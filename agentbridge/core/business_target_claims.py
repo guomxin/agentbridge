@@ -420,6 +420,12 @@ def _managed(db, subject, owner, row, *, consuming):
 def guard(db, row, *, commit=None):
     """Bind the first approved decision. Check again atomically at consumption."""
     subject, aid = row["user_subject"], row["authorization_id"]
+    if row["capability_name"] == "taihua.work_log.create":
+        from .work_log_guard import unknown_day
+
+        day = (json.loads(row["plan_json"]).get("exact_input") or {}).get("log_date")
+        if prior := unknown_day(db, subject, day):
+            raise PermissionError(prior.message)
     if not heads.enabled(db, subject):
         return
     plan = json.loads(row["plan_json"])

@@ -209,6 +209,12 @@ class FieldSubmissionStore:
         card_url = f"{base_url}/input/{submission_id}"
 
         with store_transaction(self, connection) as connection:
+            if capability_name == "taihua.work_log.create.prepare":
+                from .work_log_guard import unknown_day
+
+                day = next((f.get("value") or f.get("default") for f in fields if f.get("name") == "log_date"), None)
+                if prior := unknown_day(connection, user_subject, day):
+                    raise FieldSubmissionStateError(prior.message)
             connection.execute(
                 """
                 UPDATE field_submissions
