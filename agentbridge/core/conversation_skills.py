@@ -107,9 +107,9 @@ def preview(service, bundle, profiles=None):
     return items
 
 
-def _catalog(service, subject):
+def _catalog(service, subject, *, entries=None):
     methods = {}
-    catalog = skill_catalog(service, subject, source_names=True, methods=methods)
+    catalog = skill_catalog(service, subject, source_names=entries is None, methods=methods, _entries=entries)
     items = []
     for item in catalog["items"]:
         if not item["assigned"] or item["status"] == "disabled":

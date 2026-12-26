@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import re
 import threading
@@ -51,6 +52,7 @@ class SkillWorkbench:
                     error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     UNIQUE(owner_subject,request_key));
                 CREATE INDEX IF NOT EXISTS skill_jobs_pending ON skill_jobs(state,created_at);
+                CREATE INDEX IF NOT EXISTS skill_jobs_owner_created ON skill_jobs(owner_subject,created_at,job_id);
                 CREATE TABLE IF NOT EXISTS skill_auto_scopes (
                     owner_subject TEXT NOT NULL, scope TEXT NOT NULL, enabled INTEGER NOT NULL,
                     PRIMARY KEY(owner_subject,scope));
@@ -118,6 +120,34 @@ class SkillWorkbench:
 
     def jobs(self, owner, job_id=None):
         result = self._job_queue().jobs(owner, job_id)
+        return self._decorate_jobs(owner, result, job_id)
+
+    def jobs_page(self, owner, *, query='', pending=False, cursor=None, limit=50):
+        from .skill_authoring import _next_page, _page_boundary
+        if not isinstance(query, str) or len(query) > 128 or type(pending) is not bool:
+            raise ValueError('任务筛选参数无效')
+        query = query.strip().lower()
+        scope = ['jobs', owner, pending, sha256(query.encode()).hexdigest()]
+        boundary = _page_boundary(cursor, limit, scope)
+        where, args = 'j.owner_subject=?', [owner]
+        if pending:
+            where += """ AND state='succeeded' AND json_type(result_json,'$.candidate')='object'
+                AND NOT EXISTS (SELECT 1 FROM skill_authoring_events e WHERE e.owner_subject=j.owner_subject
+                    AND e.kind='candidate.adopted' AND e.object_id=j.job_id)"""
+        if query:
+            where += """ AND instr(lower(job_id || ' ' || kind || ' ' || coalesce(json_extract(payload_json,
+                '$.bundle.manifest.name'),'') || ' ' || coalesce(json_extract(result_json, '$.candidate.name'),'')),?)"""
+            args.append(query)
+        if boundary:
+            where += ' AND (created_at,job_id)<(?,?)'
+            args.extend(boundary)
+        with closing(self.store.connect()) as db:
+            rows = db.execute('SELECT j.* FROM skill_jobs j WHERE ' + where +
+                              ' ORDER BY created_at DESC,job_id DESC LIMIT ?', [*args, limit+1]).fetchall()
+        rows, page = _next_page(rows, limit, scope, 'created_at', 'job_id')
+        return self._decorate_jobs(owner, {'items': [self._public(r) for r in rows], **page})
+
+    def _decorate_jobs(self, owner, result, job_id=None):
         with closing(self.store.connect()) as db:
             for job in [result] if job_id else result['items']:
                 if job['kind'] == 'evaluation' and job['state'] == 'succeeded':
@@ -469,8 +499,8 @@ class SkillWorkbench:
         job = self.jobs(owner, job_id)
         candidate = (job.get('result') or {}).get('candidate')
         if job['state'] != 'succeeded' or not candidate: raise ValueError('此任务没有可采用的方法候选')
-        return self.authoring.save(owner, proposal=candidate, request_key=request_key,
-            draft_id=draft_id, expected_revision=expected_revision,
+        return self.authoring._save(owner, proposal=candidate, request_key=request_key,
+            draft_id=draft_id, expected_revision=expected_revision, _adopt_job_id=job_id,
             provenance={'kind':'revision' if draft_id else 'interaction', 'summary':'用户采用后台方法候选', 'complete':False})
 
     @staticmethod

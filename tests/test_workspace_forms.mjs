@@ -664,6 +664,9 @@ function skillFixture({initial = editableDraft(), state = {activeView: "skills"}
       if (result === undefined) {
         if (action === "inspect") result = {...quality("方法检查"), evaluation: report};
         else if (action === "recipients") result = {items: [{subject: "alice", name: "仅自己"}]};
+        else if (action === "release_preview") result = {before:{}, profiles:data.profiles, audience:data.audience, added:data.audience, removed:[], version:"1.0.0", preview_id:"preview",
+          impact:{recipients:data.audience.length, commands:{preview:"指定 ID"}, separate:[], name_conflicts:0,weekly_selected:0,weekly_conflicts:0,weekly_lost:0}};
+        else if (action === "revision_preview") result = {bundle:initial.bundle};
         else if (action === "jobs") result = {items: jobs};
         else if (action === "get") result = structuredClone(drafts.get(data.draft_id));
         else if (action === "save") result = {draft_id: data.draft_id, revision: 7, content_hash: "hash-7"};
@@ -1198,6 +1201,7 @@ test('same-revision review, pin and submission follow the report actually displa
   await f.forms.refreshSkillJobs();
   assert.match(f.$('#skill-evaluation-report').innerHTML,/A/);
   const submit=f.$('#draft-submit');await submit.onsubmit(submitEvent(submit));
+  await submit.onsubmit(submitEvent(submit));
   assert.equal(f.calls.filter(call=>call.action==='submit').at(-1).data.expected_report_job_id,'A');
   assert.match(f.$('#draft-detail-error').textContent,/报告已更新/);
   const review=attachReviewForm(f);
@@ -1207,6 +1211,7 @@ test('same-revision review, pin and submission follow the report actually displa
   review.querySelector('[name=review_status]').value='acceptable';await review.onsubmit(submitEvent(review));
   await f.$('#skill-pin-regression').onclick();
   assert.deepEqual(requests,[['/api/skill-report-reviews','B'],['/api/skill-regressions','B']]);
+  await submit.onsubmit(submitEvent(submit));
   await submit.onsubmit(submitEvent(submit));
   assert.equal(f.calls.filter(call=>call.action==='submit').at(-1).data.expected_report_job_id,'B');
   f.view.dispose();
@@ -1300,6 +1305,8 @@ test("mixed-mode evaluation presents and submits only the server-approved mode",
   assert.equal(f.calls.some(c => c.action === "submit"), false);
   f.$("#draft-submit").formValues.profiles = ["preview"];
   await f.$("#draft-submit").onsubmit(submitEvent(f.$("#draft-submit")));
+  assert.equal(f.calls.some(c => c.action === "submit"), false);
+  await f.$("#draft-submit").onsubmit(submitEvent(f.$("#draft-submit")));
   assert.deepEqual(f.calls.find(c => c.action === "submit").data.profiles, ["preview"]);
   f.view.dispose();
 });
@@ -1313,6 +1320,8 @@ test("publication sends the selected eligible subset and rejects untested modes 
   await f.$("#draft-submit").onsubmit(submitEvent(f.$("#draft-submit")));
   assert.equal(f.calls.some(c => c.action === "submit"), false);
   f.$("#draft-submit").formValues.profiles = ["preview"];
+  await f.$("#draft-submit").onsubmit(submitEvent(f.$("#draft-submit")));
+  assert.equal(f.calls.some(c => c.action === "submit"), false);
   await f.$("#draft-submit").onsubmit(submitEvent(f.$("#draft-submit")));
   const submitted = f.calls.find(c => c.action === "submit").data;
   assert.equal(submitted.expected_report_job_id,null);
@@ -2228,6 +2237,9 @@ test('initial recipients also block restore until ready and a successful restore
   assert.equal(f.calls.filter(c=>c.action==='restore').length,0);
   recipients.resolve({items:[]});await opening;
   await f.$('#draft-restore').onclick();
+  assert.equal(f.calls.filter(c=>c.action==='restore').length,0);
+  assert.match(f.$('#draft-restore-preview').innerHTML,/恢复修订 1/);
+  await f.$('#draft-restore').onclick();
   assert.equal(f.calls.filter(c=>c.action==='restore').length,1);
   assert.equal(f.calls.filter(c=>c.path==='/api/skill-drafts?id=draft').length,2);
   assert.doesNotMatch(f.$('#draft-detail-error').textContent,/内容又有变化/);
@@ -2550,6 +2562,7 @@ test("selective adoption only appends checked content to the reviewed revision",
   await f.$("#candidate-append").onclick();
   const {data} = f.calls.find(c => c.action === "save");
   assert.equal(data.expected_revision,3);
+  assert.equal(data.candidate_job_id,job.job_id);
   const {manifest,resources} = editableDraft().bundle;
   const saved = data.proposal;
   assert.equal(saved.instructions, resources["SKILL.md"] + "\n\n## 补充例外\n无证据时先核实");
@@ -2685,4 +2698,106 @@ test('reporter can reopen a retested issue without revealing its private report'
   await issueChild(panel,'重新打开反馈').onclick();
   assert.ok(issueChild(panel,'反馈者已重新打开'));
   assert.equal(issueChild(panel,'重新打开反馈'), undefined);
+});
+test("author previews actual removals, lost modes and selector effects before confirming the exact selection", async () => {
+  const f = skillFixture({onAction(action, data) {
+    if (action === "release_preview") return {
+      before:{alice:["preview","fill"], "<old>":["fill"]}, profiles:data.profiles, audience:data.audience,
+      added:[], removed:["<old>"], version:"1.0.3", preview_id:"verified-" + data.audience.length,
+      impact:{recipients:2, name_conflicts:1, weekly_conflicts:1, weekly_lost:1, weekly_selected:1,
+        commands:{preview:"只使用技能 ID：demo@1.0.3，模式：preview"}, separate:[]}
+    };
+  }});
+  await f.forms.showSkillDraft("draft");
+  const form = f.$("#draft-submit"), run = () => form.onsubmit(submitEvent(form));
+  form.formValues.audience = [];
+  await run();
+  assert.match(f.$("#draft-detail-error").textContent,/请明确选择/);
+  assert.ok(!f.calls.some(c=>c.action==="release_preview"));
+  form.formValues.audience = ["alice"];
+  await run();
+  const html = f.$("#draft-release-preview").innerHTML;
+  for (const pattern of [/移除成员 · &lt;old&gt;/,/缩减模式.*fill/,/按名称需要澄清 1 人/,/更新后不能自动选择 1 人/,/ID：demo@1.0.3/,/未运行模型/]) assert.match(html, pattern);
+  assert.doesNotMatch(html,/<old>/);
+  form.formValues.audience.push("bob");
+  await run();
+  assert.ok(!f.calls.some(c => c.action==="submit"));
+  await run();
+  assert.equal(f.calls.find(c=>c.action==="submit").data.expected_preview,"verified-2");
+  f.view.dispose();
+});
+
+test("recipient searches and more pages keep the original recipients and manual changes", async () => {
+  const f = skillFixture({onAction(action, data) {
+    if (action === "recipients") return {selected:[{subject:"old", name:"已有"}],
+      items:[data.cursor ? {subject:"next",name:"后页"} : data.query ? {subject:"found",name:"匹配"} : {subject:"alice",name:"本人"}],
+      next_cursor:data.cursor ? null : "cursor"};
+  }});
+  await f.forms.showSkillDraft("draft");
+  const picked = f.$("#skill-picked-members"), list=f.$("#skill-member-page");
+  assert.match(picked.innerHTML,/已有/);
+  assert.doesNotMatch(picked.innerHTML,/本人/);
+  await f.$("#skill-member-more").onclick();
+  assert.match(list.innerHTML,/后页/);
+  const check = (value, checked) => f.$("#skill-recipients").onchange({target:{name:"audience",value,checked}});
+  check("next",true);
+  f.$("#skill-member-query").value="匹配";
+  await f.$("#skill-member-find").onclick();
+  assert.match(picked.innerHTML,/已有.*后页/);
+  assert.match(list.innerHTML,/匹配/);
+  check("old",false);
+  check("found",true);
+  assert.doesNotMatch(picked.innerHTML,/已有/);
+  assert.match(picked.innerHTML,/后页.*匹配/);
+  f.view.dispose();
+});
+
+test("job seek cursors keep pending filter and same-revision checkbox selections across comparisons", async () => {
+  const f = skillFixture({onAction(action, data) {
+    if (action === "jobs") return {items:[{...replacementJob(), job_id:data.cursor ? "second" : "first"}],next_cursor:data.cursor ? null : "next"};
+  }});
+  const candidates = mountCandidateJobs(f.$("#skill-jobs"));
+  await f.forms.loadSkillDrafts();
+  const parts = [{checked:false,dataset:{candidatePart:"0"}}];
+  f.$("#skill-candidate-preview").queries.set("[data-candidate-part]",parts);
+  f.$("#skill-job-pending").checked=true;
+  f.$("#skill-job-query").value="新方法";
+  await f.$("#skill-job-pending").onchange();
+  await candidates()[0].previewButton.onclick();
+  parts[0].checked = true;
+  await f.$("#skill-job-next").onclick();
+  assert.deepEqual(f.calls.filter(c=>c.action==="jobs").at(-1).data,{cursor:"next",query:"新方法",pending:true});
+  await candidates()[0].previewButton.onclick();
+  assert.equal(parts[0].checked,false);
+  await f.$("#skill-job-prev").onclick();
+  await candidates()[0].previewButton.onclick();
+  assert.equal(parts[0].checked,true);
+  f.drafts.get("draft").revision++;
+  await f.$("#candidate-refresh").onclick();
+  assert.equal(parts[0].checked,false);
+  f.view.dispose();
+});
+
+test("revision lookup previews text and resource changes, switching target requires a fresh comparison", async () => {
+  const previous = editableDraft().bundle;
+  previous.resources["SKILL.md"] = "<old>";
+  delete previous.resources["references/evidence.md"];
+  const f = skillFixture({onAction(action, data) {
+    if(action==="revision_page") return {items:[{revision:data.target_revision,created_at:"2026-12-01"}]};
+    if(action==="revision_preview") return {bundle:previous};
+    if(action==="restore") return {revision:4};
+  }});
+  await f.forms.showSkillDraft("draft");
+  f.$("#draft-revision-search").value="1";
+  await f.$("#draft-revision-find").onclick();
+  await f.$("#draft-restore").onclick();
+  const html=f.$("#draft-restore-preview").innerHTML;
+  assert.match(html,/&lt;old&gt;/);
+  assert.match(html,/移除 · 参考资料/);
+  f.$("#draft-revision").value="2";
+  await f.$("#draft-restore").onclick();
+  assert.equal(f.calls.filter(c=>c.action==="restore").length,0);
+  await f.$("#draft-restore").onclick();
+  assert.equal(f.calls.find(c=>c.action==="restore").data.target_revision,2);
+  f.view.dispose();
 });

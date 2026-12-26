@@ -105,6 +105,12 @@ def _simulation_check(service, bundle, request, snapshot):
         return '助手选择与权限模拟记录缺失或结果已变化，不能批准。请退回修改后重新申请。'
     if current and current['blocked']:
         return '助手选择与权限模拟未通过，不能批准。请核对失败项并退回修改。'
+    if 'recipient_impact' in snapshot:
+        impact = skill_release_simulation._recipient_impact(
+            service, bundle, json.loads(request['profiles_json']), json.loads(request['audience_json']),
+            f"1.0.{request['expected_publication_revision']}")
+        if impact != snapshot['recipient_impact']:
+            return '接收人实际选择结果已变化，不能批准。请退回作者重新预览后再申请。'
     return None
 
 
@@ -143,6 +149,7 @@ class SkillAuthoring:
                 CREATE TABLE IF NOT EXISTS skill_authoring_events (
                     event_id TEXT PRIMARY KEY, owner_subject TEXT NOT NULL, kind TEXT NOT NULL,
                     object_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS skill_authoring_object ON skill_authoring_events(owner_subject,kind,object_id);
             """)
         from agentbridge.core.skill_workbench import SkillWorkbench
         self.workbench = SkillWorkbench(self)
@@ -249,6 +256,11 @@ class SkillAuthoring:
                 'verification': 'task_status_only' if facts else 'host_statement_only'}
 
     def save(self, owner, *, proposal, request_key, draft_id=None, expected_revision=None, provenance=None, _job=None):
+        return self._save(owner, proposal=proposal, request_key=request_key, draft_id=draft_id,
+                          expected_revision=expected_revision, provenance=provenance, _job=_job)
+
+    def _save(self, owner, *, proposal, request_key, draft_id=None, expected_revision=None, provenance=None,
+              _job=None, _adopt_job_id=None):
         source_input = provenance or {}
         provenance = self._provenance(owner, source_input)
         automatic = provenance['kind'] == 'automatic'
@@ -274,10 +286,18 @@ class SkillAuthoring:
                     raise PermissionError('请先开启自动沉淀草稿')
                 if _job is None and not self.workbench._auto_allowed(db, owner, source_input.get('scope', '')):
                     raise PermissionError('自动保存需要已开启的会话范围，请使用后台生成')
-            digest, previous = self._command(db, owner, request_key, {'op': 'save', 'proposal': proposal,
-                'draft_id': draft_id, 'revision': expected_revision, 'provenance': source_input})
+            command = {'op': 'save', 'proposal': proposal, 'draft_id': draft_id,
+                       'revision': expected_revision, 'provenance': source_input}
+            if _adopt_job_id is not None:
+                command['candidate_job_id'] = text(_adopt_job_id, '候选任务', 128)
+            digest, previous = self._command(db, owner, request_key, command)
             if previous:
                 return previous
+            if _adopt_job_id is not None:
+                if not db.execute("""SELECT 1 FROM skill_jobs WHERE job_id=? AND owner_subject=?
+                        AND state='succeeded' AND json_type(result_json,'$.candidate')='object'""",
+                        (_adopt_job_id, owner)).fetchone():
+                    raise ValueError('此任务没有可采用的方法候选')
             if automatic:
                 count = db.execute("SELECT count(*) FROM skill_authoring_events WHERE owner_subject=? AND kind='draft.automatic' AND created_at>=?",(owner,now()[:10])).fetchone()[0]
                 if count >= 3: raise ValueError('今日自动沉淀已达3次，仍可手动创作')
@@ -305,6 +325,8 @@ class SkillAuthoring:
             db.execute('INSERT INTO skill_draft_revisions VALUES (?,?,?,?,?,?)',
                        (draft_id, rev, _json(bundle), bundle['content_hash'], _json(provenance), now()))
             self._event(db, owner, 'draft.automatic' if automatic else 'draft.saved', draft_id, {'revision': rev, 'content_hash': bundle['content_hash']})
+            if _adopt_job_id is not None:
+                self._event(db, owner, 'candidate.adopted', _adopt_job_id, {'draft_id': draft_id, 'revision': rev})
             result = self._receipt(db, owner, request_key, digest, {'draft_id': draft_id, 'skill_id': sid,
                 'revision': rev, 'status': 'draft_saved', 'content_hash': bundle['content_hash'], 'published': False})
             if _job:
@@ -437,12 +459,19 @@ class SkillAuthoring:
 
     def submit(self, owner, *, draft_id, expected_revision, request_key, reason, audience=None, profiles=None,
                expected_report_job_id=_REPORT_NOT_SPECIFIED):
+        return self._submit(owner, draft_id=draft_id, expected_revision=expected_revision, request_key=request_key,
+                            reason=reason, audience=audience, profiles=profiles, expected_report_job_id=expected_report_job_id)
+
+    def _submit(self, owner, *, draft_id, expected_revision, request_key, reason, audience=None, profiles=None,
+                expected_report_job_id=_REPORT_NOT_SPECIFIED, _expected_preview=None):
         reason = text(reason, '发布说明', 1000)
-        audience = audience or [owner]
+        audience = [owner] if audience is None else audience
         if not isinstance(audience,list) or not audience or len(audience)>100 or any(not isinstance(x,str) or not x or len(x)>256 for x in audience):
             raise ValueError('发布范围无效')
         audience = sorted(set(audience))
         command = {'op':'submit','draft_id':draft_id,'revision':expected_revision,'reason':reason,'audience':audience,'profiles':profiles}
+        if _expected_preview is not None:
+            command['expected_preview'] = _expected_preview
         if expected_report_job_id is not _REPORT_NOT_SPECIFIED:
             if expected_report_job_id is not None:
                 expected_report_job_id = text(expected_report_job_id, '评测报告编号', 128)
@@ -477,6 +506,11 @@ class SkillAuthoring:
             from agentbridge.core.skill_quality import diagnostics, bundle_diff
             prior = self.store.current(draft['skill_id'], db) if current else None
             assignments = _skill_assignments(db, draft['skill_id'])
+            if _expected_preview is not None:
+                preview = skill_release_simulation.release_preview(
+                    self.service, db, draft, bundle, profiles, audience, assignments, current[0] if current else 0)
+                if preview['preview_id'] != _expected_preview:
+                    raise UserGrantConflict('分配、发布版本或接收人选择结果已变化，请重新预览后再申请。')
             simulation = skill_release_simulation.simulate(self.service, bundle, profiles, owner, audience,
                                                            assignments, current[0] if current else 0)
             target_profiles = sorted(profiles)
@@ -490,6 +524,8 @@ class SkillAuthoring:
                        'audience_diff': {'added': sorted(set(audience) - assignments.keys()),
                                          'removed': sorted(assignments.keys() - set(audience)),
                                          'profile_changes': profile_changes}}
+            if _expected_preview is not None:
+                quality['recipient_impact'] = preview['impact']
             db.execute('INSERT INTO skill_review_quality VALUES (?,?)', (rid, _json(quality)))
             self._event(db,owner,'release.submitted',rid,{'draft_id':draft_id,'revision':draft['revision']})
             return self._receipt(db,owner,request_key,digest,{'request_id':rid,'status':'submitted','message':'已提交，等待管理控制台审批','published':False})

@@ -465,13 +465,14 @@ def dependency_state(service, subject, manifest, profile, source_id=None):
     return _SkillDependencies(service, subject).state(manifest["profiles"][profile], source_id)
 
 
-def skill_catalog(service, subject, *, include_all=False, source_names=False, methods=None):
+def skill_catalog(service, subject, *, include_all=False, source_names=False, methods=None, _entries=None):
     store = service.skills
     global_config = store.config("global")
     user = store.config("user:" + subject)
     dependencies = _SkillDependencies(service, subject)
     items = []
-    for sid, item in store.all_items().items():
+    entries = store.all_items() if _entries is None else _entries
+    for sid, item in entries.items():
         settings = user["value"].get(sid)
         if not include_all and not settings:
             continue

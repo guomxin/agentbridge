@@ -336,7 +336,7 @@ def create_workspace_http_server(
                         "preferences": authoring.preferences(account["user_subject"]),
                         "scope": 'workspace:' + account['account_id'],
                         "scopes": authoring.workbench.scopes(account['user_subject']),
-                        "jobs": authoring.workbench.jobs(account['user_subject']),
+                        "jobs": authoring.workbench.jobs_page(account['user_subject']),
                         "runtime": authoring.workbench.status()})
                     return
                 if route.path == "/api/skill-authoring-catalog":
@@ -680,7 +680,8 @@ def create_workspace_http_server(
                         from agentbridge.workspace.skill_model_route import dispatch_selected
                         result = dispatch_selected(authoring, account["user_subject"], body)
                     else:
-                        result = authoring.dispatch(account["user_subject"], action, body.get("data", {}))
+                        from agentbridge.workspace.skill_management import dispatch
+                        result = dispatch(authoring, account["user_subject"], action, body.get("data", {}))
                     self._json(200, result)
                     return
                 body = self._read_json(
