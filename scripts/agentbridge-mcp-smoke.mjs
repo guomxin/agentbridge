@@ -396,6 +396,7 @@ const REQUIRED_RELEASE_TOOLS = [
   "agentbridge_host_interaction_present",
   "agentbridge_host_notification_claim",
   "agentbridge_host_notification_ack",
+  "oa_observation_progress",
   "oa_certificate_search",
   "oa_certificate_prepare_download",
   "oa_certificate_prepare_downloads",
