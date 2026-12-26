@@ -24,15 +24,15 @@ _SCOPE = (
 )
 _DRAFT = re.compile(
     r"(?:请)?(?:帮我)?(?:根据|依据|基于|把|将|用|按|汇总|总结|整理)?(?P<scope>.*?)"
-    r"(?P<week>上周|本周|这周)的?(?:全部|所有)?(?:工作)?日志[,]?"
+    rf"(?P<week>上周|本周|这周|{logs.FIXED_WEEK})的?(?:全部|所有)?(?:工作)?日志[,]?"
     r"(?:生成|起草|整理成|整理为|写成|写|拟)(?:一份)?周报(?:草稿|初稿)?[。!]?"
 )
 _COMPARE = re.compile(
     r"(?:请)?(?:帮我)?(?:核对|复核|查看|查询|总结|汇总|根据|按|读取)?(?P<scope>.*?)"
-    r"(?P<week>上周)的?(?:全部|所有)?(?:工作)?日志"
+    rf"(?P<week>上周|{logs.FIXED_WEEK})的?(?:全部|所有)?(?:工作)?日志"
     r'(?:(?:中)?的?(?P<kind>事项|关键词|工单号|工单)[「“"](?P<word>[\u4e00-\u9fffA-Za-z0-9_-]{2,40})[」”"])?'
     r"[,。;]?(?:并|再|然后)?"
-    r"补查(?:本周|这周)的?(?:工作)?日志[,]?(?:核对|复核|核实|查看)?(?:后续|进展|后续进展)?[。!]?"
+    rf"补查(?P<next>本周|这周|{logs.FIXED_WEEK})的?(?:工作)?日志[,]?(?:核对|复核|核实|查看)?(?:后续|进展|后续进展)?[。!]?"
 )
 CITATION = re.compile(r"(?:请)?(?:查看|复核|核对)(?:周报|补查)?(?:的)?依据(?:第)?([1-9][0-9]{0,3})(?:条)?[。!]?")
 _FAILED = "没有取得完整且可核对的日志，未生成周报或后续结论。请核对来源、范围和权限。"
@@ -52,7 +52,7 @@ def selection(catalog, decision, question, today, *, explicit):
                 r"(?:[,。]?(?:以下是|这是)?(?:材料|原文|素材|内容))?:", text):
         return
     if "日志" not in text or not (
-        "补查" in text and "上周" in text and re.search("本周|这周", text)
+        "补查" in text and ("自然周" in text or "上周" in text and re.search("本周|这周", text))
         or "周报" in text and (re.search(r"人员编号|员工编号|用户编号|用户ID|日志库|数据源", text)
                                or _DRAFT.fullmatch(text))
     ):
@@ -82,15 +82,20 @@ def selection(catalog, decision, question, today, *, explicit):
     )
     _require(fields and all(int(value) < 2**63 for value in fields.groups() if value)
              and skill_turn._OWNER.findall(text) == [fields[1]] and logs.project(text) == fields[2])
+    fixed = match["week"].startswith("自然周")
+    _require(not fixed or explicit and requested)
     start, end = logs.window(match["week"], today)
     scope = dict(source_id=sid, owner_id=fields[1], start_date=start, end_date_exclusive=end,
                  weekly="draft" if match.re == _DRAFT else "compare")
     if fields[2]:
         scope["project_id"] = fields[2]
     if scope["weekly"] == "compare":
-        start2, end2 = logs.window("本周", today)
+        _require(fixed == match["next"].startswith("自然周"))
+        start2, end2 = logs.window(match["next"], today)
         _require(start2 == end)
         scope.update(boundary=end, end_date_exclusive=end2)
+        if fixed:
+            scope["fixed_weeks"] = True
         if word := match["word"]:
             ticket = match["kind"].startswith("工单")
             _require(not ticket or re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", word))
@@ -206,7 +211,8 @@ def _render(scope, reports, label):
         title = "日志核对提示" if excerpts == [CAUTION] else "日志原文摘录"
         return (f"依据 {scope['number']} · {label} · 人员编号 {scope['owner_id']} · {row['date']} {title}\n"
                 f"{_timing(report)}\n{content}"), [1]
-    heading = "周报草稿" if mode == "draft" else "上周事项与本周后续核对"
+    first, second = ("首周", "次周") if scope.get("fixed_weeks") else ("上周", "本周")
+    heading = "周报草稿" if mode == "draft" else f"{first}事项与{second}后续核对"
     lines = [f"{heading} · {label} · 人员编号 {scope['owner_id']}"
              + (f" · 项目编号 {scope['project_id']}" if "project_id" in scope else "")]
     if "keyword" in scope:
@@ -215,7 +221,7 @@ def _render(scope, reports, label):
     visible = []
     topics = {}
     for index, report in enumerate(reports):
-        period = ("上周", "本周补查")[index] if mode == "compare" else "日志范围"
+        period = (first, second + "补查")[index] if mode == "compare" else "日志范围"
         last = date.fromisoformat(report["end_date_exclusive"]) - timedelta(days=1)
         lines.append(f"\n{period} · {report['start_date']} 至 {last} · 已读完 {report['count']} 条日报")
         lines.append(_timing(report))
@@ -263,7 +269,7 @@ def _render(scope, reports, label):
                 def refs(numbers):
                     return "、".join(map(str, sorted(numbers)))
 
-                links.append(f"• “{term}” · 上周依据 {refs(before)}，本周依据 {refs(after)}。")
+                links.append(f"• “{term}” · {first}依据 {refs(before)}，{second}依据 {refs(after)}。")
         lines.extend(links or ["未找到可直接对照的相同标记，无法判断是否有后续。"])
         lines.append("两次读取分别核对。相同标记只供对照，不能据此判定同一事项已办结。")
     if visible:

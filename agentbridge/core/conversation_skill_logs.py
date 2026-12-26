@@ -63,6 +63,8 @@ _SCOPE = (
 )
 _RELATIVE = re.compile("今天|今日|昨天|昨日|前天|本周|这周|上周")
 _DAYS = {"今天": 0, "今日": 0, "昨天": 1, "昨日": 1, "前天": 2}
+_ISO = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+FIXED_WEEK = rf"自然周\({_ISO}至{_ISO}\)"
 
 # Recognize the entire request. Extracting only an ID or a date would discard
 # extra selectors (including a second number without another field label).
@@ -88,17 +90,21 @@ _UNSUPPORTED = re.compile(
 )
 
 
-def _known_request(text, sid, name):
-    """Only presentation and analysis may remain after consuming the scope."""
+def _analysis_text(text, sid, name):
     source = rf"(?:{re.escape(skill_turn._normalize(name))}|{re.escape(sid)})"
     text = re.sub(rf"(?:(?:数据源|来源)(?:为|是|ID)?[:=]?)?{source}", " ", text)
     for selector in (skill_turn._OWNER, skill_turn._DAY, _RELATIVE, _PROJECT, _COMMENT_DATE, _LOG_DATE):
         text = selector.sub(" ", text)
-    if _UNSUPPORTED.search(text):
-        return False
     # A tracking/search topic tells the assistant what to analyze in a
     # complete daily log. It cannot supply a row selector.
-    text = re.sub(r"^(?:请)?(追踪|跟踪)(.{1,120}?日志[中里])", r"\2\1", text)
+    return re.sub(r"^(?:请)?(追踪|跟踪)(.{1,120}?日志[中里])", r"\2\1", text)
+
+
+def _known_request(text, sid, name):
+    """Only presentation and analysis may remain after consuming the scope."""
+    text = _analysis_text(text, sid, name)
+    if _UNSUPPORTED.search(text):
+        return False
     text = _TOPIC.sub(" ", text)
     pos = 0
     while pos < len(text):
@@ -111,7 +117,14 @@ def _known_request(text, sid, name):
 
 def window(when, today):
     """Resolve a single calendar expression at admission time in both paths."""
-    if when in ("本周", "这周", "上周"):
+    if re.fullmatch(FIXED_WEEK, when):
+        try:
+            start, last = map(date.fromisoformat, re.findall(_ISO, when))
+            if (start.weekday() or not 0 <= (last - start).days < 7 or last > today or last == date.max):
+                raise ValueError
+        except ValueError as exc:
+            raise SkillRejected("SKILL_LOG_INVALID_DATE", "请从周一开始，结束日不超过该周周日和今天。未查询。") from exc
+    elif when in ("本周", "这周", "上周"):
         start, last = calendar_week(today, previous=when == "上周")
     elif when in _DAYS:
         start = last = today - timedelta(days=_DAYS[when])
@@ -156,6 +169,13 @@ def scope_for(catalog, question, allowed, requested, today, *, explicit_source=F
     """Accept exactly one owner and day or named-source calendar week."""
     text = skill_turn._normalize(question)
     require_readable(text)
+    # An editable, fixed calendar week may represent an earlier partial
+    # week. Reuse all the normal week checks without reinterpreting it today.
+    fixed = re.findall(FIXED_WEEK, text)
+    if fixed:
+        if len(fixed) != 1 or not explicit_source:
+            raise SkillRejected("SKILL_LOG_SCOPE", _SCOPE)
+        text = text.replace(fixed[0], "本周")
     sid = _source(catalog, text, allowed, requested)
     if not sid or skill_turn._NO_FETCH.search(text) or "日志" not in text:
         raise SkillRejected("SKILL_LOG_SCOPE", _SCOPE)
@@ -179,13 +199,41 @@ def scope_for(catalog, question, allowed, requested, today, *, explicit_source=F
         raise SkillRejected(
             "SKILL_LOG_SCOPE", "按自然周查询，请在本轮选择来源或在问题中写出来源名称。会话默认来源不能代替本次确认。"
         )
-    start, end = window(dates[0], today)
+    start, end = window(fixed[0] if fixed else dates[0], today)
     scope = dict(source_id=sid, owner_id=owners[0], start_date=start, end_date_exclusive=end)
     if pid:
         scope["project_id"] = pid
     if comments(text):
         scope["date_basis"] = basis(text)
     return scope
+
+
+def retry_command(item, profile, scope, question, name):
+    """Rebuild only verified fields. Never echo a prompt or a model answer."""
+    sid = scope["source_id"]
+    owner = "人员编号" + scope["owner_id"]
+    if "project_id" in scope:
+        owner += "，项目编号" + scope["project_id"]
+    prefix = (f"只使用技能 ID：{item['id']}@{item['version']}，模式：{profile}，来源：{sid}，请求：")
+
+    def week(start, end):
+        return f"自然周（{start}至{date.fromisoformat(end) - timedelta(days=1)}）"
+
+    start, end = scope["start_date"], scope["end_date_exclusive"]
+    if scope.get("weekly") == "compare":
+        pivot = scope["boundary"]
+        kind = "工单号" if scope.get("ticket") else "事项"
+        topic = f"中的{kind}「{scope['keyword']}」" if "keyword" in scope else ""
+        return (prefix + f"请核对{owner}{week(start, pivot)}的工作日志{topic}，"
+                f"补查{week(pivot, end)}日志核对后续。")
+    if scope.get("weekly") == "draft":
+        return prefix + f"请根据{owner}{week(start, end)}的工作日志生成周报草稿。"
+    when = start if (date.fromisoformat(end) - date.fromisoformat(start)).days == 1 else week(start, end)
+    text = re.sub(FIXED_WEEK, "本周", skill_turn._normalize(question))
+    topics = _TOPIC.findall(_analysis_text(text, sid, name))
+    if topics:
+        return prefix + f"请根据{owner}在{when}的工作日志，" + "，".join(topics) + "。"
+    return prefix + f"请总结{owner}在{when}的工作日志。"
 
 
 def readable(capability):

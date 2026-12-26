@@ -32,6 +32,7 @@ from .conversation_skill_logs import (
     coverage_note,
     comments,
     read_logs,
+    retry_command,
     readable,
     scope_for,
     source_revision,
@@ -309,7 +310,7 @@ def revalidate(service, subject, proof, *, db):
             return False
         if proof["source_id"]:
             conversation_log_evidence.require_verified_read(db, service, subject, proof)
-            if "weekly" in proof:
+            if "weekly" in proof or "empty_read" in proof:
                 log_followups._window(db, {"subject": subject}, proof)
             sid = proof["source_id"]
             pinned = proof["source_revision"]
@@ -563,7 +564,7 @@ def resolve(
             return valid and _authorized(service, subject, token, host) and still_active()
 
         _require(public_mirror_text(instructions, maximum=48000))
-        weekly_reply = None
+        fixed_reply = None
         if scope:
             if capability == COMMENTS:
                 try:
@@ -587,7 +588,7 @@ def resolve(
                     )
             read_binding = binding["binding_id"]
             if scope.get("weekly"):
-                weekly_reply, proof["weekly"], parents = weekly.answer(
+                fixed_reply, proof["weekly"], parents = weekly.answer(
                     service, subject, binding, scope, authorize, catalog["source_names"][source],
                 )
                 proof["matching"] = len(parents)
@@ -598,8 +599,24 @@ def resolve(
                 evidence, parents = read_logs(service, subject, binding, scope, authorize)
                 proof["matching"] = json.loads(evidence)["count"]
             if claim:
-                conversation_log_evidence.seal(service, claim.row, proof, parents, "parent" in scope)
-            if weekly_reply is None:
+                retry = None
+                if capability == QUERY and proof["matching"] == 0 and "parent" not in scope:
+                    retry = public_mirror_text(
+                        retry_command(item, profile, scope, question, catalog["source_names"][source]),
+                        maximum=2000,
+                    )
+                    if retry:
+                        proof["empty_read"] = {}
+                        if claim.row["channel"] == "telegram":
+                            if fixed_reply is None:
+                                fixed_reply = (
+                                    f"从 {scope['start_date']} 至 {scope['end_date_exclusive']}（不含）未查到日志。"
+                                    "不能据此判断工作是否发生或事项是否完成。"
+                                )
+                            fixed_reply += "\n\n修改条件后再查。请复制并修改以下指令，确认后单独发送。\n" + retry
+                            proof.get("weekly", proof["empty_read"])["answer_sha256"] = _hash(fixed_reply)
+                conversation_log_evidence.seal(service, claim.row, proof, parents, "parent" in scope, retry=retry)
+            if fixed_reply is None:
                 guide = (
                     "只依据评论证据。收到、知悉不等于完成，缺乏明确完成证据时说明不能判断。"
                     "说明日期口径，log_date 指日志日期，comment_created_at 指评论发表日期。"
@@ -629,8 +646,9 @@ def resolve(
             "resources": resources,
             "source_id": source or None,
         }
-        if weekly_reply is not None:
-            return direct(weekly_reply, "continue", "weekly_" + scope["weekly"],
+        if fixed_reply is not None:
+            reason = "weekly_" + scope["weekly"] if "weekly" in scope else "logs_empty"
+            return direct(fixed_reply, "continue", reason,
                           skill=descriptor, proof=proof, **({"logPrior": follow["prior"]} if follow else {}))
         proof["instructions_sha256"] = _hash(instructions)
         return {

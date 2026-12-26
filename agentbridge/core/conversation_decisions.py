@@ -427,14 +427,17 @@ def _prepare(db, service, claim, decision):
         payload["directReply"] = reply
         reply = digest(reply)
         if "proof" in decision:
-            # The central weekly extract is a fixed reply with the same source
-            # dependencies as a model-assisted read. Never publish an unbound copy.
+            # Central weekly extracts and private empty-result instructions
+            # have the same source dependencies as a model-assisted read.
             proof, descriptor = decision["proof"], decision["skill"]
-            if (proof["turn_id"] != tid or descriptor["id"] != "log-review"
-                    or proof["weekly"]["answer_sha256"] != reply or proof["capability"] != skills.QUERY
+            fixed = proof.get("weekly") or proof.get("empty_read")
+            if (proof["turn_id"] != tid or not fixed or fixed["answer_sha256"] != reply
+                    or ("weekly" in proof and descriptor["id"] != "log-review")
+                    or ("weekly" not in proof and (row["channel"] != "telegram" or proof["matching"] != 0))
+                    or proof["capability"] != skills.QUERY
                     or not proof["source_id"] or any(proof[key] != descriptor[key]
                         for key in ("version", "profile", "content_hash", "source_id"))):
-                raise ValueError("Inconsistent weekly receipt")
+                raise ValueError("Inconsistent log receipt")
     elif decision.get("material"):
         material=decision["material"]
         payload["media"]=material
@@ -466,7 +469,7 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Inconsistent skill binding")
     history = []
     cache = memory.scope(row)
-    has_skill = (bool(system) and "media" not in payload) or bool(proof and proof.get("weekly"))
+    has_skill = (bool(system) and "media" not in payload) or bool(proof and (proof.get("weekly") or proof.get("empty_read")))
     if not reply and "media" not in payload:
         items = []
         if (writing or (not decision and reference is None)) and not compaction.only_current(claim.message):

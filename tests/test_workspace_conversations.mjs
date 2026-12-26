@@ -1687,3 +1687,79 @@ test("a verified weekly draft has an editable local copy, outside chat inputs an
     else delete globalThis.navigator;
   }
 });
+
+const retryText = "只使用技能 ID：log-review@1.0.0，模式：review，来源：synthetic_logs，请求：请总结人员编号17在2026-08-30的工作日志。";
+function emptyRead() {
+  const data = signedTasks();
+  const read = {matching:0, capability:"database.logs.query",start_date:"2026-08-30",end_date_exclusive:"2026-08-31"};
+  data.messages = [{...active.messages[1], text:"另一个来源，人员编号99", logRetry:retryText,
+    skill:{id:"log-review", profile:"review", read}}];
+  return data;
+}
+
+test("an empty read only fills editable verified fields, without selecting a quote or sending", async () => {
+  const f = await fixture(emptyRead());
+  f.ui.render();
+  const action = taskButton(f, "修改条件后再查");
+  await action.events.click();
+  assert.equal(f.input.value, retryText);
+  assert.equal(f.state.hasTurnDraft, true);
+  assert.deepEqual(f.sends, []);
+  assert.equal(f.state.composerSkillChoice, undefined);
+  assert.ok(f.posts.every(post => post.action === "present"));
+  f.input.value = "自己编辑的条件";
+  f.input.events.input();
+  await action.events.click();
+  assert.equal(f.input.value, "自己编辑的条件");
+  assert.deepEqual(f.sends, []);
+});
+
+test("an empty retry rechecks the account view and refuses a stale or concurrently edited composer", async () => {
+  for (const situation of ["withdrawn","typing","other","version","attachment","choice","quote"]) {
+    const f = await fixture(emptyRead());
+    f.ui.render();
+    const action = taskButton(f, "修改条件后再查");
+    if (situation === "withdrawn") f.data = {...f.data,messages:[]};
+    if (situation === "other") f.data = {...f.data,activeId:"b"};
+    if (situation === "version") f.data = {...f.data,context:{...f.data.context,seen:[[1,"newer"]]}};
+    if (situation === "attachment") f.state.composerAttachments = [{}];
+    if (situation === "choice") f.state.composerSkillChoice = {skill_id:"issue-tracking"};
+    if (situation === "quote") taskButton(f,"引用这条").events.click();
+    const click = action.events.click();
+    if (situation === "typing") f.input.value = "新草稿";
+    await click;
+    assert.equal(f.input.value, situation === "typing" ? "新草稿" : "", situation);
+    assert.deepEqual(f.sends, []);
+    assert.ok(f.warnings.length > 0);
+  }
+});
+
+test("withdrawn retry instructions disappear without deleting user edits", async () => {
+  for (const {edit,revision} of [{edit:false,revision:7},{edit:false,revision:8},{edit:true,revision:7}]) {
+    const f = await fixture(emptyRead());
+    f.ui.render();
+    const action = taskButton(f, "修改条件后再查");
+    await action.events.click();
+    assert.equal(f.input.value, retryText);
+    if (edit) f.input.value="本人修改";
+    f.data = {...f.data, messages:[], revision};
+    await f.ui.refresh();
+    assert.equal(f.input.value, edit ? "本人修改" : "");
+    await action.events.click();
+    assert.equal(f.input.value, edit ? "本人修改" : "");
+    assert.deepEqual(f.sends, []);
+  }
+});
+
+test("an isolated last page, nonempty read or comment cannot offer an empty-log retry", async () => {
+  for (const key of ["lastPage","nonempty","comments","history"]) {
+    const data = emptyRead(), row = data.messages[0];
+    if (key === "lastPage") delete row.logRetry;
+    if (key === "nonempty") row.skill.read.matching=1;
+    if (key === "comments") row.skill.read.capability="database.comments.analyze";
+    if (key === "history") row.readOnlyHistory=true;
+    const f = await fixture(data);
+    f.ui.render();
+    assert.equal(taskButton(f,"修改条件后再查"), undefined, key);
+  }
+});

@@ -16,6 +16,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     return {render:{page:tab, sequence:++renderSeq, visible}};
   }
   let focus, quote, pinned, owner, receipt, detached = false;
+  let retrySeed = null;
+  const isRetrySeed = () => Boolean(retrySeed && input.value === retrySeed.command);
 
   const latest = () => state.conversation;
   const ticket = m => m?.seq / 2;
@@ -57,6 +59,11 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       epoch:conversation.conversations.find(c => c.id === conversation.activeId)?.epoch};
   }
   function suspend() {
+    if (isRetrySeed()) {
+      input.value = "";
+      pinned = null;
+    }
+    retrySeed = null;
     receipt?.scope.dispose();
     receipt = null;
     $("#memory-skip").hidden=true;
@@ -243,6 +250,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const conversation = latest();
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     adopt(conversation);
+    if (retrySeed && !isRetrySeed()) retrySeed = null;
+    if (isRetrySeed() && !conversation.messages.some(m => m.seq === retrySeed.seq && m.logRetry === retrySeed.command)) {
+      retrySeed = null;
+      input.value = "";
+      pinned = null;
+      toast("原查询已不可用，请重新选择条件。", true);
+    }
     if (focus && current() && !canContinue(current()) && !input.value && !quote && !skip.checked) {
       focus = pinned = switching = null;
       intent(null, true);
@@ -417,6 +431,47 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     }));
     return panel;
   }
+  function retryAction(message) {
+    const account = state.account, id = latest().activeId;
+    const version = new Map(latest().context.seen).get(ticket(message));
+    const command = message.logRetry;
+    const unchanged = view => account === state.account && view?.activeId === id && owns(view)
+      && version && new Map(view.context?.seen).get(ticket(message)) === version
+      && view.messages.some(m => m.role === "assistant" && !m.readOnlyHistory && m.seq === message.seq
+        && m.logRetry === command && m.skill?.read?.matching === 0);
+    const busy = () => hasDraft() || focus || pinned || current() || state.activeStreams.size
+      || state.composerSkillChoice || state.composerSkillTrial || state.composerAttachments.length
+      || state.conversationBlocked || state.hostChanging || state.conversationSwitching || state.hostBlocked
+      || state.turnNeedsReview || input.disabled || $("#chat-form").inert;
+    const blocked = "请先处理输入框中的草稿、附件或已选事项，再修改查询条件。";
+    const stale = "原查询已变化或不可用，请刷新后核对。";
+    const action = button("修改条件后再查", async () => {
+      if (!$("#chat-messages").contains(action) || !unchanged(latest())) return toast(stale, true);
+      if (busy()) return toast(blocked, true);
+      const scope = getScope();
+      action.disabled = true;
+      try {
+        // Recheck visibility without issuing another business query. The
+        // composer may change while the owner-scoped view is in flight.
+        const view = await api("/api/conversations", {scope, timeoutMs:15000});
+        if (!scope.current()) return;
+        if (!$("#chat-messages").contains(action) || !unchanged(view) || !unchanged(latest())) return toast(stale, true);
+        if (busy()) return toast(blocked, true);
+        retrySeed = {seq:message.seq, command};
+        input.value = command;
+        pin();
+        render();
+        input.dispatchEvent?.(new Event("input"));
+        input.focus?.();
+        toast("已带入上次的查询条件。修改后请手动发送。");
+      } catch {
+        if (scope.current()) toast(stale, true);
+      } finally {
+        action.disabled = false;
+      }
+    });
+    return action;
+  }
   function actions(node, message) {
     if (!latest()?.context || message.role !== "assistant" || message.readOnlyHistory) return;
     const group = document.createElement("div");
@@ -424,6 +479,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     group.append(button("引用这条", () => reply(message)));
     if (canContinue(message)) group.append(button("切回此事项", () => change(message)));
     if (message.skill?.read?.weeklyDraft === true) group.append(weeklyEditor(message));
+    if (message.skill?.read?.matching === 0 && message.skill.read.capability === "database.logs.query"
+        && typeof message.logRetry === "string" && message.logRetry) group.append(retryAction(message));
     if (message.document) group.append(versionMenu(message));
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));
@@ -494,5 +551,5 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     skip.checked=saved.skip;
     render();
   }
-  return {saveDraft,restoreDraft,locate:seq=>older(seq+1,seq),reset, suspend, adopt, owns, leaving, hasDraft, render, actions, bind, sent, previous, selection, prepare};
+  return {saveDraft,restoreDraft,locate:seq=>older(seq+1,seq),reset, suspend, adopt, owns, leaving, hasDraft, isRetrySeed, render, actions, bind, sent, previous, selection, prepare};
 }

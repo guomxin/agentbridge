@@ -152,6 +152,13 @@ def _window(db, row, proof):
         and all(summary.get(k) == proof.get(k) for k in ("matching", "parents", "pinned", "capability")),
         _SOURCE,
     )
+    if proof["matching"] == 0:
+        # Empty across all requested periods, not just the last returned
+        # page. No fragment request or pagination can belong to an empty set.
+        _require(page.get("coverage") == "empty" and page.get("matching") == page.get("returned") == 0
+                 and summary.get("fragments") == 0 and all(
+                     summary.get(key) == (2 if compare else 1) for key in ("pages", "requested", "calls", "received")
+                 ), _SOURCE)
     try:
         start, end = (date.fromisoformat(proof[k]) for k in ("start_date", "end_date_exclusive"))
     except (ValueError, TypeError, KeyError) as exc:
@@ -208,6 +215,43 @@ def identify(claim, scope):
         "root": claim.row["id"],
         "selection": conv.digest(claim.row["id"], scope["source_id"], scope["owner_id"]),
     }
+
+
+def historical_retry(db, turn, proof, skill, catalog, choice):
+    """Recover only a fully anchored original empty query, without replaying it."""
+    from .chat_mirror import public_mirror_text
+    from .conversation_turns import _hash
+
+    try:
+        source = proof["source_id"]
+        item = next((i for i in catalog["items"] if i["id"] == "log-review"), None)
+        _require(item and skill["id"] == item["id"] and proof["turn_id"] == turn["id"]
+                 and proof["profile"] == "review" and item["version"] == proof["version"]
+                 and proof["owner_anchor"]["root"] == turn["id"]
+                 and source in item["profiles"]["review"]["sources"]
+                 and not proof["pinned"] and proof["matching"] == 0 and proof["capability"] == logs.QUERY
+                 and _hash(turn["prompt"]) == turn["input_hash"], _SOURCE)
+        start, end = _window(db, turn, proof)
+        owner, question = _owner({**turn, "choice": choice}, proof, catalog)
+        if proof.get("weekly"):
+            day = datetime.fromtimestamp(turn["created"], ZoneInfo("Asia/Shanghai")).date()
+            original = weekly.selection(catalog, {"source_id": source}, question, day, explicit=True)
+            _require(original and original[2]["weekly"] == proof["weekly"]["mode"], _SOURCE)
+            scope = original[2]
+            _require(scope["start_date"] == start and scope["end_date_exclusive"] == end, _SOURCE)
+        else:
+            _require(not _CHANGE.fullmatch(skill_turn._normalize(question)), _SOURCE)
+            scope = dict(source_id=source, owner_id=owner, start_date=start, end_date_exclusive=end)
+        if anchor := proof.get("project_anchor"):
+            project = logs.project(skill_turn._normalize(question))
+            _require(project and anchor["root"] == turn["id"] and
+                     anchor["selection"] == conv.digest(turn["id"], source, project), _SOURCE)
+            scope["project_id"] = project
+        return public_mirror_text(
+            logs.retry_command(item, "review", scope, question, catalog["source_names"][source]), maximum=2000
+        )
+    except (KeyError, TypeError, ValueError, PermissionError):
+        return None
 
 
 def _source(db, service, claim):
