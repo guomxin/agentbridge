@@ -647,6 +647,74 @@ def test_failed_oa_query_sets_boundary_and_closes_task(lab, shared_oa, chats, mo
     assert not lab.oa.writes
 
 
+@pytest.fixture
+def reordered_unified_lists(lab, shared_oa, chats):
+    from agentbridge.core import conversation_heads, conversations
+
+    with lab.service.tasks._connect() as db:
+        conversation_heads.activate(db, OWNER, conversations.endpoints(db, OWNER))
+    affairs = lab.oa.data["affairs"]
+    affairs.clear()
+    lab.oa.add_affair("synthetic-settlement", profile="business_settlement")
+    lab.oa.add_affair("synthetic-punch", profile="missed_punch")
+    lab.oa.add_affair("synthetic-leave", profile="leave")
+    original = chats(QUERY)
+    # The Telegram window still shows the first list when the Web query
+    # swaps rows 1 and 2 and drops the only leave request.
+    del affairs["synthetic-leave"]
+    affairs["synthetic-settlement"] = affairs.pop("synthetic-settlement")
+    lab.oa.persist()
+    _, latest = shared_oa(QUERY)
+    displayed(lab)
+    assert original.task and latest and original.task != latest
+    return original, latest
+
+
+@pytest.mark.parametrize("origin", ["web", "telegram", "telegram_reply", "web_row"])
+def test_unified_ordinal_uses_latest_query_unless_quoted(lab, shared_oa, chats, reordered_unified_lists, origin):
+    original, latest = reordered_unified_lists
+    quoted = origin in ("telegram_reply", "web_row")
+    if origin == "web_row":
+        first = next(m for m in view(lab)["messages"] if m.get("oaRows"))
+        answer, task_id = shared_oa(first["oaRows"]["prefix"] + " 第 1 项待办")
+    elif origin == "web":
+        answer, task_id = shared_oa("办理第 1 项待办")
+    else:
+        result = chats("办理第 1 项待办", reply=original.mid if quoted else None)
+        answer, task_id = result.text, result.task
+    assert task_id, answer
+    task = lab.service.tasks.get_task(task_id, user_subject=OWNER)
+    command = task["summary"]["command"]
+    assert task["status"] == "waiting_user"
+    assert command["sourceTaskId"] == (original.task if quoted else latest)
+    assert command["affairIds"] == ["synthetic-settlement" if quoted else "synthetic-punch"]
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    assert not lab.oa.writes
+
+
+def test_unified_workflow_preview_keeps_latest_row_number(lab, chats, reordered_unified_lists):
+    _, latest = reordered_unified_lists
+    preview = chats("办理所有的业务结算单")
+    assert preview.task == latest and "匹配 1 项" in preview.text and "第 2 项" in preview.text, preview.text
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize(
+    "request_text,expected",
+    [("办理所有的请假申请", "没有符合条件"), ("办理第 3 项待办", "只能选择")],
+)
+def test_unified_missing_workflow_or_row_never_falls_back(
+    lab, shared_oa, reordered_unified_lists, request_text, expected
+):
+    answer, task_id = shared_oa(request_text)
+    assert not task_id and expected in answer, answer
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_candidates").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE profile!='query'").fetchone()
+    assert not lab.oa.writes
+
+
 def test_unified_new_conversation_list_ignores_stale_list_on_other_bot(lab, shared_oa, chats):
     from agentbridge.core import conversation_heads, conversations
 

@@ -50,7 +50,7 @@ def _check(service, db, row, system, read):
     return credential
 
 
-def begin(service, host, claim, system, *, read=False, existing=None):
+def begin(service, host, claim, system, *, read=False, existing=None, query_filter=None):
     from .conversation_skills import _authorized
 
     row = claim.row
@@ -103,6 +103,9 @@ def begin(service, host, claim, system, *, read=False, existing=None):
             pendingRead=read,
             grantRevision=service.user_grants.get(subject)["revision"],
         )
+        if query_filter is not None:
+            # Pin the bounded display criteria only. Never carry a prepare action through login.
+            pin["pendingFilter"] = query_filter
         response = service.start_login(
             user_subject=subject,
             expected_principal_ref=None,
@@ -127,7 +130,8 @@ def begin(service, host, claim, system, *, read=False, existing=None):
                         (tid, row["id"], subject, row["conversation"], row["epoch"], authority, code),
                     )
                 return pending._read(
-                    service, subject, registration, claim, tid, authority, code, allow_login=False
+                    service, subject, registration, claim, tid, authority, code, allow_login=False,
+                    query_filter=query_filter,
                 )
             service.tasks.complete_task(
                 user_subject=subject, task_id=tid, reason="session_verified", causation_ref=row["id"]
@@ -233,8 +237,12 @@ def resume(service, subject, tid, record, pin):
                 connection=db,
             )
         current = pending.checked_query(db, subject, tid, op["operation_id"])
-        answer = (pending._list(None, current["items"], labeled=True)[0] if current is not None
-                  else "OA 登录已验证。" + pending.INCOMPLETE)
+        if current is None:
+            answer = "OA 登录已验证。" + pending.INCOMPLETE
+        elif "pendingFilter" in pin:
+            answer = pending.filtered_lookup(current["items"], pin["pendingFilter"])
+        else:
+            answer = pending._list(None, current["items"], labeled=True)[0]
         choice = db.execute("""SELECT json_extract(options,'$.digestSelection')
             FROM conversation_turn_contexts WHERE turn=?""", (origin["id"],)).fetchone()
         if current is not None and choice and choice[0]:

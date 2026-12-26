@@ -187,11 +187,7 @@ def history(service, db, turn):
             return
         if task["kind"] == "query":
             items = _rows(db, source, fresh=False)
-            visible = _visible(source, items)
-            annotated, _ = _list(None, items, labeled=True)
-            lines = (annotated if source["answer"].startswith(annotated) else _list(None, items)[0]).splitlines()
-            if visible:
-                lines.pop()
+            _, lines = _verified_projection(source, items)
             return "历史清单（只读） · 请重新查询 OA 待办后办理。\n" + "\n".join(lines)
         result = conversation_cards.result_text(db, task)
         return "历史办理（只读） · " + (result or "请先核实原办理进度，勿重复提交。")
@@ -284,7 +280,82 @@ def _labeled_line(number, item):
     return number, f"第 {number} 项　〔{name or '暂不支持办理'}〕{title}"
 
 
+def match_oa_items(items: list[dict], *, keyword: str | None, workflow: str | None) -> list[tuple[int, dict]]:
+    kw_lower = keyword.lower() if keyword else None
+    matched: list[tuple[int, dict]] = []
+    for num, item in enumerate(items, 1):
+        title = _public_label(item.get("title")) or ""
+        wf = pending_workflow(item)
+        if workflow and wf != workflow:
+            continue
+        if kw_lower and kw_lower not in title.lower():
+            continue
+        matched.append((num, item))
+    return matched
+
+
+def check_filter(query_filter):
+    if not isinstance(query_filter, dict) or set(query_filter) != {"keyword", "workflow", "notice"}:
+        raise PendingError.changed()
+    keyword, workflow, notice_kind = query_filter["keyword"], query_filter["workflow"], query_filter["notice"]
+    if (
+        not (keyword or workflow)
+        or keyword is not None and (not keyword or _public_label(keyword, 80) != keyword)
+        or workflow is not None and (not isinstance(workflow, str) or workflow not in WORKFLOW_NAMES)
+        or notice_kind not in (None, "no_list", "readonly")
+    ):
+        raise PendingError.changed()
+    return keyword, workflow, notice_kind
+
+
+def filtered_lookup(items, query_filter):
+    """Apply the original normalized filters to an authoritative read, including after login."""
+    keyword, workflow, notice_kind = check_filter(query_filter)
+    matched = match_oa_items(items, keyword=keyword, workflow=workflow)
+    parts = []
+    if workflow:
+        parts.append(f"类别「{WORKFLOW_NAMES.get(workflow, workflow)}」")
+    if keyword:
+        parts.append(f"标题包含「{keyword}」")
+    criteria = "且".join(parts)
+    prefix = "按本轮只读要求已先查询 OA 待办，未生成审批卡。\n" if notice_kind == "readonly" else ""
+    extra_footer = "（当前会话原无待办清单，本次已先只读查询，未生成审批卡。）" if notice_kind == "no_list" else ""
+    if not matched:
+        return (
+            f"{prefix}已查询你的 OA 待办（共 {len(items)} 项），"
+            f"未找到符合条件（{criteria}）的待办。本次未生成审批卡，未提交。{extra_footer}"
+        )
+    lines = [f"{prefix}已查询你的 OA 待办（共 {len(items)} 项），找到 {len(matched)} 项符合条件（{criteria}）："]
+    size = 0
+    shown_nums: list[int] = []
+    for num, item in matched[:20]:
+        valid_num, line = _labeled_line(num, item)
+        size += len(line.encode("utf-16-le")) // 2 + 1
+        if size > 2300:
+            lines.append("其余匹配事项未显示，不能按本结果选择。")
+            break
+        lines.append(line)
+        if valid_num is not None:
+            shown_nums.append(valid_num)
+    if len(matched) > 20:
+        lines.append(f"（仅展示前 20 项，共 {len(matched)} 项匹配）")
+    if shown_nums:
+        first_num = shown_nums[0]
+        lines.append(
+            f"如需核对并办理，请发送「办理第 {first_num} 项」；"
+            f"查看详情可发送「查看最近清单第 {first_num} 项详情」。本次未生成审批卡，未提交。{extra_footer}"
+        )
+    else:
+        lines.append(f"本次未生成审批卡，未提交。{extra_footer}")
+    return "\n".join(lines)
+
+
 def _visible(source, items):
+    return _verified_projection(source, items)[0]
+
+
+def _verified_projection(source, items):
+    """Derive selectable ordinals and display-only history from the same verified reply."""
     answer = source["answer"] or ""
     if source["reply_hash"] != sha256(answer.encode()).hexdigest():
         raise PendingError.changed()
@@ -296,26 +367,34 @@ def _visible(source, items):
             legacy="\n10 分钟内勾选或回复" in answer,
         )
     if answer == shown or answer.startswith(shown + "\n"):
-        return visible
+        lines = shown.splitlines()
+        # Old list codes and action instructions cannot be reused after login.
+        lines[0] = f"OA 待办清单（共 {len(items)} 项）"
+        if visible:
+            lines.pop()
+        return visible, lines
     # Central-signed filtered lookup replies expose only the exact canonical
     # rows shown to the user; unseen items remain unselectable.
     filtered_prefix = f"已查询你的 OA 待办（共 {len(items)} 项），"
     lines = answer.splitlines()
-    if lines and (
-        lines[0].startswith(filtered_prefix)
-        or (
-            len(lines) >= 2
-            and lines[0] == "按本轮只读要求已先查询 OA 待办，未生成审批卡。"
-            and lines[1].startswith(filtered_prefix)
-        )
-    ):
-        shown_lines = set(lines)
+    if lines and lines[0] == "按本轮只读要求已先查询 OA 待办，未生成审批卡。":
+        lines.pop(0)
+    if lines and lines[0].startswith(filtered_prefix):
+        header = _public_label(lines[0])
+        if not header:
+            raise PendingError.changed()
+        displayed = [header]
+        shown_lines = set(lines[1:])
         matched_visible = set()
         for number, item in enumerate(items, 1):
             num, line = _labeled_line(number, item)
-            if num is not None and line in shown_lines:
-                matched_visible.add(num)
-        return matched_visible
+            if line in shown_lines:
+                displayed.append(line)
+                if num is not None:
+                    matched_visible.add(num)
+        displayed.extend(line for line in lines[1:] if line == "其余匹配事项未显示，不能按本结果选择。"
+                         or re.fullmatch(r"（仅展示前 20 项，共 [0-9]+ 项匹配）", line))
+        return matched_visible, displayed
     raise PendingError.changed()
 
 
@@ -363,13 +442,24 @@ def matching_numbers(db, service, source, items, workflow):
     return {n for n, item in enumerate(items, 1) if item["affair_id"] in ids}
 
 
-def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=False, service=None):
+def latest_query(db, row):
+    """Newest preceding query, including attempts that cannot be used as a list."""
+    return db.execute(
+        """SELECT p.task, p.operation, t.state FROM conversation_pending p
+           JOIN conversation_turns t ON t.id=p.turn
+           WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
+           AND t.ticket<? ORDER BY t.ticket DESC LIMIT 1""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+    ).fetchone()
+
+
+def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=False, service=None, scope=None):
     selected = selection(claim.message)
     if not selected and not list_only:
         raise PendingError(_CLARIFY)
     if list_only:
         from .conversation_oa_selection import scope_request
-        scope = scope_request(claim.message)
+        scope = scope or scope_request(claim.message)
         selected = scope.explicit
     code, numbers = (selected.code,selected.numbers) if selected else ("",())
     row = claim.row
@@ -405,6 +495,19 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
            AND p.operation IS NULL AND p.code IS NULL AND t.ticket<?""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"]),
     ).fetchone()[0]
+    # Bind the source before filtering by visibility, category, expiry or row.
+    # A native reply, a signed row/candidate or an explicit task keeps its source.
+    recent = ("最新" in claim.message or "最近" in claim.message) if list_only else selected.recent
+    latest_only = recent or (unified and not (code or task))
+    if unified and latest_only:
+        newest = latest_query(db, row)
+        if newest and (newest["state"] != "answered" or not newest["operation"]):
+            raise PendingError(INCOMPLETE, outcome="reselect", reason="pending_incomplete")
+        if newest and task and task != newest["task"]:
+            raise PendingError("引用与最近清单不同，请重新查看最近清单。")
+        if newest:
+            task = newest["task"]
+    source_task = None if not unified and not list_only and selected.recent else task
     sources = db.execute(
         """SELECT p.*,t.answer,t.state,t.id,t.created,t.endpoint,t.host,d.reply_hash FROM conversation_pending p JOIN conversation_turns t
            ON t.id=p.turn AND t.subject=p.subject AND t.conversation=p.conversation AND t.epoch=p.epoch
@@ -414,7 +517,7 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
            AND (? IS NULL OR t.ticket IN (SELECT value FROM json_each(?)))
            ORDER BY t.ticket DESC""",
         (row["subject"], row["conversation"], row["epoch"], boundary or 0, row["ticket"], code, code,
-         None if not list_only and selected.recent else task, task,
+         source_task, source_task,
          visible_turns, visible_turns),
     ).fetchall()
     if not sources:
@@ -435,13 +538,9 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
         if not (code or task):
             sources = [source for source in sources
                        if source["authority"] == authority or not history(service, db, source)]
-    latest_only = list_only and ("最新" in claim.message or "最近" in claim.message)
-    if ctx and (latest_only or not list_only and selected.recent or unified and not (code or task)):
-        newest=db.execute("""SELECT p.task FROM conversation_pending p JOIN conversation_turns t ON t.id=p.turn
-            WHERE p.subject=? AND p.conversation=? AND p.epoch=? AND p.profile='query'
-            AND t.ticket<? AND t.state='answered' ORDER BY t.ticket DESC LIMIT 1""",
-            (row["subject"],row["conversation"],row["epoch"],row["ticket"])).fetchone()
-        if not newest or newest[0]!=sources[0]["task"]:
+    if ctx and recent and not unified:
+        newest = latest_query(db, row)
+        if not newest or newest["state"] != "answered" or newest["task"] != sources[0]["task"]:
             raise PendingError("引用与最近清单不同，请重新查看最近清单。")
     if list_only and not latest_only and len(sources) > 1 and scope.workflow:
         relevant = []
@@ -452,26 +551,6 @@ def _chosen(db, claim, authority, *, fresh=True, switching=False, list_only=Fals
             if matching_numbers(db, service, item, rows, scope.workflow):
                 relevant.append(item)
         sources = relevant or sources[:1]
-    if unified and ctx and len(sources) > 1 and not latest_only and (list_only or not selected.recent):
-        # Compare all cohort members *before* filtering on TTL or handling
-        # state. A completed #1 and a replacement #1 are different targets.
-        maps = set()
-        for item in sources:
-            if item["authority"] != authority or item["state"] != "answered":
-                raise PendingError.changed()
-            rows = _rows(db, item, fresh=False)
-            maps.add(actions._hash([rows, sorted(_visible(item, rows))]))
-        if len(maps) != 1:
-            names = {"nanobot": "NanoBot", "pi": "Pi", "openclaw": "OpenClaw"}
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-            zone = ZoneInfo("Asia/Shanghai")
-            labels = [names.get(item["host"], "工作台") + " " +
-                      datetime.fromtimestamp(item["created"], zone).strftime("%m-%d %H:%M")
-                      for item in sources[:3]]
-            raise ChooseList("有多份不同清单（" + "、".join(labels) +
-                             "）。请引用原清单，或明确说「最近清单第几项」。本次未办理。")
-        sources = sources[:1]
     if list_only and not latest_only and len(sources)>1:
         rows=_rows(db,sources[0],fresh=fresh)
         def identity(items):
@@ -756,7 +835,7 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
     return task_id, command, binding
 
 
-def _read(service, subject, host, claim, task_id, authority, code, *, allow_login=True):
+def _read(service, subject, host, claim, task_id, authority, code, *, allow_login=True, query_filter=None):
     result = service.invoke(
         user_subject=subject,
         capability_name=CAPABILITY,
@@ -773,7 +852,9 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
         if (allow_login and result["status"] == "requires_user_action"
                 and (result.get("error") or {}).get("code") == "LOGIN_REQUIRED"):
             from . import conversation_login
-            return conversation_login.begin(service,host,claim,"oa",read=True,existing=task_id)
+            return conversation_login.begin(
+                service, host, claim, "oa", read=True, existing=task_id, query_filter=query_filter
+            )
         message = "未取得完整待办清单，请检查登录状态后重新查询。"
         error_code = (result.get("error") or {}).get("code") or "OA_PENDING_QUERY_FAILED"
         with store_transaction(service.tasks) as db:
@@ -826,6 +907,8 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
         if claim.row.get("context", {}).get("options", {}).get("digestSelection"):
             from . import service_events
             review = service_events.review_selection(service, db, claim.row, pending["items"])
+    if query_filter is not None:
+        return direct(filtered_lookup(pending["items"], query_filter), "continue", "pending_list")
     shown, visible = _list(None, pending["items"], labeled=True)
     if review:
         shown += "\n" + review
@@ -949,7 +1032,7 @@ def _refresh(service, claim, registration, still_active, authority, source):
                 digest=actions._hash(result["result"]), authority=authority)
 
 
-def start(service, subject, host, claim, *, still_active, attach, choice=None):
+def start(service, subject, host, claim, *, still_active, attach, choice=None, query_filter=None):
     """Create and associate a fresh task atomically. Never authorize or commit."""
     kind = intent(claim.message)
     row = claim.row
@@ -1018,7 +1101,7 @@ def start(service, subject, host, claim, *, still_active, attach, choice=None):
                 require_coordinator_lease=True,
                 expected_lease_version=lease["version"],
             )
-            result = _read(service, subject, registration, claim, task_id, authority, code)
+            result = _read(service, subject, registration, claim, task_id, authority, code, query_filter=query_filter)
             if result["reason"] == "pending_incomplete":
                 raise PendingError(result["reply"], outcome=result["outcome"], reason=result["reason"])
             return {"taskId": task_id, "profile": kind, "skill": None, **result}

@@ -408,6 +408,114 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
     assert all(not a["processed"] for a in oa_lab.oa.data["affairs"].values())
 
 
+def _filtered_query(lab, keyword, *, action="oa_pending_lookup"):
+    req, opened = lab.open_turn(f"帮我查一下 OA 待办里标题含{keyword}的月度考勤，先只查，不建卡")
+    response = lab.op(
+        req, "propose", turnId=opened["turnId"], snapshotId=opened["snapshotId"],
+        proposal={"action": action, "arguments": {"query": keyword, "workflow_type": "月度考勤"}},
+    )
+    assert response["mode"] == "direct"
+    assert lab.op(req, "finish", turnId=opened["turnId"], snapshotId=response["snapshotId"],
+                  answer=response["directReply"]) == {"allowed": True}
+    return response["directReply"]
+
+
+def _web_messages(lab):
+    with lab.service.tasks._connect() as db:
+        return conv.view(db, OA_OWNER, lab.routes, service=lab.service)["messages"]
+
+
+@pytest.mark.parametrize("action", ["oa_pending_detail", "oa_pending_prepare"])
+def test_proposal_uses_only_visible_rows_of_the_latest_query(oa_lab, action):
+    _filtered_query(oa_lab, "样本一")
+    _filtered_query(oa_lab, "样本二")
+    key, opened = oa_lab.open_turn("帮我找一下样本一那条单子核对下")
+    response = oa_lab.op(
+        key, "propose", turnId=opened["turnId"], snapshotId=opened["snapshotId"],
+        proposal={"action": action, "arguments": {"title_keyword": "样本一"}},
+    )
+    assert "未找到" in response["directReply"] and "第 1 项" not in response["directReply"]
+    assert oa_lab.op(key, "finish", turnId=opened["turnId"], snapshotId=response["snapshotId"],
+                     answer=response["directReply"]) == {"allowed": True}
+    with oa_lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM interactions").fetchone()
+    assert not oa_lab.oa.writes
+
+
+def test_filtered_history_preserves_criteria_numbers_and_empty_results_after_signin(oa_lab):
+    svc = oa_lab.service
+    assert "未找到符合条件" in _filtered_query(oa_lab, "没有匹配")
+    assert "第 2 项" in _filtered_query(oa_lab, "样本二", action="oa_pending_prepare")
+    session = svc.sessions.find(user_subject=OA_OWNER, system_id="oa")
+    sid = session["session_id"]
+    svc.sessions.mark_expired(sid)
+    assert not _web_messages(oa_lab)
+    svc.sessions.mark_awaiting_login(sid)
+    svc.sessions.activate(sid, observed_principal_ref=session["expected_principal_ref"])
+    empty, filtered = _web_messages(oa_lab)
+    assert "未找到符合条件" in empty["text"] and "没有匹配" in empty["text"]
+    assert "第 2 项" not in empty["text"] and "样本二" not in empty["text"]
+    assert "类别「月度考勤」且标题包含「样本二」" in filtered["text"]
+    assert "第 2 项" in filtered["text"] and "月度考勤确认单" in filtered["text"]
+    for message in (empty, filtered):
+        assert message["readOnlyHistory"] and "oaRows" not in message and "task" not in message
+        assert not any(t in message["text"] for t in ("第 1 项", "样本一", "勾选", "请发送", "查看最近清单"))
+    assert not oa_lab.oa.writes
+
+
+@pytest.mark.parametrize("mode,keyword", [
+    ("expired", "样本二"), ("during", "样本二"), ("expired", "没有匹配"), ("partial", "样本二"),
+])
+def test_login_resumes_only_filtered_read_and_never_exposes_omitted_rows(oa_lab, monkeypatch, mode, keyword):
+    from agentbridge.core.workspace_oa_login import reconcile
+
+    svc = oa_lab.service
+    session = svc.sessions.find(user_subject=OA_OWNER, system_id="oa")
+    sid = session["session_id"]
+    if mode == "during":
+        invoke = svc.invoke
+
+        def expire_on_read(**kw):
+            monkeypatch.setattr(svc, "invoke", invoke)
+            svc.sessions.mark_expired(sid)
+            return invoke(**kw)
+
+        monkeypatch.setattr(svc, "invoke", expire_on_read)
+    else:
+        svc.sessions.mark_expired(sid)
+    assert "登录" in _filtered_query(oa_lab, keyword, action="oa_pending_prepare")
+    task_id = _web_messages(oa_lab)[-1]["task"]["taskId"]
+    task = svc.tasks.get_task(task_id, user_subject=OA_OWNER)
+    rec = svc.interactions.get(task["current_interaction_id"], user_subject=OA_OWNER)
+    ident = rec["resume_spec"]["challengeId"]
+    csrf = svc.challenges.issue_csrf(ident)
+    svc.challenges.claim(ident, csrf_token=csrf, csrf_cookie=csrf)
+    principal = session["expected_principal_ref"]
+    svc.sessions.activate(sid, observed_principal_ref=principal)
+    svc.challenges.complete(ident, result={"principal": principal})
+    if mode == "partial":
+        oa_lab.oa.arm("pending_partial")
+    reconcile(svc, None)
+    reconcile(svc, None)
+    resumed = _web_messages(oa_lab)[-1]
+    if mode != "partial":
+        assert f"类别「月度考勤」且标题包含「{keyword}」" in resumed["text"]
+    assert "样本一" not in resumed["text"] and "第 1 项" not in resumed["text"]
+    if mode == "partial":
+        assert pending.INCOMPLETE in resumed["text"] and "样本二" not in resumed["text"]
+        assert not resumed.get("oaRows") and not resumed.get("task")
+    elif keyword == "样本二":
+        assert "第 2 项" in resumed["text"]
+        assert [entry["number"] for entry in resumed["oaRows"]["rows"]] == [2]
+    else:
+        assert "未找到符合条件" in resumed["text"]
+        assert not (resumed.get("oaRows") or {}).get("rows")
+    with svc.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM conversation_pending WHERE profile='query'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM interactions WHERE interaction_type!='credential'").fetchone()[0] == 0
+    assert not oa_lab.oa.writes
+
+
 def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_lab):
     service = oa_lab.service
 

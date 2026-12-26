@@ -31,6 +31,7 @@ from . import conversations as conv
 from .business_skills import SkillRejected
 from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
+from .conversation_pending import match_oa_items as _match_oa_items
 from .conversation_oa_selection import WORKFLOW_NAMES
 from .quick_queries import CAPABILITY as OA_PENDING_CAPABILITY
 from .store_transactions import store_transaction
@@ -146,27 +147,6 @@ def _has_capability_grant(service, subject: str, capability: str) -> bool:
     return bool(grant and perm in set(grant.get("permissions") or ()))
 
 
-def _active_oa_list_summary(db, subject: str, conversation: str, epoch: int) -> dict | None:
-    row = db.execute(
-        """SELECT p.task, p.operation, p.code, p.source_hash, t.ticket
-           FROM conversation_pending p
-           JOIN conversation_turns t ON t.id = p.turn
-           WHERE p.subject=? AND p.conversation=? AND p.epoch=?
-             AND p.profile='query' AND p.operation IS NOT NULL AND t.state='answered'
-           ORDER BY t.ticket DESC LIMIT 1""",
-        (subject, conversation, epoch),
-    ).fetchone()
-    if not row:
-        return None
-    return {
-        "task": row["task"],
-        "operation": row["operation"],
-        "code": row["code"],
-        "source_hash": row["source_hash"],
-        "ticket": row["ticket"],
-    }
-
-
 def available_proposals(service, db, row: dict, subject: str) -> dict | None:
     """Build the permission-filtered v1 proposal bundle for an ordinary turn."""
     if not service or not subject:
@@ -181,7 +161,8 @@ def available_proposals(service, db, row: dict, subject: str) -> dict | None:
     actions_spec: list[dict] = []
     if _has_capability_grant(service, subject, OA_PENDING_CAPABILITY):
         actions_spec.append({"action": "oa_pending_lookup", "effect": "read"})
-        if _active_oa_list_summary(db, subject, row["conversation"], row["epoch"]):
+        last = pending.latest_query(db, row)
+        if last and last["state"] == "answered" and last["operation"]:
             actions_spec.append({"action": "oa_pending_detail", "effect": "read"})
         oa_skill = by_id.get("oa-pending")
         if oa_skill and task_actions_on and any(
@@ -440,68 +421,6 @@ def _normalize_workflow_type(value) -> str | None:
     return _WORKFLOW_ALIASES.get(text) or _WORKFLOW_ALIASES.get(text.lower())
 
 
-def _match_oa_items(items: list[dict], *, keyword: str | None, workflow: str | None) -> list[tuple[int, dict]]:
-    from agentbridge.adapters.seeyon_pending_batch import pending_workflow
-
-    kw_lower = keyword.lower() if keyword else None
-    matched: list[tuple[int, dict]] = []
-    for num, item in enumerate(items, 1):
-        title = pending._public_label(item.get("title")) or ""
-        wf = pending_workflow(item)
-        if workflow and wf != workflow:
-            continue
-        if kw_lower and kw_lower not in title.lower():
-            continue
-        matched.append((num, item))
-    return matched
-
-
-def _format_filtered_lookup(
-    items: list[dict],
-    matched: list[tuple[int, dict]],
-    *,
-    keyword: str | None,
-    workflow: str | None,
-    notice_kind: str | None = None,
-) -> str:
-    parts = []
-    if workflow:
-        parts.append(f"类别「{WORKFLOW_NAMES.get(workflow, workflow)}」")
-    if keyword:
-        parts.append(f"标题包含「{keyword}」")
-    criteria = "且".join(parts)
-    prefix = "按本轮只读要求已先查询 OA 待办，未生成审批卡。\n" if notice_kind == "readonly" else ""
-    extra_footer = "（当前会话原无待办清单，本次已先只读查询，未生成审批卡。）" if notice_kind == "no_list" else ""
-    if not matched:
-        return (
-            f"{prefix}已查询你的 OA 待办（共 {len(items)} 项），"
-            f"未找到符合条件（{criteria}）的待办。本次未生成审批卡，未提交。{extra_footer}"
-        )
-    lines = [f"{prefix}已查询你的 OA 待办（共 {len(items)} 项），找到 {len(matched)} 项符合条件（{criteria}）："]
-    size = 0
-    shown_nums: list[int] = []
-    for num, item in matched[:20]:
-        valid_num, line = pending._labeled_line(num, item)
-        size += len(line.encode("utf-16-le")) // 2 + 1
-        if size > 2300:
-            lines.append("其余匹配事项未显示，不能按本结果选择。")
-            break
-        lines.append(line)
-        if valid_num is not None:
-            shown_nums.append(valid_num)
-    if len(matched) > 20:
-        lines.append(f"（仅展示前 20 项，共 {len(matched)} 项匹配）")
-    if shown_nums:
-        first_num = shown_nums[0]
-        lines.append(
-            f"如需核对并办理，请发送「办理第 {first_num} 项」；"
-            f"查看详情可发送「查看最近清单第 {first_num} 项详情」。本次未生成审批卡，未提交。{extra_footer}"
-        )
-    else:
-        lines.append(f"本次未生成审批卡，未提交。{extra_footer}")
-    return "\n".join(lines)
-
-
 def _execute_oa_pending_lookup(
     service, subject, token, host, claim, args, still_active, *, notice_kind: str | None = None
 ):
@@ -510,40 +429,32 @@ def _execute_oa_pending_lookup(
     if args.get("workflow_type") and workflow is None and not keyword:
         # Preserve an unrecognized workflow label as a safe title keyword fallback.
         keyword = _clean_text(args.get("workflow_type"), max_len=_MAX_KEYWORD_LEN)
+    query_filter = dict(keyword=keyword, workflow=workflow, notice=notice_kind) if keyword or workflow else None
+    if query_filter:
+        pending.check_filter(query_filter)
     query_claim = replace(claim, message="查询我的 OA 待办")
-    with service.tasks._connect() as db:
-        session = actions._oa_session(db, subject)
-    if session and session["state"] in ("expired", "awaiting_login"):
+    try:
+        result = pending.start(
+            service,
+            subject,
+            host,
+            query_claim,
+            still_active=still_active,
+            choice=None,
+            query_filter=query_filter,
+            attach=lambda db, tid, k: tasks._attach(db, service, host, query_claim, tid, k),
+        )
+    except pending.PendingError as exc:
+        if exc.reason != "oa_login":
+            raise
         from . import conversation_login
-        return conversation_login.begin(service, host, query_claim, "oa", read=True)
-    result = pending.start(
-        service,
-        subject,
-        host,
-        query_claim,
-        still_active=still_active,
-        choice=None,
-        attach=lambda db, tid, k: tasks._attach(db, service, host, query_claim, tid, k),
-    )
+        return conversation_login.begin(service, host, query_claim, "oa", read=True, query_filter=query_filter)
     if result.get("reason") == "oa_login":
         return quality.direct(result["reply"], result.get("outcome", "continue"), "oa_login", purpose="task")
     reply = result["reply"]
-    if keyword or workflow:
-        with service.tasks._connect() as db:
-            db.execute("BEGIN")
-            src = db.execute(
-                "SELECT * FROM conversation_pending WHERE task=? AND subject=?",
-                (result["taskId"], subject),
-            ).fetchone()
-            if src and src["operation"]:
-                items = pending._rows(db, src, fresh=False)
-                matched = _match_oa_items(items, keyword=keyword, workflow=workflow)
-                reply = _format_filtered_lookup(
-                    items, matched, keyword=keyword, workflow=workflow, notice_kind=notice_kind
-                )
-    elif notice_kind == "readonly":
+    if not query_filter and notice_kind == "readonly":
         reply = reply + "\n按本轮只读要求仅查询待办清单，未生成审批卡、未提交。"
-    elif notice_kind == "no_list":
+    elif not query_filter and notice_kind == "no_list":
         reply = reply + "\n当前会话原无 OA 待办清单，本次已先只读查询，未生成审批卡。请确认序号后再发送「办理第 1 项」。"
     return tasks._reply(
         service,
@@ -555,27 +466,42 @@ def _execute_oa_pending_lookup(
     )
 
 
-def _execute_oa_pending_detail(service, subject, host, claim, args, still_active):
+def _proposal_list(service, subject, claim):
+    """Resolve against the same signed, visible list as a numbered command."""
+    from .conversation_oa_selection import Scope
+
     row = claim.row
+    context = row.get("context") or {}
+    quoted = context.get("selected") or context.get("options", {}).get("priorPick")
+    if not quoted and re.search(r"(?:上一次|上一份|之前|上回|较早|最早|第一份|原来|先前|上次)的?(?:OA)?(?:待办)?(?:清单|列表)", claim.message):
+        raise pending.PendingError("请引用之前的清单或在原清单中勾选事项，本次未操作。")
     with service.tasks._connect() as db:
         db.execute("BEGIN")
-        pending._authority(service, db, subject)
-        src = _active_oa_list_summary(db, subject, row["conversation"], row["epoch"])
-        if not src:
-            return quality.direct(
-                "当前会话还没有 OA 待办清单，请先发送「查询我的 OA 待办」。本次未操作。",
-                "clarify",
-                "proposal_no_list",
-                purpose="task",
-            )
-        items = pending._rows(db, {**src, "subject": subject}, fresh=False)
+        authority = pending._authority(service, db, subject)
+        if not quoted and not pending.latest_query(db, row):
+            return None, [], set()
+        src, items, _ = pending._chosen(
+            db, claim, authority, fresh=False, list_only=True, service=service, scope=Scope()
+        )
+        return src, items, pending._visible(src, items)
+
+
+def _execute_oa_pending_detail(service, subject, host, claim, args, still_active):
+    src, items, visible = _proposal_list(service, subject, claim)
+    if not src:
+        return quality.direct(
+            "当前会话还没有 OA 待办清单，请先发送「查询我的 OA 待办」。本次未操作。",
+            "clarify",
+            "proposal_no_list",
+            purpose="task",
+        )
     num = args.get("item_number")
     keyword = _keyword_arg(args)
     target_num = None
     if isinstance(num, int) and not isinstance(num, bool) and 1 <= num <= len(items):
         target_num = num
     elif keyword:
-        matched = _match_oa_items(items, keyword=keyword, workflow=None)
+        matched = [(n, item) for n, item in _match_oa_items(items, keyword=keyword, workflow=None) if n in visible]
         if not matched:
             return quality.direct(
                 f"当前会话的 OA 待办清单中未找到包含「{keyword}」的事项；如需更新列表，请发送「查询我的 OA 待办」。本次未操作。",
@@ -599,7 +525,7 @@ def _execute_oa_pending_detail(service, subject, host, claim, args, still_active
             "proposal_scope",
             purpose="task",
         )
-    detail_claim = replace(claim, message=f"查看最近清单第 {target_num} 项详情")
+    detail_claim = replace(claim, message=f"查看清单 {src['code']} 第 {target_num} 项详情")
     result = pending.start(
         service,
         subject,
@@ -618,13 +544,8 @@ def _execute_oa_pending_detail(service, subject, host, claim, args, still_active
 
 
 def _execute_oa_pending_prepare(service, subject, token, host, claim, args, still_active):
-    row = claim.row
-    with service.tasks._connect() as db:
-        db.execute("BEGIN")
-        pending._authority(service, db, subject)
-        src = _active_oa_list_summary(db, subject, row["conversation"], row["epoch"])
-        items = pending._rows(db, {**src, "subject": subject}, fresh=False) if src else None
-    if not src or items is None:
+    src, items, visible = _proposal_list(service, subject, claim)
+    if not src:
         # Never jump straight to opening a write card without an active list in
         # this conversation: perform a read-only lookup first so the user sees
         # exact authoritative item numbers before choosing to prepare.
@@ -652,7 +573,7 @@ def _execute_oa_pending_prepare(service, subject, token, host, claim, args, stil
                 seen.add(n)
                 selected_nums.append(n)
     elif keyword:
-        matched = _match_oa_items(items, keyword=keyword, workflow=None)
+        matched = [(n, item) for n, item in _match_oa_items(items, keyword=keyword, workflow=None) if n in visible]
         if not matched:
             return quality.direct(
                 f"当前待办清单中未找到标题包含「{keyword}」的事项。如需更新列表，请发送「查询我的 OA 待办」；本次未发起办理。",
@@ -681,7 +602,7 @@ def _execute_oa_pending_prepare(service, subject, token, host, claim, args, stil
         )
 
     ordinal_text = "、".join(str(n) for n in selected_nums)
-    prep_claim = replace(claim, message=f"办理最近清单第 {ordinal_text} 项待办")
+    prep_claim = replace(claim, message=f"办理清单 {src['code']} 第 {ordinal_text} 项待办")
     result = pending.start(
         service,
         subject,
