@@ -50,6 +50,8 @@ def _context(row, proof):
         "project_anchor", "capability", "start_date", "end_date_exclusive",
         "date_basis", "matching", "parents", "pinned",
     )
+    if "weekly" in proof:
+        fields += ("weekly",)
     return json.dumps(
         ["shared-log-v1", row["subject"], row["conversation"], row["epoch"],
          *[proof.get(k) for k in fields]], sort_keys=True
@@ -57,9 +59,13 @@ def _context(row, proof):
 
 
 def seal(service, row, proof, parents, pinned):
-    """Preserve a unique parent only after an entire authorized read succeeded."""
+    """Seal the permitted parent locators only after the entire read succeeded."""
     proof.update(parents=len(parents), pinned=pinned)
     payload = next(iter(parents.values())) if len(parents) == 1 else None
+    if "weekly" in proof:
+        # Numbering follows the verified read order. Never reveal a private
+        # parent ID or use a model-supplied citation as a database selector.
+        payload = list(parents.values())
     proof["log_receipt"] = service.session_states.protector.protect(
         json.dumps(payload).encode(), context=_context(row, proof)
     ).hex()
@@ -78,13 +84,19 @@ def unseal(service, row, proof):
 def require_verified_read(db, service, subject, proof):
     """Old summaries without proof cannot become sources for new turns."""
     origin = db.execute(
-        "SELECT subject, conversation, epoch, state FROM conversation_turns WHERE id=? AND subject=?",
-        (proof["turn_id"], subject),
+        """SELECT subject, conversation, epoch, state, CASE WHEN ? THEN answer END AS answer
+           FROM conversation_turns WHERE id=? AND subject=?""",
+        ("weekly" in proof, proof["turn_id"], subject),
     ).fetchone()
     # During the original read, revalidation precedes receipt issuance.
     # Unpublished probes have no durable turn and cannot feed shared history.
     if origin and (origin["state"] == "answered" or "matching" in proof):
-        unseal(service, origin, proof)
+        parents = unseal(service, origin, proof)
+        if "weekly" in proof:
+            _check(isinstance(parents, list) and len(parents) == proof["matching"] == proof["parents"])
+            if origin["state"] == "answered":
+                _check(isinstance(origin["answer"], str)
+                       and sha256(origin["answer"].encode()).hexdigest() == proof["weekly"]["answer_sha256"])
 
 
 def check_page(page, direction, basis):

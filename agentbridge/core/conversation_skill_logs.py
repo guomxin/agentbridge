@@ -279,7 +279,7 @@ def coverage_note(sid, scope, count):
     return note
 
 
-def read_logs(service, subject, binding, scope, authorize):
+def read_logs(service, subject, binding, scope, authorize, *, windows=None):
     """Recheck every actual read and fail closed on drift, partial pages or excess material."""
     sid = scope["source_id"]
     runtime = IndependentDatabase(service.home)
@@ -298,6 +298,8 @@ def read_logs(service, subject, binding, scope, authorize):
         base.update(date_basis=scope["date_basis"], mode="feedback")
     if scope.get("project_id"):
         base["project_id"] = scope["project_id"]
+    if scope.get("weekly") and scope.get("keyword"):
+        base["keyword"] = scope["keyword"]
     if "parent" in scope:
         base["log_id"] = scope["parent"]["id"]
     logs, parents = {}, {}
@@ -321,7 +323,7 @@ def read_logs(service, subject, binding, scope, authorize):
 
     def fetch(**extra):
         stats["requested"] += 1
-        if stats["calls"] >= 16:
+        if stats["calls"] + sum(r["calls"] for r in windows or ()) >= 16:
             stats.update(stop="read_limit", coverage="partial")
             _require(False)
         _require(readable(capability) and authorize())
@@ -397,7 +399,13 @@ def read_logs(service, subject, binding, scope, authorize):
         raise SkillRejected("SKILL_EVIDENCE_INVALID", _COMMENT_FAILURE if comment else _UNCONFIRMED) from exc
     finally:
         stats["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        record_round(service.skills, subject, binding["binding_id"], stats)
+        if windows is None:
+            record_round(service.skills, subject, binding["binding_id"], stats)
+        else:
+            # A fixed two-period comparison has one load and one terminal
+            # receipt, with the component windows kept separately.
+            windows.append({**stats, "start_date": scope["start_date"],
+                            "end_date_exclusive": scope["end_date_exclusive"]})
     if comment and not total:
         raise SkillRejected("SKILL_EVIDENCE_INVALID", "该范围未查到评论，不能据此判断是否完成。请核对来源、人员编号、日期及所选日期口径。")
     if comment and all(re.fullmatch(r"(?:已?收到|知悉|已阅|好的)?[，,。！!\s]*", x["content"].strip()) for x in logs.values()):

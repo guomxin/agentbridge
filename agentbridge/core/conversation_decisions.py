@@ -146,7 +146,7 @@ def _check_single_permitted(db, service, cur, cache):
     if (
         dec_row
         and dec_row["skill"] is not None
-        and (dec_row["reply_hash"] is None or dec_row["system_hash"] is not None)
+        and (dec_row["reply_hash"] is None or dec_row["system_hash"] is not None or dec_row["proof"] is not None)
         and cur["id"] not in prov_rows
     ):
         return False, ()
@@ -393,7 +393,9 @@ def _prepare(db, service, claim, decision):
     writing = (decision.get("skill") if decision.get("instructions")
                and not decision.get("clearHistory") and not decision["skill"].get("source_id") else None)
     if not decision or writing:
-        notice, reference = conversation_documents.plan(db, service, claim)
+        notice, reference = conversation_documents.plan(
+            db, service, claim, writer=bool(writing and writing["profile"] == "use")
+        )
         if notice:
             decision = notice
     if "logPrior" in decision:
@@ -416,6 +418,15 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Unsafe reply")
         payload["directReply"] = reply
         reply = digest(reply)
+        if "proof" in decision:
+            # The central weekly extract is a fixed reply with the same source
+            # dependencies as a model-assisted read. Never publish an unbound copy.
+            proof, descriptor = decision["proof"], decision["skill"]
+            if (proof["turn_id"] != tid or descriptor["id"] != "log-review"
+                    or proof["weekly"]["answer_sha256"] != reply or proof["capability"] != skills.QUERY
+                    or not proof["source_id"] or any(proof[key] != descriptor[key]
+                        for key in ("version", "profile", "content_hash", "source_id"))):
+                raise ValueError("Inconsistent weekly receipt")
     elif decision.get("material"):
         material=decision["material"]
         payload["media"]=material
@@ -447,7 +458,7 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Inconsistent skill binding")
     history = []
     cache = memory.scope(row)
-    has_skill = bool(system) and "media" not in payload
+    has_skill = (bool(system) and "media" not in payload) or bool(proof and proof.get("weekly"))
     if not reply and "media" not in payload:
         items = []
         if (writing or (not decision and reference is None)) and not compaction.only_current(claim.message):
