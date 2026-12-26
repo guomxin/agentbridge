@@ -390,7 +390,7 @@ test("search snippets highlight safely, includeArchived opt-in works, and archiv
   scope.dispose();
 });
 
-async function withDraftDirectory(check) {
+async function withDraftDirectory(check, overrides = {}) {
   const {createDirectory} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
   const {createDocument} = await import("./workspace_dom_fixture.mjs");
   const backing = new Map();
@@ -466,6 +466,7 @@ async function withDraftDirectory(check) {
         dir.restoreDraft();
         return true;
       },
+      ...overrides,
     });
     const origAdd = globalThis.addEventListener;
     globalThis.addEventListener = () => {};
@@ -619,3 +620,50 @@ test("a persisted first message can be reopened after reload without leaking int
     assert.equal(backing.has(key), false);
     assert.deepEqual(dir.listParkedDrafts(), []);
   }));
+
+test("TG badges follow local and remote changes without a selection change or a full chat read", async () => {
+  const item={id:"c1",epoch:1,title:"当前会话",activity:1700000001,sync:"off",modes:{},syncRevision:1};
+  let edits=0;
+  await withDraftDirectory(async ({dir,state,$,input})=>{
+    const view=state.conversation;
+    view.capabilities["shared-mirror"]=1;
+    view.endpoints.push({id:"tg",instanceId:"pi1",channel:"telegram"});
+    view.conversations[0].endpointIds.push("tg");
+    view.activeDirectory={...item};
+    input.value="保留草稿";
+    $("#thread-query").value="当前";
+    const quick=$("#thread-sync-state"), list=$("#thread-list");
+    const draw=async()=>{dir.update();await new Promise(resolve=>setImmediate(resolve));};
+    await draw();
+    assert.equal(quick.value,"off");
+    assert.doesNotMatch(list.textContent,/TG/);
+    quick.value="results";
+    await quick.onchange();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(quick.value,"results");
+    assert.match(list.textContent,/TG/);
+    view.endpoints.at(-1).paused=true;
+    await draw();
+    assert.match(list.textContent,/TG 暂停/);
+    item.syncRevision++;
+    item.modes={pi1:"off"};
+    view.activeDirectory={...item};
+    await draw();
+    assert.equal(quick.value,"off");
+    assert.doesNotMatch(list.textContent,/TG/);
+    assert.equal(input.value,"保留草稿");
+    assert.equal($("#thread-query").value,"当前");
+    assert.equal(edits,1);
+  },{
+    refresh:async()=>false,
+    api:async(_path,{body})=>{
+      if (body.action==="directory") return {items:[{...item}],more:false};
+      assert.equal(body.action,"sync");
+      assert.equal(body.syncRevision,item.syncRevision);
+      item.modes=body.modes;
+      item.syncRevision++;
+      edits++;
+      return {};
+    },
+  });
+});

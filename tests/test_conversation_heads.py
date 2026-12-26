@@ -362,6 +362,43 @@ def test_results_refresh_other_clients_without_changing_selection(client):
     assert "messages" not in result and client.read()["activity"] == result["activity"]
 
 
+def test_sync_and_delivery_pause_wake_other_pages_without_moving_selection(client, monkeypatch):
+    from agentbridge.core.commit_notifications import current_version
+
+    monkeypatch.setenv("AGENTBRIDGE_NOTIFICATION_WAKEUPS", "1")
+    before = client.start()
+    item = before["activeDirectory"]
+    policy = dict(desktop=1, id=item["id"], epoch=item["epoch"], syncRevision=item["syncRevision"],
+                  mode="off", modes={"openclaw-default": "results"})
+
+    def version():
+        return current_version(client.service.db_path, user_subject=OWNER, topic="conversation")
+
+    def verify_change(action, previous):
+        prior = version()
+        action()
+        assert version() > prior
+        head = client.read("selection", desktop=1)
+        assert head["activity"] != previous["activity"]
+        assert head["revision"] == before["revision"] and head["activeId"] == before["activeId"]
+        full = client.read()
+        assert full["activity"] == head["activity"]
+        return full
+
+    synced = verify_change(lambda: client.read("sync", **policy), before)
+    assert synced["activeDirectory"]["modes"] == policy["modes"]
+    assert synced["activeDirectory"]["syncRevision"] == policy["syncRevision"] + 1
+    prior = version()
+    with pytest.raises(WorkspaceConflictError):
+        client.read("sync", **policy)
+    assert version() == prior
+
+    paused = verify_change(lambda: client.receive(1, "/pause"), synced)
+    assert next(e for e in paused["endpoints"] if e["id"] == client.tg)["paused"]
+    resumed = verify_change(lambda: client.receive(2, "/resume"), paused)
+    assert resumed["activity"] == synced["activity"]
+
+
 def test_empty_state_at_50_active_limit_stops_cleanly_and_invalidated_do_not_consume_quota(client):
     a = client.start()
     client.scope()

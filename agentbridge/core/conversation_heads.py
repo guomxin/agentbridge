@@ -87,6 +87,7 @@ def pause(db, subject, eid, value):
                   AND state IN ('pending','leased','retry_wait','awaiting_card_receipt')
                   AND task_id IN (SELECT task_id FROM conversation_business_tasks WHERE subject=?)""",
                 (subject, eid, subject))
+    mark_transaction_change(db, user_subject=subject, topics=("conversation",))
 
 
 def access(db, cid, routes, eid=None):
@@ -177,11 +178,15 @@ def selection(db, subject, routes):
                     JOIN agent_tasks t ON t.task_id=b.task_id AND t.user_subject=b.subject
                     WHERE b.subject=? AND b.conversation=? AND b.epoch=? ORDER BY b.task_id""",
                     (subject, *scope))]
-        title_rev = db.execute(
-            "SELECT title_revision FROM conversation_directory WHERE conversation=?",
+        revisions = db.execute(
+            "SELECT title_revision, sync_revision FROM conversation_directory WHERE conversation=?",
             (cid,),
         ).fetchone()
-        result["activity"] = conv.digest(turns, versions, title_rev[0] if title_rev else 0)
+        pauses = [eid for (eid,) in db.execute(
+            "SELECT endpoint FROM conversation_delivery_pauses WHERE subject=? AND paused=1 ORDER BY endpoint",
+            (subject,),
+        ) if eid in routes and routes[eid]["channel"] == "telegram"]
+        result["activity"] = conv.digest(turns, versions, tuple(revisions or (0, 0)), pauses)
     return result
 
 

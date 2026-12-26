@@ -323,7 +323,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     if (!account && state.account) account=state.account;
     pruneStaleDrafts(view);
     renderDraftsBar();
-    const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
+    const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,view.activeDirectory?.syncRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
       // Browser history is not a cursor. A reload or Back must never select
@@ -716,7 +716,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
       }
     } finally {
       changingSync=false;
-      if (scope.current()) updateHeader();
+      // A live reply can postpone the full read. Reflect a confirmed edit in
+      // both controls immediately, including when the selection is unchanged.
+      if (scope.current()) update();
     }
   }
   function edit(item) {

@@ -6,7 +6,7 @@ import { createResultView } from "./workspace_results.mjs";
 import { createTaskCards } from "./workspace_cards.mjs";
 import { createChatProgress } from "./workspace_progress.mjs";
 import { createChatStream } from "./workspace_stream.mjs";
-import { createComposer } from "./workspace_forms.mjs";
+import { bindComposerKeyboard, createComposer } from "./workspace_forms.mjs";
 import { createConversations, conversationSelection, publicCommand } from "./workspace_conversations.mjs";
 import { createPersonalMethods } from "./workspace_personal_methods.mjs";
 import { createSkillPicker, createSkillLibrary } from "./workspace_skill_choice.mjs";
@@ -528,6 +528,7 @@ function bindActions() {
   const messageInput = $("#chat-form textarea[name='message']");
   messageInput.addEventListener("paste", handleComposerPaste);
   const composer = $("#chat-form");
+  bindComposerKeyboard(composer);
   composer.addEventListener("dragover", handleComposerDragOver);
   composer.addEventListener("dragleave", handleComposerDragLeave);
   composer.addEventListener("drop", handleComposerDrop);
@@ -996,7 +997,15 @@ async function executeChatMessage(
       }
       if (state.conversation.create) {
         conversations.directory.created();
-        if (!await conversations.refresh() && scope.current()) await enterWorkspace(state.account);
+        const account = sessionScope;
+        const refreshed = await conversations.refresh();
+        if (!refreshed && scope.current()) await enterWorkspace(state.account);
+        // Adopting the first real thread disposed the sending scope. Restore
+        // keyboard focus only if the user hasn't moved to another control.
+        if (refreshed && account.current() && state.activeView === "chat" &&
+            document.activeElement === document.body && !form.inert) {
+          form.elements.message.focus({ preventScroll: true });
+        }
         return;
       }
       if (!contextOverride) {

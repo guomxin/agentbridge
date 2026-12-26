@@ -407,6 +407,7 @@ def handle(db, subject, routes, body, service):
         from . import conversation_mirrors
 
         conversation_mirrors.policy(db, subject, routes, body, owner(db, subject, routes, body))
+        mark_transaction_change(db, user_subject=subject, topics=("conversation",))
     elif action in ("rename", "suggest"):
         row = owner(db, subject, routes, body)
         if type(body.get("titleRevision")) is not int or row["title_revision"] != body["titleRevision"]:

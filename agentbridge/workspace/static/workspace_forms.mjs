@@ -13,6 +13,25 @@ const SUPPORTED_COMPOSER_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
+export function bindComposerKeyboard(form, touch = globalThis.matchMedia?.("(pointer: coarse)")) {
+  const input = form.elements.message;
+  const send = form.querySelector(".send-button");
+  let composing = false;
+  input.addEventListener("compositionstart", () => { composing = true; });
+  input.addEventListener("compositionend", () => { composing = false; });
+  input.addEventListener("blur", () => { composing = false; });
+  input.addEventListener("keydown", event => {
+    // Some input methods end composition before the confirming keydown.
+    if (event.key !== "Enter" || event.defaultPrevented || composing || event.isComposing || event.keyCode === 229) return;
+    if (event.shiftKey || event.altKey || (touch?.matches && !event.ctrlKey && !event.metaKey)) return;
+    event.preventDefault();
+    if (event.repeat || form.inert || input.disabled || input.readOnly || !send || send.disabled) return;
+    if (input.required && !input.value.trim()) return;
+    if (form.requestSubmit) form.requestSubmit(send);
+    else send.click();
+  });
+}
+
 function supportsPendingQuery(choices) {
   // A legacy composer has no picker. A null directory in the current
   // Workspace means the chosen host and revision have not loaded yet.

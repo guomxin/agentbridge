@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
 import { createWorkspaceRequests } from "../agentbridge/workspace/static/workspace_request.mjs";
-import { createComposer } from "../agentbridge/workspace/static/workspace_forms.mjs";
+import { bindComposerKeyboard, createComposer } from "../agentbridge/workspace/static/workspace_forms.mjs";
 import { createSkillForms, skillPublicationCoverage, skillCandidateDiff, skillCandidateRemovals, skillCatalogModes } from "../agentbridge/workspace/static/workspace_skills.mjs";
 import {createPersonalMethods} from "../agentbridge/workspace/static/workspace_personal_methods.mjs";
 import { createSkillLibrary, createSkillPicker, skillDirectory } from "../agentbridge/workspace/static/workspace_skill_choice.mjs";
@@ -103,6 +103,80 @@ function composerFixture(options = {}) {
   });
   return { forms, scope, state, readers, messages, warnings, ...elements };
 }
+
+function keyboardFixture() {
+  const f = composerFixture();
+  const form = f.$("#chat-form"), input = f.$("#chat-form textarea[name='message']");
+  const send = new Element(), touch = {matches: false};
+  form.elements = {message: input};
+  form.querySelector = selector => selector === ".send-button" ? send : null;
+  input.required = true;
+  input.value = "待发内容";
+  const submissions = [];
+  form.requestSubmit = button => {
+    assert.equal(button, send);
+    submissions.push(f.forms.sendChat({currentTarget: form, preventDefault() {}}));
+  };
+  bindComposerKeyboard(form, touch);
+  function press(options = {}) {
+    let prevented = false;
+    input.events.keydown({key: "Enter", preventDefault() { prevented = true; }, ...options});
+    return prevented;
+  }
+  return {...f, form, input, send, touch, press, submissions};
+}
+
+test("desktop Enter uses normal form submission, including modifiers, multiline text and attachment-only sends", async () => {
+  const f = keyboardFixture();
+  try {
+    for (const modifiers of [{}, {ctrlKey: true}, {metaKey: true}]) {
+      f.input.value = "第一行\n第二行";
+      assert.equal(f.press(modifiers), true);
+      assert.equal(f.input.value, "");
+    }
+    f.state.composerAttachments = [{fileName: "材料.png"}];
+    f.forms.renderComposerAttachments();
+    f.press();
+    await Promise.all(f.submissions);
+    assert.deepEqual(f.messages.map(row => row[0]), ["第一行\n第二行", "第一行\n第二行", "第一行\n第二行", "请处理附加图片中的内容。"]);
+    assert.equal(f.messages[3][2][0].fileName, "材料.png");
+    assert.equal(f.submissions.length, 4);
+  } finally { f.scope.dispose(); }
+});
+
+test("keyboard leaves newlines and composition to the editor and never submits repeated or blocked input", async () => {
+  const f = keyboardFixture();
+  try {
+    for (const options of [{shiftKey: true}, {altKey: true}, {isComposing: true}, {keyCode: 229},
+      {defaultPrevented: true}, {key: "Tab"}]) assert.equal(f.press(options), false);
+    f.input.events.compositionstart();
+    assert.equal(f.press(), false);
+    f.input.events.compositionend();
+    assert.equal(f.press({repeat: true}), true);
+    for (const [control, key] of [[f.form, "inert"], [f.send, "disabled"], [f.input, "disabled"], [f.input, "readOnly"]]) {
+      control[key] = true;
+      f.press();
+      control[key] = false;
+    }
+    f.touch.matches = true;
+    assert.equal(f.press(), false);
+    assert.equal(f.input.value, "待发内容");
+    assert.equal(f.submissions.length, 0);
+    f.press({ctrlKey: true});
+    await Promise.all(f.submissions);
+    assert.deepEqual(f.messages.map(row => row[0]), ["待发内容"]);
+    f.touch.matches = false;
+    f.input.value = "  ";
+    f.press();
+    assert.equal(f.submissions.length, 1);
+    delete f.form.requestSubmit;
+    let clicks = 0;
+    f.send.click = () => { clicks++; };
+    f.input.value = "旧浏览器";
+    f.press();
+    assert.equal(clicks, 1);
+  } finally { f.scope.dispose(); }
+});
 
 test("typed query projects only its saved original message without advancing the SSE cursor", async () => {
   const scope = createLifecycle().scope(), ingested = [], projected = [], synced = [];
