@@ -14,6 +14,7 @@ from . import conversation_skill_logs as logs, skill_turn
 from .business_skills import SkillRejected
 from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
+from .conversation_log_excerpts import CAUTION, category as _category, lines as _lines
 from .skill_observations import record_round
 
 
@@ -29,7 +30,7 @@ _DRAFT = re.compile(
 _COMPARE = re.compile(
     r"(?:请)?(?:帮我)?(?:核对|复核|查看|查询|总结|汇总|根据|按|读取)?(?P<scope>.*?)"
     r"(?P<week>上周)的?(?:全部|所有)?(?:工作)?日志"
-    r"(?:(?:中)?的?(?P<kind>事项|关键词|工单号|工单)[「“](?P<word>[\u4e00-\u9fffA-Za-z0-9_-]{2,40})[」”])?"
+    r'(?:(?:中)?的?(?P<kind>事项|关键词|工单号|工单)[「“"](?P<word>[\u4e00-\u9fffA-Za-z0-9_-]{2,40})[」”"])?'
     r"[,。;]?(?:并|再|然后)?"
     r"补查(?:本周|这周)的?(?:工作)?日志[,]?(?:核对|复核|核实|查看)?(?:后续|进展|后续进展)?[。!]?"
 )
@@ -65,10 +66,13 @@ def selection(catalog, decision, question, today, *, explicit):
     _require(not skill_turn._NO_FETCH.search(text) and not skill_turn.broken_selector(text))
     match = _DRAFT.fullmatch(text) or _COMPARE.fullmatch(text)
     _require(match)
-    named = skill_turn._source(catalog, text)
+    # Only the fully consumed selector can name a source. A quoted topic
+    # like “出库接口” may contain 库, but cannot supply or switch a source.
+    selector = match["scope"]
+    named = skill_turn._source(catalog, selector)
     requested = decision.get("source_id")
     _require(named or explicit and requested)
-    sid = logs._source(catalog, text, item["profiles"]["review"]["sources"], requested)
+    sid = logs._source(catalog, selector, item["profiles"]["review"]["sources"], requested)
     _require(sid)
     name = re.escape(skill_turn._normalize(catalog["source_names"][sid]))
     source = rf"(?:(?:来源|数据源)(?:为|是|ID)?[:=]?)?(?:{name}|{re.escape(sid)})(?:中|里)?[,]?" if named else ""
@@ -90,7 +94,7 @@ def selection(catalog, decision, question, today, *, explicit):
         if word := match["word"]:
             ticket = match["kind"].startswith("工单")
             _require(not ticket or re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", word))
-            _require(re.search(r"[「“]" + re.escape(word) + r"[」”]", question))
+            _require(any(left + word + right in question for left, right in ("「」", "“”", '""')))
             scope.update(keyword=word, ticket=ticket)
     return item, "review", scope, None
 
@@ -182,29 +186,6 @@ def _read(service, subject, binding, scope, authorize):
             record_round(service.skills, subject, binding["binding_id"], _combined(windows, complete))
 
 
-def _category(line):
-    # Keep mixed statements intact. In particular, "已联调，待回归" cannot
-    # be reduced to a completion, or a pending item relabelled as a plan.
-    if re.search(r"风险|阻塞|受阻|延期|异常|失败|隐患|超时|故障", line):
-        return "问题与风险记录"
-    if re.search(r"尚未|待|未完成|仍需|未核实|未解决|不确定|可能|[？?]", line):
-        return "待核实与未完成项"
-    if re.search(r"计划|安排|预计|拟于|打算|准备于|明天将|下周将", line):
-        return "计划与安排"
-    return "日志所述进展"
-
-
-def _lines(scope, body):
-    word = scope.get("keyword")
-    parts = re.split(r"[\r\n]+|(?<=[。；;！？])", body)
-    if not word:
-        return [part.strip() for part in parts if part.strip()]
-    token = re.escape(word)
-    if scope["ticket"]:
-        token = rf"(?<![A-Za-z0-9_-]){token}(?![A-Za-z0-9_-])"
-    return [part.strip() for part in parts if re.search(token, part)]
-
-
 def _timing(report):
     span = report["read_window_utc"]
     start, end = (datetime.fromisoformat(span[k]).astimezone(ZoneInfo("Asia/Shanghai"))
@@ -218,16 +199,18 @@ def _render(scope, reports, label):
     if mode == "citation":
         report, = reports
         row, = report["logs"]
-        content = "\n".join(_lines(scope, row["content"])) if scope.get("keyword") else row["content"]
+        excerpts = _lines(scope, row["content"]) if scope.get("keyword") else [row["content"]]
+        content = "\n".join(excerpts)
         if not content:
             raise SkillRejected("SKILL_EVIDENCE_INVALID", _FAILED)
-        return (f"依据 {scope['number']} · {label} · 人员编号 {scope['owner_id']} · {row['date']} 日志原文摘录\n"
+        title = "日志核对提示" if excerpts == [CAUTION] else "日志原文摘录"
+        return (f"依据 {scope['number']} · {label} · 人员编号 {scope['owner_id']} · {row['date']} {title}\n"
                 f"{_timing(report)}\n{content}"), [1]
     heading = "周报草稿" if mode == "draft" else "上周事项与本周后续核对"
     lines = [f"{heading} · {label} · 人员编号 {scope['owner_id']}"
              + (f" · 项目编号 {scope['project_id']}" if "project_id" in scope else "")]
     if "keyword" in scope:
-        lines.append(f"仅摘录含“{scope['keyword']}”的原句，未引用同篇其他段落。")
+        lines.append(f"仅摘录与“{scope['keyword']}”有关的原文和可明确归属的更正。")
     count = 0
     visible = []
     topics = {}
@@ -237,18 +220,23 @@ def _render(scope, reports, label):
         lines.append(f"\n{period} · {report['start_date']} 至 {last} · 已读完 {report['count']} 条日报")
         lines.append(_timing(report))
         if not report["count"]:
-            lines.append("未查到日报，不能判断工作是否发生或已完成。")
+            lines.append("未查到匹配的日报，不能判断该事项是否完成。" if "keyword" in scope
+                         else "未查到日报，不能判断工作是否发生或已完成。")
             continue
         sections = {}
         initial = len(visible)
         for row in report["logs"]:
             count += 1
             excerpts = _lines(scope, row["content"])
+            uncertain = CAUTION in excerpts
             if excerpts:
                 visible.append(count)
             for line in excerpts:
                 number = len(visible)
-                sections.setdefault(_category(line), []).append(f"• {line} 〔依据 {number} · {row['date']}〕")
+                category = "待核实与未完成项" if uncertain else _category(line)
+                sections.setdefault(category, []).append(f"• {line} 〔依据 {number} · {row['date']}〕")
+                if uncertain:
+                    continue
                 if mode == "compare":
                     if word := scope.get("keyword"):
                         topics.setdefault(word, (set(), set()))[index].add(number)
