@@ -3,7 +3,7 @@ from contextlib import closing
 from hashlib import sha256
 
 from agentbridge.core.skill_actions import parse_skill_action
-from agentbridge.core.skill_authoring import _skill_assignments, revision, text
+from agentbridge.core.skill_authoring import _skill_assignments, revision, revision_history, text
 from agentbridge.core.skill_release_simulation import release_preview
 
 
@@ -43,14 +43,8 @@ def _recipients(db, owner, draft, data):
 
 def _revisions(db, draft, data):
     target, before = data.get('target_revision'), data.get('before')
-    args = [draft['draft_id'], revision(before) if before is not None else draft['revision']+1]
-    clause = ''
-    if target is not None:
-        clause = ' AND revision=?'
-        args.append(revision(target))
-    rows = db.execute("""SELECT revision,content_hash,created_at FROM skill_draft_revisions
-        WHERE draft_id=? AND revision<?""" + clause + ' ORDER BY revision DESC LIMIT 101', args).fetchall()
-    return {'items': [dict(r) for r in rows[:100]], 'has_more': len(rows)>100}
+    return revision_history(db, draft, before=revision(before) if before is not None else None,
+                            target=revision(target) if target is not None else None)
 
 
 def dispatch(authoring, owner, action, data):

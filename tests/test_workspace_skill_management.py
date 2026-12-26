@@ -114,6 +114,8 @@ def test_release_preview_modes_recipients_concurrent_assignment_and_empty_scope(
 def test_member_and_history_paging_private_unchanged_revisions(author):
     a = author
     target = draft(a)
+    saved = approve(a, submit(a, target))
+    assert a.get('alice', target['draft_id'])['revisions'][0]['published'] == [saved['published_version']]
     for i in range(102):
         target = draft(a, proposal={**PROPOSAL, 'instructions':f'输入 {i}'}, **target)
     page = dispatch(a, 'alice', 'recipients', dict(**target, query='会员user', limit=100))
@@ -129,13 +131,15 @@ def test_member_and_history_paging_private_unchanged_revisions(author):
     revisions = dispatch(a, 'alice', 'revision_page', target)
     assert len(revisions['items']) == 100 and revisions['has_more']
     assert dispatch(a, 'alice', 'revision_page', dict(**target,before=4))['items'][-1]['revision'] == 1
-    assert len(dispatch(a, 'alice', 'revision_page', dict(**target,target_revision=1))['items']) == 1
+    first, = dispatch(a, 'alice', 'revision_page', dict(**target,target_revision=1))['items']
+    assert first['published'] == ['1.0.0'] and not revisions['items'][0]['published']
     restore = dict(**target, target_revision=1)
     assert dispatch(a,'alice','revision_preview',restore)['bundle']['resources']['SKILL.md'] == PROPOSAL['instructions']
     assert a.get('alice', target['draft_id'])['revision'] == 103
     args = dict(**restore,request_key='restore')
     assert dispatch(a,'alice','restore',args)['revision'] == 104
     assert dispatch(a,'alice','restore',args)['revision'] == 104
+    assert a.store.current(a.get('alice', target['draft_id'])['skill_id'])['manifest']['version'] == '1.0.0'
     with pytest.raises(UserGrantConflict):
         dispatch(a,'alice','restore',{**args,'request_key':'other'})
 

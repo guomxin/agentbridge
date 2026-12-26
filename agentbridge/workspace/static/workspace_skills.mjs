@@ -314,6 +314,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       pageControls();
     } catch(e){if(!scope.current()||isCancellation(e))return false;root.textContent=e.message;return false;}
   }
+  const publicationLabel = row => row?.published?.length ? " · 已发布 " + escapeHtml(row.published.join("、")) : "";
   async function showSkillDraft(id, permit, carriedEvaluation = null) {
     const view = getScope();
     if (!await leaveGuard.request(permit) || !view.current()) return false;
@@ -341,9 +342,9 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
             <button type="button" id="draft-personal-disable" class="secondary">停用个人方法</button></div></section>` : ""}
         <div class="draft-actions"><label>按修订号查找<input id="draft-revision-search" type="number" min="1" max="500" placeholder="全部"></label>
         <button type="button" class="secondary" id="draft-revision-find">查找修订</button>
-        <label>历史修订<select id="draft-revision">${d.revisions.map(v=>`<option value="${v.revision}">修订 ${v.revision}</option>`).join("")}</select></label><button type="button" id="draft-revision-more" class="secondary" ${d.revisions.length < d.revision ? "" : "hidden"}>更早修订</button>
+        <label>历史修订<select id="draft-revision">${d.revisions.map(v=>`<option value="${v.revision}">修订 ${v.revision}${publicationLabel(v)}</option>`).join("")}</select></label><button type="button" id="draft-revision-more" class="secondary" ${d.revisions.length < d.revision ? "" : "hidden"}>更早修订</button>
         <button type="button" id="draft-restore" class="secondary">查看恢复差异</button></div>
-        <div id="draft-restore-preview" aria-live="polite"></div><p>恢复不影响已发布版本；重新试用并审批后才会生效。</p>
+        <div id="draft-restore-preview" aria-live="polite"></div><p>恢复会创建新草稿。线上版本保持不变，重新试用并通过审批后才会生效。</p>
         <h4>样例试运行</h4><p>以下为模型样例，未经独立验证，需人工核对。</p>
         <div id="skill-sample-list">${d.tests.map(t=>`<details><summary>修订 ${t.revision} · ${escapeHtml(profileLabel(t.profile))}（${escapeHtml(t.profile)}） · ${escapeHtml({reported:'已保存，待复核',running:'试用中'}[t.status] || t.status)}</summary><pre>${escapeHtml(t.prompt)}\n${escapeHtml(t.output||"等待样例结果")}</pre>${t.status === 'reported' && t.test_id ? `<button type="button" class="secondary" data-sample-case="${escapeHtml(t.test_id)}">转成验收样例</button><form data-sample-feedback="${escapeHtml(t.test_id)}" class="draft-editor"><label>这个样例是否有帮助？<select name="rating"><option value="useful">有帮助</option><option value="incorrect">结果有误</option></select></label><label>一句话说明<textarea name="comment" required maxlength="1000" placeholder="例如：把计划误写成已完成。"></textarea></label><button type="submit" class="secondary">保存反馈</button><p role="status"></p></form>` : ''}</details>`).join("")||"暂无样例"}</div>
         <details ${d.personal_method?.eligible ? "" : "open"}><summary>正式发布 · 评测、业务依赖与共享审批</summary>
@@ -513,7 +514,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           scope.assertCurrent();
           clearRestore();
           revisions = more ? [...revisions, ...page.items] : page.items;
-          history.innerHTML = revisions.map(v => `<option value="${v.revision}">修订 ${v.revision} · ${escapeHtml(new Date(v.created_at).toLocaleString())}</option>`).join("");
+          history.innerHTML = revisions.map(v => `<option value="${v.revision}">修订 ${v.revision}${publicationLabel(v)} · ${escapeHtml(new Date(v.created_at).toLocaleString())}</option>`).join("");
           if (page.items.length) history.value = String(page.items[0].revision);
           else $("#draft-restore-preview").textContent = "未找到此修订，请核对编号。";
           $("#draft-revision-more").hidden = !page.has_more;
@@ -531,7 +532,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
             scope.assertCurrent();
             const changes = skillCandidateDiff(d.bundle, proposalFromBundle(previous.bundle));
             const display = value => escapeHtml(value === undefined ? "（无）" : typeof value === "string" ? value : JSON.stringify(value, null, 2));
-            $("#draft-restore-preview").innerHTML = `<h4>当前修订 ${expected} → 恢复修订 ${target}，将另存为修订 ${expected+1}</h4>
+            $("#draft-restore-preview").innerHTML = `<h4>当前修订 ${expected} → 恢复修订 ${target}${publicationLabel(revisions.find(r=>r.revision===target))}，将另存为修订 ${expected+1}</h4>
               <p>${changes.length ? "以下为保存内容的变化，未保存的编辑不会带入。" : "已保存的内容一致。"}</p>
               ${changes.map(c => `<details><summary>${escapeHtml(c.kind)} · ${escapeHtml(c.label)}</summary>
               <p>当前</p><pre>${display(c.before)}</pre><p>恢复后</p><pre>${display(c.after)}</pre></details>`).join("")}`;

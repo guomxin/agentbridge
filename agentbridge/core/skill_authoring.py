@@ -28,6 +28,25 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def revision_history(db, draft, *, before=None, target=None):
+    """Only published requests for this exact owned draft and content count."""
+    params = [draft['draft_id'], before if before is not None else draft['revision'] + 1]
+    where = ''
+    if target is not None:
+        where = ' AND r.revision=?'
+        params.append(target)
+    rows = db.execute("""SELECT r.revision,r.content_hash,r.created_at,
+        (SELECT json_group_array(published_version) FROM (
+            SELECT q.published_version FROM skill_review_requests q
+            WHERE q.draft_id=r.draft_id AND q.draft_revision=r.revision AND q.content_hash=r.content_hash
+              AND q.state='published' AND q.published_version IS NOT NULL
+            ORDER BY q.decided_at DESC,q.rowid DESC)) AS published
+        FROM skill_draft_revisions r WHERE r.draft_id=? AND r.revision<?"""
+        + where + ' ORDER BY r.revision DESC LIMIT 101', params).fetchall()
+    return {'items': [{**dict(r), 'published': json.loads(r['published'])} for r in rows[:100]],
+            'has_more': len(rows) > 100}
+
+
 def text(value, name, maximum=500, *, empty=False):
     if not isinstance(value, str) or len(value) > maximum or (not empty and not value.strip()):
         raise ValueError(f"{name}不能为空且不能超过{maximum}字符")
@@ -367,7 +386,8 @@ class SkillAuthoring:
         with closing(self.store.connect()) as db:
             draft = self._owned(db, owner, draft_id)
             row, bundle = self._bundle(db, draft_id, draft['revision'])
-            return {**dict(draft), 'revisions':[dict(r) for r in db.execute('SELECT revision,content_hash,created_at FROM skill_draft_revisions WHERE draft_id=? ORDER BY revision DESC LIMIT 100',(draft_id,))], 'bundle': bundle, 'provenance': json.loads(row['provenance_json']),
+            return {**dict(draft), 'revisions': revision_history(db, draft)['items'],
+                    'bundle': bundle, 'provenance': json.loads(row['provenance_json']),
                     # The display history is bounded; publication coverage must
                     # include every reported sample of this exact revision.
                     'tested_profiles': [r[0] for r in db.execute("SELECT DISTINCT profile FROM skill_draft_tests WHERE draft_id=? AND revision=? AND status='reported' ORDER BY profile", (draft_id, draft['revision']))],
