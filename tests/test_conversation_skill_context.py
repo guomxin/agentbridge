@@ -188,10 +188,17 @@ def test_query_without_task_uses_only_retained_turn_and_round_receipts(lab, web_
         group, = observed_usage(db, OWNER)["groups"]
         assert group["channel"] == "workspace" and not group["tasks"]
         assert group["completed_reads"] == 1
+        assert group["presented"] == 0
+        db.execute("""INSERT INTO conversation_renderings
+            SELECT id,CAST(cursor_revision AS TEXT),'test',1,1,'view','v1',1 FROM conversation_turns""")
+        assert observed_usage(db, OWNER)["presented"] == 0
+        db.execute("UPDATE conversation_renderings SET window=0")
+        assert observed_usage(db, OWNER)["presented"] == 1
         db.execute("UPDATE skill_load_events SET payload_json=json_set(payload_json,'$.read_summary.coverage','empty')")
         group, = observed_usage(db, OWNER)["groups"]
         assert (group["empty_reads"], group["completed_reads"], group["page_only_reads"]) == (1, 0, 0)
         db.execute("UPDATE conversations SET epoch=epoch+1")
         assert observed_usage(db, OWNER)["groups"][0]["channel"] == "unknown"
+        assert observed_usage(db, OWNER)["presented"] == 0
     item, = shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
     assert item["empty_reads"] == 1 and not item["completed_reads"]
