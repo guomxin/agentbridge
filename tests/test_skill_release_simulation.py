@@ -65,7 +65,7 @@ def test_personal_text_lightweight_then_shared_expansion_and_frozen_proof(author
     assert report['version'] == '1.0.1' and report['content_hash'] == details['content_hash']
     assert not details['simulation_error'] and not report['blocked']
     assert {c['key'] for c in report['profiles'][0]['cases'] if c['status'] == 'passed'} == {
-        'authorized', 'explicit', 'disabled', 'unrelated', 'ambiguous', 'unassigned', 'outdated'}
+        'authorized', 'explicit', 'disabled', 'unrelated', 'ambiguous', 'unassigned', 'outdated', 'expired_turn'}
     assert 'bob' not in json.dumps(report) and '合成例子' not in json.dumps(report, ensure_ascii=False)
     assert 'routing_simulation' not in a.reviews('alice')['items'][0]
     assert a.store.config('user:bob')['value'] == {}

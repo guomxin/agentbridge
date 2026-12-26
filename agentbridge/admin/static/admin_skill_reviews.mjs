@@ -26,7 +26,7 @@ export function skillSimulationHtml(quality, error) {
   const labels = {authorized:"已分配且满足依赖时可选", explicit:"统一会话按指定版本和模式选中",
     disabled:"本轮禁用不触发", unrelated:"无关问题不触发", ambiguous:"同名时停止并澄清", ambiguous_profile:"多模式未指定时要求选择",
     unassigned:"未分配时拒绝", outdated:"旧版本选择失效", no_grant:"无业务权限或数据源时拒绝",
-    separate:"业务模式不进入统一会话"};
+    expired_turn:"回合到期后不能继续等待助手回答", separate:"业务模式不进入统一会话"};
   const states = {passed:"通过", failed:"未通过", untested:"未测"};
   const cases = quality.evaluation?.cases?.filter(c => c.kind === 'trigger') || [];
   const count = expected => cases.filter(c => c.expected_trigger === expected).length || "未测";

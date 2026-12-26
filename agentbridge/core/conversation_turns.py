@@ -196,16 +196,20 @@ def gateway_history_managed(store, subject):
         )
 
 
-def resolving(db, row, run):
-    """A live claim may keep waiting. It cannot supply an answer yet."""
+def live_resolution(row, run, now):
+    """Time and state gate only. A caller must still verify the current scope."""
     return (
         row is not None
         and row["state"] == "running"
         and row["run"] == run
         and row["snapshot"] is None
-        and row["deadline"] > time.time()
-        and _current(db, row, conv.endpoints(db, row["subject"]))
+        and row["deadline"] > now
     )
+
+
+def resolving(db, row, run):
+    """A live claim may keep waiting. It cannot supply an answer yet."""
+    return live_resolution(row, run, time.time()) and _current(db, row, conv.endpoints(db, row["subject"]))
 
 
 def gateway_result(store, dispatch, run, *, ended=False, service=None):

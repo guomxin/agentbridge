@@ -28,6 +28,7 @@ def _selectable(catalog, choice):
 def _probe(manifest, version, profile, modes, states):
     from agentbridge.workspace.skill_choice import host_message
     from .conversation_skills import _decision, _pick
+    from .conversation_turns import live_resolution
 
     sid = manifest['id']
     requirements = manifest['profiles'][profile]
@@ -75,6 +76,10 @@ def _probe(manifest, version, profile, modes, states):
                          and decide(shared, explicit)['status'] == 'stop'))
     disabled = decide(shared, host_message({'disabled': True}, query))
     rows.append(case('disabled', disabled['status'] == 'disabled'))
+    claim = dict(state='running', run='fixture', deadline=10, snapshot=None)
+    rows.append(case('expired_turn', live_resolution(claim, 'fixture', 9)
+                     and not live_resolution(claim, 'fixture', 10)
+                     and not live_resolution(claim, 'fixture', 11)))
     unrelated = '明天是星期几？'
     ordinary = decide(shared, unrelated)
     rows.append(case('unrelated', ordinary['status'] == 'ordinary'
