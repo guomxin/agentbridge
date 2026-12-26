@@ -550,6 +550,8 @@ test("shared catalog keeps private methods separate and reads actual load events
   assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次.*查完无记录 1 次/);
   assert.equal($("#skill-list").children.length,1);
   assert.match($("#skill-list").textContent, /人员编号____今天/);
+  assert.match($("#skill-list").textContent, /来源____中人员编号____上周的工作日志生成周报草稿/);
+  assert.match($("#skill-list").textContent, /补查本周日志核对后续/);
   descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();
   assert.deepEqual(chosen,["log-review"]);
 });

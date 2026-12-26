@@ -44,6 +44,7 @@ def test_authorized_directory_is_copyable_and_checks_each_source_again_after_rev
     assert "查看助手详情" in lab.ask("查看可用助手")["reply"]
     info = lab.ask("查看助手详情 log-review")["reply"]
     assert "合成日志库" in info and "模式：review" in info and "来源：" + skills.SOURCE in info
+    assert "生成周报草稿" in info and "补查本周日志核对后续" in info
     command = next(line for line in info.splitlines() if line.startswith("只使用技能 ID"))
     assert not lab.queries and not lab.service.skills.load_history(skills.OWNER)
     prompt = command.replace("____", "17")

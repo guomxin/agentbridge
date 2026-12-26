@@ -110,6 +110,10 @@ def details(catalog, message):
         return f"可用指令共 {pages} 页，请发送「查看助手详情 {key} 第1页」。"
     title = public_mirror_text(" ".join(item["name"].split())[:48]) or sid
     lines = [f"{title} · {key} · 第 {number}/{pages} 页", "复制一条指令，填好空白或替换请求后发送。仅对本轮生效。"]
+    if sid == "log-review":
+        lines.append("也可以替换请求内容，用本轮选定的来源生成周报或核对后续。")
+        lines.append("请根据人员编号____上周的工作日志生成周报草稿。")
+        lines.append("请核对人员编号____上周的工作日志，补查本周日志核对后续。")
     lines.extend(commands[(number - 1) * size:number * size])
     if number < pages:
         lines.append(f"下一页请发送「查看助手详情 {key} 第{number + 1}页」。")

@@ -83,9 +83,13 @@ export function skillDirectory(items, events, query = "", filter = "all", shared
     if (item.id === "oa-work-log" && !modes.some(m => m.id === "preview" && m.usable)) {
       example = "请根据昨天的 OA 已办和已发准备填写工作日志，先核对，不提交。";
     }
-    const searchable = [item.name, item.id, item.description, item.selection?.use_when, example, ...modes.map(m => m.text)];
+    const extra = shared && item.id === "log-review" && modes.some(m => m.usable && m.id === "review") ? [
+      "请根据来源____中人员编号____上周的工作日志生成周报草稿。",
+      "请核对来源____中人员编号____上周的工作日志，补查本周日志核对后续。",
+    ] : [];
+    const searchable = [item.name, item.id, item.description, item.selection?.use_when, example, ...extra, ...modes.map(m => m.text)];
     if (term && !searchable.join(" ").toLowerCase().includes(term)) continue;
-    rows.push({item, example, modes, usage, usable:available(item)});
+    rows.push({item, example, extra, modes, usage, usable:available(item)});
   }
   return rows.sort((a,b) => {
     if (filter === "all") return Number(b.usable) - Number(a.usable);
@@ -307,7 +311,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
         : order.value === "frequent" ? "最近的记录中还没有使用两次及以上的助手。" : "暂无最近使用的助手。";
       list.append(emptyState(message));
     }
-    for (const {item, example, modes, usage, usable} of rows) {
+    for (const {item, example, extra, modes, usage, usable} of rows) {
       const card = document.createElement("article");
       card.className = "skill-card";
       const status = item.status === "disabled" ? "已停用" : !usable ? "当前不可用" : item.status === "trial" ? "试用 · 结果请结合来源核对" : "可用";
@@ -330,11 +334,11 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
       const current = catalog;
       use.addEventListener("click", () => selectSkill(item, current));
       card.append(use);
-      if (example && usable) {
-        const prompt = element("button", "试试问法 · " + example);
+      for (const question of (example && usable ? [example, ...extra] : [])) {
+        const prompt = element("button", "试试问法 · " + question);
         prompt.type = "button";
         prompt.className = "skill-example";
-        prompt.addEventListener("click", () => selectSkill(item, current, example));
+        prompt.addEventListener("click", () => selectSkill(item, current, question));
         card.append(prompt);
       }
       addSkillFeedback(card, item);
