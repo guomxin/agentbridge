@@ -12,6 +12,9 @@ import xml.etree.ElementTree as ET
 
 from agentbridge.browser.read_budget import remaining_seconds, remaining_ms, check_read_deadline
 from agentbridge.adapters.seeyon_central import SeeyonReadContractMismatch, SeeyonLoginRequired
+from agentbridge.adapters.seeyon_history_http import read_history_page_http
+from agentbridge.adapters.seeyon_history_query import history_filters
+from agentbridge.adapters.seeyon_read_transport import OaPageRequired, fallback_to_page, use_direct_reads
 
 PAGE_SIZE = 50
 MAX_XML_CHARS = 1_000_000
@@ -115,6 +118,36 @@ def read_report_page(adapter, worker, collection, page_number, temporal):
     if collection not in {'done','sent'} or type(page_number) is not int or page_number < 1:
         raise ValueError('Invalid history page')
     method = 'getDoneList' if collection == 'done' else 'getSentList'
+    bounds = temporal['absoluteRange']
+    server_filter = temporal['dateBasis'] == ('processed_at' if collection=='done' else 'initiated_at')
+    filters = history_filters(collection, bounds['start'] if server_filter else None,
+                             bounds['end'] if server_filter else None)
+    # Never combine an HTTP page with a rendered fallback for a later page
+    # or re-read ordering anchor on the same controlled reader.
+    mode = getattr(worker, "_oa_history_report_transport", None)
+    result = None
+    if use_direct_reads(worker) and mode != "browser":
+        try:
+            result = read_history_page_http(worker, base_url=adapter.base_url, method=method,
+                                            filters=filters, number=page_number)
+        except OaPageRequired as exc:
+            if mode == "http" or page_number != 1:
+                raise SeeyonReadContractMismatch("OA history list contract changed during pagination") from exc
+            if getattr(worker, "request_only", False) is True:
+                fallback_to_page(worker)
+            worker._oa_history_report_transport = "browser"
+        else:
+            worker._oa_history_report_transport = "http"
+    if result is None:
+        result = _read_browser_page(adapter, worker, collection, page_number, method, filters)
+    if not isinstance(result,dict) or not isinstance(result.get('items'),list):
+        raise SeeyonReadContractMismatch('Invalid OA history response')
+    result['items']=[public_history_row(raw,collection) for raw in result['items']]
+    result['server_filter_applied']=server_filter and bool(bounds['start'] or bounds['end'])
+    return result
+
+
+def _read_browser_page(adapter, worker, collection, page_number, method, filters):
     route = urljoin(adapter.base_url, 'collaboration/collaboration.do?' + urlencode({'method':'listDone' if collection=='done' else 'listSent'}))
     if not _same_route(worker.page_url, route):
         worker.goto(route, timeout_seconds=remaining_seconds(12))
@@ -124,21 +157,10 @@ def read_report_page(adapter, worker, collection, page_number, temporal):
     if not _same_route(worker.page_url, route):
         raise SeeyonReadContractMismatch('OA history list route changed')
     page.wait_for_function("method=>typeof window.colManager==='function' && typeof window.CallerResponder==='function' && typeof (new window.colManager())[method]==='function'",arg=method,timeout=remaining_ms(8000))
-    basis = temporal['dateBasis']
-    bounds = temporal['absoluteRange']
-    server_filter = basis == ('processed_at' if collection=='done' else 'initiated_at')
-    filters = {'dumpData':'false'}
-    if collection=='done':filters.update(deduplication='false',aiProcessing='false')
-    if server_filter and (bounds['start'] or bounds['end']):
-        filters['dealDate' if collection=='done' else 'createDate'] = f"{bounds['start'] or ''}#{bounds['end'] or ''}"
     result=page.evaluate(_PAGE_SCRIPT,{'method':method,'filters':filters,'pageNumber':page_number,'timeoutMs':remaining_ms(8000)})
     check_read_deadline()
     if not _same_route(worker.page_url, route):
         raise SeeyonReadContractMismatch('OA history list route changed during the read')
-    if not isinstance(result,dict) or not isinstance(result.get('items'),list):
-        raise SeeyonReadContractMismatch('Invalid OA history response')
-    result['items']=[public_history_row(raw,collection) for raw in result['items']]
-    result['server_filter_applied']=server_filter and bool(bounds['start'] or bounds['end'])
     return result
 
 
@@ -206,6 +228,8 @@ def parse_current_nodes(snapshot, source):
 def read_current_nodes(adapter, worker, collection, row):
     source=dict(row['_source'])
     for name in ('affair_id','process_id','summary_id','case_id'):_id(source.get(name))
+    if getattr(worker, "request_only", False) is True:
+        worker.ensure_browser()
     route=urljoin(adapter.base_url,'collaboration/collaboration.do?'+urlencode({'method':'summary','openFrom':'listDone' if collection=='done' else 'listSent','affairId':source['affair_id'],'showTab':'true'}))
     page=worker.goto(route,timeout_seconds=remaining_seconds(12))
     if 'login' in worker.page_url.lower():raise SeeyonLoginRequired('OA session expired while reading workflow status')

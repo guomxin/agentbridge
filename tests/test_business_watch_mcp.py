@@ -113,9 +113,11 @@ def test_l3_registered_create_default_consent_and_cas_update(mcp_context):
     rejected = rpc(ctx, "agentbridge_business_watch_create", {"target_ref": target})
     assert rejected["isError"]
     ctx.read.assert_not_called()
-    created = content(rpc(ctx, "agentbridge_business_watch_create", {"target_ref": target, "allow_mark_read": True,
-        "idempotency_key": "mcp-watch-create-once"}))["watch"]
+    request = {"target_ref": target, "allow_mark_read": True, "idempotency_key": "mcp-watch-create-once"}
+    created = content(rpc(ctx, "agentbridge_business_watch_create", request))["watch"]
     assert created["allow_mark_read"] is True and ctx.read.call_count == 1
+    replay = content(rpc(ctx, "agentbridge_business_watch_create", request))
+    assert replay["reused"] is True and replay["watch"] == created and ctx.read.call_count == 1
     updated = content(rpc(ctx, "agentbridge_business_watch_update", {"watch_id": created["watch_id"],
         "expected_version": created["version"], "action": "pause"}))["watch"]
     assert updated["state"] == "paused"

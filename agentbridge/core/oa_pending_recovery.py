@@ -3,7 +3,7 @@
 Old operations and consumed authorizations are immutable. A server-issued child
 permit is attested by TaskHub events; no client flag can relax duplicate guards.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -364,8 +364,13 @@ def _local_verified(service, origin):
 def _observe(service, origin, adapter, worker, *, deadline):
     target = origin["target"]
     check_read_deadline(deadline=deadline)
-    with worker.fork_page() as reader, adapter.capability_scope(reader):
-        pending = adapter.list_workflows(reader, collection="pending", arguments={"limit": 100})
+    # Before a page exists this observation has exclusive use of the worker.
+    # Once an action page exists, never navigate it during a recovery check.
+    context = nullcontext(worker) if getattr(worker, "request_only", False) is True else worker.fork_page()
+    with context as reader, adapter.capability_scope(reader):
+        pending_reader = getattr(adapter, "read_pending_for_verification", None)
+        pending = (pending_reader(reader) if callable(pending_reader)
+                   else adapter.list_workflows(reader, collection="pending", arguments={"limit": 100}))
         check_read_deadline(deadline=deadline)
         done = read_pending_done(adapter, reader, target, deadline=deadline)
         from agentbridge.adapters.seeyon_pending_verification import _rows
@@ -422,6 +427,7 @@ def _live(service, origin, *, adapter=None, worker=None):
             state = service.session_states.load(session["session_id"])
             if state is None:
                 _fail("OA_RECOVERY_SESSION_REQUIRED", "请先恢复原 OA 账号登录。")
+            factory = service._oa_read_factory(session, factory, state)
             worker = stack.enter_context(factory(session, adapter))
             check_read_deadline()
             worker.restore_session_state(state)

@@ -8,7 +8,10 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from agentbridge.adapters.seeyon_cap4 import wait_for_cap4_interactive
+from agentbridge.adapters.seeyon_form_observation import observe_form
+from agentbridge.adapters.seeyon_cap4 import (
+    open_cap4_form, wait_for_cap4_interactive, wait_for_saved_draft_page,
+)
 
 
 BUSINESS_TRIP_PREPARE_CAPABILITY = "oa.business_trip.prepare"
@@ -236,17 +239,12 @@ def save_business_trip_draft(
     enter_commit_boundary()
     click_started = True
     try:
-        page.locator("#saveDraft_a").click(timeout=10000)
-        deadline = time.monotonic() + max(timeout_seconds, 5)
-        while time.monotonic() < deadline:
-            if _is_wait_send_url(page.url):
-                break
-            page.wait_for_timeout(250)
-        if not _is_wait_send_url(page.url):
-            raise BusinessTripOutcomeUnknown(
-                "OA did not expose the wait-send readback URL after the save-draft click."
-            )
-        page.wait_for_load_state("domcontentloaded", timeout=max(timeout_seconds, 5) * 1000)
+        with observe_form(adapter, page, "draft"):
+            page.locator("#saveDraft_a").click(timeout=10000)
+            if not wait_for_saved_draft_page(page, timeout_seconds=timeout_seconds):
+                raise BusinessTripOutcomeUnknown(
+                    "OA did not expose the wait-send readback URL after the save-draft click."
+                )
         saved_frame = _wait_for_cap4_frame(page, timeout_seconds=min(timeout_seconds, 30))
         _validate_form_controls(page, saved_frame)
         saved_readback = _read_business_trip_form(page, saved_frame)
@@ -395,7 +393,7 @@ def _resolve_template(template_list: dict) -> dict:
 
 
 def _open_and_validate_form(worker, template: dict):
-    page = worker.goto(str(template["href"]), timeout_seconds=60)
+    page = open_cap4_form(worker, template)
     frame = _wait_for_cap4_frame(page, timeout_seconds=20)
     _wait_for_interactive_form(page, frame)
     _validate_form_controls(page, frame)
@@ -488,7 +486,8 @@ def _fill_business_trip_form(page, frame, inputs: dict) -> None:
     _wait_for_interactive_form(page, frame)
     supervisor_label = "是" if inputs["has_direct_supervisor"] else "否"
     frame.locator("#field0010_id").get_by_text(supervisor_label, exact=True).last.click()
-    _wait_for_interactive_form(page, frame)
+    if any(name in inputs for name in ("trip_days", "trip_hours", "note")):
+        _wait_for_interactive_form(page, frame)
     if "trip_days" in inputs:
         _fill_decimal(frame, "field0029", inputs["trip_days"])
     if "trip_hours" in inputs:
@@ -617,11 +616,6 @@ def _validate_frozen_plan(plan: dict) -> None:
         or contract.get("fingerprint") != business_trip_contract_fingerprint()
     ):
         raise BusinessTripContractMismatch("The business-trip form contract changed after authorization.")
-
-
-def _is_wait_send_url(url: str) -> bool:
-    query = parse_qs(urlparse(str(url or "")).query, keep_blank_values=True)
-    return query.get("from", [""])[0] == "waitSend"
 
 
 def _wait_send_identifiers(url: str) -> dict:

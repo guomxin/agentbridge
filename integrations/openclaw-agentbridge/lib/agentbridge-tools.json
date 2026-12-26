@@ -4712,6 +4712,27 @@
       "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "仅查询本人 OA 业务优化的脱敏观察汇总，列出各类业务的样本量、目标与尚缺条件。无需参数，不连接 OA，不办理事项。样本充足不代表已切换实现或已完成具体审批。",
+      "inputSchema": {
+        "properties": {},
+        "title": "oa_observation_progressArguments",
+        "type": "object"
+      },
+      "name": "oa_observation_progress",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "oa_observation_progressDictOutput",
+        "type": "object"
+      },
+      "title": "查看我的 OA 优化观察进度"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": true,
         "readOnlyHint": true
       },

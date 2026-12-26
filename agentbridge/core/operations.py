@@ -258,6 +258,13 @@ class OperationStore:
                 "SELECT * FROM operations WHERE operation_id = ?",
                 (operation_id,),
             ).fetchone()
+            if status == "succeeded" and finished and row["capability_name"].startswith("oa."):
+                try:
+                    from .oa_observation_progress import after_success
+                    after_success(connection, row)
+                except Exception:
+                    # Optional diagnostics cannot veto an authoritative result.
+                    pass
         return _operation_from_row(row)
 
     def get(self, operation_id: str) -> dict:

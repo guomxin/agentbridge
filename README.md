@@ -115,6 +115,11 @@ python -m agentbridge.cli.main --home .agentbridge capability describe oa.busine
 - `oa.meeting_room.application.prepare` / `application.create`
 - `oa.meeting_room.application.cancel.prepare` / `application.cancel`
 
+有“流程查询”权限时，可通过 MCP 工具 `oa_observation_progress`（无参数）查看本人 OA 优化观察进度。
+在中央服务所在机器上也可运行 `agentbridge oa observation-progress`，通过终端隐藏输入或标准输入提供本人的
+MCP 身份凭据。不要将凭据写进命令行或聊天。查询仅读取中央脱敏汇总，不登录 OA，也不发起办理。
+`ready` 表示样本已充足的业务类别数，`missing` 列出尚缺条件。样本充足不代表相应业务已切换实现。
+
 写入能力按具体业务流程组织，已覆盖出差和请假的发起与待办审批、补签、效能数据、差旅费、劳动合同续签、
 知识产权申报、产品立项审批、加班、考勤确认、周报、普通协同、会议和流程撤销。智能体只调用每个流程的
 准备入口；最终提交能力由可信授权续办，不作为普通模型工具公开。

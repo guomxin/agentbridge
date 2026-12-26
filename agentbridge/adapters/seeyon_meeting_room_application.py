@@ -18,6 +18,7 @@ from agentbridge.adapters.seeyon_meeting_room import (
     room_app,
     room_is_available,
 )
+from agentbridge.adapters.seeyon_read_transport import OaIdentityMismatch
 from agentbridge.core.capability import CapabilitySpec
 from agentbridge.core.write_workflow import WriteWorkflowDefinition
 
@@ -244,9 +245,7 @@ def prepare_meeting_room_application(adapter, worker, arguments: dict) -> dict:
     selected_app["description"] = inputs["purpose"]
     _assert_room_available(snapshot, selected_app)
     _validate_room_app(worker, adapter, selected_app)
-    baseline_ids = _application_ids(
-        query_my_meeting_room_applications(worker, adapter)["items"]
-    )
+    baseline_ids = _application_ids(_complete_applications(worker, adapter))
     return {
         "plan": {
             "schema_version": "agentbridge.oa_meeting_room_application_plan.v1",
@@ -312,11 +311,10 @@ def create_meeting_room_application(
         )
     _assert_room_available(snapshot, selected_app)
     _validate_room_app(worker, adapter, selected_app)
-    baseline_ids = {
-        str(item)
-        for item in plan.get("baseline_application_ids") or []
-        if str(item)
-    }
+    # A matching application may have appeared while the user reviewed the
+    # plan. Exclude both sets of IDs without modifying the authorized plan.
+    baseline_ids = set(plan["baseline_application_ids"])
+    baseline_ids.update(_application_ids(_complete_applications(worker, adapter)))
 
     enter_commit_boundary()
     try:
@@ -651,6 +649,18 @@ def _validate_room_app(worker, adapter, selected_app: dict) -> None:
         )
 
 
+def _complete_applications(worker, adapter) -> list[dict]:
+    try:
+        listing = query_my_meeting_room_applications(worker, adapter)
+    except MeetingRoomContractMismatch as exc:
+        raise MeetingRoomApplicationContractMismatch(str(exc)) from exc
+    if not listing["complete"]:
+        raise MeetingRoomApplicationContractMismatch(
+            "The OA meeting-room application listing is incomplete."
+        )
+    return listing["items"]
+
+
 def _find_created_application(
     worker,
     adapter,
@@ -662,7 +672,9 @@ def _find_created_application(
     attempts: int = 4,
 ) -> dict:
     for attempt in range(attempts):
-        rows = query_my_meeting_room_applications(worker, adapter)["items"]
+        listing = query_my_meeting_room_applications(worker, adapter)
+        # A partial page cannot prove there is exactly one new matching row.
+        rows = listing["items"] if listing["complete"] else []
         matches = [
             item
             for item in rows
@@ -680,12 +692,12 @@ def _find_created_application(
         if attempt + 1 < attempts:
             time.sleep(0.5)
     raise MeetingRoomApplicationOutcomeUnknown(
-        "The new meeting-room application was not found in My Applications."
+        "The new meeting-room application could not be verified in My Applications."
     )
 
 
 def _resolve_application(worker, adapter, application_id: str) -> dict:
-    rows = query_my_meeting_room_applications(worker, adapter)["items"]
+    rows = _complete_applications(worker, adapter)
     matches = [item for item in rows if _raw_application_id(item) == application_id]
     if len(matches) == 1:
         return matches[0]
@@ -740,12 +752,17 @@ def _verify_cancellation(
     last_read_errors: dict[str, str] = {}
     readback_diagnostics: set[str] = set()
     saw_active_application = False
+    recover = getattr(worker, "recover_readback_session", None)
     for attempt in range(attempts):
         try:
+            if callable(recover):
+                recover()
             listing = query_my_meeting_room_applications(worker, adapter)
             rows = listing["items"]
             if not listing["complete"]:
                 raise MeetingRoomContractMismatch("Cancellation requires a complete application listing.")
+        except OaIdentityMismatch:
+            raise
         except Exception as exc:
             read_error_count += 1
             last_read_errors["my_applications"] = type(exc).__name__
@@ -776,6 +793,8 @@ def _verify_cancellation(
             saw_active_application = True
         if target_was_in_room_snapshot:
             try:
+                if callable(recover):
+                    recover()
                 snapshot = _query_room_snapshot(
                     worker,
                     adapter,
@@ -783,6 +802,8 @@ def _verify_cancellation(
                     end_ms=_datetime_ms(target["end_time"]),
                 )
                 target_still_in_snapshot = _snapshot_contains_application(snapshot, target)
+            except OaIdentityMismatch:
+                raise
             except Exception as exc:
                 read_error_count += 1
                 last_read_errors["room_snapshot"] = type(exc).__name__
@@ -867,6 +888,13 @@ def _validate_application_plan(plan: dict) -> None:
     if not isinstance(plan, dict) or plan.get("business_intent") != "apply_meeting_room":
         raise MeetingRoomApplicationContractMismatch(
             "The frozen plan is not a meeting-room application plan."
+        )
+    baseline = plan.get("baseline_application_ids")
+    if (not isinstance(baseline, list)
+            or any(not isinstance(item, str) or not item or item != item.strip() for item in baseline)
+            or len(set(baseline)) != len(baseline)):
+        raise MeetingRoomApplicationContractMismatch(
+            "The frozen meeting-room application baseline is invalid."
         )
     contract = plan.get("action_contract") if isinstance(plan.get("action_contract"), dict) else {}
     if any(

@@ -103,6 +103,38 @@ class OaHistoryQueryServiceTests(unittest.TestCase):
         self.assertTrue(responses[-1]["coverage"]["details_complete"])
         self.assertTrue(all(item["current_nodes"][0]["name"] == "财务审核" for item in delivered))
 
+    def test_delivery_projects_only_page_candidates_and_counts_whole_references(self):
+        self.rows = [row(i) for i in range(20)]
+        issued = []
+
+        def reference(_record, source):
+            issued.append(source["affair_id"])
+            return "x" * 3000 + source["affair_id"]
+
+        self.service.target_ref_factory = reference
+        first = self.query()
+        count = first["returned_count"]
+        self.assertTrue(0 < count < len(self.rows) - 1)
+        # The first row that does not fit is included in the budget check.
+        self.assertEqual(issued, [str(i) for i in range(count + 1)])
+        issued.clear()
+        self.assertEqual(self.next(first["replay_cursor"]), first)
+        self.assertEqual(issued, [])
+        second = self.next(first["next_cursor"])
+        self.assertEqual(issued, [str(i) for i in range(count, count + second["returned_count"] + 1)])
+        for page in (first, second):
+            self.assertLessEqual(response_chars(page), 10000)
+            self.assertEqual(page["total"], len(self.rows))
+            for item in page["items"]:
+                self.assertNotIn("_source", item)
+                self.assertEqual(item["target_ref"], "x" * 3000 + item["affair_id"])
+
+        issued.clear()
+        first = self.query(limit=1)
+        self.assertEqual(issued, ["0"])
+        self.next(first["next_cursor"])
+        self.assertEqual(issued, ["0", "1"])
+
     def test_detail_failure_is_partial_even_when_source_is_complete(self):
         self.rows = [row(1, ended=False), row(2, ended=False)]
         self.detail_override = lambda item: {"current_nodes": None}

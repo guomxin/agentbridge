@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from html import unescape
 import re
 import time
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from agentbridge.adapters.seeyon_home import _join_app_url
+from agentbridge.adapters.base import AdapterLoginRequired, AdapterSessionCheckUnavailable
+from agentbridge.adapters.seeyon_read_transport import OaPageRequired, read_manager_page, rejected_payload
 from agentbridge.browser.read_budget import (
     ReadBudgetExceeded, check_read_deadline, current_read_deadline,
-    remaining_ms, remaining_seconds,
+    read_deadline_scope, remaining_ms, remaining_seconds,
 )
 
 PENDING_QUERY_PAGE_SIZE = 50
@@ -67,7 +70,7 @@ def _route(url, base_url, method, *, frame=False):
     parsed = urlparse(str(url or ""))
     query = parse_qs(parsed.query, keep_blank_values=True)
     expected = urlparse(urljoin(base_url, 'collaboration/pending.do')).path
-    if (_origin(url) != _origin(base_url) or parsed.path != expected
+    if (_origin(url) != _origin(base_url) or parsed.path != expected or parsed.params or parsed.fragment
             or query.get('method') != [method] or parsed.username or parsed.password
             or (frame and query.get('sectionName') != ['pendingSection'])):
         raise PendingQueryContractMismatch('The OA all-pending route is unavailable or changed.')
@@ -93,42 +96,62 @@ def _number(value):
     return value if type(value) is int and value >= 0 else None
 
 
+def pending_item_href(base_url, key, link, category):
+    """Bind a pending row to its own registered route, even on the home projection."""
+    if (not isinstance(key, str) or not re.fullmatch(r'-?[0-9]{1,20}', key)
+            or not isinstance(link, str) or not link.strip()):
+        return None
+    try:
+        href = _join_app_url(base_url, link)
+        parsed = urlparse(href)
+        query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+    except ValueError:
+        return None
+    if (_origin(href) != _origin(base_url) or parsed.username or parsed.password
+            or parsed.params or parsed.fragment or parsed.scheme not in {'http', 'https'}
+            or any(len(values) != 1 for values in query.values())
+            or ('affairId' in query and query['affairId'] != [key])):
+        return None
+    collab = urlparse(urljoin(base_url, 'collaboration/collaboration.do')).path
+    meeting = urlparse(urljoin(base_url, 'meeting.do')).path
+    if category.casefold() in {'协同', 'collaboration'} or (not category and parsed.path == collab):
+        if (parsed.path != collab or query.get('method') != ['summary']
+                or query.get('affairId') != [key] or query.get('openFrom') != ['listPending']):
+            return None
+    elif category == '会议' or (not category and parsed.path == meeting):
+        meeting_id = query.get('meetingId')
+        if (parsed.path != meeting or query.get('method') != ['view']
+                or not meeting_id or not re.fullmatch(r'-?[0-9]{1,20}', meeting_id[0])):
+            return None
+    else:
+        # Unknown categories remain visible facts, but must not acquire a
+        # navigable route or one of the registered collaboration workflows.
+        return ''
+    return href
+
+
 def _item(row, base_url):
     if not isinstance(row, dict):
         return None
     key, title, link = row.get('id'), row.get('subject'), row.get('link')
     category = row.get('categoryLabel')
-    if (not isinstance(key, str) or not re.fullmatch(r'-?\d{1,20}', key)
-            or not isinstance(title, str) or not title.strip() or len(title) > 10000
-            or not isinstance(category, str) or not category.strip()
-            or not isinstance(link, str) or not link.strip()):
+    if (not isinstance(title, str) or len(title) > 10000 or not unescape(title).strip()
+            or not isinstance(category, str) or not category.strip()):
         return None
-    href = _join_app_url(base_url, link)
-    parsed = urlparse(href)
-    if (_origin(href) != _origin(base_url) or parsed.username or parsed.password
-            or parsed.fragment or parsed.scheme not in {'http', 'https'}):
+    href = pending_item_href(base_url, key, link, category.strip())
+    if href is None:
         return None
-    query = parse_qs(parsed.query, keep_blank_values=True)
-    if category.strip().casefold() in {'协同', 'collaboration'}:
-        expected = urlparse(urljoin(base_url, 'collaboration/collaboration.do')).path
-        if (parsed.path != expected or query.get('method') != ['summary']
-                or query.get('affairId') != [key] or query.get('openFrom') != ['listPending']):
-            return None
-    elif category.strip() == '会议':
-        expected = urlparse(urljoin(base_url, 'meeting.do')).path
-        meeting = query.get('meetingId')
-        if (parsed.path != expected or query.get('method') != ['view']
-                or not meeting or len(meeting) != 1 or not re.fullmatch(r'-?\d{1,20}', meeting[0])):
-            return None
-    else:
-        # Unknown categories remain visible facts, but must not acquire a
-        # navigable route or one of the registered collaboration workflows.
-        href = ''
     return {'index': 0, 'affair_id': key, 'title': title.strip(),
             'sender': str(row.get('createMemberName') or ''),
             'date': str(row.get('receiveTime') or ''),
             'category': category.strip(),
             'read': row.get('readState') == 1, 'href': href,
+            '_read_confirmed': type(row.get('readState')) is int and row['readState'] == 1,
+            '_pending_identity': {
+                'body_type': row.get('bodyType'), 'summary_id': row.get('objectId'),
+                'process_id': row.get('processId'), 'template_id': row.get('templateId'),
+                'node_policy_name': row.get('policyName'),
+            },
             'raw_text': '', 'date_basis': 'collection_display_date'}
 
 
@@ -137,12 +160,61 @@ def _signature(payload):
             payload.get('data'))
 
 
-def scan_pending_pages(frame, *, params, base_url, deadline=None):
+def pending_more_params(*, base_url, projection, layout):
+    """Bind the fixed all-pending query to this projection's own link."""
+    try:
+        link = projection["Data"]["moreButton"]["link"]
+        if not isinstance(link, str):
+            raise ValueError()
+        route = _route(_join_app_url(base_url, link), base_url, "morePendingCenter")
+        q = parse_qs(urlparse(route).query, keep_blank_values=True, max_num_fields=24)
+        known = {"method", "fragmentId", "ordinal", "bigTitleIndex", "sectionUuids", "currentPanel",
+                 "rowStr", "columnsName", "source", "spaceId", "aiSortValue", "x", "y", "section", "state"}
+        if (q.keys() - known or any(len(v) != 1 for v in q.values()) or q.get("currentPanel") != ["all"]
+                or q.get("section") != ["pendingSection"] or q.get("state") != ["3"]
+                or q.get("aiSortValue") != ["0"]):
+            raise ValueError()
+        if any(q.get(k) != [layout[k]] for k in ("spaceId", "x", "y")):
+            raise ValueError()
+        return _params({"aiSortValue": None, "sectionName": "pendingSection", "isTrack": False,
+                        "bigTitleIndex": q["bigTitleIndex"][0], "fragmentId": q["fragmentId"][0],
+                        "state": 3, "rowStr": q["rowStr"][0], "ordinal": q["ordinal"][0]})
+    except (KeyError, TypeError, ValueError):
+        raise PendingQueryContractMismatch("Unverified OA all-pending scope") from None
+
+
+def read_pending_more_http(worker, *, base_url, params):
+    def fetch(number, size, scope, deadline):
+        with read_deadline_scope(min(deadline, time.monotonic() + 8)):
+            return read_manager_page(worker, base_url=base_url, manager="pendingManager",
+                                     method="getMoreList4SectionContion",
+                                     arguments=[{"page": number, "size": size}, scope])
+    return scan_pending_pages(None, params=params, base_url=base_url, page_reader=fetch)
+
+
+def scan_pending_pages(frame, *, params, base_url, deadline=None, page_reader=None):
     """Validate every page and recheck the first-page anchor after traversal."""
+    from agentbridge.adapters.seeyon_central import SeeyonReadContractMismatch
+
+    fatal = (ReadBudgetExceeded, AdapterLoginRequired, AdapterSessionCheckUnavailable,
+             PermissionError, SeeyonReadContractMismatch, PendingQueryLoginRequired)
     params = _params(params)
     deadlines = [time.monotonic() + PENDING_QUERY_TIMEOUT_SECONDS]
     deadlines.extend(d for d in (deadline, current_read_deadline()) if d is not None)
     local_deadline = min(deadlines)
+
+    def read(number, remaining):
+        if page_reader is not None:
+            result = page_reader(number, PENDING_QUERY_PAGE_SIZE, params, local_deadline)
+        else:
+            result = frame.evaluate(_PENDING_QUERY_PAGE_SCRIPT, {
+                'params': params, 'pageNumber': number, 'pageSize': PENDING_QUERY_PAGE_SIZE,
+                'timeoutMs': max(1, min(8000, int(remaining * 1000))),
+            })
+        if rejected_payload(result):
+            raise SeeyonReadContractMismatch("OA rejected the pending list read")
+        return result
+
     items, seen = [], set()
     total = pages = None
     first = None
@@ -155,12 +227,14 @@ def scan_pending_pages(frame, *, params, base_url, deadline=None):
             reason = 'pending_query_time_budget_reached'
             break
         try:
-            payload = frame.evaluate(_PENDING_QUERY_PAGE_SCRIPT, {
-                'params': params, 'pageNumber': page_number, 'pageSize': PENDING_QUERY_PAGE_SIZE,
-                'timeoutMs': max(1, min(8000, int(remaining * 1000))),
-            })
-        except ReadBudgetExceeded:
+            payload = read(page_number, remaining)
+        except fatal:
             raise
+        except OaPageRequired:
+            if not pages_fetched:
+                raise
+            reason = 'pending_query_page_failed'
+            break
         except Exception as exc:
             check_read_deadline()
             if not pages_fetched:
@@ -216,11 +290,8 @@ def scan_pending_pages(frame, *, params, base_url, deadline=None):
                     reason = 'pending_query_time_budget_reached'
                     break
                 try:
-                    anchor = frame.evaluate(_PENDING_QUERY_PAGE_SCRIPT, {
-                        'params': params, 'pageNumber': 1, 'pageSize': PENDING_QUERY_PAGE_SIZE,
-                        'timeoutMs': max(1, min(8000, int(remaining * 1000))),
-                    })
-                except ReadBudgetExceeded:
+                    anchor = read(1, remaining)
+                except fatal:
                     raise
                 except Exception:
                     check_read_deadline()
@@ -245,6 +316,8 @@ def scan_pending_pages(frame, *, params, base_url, deadline=None):
 
 def read_pending_more(worker, *, base_url, projection):
     """Read only the observed all-pending route and its fixed manager contract."""
+    from agentbridge.adapters.seeyon_central import SeeyonReadContractMismatch
+
     deadline = time.monotonic() + PENDING_QUERY_TIMEOUT_SECONDS
     inherited = current_read_deadline()
     if inherited is not None:
@@ -283,7 +356,8 @@ def read_pending_more(worker, *, base_url, projection):
         _route(worker.page_url, base_url, 'morePendingCenter')
         _route(frame.url, base_url, 'morePendingAll', frame=True)
         return result
-    except (ReadBudgetExceeded, PendingQueryLoginRequired):
+    except (ReadBudgetExceeded, PendingQueryLoginRequired, AdapterLoginRequired,
+            AdapterSessionCheckUnavailable, PermissionError, SeeyonReadContractMismatch):
         raise
     except Exception as exc:
         check_read_deadline()

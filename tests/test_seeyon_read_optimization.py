@@ -13,6 +13,7 @@ from agentbridge.browser.central import (
     CentralBrowserWorker, CentralBrowserPageWorker,
     _DETAIL_STATE_SCRIPT, _wait_for_detail_snapshot,
 )
+from agentbridge.browser.read_budget import ReadBudgetExceeded, read_deadline_scope
 from tests.test_seeyon_central_workflows import BASE_URL, FakeWorkflowWorker
 
 
@@ -61,6 +62,50 @@ class SeeyonInvocationScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing Data"):
                 self.adapter._fetch_workflow_collection(self.worker, "pending")
         self.assertEqual(len(self.worker.requests), 3)
+
+    def test_pending_route_wakes_early_but_uses_only_verified_resources(self):
+        observed = self.worker.resource_urls()
+        with patch.object(self.worker, "resource_urls", side_effect=[
+            RuntimeError("Execution context was destroyed"), [], observed,
+        ]) as resources, patch("agentbridge.adapters.seeyon_central.time.sleep") as sleep:
+            from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+            def wait(event, *, timeout, predicate):
+                self.assertEqual(event, "requestfinished")
+                self.assertTrue(0 < timeout <= 250)
+                if resources.call_count == 1:
+                    raise PlaywrightTimeout("event already fired")
+                foreign = SimpleNamespace(url=observed[0].replace("oa.example.test", "other.example.test"))
+                self.assertTrue(predicate(foreign))
+                return foreign
+
+            self.worker.page.wait_for_event = wait
+            result = self.adapter.invoke_capability("oa.workflow.pending.list", self.worker, {})
+            self.assertEqual(result["count"], 1)
+            self.assertEqual(resources.call_count, 3)
+            self.assertEqual(len(self.worker.requests), 2)
+            self.assertNotIn("other.example.test", self.worker.requests[-1])
+            sleep.assert_not_called()
+
+    def test_pending_route_wakeup_rechecks_login_and_obeys_shorter_budget(self):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+        self.worker.resource_urls = lambda: []
+        def login(*args, **kwargs):
+            self.worker.page.url = BASE_URL + "&method=login"
+        self.worker.page.wait_for_event = login
+        with self.assertRaises(SeeyonLoginRequired):
+            self.adapter._discover_pending_section_url(self.worker)
+
+        clock = Clock()
+        def timeout(*args, **kwargs):
+            self.assertAlmostEqual(kwargs["timeout"], 25)
+            clock.now += .026
+            raise PlaywrightTimeout("time up")
+        self.worker.page.wait_for_event = timeout
+        with patch("time.monotonic", clock.monotonic), read_deadline_scope(.025):
+            with self.assertRaises(ReadBudgetExceeded):
+                self.adapter._discover_pending_section_url(self.worker)
+        self.assertFalse(self.worker.requests)
 
     def test_account_and_context_boundaries_do_not_share_cached_proof(self):
         other = ObservedWorkflowWorker()
@@ -259,7 +304,7 @@ class CertificateMenuReadinessTests(unittest.TestCase):
     def test_each_menu_waits_for_its_observed_entry_and_clicks_once(self):
         page = DetailPage(Clock())
         worker = SimpleNamespace(goto=lambda *a, **kw: page)
-        frame = object()
+        folder = documents.DocumentFolder(BASE_URL, "123", "31", object())
         clicked, state = [], {"available_after": .15}
 
         def available(*_):
@@ -280,21 +325,28 @@ class CertificateMenuReadinessTests(unittest.TestCase):
             state["available_after"] = page.clock.now + .15
             return True
 
+        def observe(page, base_url, trigger, *, deadline):
+            trigger()
+            return folder, {}
+
         with (patch.object(documents, "_has_login_form", return_value=False),
-              patch.object(documents, "_find_exact_visible_text", side_effect=available),
+              patch.object(documents, "_find_exact_visible_text",
+                           side_effect=lambda *_: (SimpleNamespace(page=page), 0) if available() else None),
+              patch.object(documents, "_click_entry", side_effect=lambda _: click(None, "category")),
+              patch.object(documents, "observe_document_list", side_effect=observe),
               patch.object(documents, "_find_app_search", side_effect=available),
               patch.object(documents, "_click_exact_visible_text", side_effect=click),
               patch.object(documents, "_search_all_apps", side_effect=search),
-              patch.object(documents, "_find_document_frame", side_effect=lambda _: frame if available() else None),
+              patch.object(documents, "_folder_ready", side_effect=available),
               patch.object(documents.time, "monotonic", side_effect=page.clock.monotonic)):
             result = documents._open_certificate_category(
                 worker, base_url=BASE_URL, category_label="category",
             )
-        self.assertIs(result, frame)
+        self.assertIs(result, folder)
         self.assertEqual(clicked, [documents._ALL_APPS_LABEL, documents._DOCUMENT_CENTER_LABEL,
                                   documents._UNIT_DOCUMENTS_LABEL, documents._INTELLECTUAL_PROPERTY_LABEL,
                                   documents._GROUP_CERTIFICATES_LABEL, "category"])
-        self.assertEqual(page.waits.count(900), 1)  # result completion contract is not known yet
+        self.assertNotIn(900, page.waits)
         self.assertGreater(page.waits.count(75), 0)
 
     def test_login_and_exhausted_navigation_budget_do_not_click_or_start_new_timeout(self):
@@ -341,37 +393,27 @@ class CertificateMenuReadinessTests(unittest.TestCase):
                 documents._wait_for_ui(page, lambda: True, "missing", timeout_seconds=.2)
         self.assertLess(page.clock.now, .28)
 
-    def test_menu_detachment_and_frame_replacement_during_settle(self):
+    def test_menu_detachment_and_folder_request_bound_to_current_frame(self):
         page = DetailPage(Clock())
         worker = SimpleNamespace(goto=lambda *a, **kw: page)
-        old, new = object(), object()
+        folder = documents.DocumentFolder(BASE_URL, "123", "31", object())
         calls = []
+
         def click(pages, label):
             calls.append(label)
             if len(calls) == 1:
                 raise RuntimeError("Locator.count: Frame was detached")
             return True
+
         with (patch.object(documents, "_has_login_form", return_value=False),
               patch.object(documents, "_click_exact_visible_text", side_effect=click),
               patch.object(documents, "_search_all_apps", return_value=True),
-              patch.object(documents, "_find_document_frame", side_effect=[old, new]),
+              patch.object(documents, "_find_exact_visible_text", return_value=(SimpleNamespace(page=page), 0)),
+              patch.object(documents, "observe_document_list", return_value=(folder, {})),
+              patch.object(documents, "_folder_ready", return_value=True) as ready,
               patch.object(documents.time, "monotonic", side_effect=page.clock.monotonic)):
             self.assertIs(documents._open_certificate_category(worker, base_url=BASE_URL,
-                                                               category_label="category"), new)
+                                                               category_label="category"), folder)
+            ready.assert_called_once_with(folder.frame)
         self.assertEqual(calls[:2], [documents._ALL_APPS_LABEL] * 2)
-        self.assertEqual(page.waits, [75, 900])
-
-    def test_identical_and_empty_query_results_keep_existing_result_path(self):
-        for rows in ([], [{"resource_id": "id", "source_id": "source", "filename": "same.pdf"}]):
-            page = DetailPage(Clock())
-            control = SimpleNamespace(count=lambda: 1, first=None, fill=lambda *a, **kw: None,
-                                      click=lambda **kw: None)
-            control.first = control
-            frame = SimpleNamespace(locator=lambda _: control, evaluate=lambda _: rows)
-            worker = SimpleNamespace(page=page)
-            first = documents._search_current_folder(worker, frame=frame, query="same")
-            second = documents._search_current_folder(worker, frame=frame, query="same")
-            self.assertEqual(first, rows)
-            self.assertEqual(second, rows)
-            self.assertEqual(page.waits, [900, 900])
-
+        self.assertEqual(page.waits, [75])

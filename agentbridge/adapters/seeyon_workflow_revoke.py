@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import nullcontext
 import hashlib
 import json
+import re
 import time
 from typing import Any, Callable
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
+from agentbridge.adapters.seeyon_form_observation import observe_form
+from agentbridge.adapters.seeyon_read_transport import (
+    OaPageRequired, _read, fallback_to_page, read_manager_page, readback_context, rejected_payload, use_direct_reads,
+)
 from agentbridge.adapters.seeyon_submit_phases import pump_browser_events
+from agentbridge.browser.central import CentralBrowserPageWorker, CentralBrowserWorker
+from agentbridge.browser.read_budget import check_read_deadline, read_deadline_scope, remaining_ms
 
 
 WORKFLOW_REVOKE_PREPARE_CAPABILITY = "oa.workflow.revoke.prepare"
@@ -53,6 +60,10 @@ WORKFLOW_REVOKE_FIELD_CARD_SCHEMA = {
         }
     ],
 }
+
+_PAGE_SIZE = 100
+_MAX_PAGES = 20
+_OA_ID = re.compile(r"-?[0-9]{1,20}")
 
 _COLLECTION_CONTRACTS = {
     "sent": {
@@ -143,27 +154,34 @@ def revoke_workflow(
         worker,
         collection="sent",
         affair_id=affair_id,
+        defer_page=True,
     )
     _assert_frozen_target(target, row)
     _validate_revoke_target(row)
-    _check_revoke_eligibility(page, row)
+    if page is None:
+        # Detect stale approvals against the authoritative scan before paying
+        # for a browser. A matching row still needs the native OA checks.
+        page = _open_revoke_page(adapter, worker, row)
+    with observe_form(adapter, page, "check", target=target):
+        _check_revoke_eligibility(page, row)
     _select_exact_sent_row(page, row)
     dialog_frame = _open_revoke_dialog(page)
     _fill_revoke_comment(dialog_frame, comment)
 
     boundary_crossed = False
-    with _readback_worker(worker) as readback_worker:
+    with readback_context(worker) as readback_worker:
         enter_commit_boundary()
         boundary_crossed = True
         try:
-            _confirm_revoke_dialog(page)
-            verification = _wait_for_revoke_readback(
-                adapter,
-                readback_worker,
-                target=target,
-                action_page=page,
-                timeout_seconds=timeout_seconds,
-            )
+            with observe_form(adapter, page, "revoke", target=target):
+                _confirm_revoke_dialog(page)
+                verification = _wait_for_revoke_readback(
+                    adapter,
+                    readback_worker,
+                    target=target,
+                    action_page=page,
+                    timeout_seconds=timeout_seconds,
+                )
             return {
                 "schema_version": "agentbridge.oa_workflow_revoke_result.v1",
                 "business_intent": "revoke_sent_workflow",
@@ -257,10 +275,16 @@ def _resolve_collection_row(
     collection: str,
     affair_id: str,
     required: bool = True,
+    defer_page: bool = False,
 ):
     rows, page = _load_collection_rows(adapter, worker, collection=collection)
     matches = [row for row in rows if row.get("affair_id") == affair_id]
     if len(matches) == 1:
+        if required and collection == "sent" and page is None and not defer_page:
+            # Only the eligibility checks and the native action need the grid.
+            # A post-commit observation must never navigate the action page.
+            _validate_revoke_target(matches[0])
+            page = _open_revoke_page(adapter, worker, matches[0])
         return matches[0], page
     if not matches and not required:
         return None, page
@@ -274,40 +298,139 @@ def _resolve_collection_row(
 
 
 def _load_collection_rows(adapter, worker, *, collection: str):
+    """Return a complete, fresh collection or fail. Never splice two transports."""
     try:
         contract = _COLLECTION_CONTRACTS[collection]
     except KeyError as exc:
         raise ValueError(f"unsupported revoke collection: {collection}") from exc
     adapter.list_templates(worker)
+    direct = use_direct_reads(worker) or isinstance(worker, (CentralBrowserWorker, CentralBrowserPageWorker))
+    if direct:
+        def fetch(number):
+            return read_manager_page(
+                worker, base_url=adapter.base_url, manager="colManager", method=contract["manager_method"],
+                arguments=[{"page": number, "size": _PAGE_SIZE}, {"dumpData": "false"}],
+            )
+
+        with read_deadline_scope(time.monotonic() + 20):
+            try:
+                first = fetch(1)
+            except OaPageRequired:
+                if getattr(worker, "request_only", False) is True:
+                    fallback_to_page(worker)
+            else:
+                try:
+                    return _scan_collection(first, fetch, collection), None
+                except (OaPageRequired, WorkflowRevokeContractMismatch) as exc:
+                    discard = getattr(worker, "reject_last_response", None)
+                    if callable(discard):
+                        discard()
+                    raise WorkflowRevokeContractMismatch(
+                        f"The OA {collection} collection was incomplete or changed during the read."
+                    ) from exc
+
+    page = _open_collection_page(adapter, worker, collection)
+
+    def fetch_grid(number):
+        args = {"manager_method": contract["manager_method"], "page_size": _PAGE_SIZE, "max_pages": _MAX_PAGES}
+        if number != 1:
+            args["page"] = number
+        if direct:
+            args["timeout_ms"] = remaining_ms(8000)
+        try:
+            return page.evaluate(_LOAD_COLLECTION_ROWS_SCRIPT, args)
+        except Exception as exc:
+            raise WorkflowRevokeContractMismatch(f"Could not read the OA {collection} grid.") from exc
+
+    with read_deadline_scope(time.monotonic() + 20):
+        first = fetch_grid(1)
+        if not direct and isinstance(first, list):
+            # Older page-only workers supply a fully materialized collection.
+            # A bare list cannot prove absence for an empty collection.
+            if not first or len(first) > _PAGE_SIZE * _MAX_PAGES or any(not isinstance(row, dict) for row in first):
+                raise WorkflowRevokeContractMismatch("Invalid OA collection rows.")
+            rows = [_normalize_collection_row(row) for row in first]
+            ids = {row["affair_id"] for row in rows}
+            if not all(ids) or len(ids) != len(rows):
+                raise WorkflowRevokeContractMismatch("Invalid OA collection identities.")
+            return rows, page
+        return _scan_collection(first, fetch_grid, collection), page
+
+
+def _open_collection_page(adapter, worker, collection):
+    if getattr(worker, "request_only", False) is True:
+        worker.ensure_browser()
+    contract = _COLLECTION_CONTRACTS[collection]
     page_url = urljoin(
         adapter.base_url,
         f"collaboration/collaboration.do?method={contract['method']}",
     )
     page = worker.goto(page_url, timeout_seconds=60)
     try:
+        actual, expected = urlparse(page.url), urlparse(page_url)
+        if actual[:3] != expected[:3] or parse_qs(actual.query).get("method") != [contract["method"]]:
+            raise WorkflowRevokeContractMismatch("Unexpected OA collection page.")
         page.wait_for_function(
             "() => typeof window.colManager === 'function' "
             "&& typeof window.CallerResponder === 'function' "
             "&& window.grid && window.grid.grid",
-            timeout=20000,
-        )
-        raw_rows = page.evaluate(
-            _LOAD_COLLECTION_ROWS_SCRIPT,
-            {
-                "manager_method": contract["manager_method"],
-                "page_size": 100,
-                "max_pages": 20,
-            },
+            timeout=remaining_ms(20000),
         )
     except Exception as exc:
         raise WorkflowRevokeContractMismatch(
             f"The OA {collection} list no longer matches the registered grid contract."
         ) from exc
-    if not isinstance(raw_rows, list):
-        raise WorkflowRevokeContractMismatch(
-            f"The OA {collection} grid did not return a row list."
-        )
-    return [_normalize_collection_row(row) for row in raw_rows if isinstance(row, dict)], page
+    return page
+
+
+def _scan_collection(first, fetch, collection):
+    def validate(payload, number):
+        check_read_deadline()
+        if (not isinstance(payload, dict) or rejected_payload(payload)
+                or payload.get("success", True) is not True
+                or str(payload.get("code", "0")) not in ("0", "200")
+                or any(type(payload.get(key)) is not int for key in ("total", "pages", "page", "size"))):
+            raise WorkflowRevokeContractMismatch("Missing OA collection metadata.")
+        total, pages = payload["total"], payload["pages"]
+        data = payload.get("data")
+        if (payload["page"] != number or payload["size"] != _PAGE_SIZE
+                or not 0 <= total <= _MAX_PAGES * _PAGE_SIZE
+                or (pages != (total + _PAGE_SIZE - 1) // _PAGE_SIZE and not (total == 0 and pages == 1))
+                or not isinstance(data, list)
+                or len(data) != min(_PAGE_SIZE, total - (number - 1) * _PAGE_SIZE)):
+            raise WorkflowRevokeContractMismatch("Invalid OA collection coverage.")
+        return (total, pages), [_checked_collection_row(row, collection) for row in data]
+
+    metadata, anchor = validate(first, 1)
+    total, pages = metadata
+    rows = list(anchor)
+    for number in range(2, pages + 1):
+        check_read_deadline()
+        current, batch = validate(fetch(number), number)
+        if current != metadata:
+            raise WorkflowRevokeContractMismatch("OA collection changed during pagination.")
+        rows.extend(batch)
+    if len(rows) != total or len({row["affair_id"] for row in rows}) != total:
+        raise WorkflowRevokeContractMismatch("Incomplete or duplicate OA collection identities.")
+    check_read_deadline()
+    if validate(fetch(1), 1) != (metadata, anchor):
+        raise WorkflowRevokeContractMismatch("OA collection ordering or identity changed.")
+    return rows
+
+
+def _checked_collection_row(row, collection):
+    if (not isinstance(row, dict) or not isinstance(row.get("subject"), str) or not row["subject"].strip()
+            or type(row.get("flowFinished")) is not bool
+            or any(type(row.get(key)) is not int for key in ("state", "subState", "summaryState", "affairState"))):
+        raise WorkflowRevokeContractMismatch("Invalid OA collection state.")
+    for name in ("affairId", "summaryId", "processId", "templeteId", "formAppId", "formRecordid"):
+        if name in ("templeteId", "formAppId", "formRecordid") and row.get(name) in (None, ""):
+            continue
+        if collection == "wait_send" and name == "processId" and name in row and row[name] is None:
+            continue
+        if not isinstance(row.get(name), str) or not _OA_ID.fullmatch(row[name]):
+            raise WorkflowRevokeContractMismatch("Invalid OA collection identity.")
+    return _normalize_collection_row(row)
 
 
 def _normalize_collection_row(row: dict) -> dict:
@@ -349,6 +472,56 @@ def _validate_revoke_target(row: dict) -> None:
         raise WorkflowRevokeContractMismatch(
             "The OA workflow is not in an active sent state."
         )
+
+
+def _open_revoke_page(adapter, worker, row):
+    """A direct denial can stop here. Only the native page can establish eligibility."""
+    principal = getattr(worker, "expected_principal_ref", None)
+    if (isinstance(worker, CentralBrowserWorker) and worker.request_only is True
+            and isinstance(principal, str) and principal.strip()):
+        try:
+            with read_deadline_scope(time.monotonic() + 10):
+                _check_revoke_denial_http(worker, adapter.base_url, row)
+        except OaPageRequired:
+            fallback_to_page(worker)
+        except Exception:
+            worker.reject_last_response()
+            raise
+    return _open_collection_page(adapter, worker, "sent")
+
+
+def _check_revoke_denial_http(worker, base_url, row):
+    # Only server identities from the complete sent scan are used here.
+    checks = (
+        ("secretAjaxManager", "checkUserSecretLevel", row["summary_id"]),
+        ("colManager", "checkIsCanRepeal", {"summaryId": row["summary_id"]}),
+        ("portalAffairManager", "checkAffairValid", row["affair_id"]),
+    )
+    for manager, method, argument in checks:
+        query = urlencode({"method": "ajaxAction", "managerName": manager, "rnd": str(time.time_ns() / 1e19)})
+        body = urlencode({"managerMethod": method, "arguments": json.dumps([argument], separators=(",", ":"))})
+        response = _read(worker, urljoin(base_url, "ajax.do?" + query), body=body)
+        try:
+            # An empty JSON string is a valid reply. An empty body is not.
+            payload = json.loads(response.get("text"))
+        except (TypeError, ValueError, RecursionError):
+            raise OaPageRequired("Unsupported OA revoke check response.") from None
+        if rejected_payload(payload):
+            from agentbridge.adapters.seeyon_central import SeeyonLoginRequired, SeeyonReadContractMismatch
+            if str(payload.get("code")) == "401":
+                raise SeeyonLoginRequired("OA login required during a revoke check.", probe_status=401)
+            raise SeeyonReadContractMismatch("OA denied the revoke check.")
+        if method == "checkIsCanRepeal":
+            if payload == {}:
+                continue
+            if (isinstance(payload, dict) and set(payload) <= {"msg", "isConfirm"}
+                    and isinstance(payload.get("msg"), str) and payload["msg"].strip()):
+                raise WorkflowRevokeContractMismatch("OA denied revocation of this workflow.")
+        elif payload == "":
+            continue
+        elif isinstance(payload, str) and payload.strip():
+            raise WorkflowRevokeContractMismatch("OA denied revocation of this workflow.")
+        raise OaPageRequired("Unsupported OA revoke check response.")
 
 
 def _check_revoke_eligibility(page, row: dict) -> None:
@@ -500,26 +673,25 @@ def _wait_for_revoke_readback(
     deadline = time.monotonic() + max(timeout_seconds, 5)
     affair_id = str(target["affair_id"])
     last_observation: dict[str, Any] = {}
+    scope = getattr(adapter, "capability_scope", None)
     while time.monotonic() < deadline:
         if action_page is not None:
             pump_browser_events(action_page)
-        sent_row, _ = _resolve_collection_row(
-            adapter,
-            worker,
-            collection="sent",
-            affair_id=affair_id,
-            required=False,
-        )
-        wait_row, _ = _resolve_collection_row(
-            adapter,
-            worker,
-            collection="wait_send",
-            affair_id=affair_id,
-            required=False,
-        )
+        # The independent reader may share one template probe within this
+        # observation. Never cache the business rows or a previous observation.
+        with read_deadline_scope(deadline), (scope(worker) if callable(scope) else nullcontext()):
+            sent_row, _ = _resolve_collection_row(
+                adapter, worker, collection="sent", affair_id=affair_id, required=False,
+            )
+            wait_row = None
+            if sent_row is None:
+                wait_row, _ = _resolve_collection_row(
+                    adapter, worker, collection="wait_send", affair_id=affair_id, required=False,
+                )
+            check_read_deadline()
         last_observation = {
             "sent_present": sent_row is not None,
-            "wait_send_present": wait_row is not None,
+            "wait_send_present": (wait_row is not None) if sent_row is None else None,
             "wait_send_state": wait_row.get("state") if wait_row else None,
             "wait_send_sub_state": wait_row.get("sub_state") if wait_row else None,
             "wait_send_sub_state_name": wait_row.get("sub_state_name") if wait_row else "",
@@ -540,17 +712,15 @@ def _wait_for_revoke_readback(
 
 def _assert_revoked_wait_send_target(target: dict, wait_row: dict) -> None:
     for name in ("affair_id", "summary_id", "process_id", "title"):
-        if str(target.get(name) or "") != str(wait_row.get(name) or ""):
+        if not target.get(name) or target[name] != wait_row.get(name):
             raise WorkflowRevokeOutcomeUnknown(
                 f"The OA wait-send revoke readback changed the frozen {name}."
             )
-    revoked_state = all(
-        (
-            wait_row.get("state") == 2,
-            wait_row.get("sub_state") == 3,
-        )
-    ) or str(wait_row.get("sub_state_name") or "").strip() == "撤销"
-    if not revoked_state:
+    for name in ("template_id", "form_app_id", "form_record_id"):
+        if target.get(name) and target[name] != wait_row.get(name):
+            raise WorkflowRevokeOutcomeUnknown("The OA wait-send item changed its form identity.")
+    if (wait_row.get("state") != 2 or wait_row.get("sub_state") != 3
+            or str(wait_row.get("sub_state_name") or "").strip() != "撤销"):
         raise WorkflowRevokeOutcomeUnknown(
             "The OA wait-send item did not expose the registered revoked state."
         )
@@ -577,16 +747,6 @@ def _validate_revoke_plan(plan: dict) -> None:
     _bounded_identifier(target.get("affair_id"), "affair_id")
     _bounded_identifier(target.get("summary_id"), "summary_id")
     _bounded_identifier(target.get("process_id"), "process_id")
-
-
-@contextmanager
-def _readback_worker(worker):
-    fork_page = getattr(worker, "fork_page", None)
-    if not callable(fork_page):
-        yield worker
-        return
-    with fork_page() as readback_worker:
-        yield readback_worker
 
 
 def _bounded_identifier(value, name: str) -> str:
@@ -623,7 +783,7 @@ def _optional_int(value) -> int | None:
 
 
 _LOAD_COLLECTION_ROWS_SCRIPT = r"""
-async ({ manager_method, page_size, max_pages }) => {
+async ({ manager_method, page_size, max_pages, page = 1, timeout_ms = 8000 }) => {
   if (typeof window.colManager !== 'function'
       || typeof window.CallerResponder !== 'function') {
     throw new Error('OA grid manager contract is missing');
@@ -632,34 +792,27 @@ async ({ manager_method, page_size, max_pages }) => {
   if (typeof manager[manager_method] !== 'function') {
     throw new Error('OA collection manager method is missing');
   }
-  const callPage = (page) => new Promise((resolve, reject) => {
+  if (!Number.isInteger(page) || page < 1 || page > max_pages) {
+    throw new Error('OA collection exceeds the registered page limit');
+  }
+  const payload = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('OA collection read timed out')), timeout_ms);
     const responder = new window.CallerResponder();
-    responder.success = resolve;
-    responder.error = () => reject(new Error('OA collection manager request failed'));
+    responder.success = value => { clearTimeout(timer); resolve(value); };
+    responder.error = () => { clearTimeout(timer); reject(new Error('OA collection manager request failed')); };
     manager[manager_method](
       { page, size: page_size },
       { dumpData: 'false' },
       responder,
     );
   });
-  const rows = [];
-  let page = 1;
-  let pages = 1;
-  while (page <= pages && page <= max_pages) {
-    const payload = await callPage(page);
-    if (!payload || typeof payload !== 'object') {
-      throw new Error('OA collection manager returned an invalid payload');
-    }
-    const data = Array.isArray(payload.data)
-      ? payload.data
-      : (Array.isArray(payload.rows) ? payload.rows : []);
-    rows.push(...data);
-    const parsedPages = Number(payload.pages || 1);
-    pages = Number.isFinite(parsedPages) && parsedPages > 0 ? parsedPages : 1;
-    page += 1;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('OA collection metadata missing');
   }
-  if (page <= pages) throw new Error('OA collection exceeds the registered page limit');
-  return rows;
+  if (!('data' in payload) && Array.isArray(payload.rows)) {
+    return {...payload, data: payload.rows};
+  }
+  return payload;
 }
 """
 
@@ -690,11 +843,13 @@ _REVOKE_PRECHECK_SCRIPT = r"""
     'checkAffairValid',
     String(affair_id),
   );
+  // Do not transport downstream messages, which may contain private details.
+  const denial = 'OA denied revocation of this workflow.';
   return {
     ready: true,
-    secret_message: Array.isArray(secret) ? secret.join(' ') : String(secret || ''),
-    repeal_message: String(repeal?.msg || ''),
-    affair_message: String(affair || ''),
+    secret_message: (Array.isArray(secret) ? secret.join(' ') : String(secret || '')).trim() ? denial : '',
+    repeal_message: repeal?.msg != null ? denial : '',
+    affair_message: String(affair || '').trim() ? denial : '',
   };
 }
 """

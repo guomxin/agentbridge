@@ -8,7 +8,10 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from agentbridge.adapters.seeyon_cap4 import wait_for_cap4_interactive
+from agentbridge.adapters.seeyon_form_observation import observe_form
+from agentbridge.adapters.seeyon_cap4 import (
+    open_cap4_form, wait_for_cap4_interactive, wait_for_saved_draft_page,
+)
 
 
 LEAVE_PREPARE_CAPABILITY = "oa.leave.prepare"
@@ -231,17 +234,12 @@ def save_leave_draft(
     enter_commit_boundary()
     click_started = True
     try:
-        page.locator("#saveDraft_a").click(timeout=10000)
-        deadline = time.monotonic() + max(timeout_seconds, 5)
-        while time.monotonic() < deadline:
-            if _is_wait_send_url(page.url):
-                break
-            page.wait_for_timeout(250)
-        if not _is_wait_send_url(page.url):
-            raise LeaveOutcomeUnknown(
-                "OA did not expose the wait-send readback URL after the leave draft save."
-            )
-        page.wait_for_load_state("domcontentloaded", timeout=max(timeout_seconds, 5) * 1000)
+        with observe_form(adapter, page, "draft"):
+            page.locator("#saveDraft_a").click(timeout=10000)
+            if not wait_for_saved_draft_page(page, timeout_seconds=timeout_seconds):
+                raise LeaveOutcomeUnknown(
+                    "OA did not expose the wait-send readback URL after the leave draft save."
+                )
         saved_frame = _wait_for_cap4_frame(page, timeout_seconds=min(timeout_seconds, 30))
         _validate_form_controls(page, saved_frame)
         saved_readback = _read_leave_form(page, saved_frame)
@@ -367,7 +365,7 @@ def _resolve_template(template_list: dict) -> dict:
 
 
 def _open_and_validate_form(worker, template: dict):
-    page = worker.goto(str(template["href"]), timeout_seconds=60)
+    page = open_cap4_form(worker, template)
     frame = _wait_for_cap4_frame(page, timeout_seconds=20)
     _dismiss_message_notices(page, frame)
     _validate_form_controls(page, frame)
@@ -378,12 +376,13 @@ def _open_and_validate_form(worker, template: dict):
     return page, frame
 
 
-def _dismiss_message_notices(page, frame) -> None:
+def _dismiss_message_notices(page, frame, *, already_settled=False) -> None:
     wait_for_cap4_interactive(
         page,
         frame,
         error_type=LeaveContractMismatch,
         context="The OA leave form",
+        already_settled=already_settled,
     )
 
 
@@ -419,7 +418,8 @@ def _validate_form_controls(page, frame) -> None:
 
 
 def _validate_supported_option(frame, leave_type: str) -> None:
-    _dismiss_message_notices(frame.page, frame)
+    # Only read-only field checks intervened since _open_and_validate_form.
+    _dismiss_message_notices(frame.page, frame, already_settled=True)
     frame.locator("#field0008_id").click()
     try:
         if frame.get_by_text(leave_type, exact=True).count() < 1:
@@ -560,11 +560,6 @@ def _validate_frozen_plan(plan: dict) -> None:
         or contract.get("fingerprint") != leave_contract_fingerprint()
     ):
         raise LeaveContractMismatch("The leave form contract changed after authorization.")
-
-
-def _is_wait_send_url(url: str) -> bool:
-    query = parse_qs(urlparse(str(url or "")).query, keep_blank_values=True)
-    return query.get("from", [""])[0] == "waitSend"
 
 
 def _wait_send_identifiers(url: str) -> dict:

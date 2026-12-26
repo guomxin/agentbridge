@@ -9,9 +9,12 @@ from typing import Callable
 
 from agentbridge.adapters.base import AdapterBusinessRuleRejected
 from agentbridge.adapters.seeyon_pending_submission import PendingSubmissionTracker
+from agentbridge.adapters import seeyon_observation_scope as observation
 from agentbridge.adapters.seeyon_pending_verification import VERIFICATION_METHOD, verify_pending_action
+from agentbridge.adapters.seeyon_read_transport import OaIdentityMismatch, readback_context
 from agentbridge.adapters.timing import stage, timed
 from agentbridge.adapters.seeyon_submit_phases import pump_browser_events
+from agentbridge.browser.central import CentralReadbackWorker
 from agentbridge.browser.read_budget import (
     ReadBudgetExceeded, read_deadline_scope, check_read_deadline, remaining_ms,
 )
@@ -125,18 +128,22 @@ def execute_pending_action(
     fork_page = getattr(worker, "fork_page", None)
     if not callable(fork_page):
         raise contract_error("无法建立独立核验页面，尚未提交 OA 待办。")
-    readiness = wait_pending_action_ready(worker.page, target, contract_error=contract_error)
+    action_page = worker.page
+    readiness = wait_pending_action_ready(action_page, target, contract_error=contract_error)
     execution = {"readiness": readiness, "dispatch": {"state": "not_invoked"},
                  "readback": {"attempts": 0, "last_observed_at": None}}
     # Provision the reader before consuming authorization or dispatching submission.
     with ExitStack() as stack:
         try:
             with stage("oa.verification_reader_start"):
-                reader_context = fork_page()
+                reader_context = readback_context(worker)
                 reader = reader_context.__enter__()
             stack.callback(_cleanup, reader_context.__exit__, None, None, None)
-            if (reader is worker or getattr(reader, "page", None) is None
-                    or reader.page is worker.page):
+            if isinstance(reader, CentralReadbackWorker):
+                if not reader.independent_from(worker, action_page):
+                    raise ValueError("readback context must be independent")
+            elif (reader is worker or getattr(reader, "page", None) is None
+                    or reader.page is action_page):
                 raise ValueError("readback page must be independent")
         except Exception as exc:
             raise contract_error("无法建立独立核验页面，尚未提交 OA 待办。") from exc
@@ -144,7 +151,7 @@ def execute_pending_action(
         scope = getattr(adapter, "capability_scope", None)
         tracker = PendingSubmissionTracker()
         stack.callback(_cleanup, tracker.detach)
-        tracker.attach(worker.page)
+        tracker.attach(action_page)
         observe_pending_phase(enter_commit_boundary, "final_revalidation")
         recovery_check = getattr(enter_commit_boundary, "before_pending_revalidation", None)
         if recovery_check is not None:
@@ -155,13 +162,16 @@ def execute_pending_action(
         with stage("oa.final_revalidation"):
             revalidate_target()
         check_read_deadline()
-        if _readiness(worker.page, target, contract_error).get("ready") is not True:
+        if (worker.page is not action_page
+                or _readiness(action_page, target, contract_error).get("ready") is not True):
             raise PendingActionNotReady("OA 正文在最终核对期间重新加载，尚未提交，授权未消耗。")
         check_read_deadline()
         enter_commit_boundary()
         last_observation = {"confirmed": False, "reason": "not_observed"}
         last_error = None
         try:
+            tracker.watch_finish(target["affair_id"], approval_target=target if action_kind == "approval" else None,
+                                 observe=observation.enabled())
             # Keep the action worker's validated detail cache visible until the
             # final material recheck ends. The independent reader owns only
             # readback; entering its scope earlier forced an avoidable fork.
@@ -170,7 +180,7 @@ def execute_pending_action(
             deadline = time.monotonic() + max(timeout_seconds, 5)
             with read_deadline_scope(deadline, inherit=False):
                 with stage("oa.submit_schedule"):
-                    scheduled = worker.page.evaluate(
+                    scheduled = action_page.evaluate(
                         PENDING_ACTION_SCRIPT,
                         {
                             "affair_id": target["affair_id"],
@@ -186,8 +196,12 @@ def execute_pending_action(
                 execution["dispatch"] = {"state": "scheduled", "submit_entry": entry if entry in _SUBMIT_ENTRIES else None}
                 observe_pending_phase(enter_commit_boundary, "submission_scheduled")
                 while time.monotonic() < deadline:
-                    # Dispatch original-page dialogs/events while the separate reader navigates.
-                    pump_browser_events(worker.page, remaining_ms(800))
+                    # Only the first check may wake early. Preserve normal
+                    # backoff when OA has not published the updated state yet.
+                    if execution["readback"]["attempts"] == 0:
+                        tracker.wait_for_first_readback(remaining_ms(800))
+                    else:
+                        pump_browser_events(action_page, remaining_ms(800))
                     check_read_deadline()
                     try:
                         tracker.poll()
@@ -195,7 +209,7 @@ def execute_pending_action(
                         # Observation failure cannot replace an authoritative result.
                         pass
                     try:
-                        dispatch = worker.page.evaluate(PENDING_DISPATCH_OBSERVATION_SCRIPT)
+                        dispatch = action_page.evaluate(PENDING_DISPATCH_OBSERVATION_SCRIPT)
                         if isinstance(dispatch, dict) and dispatch.get("state") in {"invoked", "not_invoked"}:
                             execution["dispatch"]["state"] = dispatch["state"]
                             if dispatch["state"] == "invoked":
@@ -214,6 +228,12 @@ def execute_pending_action(
                         execution["readback"].update({"last_observed_at": datetime.now(timezone.utc).isoformat(),
                                                       "reason": last_observation.get("reason")})
                         last_error = None
+                    except OaIdentityMismatch as exc:
+                        # A different principal can never prove this action. Preserve
+                        # the cause for session isolation after the consumed attempt.
+                        raise outcome_error(
+                            "OA 提交后核验发现会话主体不一致，办理结果未知，已停止核验，请勿重复提交。"
+                        ) from exc
                     except Exception as exc:
                         # Read-only retries never dispatch a second submission.
                         last_error = type(exc).__name__
@@ -223,11 +243,19 @@ def execute_pending_action(
                     if last_observation.get("confirmed") is True:
                         check_read_deadline()
                         observe_pending_phase(enter_commit_boundary, "verification_completed")
+                        for signal in tracker.observed_phases:
+                            observation.emit(signal)
                         return {
                             "verification": last_observation,
                             "submission_evidence": _snapshot(tracker),
                             "execution": execution,
                         }
+                    if last_observation.get("reason") in {
+                        "done_identity_mismatch", "done_title_mismatch", "done_detail_affair_mismatch",
+                        "done_affair_ambiguous",
+                    }:
+                        # Never replace conflicting evidence with a subsequent page fallback.
+                        break
                     if execution["dispatch"]["state"] == "not_invoked":
                         # The final same-page guard refused to invoke OA. Keep the
                         # consumed attempt visible, but do not burn the readback

@@ -88,6 +88,20 @@ def test_create_replay_keeps_original_term_and_different_request_conflicts(conte
     assert row_counts(store) == (1, 0, 0)
 
 
+def test_receipt_miss_is_read_only_and_create_rechecks_after_concurrent_winner(context):
+    store, clock, _ = context
+    other = BusinessWatchStore(store.db_path, clock=clock)
+    assert create(store, idempotency_key="key", receipt_only=True) is None
+    assert row_counts(store) == (0, 0, 0)
+    winner, reused = create(other, idempotency_key="key", rules=["ended"])
+    assert not reused
+    with pytest.raises(BusinessWatchError) as error:
+        create(store, idempotency_key="key")
+    assert error.value.code == "BUSINESS_WATCH_IDEMPOTENCY_CONFLICT"
+    assert create(store, idempotency_key="key", rules=["ended"], receipt_only=True) == (winner, True)
+    assert row_counts(store) == (1, 0, 0)
+
+
 def test_target_dedupes_affairs_but_never_principal_instance_or_owner(context):
     store, _, _ = context
     first, _ = create(store)

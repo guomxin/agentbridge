@@ -1,5 +1,6 @@
 """Real history receipts retain whole rows/cursors through MCP and native output."""
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
@@ -23,8 +24,9 @@ class OaHistoryQueryMcpTests(unittest.TestCase):
         worker = MagicMock()
         worker.__enter__.return_value = worker
         worker.capture_session_state.return_value = {"cookies": []}
+        self.worker_factory = MagicMock(return_value=worker)
         self.service = authorized_service(home=self.temporary.name,
-            base_url="http://oa.example.test/seeyon/", worker_factory=lambda *_: worker)
+            base_url="http://oa.example.test/seeyon/", worker_factory=self.worker_factory)
         self.activate()
         self.rows = []
         def read_page(_adapter, _worker, *, page_number, **_kwargs):
@@ -58,6 +60,55 @@ class OaHistoryQueryMcpTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json()["result"]
 
+    def test_central_history_starts_worker_only_for_live_reads_and_keeps_session_checks(self):
+        self.rows = [history_fixtures.row(i, ended=False) for i in range(6)]
+        worker = self.worker_factory.return_value
+
+        def invoke(kind, **arguments):
+            return self.service.invoke(user_subject="user-a", capability_name=f"oa.workflow.history.{kind}",
+                                       arguments=arguments)
+
+        query = {"collection": "done", "temporal": {"kind": "all"}, "limit": 2}
+        for key in ("worker", "acquire_worker"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "unexpected capability input"):
+                invoke("query", **query, **{key: "external"})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "unexpected capability input"):
+                invoke("next", cursor="opaque", **{key: "external"})
+        invalid = invoke("next", cursor="invalid")
+        self.assertEqual(invalid["error"]["code"], "OA_HISTORY_CURSOR_INVALID")
+        invalid = invoke("query", collection="sent", temporal={"kind": "all", "date_basis": "processed_at"})
+        self.assertEqual(invalid["error"]["code"], "OA_HISTORY_QUERY_INVALID")
+        self.worker_factory.assert_not_called()
+
+        progress = invoke("query", **query)["result"]
+        self.assertEqual(progress["state"], "details")
+        first = invoke("next", cursor=progress["next_cursor"])["result"]
+        self.assertEqual(first["returned_count"], 2)
+        self.assertEqual(self.worker_factory.call_count, 2)
+        self.assertEqual(worker.restore_session_state.call_count, 2)
+        self.assertEqual(worker.capture_session_state.call_count, 2)
+        self.worker_factory.reset_mock()
+        self.worker_factory.side_effect = AssertionError("saved results must not need a browser")
+        states = self.service.session_states
+        with patch.object(states, "save", wraps=states.save) as save:
+            self.assertEqual(invoke("next", cursor=progress["replay_cursor"])["result"], progress)
+            self.assertEqual(invoke("next", cursor=first["replay_cursor"])["result"], first)
+            second = invoke("next", cursor=first["next_cursor"])["result"]
+            self.assertEqual([item["affair_id"] for item in second["items"]], ["2", "3"])
+            self.assertEqual(invoke("next", cursor=first["next_cursor"])["result"], second)
+            with patch.object(self.service.oa_history_queries, "clock",
+                              return_value=datetime.now(timezone.utc) + timedelta(hours=1)):
+                expired = invoke("next", cursor=first["replay_cursor"])
+                self.assertEqual(expired["error"]["code"], "OA_HISTORY_QUERY_EXPIRED")
+            session = self.service.sessions.find(user_subject="user-a", system_id="oa")
+            states.delete(session["session_id"])
+            denied = invoke("next", cursor=first["replay_cursor"])
+            self.assertEqual(denied["status"], "requires_user_action")
+            self.assertEqual(denied["error"]["code"], "LOGIN_REQUIRED")
+            self.worker_factory.assert_not_called()
+            worker.capture_session_state.assert_not_called()
+            save.assert_not_called()
+
     def test_whole_row_boundary_is_compact_through_real_mcp_and_native(self):
         self.rpc_request_id = "history-boundary-" + "x" * 100
         self.rows = [history_fixtures.row(i, ended=False, title="中" * 10) for i in range(3)]
@@ -79,6 +130,7 @@ class OaHistoryQueryMcpTests(unittest.TestCase):
             self.assertEqual(replay["structuredContent"]["result"], payload)
             next_page = self.request(client, token, "next", {"cursor": cursor})
             last = next_page["structuredContent"]["result"]
+            self.worker_factory.assert_called_once()
             self.assertEqual(len(last["items"]), 1)
             self.assertFalse(last["has_more"])
             self.assertIsNone(last["next_cursor"])

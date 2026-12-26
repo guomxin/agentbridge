@@ -26,9 +26,28 @@ class SeeyonMeetingRoomTests(unittest.TestCase):
         row1, row2 = {"roomAppId": "1"}, {"roomAppId": "2"}
         cases = [
             ([{"data": [], "total": 0, "pages": 0}], 20, True),
+            ([{"data": [], "total": 0, "pages": 0, "page": 2}], 20, False),
+            ([{"data": [], "total": 0, "pages": 0, "size": 0}], 20, False),
+            ([{"data": [row1], "total": 2, "pages": 2, "size": 1, "page": 1},
+              {"data": [row2], "total": 2, "pages": 2, "size": 1, "page": 2}], 20, True),
+            ([{"data": [row1], "total": 2, "pages": 2, "size": 1, "page": 1},
+              {"data": [row2], "total": 2, "pages": 2, "size": 2, "page": 2}], 20, False),
             ([{"data": [row1, row2], "total": 2, "pages": 1}], 1, False),
             ([{"data": [row1, row1], "total": 2, "pages": 1}], 20, False),
             ([{"data": [row1], "total": 1, "pages": 1}], 20, True),
+            ([{"data": [row1], "total": "1"}], 20, True),
+            ([{"data": [row1], "total": 1, "pages": 2}], 20, False),
+            ([{"data": [row1], "total": 1, "pages": 0}], 20, False),
+            ([{"data": [row1], "total": 1, "pages": "invalid"}], 20, False),
+            ([{"data": [], "total": False, "pages": 0}], 20, False),
+            ([{"data": [row1], "total": 1.2, "pages": 1}], 20, False),
+            ([{"data": [{"roomAppId": " "}], "total": 1, "pages": 1}], 20, False),
+            ([{"data": [row1], "pages": 2},
+              {"data": [row2], "total": 2, "pages": 2}], 20, False),
+            ([{"data": [row1], "total": 2, "pages": 3},
+              {"data": [row2], "total": 2, "pages": 2}], 20, False),
+            ([{"data": [row1], "total": 2, "pages": 2},
+              {"data": [row2], "total": 2, "pages": 2}], 20, True),
             ([{"data": [row1], "total": 3, "pages": 2},
               {"data": [row2], "total": 2, "pages": 2}], 20, False),
         ]
@@ -38,6 +57,22 @@ class SeeyonMeetingRoomTests(unittest.TestCase):
             ):
                 result = query_my_meeting_room_applications(None, None, maximum_items=maximum)
                 self.assertEqual(result["complete"], expected)
+                self.assertEqual(result["pages_loaded"], len(payloads))
+
+    def test_rejected_application_listing_is_not_evidence_of_absence(self):
+        for failure in ({"success": False}, {"code": 403}, {"error": True}, {"exception": "denied"}):
+            with self.subTest(failure=failure), patch(
+                "agentbridge.adapters.seeyon_meeting_room.meeting_ajax",
+                return_value={**failure, "data": [], "total": 0, "pages": 0},
+            ):
+                with self.assertRaises(MeetingRoomContractMismatch):
+                    query_my_meeting_room_applications(None, None)
+
+    def test_duplicate_pages_do_not_establish_complete_public_coverage(self):
+        page = {"data": [{"roomAppId": "1"}], "total": 2, "pages": 2}
+        with patch("agentbridge.adapters.seeyon_meeting_room.meeting_ajax", side_effect=[page, page]):
+            result = list_my_meeting_room_applications(FakeAdapter(), FakeMeetingRoomWorker(), {})
+        self.assertEqual(result["coverage"]["status"], "partial")
 
     def test_availability_returns_booking_owner_without_meeting_details(self):
         worker = FakeMeetingRoomWorker()

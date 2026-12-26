@@ -11,7 +11,11 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from agentbridge.adapters.seeyon_cap4 import wait_for_cap4_interactive
+from agentbridge.adapters.seeyon_form_observation import observe_form
+from agentbridge.adapters.seeyon_cap4 import (
+    open_cap4_form, wait_for_cap4_interactive, wait_for_saved_draft_page,
+)
+from agentbridge.adapters.seeyon_pending_actions import resolve_pending_action_detail
 from agentbridge.adapters.seeyon_pending_execution import VERIFICATION_METHOD, execute_pending_action
 from agentbridge.adapters.seeyon_review_materials import (
     MATERIALS_VERSION, material_snapshot, material_fingerprint_payload,
@@ -331,17 +335,12 @@ def save_missed_punch_draft(
     enter_commit_boundary()
     click_started = True
     try:
-        page.locator("#saveDraft_a").click(timeout=10000)
-        deadline = time.monotonic() + max(timeout_seconds, 5)
-        while time.monotonic() < deadline:
-            if _is_wait_send_url(page.url):
-                break
-            page.wait_for_timeout(250)
-        if not _is_wait_send_url(page.url):
-            raise MissedPunchOutcomeUnknown(
-                "OA did not expose the wait-send readback URL after the save-draft click."
-            )
-        page.wait_for_load_state("domcontentloaded", timeout=max(timeout_seconds, 5) * 1000)
+        with observe_form(adapter, page, "draft"):
+            page.locator("#saveDraft_a").click(timeout=10000)
+            if not wait_for_saved_draft_page(page, timeout_seconds=timeout_seconds):
+                raise MissedPunchOutcomeUnknown(
+                    "OA did not expose the wait-send readback URL after the save-draft click."
+                )
         saved_frame = _wait_for_draft_frame(page, timeout_seconds=min(timeout_seconds, 30))
         _validate_draft_controls(page, saved_frame)
         saved_readback = _read_missed_punch_form(page, saved_frame)
@@ -382,6 +381,18 @@ def save_missed_punch_draft(
         raise
 
 
+def _resolve_approval_target(
+    adapter, worker, affair_id: str, *, frozen_target: dict | None = None, revalidate: bool = False,
+) -> tuple[dict, dict, dict]:
+    source, detail = resolve_pending_action_detail(
+        adapter, worker, affair_id=affair_id,
+        title_rule={"kind": "prefix", "value": MISSED_PUNCH_TEMPLATE_TITLE},
+        contract_error=MissedPunchContractMismatch, frozen_target=frozen_target, revalidate=revalidate,
+    )
+    signals = _validate_approval_target(source, detail, worker.page, affair_id)
+    return source, detail, _approval_target(source, detail, signals)
+
+
 def preflight_missed_punch_approval(
     adapter, worker, arguments: dict, profile_key: str,
 ) -> dict:
@@ -389,11 +400,7 @@ def preflight_missed_punch_approval(
     if profile_key != "missed_punch":
         raise MissedPunchContractMismatch("The missed-punch review profile is unsupported.")
     affair_id = _bounded_identifier(arguments.get("affair_id"), "affair_id")
-    source, detail = adapter.resolve_workflow_detail(
-        worker, collection="pending", affair_id=affair_id,
-    )
-    signals = _validate_approval_target(source, detail, worker.page, affair_id)
-    target = _approval_target(source, detail, signals)
+    source, detail, target = _resolve_approval_target(adapter, worker, affair_id)
     summary = missed_punch_approval_summary(source, detail, "")
     return {
         "matched": True,
@@ -413,19 +420,12 @@ def preflight_missed_punch_approval(
 
 def prepare_missed_punch_approval(adapter, worker, arguments: dict) -> dict:
     inputs = normalize_missed_punch_approval_inputs(arguments)
-    source, detail = adapter.resolve_workflow_detail(
-        worker,
-        collection="pending",
-        affair_id=inputs["affair_id"],
-    )
-    signals = _validate_approval_target(
-        source, detail, worker.page, inputs["affair_id"]
-    )
+    source, detail, target = _resolve_approval_target(adapter, worker, inputs["affair_id"])
     return {
         "plan": {
             "schema_version": "agentbridge.oa_missed_punch_approval_plan.v1",
             "business_intent": "approve_missed_punch_request",
-            "target": _approval_target(source, detail, signals),
+            "target": target,
             "action_contract": {
                 "version": MISSED_PUNCH_APPROVAL_CONTRACT_VERSION,
                 "fingerprint": missed_punch_approval_contract_fingerprint(),
@@ -463,24 +463,17 @@ def approve_missed_punch_request(
     _validate_approval_plan(plan)
     affair_id = _bounded_identifier(plan.get("target", {}).get("affair_id"), "affair_id")
     opinion = _bounded_text(plan.get("exact_input", {}).get("opinion"), "opinion", 1000)
-    source, detail = adapter.resolve_workflow_detail(
-        worker,
-        collection="pending",
-        affair_id=affair_id,
-    )
-    signals = _validate_approval_target(source, detail, worker.page, affair_id)
-    _assert_approval_target(
-        dict(plan.get("target") or {}), _approval_target(source, detail, signals)
-    )
+    target = dict(plan["target"])
+    source, _, current = _resolve_approval_target(adapter, worker, affair_id, frozen_target=target)
+    _assert_approval_target(target, current)
 
     def revalidate_target():
-        current_source, current_detail = adapter.revalidate_workflow_detail(
-            worker, collection="pending", affair_id=affair_id,
+        _, _, current = _resolve_approval_target(
+            adapter, worker, affair_id, frozen_target=target, revalidate=True,
         )
-        current_signals = _validate_approval_target(current_source, current_detail, worker.page, affair_id)
-        _assert_approval_target(dict(plan["target"]), _approval_target(current_source, current_detail, current_signals))
+        _assert_approval_target(target, current)
     outcome = execute_pending_action(
-        adapter, worker, target=dict(plan["target"]), opinion=opinion,
+        adapter, worker, target=target, opinion=opinion,
         attitude_code="agree", action_kind="approval",
         enter_commit_boundary=enter_commit_boundary,
         contract_error=MissedPunchContractMismatch,
@@ -640,7 +633,7 @@ def _resolve_template(template_list: dict) -> dict:
 
 
 def _open_and_validate_draft_form(worker, template: dict):
-    page = worker.goto(str(template["href"]), timeout_seconds=60)
+    page = open_cap4_form(worker, template)
     frame = _wait_for_draft_frame(page, timeout_seconds=20)
     _wait_for_interactive_draft_form(page, frame)
     _validate_draft_controls(page, frame)
@@ -944,11 +937,6 @@ def _validate_approval_plan(plan: dict) -> None:
         raise MissedPunchContractMismatch(
             "The missed-punch approval contract changed after authorization."
         )
-
-
-def _is_wait_send_url(url: str) -> bool:
-    query = parse_qs(urlparse(str(url or "")).query, keep_blank_values=True)
-    return query.get("from", [""])[0] == "waitSend"
 
 
 def _wait_send_identifiers(url: str) -> dict:

@@ -62,9 +62,12 @@ def _verify_pending_action(adapter, readback_worker, target: dict, *, pending_sn
     if not all(_text(target.get(name)) for name in ("summary_id", "process_id")):
         return _observation("frozen_identity_incomplete")
 
-    pending = pending_snapshot if pending_snapshot is not None else adapter.list_workflows(
-        readback_worker, collection="pending", arguments={"limit": 100}
-    )
+    pending = pending_snapshot
+    if pending is None:
+        reader = getattr(adapter, "read_pending_for_verification", None)
+        pending = reader(readback_worker) if callable(reader) else adapter.list_workflows(
+            readback_worker, collection="pending", arguments={"limit": 100}
+        )
     check_read_deadline()
     rows = _rows(pending)
     if rows is None:
@@ -93,11 +96,25 @@ def _verify_pending_action(adapter, readback_worker, target: dict, *, pending_sn
     if len(matches) != 1:
         return _observation("done_affair_ambiguous", pending_absence_confirmed=True)
     row = matches[0]
+    direct_done = done.get("transport") == "central_http_session"
+    if direct_done and (not isinstance(evidence, dict) or evidence.get("targetPresenceValidated") is not True):
+        return _observation("done_scan_unproven", pending_absence_confirmed=True)
     if _title_mismatch(target, row):
         return _observation("done_title_mismatch", pending_absence_confirmed=True)
 
     identity = _row_identity(row)
-    if not all(_text(identity.get(name)) for name in ("summary_id", "process_id")):
+    if direct_done and any(target.get(name) is not None and not isinstance(target[name], str)
+                           for name in ("affair_id", *_STABLE_IDENTITY_FIELDS)):
+        return _observation("frozen_identity_incomplete", pending_absence_confirmed=True)
+    # A detail view can fill missing evidence, never override a conflicting
+    # column from the same observation (including an optional form identity).
+    if any(_text(identity.get(name)) and _text(identity[name]) != _text(target.get(name))
+           for name in _STABLE_IDENTITY_FIELDS):
+        return _observation("done_identity_mismatch", pending_absence_confirmed=True)
+    if (not all(_text(identity.get(name)) for name in ("summary_id", "process_id"))
+            or row.get("_identity_requires_detail") is True
+            or (direct_done and any(_text(target.get(name)) and not _text(identity.get(name))
+                                    for name in _STABLE_IDENTITY_FIELDS[2:]))):
         resolve_row = getattr(adapter, "resolve_done_workflow_row_detail", None)
         if callable(resolve_row):
             source, _detail = resolve_row(readback_worker, source_item=row)

@@ -341,7 +341,75 @@ def test_same_key_retry_at_different_time_keeps_original_watch_and_expiry(contex
             replay = ctx.watches.create("user-a", body)
     assert replay["reused"] is True and replay["watch"] == initial["watch"]
     assert replay["watch"]["expires_at"] == (now+timedelta(days=7)).isoformat()
+    assert len(ctx.workers) == ctx.probe.call_count == 1
     assert counts(ctx) == (1, 1, 0)
+
+
+def test_create_receipt_requires_an_exact_request_and_keeps_normalized_options(context):
+    ctx = context
+    body = {"target_ref": reference(ctx), "allow_mark_read": True, "idempotency_key": "watch-key",
+            "event_types": ["nodes", "ended"]}
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        initial = ctx.watches.create("user-a", body)
+        replay = ctx.watches.create("user-a", {**body, "event_types": ["ended", "nodes"]})
+        assert replay == {"watch": initial["watch"], "reused": True}
+        for changes in ({"event_types": ["ended"]}, {"interval_seconds": 1800}, {"expires_in_days": 2},
+                        {"target_ref": reference(ctx, number=2)}):
+            with pytest.raises(BusinessWatchError) as error:
+                ctx.watches.create("user-a", {**body, **changes})
+            assert error.value.code == "BUSINESS_WATCH_IDEMPOTENCY_CONFLICT"
+        assert len(ctx.workers) == io.call_count == 1
+        # A new request (even for the same workflow) still requires verification.
+        ctx.watches.create("user-a", {**body, "idempotency_key": "different-key"})
+        ctx.watches.create("user-a", {**body, "idempotency_key": None})
+        assert len(ctx.workers) == io.call_count == 3
+    assert counts(ctx) == (1, 1, 0)
+
+
+def test_create_receipt_still_requires_owner_reference_consent_and_endpoints(context):
+    ctx = context
+    body = {"target_ref": reference(ctx), "allow_mark_read": True, "idempotency_key": "watch-key"}
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()):
+        first = ctx.watches.create("user-a", body)
+        for subject, changes, code in (
+            ("user-b", {}, "WATCH_REFERENCE_INVALID"),
+            ("user-a", {"allow_mark_read": False}, "WATCH_READ_CONSENT_REQUIRED"),
+            ("user-a", {"endpoint_ids": [ctx.accounts["user-b"]["endpoint_id"]]}, "WATCH_ENDPOINT_DENIED"),
+        ):
+            with pytest.raises(BusinessWatchError) as error:
+                ctx.watches.create(subject, {**body, **changes})
+            assert error.value.code == code
+        with patch("agentbridge.core.business_watch_service._now", return_value=datetime.now(timezone.utc)+timedelta(hours=1)):
+            with pytest.raises(BusinessWatchError) as error:
+                ctx.watches.create("user-a", body)
+            assert error.value.code == "WATCH_REFERENCE_EXPIRED"
+        other = ctx.watches.create("user-b", {**body, "target_ref": reference(ctx, subject="user-b")})
+        assert not other["reused"] and other["watch"]["watch_id"] != first["watch"]["watch_id"]
+    assert len(ctx.workers) == 2 and counts(ctx) == (2, 2, 0)
+
+
+@pytest.mark.parametrize("loss", ["oa.workflow.read", "oa.workflow.watch", "account", "generation"])
+def test_create_receipt_rechecks_access_after_local_lookup(context, loss):
+    ctx = context
+    body = {"target_ref": reference(ctx), "allow_mark_read": True, "idempotency_key": "watch-key"}
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()):
+        ctx.watches.create("user-a", body)
+    original = ctx.watches.store.create
+    def change_access(**kwargs):
+        result = original(**kwargs)
+        if loss.startswith("oa."):
+            permissions(ctx, without=[loss])
+        else:
+            principal = "Carol" if loss == "account" else "Alice"
+            session = ctx.sessions["user-a"]
+            ctx.service.sessions.rebind_expected_principal(session["session_id"],
+                expected_principal_ref=principal, reason="synthetic reauthentication")
+            ctx.service.sessions.activate(session["session_id"], observed_principal_ref=principal)
+        return result
+    with patch.object(ctx.watches.store, "create", side_effect=change_access):
+        with pytest.raises(PermissionError if loss.startswith("oa.") else BusinessWatchError):
+            ctx.watches.create("user-a", body)
+    assert len(ctx.workers) == 1 and counts(ctx) == (1, 1, 0)
 
 
 @pytest.mark.parametrize("route", ["get", "list"])

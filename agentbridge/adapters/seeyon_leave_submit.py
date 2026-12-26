@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -26,6 +25,8 @@ from agentbridge.adapters.seeyon_leave import (
     leave_summary,
     normalize_leave_inputs,
 )
+from agentbridge.adapters.seeyon_form_observation import observe_form
+from agentbridge.adapters.seeyon_read_transport import readback_context
 from agentbridge.adapters.seeyon_sent_readback import (
     new_sent_candidates,
     sent_snapshot,
@@ -165,26 +166,27 @@ def submit_leave_request(
     page.on("response", phase_tracker.observe_response)
     page.on("dialog", phase_tracker.observe_dialog)
     page.on("pageerror", phase_tracker.observe_page_error)
-    with _sent_readback_worker(worker) as readback_worker:
+    with readback_context(worker) as readback_worker:
         enter_commit_boundary()
         boundary_crossed = True
         try:
-            page.locator("#sendId_a").click(timeout=10000)
-            submitted = _wait_for_sent_readback(
-                adapter,
-                readback_worker,
-                page=page,
-                baseline_affair_ids=set(plan.get("sent_baseline_affair_ids") or []),
-                expected_template_id=str(target["template_id"]),
-                expected_form_app_id=str(target["form_app_id"]),
-                title_markers=(
-                    LEAVE_TEMPLATE_TITLE,
-                    inputs["leave_type"],
-                ),
-                timeout_seconds=timeout_seconds,
-                phase_tracker=phase_tracker,
-                validation_overrides=validation_overrides,
-            )
+            with observe_form(adapter, page, "send"):
+                page.locator("#sendId_a").click(timeout=10000)
+                submitted = _wait_for_sent_readback(
+                    adapter,
+                    readback_worker,
+                    page=page,
+                    baseline_affair_ids=set(plan.get("sent_baseline_affair_ids") or []),
+                    expected_template_id=str(target["template_id"]),
+                    expected_form_app_id=str(target["form_app_id"]),
+                    title_markers=(
+                        LEAVE_TEMPLATE_TITLE,
+                        inputs["leave_type"],
+                    ),
+                    timeout_seconds=timeout_seconds,
+                    phase_tracker=phase_tracker,
+                    validation_overrides=validation_overrides,
+                )
             return {
                 "schema_version": "agentbridge.oa_leave_submit_result.v1",
                 "business_intent": "submit_leave_request",
@@ -251,17 +253,6 @@ def leave_submit_contract_fingerprint() -> str:
 
 def _sent_snapshot(adapter, worker) -> dict:
     return sent_snapshot(adapter, worker)
-
-
-@contextmanager
-def _sent_readback_worker(worker):
-    fork_page = getattr(worker, "fork_page", None)
-    if not callable(fork_page):
-        # Lightweight test workers do not own a browser page.
-        yield worker
-        return
-    with fork_page() as readback_worker:
-        yield readback_worker
 
 
 def _wait_for_sent_readback(

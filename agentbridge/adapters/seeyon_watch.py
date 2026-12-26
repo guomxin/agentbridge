@@ -177,8 +177,15 @@ def read_workflow_state(adapter, worker, *, source: dict, collection: str) -> di
     source = _source_identity(source, collection)
     if not callable(getattr(worker, "fork_page", None)):
         raise SeeyonReadContractMismatch("Workflow observation requires an isolated reader")
-    with read_deadline_scope(time.monotonic() + READ_TIMEOUT_SECONDS), worker.fork_page() as reader, _read_errors(reader):
-        _visible_source(adapter, reader, source, collection)
+    deadline = time.monotonic() + READ_TIMEOUT_SECONDS
+    checked = getattr(worker, "request_only", False) is True
+    if checked:
+        with read_deadline_scope(deadline), _read_errors(worker):
+            _visible_source(adapter, worker, source, collection)
+            worker.ensure_browser()
+    with read_deadline_scope(deadline), worker.fork_page() as reader, _read_errors(reader):
+        if not checked:
+            _visible_source(adapter, reader, source, collection)
         route = urljoin(adapter.base_url, "collaboration/collaboration.do?" + urlencode({
             "method": "summary", "openFrom": "listDone" if collection == "done" else "listSent",
             "affairId": source["affair_id"], "showTab": "true",

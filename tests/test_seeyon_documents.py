@@ -125,6 +125,72 @@ class SeeyonCertificateSearchTests(unittest.TestCase):
             [("系统甲V1.0", "系统甲V1.0"), ("系统乙Ｖ 1.0", "系统乙V1.0")],
         )
 
+    def test_versioned_batch_skips_patents_and_shares_one_search_with_separate_acl_checks(self):
+        rows = [
+            _row(resource_id="v1", filename="系统甲V1.0.pdf"),
+            _row(resource_id="v2", filename="系统甲V2.0.pdf", download_acl=False),
+            _row(resource_id="v3", filename="系统甲V3.0.pdf"),
+        ]
+        with (
+            patch("agentbridge.adapters.seeyon_documents._open_certificate_category") as open_category,
+            patch(
+                "agentbridge.adapters.seeyon_documents._search_current_folder",
+                return_value=rows,
+            ) as search_folder,
+        ):
+            result = search_certificate_documents(
+                object(),
+                base_url="http://oa.example.test/seeyon/main.do",
+                arguments={"names": ["系统甲V1.0", "系统甲V2.0", "系统甲V3.0"]},
+            )
+
+        open_category.assert_called_once()
+        self.assertEqual(open_category.call_args.kwargs["category_label"], "2-著作权证书扫描件")
+        search_folder.assert_called_once()
+        self.assertEqual(search_folder.call_args.kwargs["query"], "系统甲")
+        self.assertEqual(result["unmatched_queries"], ["系统甲V2.0"])
+        self.assertEqual(result["inaccessible_count"], 1)
+        self.assertEqual(
+            [
+                (item["title"], item["_download_reference"]["requested_version"])
+                for item in result["items"]
+            ],
+            [("系统甲V1.0", "v1.0"), ("系统甲V3.0", "v3.0")],
+        )
+
+    def test_repeated_empty_search_and_alias_are_scoped_to_one_folder_and_call(self):
+        arguments = {
+            "documents": [
+                {"name": "系统甲", "aliases": ["简称甲"]},
+                {"name": "系统甲", "version": "V2.0", "aliases": ["简称甲"]},
+            ]
+        }
+        software_frame = object()
+        available = {(software_frame, "简称甲"): [_row(resource_id="v2", filename="简称甲V2.0.pdf")]}
+        base_url = "http://oa.example.test/seeyon/main.do"
+        worker = object()
+        with (
+            patch(
+                "agentbridge.adapters.seeyon_documents._open_certificate_category",
+                side_effect=[object(), software_frame] * 2,
+            ),
+            patch(
+                "agentbridge.adapters.seeyon_documents._search_current_folder",
+                side_effect=lambda worker, folder, query: available.get((folder, query), []),
+            ) as search_folder,
+        ):
+            first = search_certificate_documents(worker, base_url=base_url, arguments=arguments)
+            available.clear()
+            second = search_certificate_documents(worker, base_url=base_url, arguments=arguments)
+
+        self.assertEqual(
+            [call.kwargs["query"] for call in search_folder.call_args_list],
+            ["系统甲", "简称甲"] * 4,
+        )
+        self.assertEqual(first["matched_queries"], ["系统甲", "系统甲 V2.0"])
+        self.assertEqual(first["items"][0]["document_type"], "software_copyright_certificate")
+        self.assertEqual(second["unmatched_queries"], first["matched_queries"])
+
     def test_structured_software_request_preserves_version_and_aliases(self):
         rows = [
             _row(resource_id="soft-v1", filename="泰华视图云大数据平台软件V1.0.jpg"),

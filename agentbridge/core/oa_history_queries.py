@@ -61,12 +61,14 @@ def budget_remaining(record: dict[str, Any]) -> dict[str, int | float]:
 def result_page(
     rows: list[dict[str, Any]], *, offset: int = 0, limit: int = MAX_RESULT_PAGE_SIZE,
     max_chars: int = MAX_RESULT_CHARS, envelope: dict[str, Any] | None = None,
+    project_row: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return complete rows within the final response budget, reserving cursors.
 
     Pass the public response metadata in envelope. The returned next_offset is
     an internal delivery offset; only the store-issued opaque cursor resumes it.
-    A row that does not fit is never dropped or field-truncated.
+    Project only candidates for this page, including the first row that does
+    not fit. Count the complete public row and never truncate or skip it.
     """
     if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
             or type(offset) is not int or not 0 <= offset <= len(rows)
@@ -85,7 +87,8 @@ def result_page(
     if not fits():
         _fail("OA_HISTORY_RESULT_ENVELOPE_TOO_LARGE", "结果说明超出单次交付预算。")
     for index in range(offset, min(len(rows), offset + limit)):
-        result["items"].append(deepcopy(rows[index]))
+        row = rows[index] if project_row is None else project_row(rows[index])
+        result["items"].append(deepcopy(row))
         result.update(returned_count=len(result["items"]), has_more=index + 1 < len(rows),
                       next_offset=index + 1 if index + 1 < len(rows) else None)
         if not fits():

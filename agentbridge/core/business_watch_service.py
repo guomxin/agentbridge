@@ -166,6 +166,10 @@ class BusinessWatchService:
 
     def resolve_reference(self, subject, target_ref):
         value = self._unpack('target', subject, target_ref)
+        self._reference_session(subject, value)
+        return value
+
+    def _reference_session(self, subject, value):
         session, principal = self._session(subject)
         try:
             valid = (value['version']==1 and value['session_id']==session['session_id']
@@ -175,7 +179,7 @@ class BusinessWatchService:
             valid = False
         if not valid:
             raise BusinessWatchError('WATCH_REFERENCE_EXPIRED','原查询或账号已变化，请重新查询后关注。',status=409)
-        return value
+        return session
 
     def _observe(self, subject, source, collection, *, principal, background=False, context=None):
         """Only fixed adapter reads; no invoke activity, login card, model or retry."""
@@ -201,7 +205,8 @@ class BusinessWatchService:
                 if state is None:
                     raise BusinessWatchError('WATCH_SESSION_UNAVAILABLE','OA登录材料不可用，请重新登录。',status=401)
                 with ExitStack() as stack:
-                    worker = stack.enter_context(self.service.worker_factory(current,self.service.adapter))
+                    factory = self.service._oa_read_factory(current, self.service.worker_factory, state)
+                    worker = stack.enter_context(factory(current, self.service.adapter))
                     worker.restore_session_state(state)
                     scope = getattr(self.service.adapter,'capability_scope',None)
                     if callable(scope): stack.enter_context(scope(worker))
@@ -253,7 +258,8 @@ class BusinessWatchService:
                    'idempotency_key','allow_mark_read'}
         if not isinstance(body,dict) or set(body)-allowed or not body.get('target_ref'):
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','请提供当前查询中的具体事项。')
-        reference = self.resolve_reference(subject,body['target_ref'])
+        reference = self._unpack('target', subject, body['target_ref'])
+        session = self._reference_session(subject, reference)
         allow = body.get('allow_mark_read',False)
         if type(allow) is not bool:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','读取设置不合法。')
@@ -275,15 +281,31 @@ class BusinessWatchService:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','请选择需要提醒的变化。')
         if not allow:
             raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','检查会打开OA详情，可能标为已读，请先确认读取方式。',status=409)
+        request = dict(user_subject=subject,principal_ref=reference['principal_ref'],
+            system_instance=reference['system_instance'],source={**reference['source'],'collection':reference['collection']},
+            title=reference['source']['title'],rules=rules,interval_seconds=interval,
+            expires_at=(datetime.fromisoformat(reference['created_at'])+timedelta(days=days)).isoformat(),endpoints=endpoints,
+            idempotency_key=key,allow_mark_read=allow,include_private=True)
+        if key is not None:
+            # An exact receipt returns the existing watch. A new key, even for
+            # the same target, must still go through the live OA observation.
+            receipt = self.store.create(**request, receipt_only=True)
+            if receipt is not None:
+                watch, reused = receipt
+                self.require_permission(subject)
+                self._allow_check(subject)
+                self._endpoints(subject, endpoints)
+                after = self._reference_session(subject, reference)
+                if (after.get('authority_generation') != session.get('authority_generation')
+                        or watch['principal_ref'] != reference['principal_ref']
+                        or watch['system_instance'] != reference['system_instance']):
+                    raise BusinessWatchError('WATCH_SESSION_CHANGED','OA会话已变化，请稍后重新核对。',status=409)
+                return {'watch':self._public(subject,watch),'reused':reused}
         snapshot = self._observe(subject,reference['source'],reference['collection'],principal=reference['principal_ref'])
         self.require_permission(subject)
         if snapshot.get('completeness') != 'complete':
             raise BusinessWatchError('WATCH_STATE_INCOMPLETE','当前流程状态未核实完整，暂未建立关注。',status=409)
-        watch,reused = self.store.create(user_subject=subject,principal_ref=reference['principal_ref'],
-            system_instance=self.system_instance,source={**reference['source'],'collection':reference['collection']},
-            title=reference['source']['title'],rules=rules,interval_seconds=interval,
-            expires_at=(datetime.fromisoformat(reference['created_at'])+timedelta(days=days)).isoformat(),endpoints=endpoints,
-            idempotency_key=body.get('idempotency_key'),allow_mark_read=allow,include_private=True)
+        watch,reused = self.store.create(**request)
         if not reused:
             outcome = self.store.apply_observation(watch['watch_id'],user_subject=subject,
                 expected_version=watch['version'],snapshot=snapshot,include_private=True)

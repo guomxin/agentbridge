@@ -244,7 +244,8 @@ def probe_query_identity(service, subject, task_id, command):
             state = service.session_states.load(session["session_id"])
             if state is None:
                 actions._fail("BATCH_REMAINING_IDENTITY_CHANGED", "请恢复原 OA 登录后重新查询。")
-            worker = stack.enter_context(factory(session, adapter))
+            reader_factory = service._oa_read_factory(session, factory, state)
+            worker = stack.enter_context(reader_factory(session, adapter))
             check_read_deadline()
             worker.restore_session_state(state)
             stack.enter_context(adapter.capability_scope(worker))

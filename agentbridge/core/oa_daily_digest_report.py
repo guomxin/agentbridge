@@ -68,7 +68,8 @@ def _read_pending(service, subject, session, principal):
             raise _Unavailable("session")
         adapter = service.adapter
         with ExitStack() as stack:
-            worker = stack.enter_context(service.worker_factory(current, adapter))
+            factory = service._oa_read_factory(current, service.worker_factory, state)
+            worker = stack.enter_context(factory(current, adapter))
             worker.restore_session_state(state)
             scope = getattr(adapter, "capability_scope", None)
             if callable(scope):

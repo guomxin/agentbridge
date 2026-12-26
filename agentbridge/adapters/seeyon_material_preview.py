@@ -252,15 +252,59 @@ def _archive(body, name):
     return {"kind": "archive", "name": name, "items": items, "totalEntries": len(items)}
 
 
-def _current_reference(adapter, worker, affair_id, expected):
+def _preview_binding(adapter, worker):
+    """Only a portal verified for this invocation can survive browser promotion."""
+    principal = getattr(worker, "expected_principal_ref", None)
+    if (getattr(worker, "request_only", False) is not True
+            or getattr(adapter, "supports_pending_source_validation", False) is not True
+            or not isinstance(principal, str) or not principal.strip()):
+        return None
+    scope = adapter._scope_for(worker)
+    if scope is not None and scope.get("portal"):
+        return scope, principal
+    return None
+
+
+def _refresh_pending(adapter, worker, binding):
+    from agentbridge.adapters.seeyon_portal_http import read_pending_http
+    from agentbridge.adapters.seeyon_read_transport import OaIdentityMismatch, OaPageRequired
+
+    scope, principal = binding
+    if adapter._scope_for(worker) is not scope or getattr(worker, "expected_principal_ref", None) != principal:
+        raise OaIdentityMismatch("The OA material preview session changed.")
+    # Re-read both the live principal and the section. Never reuse the portal
+    # snapshot or the rows that established access before the download.
+    try:
+        return read_pending_http(worker, base_url=adapter.base_url, verification=True)
+    except OaPageRequired:
+        # Unsupported portal only. A conflict, refusal or interrupted scan
+        # cannot be replaced by evidence from another page.
+        with worker.fork_page() as reader, adapter.capability_scope(reader):
+            probe = adapter.probe_business_draft_session(reader)
+            observed = probe.get("observed_principal_ref")
+            if not observed:
+                _fail("MATERIAL_READ_DENIED", "未能确认当前 OA 账号，请重新登录后查看材料。", 403)
+            if observed != principal:
+                raise OaIdentityMismatch("The OA material preview account changed.")
+            return adapter._fetch_workflow_collection(reader, "pending", pending_action=True)
+
+
+def _current_reference(adapter, worker, affair_id, expected, *, binding=None, previous=None):
     """Read one frozen reference only after proving current pending membership."""
     if not isinstance(affair_id, str) or not 1 <= len(affair_id) <= 256 or re.search(r"[\x00-\x1f]", affair_id):
         _fail("MATERIAL_SOURCE_UNSUPPORTED", "此办理入口暂不支持材料预览。", 404)
-    pending = adapter._fetch_workflow_collection(worker, "pending")
+    if binding and previous and worker.request_only is False and previous[2] != "会议":
+        pending = _refresh_pending(adapter, worker, binding)
+    elif binding:
+        pending = adapter._fetch_workflow_collection(worker, "pending", pending_action=True)
+    else:
+        pending = adapter._fetch_workflow_collection(worker, "pending")
     matches = [item for item in pending.get("items", []) if str(item.get("affair_id")) == affair_id]
     if len(matches) != 1:
         _fail("MATERIAL_SOURCE_CHANGED", "该事项已不在当前待办中，请重新查询。")
     source = matches[0]
+    if previous and (source.get("title"), source.get("category")) != previous[1:]:
+        _fail("MATERIAL_SOURCE_CHANGED", "读取过程中原事项已变化，请重新获取办理页面。")
     if source.get("category") == "会议":
         from agentbridge.adapters.seeyon_meeting_reply import meeting_target, _view, _snapshot
         target = meeting_target(adapter, source)
@@ -270,6 +314,10 @@ def _current_reference(adapter, worker, affair_id, expected):
         refs = material_references(text=snapshot["meeting"].get("content"),
             attachments=snapshot["meeting"].get("attachments", []), base_url=adapter.base_url)
     else:
+        if binding:
+            from agentbridge.adapters.seeyon_central import _pending_action_source
+            source = _pending_action_source(pending, affair_id, None)
+        # This must be a fresh read of the server document on both passes.
         detail = adapter._render_workflow_source_detail(worker, source)
         refs = detail.get("_material_preview_sources", [])
     matches = [item for item in refs if item["public"] == expected and item["route"]]
@@ -279,7 +327,8 @@ def _current_reference(adapter, worker, affair_id, expected):
 
 
 def fetch_current_material(adapter, worker, *, affair_id, expected, validate=None):
-    initial = _current_reference(adapter, worker, affair_id, expected)
+    binding = _preview_binding(adapter, worker)
+    initial = _current_reference(adapter, worker, affair_id, expected, binding=binding)
     if validate:
         validate()
     url = urljoin(adapter.base_url, initial[0])
@@ -299,7 +348,7 @@ def fetch_current_material(adapter, worker, *, affair_id, expected, validate=Non
         _fail("MATERIAL_READ_DENIED", "当前登录无法读取此材料，请恢复登录或在 OA 中查看。", 403)
     if validate:
         validate()
-    if _current_reference(adapter, worker, affair_id, expected) != initial:
+    if _current_reference(adapter, worker, affair_id, expected, binding=binding, previous=initial) != initial:
         _fail("MATERIAL_SOURCE_CHANGED", "读取过程中原事项或附件已变化，请重新获取办理页面。")
     body, content_type = response.get("body"), str(response.get("content_type") or "").split(";", 1)[0].strip().lower()
     if not isinstance(body, bytes) or not body:

@@ -7,6 +7,8 @@ import time
 from urllib.parse import urlencode, urljoin, urlparse
 
 from agentbridge.adapters.base import AdapterLoginRequired
+from agentbridge.adapters.seeyon_addressbook_http import directory_account, directory_list, directory_tree
+from agentbridge.adapters.seeyon_read_transport import read_html, use_direct_reads
 
 
 ADDRESSBOOK_ORGANIZATION_TREE_CAPABILITY = "oa.addressbook.organization.tree"
@@ -320,10 +322,17 @@ def invoke_addressbook_capability(
     raise KeyError(f"unsupported Seeyon address-book capability: {capability_name}")
 
 
-def organization_tree(worker, *, base_url: str, arguments: dict) -> dict:
-    keyword = _optional_text(arguments.get("keyword"), "keyword", maximum=200)
-    limit = _integer(arguments.get("limit"), "limit", default=200, maximum=500)
-    started = time.monotonic()
+def _transport(worker) -> str:
+    return "central_http_session" if use_direct_reads(worker) else "central_browser_session"
+
+
+def _organization_tree_data(worker, *, base_url: str, started: float):
+    if use_direct_reads(worker):
+        _, account_id = _open_home(worker, base_url=base_url, addressbook_type=1)
+        home_ms = round((time.monotonic() - started) * 1000)
+        query = {"method": "treeDept", "addressbookType": 1, "accountId": account_id}
+        html = read_html(worker, urljoin(base_url, "addressbook.do?" + urlencode(query)))
+        return account_id, home_ms, directory_tree(html, root_ids={account_id}, organization=True), []
     try:
         page, account_id = _open_home(worker, base_url=base_url, addressbook_type=1)
     except AdapterLoginRequired:
@@ -345,6 +354,16 @@ def organization_tree(worker, *, base_url: str, arguments: dict) -> dict:
             "homeElapsedMs": home_ms, "elapsedMs": round((time.monotonic() - started) * 1000),
         })) from None
     nodes, diagnostics = _organization_nodes(page, tree_frame)
+    return account_id, home_ms, nodes, diagnostics
+
+
+def organization_tree(worker, *, base_url: str, arguments: dict) -> dict:
+    keyword = _optional_text(arguments.get("keyword"), "keyword", maximum=200)
+    limit = _integer(arguments.get("limit"), "limit", default=200, maximum=500)
+    started = time.monotonic()
+    account_id, home_ms, nodes, diagnostics = _organization_tree_data(
+        worker, base_url=base_url, started=started,
+    )
     account_node = next(
         (node for node in nodes if str(node.get("id") or "") == account_id),
         nodes[0],
@@ -381,7 +400,7 @@ def organization_tree(worker, *, base_url: str, arguments: dict) -> dict:
         "matched_count": matched_count,
         "count": len(departments),
         "items": departments,
-        "transport": "central_browser_session",
+        "transport": _transport(worker),
     }
 
 
@@ -471,7 +490,7 @@ def person_get(worker, *, base_url: str, arguments: dict) -> dict:
         "item": item,
         "detail_visibility": "directory_row",
         "masked_values_preserved": True,
-        "transport": "central_browser_session",
+        "transport": _transport(worker),
     }
 
 
@@ -490,8 +509,13 @@ def group_list(worker, *, base_url: str, arguments: dict) -> dict:
             base_url=base_url,
             addressbook_type=contract["home_type"],
         )
-        tree_frame = _wait_for_frame(page, f"method={contract['tree_method']}")
-        nodes = tree_frame.evaluate(_TREE_SCRIPT, {"treeId": "accountTree"})
+        if use_direct_reads(worker):
+            query = {"method": contract["tree_method"], **contract["tree_query"], "accountId": account_id}
+            html = read_html(worker, urljoin(base_url, "addressbook.do?" + urlencode(query)))
+            nodes = directory_tree(html, root_ids=contract["root_ids"])
+        else:
+            tree_frame = _wait_for_frame(page, f"method={contract['tree_method']}")
+            nodes = tree_frame.evaluate(_TREE_SCRIPT, {"treeId": "accountTree"})
         if not isinstance(nodes, list):
             raise SeeyonAddressbookContractMismatch(
                 f"The OA {group_type} group tree is unavailable."
@@ -521,7 +545,7 @@ def group_list(worker, *, base_url: str, arguments: dict) -> dict:
         "matched_count": matched_count,
         "count": len(items),
         "items": items,
-        "transport": "central_browser_session",
+        "transport": _transport(worker),
     }
 
 
@@ -617,7 +641,7 @@ def private_contact_get(worker, *, base_url: str, arguments: dict) -> dict:
         "item": item,
         "detail_visibility": "directory_row",
         "masked_values_preserved": True,
-        "transport": "central_browser_session",
+        "transport": _transport(worker),
     }
 
 
@@ -730,14 +754,12 @@ def export_addressbook(worker, *, base_url: str, arguments: dict) -> dict:
 
 
 def _open_home(worker, *, base_url: str, addressbook_type: int):
-    page = worker.goto(
-        urljoin(
-            base_url,
-            "addressbook.do?"
-            + urlencode({"method": "home", "addressbookType": addressbook_type}),
-        ),
-        timeout_seconds=60,
+    url = urljoin(
+        base_url, "addressbook.do?" + urlencode({"method": "home", "addressbookType": addressbook_type}),
     )
+    if use_direct_reads(worker):
+        return None, directory_account(read_html(worker, url))
+    page = worker.goto(url, timeout_seconds=60)
     _assert_not_login(worker.page_url)
     home_frame = _wait_for_frame(page, f"method=home&addressbookType={addressbook_type}")
     account_id = str(
@@ -767,10 +789,11 @@ def _wait_for_frame(page, url_fragment: str, *, timeout_seconds: float = 12):
 
 
 def _read_list(worker, *, base_url: str, query: dict) -> dict:
-    page = worker.goto(
-        urljoin(base_url, "addressbook.do?" + urlencode(query)),
-        timeout_seconds=60,
-    )
+    url = urljoin(base_url, "addressbook.do?" + urlencode(query))
+    if use_direct_reads(worker):
+        raw = directory_list(read_html(worker, url), page_size=query["pageSize"])
+        return {**raw, "transport": _transport(worker)}
+    page = worker.goto(url, timeout_seconds=60)
     _assert_not_login(worker.page_url)
     try:
         page.wait_for_selector("#hTablememberlist", state="attached", timeout=12000)
@@ -855,7 +878,7 @@ def _list_result(
         "truncated": source_total > len(items),
         "items": items,
         "masked_values_preserved": True,
-        "transport": "central_browser_session",
+        "transport": raw.get("transport", "central_browser_session"),
     }
 
 

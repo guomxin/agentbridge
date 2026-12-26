@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agentbridge.adapters.seeyon_leave import (
     LEAVE_CONTRACT_VERSION,
@@ -10,6 +10,7 @@ from agentbridge.adapters.seeyon_leave import (
     LeaveOutcomeUnknown,
     _read_leave_form,
     _supervisor_choice_to_bool,
+    _validate_supported_option,
     leave_contract_fingerprint,
     normalize_leave_inputs,
     prepare_leave_draft,
@@ -18,6 +19,19 @@ from agentbridge.adapters.seeyon_leave import (
 
 
 class SeeyonLeaveTests(unittest.TestCase):
+    def test_settled_leave_form_still_checks_overlays_and_rejects_missing_option(self):
+        frame = Mock()
+        frame.page.locator.return_value.count.return_value = 0
+        frame.locator.return_value.count.return_value = 0
+        frame.get_by_text.return_value.count.return_value = 0
+        with self.assertRaisesRegex(LeaveContractMismatch, "supported type"):
+            _validate_supported_option(frame, "年休")
+        frame.page.locator.return_value.count.assert_called_once()
+        frame.locator.return_value.count.assert_called_once()
+        frame.page.wait_for_timeout.assert_not_called()
+        frame.get_by_text.assert_called_once_with("年休", exact=True)
+        frame.page.keyboard.press.assert_called_once_with("Escape")
+
     def test_supervisor_readback_requires_an_explicit_choice(self):
         self.assertTrue(_supervisor_choice_to_bool("是"))
         self.assertFalse(_supervisor_choice_to_bool("否"))

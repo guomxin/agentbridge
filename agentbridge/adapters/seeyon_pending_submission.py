@@ -5,12 +5,17 @@ import hashlib
 import html
 import json
 import re
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakSet
 
+from agentbridge.adapters.seeyon_html_approval_evidence import HtmlApprovalEvidence
+from agentbridge.adapters.seeyon_observation_scope import pending_signals
 from agentbridge.adapters.seeyon_submit_phases import (
     _find_cap4_result,
     _sanitize_business_validation,
+    pump_browser_events,
 )
 
 
@@ -18,6 +23,17 @@ _MAX_EVENTS = 20
 _MAX_MESSAGES = 5
 _MAX_MESSAGE_LENGTH = 300
 _MAX_RESPONSE_LENGTH = 65536
+# Transport observations only. None of these operations proves that a lock
+# was obtained, that a workflow was released, or that a write was dispatched.
+_AJAX_PHASES = {
+    ("colManager", "checkAffairValidAndIsLock"): "affair_lock_check",
+    ("colManager", "activeLockTime"): "affair_lock_renewal",
+    ("colManager", "onDealPageLeave"): "deal_page_leave",
+    ("WFAjax", "transBeforeInvokeWorkFlow"): "workflow_preprocessing",
+    ("WFAjax", "executeBeforeEvent"): "workflow_before_event",
+    ("WFAjax", "releaseWorkflow"): "workflow_release",
+    ("WFAjax", "releaseWorkflowWithFrom"): "workflow_release",
+}
 # These confirmations only repeat the already authorized act of submission. Any
 # additional text (amounts, routing, validation exceptions, etc.) needs review.
 _STANDARD_SUBMISSION_CONFIRMATIONS = frozenset(
@@ -40,6 +56,12 @@ class PendingSubmissionTracker:
         self._authorized_confirmations = set(authorized_confirmation_fingerprints or ())
         self._page = None
         self._request_observed = False
+        self._finish_target = None
+        self._html_evidence = None
+        self._sample_target = None
+        self._sample_requests = WeakSet()
+        self.observed_phases = []
+        self._finish_seen = False
         self._listeners: list[tuple[str, Any]] = []
         self._responses: list[dict[str, Any]] = []
         self._runtime_errors: list[str] = []
@@ -73,6 +95,10 @@ class PendingSubmissionTracker:
 
     def detach(self) -> None:
         page, self._page = self._page, None
+        self._sample_target = None
+        self._finish_target = None
+        self._html_evidence = None
+        self._finish_seen = False
         listeners, self._listeners = self._listeners, []
         if page is None:
             return
@@ -83,6 +109,57 @@ class PendingSubmissionTracker:
                     remove(event, handler)
                 except Exception as exc:
                     self._record_observation_error(exc)
+
+    def watch_finish(self, affair_id: str, *, approval_target: dict | None = None, observe=True) -> None:
+        """Arm after final validation, before the single authorized dispatch."""
+        self._finish_target = self._html_evidence = None
+        try:
+            page = urlparse(self._page.url)
+            if (page.scheme in {"http", "https"} and page.netloc
+                    and page.path == "/seeyon/collaboration/collaboration.do" and affair_id):
+                self._finish_target = (page.scheme, page.netloc, page.path, str(affair_id))
+        except Exception:
+            # An unavailable signal only costs a normal polling interval.
+            self._finish_target = None
+        self._sample_target = self._finish_target if observe else None
+        self._sample_requests.clear()
+        self.observed_phases.clear()
+        if self._sample_target and approval_target:
+            try:
+                self._html_evidence = HtmlApprovalEvidence.bind(page, affair_id, approval_target)
+            except Exception:
+                pass  # An optional comparison must never disable the existing readback signal.
+
+    def _matches_finish(self, response) -> bool:
+        if not self._finish_target:
+            return False
+        try:
+            url = urlparse(response.url)
+            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=32)
+            return (response.request.method == "POST" and response.status == 200
+                    and (url.scheme, url.netloc, url.path) == self._finish_target[:3]
+                    and query.get("method") == ["finishWorkItem"]
+                    and query.get("affairId") == [self._finish_target[3]])
+        except Exception:
+            return False
+
+    def wait_for_first_readback(self, milliseconds: float) -> None:
+        """Pump dialogs while waiting. A response can only advance the first read."""
+        if self._finish_seen:
+            return
+        wait = getattr(self._page, "wait_for_event", None)
+        if not self._finish_target or not callable(wait):
+            pump_browser_events(self._page, milliseconds)
+            return
+        start = time.monotonic()
+        try:
+            wait("response", predicate=self._matches_finish, timeout=milliseconds)
+        except Exception:
+            # Timeouts, early page closure and lost responses still require
+            # independent verification. Never restart the full interval.
+            remaining = milliseconds - (time.monotonic() - start) * 1000
+            if remaining > 0 and not self._finish_seen:
+                pump_browser_events(self._page, remaining)
 
     def poll(self) -> None:
         """Read visible prompt text; never invoke or continue a page control."""
@@ -143,6 +220,12 @@ class PendingSubmissionTracker:
         return self._request_observed
 
     def observe_request(self, request) -> None:
+        if self._sample_target:
+            try:
+                if request.method == "POST" and len(self._sample_requests) < 64:
+                    self._sample_requests.add(request)
+            except Exception:
+                pass
         try:
             phase = _request_phase(request, str(_attribute(request, "url") or ""))
             if phase and phase.get("phase") in {"approval_endpoint_response", "cap4_form_save"}:
@@ -151,20 +234,43 @@ class PendingSubmissionTracker:
             self._record_observation_error(exc)
 
     def observe_response(self, response) -> None:
-        if len(self._responses) >= _MAX_EVENTS:
+        matches_finish = self._matches_finish(response)
+        if matches_finish:
+            self._finish_seen = True
+        if len(self._responses) >= _MAX_EVENTS and not self._sample_target:
             return
         try:
             request = _attribute(response, "request")
-            phase = _request_phase(request, str(_attribute(response, "url") or ""))
+            url = str(_attribute(response, "url") or "")
+            status = _attribute(response, "status")
+            phase = _request_phase(request, url, self._sample_target, self._html_evidence if status == 200 else None)
             if phase is None:
                 return
             if phase.get("phase") in {"approval_endpoint_response", "cap4_form_save"}:
                 self._request_observed = True
-            status = _attribute(response, "status")
+            if phase["phase"] == "workflow_preprocessing" and self._html_evidence and status != 200:
+                self._html_evidence.discard_flow()
+            if phase["phase"] in _AJAX_PHASES.values() and (type(status) is not int or not 100 <= status <= 599):
+                return
             entry: dict[str, Any] = {**phase, "status": int(status or 0)}
+            if matches_finish and self._html_evidence:
+                try:
+                    if checks := self._html_evidence.finish(request, url):
+                        entry["html_checks"] = checks
+                except Exception:
+                    pass  # Never copy a form, parser exception or decoder error into the ledger.
             if phase["phase"] == "cap4_form_save":
                 self._record_cap4_outcome(response, entry)
-            self._responses.append(entry)
+            if len(self._responses) < _MAX_EVENTS:
+                self._responses.append(entry)
+            if self._sample_target and len(self.observed_phases) < _MAX_EVENTS:
+                try:
+                    if request in self._sample_requests and request.url == url:
+                        self._sample_requests.discard(request)
+                        self.observed_phases.extend(pending_signals(
+                            entry, matched=matches_finish, url=url, target=self._sample_target))
+                except Exception:
+                    pass
         except Exception as exc:
             self._record_observation_error(exc)
 
@@ -172,8 +278,10 @@ class PendingSubmissionTracker:
         if len(self._responses) >= _MAX_EVENTS:
             return
         try:
-            phase = _request_phase(request, str(_attribute(request, "url") or ""))
+            phase = _request_phase(request, str(_attribute(request, "url") or ""), self._sample_target)
             if phase is not None:
+                if phase["phase"] == "workflow_preprocessing" and self._html_evidence:
+                    self._html_evidence.discard_flow()
                 if phase.get("phase") in {"approval_endpoint_response", "cap4_form_save"}:
                     self._request_observed = True
                 self._responses.append(
@@ -262,7 +370,44 @@ def confirmation_fingerprint(message: str) -> str:
     return "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def _request_phase(request, url: str) -> dict[str, str] | None:
+def _ajax_diagnostic(request, parsed, body, target, html_evidence) -> dict[str, Any] | None:
+    """Bind an unambiguous form RPC to the origin armed by watch_finish."""
+    if (not target or (parsed.scheme, parsed.netloc) != target[:2]
+            or parsed.path != "/seeyon/ajax.do" or parsed.params or parsed.fragment
+            or parsed.username is not None or not isinstance(body, str) or len(body) > 65536):
+        return None
+    try:
+        if _attribute(request, "url") != parsed.geturl():
+            return None
+        headers = _attribute(request, "headers") or {}
+        media_types = [value.split(";", 1)[0].strip().lower() for key, value in headers.items()
+                       if key.lower() == "content-type"]
+        if media_types and media_types != ["application/x-www-form-urlencoded"]:
+            return None
+        query, form = (parse_qs(value, keep_blank_values=True, strict_parsing=True, max_num_fields=64)
+                       for value in (parsed.query, body))
+    except Exception:
+        # Browser errors and parser exceptions can contain raw request data.
+        return None
+    if (query.get("method") != ["ajaxAction"] or "managerMethod" in query
+            or "managerName" in form or "method" in form
+            or len(query.get("managerName", [])) != 1 or len(form.get("managerMethod", [])) != 1):
+        return None
+    operation = form["managerMethod"][0]
+    phase = _AJAX_PHASES.get((query["managerName"][0], operation))
+    if phase:
+        result = {"phase": phase, "endpoint": "/seeyon/ajax.do", "operation": operation}
+        if html_evidence:
+            try:
+                if checks := html_evidence.rpc(phase, form, query):
+                    result["html_checks"] = checks
+            except Exception:
+                pass  # Keep the transport event even if arguments cannot be compared.
+        return result
+    return None
+
+
+def _request_phase(request, url: str, target=None, html_evidence=None) -> dict[str, Any] | None:
     if str(_attribute(request, "method") or "").upper() != "POST":
         return None
     parsed = urlparse(url)
@@ -282,13 +427,21 @@ def _request_phase(request, url: str) -> dict[str, str] | None:
         # A recognized dispatch is useful evidence, never a final business
         # outcome. Copy no arbitrary manager/method, URL, arguments or user text.
         query = parse_qs(parsed.query)
-        body = _attribute(request, "post_data")
+        try:
+            body = _attribute(request, "post_data")
+        except Exception:
+            # A browser decoding error may include the raw form in its message.
+            raise ValueError("OA AJAX form unavailable") from None
         fields = parse_qs(body) if isinstance(body, str) and len(body) <= 65536 else {}
         manager = query.get("managerName", fields.get("managerName", [""]))[0]
         method = fields.get("managerMethod", query.get("managerMethod", [""]))[0]
         if (manager, method) == ("colManager", "finishWorkItem"):
             return {"phase": "approval_endpoint_response", "endpoint": "/seeyon/ajax.do",
                     "operation": "finishWorkItem"}
+        if (manager, method) in _AJAX_PHASES:
+            diagnostic = _ajax_diagnostic(request, parsed, body, target, html_evidence)
+            if diagnostic:
+                return diagnostic
         # Other AJAX may be ordinary late-loading reads and is unclassified.
         return {"phase": "ajax_response", "endpoint": "/seeyon/ajax.do"}
     return None

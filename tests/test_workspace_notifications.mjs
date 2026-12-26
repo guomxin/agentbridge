@@ -182,3 +182,24 @@ test('service detail page includes read-only copy full text action and stamps ki
   const copyBtn = descendants(ui.page).find(n => n.textContent === '复制全文');
   assert.ok(copyBtn);
 });
+
+test('OA sample milestone opens as an informational bell notice and marks only itself read', async t => {
+  const notice = {...log, kind:'observation', title:'普通协同审批', detail:true};
+  const ui = fixture(t, (ids, path) => {
+    if (path.includes('?detail=')) return {item:{...notice,text:'已积累 3 个有效样本。'}};
+    if (ids) {
+      assert.deepEqual(ids,[notice.id]);
+      notice.read = true;
+    }
+    return data(notice,digest);
+  }, () => assert.fail('must not navigate to a business action'));
+  await ui.start(); await ui.click('open');
+  assert.match(ui.rows[0].textContent,/OA 样本提醒.*普通协同审批/);
+  assert.equal(ui.node('count').textContent,'2');
+  await ui.rows[0].events.click();
+  assert.match(ui.page.textContent,/3 个有效样本/);
+  assert.deepEqual(descendants(ui.page).filter(n=>n.tag==='button').map(n=>n.textContent),
+    ['返回通知中心','复制全文']);
+  assert.equal(ui.node('count').textContent,'1');
+  assert.deepEqual(ui.calls.at(-1).body,{ids:[notice.id]});
+});

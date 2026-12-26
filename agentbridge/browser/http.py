@@ -8,19 +8,33 @@ import zlib
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
+from urllib.request import (
+    HTTPDefaultErrorHandler, HTTPErrorProcessor, HTTPHandler, HTTPRedirectHandler,
+    HTTPCookieProcessor, HTTPSHandler, OpenerDirector, Request, build_opener,
+)
 
 
 class CentralHttpWorker:
     """Origin-restricted HTTP worker with encrypted caller-owned session state."""
 
-    def __init__(self, *, allowed_origins: set[str]) -> None:
+    def __init__(self, *, allowed_origins: set[str], trust_env: bool = True) -> None:
         self.allowed_origins = {_normalize_origin(origin) for origin in allowed_origins}
         self._cookie_jar = CookieJar()
-        self._open = build_opener(
-            HTTPCookieProcessor(self._cookie_jar),
-            _RejectRedirectHandler(),
-        ).open
+        handlers = (HTTPCookieProcessor(self._cookie_jar), _RejectRedirectHandler())
+        if trust_env:
+            self._open = build_opener(*handlers).open
+        else:
+            # Register only the configured protocols. In particular, no
+            # environment proxy or unused TLS context for an HTTP-only origin.
+            opener = OpenerDirector()
+            for handler in (*handlers, HTTPDefaultErrorHandler(), HTTPErrorProcessor()):
+                opener.add_handler(handler)
+            schemes = {urlparse(origin).scheme for origin in self.allowed_origins}
+            if "http" in schemes:
+                opener.add_handler(HTTPHandler())
+            if "https" in schemes:
+                opener.add_handler(HTTPSHandler())
+            self._open = opener.open
         self._state: dict[str, Any] = {"cookies": [], "http": {}}
 
     def __enter__(self) -> CentralHttpWorker:

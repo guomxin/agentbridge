@@ -10,15 +10,22 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from agentbridge.adapters.seeyon_history_query import read_filtered_history
+from agentbridge.adapters.seeyon_read_transport import (
+    OaPageRequired, fallback_to_page, rejected_payload, use_direct_reads,
+)
 from agentbridge.adapters.timing import stage, timed
+from agentbridge.browser.navigation import is_navigation_race
 from agentbridge.browser.read_budget import (
     ReadBudgetExceeded, check_read_deadline, remaining_seconds, remaining_ms,
 )
-from agentbridge.adapters.seeyon_pending_batch import PENDING_BATCH_PREPARE_CAPABILITY, PENDING_BATCH_INPUT_SCHEMA
+from agentbridge.adapters.seeyon_pending_batch import (
+    PENDING_BATCH_PREPARE_CAPABILITY, PENDING_BATCH_INPUT_SCHEMA, _supports_pending_category,
+)
 from agentbridge.core.query_contracts import HISTORY_QUERY_EVIDENCE_SCHEMA, oa_history_query_contract
 
 from agentbridge.adapters.base import (
@@ -73,6 +80,7 @@ from agentbridge.adapters.seeyon_meeting import (
     MEETING_CREATE_WORKFLOW,
     MEETING_PREPARE_CAPABILITY,
     MEETING_PREPARE_INPUT_SCHEMA,
+    _normalize_meeting_card_seed,
 )
 from agentbridge.adapters.seeyon_meeting_room import (
     MEETING_ROOM_AVAILABILITY_CAPABILITY,
@@ -92,6 +100,7 @@ from agentbridge.adapters.seeyon_meeting_room_application import (
     MEETING_ROOM_APPLICATION_CREATE_WORKFLOW,
     MEETING_ROOM_APPLICATION_PREPARE_CAPABILITY,
     MEETING_ROOM_APPLICATION_PREPARE_INPUT_SCHEMA,
+    _normalize_application_card_seed,
 )
 from agentbridge.adapters.seeyon_missed_punch import (
     MISSED_PUNCH_APPROVAL_BATCH_PREPARE_CAPABILITY,
@@ -244,6 +253,52 @@ _LOGIN_ERROR_SELECTORS = (
     '#login_error',
     '#phone_error',
 )
+
+# Eligible reads start with an isolated request context. Mixed reads can still
+# promote to an authenticated page for details or an unsupported layout.
+OA_REQUEST_ONLY_READS = frozenset({
+    "oa.template.list",
+    MEETING_ROOM_AVAILABILITY_CAPABILITY,
+    MEETING_ROOM_MY_APPLICATIONS_CAPABILITY,
+    "oa.workflow.done.list", "oa.workflow.sent.list",
+    "oa.workflow.history.query", "oa.workflow.history.next",
+    "oa.workflow.detail.get", "oa.workflow.opinions.list",
+    "oa.workflow.pending.list", "oa.workflow.tracked.list",
+    DOCUMENT_CERTIFICATE_SEARCH_CAPABILITY,
+    *ADDRESSBOOK_CAPABILITIES,
+})
+
+# Request-first preparation still promotes to the original profile for
+# material checks, CAP4 controls and the revoke eligibility dialog.
+OA_REQUEST_FIRST_PREPARATIONS = frozenset({
+    BUSINESS_TRIP_PREPARE_CAPABILITY, BUSINESS_TRIP_SUBMIT_PREPARE_CAPABILITY,
+    LEAVE_PREPARE_CAPABILITY, LEAVE_SUBMIT_PREPARE_CAPABILITY,
+    MISSED_PUNCH_PREPARE_CAPABILITY, WORKFLOW_REVOKE_PREPARE_CAPABILITY,
+    MEETING_PREPARE_CAPABILITY, MEETING_ROOM_APPLICATION_PREPARE_CAPABILITY,
+    MEETING_ROOM_APPLICATION_CANCEL_PREPARE_CAPABILITY, "oa.meeting.reply.prepare",
+    MISSED_PUNCH_APPROVAL_PREPARE_CAPABILITY, MISSED_PUNCH_APPROVAL_BATCH_PREPARE_CAPABILITY,
+    PENDING_BATCH_PREPARE_CAPABILITY,
+    *(definition["prepare_capability"] for definition in PENDING_ACTION_CAPABILITY_DEFINITIONS),
+})
+
+# Separate from replayable reads. Meeting operations have fixed request
+# contracts. The other entries still run their original page actions.
+OA_REQUEST_FIRST_COMMITS = frozenset({
+    MEETING_CREATE_CAPABILITY, "oa.meeting.reply",
+    MEETING_ROOM_APPLICATION_CREATE_CAPABILITY, MEETING_ROOM_APPLICATION_CANCEL_CAPABILITY,
+    BUSINESS_TRIP_SAVE_CAPABILITY, BUSINESS_TRIP_SUBMIT_CAPABILITY,
+    LEAVE_SAVE_CAPABILITY, LEAVE_SUBMIT_CAPABILITY,
+    MISSED_PUNCH_SAVE_CAPABILITY, WORKFLOW_REVOKE_CAPABILITY,
+    MISSED_PUNCH_APPROVE_CAPABILITY,
+    *(definition["commit_capability"] for definition in PENDING_ACTION_CAPABILITY_DEFINITIONS),
+})
+
+# Fail invalid time ranges before allocating a worker. The card builders
+# independently enforce the same input contract for standalone callers.
+OA_CARD_SEED_VALIDATORS = {
+    MEETING_PREPARE_CAPABILITY: _normalize_meeting_card_seed,
+    MEETING_ROOM_APPLICATION_PREPARE_CAPABILITY: _normalize_application_card_seed,
+}
 
 _WORKFLOW_LIST_CAPABILITIES = {
     "oa.workflow.pending.list": "pending",
@@ -681,7 +736,7 @@ def build_central_capability_registry() -> CapabilityRegistry:
         CapabilitySpec(
             name="oa.workflow.opinions.list",
             version="0.1.0",
-            description="List the rendered opinions for an OA workflow.",
+            description="List visible opinions for an OA workflow.",
             input_schema=_WORKFLOW_OPINIONS_INPUT_SCHEMA,
             output_schema={"type": "object"},
             effect="read",
@@ -1021,6 +1076,17 @@ class SeeyonCentralAdapter:
     @timed("oa.identity_probe")
     def probe_business_draft_session(self, worker) -> dict:
         """Observe the account on the authenticated home page before draft reads."""
+        if getattr(worker, "request_only", False) is True:
+            from agentbridge.adapters.seeyon_portal_http import read_portal
+            try:
+                principal, portal = read_portal(worker, base_url=self.base_url)
+            except OaPageRequired:
+                fallback_to_page(worker)
+            else:
+                scope = self._scope_for(worker)
+                if scope is not None:
+                    scope["portal"] = portal
+                return {**self.probe_session(worker), "observed_principal_ref": principal}
         worker.goto(self.base_url, timeout_seconds=remaining_seconds(30))
         check_read_deadline()
         scope = self._scope_for(worker)
@@ -1093,9 +1159,18 @@ class SeeyonCentralAdapter:
         end_date = _validated_optional_date(arguments.get("end_date"), "end_date")
         if start_date and end_date and start_date > end_date:
             raise ValueError("start_date cannot be after end_date")
-        parsed = self._fetch_workflow_collection(
-            worker, collection, start_date=start_date, end_date=end_date
-        )
+        if collection == "tracked" and getattr(worker, "request_only", False) is True:
+            from agentbridge.adapters.seeyon_tracked_http import read_tracked_list_http
+            self.list_templates(worker)
+            parsed = read_tracked_list_http(worker, base_url=self.base_url)
+        else:
+            parsed = self._fetch_workflow_collection(
+                worker, collection, start_date=start_date, end_date=end_date
+            )
+        return self._workflow_list_result(parsed, collection, limit, keyword, start_date, end_date)
+
+    @staticmethod
+    def _workflow_list_result(parsed, collection, limit, keyword=None, start_date=None, end_date=None):
         expected_date_basis = {
             "done": "processed_at",
             "sent": "initiated_at",
@@ -1225,7 +1300,7 @@ class SeeyonCentralAdapter:
                 "limit": limit,
             },
             "items": public_items,
-            "transport": (
+            "transport": parsed.get("transport") or (
                 "central_http_session"
                 if collection == "pending"
                 else "central_browser_session"
@@ -1291,27 +1366,40 @@ class SeeyonCentralAdapter:
                 "opinions": opinions,
                 "opinion_count": len(opinions),
             },
-            "transport": "central_browser_session",
+            "transport": ("central_http_session" if getattr(worker, "request_only", False) is True
+                          else "central_browser_session"),
         }
 
     def list_workflow_opinions(self, worker, *, arguments: dict) -> dict:
         collection = _validated_collection(arguments.get("collection"))
         affair_id = _validated_identifier(arguments.get("affair_id"), "affair_id")
         limit = _validated_integer(arguments.get("limit"), "limit", default=100, minimum=1, maximum=100)
-        source_item, parsed_detail = self._render_workflow_detail(
-            worker,
-            collection=collection,
-            affair_id=affair_id,
-        )
-        opinions = _public_opinions(parsed_detail.get("workflow"))[:limit]
+        source_item = self._workflow_source(worker, collection=collection, affair_id=affair_id)
+        workflow = None
+        if (getattr(worker, "request_only", False) is True and getattr(worker, "expected_principal_ref", None)
+                and collection in {"pending", "done"} and source_item.get("category") != "会议"):
+            from agentbridge.adapters.seeyon_opinions_http import read_opinions_http
+
+            try:
+                with stage("oa.opinions_http"):
+                    workflow = read_opinions_http(worker, base_url=self.base_url,
+                                                   collection=collection, source=source_item)
+            except OaPageRequired:
+                fallback_to_page(worker)
+        if workflow is None:
+            workflow = self._render_workflow_source_detail(worker, source_item).get("workflow")
+        opinions = _public_opinions(workflow)[:limit]
         return {
             "schema_version": "agentbridge.oa_workflow_opinions.v1",
             "collection": collection,
             "source_item": _public_workflow_item(source_item, collection),
             "count": len(opinions),
             "items": opinions,
-            "transport": "central_browser_session",
+            "transport": ("central_http_session" if getattr(worker, "request_only", False) is True
+                          else "central_browser_session"),
         }
+
+    supports_pending_source_validation = True
 
     def resolve_workflow_detail(
         self,
@@ -1319,34 +1407,53 @@ class SeeyonCentralAdapter:
         *,
         collection: str,
         affair_id: str,
+        validate_source: Callable[[dict], None] | None = None,
     ) -> tuple[dict, dict]:
         """Resolve one workflow for a process adapter without exposing its URL."""
-        return self._render_workflow_detail(
-            worker,
-            collection=_validated_internal_collection(collection),
-            affair_id=_validated_identifier(affair_id, "affair_id"),
-        )
+        collection = _validated_internal_collection(collection)
+        affair_id = _validated_identifier(affair_id, "affair_id")
+        if collection != "pending":
+            return self._render_workflow_detail(worker, collection=collection, affair_id=affair_id)
+        parsed = self._fetch_workflow_collection(worker, collection, pending_action=True)
+        source = _pending_action_source(parsed, affair_id, validate_source)
+        return source, self._render_workflow_source_detail(worker, source)
 
     @timed("oa.materials_revalidation")
-    def revalidate_workflow_detail(self, worker, *, collection: str, affair_id: str) -> tuple[dict, dict]:
+    def revalidate_workflow_detail(
+        self, worker, *, collection: str, affair_id: str,
+        validate_source: Callable[[dict], None] | None = None,
+    ) -> tuple[dict, dict]:
         """Re-read an authoritative source and current materials without navigating."""
         collection = _validated_internal_collection(collection)
         affair_id = _validated_identifier(affair_id, "affair_id")
         scope = self._scope_for(worker)
-        if collection == "pending" and scope is not None and "pending_route" in scope:
+        parsed = None
+        if (collection == "pending" and scope is not None and "portal" in scope
+                and getattr(worker, "expected_principal_ref", None)):
+            # The worker has since opened the form. Re-read the live account
+            # and pending rows via its context, leaving the action page intact.
+            from agentbridge.adapters.seeyon_portal_http import read_pending_http
+            try:
+                parsed = read_pending_http(worker, base_url=self.base_url, verification=True)
+            except OaPageRequired:
+                pass  # Unsupported layout: rediscover on an isolated page below.
+        if parsed is None and collection == "pending" and scope is not None and "pending_route" in scope:
             # This route is frozen for this exact worker/invocation. Its HTTP
             # projection read cannot change the active submission document.
-            parsed = self._fetch_workflow_collection(worker, collection)
-        else:
+            parsed = self._fetch_workflow_collection(worker, collection, pending_action=True)
+        if parsed is None:
             # Bootstrap and history collection discovery may navigate. Keep
             # those operations off the action page even for standalone callers
             # which have no invocation-local route cache yet.
             with worker.fork_page() as reader, self.capability_scope(reader):
-                parsed = self._fetch_workflow_collection(reader, collection)
-        source = next((row for row in parsed.get("items", [])
-                       if str(row.get("affair_id") or "") == affair_id), None)
-        if source is None:
-            raise SeeyonReadContractMismatch("The frozen workflow is no longer in its authoritative collection.")
+                parsed = self._fetch_workflow_collection(reader, collection, pending_action=collection == "pending")
+        if collection == "pending":
+            source = _pending_action_source(parsed, affair_id, validate_source)
+        else:
+            source = next((row for row in parsed.get("items", [])
+                           if str(row.get("affair_id") or "") == affair_id), None)
+            if source is None:
+                raise SeeyonReadContractMismatch("The frozen workflow is no longer in its authoritative collection.")
 
         snapshot = worker.current_snapshot(
             readiness={"kind": "oa_workflow_detail", "affair_id": affair_id, "title": str(source.get("title") or "")},
@@ -1354,8 +1461,8 @@ class SeeyonCentralAdapter:
         )
         return source, self._parse_workflow_detail_snapshot(worker, snapshot, str(source.get("href") or ""))
 
-    def load_sent_workflow_rows(self, worker) -> tuple[list[dict], object]:
-        """Load the authoritative sent grid for governed write verification."""
+    def load_sent_workflow_rows(self, worker) -> tuple[list[dict], object | None]:
+        """Scan the authoritative sent collection. Only the grid fallback returns a page."""
         return _load_collection_rows(self, worker, collection="sent")
 
     def resolve_sent_workflow_row_detail(
@@ -1383,6 +1490,34 @@ class SeeyonCentralAdapter:
             worker, normalized_item
         )
 
+    @staticmethod
+    def _pending_http_reader(worker) -> bool:
+        from agentbridge.browser.central import CentralBrowserPageWorker
+
+        principal = getattr(worker, "expected_principal_ref", None)
+        return (isinstance(principal, str) and bool(principal.strip())
+                and callable(getattr(worker, "request", None))
+                and (isinstance(worker, CentralBrowserPageWorker)
+                     or getattr(worker, "request_only", False) is True))
+
+    def read_pending_for_verification(self, worker) -> dict:
+        """Read fresh, unfiltered pending evidence without navigating the action page."""
+        if self._pending_http_reader(worker):
+            from agentbridge.adapters.seeyon_portal_http import read_pending_http
+
+            self.list_templates(worker)
+            try:
+                with stage("oa.pending_readback_http"):
+                    parsed = read_pending_http(worker, base_url=self.base_url, verification=True)
+            except OaPageRequired:
+                if getattr(worker, "request_only", False) is True:
+                    fallback_to_page(worker)
+            else:
+                return self._workflow_list_result(parsed, "pending", 100)
+        elif getattr(worker, "request_only", False) is True:
+            raise SeeyonReadContractMismatch("OA readback requires a bound session")
+        return self.list_workflows(worker, collection="pending", arguments={"limit": 100})
+
     def read_pending_done(self, worker, *, target: dict) -> dict:
         """Internal exact-affair presence scan; no client-supplied query filters."""
         affair_id = _validated_identifier(target.get("affair_id"), "affair_id")
@@ -1409,7 +1544,8 @@ class SeeyonCentralAdapter:
 
     @timed("oa.workflow_collection")
     def _fetch_workflow_collection(
-        self, worker, collection: str, *, start_date: date | None = None, end_date: date | None = None
+        self, worker, collection: str, *, start_date: date | None = None, end_date: date | None = None,
+        pending_action: bool = False,
     ) -> dict:
         self.list_templates(worker)
         if collection in {"done", "sent"} and (start_date or end_date):
@@ -1419,8 +1555,19 @@ class SeeyonCentralAdapter:
         if collection != "pending":
             return self._fetch_history_page_collection(worker, collection)
 
-        section_url = self._discover_pending_section_url(worker)
-        response = worker.request("GET", section_url, timeout_seconds=remaining_seconds(30))
+        if getattr(worker, "request_only", False) is True:
+            from agentbridge.adapters.seeyon_portal_http import read_pending_http
+            try:
+                with stage("oa.pending_http"):
+                    return read_pending_http(worker, base_url=self.base_url, verification=pending_action,
+                                             portal=(self._scope_for(worker) or {}).get("portal"))
+            except OaPageRequired:
+                fallback_to_page(worker)
+
+        with stage("oa.pending_route"):
+            section_url = self._discover_pending_section_url(worker)
+        with stage("oa.pending_projection_http"):
+            response = worker.request("GET", section_url, timeout_seconds=remaining_seconds(30))
         check_read_deadline()
         status = int(response.get("status") or 0)
         final_url = str(response.get("url") or "")
@@ -1431,11 +1578,16 @@ class SeeyonCentralAdapter:
             raise SeeyonReadContractMismatch(f"The OA workflow section returned HTTP {status}.")
         if not isinstance(payload, dict):
             raise SeeyonReadContractMismatch("The OA workflow section did not return JSON.")
+        if rejected_payload(payload) or rejected_payload(payload.get("Data")):
+            raise SeeyonReadContractMismatch("OA rejected the pending section read.")
         if not isinstance(payload.get("Data"), dict):
             raise SeeyonReadContractMismatch("The OA workflow section JSON is missing Data.")
         parsed = parse_pending_projection(payload, base_url=final_url or self.base_url)
         if parsed.get("error"):
             raise SeeyonReadContractMismatch(str(parsed["error"]))
+        raw_rows = payload["Data"].get("rows")
+        if pending_action and isinstance(raw_rows, list) and len(raw_rows) != len(parsed["items"]):
+            raise SeeyonReadContractMismatch("The OA pending section contains unreadable rows.")
         total = parsed.get("total")
         if type(total) is int and total > len(parsed.get("items") or []):
             from agentbridge.adapters.seeyon_pending_query import (
@@ -1443,12 +1595,17 @@ class SeeyonCentralAdapter:
             )
             if callable(getattr(worker, "fork_page", None)):
                 try:
-                    with worker.fork_page() as reader, self.capability_scope(reader):
+                    with stage("oa.pending_full_list"), worker.fork_page() as reader, self.capability_scope(reader):
                         full = read_pending_more(reader, base_url=self.base_url, projection=payload)
                     if ((full.get("query_evidence") or {}).get("complete") is not True
                             and len(full.get("items") or []) < len(parsed.get("items") or [])):
                         parsed["query_evidence"] = full["query_evidence"]
                         return parsed
+                    if pending_action and (
+                            full.get("total") != total
+                            or [row.get("affair_id") for row in full["items"][:len(parsed["items"])]]
+                            != [row.get("affair_id") for row in parsed["items"]]):
+                        raise SeeyonReadContractMismatch("The OA pending list changed during the read.")
                     return full
                 except ReadBudgetExceeded:
                     raise
@@ -1466,6 +1623,8 @@ class SeeyonCentralAdapter:
 
     def _fetch_history_page_collection(self, worker, collection: str) -> dict:
         if collection == "tracked":
+            if getattr(worker, "request_only", False) is True:
+                worker.ensure_browser()
             return self._read_tracked_page(worker)
         return self._read_history_page(worker, collection)
 
@@ -1478,51 +1637,67 @@ class SeeyonCentralAdapter:
             raise SeeyonReadContractMismatch(
                 f"The OA history page contract does not support {collection}."
             )
-        page_url = urljoin(
-            self.base_url,
-            "collaboration/collaboration.do?"
-            + urlencode({"method": contract["method"]}),
-        )
-        page = worker.goto(page_url, timeout_seconds=remaining_seconds(30))
-        check_read_deadline()
-        if _looks_like_login_url(worker.page_url):
-            raise SeeyonLoginRequired(
-                f"The central OA session expired while opening the {collection} page."
+        from agentbridge.adapters.seeyon_history_http import read_history_list_http
+
+        extracted = None
+        if use_direct_reads(worker) or (target_affair_id is not None and self._pending_http_reader(worker)):
+            try:
+                extracted = read_history_list_http(
+                    worker, base_url=self.base_url, collection=collection, start_date=start_date,
+                    end_date=end_date, target_affair_id=target_affair_id, date_fields=contract["date_fields"],
+                )
+            except OaPageRequired:
+                # The scanner only propagates this on its first page. Never
+                # combine a partial HTTP scan with a different browser reading.
+                if getattr(worker, "request_only", False) is True:
+                    fallback_to_page(worker)
+        direct = extracted is not None
+        if not direct:
+            page_url = urljoin(
+                self.base_url,
+                "collaboration/collaboration.do?"
+                + urlencode({"method": contract["method"]}),
             )
-        try:
-            page.wait_for_function(
-                "({gridId, managerMethod}) => { const host = document.getElementById(gridId); "
-                "const current = window.grid; return Boolean(host && current && current.p && "
-                "current.p.managerMethod === managerMethod && "
-                "(host.querySelector('td[abbr=\"subject\"]') || Number(current.p.total) === 0)); }",
-                arg={
-                    "gridId": contract["grid_id"],
-                    "managerMethod": contract["manager_method"],
-                },
-                timeout=remaining_ms(12000),
-            )
-            check_read_deadline()
-            extracted = read_filtered_history(
-                page, collection=collection, start_date=start_date, end_date=end_date,
-                target_affair_id=target_affair_id,
-            ) if start_date or end_date or target_affair_id else page.evaluate(
-                _HISTORY_GRID_EXTRACT_SCRIPT,
-                {
-                    "gridId": contract["grid_id"],
-                    "dateFields": contract["date_fields"],
-                },
-            )
-        except ReadBudgetExceeded:
-            raise
-        except Exception as exc:
+            page = worker.goto(page_url, timeout_seconds=remaining_seconds(30))
             check_read_deadline()
             if _looks_like_login_url(worker.page_url):
                 raise SeeyonLoginRequired(
-                    f"The central OA session expired while loading the {collection} page."
+                    f"The central OA session expired while opening the {collection} page."
+                )
+            try:
+                page.wait_for_function(
+                    "({gridId, managerMethod}) => { const host = document.getElementById(gridId); "
+                    "const current = window.grid; return Boolean(host && current && current.p && "
+                    "current.p.managerMethod === managerMethod && "
+                    "(host.querySelector('td[abbr=\"subject\"]') || Number(current.p.total) === 0)); }",
+                    arg={
+                        "gridId": contract["grid_id"],
+                        "managerMethod": contract["manager_method"],
+                    },
+                    timeout=remaining_ms(12000),
+                )
+                check_read_deadline()
+                extracted = read_filtered_history(
+                    page, collection=collection, start_date=start_date, end_date=end_date,
+                    target_affair_id=target_affair_id,
+                ) if start_date or end_date or target_affair_id else page.evaluate(
+                    _HISTORY_GRID_EXTRACT_SCRIPT,
+                    {
+                        "gridId": contract["grid_id"],
+                        "dateFields": contract["date_fields"],
+                    },
+                )
+            except ReadBudgetExceeded:
+                raise
+            except Exception as exc:
+                check_read_deadline()
+                if _looks_like_login_url(worker.page_url):
+                    raise SeeyonLoginRequired(
+                        f"The central OA session expired while loading the {collection} page."
+                    ) from exc
+                raise SeeyonReadContractMismatch(
+                    f"The OA {collection} page did not expose its workflow grid."
                 ) from exc
-            raise SeeyonReadContractMismatch(
-                f"The OA {collection} page did not expose its workflow grid."
-            ) from exc
         check_read_deadline()
         if not isinstance(extracted, dict) or not isinstance(extracted.get("items"), list):
             raise SeeyonReadContractMismatch(
@@ -1564,7 +1739,13 @@ class SeeyonCentralAdapter:
                     "href": href,
                 }
             )
+            if direct and collection == "done" and affair_id == target_affair_id:
+                # Only the verifier's matched row receives private identity.
+                # Ordinary lists, search and history projections omit it.
+                items[-1]["identity"] = raw_item["identity"]
+                items[-1]["_identity_requires_detail"] = raw_item["_identity_requires_detail"]
         return {
+            **({"transport": "central_http_session"} if direct else {}),
             "source": "history_target_query" if target_affair_id else ("history_filtered_query" if start_date or end_date else "history_page_grid"),
             "count": len(items),
             "total": extracted.get("total"),
@@ -1816,10 +1997,13 @@ class SeeyonCentralAdapter:
             check_read_deadline()
             if _looks_like_login_url(worker.page_url):
                 raise SeeyonLoginRequired("The central OA session expired while opening the home page.")
-            section_url = _find_section_resource_url(
-                worker.resource_urls(),
-                "pendingSection",
-            )
+            try:
+                resources = worker.resource_urls()
+            except Exception as exc:
+                if not is_navigation_race(exc):
+                    raise
+                resources = []
+            section_url = _find_section_resource_url(resources, "pendingSection")
             check_read_deadline()
             if section_url:
                 route = _section_url_with_arguments(
@@ -1829,27 +2013,42 @@ class SeeyonCentralAdapter:
                 if scope is not None:
                     scope["pending_route"] = route
                 return route
-            time.sleep(remaining_seconds(0.25))
+            # Wake early on the projection finishing. The event itself grants
+            # no authority: recheck login and the worker's same-origin resources.
+            wait = min(remaining_seconds(0.25), deadline - time.monotonic())
+            if wait <= 0:
+                break
+            wait_for_event = getattr(getattr(worker, "page", None), "wait_for_event", None)
+            if callable(wait_for_event):
+                from playwright.sync_api import TimeoutError as PlaywrightTimeout
+                try:
+                    wait_for_event("requestfinished", timeout=wait * 1000,
+                                   predicate=lambda request: "doProjection" in request.url)
+                except PlaywrightTimeout:
+                    pass  # Event may already have fired before the waiter was installed.
+            else:
+                time.sleep(wait)
+        check_read_deadline()
         raise SeeyonReadContractMismatch(
             "The OA home page did not expose the pending section contract in time."
         )
 
     @timed("oa.workflow_detail")
     def _render_workflow_detail(self, worker, *, collection: str, affair_id: str) -> tuple[dict, dict]:
+        source_item = self._workflow_source(worker, collection=collection, affair_id=affair_id)
+        return source_item, self._render_workflow_source_detail(worker, source_item)
+
+    def _workflow_source(self, worker, *, collection: str, affair_id: str) -> dict:
         parsed = self._fetch_workflow_collection(worker, collection)
-        source_item = next(
-            (
-                item
-                for item in parsed.get("items") or []
-                if str(item.get("affair_id") or "") == affair_id
-            ),
-            None,
-        )
-        if source_item is None:
+        matches = [item for item in parsed.get("items") or []
+                   if str(item.get("affair_id") or "") == affair_id]
+        if not matches:
             raise SeeyonReadContractMismatch(
                 f"Workflow affair_id was not found in the current {collection} collection."
             )
-        return source_item, self._render_workflow_source_detail(worker, source_item)
+        if len(matches) != 1:
+            raise SeeyonReadContractMismatch("Ambiguous OA workflow identifier in this collection.")
+        return matches[0]
 
     @timed("oa.detail_page")
     def _render_workflow_source_detail(self, worker, source_item: dict) -> dict:
@@ -1864,6 +2063,8 @@ class SeeyonCentralAdapter:
         detail_url = str(source_item.get("href") or "")
         if not detail_url:
             raise SeeyonReadContractMismatch("The selected workflow does not expose a detail page.")
+        if getattr(worker, "request_only", False) is True:
+            worker.ensure_browser()
         try:
             snapshot = worker.rendered_snapshot(
                 detail_url, settle_ms=0, include_frames=True, timeout_seconds=remaining_seconds(30),
@@ -1972,6 +2173,56 @@ def _section_url_with_arguments(url: str, updates: dict) -> str:
             arguments[key] = str(value)
     query["arguments"] = [json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))]
     return parsed._replace(query=urlencode(query, doseq=True)).geturl()
+
+
+def _pending_action_source(
+    parsed: dict, affair_id: str, validate_source: Callable[[dict], None] | None,
+) -> dict:
+    """Only an unambiguous live row may lead to a form or final material check."""
+    rows = parsed.get("items") if isinstance(parsed, dict) else None
+    if not isinstance(rows, list) or parsed.get("error"):
+        raise SeeyonReadContractMismatch("Invalid OA pending source.")
+    count, total, page = parsed.get("count"), parsed.get("total"), parsed.get("page")
+    home = parsed.get("source") == "section_api"
+    if ((count is not None and (type(count) is not int or count != len(rows)))
+            or (total is not None and (type(total) is not int or total < len(rows)))
+            or (not home and total is not None and total != len(rows))
+            or (page is not None and (type(page) is not int or page not in (0, 1)))):
+        raise SeeyonReadContractMismatch("Inconsistent OA pending source metadata.")
+
+    # A visible row in the original section can prove presence when there is
+    # no usable full-list route. Never use the prefix of an interrupted scan,
+    # even if the row count matches after a failed first-page anchor recheck.
+    evidence = parsed.get("query_evidence")
+    if evidence is not None or parsed.get("source") == "pending_more_query":
+        if not isinstance(evidence, dict):
+            raise SeeyonReadContractMismatch("Missing OA pending pagination evidence.")
+        unexpanded = (home and total is not None and total > len(rows)
+                      and evidence.get("complete") is False
+                      and evidence.get("completionReason") == "pending_full_list_unavailable")
+        exhausted = (evidence.get("complete") is True and total == len(rows)
+                     and evidence.get("completionReason") == "pending_source_exhausted"
+                     and type(evidence.get("sourceQueryTotal")) is int
+                     and evidence.get("sourceQueryTotal") == total)
+        if not (unexpanded or exhausted):
+            raise SeeyonReadContractMismatch("Unverified OA pending pagination.")
+
+    by_id = {}
+    for row in rows:
+        key = row.get("affair_id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key.strip() or key != key.strip() or key in by_id:
+            raise SeeyonReadContractMismatch("Invalid or duplicate OA pending identifier.")
+        by_id[key] = row
+    source = by_id.get(affair_id)
+    if source is None:
+        raise SeeyonReadContractMismatch("The workflow is no longer in the pending collection.")
+    if not _supports_pending_category(source) or str(source.get("category") or "").strip() == "会议":
+        raise SeeyonReadContractMismatch("The pending item is not a collaboration workflow.")
+    if not isinstance(source.get("title"), str) or not source["title"].strip():
+        raise SeeyonReadContractMismatch("Missing OA pending title.")
+    if validate_source is not None:
+        validate_source(source)
+    return source
 
 
 def _validated_collection(value) -> str:

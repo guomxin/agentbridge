@@ -79,6 +79,10 @@ class MeetingRoomContractMismatch(RuntimeError):
     pass
 
 
+def _read_transport(worker) -> str:
+    return "central_http_session" if getattr(worker, "request_only", False) is True else "central_browser_session"
+
+
 def invoke_meeting_room_capability(
     capability_name: str,
     adapter,
@@ -170,7 +174,7 @@ def list_meeting_room_availability(adapter, worker, arguments: dict) -> dict:
             "source": "meetingAjaxManager.roomListInfo",
             "output_truncated": matched_count > len(public_rooms),
         },
-        "transport": "central_browser_session",
+        "transport": _read_transport(worker),
     }
 
 
@@ -197,18 +201,13 @@ def list_my_meeting_room_applications(adapter, worker, arguments: dict) -> dict:
     )
     raw_items = raw_result["items"]
     source_total = raw_result["total"]
-    source_pages = raw_result["pages"]
     page = raw_result["pages_loaded"]
 
     items = [_public_application(item) for item in raw_items]
     items = [item for item in items if _application_matches(item, query)]
     matched_count = len(items)
     items = items[: query["limit"]]
-    source_exhausted = bool(
-        source_total is not None
-        and len(raw_items) >= source_total
-        and (source_pages is None or page >= source_pages)
-    )
+    source_exhausted = raw_result["complete"]
     output_truncated = matched_count > len(items) or (
         source_total is not None and source_total > len(raw_items)
     )
@@ -238,8 +237,16 @@ def list_my_meeting_room_applications(adapter, worker, arguments: dict) -> dict:
             "output_truncated": output_truncated,
             "source_pages_loaded": page,
         },
-        "transport": "central_browser_session",
+        "transport": _read_transport(worker),
     }
+
+
+def _application_count(value: Any) -> int | None:
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdecimal():
+        return _safe_int(value)
+    return None
 
 
 def query_my_meeting_room_applications(
@@ -251,14 +258,14 @@ def query_my_meeting_room_applications(
     maximum_items: int = 2000,
 ) -> dict:
     """Load the authenticated user's raw meeting-room applications."""
-    page = 1
     page_size = min(200, max(1, int(page_size)))
     maximum_items = min(4000, max(1, int(maximum_items)))
     source_total: int | None = None
     source_pages: int | None = None
+    source_size: int | None = None
     raw_items: list[dict] = []
-    observed_totals: set[int] = set()
-    while page <= 20 and len(raw_items) < maximum_items:
+    stable_paging = True
+    for page in range(1, 21):
         payload = meeting_ajax(
             worker,
             adapter,
@@ -267,26 +274,43 @@ def query_my_meeting_room_applications(
         )
         if not isinstance(payload, dict):
             raise MeetingRoomContractMismatch("OA getMyApps did not return an object.")
+        if (payload.get("success", True) is not True or payload.get("error") or payload.get("exception")
+                or str(payload.get("code", 0)) not in {"0", "200"}):
+            raise MeetingRoomContractMismatch("OA getMyApps rejected the application listing.")
         data = payload.get("data")
         if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
             raise MeetingRoomContractMismatch("OA getMyApps returned an invalid data list.")
-        page_items = data
-        raw_items.extend(page_items)
-        source_total = _safe_int(payload.get("total"))
-        if source_total is not None:
-            observed_totals.add(source_total)
-        source_pages = _safe_int(payload.get("pages"))
-        if not page_items or (source_pages is not None and page >= source_pages):
+        raw_items.extend(data)
+        total = _application_count(payload.get("total"))
+        pages = _application_count(payload.get("pages"))
+        size = _application_count(payload.get("size"))
+        if page > 1 and (total, pages, size) != (source_total, source_pages, source_size):
+            stable_paging = False
+        if payload.get("pages") is not None and pages is None:
+            stable_paging = False
+        if "page" in payload and _application_count(payload["page"]) != page:
+            stable_paging = False
+        # OA may cap the requested page size. Check the actual page bounds
+        # against its declared size and require the same size throughout.
+        if "size" in payload and (
+            not size or size > page_size or total is None
+            or len(data) != min(size, total - (page - 1) * size)
+        ):
+            stable_paging = False
+        source_total, source_pages, source_size = total, pages, size
+        if not data or len(raw_items) >= maximum_items:
             break
-        if source_total is not None and len(raw_items) >= source_total:
+        if ((source_pages is not None and page >= source_pages)
+                or (source_total is not None and len(raw_items) >= source_total)):
             break
-        page += 1
-    ids = [str(item.get("roomAppId") or item.get("appId") or "") for item in raw_items]
+    raw_ids = [item.get("roomAppId") or item.get("appId") for item in raw_items]
+    ids = [str(value) if type(value) in (int, str) and value else "" for value in raw_ids]
     complete = (
-        source_total is not None
-        and len(observed_totals) == 1
+        stable_paging
+        and source_total is not None
+        and (source_pages is None or source_pages == page or (source_pages == 0 and not raw_items))
         and source_total == len(raw_items) == len(set(ids))
-        and all(ids)
+        and all(value and value == value.strip() for value in ids)
         and len(raw_items) <= maximum_items
     )
     return {
@@ -515,6 +539,10 @@ def response_json(
     allow_empty_success: bool = False,
 ) -> Any:
     status = int(response.get("status") or 0)
+    if context in {"roomListInfo", "getMyApps"} and (status in {408, 425, 429} or status >= 500):
+        # An error page can contain a password form without proving expiry.
+        from agentbridge.adapters.seeyon_central import SeeyonSessionCheckUnavailable
+        raise SeeyonSessionCheckUnavailable(f"OA {context} temporarily unavailable (HTTP {status}).")
     final_url = str(response.get("url") or "")
     response_text = str(response.get("text") or "")
     login_page = any(

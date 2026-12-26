@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+from collections import Counter
 import re
 import time
 import unicodedata
 from urllib.parse import urlencode, urljoin
 
 from agentbridge.adapters.base import AdapterLoginRequired
+from agentbridge.adapters.seeyon_document_http import (
+    DocumentFolder,
+    SeeyonDocumentAccessDenied,
+    SeeyonDocumentContractMismatch,
+    certificate_folders,
+    observe_document_list,
+    search_documents,
+)
 from agentbridge.browser.navigation import is_navigation_race
 
 
@@ -66,7 +75,6 @@ _CERTIFICATE_CATEGORIES = {
 }
 
 _READINESS_POLL_MS = 75
-_RESULT_SETTLE_MS = 900
 _MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 _SOFTWARE_VERSION_SUFFIX = re.compile(
     r"(?i)v\s*(?P<version>\d+(?:\.\d+)+)\s*$"
@@ -77,14 +85,6 @@ _CERTIFICATE_FILE_TYPES = {
     ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
     ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
 }
-
-
-class SeeyonDocumentContractMismatch(RuntimeError):
-    pass
-
-
-class SeeyonDocumentAccessDenied(RuntimeError):
-    pass
 
 
 def search_certificate_documents(
@@ -109,25 +109,38 @@ def search_certificate_documents(
 
     matches: list[dict] = []
     inaccessible_count = 0
-    for current_type in requested_types:
-        frame = _open_certificate_category(
-            worker,
-            base_url=base_url,
-            category_label=_CERTIFICATE_CATEGORIES[current_type],
+    if document_type == "all" and all(request["version"] for request in requests):
+        requested_types = ("software_copyright_certificate",)
+    folders = None
+    if requested_types and getattr(worker, "request_only", False) is True:
+        folders = certificate_folders(
+            worker, base_url,
+            path=(_UNIT_DOCUMENTS_LABEL, _INTELLECTUAL_PROPERTY_LABEL, _GROUP_CERTIFICATES_LABEL),
+            labels=[_CERTIFICATE_CATEGORIES[kind] for kind in requested_types],
         )
-        for query_index, request in enumerate(requests):
-            if request["version"] and current_type != "software_copyright_certificate":
-                continue
+    for current_type in requested_types:
+        searches = {
+            index: _certificate_request_search_queries(request, current_type)
+            for index, request in enumerate(requests)
+            if not request["version"] or current_type == "software_copyright_certificate"
+        }
+        label = _CERTIFICATE_CATEGORIES[current_type]
+        folder = folders[label] if folders is not None else _open_certificate_category(
+            worker, base_url=base_url, category_label=label,
+        )
+        # Share only repeated, exact searches in this folder. Each request
+        # still applies its own version, permission and alias checks below.
+        uses = Counter(term for terms in searches.values() for term in terms)
+        shared_rows: dict[str, list[dict]] = {}
+        for query_index, terms in searches.items():
+            request = requests[query_index]
             query = request["query"]
-            for search_query in _certificate_request_search_queries(
-                request,
-                current_type,
-            ):
-                rows = _search_current_folder(
-                    worker,
-                    frame=frame,
-                    query=search_query,
-                )
+            for search_query in terms:
+                rows = shared_rows.get(search_query)
+                if rows is None:
+                    rows = _search_current_folder(worker, folder=folder, query=search_query)
+                    if uses[search_query] > 1:
+                        shared_rows[search_query] = rows
                 accessible_matches = 0
                 for row in rows:
                     if not _row_matches_query(row, search_query):
@@ -148,7 +161,7 @@ def search_certificate_documents(
                     public_item["requested_name"] = request["name"]
                     public_item["requested_version"] = request["version"]
                     public_item["_query_index"] = query_index
-                    if not row["download_acl"] or not row["read_acl"]:
+                    if not row["download_acl"] or not row["read_acl"] or not row["is_upload_file"]:
                         inaccessible_count += 1
                         continue
                     public_item["_download_reference"] = {
@@ -304,7 +317,7 @@ def fetch_certificate_documents(
         reference["category_label"] for reference in validated
     )
     for category_label in categories:
-        frame = _open_certificate_category(
+        folder = _open_certificate_category(
             worker,
             base_url=base_url,
             category_label=category_label,
@@ -315,7 +328,7 @@ def fetch_certificate_documents(
             try:
                 results[index] = _fetch_certificate_document_from_frame(
                     worker,
-                    frame=frame,
+                    folder=folder,
                     base_url=base_url,
                     reference=reference,
                 )
@@ -336,13 +349,13 @@ def fetch_certificate_documents(
 def _fetch_certificate_document_from_frame(
     worker,
     *,
-    frame,
+    folder: DocumentFolder,
     base_url: str,
     reference: dict,
 ) -> dict:
     rows = _search_current_folder(
         worker,
-        frame=frame,
+        folder=folder,
         query=reference["filename"],
     )
     row = next(
@@ -373,6 +386,7 @@ def _fetch_certificate_document_from_frame(
             "the current OA user cannot download this certificate"
         )
 
+    frame = folder.frame
     secret_check = frame.evaluate(
         """
         (resourceId) => {
@@ -516,65 +530,38 @@ def _open_certificate_category(
         _UNIT_DOCUMENTS_LABEL,
         _INTELLECTUAL_PROPERTY_LABEL,
         _GROUP_CERTIFICATES_LABEL,
-        category_label,
     ):
         _wait_for_ui(page, lambda: _click_exact_visible_text(pages(), label),
                      f"OA document center entry is unavailable: {label}", deadline=deadline)
-    _wait_for_ui(page, lambda: _find_document_frame(pages()),
-                         "OA certificate folder search controls were not found", deadline=deadline)
-    # The observed UI contract has no per-query response/generation identifier.
-    # Retain the existing result settle path until that completion signal is known;
-    # identical or empty results must not be treated as a failed refresh.
-    page.wait_for_timeout(_RESULT_SETTLE_MS)
-    # Navigation can replace the frame during result settling. Never hand the
-    # caller a pre-settle handle (search and download share this path).
-    return _wait_for_ui(page, lambda: _find_document_frame(pages()),
-                        "OA certificate folder changed during navigation", deadline=deadline)
+
+    def open_category():
+        found = _find_exact_visible_text(pages(), category_label)
+        if found is None:
+            return None
+        candidate, _ = found
+        folder, _ = observe_document_list(
+            candidate.page, base_url, lambda: _click_entry(found), deadline=deadline,
+        )
+        return folder
+
+    folder = _wait_for_ui(page, open_category,
+                          "OA certificate category was not found", deadline=deadline)
+    _wait_for_ui(page, lambda: _folder_ready(folder.frame),
+                 "OA certificate folder search controls were not found", deadline=deadline)
+    return folder
 
 
-def _search_current_folder(worker, *, frame, query: str) -> list[dict]:
+def _folder_ready(frame):
     field = frame.locator("#frName")
     button = frame.locator("a.syIcon.sy-search.seary-bar-btn")
-    if not field.count() or not button.count():
-        raise SeeyonDocumentContractMismatch(
-            "OA certificate folder search controls changed"
-        )
-    field.first.fill(query, timeout=5000)
-    button.first.click(timeout=5000)
-    worker.page.wait_for_timeout(_RESULT_SETTLE_MS)
-    rows = frame.evaluate(
-        """
-        () => {
-          const truthy = (value) => value === true || value === 'true' || value === 1;
-          return Object.values(window.nowPageDr || {})
-            .filter((row) => row && row.docResource && !row.docResource.isFolder)
-            .map((row) => ({
-              resource_id: String(row.docResource.id || row.id || ''),
-              source_id: String(row.docResource.sourceId || ''),
-              filename: String(row.docResource.frName || row.frName || '').trim(),
-              display_size: String(row.frSize || row.docResource.frSize || '').trim(),
-              create_date: String(row.createDate || row.docResource.createTime || ''),
-              version: String(row.vForDocDownload || row.docResource.vForDocDownload || ''),
-              mime_type_id: String(row.docResource.mimeTypeId || row.mimeTypeId || ''),
-              secret_level: String(row.docResource.secretLevel || ''),
-              read_acl: truthy(row.readAcl),
-              download_acl: truthy(row.downloadAcl),
-              is_upload_file: truthy(row.isUploadFile),
-            }));
-        }
-        """
-    )
-    if not isinstance(rows, list):
-        raise SeeyonDocumentContractMismatch(
-            "OA certificate folder returned an invalid result set"
-        )
+    return field.count() and field.first.is_visible() and button.count() and button.first.is_visible()
+
+
+def _search_current_folder(worker, *, folder: DocumentFolder, query: str) -> list[dict]:
     return [
-        row
-        for row in rows
-        if isinstance(row, dict)
-        and _certificate_file_type(str(row.get("filename") or "")) is not None
-        and str(row.get("resource_id") or "")
-        and str(row.get("source_id") or "")
+        row for row in search_documents(worker, folder, query)
+        if _certificate_file_type(row["filename"]) is not None
+        and row["resource_id"] and row["source_id"]
     ]
 
 
@@ -594,15 +581,6 @@ def _wait_for_ui(page, observe, message, *, timeout_seconds=20, deadline=None):
             return result
         page.wait_for_timeout(_READINESS_POLL_MS)
     raise SeeyonDocumentContractMismatch(message)
-
-
-def _find_document_frame(pages):
-    for page in pages:
-        for frame in page.frames:
-            field = frame.locator("#frName")
-            if field.count() and field.first.is_visible():
-                return frame
-    return None
 
 
 def _search_all_apps(pages, value: str) -> bool:
@@ -638,12 +616,16 @@ def _click_exact_visible_text(pages, label: str) -> bool:
     found = _find_exact_visible_text(pages, label)
     if found is None:
         return False
+    _click_entry(found)
+    return True
+
+
+def _click_entry(found):
     candidate, selector_index = found
     if selector_index == 0:
         candidate.click(timeout=5000)
     else:
         candidate.evaluate("(element) => element.click()")
-    return True
 
 
 def _find_exact_visible_text(pages, label: str):

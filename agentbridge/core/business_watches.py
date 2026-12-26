@@ -333,7 +333,12 @@ class BusinessWatchStore:
 
     def create(self, *, user_subject, principal_ref, system_instance, source, title, rules=None,
                interval_seconds=3600, expires_at=None, endpoints=(), allow_mark_read=False,
-               idempotency_key=None, include_private=False):
+               idempotency_key=None, include_private=False, receipt_only=False):
+        """In receipt-only mode return an exact replay or None, without writes.
+
+        Creation repeats the same check inside the writer transaction so a
+        concurrent winner between lookup and OA observation is respected.
+        """
         owner = _text(user_subject, 256, "账号")
         principal = _text(principal_ref, 256, "业务主体")
         instance = _text(system_instance, 512, "业务系统实例")
@@ -346,7 +351,9 @@ class BusinessWatchStore:
         target = _hash([principal, instance, *(source[field] for field in ("summary_id", "process_id", "case_id"))])
         requested_expiry = _time(expires_at, "关注期限").isoformat() if expires_at is not None else None
         request_hash = _hash([principal, instance, source, title, rules, interval, requested_expiry, endpoints, consent])
-        with store_transaction(self) as connection:
+        with (self._connect() if receipt_only else store_transaction(self)) as connection:
+            if receipt_only:
+                connection.execute("BEGIN")
             if key:
                 receipt = connection.execute("SELECT * FROM business_watch_create_requests WHERE user_subject=? AND idempotency_key=?",
                     (owner, key)).fetchone()
@@ -354,6 +361,8 @@ class BusinessWatchStore:
                     if receipt["request_hash"] != request_hash:
                         _fail("BUSINESS_WATCH_IDEMPOTENCY_CONFLICT", "请求标识已用于不同关注内容。", status=409)
                     return self._view(self._owned(connection, receipt["watch_id"], owner), include_private=include_private, now=now), True
+            if receipt_only:
+                return None
             expiry = self._expiry(expires_at, now)
             self._endpoints(connection, owner, endpoints)
             connection.execute("UPDATE business_watches SET state='expired',version=version+1,updated_at=?,next_check_at=NULL "

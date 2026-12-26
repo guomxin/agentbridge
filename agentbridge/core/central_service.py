@@ -7,7 +7,7 @@ from datetime import (
     timedelta,
     timezone,
 )
-from functools import wraps
+from functools import partial, wraps
 import hashlib
 import json
 import math
@@ -37,9 +37,14 @@ from agentbridge.adapters.seeyon_pending_batch import (
 )
 
 from agentbridge.adapters.seeyon_central import (
+    OA_CARD_SEED_VALIDATORS,
+    OA_REQUEST_FIRST_COMMITS,
+    OA_REQUEST_FIRST_PREPARATIONS,
+    OA_REQUEST_ONLY_READS,
     SeeyonCentralAdapter,
     build_central_capability_registry,
 )
+from agentbridge.adapters.seeyon_read_transport import OaIdentityMismatch, OaPageRequired
 from agentbridge.adapters.seeyon_documents import DOCUMENT_CERTIFICATE_SEARCH_CAPABILITY
 from agentbridge.adapters.seeyon_addressbook import ADDRESSBOOK_EXPORT_CAPABILITY
 from agentbridge.adapters.base import (
@@ -84,6 +89,7 @@ from agentbridge.core.capability_runtime import (
     CapabilityRejected,
     CapabilityContext,
     CapabilityEngine,
+    OutcomeUnknown,
     RequiresUserAction,
 )
 from agentbridge.core.central_storage import CentralAccessStores, CentralRuntimeStores
@@ -1405,23 +1411,27 @@ class CentralCapabilityService:
                 return None
 
             try:
-                with selected_worker_factory(session, adapter) as worker:
-                    worker.restore_session_state(state)
-                    probe_session = adapter.probe_session
-                    if record_keepalive:
-                        probe_session = getattr(
-                            adapter,
-                            "keepalive_session",
-                            probe_session,
-                        )
-                        if (session["system_id"] == "oa" and
-                                _oa_deferred(session, self.sessions.latest_event(session["session_id"]))):
-                            probe_session = getattr(adapter, "recheck_keepalive_session", probe_session)
-                    probe = probe_session(worker)
-                    self.session_states.save(
-                        session["session_id"],
-                        worker.capture_session_state(),
-                    )
+                probe_session = adapter.probe_session
+                if record_keepalive:
+                    probe_session = getattr(adapter, "keepalive_session", probe_session)
+                    if (session["system_id"] == "oa" and
+                            _oa_deferred(session, self.sessions.latest_event(session["session_id"]))):
+                        probe_session = getattr(adapter, "recheck_keepalive_session", probe_session)
+                request_only = self._oa_request_compatible(session, selected_worker_factory, state)
+                # Only a confirmed login failure in the original profile may
+                # expire an active session. A transient failure stays deferred.
+                for direct in ((True, False) if request_only else (False,)):
+                    factory = partial(selected_worker_factory, request_only=True) if direct else selected_worker_factory
+                    with factory(session, adapter) as worker:
+                        worker.restore_session_state(state)
+                        try:
+                            probe = probe_session(worker)
+                        except AdapterLoginRequired:
+                            if direct:
+                                continue
+                            raise
+                        self.session_states.save(session["session_id"], worker.capture_session_state())
+                        break
             except AdapterLoginRequired as exc:
                 self.sessions.mark_expired(
                     session["session_id"],
@@ -4846,34 +4856,50 @@ class CentralCapabilityService:
             try:
                 with ExitStack() as worker_stack:
                     worker = None
+                    compatible = self._oa_request_compatible(session, worker_factory, state)
+                    direct_read = (compatible and context.spec.effect == "read"
+                                   and capability_name in OA_REQUEST_ONLY_READS)
+                    direct_prepare = (compatible and prepare_definition is not None
+                                      and capability_name in OA_REQUEST_FIRST_PREPARATIONS)
+                    direct_commit = (compatible and commit_definition is not None
+                                     and capability_name in OA_REQUEST_FIRST_COMMITS)
 
-                    def acquire_worker():
+                    def acquire_worker(*, request_only=direct_read or direct_prepare or direct_commit):
                         nonlocal worker
                         if worker is None:
+                            factory = self._oa_read_factory(session, worker_factory, state) if request_only else worker_factory
                             worker = worker_stack.enter_context(self._observed_worker(
-                                worker_factory, session, adapter, context.trace_id, context.operation_id))
+                                factory, session, adapter, context.trace_id, context.operation_id))
                             with self.runtime_governance.timing(trace_id=context.trace_id,
                                     operation_id=context.operation_id, stage="worker.restore_session"):
                                 worker.restore_session_state(state)
+                            if direct_commit and capability_name == "oa.meeting_room.application.cancel":
+                                worker.readback_identity_probe = partial(
+                                    self._confirm_oa_readback_identity, session, adapter, worker)
+                            if compatible and context.spec.effect == "read" and capability_name in {
+                                "oa.workflow.history.query", "oa.workflow.history.next",
+                                "oa.workflow.detail.get", "oa.workflow.opinions.list",
+                            }:
+                                worker.direct_reads = True
                             scope = getattr(adapter, "capability_scope", None)
                             if callable(scope):
                                 worker_stack.enter_context(scope(worker))
                         return worker
 
                     if capability_name in {MISSED_PUNCH_APPROVAL_BATCH_PREPARE_CAPABILITY, PENDING_BATCH_PREPARE_CAPABILITY}:
-                        worker = acquire_worker()
                         arguments, empty_batch_result = (
                             self._resolve_approval_batch_context(
                                 context=context,
                                 session=session,
                                 adapter=adapter,
-                                worker=worker,
+                                acquire_worker=acquire_worker,
                                 arguments=arguments,
                                 task_id=task_id,
                             )
                         )
-                        state = worker.capture_session_state()
-                        self.session_states.save(session["session_id"], state)
+                        if worker is not None:
+                            state = worker.capture_session_state()
+                            self.session_states.save(session["session_id"], state)
                         if empty_batch_result is not None:
                             return empty_batch_result
                         effective_arguments = arguments
@@ -4894,6 +4920,8 @@ class CentralCapabilityService:
                             or prepare_definition.get("preflight_function")
                         )
                     ):
+                        if validate_seed := OA_CARD_SEED_VALIDATORS.get(capability_name):
+                            validate_seed(arguments)
                         worker = acquire_worker()
                         preflight_function_name = prepare_definition.get(
                             "preflight_function"
@@ -4996,13 +5024,12 @@ class CentralCapabilityService:
                                 definition=prepare_definition,
                                 form_schema=dynamic_field_schema,
                             )
-                    worker = acquire_worker()
                     if prepare_definition is not None:
                         result = self._controlled_writes().prepare(
                             context=context,
                             session=session,
                             adapter=adapter,
-                            worker=worker,
+                            worker=acquire_worker(),
                             arguments=effective_arguments,
                             field_submission=field_submission,
                             definition=prepare_definition,
@@ -5013,7 +5040,7 @@ class CentralCapabilityService:
                             context=context,
                             session=session,
                             adapter=adapter,
-                            worker=worker,
+                            worker=acquire_worker(),
                             arguments=arguments,
                             prepare_capability=prepare_capability,
                             definition=definition,
@@ -5025,7 +5052,7 @@ class CentralCapabilityService:
                         if principal is None:
                             raise CapabilityRejected("OA_HISTORY_SESSION_CHANGED", "OA 会话身份尚未核实，不能读取历史查询。")
                         query_context = dict(user_subject=user_subject, session_id=session["session_id"],
-                            principal_ref=principal, adapter=adapter, worker=worker)
+                            principal_ref=principal, adapter=adapter, worker=worker, acquire_worker=acquire_worker)
                         original = self.tasks.get_task(task_id, user_subject=user_subject) if task_id else None
                         if original and original["agent_host"] == "pi":
                             query_context["pi_task_id"] = task_id
@@ -5045,11 +5072,19 @@ class CentralCapabilityService:
                         except (OaHistoryQueryError, ValueError) as exc:
                             raise CapabilityRejected(getattr(exc, "code", "OA_HISTORY_QUERY_INVALID"), str(exc)) from exc
                     else:
-                        result = adapter.invoke_capability(
-                            capability_name,
-                            worker,
-                            arguments,
-                        )
+                        acquire_worker()
+                        try:
+                            result = adapter.invoke_capability(capability_name, worker, arguments)
+                        except (AdapterLoginRequired, OaPageRequired):
+                            if not direct_read or not worker.request_only:
+                                raise
+                            # Replay only a fixed read, once in the original
+                            # profile. Do not carry a rejected response forward.
+                            state = worker.request_checkpoint or state
+                            worker_stack.close()
+                            worker = None
+                            result = adapter.invoke_capability(
+                                capability_name, acquire_worker(request_only=False), arguments)
                         if capability_name == "oa.template.list":
                             result = self.user_grants.filter_templates(user_subject, result)
                         if capability_name == DOCUMENT_CERTIFICATE_SEARCH_CAPABILITY:
@@ -5071,12 +5106,20 @@ class CentralCapabilityService:
                                 report=result,
                                 task_id=task_id,
                             )
-                    with self.runtime_governance.timing(trace_id=context.trace_id,
-                            operation_id=context.operation_id, stage="worker.save_session"):
-                        self.session_states.save(session["session_id"], worker.capture_session_state())
+                    if worker is not None:
+                        with self.runtime_governance.timing(trace_id=context.trace_id,
+                                operation_id=context.operation_id, stage="worker.save_session"):
+                            self.session_states.save(session["session_id"], worker.capture_session_state())
                     if document_search:
                         self.sessions.touch_activity(session["session_id"])
                     return result
+            except OutcomeUnknown as exc:
+                # The governed executor wraps the adapter's post-boundary
+                # failure. Isolate the mismatched account on either transport
+                # without turning an unknown result into a retryable failure.
+                if system_id == "oa" and OaIdentityMismatch.caused(exc):
+                    self.sessions.quarantine(session["session_id"], "OA portal identity mismatch.")
+                raise
             except AdapterLoginRequired as exc:
                 expired_session = self.sessions.mark_expired(
                     session["session_id"],
@@ -5829,7 +5872,7 @@ class CentralCapabilityService:
         context: CapabilityContext,
         session: dict,
         adapter: object,
-        worker: object,
+        acquire_worker: Callable,
         arguments: dict,
         task_id: str | None,
     ) -> tuple[dict, dict | None]:
@@ -5900,7 +5943,7 @@ class CentralCapabilityService:
                 "The trusted field submission is missing its batch context.",
             )
         if generic:
-            pending = adapter.list_workflows(worker, collection="pending", arguments={"limit": 100})
+            pending = adapter.list_workflows(acquire_worker(), collection="pending", arguments={"limit": 100})
             try:
                 selected = select_pending_batch_items(pending, arguments, self.registry)
             except PendingBatchSelectionError as exc:
@@ -5932,7 +5975,7 @@ class CentralCapabilityService:
         if failure_policy != "stop_on_failure":
             raise ValueError("failure_policy must be stop_on_failure")
         pending = adapter.list_workflows(
-            worker,
+            acquire_worker(),
             collection="pending",
             arguments={"limit": 100},
         )
@@ -6043,12 +6086,58 @@ class CentralCapabilityService:
         )
 
     @staticmethod
-    def _default_worker_factory(session: dict, adapter: SeeyonCentralAdapter):
-        return CentralBrowserWorker(
+    def _oa_request_compatible(session, factory, state):
+        return (session.get("system_id") == "oa"
+                and factory is CentralCapabilityService._default_worker_factory
+                and CentralBrowserWorker.supports_request_state(state))
+
+    def _confirm_oa_readback_identity(self, session, adapter, worker):
+        """Re-establish the account after a lost response, without re-entering commit."""
+        from agentbridge.adapters.seeyon_portal_http import read_portal
+
+        current = self.sessions.get(session["session_id"])
+        if current["state"] != "active" or any(
+            current.get(key) != session.get(key)
+            for key in ("user_subject", "expected_principal_ref", "downstream_principal_ref", "last_verified_at")
+        ):
+            raise AdapterSessionCheckUnavailable("The OA session changed during readback.")
+        read_portal(worker, base_url=adapter.base_url)
+
+    def _oa_read_factory(self, session, factory, state):
+        if not self._oa_request_compatible(session, factory, state):
+            return factory
+
+        @contextmanager
+        def request_worker(current, adapter):
+            with factory(current, adapter, request_only=True) as worker:
+                try:
+                    yield worker
+                except OaIdentityMismatch:
+                    self.sessions.quarantine(current["session_id"], "OA portal identity mismatch.")
+                    raise
+                except AdapterLoginRequired:
+                    if not worker.request_only:
+                        raise
+                    # Never replay a mixed read, preparation or commit here.
+                    # Confirm expiry with just the original profile's probe.
+                    worker.ensure_browser(state=worker.request_checkpoint or state)
+                    adapter.probe_session(worker)
+                    raise AdapterSessionCheckUnavailable(
+                        "OA could not confirm the login state of this read."
+                    ) from None
+
+        return request_worker
+
+    @staticmethod
+    def _default_worker_factory(session: dict, adapter: SeeyonCentralAdapter, *, request_only=False):
+        worker = CentralBrowserWorker(
             profile_path=session["profile_path"],
             allowed_origins={adapter.origin},
             headless=True,
+            request_only=request_only,
         )
+        worker.expected_principal_ref = session.get("expected_principal_ref")
+        return worker
 
     @staticmethod
     def _default_browser_worker_factory(session: dict, adapter: object):

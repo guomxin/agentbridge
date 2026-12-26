@@ -7,6 +7,7 @@ from agentbridge.adapters.seeyon_business_trip import (
     BUSINESS_TRIP_FORM_APP_ID,
     BUSINESS_TRIP_TEMPLATE_ID,
     BUSINESS_TRIP_TEMPLATE_TITLE,
+    _fill_business_trip_form,
     _fill_decimal,
     BusinessTripContractMismatch,
     BusinessTripOutcomeUnknown,
@@ -45,6 +46,18 @@ class BusinessTripDecimalFieldTests(unittest.TestCase):
         editable.first.fill.assert_called_once_with("4")
 
 class SeeyonBusinessTripTests(unittest.TestCase):
+    def test_no_duplicate_settling_between_unchanged_fields(self):
+        for extra, expected in (({}, 4), ({"note": "备注"}, 5)):
+            with self.subTest(extra=extra), patch(
+                "agentbridge.adapters.seeyon_business_trip._wait_for_interactive_form",
+            ) as wait:
+                page, frame = MagicMock(), MagicMock()
+                _fill_business_trip_form(page, frame, _inputs(**extra))
+                self.assertEqual(wait.call_count, expected)
+                page.wait_for_timeout.assert_called_once_with(600)
+                if extra:
+                    page.locator.return_value.fill.assert_called_once_with(extra["note"])
+
     def test_supervisor_readback_requires_an_explicit_choice(self):
         self.assertTrue(_supervisor_choice_to_bool("是"))
         self.assertFalse(_supervisor_choice_to_bool("否"))

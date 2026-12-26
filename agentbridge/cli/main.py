@@ -79,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_auth(args, home)
     if args.area == "operation":
         return handle_operation(args, home)
+    if args.area == "oa" and args.action == "observation-progress":
+        return handle_oa_observation_progress(home)
     if args.area == 'watch':
         return handle_watch(args,home)
     if args.area == "interaction":
@@ -122,6 +124,10 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("id")
     system_sub.add_parser("list")
     system_sub.add_parser("init-seeyon-oa")
+
+    oa = subparsers.add_parser("oa", help="OA diagnostics")
+    oa_sub = oa.add_subparsers(dest="action", required=True)
+    oa_sub.add_parser("observation-progress", help="查看本人 OA 优化观察汇总，使用隐藏输入或标准输入验证 MCP 身份")
 
     watch = subparsers.add_parser('watch',help='Manage owned business watches')
     watch_sub = watch.add_subparsers(dest='action',required=True)
@@ -847,6 +853,41 @@ def handle_auth(args: argparse.Namespace, home: Path) -> int:
         return 0
     finally:
         interactive_broker.shutdown()
+    return 0
+
+
+def handle_oa_observation_progress(home: Path) -> int:
+    import getpass
+    import warnings
+    from agentbridge.core.oa_observation_query import read_progress
+
+    path = _central_db_path(home)
+    try:
+        if not path.is_file():
+            raise FileNotFoundError
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = (getpass.getpass("MCP 身份凭据（隐藏输入） ") if sys.stdin.isatty()
+                     else sys.stdin.readline(258).rstrip("\r\n"))
+        store = McpIdentityTokenStore(path)
+        identity = store.verify(token)
+        if not identity or str(identity.get("label") or "").startswith("workspace-pi:"):
+            # Pi credentials require a registered host context unavailable on this CLI.
+            raise PermissionError
+        subject = identity["user_subject"]
+        grant = store.user_grants.get(subject)
+        store.user_grants.require_tool(subject, "oa_observation_progress")
+        result = read_progress(path, user_subject=subject)
+        current = store.resolve_client(identity["token_id"])
+        if current["user_subject"] != subject or store.user_grants.get(subject) != grant:
+            raise PermissionError
+    except (PermissionError, KeyError):
+        print_json(_central_cli_error("PERMISSION_DENIED", "请核对 MCP 身份和当前 OA 流程查询权限。"))
+        return 2
+    except (OSError, EOFError, ValueError, RuntimeError, getpass.GetPassWarning, sqlite3.Error):
+        print_json(_central_cli_error("OA_OBSERVATION_UNAVAILABLE", "暂时无法读取 OA 观察进度。"))
+        return 2
+    print_json(result)
     return 0
 
 

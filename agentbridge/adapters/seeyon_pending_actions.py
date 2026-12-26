@@ -1210,17 +1210,68 @@ def preflight_pending_action(
     }
 
 
+_COLLABORATION_BODY_TYPES = {
+    "standard_collaboration": "10", "efficiency_data": "10", "weekly_report": "20",
+    "quarterly_performance": "20", "intellectual_property_reward": "20",
+}
+
+
+def _check_pending_identity(source: dict, profile_key: str | None, frozen_target: dict | None) -> None:
+    """Reject contradictions on the existing list read. A match never proves readiness."""
+    facts = source.get("_pending_identity")
+    if not facts or profile_key not in _COLLABORATION_BODY_TYPES:
+        return
+    profile = _PROFILES[profile_key]
+    body = facts.get("body_type")
+    if body in ("10", "20") and body != _COLLABORATION_BODY_TYPES[profile_key]:
+        raise PendingActionContractMismatch("The OA pending body type contradicts the workflow profile.")
+    policy = facts.get("node_policy_name")
+    if policy in ("审批", "知会") and policy not in profile["node_policy_names"]:
+        raise PendingActionContractMismatch("The OA pending node contradicts the workflow profile.")
+    template = facts.get("template_id")
+    if template and ("" if template == "null" else template) != profile["template_id"]:
+        raise PendingActionContractMismatch("The OA pending template contradicts the workflow profile.")
+    if frozen_target is not None:
+        for name in ("summary_id", "process_id", "node_policy_name"):
+            if facts.get(name) and frozen_target.get(name) and facts[name] != frozen_target[name]:
+                raise PendingActionContractMismatch(f"The OA pending target {name} changed after authorization.")
+
+
+def resolve_pending_action_detail(
+    adapter, worker, *, affair_id: str, title_rule: dict, contract_error: type[Exception],
+    frozen_target: dict | None = None, revalidate: bool = False, profile_key: str | None = None,
+) -> tuple[dict, dict]:
+    """Reject mismatched list facts before rendering, without a second list read."""
+    def validate_source(source: dict) -> None:
+        if not _title_matches(title_rule, source["title"].strip()):
+            raise contract_error("The selected pending workflow is not a registered item for this action.")
+        _check_pending_identity(source, profile_key, frozen_target)
+        if frozen_target is not None:
+            for name in ("title", "sender", "date"):
+                if str(source.get(name) or "") != str(frozen_target.get(name) or ""):
+                    raise contract_error(f"The OA pending target {name} changed after authorization.")
+
+    resolve = adapter.revalidate_workflow_detail if revalidate else adapter.resolve_workflow_detail
+    if getattr(adapter, "supports_pending_source_validation", False) is True:
+        return resolve(worker, collection="pending", affair_id=affair_id, validate_source=validate_source)
+    # Lightweight adapters only expose the combined detail read. They retain
+    # the original full target checks after resolution.
+    return resolve(worker, collection="pending", affair_id=affair_id)
+
+
 def _resolve_validated_target(
     adapter,
     worker,
     affair_id: str,
     profile_key: str,
+    *,
+    frozen_target: dict | None = None,
+    revalidate: bool = False,
 ) -> tuple[dict, dict, dict, dict]:
     profile = _profile(profile_key)
-    source, detail = adapter.resolve_workflow_detail(
-        worker,
-        collection="pending",
-        affair_id=affair_id,
+    source, detail = resolve_pending_action_detail(
+        adapter, worker, affair_id=affair_id, title_rule=profile["title_rule"], profile_key=profile_key,
+        contract_error=PendingActionContractMismatch, frozen_target=frozen_target, revalidate=revalidate,
     )
     signals = _validate_target(
         profile_key,
@@ -1248,28 +1299,15 @@ def _commit_pending_action(
     target = dict(plan["target"])
     affair_id = _bounded_identifier(target.get("affair_id"), "affair_id")
     opinion = _bounded_text(plan.get("exact_input", {}).get("opinion"), "opinion", 1000)
-    source, detail = adapter.resolve_workflow_detail(
-        worker,
-        collection="pending",
-        affair_id=affair_id,
-    )
-    signals = _validate_target(
-        profile_key,
-        profile,
-        source,
-        detail,
-        worker.page,
-        affair_id,
+    _, source, detail, signals = _resolve_validated_target(
+        adapter, worker, affair_id, profile_key, frozen_target=target,
     )
     current_target = _frozen_target(source, detail, signals, profile_key)
     _assert_frozen_target(target, current_target)
 
     def revalidate_target():
-        current_source, current_detail = adapter.revalidate_workflow_detail(
-            worker, collection="pending", affair_id=affair_id,
-        )
-        current_signals = _validate_target(
-            profile_key, profile, current_source, current_detail, worker.page, affair_id,
+        _, current_source, current_detail, current_signals = _resolve_validated_target(
+            adapter, worker, affair_id, profile_key, frozen_target=target, revalidate=True,
         )
         _assert_frozen_target(target, _frozen_target(current_source, current_detail, current_signals, profile_key))
 
@@ -1292,7 +1330,8 @@ def _commit_pending_action(
         "workflow_profile": profile_key,
         "target": {"affair_id": affair_id, "title": str(source.get("title") or "")},
         **outcome,
-        "transport": "central_browser_session",
+        "transport": ("central_http_session" if getattr(worker, "request_only", False) is True
+                      else "central_browser_session"),
     }
     if profile["action_kind"] == "acknowledgement":
         result["workflow_acknowledged"] = True
@@ -1303,15 +1342,7 @@ def _commit_pending_action(
     return result
 
 
-
-def _validate_target(
-    profile_key: str,
-    profile: dict,
-    source: dict,
-    detail: dict,
-    page,
-    affair_id: str,
-) -> dict:
+def _check_pending_materials(profile_key: str, profile: dict, source: dict, detail: dict) -> None:
     require_reviewable_materials(detail, PendingActionContractMismatch)
     title = str(source.get("title") or detail.get("title") or "").strip()
     if not _title_matches(profile["title_rule"], title):
@@ -1343,7 +1374,22 @@ def _validate_target(
         raise PendingActionContractMismatch(
             "The registered pending action is unavailable on the target workflow."
         )
+
+
+def _validate_target(
+    profile_key: str,
+    profile: dict,
+    source: dict,
+    detail: dict,
+    page,
+    affair_id: str,
+) -> dict:
+    _check_pending_materials(profile_key, profile, source, detail)
     signals = page.evaluate(_PAGE_CONTRACT_SCRIPT, affair_id)
+    return _validate_target_signals(profile_key, profile, detail, signals, page)
+
+
+def _validate_target_signals(profile_key: str, profile: dict, detail: dict, signals: dict, page) -> dict:
     if not isinstance(signals, dict):
         raise PendingActionContractMismatch(
             "The OA pending page no longer matches the registered contract."

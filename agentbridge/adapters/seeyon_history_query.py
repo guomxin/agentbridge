@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 import time
 
+from agentbridge.adapters.base import AdapterLoginRequired, AdapterSessionCheckUnavailable
 from agentbridge.browser.read_budget import current_read_deadline
 
 
@@ -51,20 +52,40 @@ async ({managerMethod, filters, pageNumber, pageSize, dateField, dateBasis, time
 """
 
 
+def history_filters(collection, start, end):
+    _, filter_field, _, _ = _CONTRACTS[collection]
+    filters = {"dumpData": "false"}
+    if collection == "done":
+        filters.update({"deduplication": "false", "aiProcessing": "false"})
+    if start or end:
+        filters[filter_field] = f"{start or ''}#{end or ''}"
+    return filters
+
+
 def read_filtered_history(
     page, *, collection: str, start_date: date | None, end_date: date | None,
     target_affair_id: str | None = None, deadline: float | None = None,
+    page_reader=None, first_page_only: bool = False,
 ) -> dict:
-    manager_method, filter_field, date_field, date_basis = _CONTRACTS[collection]
+    from agentbridge.adapters.seeyon_central import SeeyonReadContractMismatch
+    manager_method, _, date_field, date_basis = _CONTRACTS[collection]
     if target_affair_id is not None and collection != "done":
         raise ValueError("Target presence scanning is restricted to the done collection")
     filtered = bool(start_date or end_date)
-    filters = {"dumpData": "false"}
-    if filtered:
-        filters[filter_field] = (f"{start_date.isoformat() if start_date else ''}#"
-                                 f"{end_date.isoformat() if end_date else ''}")
-    if collection == "done":
-        filters.update({"deduplication": "false", "aiProcessing": "false"})
+    if first_page_only and (filtered or target_affair_id is not None):
+        raise ValueError("A bounded history scan cannot use the first page alone")
+    filters = history_filters(collection, start_date, end_date)
+
+    def fetch(number, remaining):
+        if page_reader is not None:
+            return page_reader(manager_method, filters, number, date_field, date_basis, deadline)
+        return page.evaluate(_HISTORY_QUERY_PAGE_SCRIPT, {
+            "managerMethod": manager_method, "filters": filters,
+            "pageNumber": number, "pageSize": HISTORY_QUERY_PAGE_SIZE,
+            "dateField": date_field, "dateBasis": date_basis,
+            "timeoutMs": max(1, min(8000, int(remaining * 1000))),
+        })
+
     items: list[dict] = []
     seen: set[str] = set()
     total = pages = None
@@ -80,18 +101,9 @@ def read_filtered_history(
             reason = "server_query_time_budget_reached"
             break
         try:
-            payload = page.evaluate(
-                _HISTORY_QUERY_PAGE_SCRIPT,
-                {
-                    "managerMethod": manager_method,
-                    "filters": filters,
-                    "pageNumber": page_number,
-                    "pageSize": HISTORY_QUERY_PAGE_SIZE,
-                    "dateField": date_field,
-                    "dateBasis": date_basis,
-                    "timeoutMs": max(1, min(8000, int(remaining * 1000))),
-                },
-            )
+            payload = fetch(page_number, remaining)
+        except (AdapterLoginRequired, AdapterSessionCheckUnavailable, PermissionError, SeeyonReadContractMismatch):
+            raise
         except Exception:
             if not pages_fetched:
                 raise
@@ -153,6 +165,10 @@ def read_filtered_history(
         if invalid_reason:
             reason = invalid_reason
             break
+        if first_page_only:
+            # The compatibility list returns the first page, even for a larger
+            # source. Only the caller may establish coverage from total/count.
+            return {"items": items, "total": total, "page": 1}
         signature = (total, pages, tuple(str(row["affair_id"]) for row in rows))
         if page_number == 1:
             first_page_signature = signature
@@ -165,19 +181,18 @@ def read_filtered_history(
                     reason = "server_query_time_budget_reached"
                     break
                 try:
-                    anchor = page.evaluate(_HISTORY_QUERY_PAGE_SCRIPT, {
-                        "managerMethod": manager_method, "filters": filters,
-                        "pageNumber": 1, "pageSize": HISTORY_QUERY_PAGE_SIZE,
-                        "dateField": date_field, "dateBasis": date_basis,
-                        "timeoutMs": max(1, min(8000, int(remaining * 1000))),
-                    })
+                    anchor = fetch(1, remaining)
+                except (AdapterLoginRequired, AdapterSessionCheckUnavailable, PermissionError, SeeyonReadContractMismatch):
+                    raise
                 except Exception:
                     reason = "server_query_page_failed"
                     break
                 if time.monotonic() >= deadline:
                     reason = "server_query_time_budget_reached"
                     break
-                if (not isinstance(anchor, dict) or anchor.get("page") != 1
+                if (not isinstance(anchor, dict)
+                        or any(_nonnegative_integer(anchor.get(key)) is None for key in ("page", "size", "total", "pages"))
+                        or anchor.get("page") != 1
                         or anchor.get("size") != HISTORY_QUERY_PAGE_SIZE
                         or not isinstance(anchor.get("items"), list)
                         or any(not isinstance(row, dict) for row in anchor["items"])

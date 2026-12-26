@@ -256,6 +256,7 @@ AGENT_FACING_TOOL_SCOPE_REQUIREMENTS: Mapping[str, frozenset[str]] = {
     "oa_workflow_done_list": frozenset({"oa:read"}),
     "oa_workflow_history_query": frozenset({"oa:read"}),
     "oa_workflow_history_next": frozenset({"oa:read"}),
+    "oa_observation_progress": frozenset({"oa:read"}),
     "oa_workflow_state_get": frozenset({'oa:read'}),
     "oa_workflow_tracked_list": frozenset({"oa:read"}),
     "oa_workflow_detail_get": frozenset({"oa:read"}),
@@ -2361,6 +2362,21 @@ def create_central_mcp_server(
         ctx: Context, cursor: Annotated[str, Field(min_length=1, max_length=128)],
     ) -> dict[str, Any]:
         return _history_query_tool_result(await invoke(ctx, "oa.workflow.history.next", {"cursor": cursor}, None))
+
+    @mcp.tool(
+        name="oa_observation_progress", title="查看我的 OA 优化观察进度",
+        description=(
+            "仅查询本人 OA 业务优化的脱敏观察汇总，列出各类业务的样本量、目标与尚缺条件。"
+            "无需参数，不连接 OA，不办理事项。样本充足不代表已切换实现或已完成具体审批。"
+        ),
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+        structured_output=True,
+    )
+    async def oa_observation_progress() -> dict[str, Any]:
+        from agentbridge.core.oa_observation_query import read_progress
+
+        identity = _request_identity(identity_store)
+        return await asyncio.to_thread(read_progress, identity_store.db_path, user_subject=identity["user_subject"])
 
     @mcp.tool(name='oa_workflow_state_get', title='核验OA流程当前状态',
         description='Read one exact workflow from target_ref returned by the current owned history query. '

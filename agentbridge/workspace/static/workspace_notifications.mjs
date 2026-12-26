@@ -3,7 +3,8 @@ import {reconcileChildren} from './workspace_dom.mjs';
 // The account scope survives host switches. No message text or state is stored in the browser.
 const stamp = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',
   month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false});
-const labels = {log:'泰华工作日志', digest:'OA 每日简报', watch:'OA 关注变化', system:'账号提醒'};
+const labels = {log:'泰华工作日志', digest:'OA 每日简报', watch:'OA 关注变化', system:'账号提醒',
+  observation:'OA 样本提醒'};
 const feeds = {digest:'每日简报', log:'工作提醒', watch:'业务通知'};
 const dated = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',year:'numeric',
   month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false});
@@ -11,6 +12,7 @@ function valid(item) {
   return item && Object.hasOwn(labels, item.kind) && typeof item.read === 'boolean' &&
     /^[a-f0-9]{64}$/.test(item.id) && Number.isFinite(Date.parse(item.at)) &&
     (item.kind !== 'watch' || item.watchId) &&
+    (item.kind !== 'observation' || (item.detail === true && typeof item.title === 'string' && item.title)) &&
     (item.kind !== 'system' || ['oa','taihua'].includes(item.system));
 }
 
@@ -114,7 +116,8 @@ export function createNotifications({document, $, request, navigate, toast, quer
         catch { if (current.current()) toast('当前操作不可用，请刷新后重试。', true); }
       };
       const titles = {digest:'查看今日清单',watch:'查看最新关注状态',log:'查看今天的日志提醒设置',system:'检查登录状态'};
-      controls.append(action(titles[record.kind], () => perform(() => navigate(item))));
+      if (Object.hasOwn(titles, record.kind))
+        controls.append(action(titles[record.kind], () => perform(() => navigate(item))));
       if (!cursors && record.kind in feeds)
         controls.append(action('进入' + feeds[record.kind], () => historyPage(record.kind)));
       controls.append(action('复制全文', async () => {
@@ -154,6 +157,7 @@ export function createNotifications({document, $, request, navigate, toast, quer
     head.append(node('strong', labels[item.kind]), time);
     const description = item.kind === 'log' ? '核验时未查到当天的日志记录。如无需填报，可忽略。'
       : item.kind === 'digest' ? '查看生成时的待办与关注变化。'
+      : item.kind === 'observation' ? item.title + '的样本已达到复核要求。'
       : item.kind === 'system' ? (item.system === 'oa' ? 'OA' : '泰华') +
         (item.reason === 'access' ? ' 读取权限已变更。' : item.reason === 'deferred' ? ' 连接待核验。'
           : item.reason === 'quarantined' ? ' 登录身份需核对。' : ' 登录已失效。')

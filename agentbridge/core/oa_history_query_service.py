@@ -89,7 +89,7 @@ class OaHistoryQueryService:
         self.monotonic, self.limits = monotonic, limits or QueryLimits()
         self.target_ref_factory = target_ref_factory
 
-    def query(self, *, user_subject, session_id, principal_ref, adapter, worker,
+    def query(self, *, user_subject, session_id, principal_ref, adapter, worker, acquire_worker=None,
               collection, temporal, accepted_at, keyword=None, limit=50, selection=None, pi_task_id=None):
         if collection not in {"done", "sent"} or type(limit) is not int or not 1 <= limit <= 50:
             raise OaHistoryQueryError("OA_HISTORY_QUERY_INVALID", "查询集合或结果分页大小不合法。")
@@ -109,10 +109,15 @@ class OaHistoryQueryService:
             query["selection"] = _selection(selection)
             data["selection"] = {"selected_indices": [], "evaluated_indices": [], "complete": False}
         binding = dict(user_subject=user_subject, session_id=session_id, principal_ref=principal_ref)
+        # Every new query reads the source. Acquire after validation, before
+        # creating a cursor that would be unreachable if startup failed.
+        if acquire_worker is not None:
+            worker = acquire_worker()
         created = self.store.create(**binding, query=query, state_data=data)
         return self.next(cursor=created["cursor"], adapter=adapter, worker=worker, pi_task_id=pi_task_id, **binding)
 
-    def next(self, *, cursor, user_subject, session_id, principal_ref, adapter, worker, pi_task_id=None):
+    def next(self, *, cursor, user_subject, session_id, principal_ref, adapter, worker, acquire_worker=None,
+             pi_task_id=None):
         binding = dict(user_subject=user_subject, session_id=session_id, principal_ref=principal_ref)
         resolved = self.store.resolve(cursor, **binding)
         if resolved["record"]["query"].get("pi_task_id") != pi_task_id:
@@ -120,13 +125,17 @@ class OaHistoryQueryService:
         if resolved["cached_response"] is not None:
             return resolved["cached_response"]
         record = resolved["record"]
-        data = deepcopy(record["state_data"])
         if resolved["stage"] == "results":
+            data = record["state_data"]
             response, offset = self._results(record, data, resolved["delivery_offset"])
             return self.store.advance(cursor, **binding, expected_version=record["version"],
                 state=record["state"], state_data=data, response=response,
                 next_stage="results" if offset is not None else None, next_offset=offset or 0)
 
+        # Only a live scan or detail continuation needs the OA browser.
+        if acquire_worker is not None:
+            worker = acquire_worker()
+        data = deepcopy(record["state_data"])
         started = self.monotonic()
         budget = {"source": 0, "details": 0,
             "deadline": started + min(self.limits.call_seconds,
@@ -453,13 +462,16 @@ class OaHistoryQueryService:
     def _results(self, record, data, offset):
         rows = ([data["rows"][index] for index in data["selection"]["selected_indices"]]
             if "selection" in record["query"] else data["rows"])
-        public_rows = [{key: deepcopy(row.get(key)) for key in PUBLIC_FIELDS} for row in rows]
-        if self.target_ref_factory:
-            for source, public in zip(rows, public_rows):
+
+        def public_row(source):
+            public = {key: source.get(key) for key in PUBLIC_FIELDS}
+            if self.target_ref_factory:
                 reference = self.target_ref_factory(record, source)
                 if reference:
                     public['target_ref'] = reference
-        response = result_page(public_rows, offset=offset, limit=record["query"]["limit"],
+            return public
+
+        response = result_page(rows, offset=offset, limit=record["query"]["limit"], project_row=public_row,
             envelope={**self._envelope(record, data), "delivery": {"offset": offset, "complete": False}})
         next_offset = response.pop("next_offset")
         # Query completeness describes retained facts, not a single delivery page.

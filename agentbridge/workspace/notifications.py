@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 import re
 
-from agentbridge.core import service_events
+from agentbridge.core import oa_observation_notice, service_events
 from agentbridge.core.business_content_identity import principal_binding
 from agentbridge.core.business_watch_notifications import _summary
 from agentbridge.core.business_watch_service import WATCH_PERMISSION
@@ -48,6 +48,8 @@ def _items(db, service, account, start, end, feed=None):
             yield row[0], {"kind": "log", "at": row[1]}
     if not sessions.get("oa") or "oa.workflow.read" not in permissions:
         return
+    if feed in (None, "detail"):
+        yield from oa_observation_notice.items(db, owner, aid, sessions["oa"], since["oa"], end)
     if feed in (None, "detail", "digest"):
         # The original publisher predates oa_digest_runs. A trial, private-only
         # delivery or a user message that imitates a schedule is never a source.
@@ -170,6 +172,8 @@ def _page(db, service, account, now, *, feed=None, before=None, detail=None):
 
 def _body(db, service, account, item, source):
     subject = account["user_subject"]
+    if item["kind"] == "observation":
+        return oa_observation_notice.body(item["title"], source), []
     if item["kind"] == "system":
         label = "OA" if item["system"] == "oa" else "泰华"
         if item["reason"] == "access":

@@ -823,6 +823,10 @@ class BusinessDraftService:
             state = self.service.session_states.load(source["session_id"])
             if state is None:
                 raise BusinessDraftError("DRAFT_SESSION_REQUIRED", "请先恢复原任务的登录。", status=409)
+            if session["system_id"] == "oa":
+                from agentbridge.adapters.seeyon_central import OA_REQUEST_FIRST_PREPARATIONS
+                if profile_for_source(source).prepare in OA_REQUEST_FIRST_PREPARATIONS:
+                    worker_factory = self.service._oa_read_factory(session, worker_factory, state)
             with self.service.runtime_governance.timing_batch(), self.service.runtime_governance.timing(
                     **timing_context, stage="draft.worker_lifecycle"), ExitStack() as worker_stack:
                 worker_stack.enter_context(adapter_timing_scope(lambda stage: self.service.runtime_governance.timing(

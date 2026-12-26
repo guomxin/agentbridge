@@ -464,6 +464,17 @@ class ControlledWriteExecutor:
 
         self.assert_write_allowed(context=context, system_id=session["system_id"])
 
+        if session["system_id"] == "oa" and getattr(worker, "request_only", False) is True:
+            # Check the live account only after checking the approved plan.
+            # This probe is read-only and precedes any consumption or dispatch.
+            from agentbridge.adapters.seeyon_read_transport import OaIdentityMismatch
+
+            observed = adapter.probe_business_draft_session(worker).get("observed_principal_ref")
+            if not observed:
+                raise CapabilityRejected("OA_IDENTITY_UNAVAILABLE", "无法确认当前 OA 账号，尚未提交。")
+            if observed != session.get("expected_principal_ref") or observed != session.get("downstream_principal_ref"):
+                raise OaIdentityMismatch("OA portal identity differs from the approved session")
+
         boundary_entered = False
 
         def check_recovery_before_revalidation() -> None:
@@ -516,12 +527,14 @@ class ControlledWriteExecutor:
         if not callable(commit_function):
             raise RuntimeError("trusted write commit function is unavailable")
         try:
-            return commit_function(
-                adapter,
-                worker,
-                plan,
-                enter_commit_boundary=enter_commit_boundary,
-            )
+            from agentbridge.adapters.seeyon_observation_scope import collecting
+            from agentbridge.core.oa_observation_progress import attach, should_observe
+            observing = should_observe(self._dependencies.write_authorizations, context.user_subject, context.spec.name)
+            with collecting(observing) as phases:
+                result = commit_function(adapter, worker, plan, enter_commit_boundary=enter_commit_boundary)
+            if observing and boundary_entered:
+                return attach(result, context.spec.name, phases)
+            return result
         except SeeyonBusinessValidationRequired as exc:
             validation = exc.validation
             continued_plan = deepcopy(plan)

@@ -100,6 +100,67 @@ class SeeyonMeetingRoomApplicationTests(unittest.TestCase):
         self.assertEqual(boundary, [])
         self.assertEqual(worker.mutations, [])
 
+    def test_incomplete_application_lists_block_preparation_and_commit(self):
+        partial = {"data": [_application("cancel-me")], "total": 2, "pages": 1}
+        for operation, arguments in (
+            (prepare_meeting_room_application, _inputs()),
+            (prepare_meeting_room_application_cancel, {"application_id": "cancel-me", "cancellation_reason": "计划调整"}),
+        ):
+            with self.subTest(operation=operation.__name__):
+                worker = FakeWorker(listings=[partial])
+                with self.assertRaisesRegex(MeetingRoomApplicationContractMismatch, "incomplete"):
+                    operation(FakeAdapter(), worker, arguments)
+                self.assertEqual(worker.mutations, [])
+        for operation, plan in (
+            (create_meeting_room_application, _application_plan()),
+            (cancel_meeting_room_application, _cancel_plan()),
+        ):
+            with self.subTest(operation=operation.__name__):
+                worker = FakeWorker(listings=[partial])
+                with self.assertRaisesRegex(MeetingRoomApplicationContractMismatch, "incomplete"):
+                    operation(FakeAdapter(), worker, plan, enter_commit_boundary=lambda: self.fail("consumed"))
+                self.assertEqual(worker.mutations, [])
+
+    def test_missing_or_invalid_frozen_baseline_blocks_create(self):
+        for baseline in (None, "id", [" "], ["id", "id"], [False]):
+            with self.subTest(baseline=baseline):
+                worker = FakeWorker()
+                with self.assertRaisesRegex(MeetingRoomApplicationContractMismatch, "baseline"):
+                    create_meeting_room_application(
+                        FakeAdapter(), worker, {**_application_plan(), "baseline_application_ids": baseline},
+                        enter_commit_boundary=lambda: self.fail("consumed"),
+                    )
+                self.assertEqual(worker.manager_methods, [])
+
+    def test_create_excludes_both_frozen_and_newly_observed_ids_on_complete_readback(self):
+        plan = {**_application_plan(), "baseline_application_ids": ["frozen"]}
+        rows = [_application(name) for name in ("frozen", "intervening", "created-app")]
+        worker = FakeWorker(listings=[
+            {"data": [rows[1]], "total": 1, "pages": 1},
+            {"data": [_application("partial")], "total": 3, "pages": 1},
+            {"data": rows, "total": 3, "pages": 1},
+        ])
+        with patch("agentbridge.adapters.seeyon_meeting_room_application.time.sleep") as sleep:
+            result = create_meeting_room_application(
+                FakeAdapter(), worker, plan, enter_commit_boundary=lambda: worker.events.append("consumed"),
+            )
+        self.assertEqual(result["application"]["application_id"], "created-app")
+        self.assertEqual(plan["baseline_application_ids"], ["frozen"])
+        self.assertEqual(worker.events, ["consumed", "applyRoom"])
+        sleep.assert_called_once()
+
+    def test_matching_row_on_partial_create_readbacks_remains_unknown(self):
+        partial = {"data": [_application("created-app")], "total": 2, "pages": 1}
+        worker = FakeWorker(listings=[None, *([partial] * 4)])
+        with patch("agentbridge.adapters.seeyon_meeting_room_application.time.sleep") as sleep:
+            with self.assertRaises(MeetingRoomApplicationOutcomeUnknown):
+                create_meeting_room_application(
+                    FakeAdapter(), worker, _application_plan(),
+                    enter_commit_boundary=lambda: worker.events.append("consumed"),
+                )
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(worker.events, ["consumed", "applyRoom"])
+
     def test_create_readback_failure_is_unknown(self):
         boundary = []
         worker = FakeWorker(missing_create_readback=True)
@@ -405,6 +466,21 @@ class SeeyonMeetingRoomApplicationTests(unittest.TestCase):
             )
         self.assertEqual(boundary, [])
 
+    def test_failed_recovery_never_replays_cancellation_or_reuses_rejected_state(self):
+        worker = FakeWorker(initial_apps=[_application("cancel-me")], expose_apps_in_room_snapshot=True,
+                            cancel_response="transport-error")
+        with patch.object(worker, "recover_readback_session", create=True, side_effect=ConnectionError) as recover, \
+                patch("agentbridge.adapters.seeyon_meeting_room_application.time.sleep") as sleep:
+            with self.assertRaisesRegex(MeetingRoomApplicationOutcomeUnknown,
+                                        "my_applications=ConnectionError, room_snapshot=ConnectionError"):
+                cancel_meeting_room_application(
+                    FakeAdapter(), worker, _cancel_plan(), enter_commit_boundary=lambda: worker.events.append("consumed"),
+                )
+        self.assertEqual(worker.events, ["consumed", "cancelRoomApp"])
+        self.assertEqual(worker.manager_methods, ["getMyApps", "roomListInfo", "cancelRoomApp"])
+        self.assertEqual(recover.call_count, 14)
+        self.assertEqual(sleep.call_count, 6)
+
 
 class FakeAdapter:
     base_url = "http://oa.example.test/seeyon/"
@@ -426,6 +502,7 @@ class FakeWorker:
         cancel_response=None,
         cancel_listing=None,
         cancel_snapshot=None,
+        listings=None,
         events=None,
     ):
         self.rooms = list(rooms) if rooms is not None else [_room()]
@@ -440,6 +517,7 @@ class FakeWorker:
         self.cancel_response = cancel_response
         self.cancel_listing = cancel_listing
         self.cancel_snapshot = cancel_snapshot
+        self.listings = iter(listings or ())
         self.canceled_application_ids = set()
         self.events = events if events is not None else []
         self.manager_methods = []
@@ -477,6 +555,9 @@ class FakeWorker:
         if manager_method == "validateRoomApps":
             return _response({"success": True, "data": []}, url)
         if manager_method == "getMyApps":
+            listing = next(self.listings, None)
+            if listing is not None:
+                return _response(listing, url)
             if self.canceled_application_ids and self.cancel_listing is not None:
                 return _response(self.cancel_listing, url)
             if self.canceled_application_ids and self.cancel_readback_failures:
