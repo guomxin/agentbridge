@@ -2,8 +2,10 @@
 
 import base64
 import io
+import re
 import time
 from hashlib import sha256
+from uuid import UUID
 
 import pytest
 
@@ -185,7 +187,13 @@ def test_same_named_same_page_late_reply_is_bound_to_original_version(chat, proj
         else:
             db.execute("UPDATE conversation_media_bytes SET body=? WHERE ref=?", (pdf("FORGED"), ref))
     refused = send(chat, 100, "核对本页的数字", host="nanobot", reply=21)
-    assert all(mark not in str(refused) for mark in ("1111", "2222", "FORGED", "OTHER"))
+    # UUIDs and snapshot hashes can contain either four-digit page value.
+    # Check their shape separately and reject any extra content or history.
+    assert set(refused) == {"mode", "turnId", "snapshotId", "history", "directReply"}
+    assert UUID(refused["turnId"]).version == 4
+    assert re.fullmatch(r"[0-9a-f]{64}", refused["snapshotId"])
+    assert refused["history"] == []
+    assert all(mark not in refused["directReply"] for mark in ("1111", "2222", "FORGED", "OTHER"))
     assert "未能核实" in refused["directReply"] or media.UNAVAILABLE in refused["directReply"]
     assert "LATER 2222" in send(chat, 110, "核对第2个文件第2页的数字", host="nanobot")["directReply"]
     assert not projection["calls"]
