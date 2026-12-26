@@ -186,7 +186,8 @@ def selection(db, subject, routes):
             "SELECT endpoint FROM conversation_delivery_pauses WHERE subject=? AND paused=1 ORDER BY endpoint",
             (subject,),
         ) if eid in routes and routes[eid]["channel"] == "telegram"]
-        result["activity"] = conv.digest(turns, versions, tuple(revisions or (0, 0)), pauses)
+        from .conversation_decisions import preference
+        result["activity"] = conv.digest(turns, versions, tuple(revisions or (0, 0)), pauses, preference(db, cid))
     return result
 
 

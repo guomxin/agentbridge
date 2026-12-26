@@ -426,6 +426,7 @@ def view(db, subject, routes, *, service=None, before=None):
                 epoch=row["epoch"],
                 available=valid,
                 skillChoice=choice,
+                **({"preferenceRevision": digest(choice)} if unified and valid else {}),
                 **labels,
             )
         )
@@ -770,6 +771,8 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     fields = {"title", "endpointIds"} if action == "create" else {"conversationId"}
     if action == "preference":
         fields.add("skillChoice")
+        if unified and "preferenceRevision" in body:
+            fields.add("preferenceRevision")
     if set(body) != fields | {"action", "expectedRevision"}:
         raise ValueError("会话参数不正确。")
     if action in ("create", "select"):
@@ -801,6 +804,8 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
 
         if status["active"] != cid or not available(db, cid, routes):
             changed()
+        if "preferenceRevision" in body and body["preferenceRevision"] != digest(decisions.preference(db, cid)):
+            changed()
         choice = normalize_choice(body["skillChoice"])
         if choice:
             if choice.get("skill_id") in decisions.conversation_tasks.PROFILES:
@@ -824,6 +829,12 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
         db.execute("""DELETE FROM skill_auto_capture WHERE owner_subject=? AND dispatch_id IN
                    (SELECT dispatch FROM conversation_turns WHERE subject=? AND conversation=?)""",
                    (subject, subject, cid))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_jobs'").fetchone():
+        db.execute("""UPDATE skill_jobs SET state='canceled', claim_token=NULL, updated_at=?
+                   WHERE owner_subject=? AND state IN ('queued','running')
+                   AND json_extract(payload_json,'$.conversation.source')='unified'
+                   AND json_extract(payload_json,'$.conversation.conversation_id')=?""",
+                   (datetime.now(timezone.utc).isoformat(), subject, cid))
     # A cleared turn remains a dedupe tombstone. Never recreate its contents from an old receipt.
     db.execute(
         """UPDATE conversation_turns SET prompt='',answer=NULL,state='erased',snapshot=NULL

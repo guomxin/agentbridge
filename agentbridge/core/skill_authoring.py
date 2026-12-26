@@ -221,6 +221,9 @@ class SkillAuthoring:
                 if not active: raise UserGrantConflict('后台任务已取消或已被接续')
                 if active[0]:
                     provenance['conversation'] = json.loads(active[0])
+                    if provenance["conversation"].get("source") == "unified":
+                        from .skill_turn_sources import material
+                        material(db, self.service, owner, provenance["conversation"])
                 if automatic and not self.workbench._auto_allowed(db, owner, _job['scope']):
                     raise PermissionError('自动沉淀范围已关闭')
             if automatic:

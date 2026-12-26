@@ -1007,7 +1007,8 @@ class WorkspaceStore:
                             cid = conversation_directory.birth(connection,user_subject,selection,
                                                                shared_key,initial["endpoint_id"])
                         else:
-                            cid = conversation_turns.web_selection(connection, user_subject, selection)
+                            cid = conversation_turns.web_selection(
+                                connection, user_subject, selection, uses_default=not (skill_choice or digest_selection))
                     shared_files=[]
                     if cid:
                         if attachments:

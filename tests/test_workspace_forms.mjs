@@ -621,7 +621,7 @@ const editableDraft = (id = "draft") => ({...draft(id), revision: 3,
   tests: [{revision: 3, profile: "preview", status: "reported", prompt: "归纳计划", output: "计划"}],
 });
 
-function skillFixture({initial = editableDraft(), jobs = [], report = null, onAction, onRequest, createElement = () => new SkillElement(), timers, confirm = () => false, refuseNavigation = false} = {}) {
+function skillFixture({initial = editableDraft(), state = {activeView: "skills"}, jobs = [], report = null, onAction, onRequest, createElement = () => new SkillElement(), timers, confirm = () => false, refuseNavigation = false} = {}) {
   const nodes = new Map();
   const $ = selector => { if (!nodes.has(selector)) nodes.set(selector, new SkillElement()); return nodes.get(selector); };
   const view = createLifecycle({timers}).scope();
@@ -674,7 +674,7 @@ function skillFixture({initial = editableDraft(), jobs = [], report = null, onAc
       if (refuseNavigation || !await forms.canLeaveSkillEditor(permit)) return false;
       navigations.push(value); return true;
   };
-  const forms = createSkillForms({document: {createElement}, $, state: {activeView: "skills"}, api, eventTarget, confirm,
+  const forms = createSkillForms({document: {createElement, createTextNode: text => text}, $, state, api, eventTarget, confirm,
     FormData: SkillFormData, getScope: () => view, switchView, startTrial: async (trial, permit) => {
       if (await switchView("chat", permit) === false) return false;
       trials.push(trial); $("#chat-form textarea[name='message']").value = ""; return true;
@@ -682,6 +682,39 @@ function skillFixture({initial = editableDraft(), jobs = [], report = null, onAc
   return {forms, $, view, editor, drafts, calls, navigations, windowEvents, trials};
 }
 const submitEvent = target => ({target, preventDefault() {}});
+
+test("switching the active conversation discards selected excerpts and rejects a late response", async () => {
+  const state = {activeView:"skills", webPage:"page", conversation:{activeId:"a", epoch:3},
+    hostChoices:{default_instance_id:"pi", revision:7}};
+  const page = {source:"unified", instance_id:"pi", conversation_id:"a", epoch:3, items:[
+    {turn_id:"a1", instance_id:"pi", channel:"web", question:"材料一", answer:"答复一"}
+  ]};
+  const late = deferred();
+  let reads = 0;
+  const {forms, $, view, calls} = skillFixture({state, onRequest: path => {
+    if (path.startsWith("/api/skill-conversation?")) return reads++ ? late.promise : page;
+  }});
+  await forms.loadSkillDrafts();
+  await $("#draft-extract").onclick();
+  const turns = $("#skill-turns");
+  assert.equal(turns.children.length, 1);
+  const check = turns.children[0].children[0].children[0];
+  check.checked = true; check.onchange();
+  assert.equal($("#skill-turns-submit").disabled, false);
+  state.conversation.epoch++;
+  forms.syncSkillSources();
+  assert.equal(turns.children.length, 0);
+  assert.equal($("#skill-turns-submit").disabled, true);
+  await $("#skill-conversation").onsubmit(submitEvent($("#skill-conversation")));
+  assert.equal(calls.filter(c => c.path === "/api/skill-conversation").length, 0);
+  const loading = $("#draft-extract").onclick();
+  state.conversation.activeId = "b";
+  late.resolve(page);
+  await loading;
+  assert.equal(turns.children.length, 0);
+  assert.match($("#draft-error").textContent, /重新选择/);
+  view.dispose();
+});
 
 async function importDraftFile(file) {
   let input;

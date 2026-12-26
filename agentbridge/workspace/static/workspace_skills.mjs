@@ -128,7 +128,7 @@ export function skillCandidateRemovals(changes) {
 
 export function createSkillForms({ document, state, $, api: request, startTrial, showManager, getScope, FormData: FormDataType = globalThis.FormData, eventTarget = globalThis, confirm }) {
   const leaveGuard = createSkillLeaveGuard({document, eventTarget, confirm});
-  let updateGeneration = null, updateEvaluation = null, draftListPage = null;
+  let updateGeneration = null, updateEvaluation = null, draftListPage = null, checkTurns = null;
   const adoptionsByView = new WeakMap();
   const pendingAdoptions = view => {
     if (!adoptionsByView.has(view)) adoptionsByView.set(view, new Set());
@@ -145,9 +145,26 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     }
   }
   const scopedApi = scope => (path, options = {}) => request(path, { ...options, scope });
-  const draftActions = scope => (action, data = {}) => request("/api/skill-drafts", {
-    method: "POST", csrf: true, body: { action, data }, scope,
-  });
+  const modelHost = () => {
+    const hosts = state.hostChoices;
+    if (!hosts) return null;
+    const instanceId = hosts.default_instance_id;
+    if (!instanceId || hosts.default_unavailable) return null;
+    return {instanceId, expectedRevision:hosts.revision};
+  };
+  const modelHint = () => {
+    const id = modelHost()?.instanceId;
+    const host = state.hostChoices?.items?.find(item => item.instance_id === id);
+    return id ? "执行宿主 · " + escapeHtml(host?.display_name || id) : "请先选择可用宿主。";
+  };
+  const draftActions = scope => (action, data = {}) => {
+    const hostSelection = ["generate","evaluate"].includes(action) ? modelHost() : null;
+    if (["generate","evaluate"].includes(action) && !hostSelection && (state.hostChoices || state.webPage))
+      throw new Error("请先选择当前页面的执行宿主。");
+    return request("/api/skill-drafts", {
+      method:"POST", csrf:true, body:{action, data, ...(hostSelection ? {hostSelection} : {})}, scope,
+    });
+  };
   async function navigateAfterAction(scope, action) {
     if (!await leaveGuard.request() || !scope.current()) return false;
     const permit = leaveGuard.capture();
@@ -270,7 +287,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     root.innerHTML = '<p role="status">正在加载草稿详情。</p>';
     try {
       const d=await api("/api/skill-drafts?id="+encodeURIComponent(id));scope.assertCurrent();const m=d.bundle.manifest;
-      root.innerHTML=`<form id="draft-editor" class="draft-editor"><h3>${escapeHtml(m.name)}</h3><p id="draft-revision-label">已保存：修订 ${d.revision} · 来源：${escapeHtml(d.provenance.kind)} · 仅保存方法，勿包含业务原文或凭据。</p>${d.provenance.conversation ? `<details><summary>来源对话 · ${escapeHtml(d.provenance.conversation.instance_id)} · ${d.provenance.conversation.turns.length} 轮</summary><ul>${d.provenance.conversation.turns.map(t=>`<li>${escapeHtml(new Date(t.created_at).toLocaleString())} · ${escapeHtml(t.dispatch_id)}</li>`).join('')}</ul></details>` : ''}<p id="draft-save-state" role="status"></p><fieldset id="draft-editor-fields"><legend>编辑草稿</legend>
+      root.innerHTML=`<form id="draft-editor" class="draft-editor"><h3>${escapeHtml(m.name)}</h3><p id="draft-revision-label">已保存：修订 ${d.revision} · 来源：${escapeHtml(d.provenance.kind)} · 仅保存方法，勿包含业务原文或凭据。</p>${d.provenance.conversation ? `<details><summary>来源对话 · ${escapeHtml(d.provenance.conversation.instance_id)} · ${d.provenance.conversation.turns.length} 轮</summary><ul>${d.provenance.conversation.turns.map(t=>`<li>${escapeHtml(new Date(t.created_at).toLocaleString())} · ${escapeHtml(t.instance_id || t.dispatch_id)}</li>`).join('')}</ul></details>` : ''}<p id="draft-save-state" role="status"></p><fieldset id="draft-editor-fields"><legend>编辑草稿</legend>
         <label>名称<input name="name" required maxlength="120" value="${escapeHtml(m.name)}"></label>
         <label>简介<textarea name="description" required maxlength="500">${escapeHtml(m.description)}</textarea></label>
         <label>处理方法<textarea name="instructions" required maxlength="80000" rows="12">${escapeHtml(d.bundle.resources["SKILL.md"])}</textarea></label>
@@ -516,8 +533,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const root=$('#skill-workbench-home');
     const autoEnabled=data.scopes?.items.some(x=>x.scope===data.scope&&x.enabled);
     root.innerHTML=`<label class="draft-auto skill-create"><input id="skill-auto-scope" type="checkbox" ${autoEnabled?'checked':''}>允许从此工作台的新交互后台提炼（还需开启上方总开关）</label>
-      <form id="skill-generate-form" class="draft-editor skill-create" hidden><label>想生成什么助手？<textarea id="skill-generate-material" required maxlength="16000" placeholder="做个周报助手，只整理我给的文字。"></textarea></label><button>后台生成草稿</button><p>可填写需求或粘贴选定过程。方法保存为私有草稿；偏好和事实单独提示。</p></form>
-      <form id="skill-conversation" class="draft-editor skill-create" hidden><fieldset><legend>选择用于生成助手的对话回合</legend><div id="skill-turns"></div></fieldset><button type="button" id="skill-turns-more" class="secondary" hidden>更早的回合</button><button id="skill-turns-submit" disabled>从选定回合生成草稿</button></form>
+      <form id="skill-generate-form" class="draft-editor skill-create" hidden><p>${modelHint()}</p><label>想生成什么助手？<textarea id="skill-generate-material" required maxlength="16000" placeholder="做个周报助手，只整理我给的文字。"></textarea></label><button>后台生成草稿</button><p>可填写需求或粘贴选定过程。方法保存为私有草稿；偏好和事实单独提示。</p></form>
+      <form id="skill-conversation" class="draft-editor skill-create" hidden><fieldset><legend>选择用于生成助手的对话回合</legend><p>${modelHint()}。仅列出可用的普通文字问答，按对话时间顺序提炼。</p><div id="skill-turns"></div></fieldset><button type="button" id="skill-turns-more" class="secondary" hidden>更早的回合</button><button id="skill-turns-submit" disabled>从选定回合生成草稿</button></form>
       <details id="skill-background-jobs"><summary>后台生成与评测</summary><button id="skill-refresh-jobs" type="button" class="secondary">刷新任务</button><div id="skill-jobs"></div></details>`;
     const fail=e=>{if (scope.current() && !isCancellation(e)) $('#draft-error').textContent=e.message;};
     $('#skill-auto-scope').onchange=async e=>{try{await draftAction('scopes',{scope:data.scope,enabled:e.target.checked});}catch(err){if(!scope.current()||isCancellation(err))return;e.target.checked=!e.target.checked;fail(err);}};
@@ -565,7 +582,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const turns = $('#skill-turns'), more = $('#skill-turns-more'), generate = $('#skill-turns-submit');
     const trigger = $('#draft-extract'), fieldset = conversation.querySelector('fieldset');
     const selected = new Set();
-    let before = null, instanceId = null, loading = false, submitting = false, requestKey;
+    let before = null, instanceId = null, loading = false, submitting = false, requestKey, source = null;
     function updateTurnControls() {
       trigger.disabled = more.disabled = fieldset.disabled = submitting || loading;
       generate.disabled = submitting || loading || !selected.size;
@@ -574,16 +591,55 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       requestKey = crypto.randomUUID();
       updateTurnControls();
     }
+    const changedMessage = "会话或宿主已变化，请重新选择回合。";
+    function stillCurrent(ref, instance) {
+      if (!ref) return true;
+      const view = state.conversation;
+      const host = modelHost();
+      return !state.conversationBlocked && view?.access !== "unavailable" &&
+        ref.webPage === state.webPage && ref.conversation_id === (view?.create ? null : view?.activeId) &&
+        ref.epoch === (view?.create ? null : view?.epoch) && host?.instanceId === instance &&
+        host.expectedRevision === ref.expectedRevision;
+    }
+    function clearTurns() {
+      turns.replaceChildren();
+      selected.clear();
+      source = before = instanceId = null;
+      conversation.hidden = more.hidden = true;
+      updateTurnControls();
+    }
+    checkTurns = () => {
+      if (scope.current() && !stillCurrent(source, instanceId)) {
+        clearTurns();
+        fail(new Error(changedMessage));
+      }
+    };
+    scope.defer(() => { checkTurns = null; clearTurns(); });
     async function loadTurns(append) {
       if (loading || submitting) return;
       loading = true;
+      if (!append) clearTurns();
+      const route = modelHost();
       updateTurnControls();
       try {
-        const page = await scopedApi(scope)('/api/skill-conversation' + (append ? '?before='+encodeURIComponent(before) : ''));
+        const params = new URLSearchParams();
+        if (append) params.set("before", before);
+        if (state.webPage) params.set("webPage", state.webPage);
+        const page = await scopedApi(scope)('/api/skill-conversation' + (params.size ? '?' + params : ''));
         scope.assertCurrent();
-        if (append && instanceId !== page.instance_id) throw new Error('宿主已变化，请重新选择对话。');
+        const current = page.source === "unified" ? {
+          conversation_id:page.conversation_id, epoch:page.epoch, webPage:state.webPage,
+          expectedRevision:route?.expectedRevision,
+        } : null;
+        if (!stillCurrent(current, page.instance_id) ||
+            (append && (instanceId !== page.instance_id || JSON.stringify(source) !== JSON.stringify(current)))) {
+          clearTurns();
+          throw new Error(changedMessage);
+        }
+        source = current;
         if (!append) {
-          turns.replaceChildren(); selected.clear(); selectionChanged();
+          if ($('#draft-error').textContent === changedMessage) $('#draft-error').textContent = "";
+          selectionChanged();
         }
         instanceId = page.instance_id;
         before = page.before;
@@ -591,16 +647,18 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         for (const turn of page.items) {
           const line = document.createElement('div'), label = document.createElement('label');
           const check = document.createElement('input'); check.type='checkbox';
-          check.onchange=()=>{ if(check.checked) selected.add(turn.dispatch_id); else selected.delete(turn.dispatch_id); selectionChanged(); };
+          check.onchange=()=>{ if(check.checked) selected.add(turn.turn_id || turn.dispatch_id); else selected.delete(turn.turn_id || turn.dispatch_id); selectionChanged(); };
           const date = new Date(turn.created_at).toLocaleString();
-          label.append(check, document.createTextNode(date+' · '+turn.question.slice(0,100)));
+          const origin = source ? (turn.channel === "telegram" ? "私聊" : "网页") + " · " + turn.instance_id + " · " : "";
+          label.append(check, document.createTextNode(date+' · '+origin+turn.question.slice(0,100)));
           const text = document.createElement('pre');
           text.textContent = '用户：'+turn.question+'\n助手：'+turn.answer;
           const details = document.createElement('details'), summary = document.createElement('summary');
           summary.textContent = '查看这轮问答'; details.append(summary,text);
           line.append(label,details); turns.append(line);
         }
-        if (!append && !page.items.length) turns.textContent = '当前宿主暂无已完成的纯文字对话。';
+        if (!append && !page.items.length) turns.textContent = source ?
+          '当前会话暂无可用于提炼的纯文字问答。业务材料、附件和受限引用不会列出。' : '当前宿主暂无已完成的纯文字对话。';
         conversation.hidden=false;
       } catch (e) { fail(e); }
       finally { if(scope.current()) { loading=false;updateTurnControls(); } }
@@ -612,10 +670,15 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       if(submitting || loading || !selected.size) return;
       submitting=true;updateTurnControls();
       try {
+        if (!stillCurrent(source, instanceId)) {
+          clearTurns();
+          throw new Error(changedMessage);
+        }
         const receipt = await scopedApi(scope)('/api/skill-conversation',{method:'POST',csrf:true,
-          body:{instance_id:instanceId,dispatch_ids:[...selected],request_key:requestKey}});
+          body:{instance_id:instanceId,request_key:requestKey,
+            ...(source ? {...source, turn_ids:[...selected]} : {dispatch_ids:[...selected]})}});
         scope.assertCurrent();
-        conversation.hidden=true;selected.clear();
+        clearTurns();
         await trackGeneration(receipt);
       } catch (e) { fail(e); }
       finally { if(scope.current()) {submitting=false;updateTurnControls();} }
@@ -754,7 +817,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       <button id="skill-replace-regression" type="button" class="secondary" hidden>用固定题替换当前题目</button>
       <button id="skill-clear-regression" type="button" class="secondary" hidden>取消固定</button></div>
       <button id="skill-reuse-cases" class="secondary" type="button" hidden>用上次样例重测</button><p id="skill-reuse-source" hidden></p>
-      <form id="skill-eval-form" class="draft-editor"><div id="skill-eval-cases"></div><div class="draft-actions"><button id="skill-add-case" type="button" class="secondary">添加样本</button><label>每项重复<select name="repeats"><option>1</option><option>2</option><option>3</option></select></label><button type="button" id="skill-save-pending" class="secondary">保存待测题目</button><button id="skill-eval-submit">启动独立评测</button></div><p id="skill-eval-state" role="status">可先保存待测题目，稍后再启动评测；保存不代表评测通过。</p><button id="skill-eval-open-job" type="button" class="secondary" hidden>查看本次后台任务</button></form>
+      <form id="skill-eval-form" class="draft-editor"><p>${modelHint()}</p><div id="skill-eval-cases"></div><div class="draft-actions"><button id="skill-add-case" type="button" class="secondary">添加样本</button><label>每项重复<select name="repeats"><option>1</option><option>2</option><option>3</option></select></label><button type="button" id="skill-save-pending" class="secondary">保存待测题目</button><button id="skill-eval-submit">启动独立评测</button></div><p id="skill-eval-state" role="status">可先保存待测题目，稍后再启动评测；保存不代表评测通过。</p><button id="skill-eval-open-job" type="button" class="secondary" hidden>查看本次后台任务</button></form>
       <h4>我的近期反馈</h4><p>反馈用于发现需要检查的问题，不代表独立评测通过。</p><button type="button" id="skill-refresh-feedback" class="secondary">刷新反馈进度</button><p id="skill-feedback-state" role="status"></p><div id="skill-feedback-list"></div>`;
     let reportRequest = 0;
     function bindReport(preserveSelection = false) {
@@ -1129,5 +1192,5 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     card.append(details);
   }
 
-  return { loadSkillDrafts, showSkillDraft, refreshSkillJobs, addSkillFeedback, canLeaveSkillEditor: leaveGuard.request, canAutoReloadSkillEditor: leaveGuard.canAutoReload };
+  return { loadSkillDrafts, syncSkillSources: () => checkTurns?.(), showSkillDraft, refreshSkillJobs, addSkillFeedback, canLeaveSkillEditor: leaveGuard.request, canAutoReloadSkillEditor: leaveGuard.canAutoReload };
 }

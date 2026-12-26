@@ -317,7 +317,8 @@ def create_workspace_http_server(
                 if route.path == "/api/skill-conversation":
                     from agentbridge.workspace.skill_conversation import list_turns
                     before = _query_int(query, "before", 0)
-                    self._json(200, list_turns(application.store, account, before or None))
+                    self._json(200, list_turns(application.store, account, before or None,
+                                                service=application.service, page=_query_value(query, "webPage")))
                     return
                 if route.path == "/api/skill-drafts":
                     authoring = application.service.skill_authoring
@@ -673,9 +674,12 @@ def create_workspace_http_server(
                     length = int(self.headers["Content-Length"])
                     if length > limit or (length > MAX_BODY_BYTES and set(body) != {"action", "data"}):
                         raise ValueError("invalid request body length")
-                    result = application.service.skill_authoring.dispatch(
-                        account["user_subject"], body.get("action"), body.get("data", {})
-                    )
+                    authoring = application.service.skill_authoring
+                    if "hostSelection" in body:
+                        from agentbridge.workspace.skill_model_route import dispatch_selected
+                        result = dispatch_selected(authoring, account["user_subject"], body)
+                    else:
+                        result = authoring.dispatch(account["user_subject"], action, body.get("data", {}))
                     self._json(200, result)
                     return
                 body = self._read_json(

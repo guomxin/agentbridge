@@ -216,18 +216,47 @@ class WorkspaceApplication(
         return authoring_catalog(self.service)
 
     def _capture_skill_method(self, capture):
+        from agentbridge.core import skill_turn_sources
+
+        owner, did = capture["owner_subject"], capture["dispatch_id"]
+        workbench = self.service.skill_authoring.workbench
         try:
-            dispatch = self.store.get_host_dispatch(capture['dispatch_id'], user_subject=capture['owner_subject'])
-            if self.store.skill_trial_for_dispatch(dispatch['dispatch_id'], user_subject=capture['owner_subject']):
-                return
-            account = self.store.get_account(dispatch['account_id'])
-            material, attachments = self._host_dispatch_payload(dispatch)
-            if not attachments and not re.search(r'(创建|做个|发布|审批|评测|试用|沉淀).{0,10}(助手|skill|草稿)|草稿', material, re.I):
-                self.service.skill_authoring.workbench.generate_from_dispatch(account['user_subject'],
+            dispatch = self.store.get_host_dispatch(did, user_subject=owner)
+            if self.store.skill_trial_for_dispatch(did, user_subject=owner):
+                return "skipped"
+            account = self.store.get_account(dispatch["account_id"])
+            if account["user_subject"] != owner:
+                return "skipped"
+            automatic = re.compile(r'(创建|做个|发布|审批|评测|试用|沉淀).{0,10}(助手|skill|草稿)|草稿', re.I)
+            if dispatch["idempotency_key"].startswith("shared:"):
+                # A pre-upgrade capture is not a new opt-in interaction.
+                if capture.get("assistant_text"):
+                    return "skipped"
+                with self.store._connect() as db:
+                    db.execute("BEGIN")
+                    if not workbench._auto_allowed(db, owner, "workspace:" + account["account_id"]):
+                        return "skipped"
+                    turn = db.execute("""SELECT id, conversation, epoch FROM conversation_turns
+                        WHERE dispatch=? AND subject=? AND state='answered'""", (did, owner)).fetchone()
+                    if not turn:
+                        return "skipped"
+                    ref, rows = skill_turn_sources.reference(db, self.service, owner, turn["conversation"],
+                        turn["epoch"], dispatch["instance_id"], [turn["id"]])
+                if automatic.search(rows[0]["question"]):
+                    return "skipped"
+                workbench.generate_shared(owner, conversation=ref, request_key="workspace:" + did, dispatch=dispatch)
+            else:
+                material, attachments = self._host_dispatch_payload(dispatch)
+                if attachments or automatic.search(material):
+                    return "skipped"
+                workbench.generate_from_dispatch(owner,
                     material=('用户：' + material + '\n助手：' + capture['assistant_text'])[:16000],
-                    account_id=account['account_id'], dispatch_id=dispatch['dispatch_id'])
-        except (PermissionError, ValueError, KeyError, UserGrantConflict):
-            return  # Opt-out, unavailable material and quota cannot affect a completed task.
+                    account_id=dispatch['account_id'], dispatch_id=did)
+            return "processed"
+        except (PermissionError, KeyError):
+            return "skipped"
+        except (ValueError, UserGrantConflict):
+            return "failed"
 
     def start_enrollment(self) -> dict:
         return self.store.start_link()

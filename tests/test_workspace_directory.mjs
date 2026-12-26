@@ -667,3 +667,24 @@ test("TG badges follow local and remote changes without a selection change or a 
     },
   });
 });
+
+
+test("refresh restores a public one-turn choice without persisting signed context or private fields", async () => {
+  for (const choice of [{disabled:true}, {skill_id:"log-review",version:"1.2.3",profile:"review",source_id:"team"}]) {
+    let restored;
+    await withDraftDirectory(({dir, state, backing, input}) => {
+      dir.update();
+      input.value = "这条草稿不会自动发送";
+      state.composerSkillChoice = {...choice, internal:"never-store"};
+      dir.flushDraft();
+      assert.equal(backing.size, 1);
+      assert.doesNotMatch([...backing.values()][0], /never-store|signature/);
+      input.value = "";
+      state.composerSkillChoice = null;
+      dir.restoreDraft();
+      assert.equal(input.value, "这条草稿不会自动发送");
+      assert.deepEqual(restored, choice);
+      assert.equal(backing.size, 0);
+    }, {restoreComposer(value){restored=value;}});
+  }
+});

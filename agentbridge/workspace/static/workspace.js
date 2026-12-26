@@ -143,6 +143,7 @@ const conversations = createConversations({
   loadTaskDetail: (...args) => taskActions.loadTaskDetail(...args),
   executeChatMessage,
   resetComposer: () => { clearComposerAttachments(); skillPicker.clear(); },
+  syncSkillSources: () => syncSkillSources(),
   resetChat: () => {
     // Stop reading the old reply without canceling the accepted server job.
     state.chatScope?.dispose();
@@ -153,6 +154,7 @@ const conversations = createConversations({
   },
   alignHost: () => { if (state.hostChoices) showHostChoices(state.hostChoices); },
   restoreComposer: choice => { renderComposerAttachments(); if (choice) void skillPicker.expand(choice); },
+  refreshPicker: () => skillPicker.refresh(),
   reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),
 });
 const { renderMarkdown, groupQueryCards, restoreHistoryCardState, resetHistoryGroups, renderTaskPlan, appendArtifactList } =
@@ -314,7 +316,7 @@ const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   queryOaPending: (...args) => taskActions.queryOaPending(...args),
   openToday, skillPicker,
 });
-const { loadSkillDrafts, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
+const { loadSkillDrafts, syncSkillSources, addSkillFeedback, canLeaveSkillEditor, canAutoReloadSkillEditor } = createSkillForms({
   document, state, $, api, startTrial, getScope: () => viewScope, showManager: () => skillLibrary.showManager(),
 });
 const personalMethods = createPersonalMethods({ document, $, state, api, profileLabel, getScope: () => viewScope });

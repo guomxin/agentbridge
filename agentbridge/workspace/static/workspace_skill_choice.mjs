@@ -54,7 +54,7 @@ function matchesChoice(item, choice) {
   return mode?.usable && (!choice.source_id || item.profiles[choice.profile].sources?.includes(choice.source_id));
 }
 
-// The account's last 50 loading events are already read for the chat timeline.
+// Loading events come from the account ledger independently of chat history.
 // Join only to the current catalog so a revoked name never resurfaces here.
 export function skillDirectory(items, events, query = "", filter = "all", shared = false) {
   const counts = new Map();
@@ -152,7 +152,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
     source.replaceChildren(option("", "按提问确认来源"));
     for (const id of sources) source.append(option(id, Object.hasOwn(names, id) ? names[id] : id));
     source.value = choice?.source_id || "";
-    preference.hidden = !current || !valid || Boolean(loading) || !(choice || saved) || oneTurnOnly(choice);
+    preference.hidden = Boolean(state.conversation?.create) || !current || !valid || Boolean(loading) || !(choice || saved) || oneTurnOnly(choice);
     preference.textContent = !choice ? "恢复会话自动匹配"
       : choice.disabled ? "关闭会话自动匹配" : "设为会话默认";
     if (!valid) notice.textContent = "原助手版本、模式或来源已变化，请重新选择。";
@@ -161,6 +161,8 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
       const hint = current && oneTurnOnly(choice) ? "。请在原任务的可信卡中核对和授权。"
         : current && sources.length ? "。查询日志时请写明人员编号和日期。" : "";
       notice.textContent = "仅本轮 · " + item.version + label + hint;
+    } else if (!choice && saved?.disabled) {
+      notice.textContent = "已关闭会话自动匹配，可单独选择本轮助手。";
     } else if (!choice && saved?.skill_id) {
       const match = items.find(entry => entry.id === saved.skill_id);
       notice.textContent = matchesChoice(match, saved)
@@ -203,7 +205,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
   function bind() {
     open.addEventListener("click", () => expand());
     preference.addEventListener("click", async () => {
-      if (preference.hidden || loading || !state.conversation?.activeId || !ready() || oneTurnOnly(state.composerSkillChoice)) return;
+      if (preference.hidden || loading || state.conversation?.create || !state.conversation?.activeId || !ready() || oneTurnOnly(state.composerSkillChoice)) return;
       const choice = state.composerSkillChoice;
       if (await savePreference(choice ? skillChoiceBinding(choice) : null)) {
         clear();
@@ -242,7 +244,10 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
     }
     return display();
   }
-  return {bind, choose, clear, expand, ready};
+  function refresh() {
+    if (!options.hidden && !loading) display();
+  }
+  return {bind, choose, clear, expand, ready, refresh};
 }
 
 export function createSkillLibrary({document, $, state, api, getScope, selectSkill, addSkillFeedback, loadSkillDrafts, emptyState, personalMethods}) {
@@ -331,11 +336,15 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     $("#skill-library-scope").textContent = state.conversation?.activeId
       ? "OA 办理和工作日志助手仅供本轮选择。可在共享会话中续办原任务，提交前需本人核对和授权。"
       : "选择助手后描述需求，业务操作仍按你的权限执行。";
-    if (state.conversation?.activeId) personalMethods?.reset();
-    else personalMethods?.load();
+    personalMethods?.load();
     try {
-      const result = await readCatalog(api, scope, state);
+      const [result, history] = await Promise.all([
+        readCatalog(api, scope, state),
+        api("/api/skills/history", {scope}).catch(() => null),
+      ]);
       scope.assertCurrent();
+      state.recentSkillEvents = history?.items || [];
+      if (!history) $("#skill-library-scope").textContent += " 近期使用记录暂时无法加载。";
       catalog = result;
       render();
     } catch (error) {
@@ -351,7 +360,7 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
       show(section);
       if (section === "use") {
         render();
-        if (!state.conversation?.activeId) personalMethods?.load();
+        personalMethods?.load();
       }
       else if (!draftsLoaded) {
         draftsLoaded = true;

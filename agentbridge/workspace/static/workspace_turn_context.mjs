@@ -1,7 +1,7 @@
 import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
 
 // Tab-local draft ownership. The server validates the signed projection again.
-export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage}) {
+export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage, resetComposer}) {
   const input = $("#chat-form textarea[name='message']");
   const bar = $("#composer-context");
   const drafts = new Map();
@@ -294,6 +294,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       bar.append(label, button("清空草稿", () => {
         state.restoredDraftNotice = null;
         input.value = "";
+        resetComposer?.();
         pinned = null;
         render();
         input.dispatchEvent?.(new Event("input"));

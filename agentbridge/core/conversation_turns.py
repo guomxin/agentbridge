@@ -26,13 +26,13 @@ def web_key(key):
     return "shared:" + conv.digest(key.strip())
 
 
-def web_selection(db, subject, selection):
+def web_selection(db, subject, selection, *, uses_default=True):
     status = conv.cursor(db, subject)
     if selection is None and not status["revision"]:
         return None
     if (
         not isinstance(selection, dict)
-        or set(selection) - {"context","epoch"} != {"id", "revision"}
+        or set(selection) - {"context","epoch","preferenceRevision"} != {"id", "revision"}
         or heads.enabled(db, subject) and ("epoch" not in selection or not selection["id"])
         or "epoch" in selection and (type(selection["epoch"]) is not int or selection["epoch"] != status.get("epoch"))
         or type(selection["revision"]) is not int
@@ -40,6 +40,9 @@ def web_selection(db, subject, selection):
         or selection["id"] != status["active"]
     ):
         conv.changed()
+    if uses_default and "preferenceRevision" in selection:
+        if selection["preferenceRevision"] != conv.digest(decisions.preference(db, status["active"])):
+            conv.changed()
     return status["active"]
 
 

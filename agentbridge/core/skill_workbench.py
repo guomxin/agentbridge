@@ -93,10 +93,11 @@ class SkillWorkbench:
             wake=lambda: self._wake.set(),
             timestamp=lambda: timestamp(),
             validate_text=text,
+            validate_source=self._shared_material,
             now=lambda: datetime.now(timezone.utc),
         )
 
-    def _enqueue(self, owner, kind, payload, request_key, *, source_dispatch=None, telegram_origin=None):
+    def _enqueue(self, owner, kind, payload, request_key, *, source_dispatch=None, telegram_origin=None, selection=None):
         from agentbridge.workspace.skill_model_route import snapshot
 
         def prepare(db, previous):
@@ -104,7 +105,7 @@ class SkillWorkbench:
             route = previous.get('model_route') if previous is not None else None
             if previous is None or telegram_origin is not None:
                 route = snapshot(self.authoring.service.workspace, db, owner, source_dispatch=source_dispatch,
-                                 telegram_origin=telegram_origin)
+                                 telegram_origin=telegram_origin, selection=selection)
             elif route and 'telegram_origin' in route:
                 raise PermissionError('此请求属于原会话评测。')
             return {**value, 'model_route': route} if route else value
@@ -214,10 +215,28 @@ class SkillWorkbench:
         return self._generate(owner, material=material, request_key=request_key, conversation=conversation,
                               source_dispatch=conversation['turns'][0]['dispatch_id'])
 
+    def generate_shared(self, owner, *, conversation, request_key, selection=None, dispatch=None):
+        if (dispatch is None) == (selection is None):
+            raise ValueError("请明确生成草稿的宿主。")
+        return self._generate(owner, material=None, request_key=request_key, conversation=conversation,
+                              selection=selection, automatic=bool(dispatch),
+                              source_dispatch=dispatch["dispatch_id"] if dispatch else None,
+                              scope="workspace:" + dispatch["account_id"] if dispatch else "manual")
+
+    def _shared_material(self, db, owner, payload):
+        ref = payload.get("conversation") or {}
+        if ref.get("source") == "unified":
+            from . import skill_turn_sources
+            if (payload.get("model_route") or {}).get("instance_id") != ref["instance_id"]:
+                raise PermissionError(skill_turn_sources.UNAVAILABLE)
+            return skill_turn_sources.material(db, self.authoring.service, owner, ref)
+
     def _generate(self, owner, *, material, request_key, draft_id=None, expected_revision=None,
-                  scope='manual', automatic=False, task_ids=None, source_dispatch=None, conversation=None):
+                  scope='manual', automatic=False, task_ids=None, source_dispatch=None, conversation=None, selection=None):
         from agentbridge.core.skill_authoring import text
-        text(material, '提炼材料', 16000)
+        shared = (conversation or {}).get("source") == "unified"
+        if not shared:
+            text(material, '提炼材料', 16000)
         text(scope, '会话范围', 256)
         if type(automatic) is not bool: raise ValueError('自动标识无效')
         task_ids = task_ids or []
@@ -234,16 +253,21 @@ class SkillWorkbench:
                 prior, source = previous['prior'], previous['provenance']
                 if list(dict.fromkeys(task_ids)) != [t['task_id'] for t in source['tasks']]:
                     raise UserGrantConflict('请求标识已用于其他后台任务')
-            return {**target, 'material': material, 'prior': prior, 'scope': scope,
+            if shared and previous is None:
+                from . import skill_turn_sources
+                skill_turn_sources.material(db, self.authoring.service, owner, conversation, current=not automatic)
+            return {**target, **({} if shared else {'material': material}), 'prior': prior, 'scope': scope,
                     'automatic': automatic, 'provenance': source,
                     **({'conversation': conversation} if conversation else {})}
-        return self._enqueue(owner, 'generation', prepare, request_key, source_dispatch=source_dispatch)
+        return self._enqueue(owner, 'generation', prepare, request_key, source_dispatch=source_dispatch,
+                             selection=selection)
 
     def evaluate(self, owner, *, draft_id, expected_revision, cases, request_key, repeats=1):
         return self._evaluate(owner, draft_id=draft_id, expected_revision=expected_revision, cases=cases,
                               request_key=request_key, repeats=repeats, telegram_origin=None)
 
-    def _evaluate(self, owner, *, draft_id, expected_revision, cases, request_key, repeats=1, telegram_origin):
+    def _evaluate(self, owner, *, draft_id, expected_revision, cases, request_key, repeats=1, telegram_origin=None,
+                  selection=None):
         if type(repeats) is not int or not 1 <= repeats <= 3: raise ValueError('重复次数为 1 至 3')
         cases = validate_cases(cases)
         if not isinstance(draft_id, str) or not draft_id:
@@ -270,7 +294,8 @@ class SkillWorkbench:
                 if 'evaluation_protocol' in previous:
                     target['evaluation_protocol'] = previous['evaluation_protocol']
             return {**target, 'bundle': bundle, 'baseline': baseline, 'cases': cases, 'repeats': repeats}
-        return self._enqueue(owner, 'evaluation', prepare, request_key, telegram_origin=telegram_origin)
+        return self._enqueue(owner, 'evaluation', prepare, request_key, telegram_origin=telegram_origin,
+                             selection=selection)
 
     def latest_report(self, db, owner, draft_id, revision):
         return self._report_reviews(db, owner, SkillJobQueue.latest_report(db, owner, draft_id, revision, include_job_id=True))
@@ -709,9 +734,16 @@ class SkillWorkbench:
                     with closing(self.store.connect()) as db:
                         pending = db.execute("SELECT * FROM skill_auto_capture WHERE state='queued' ORDER BY created_at LIMIT 1").fetchone()
                     if pending:
-                        self._capture(dict(pending))
+                        try:
+                            outcome = self._capture(dict(pending))
+                            state = outcome if outcome in ("skipped", "failed") else "processed"
+                        except (sqlite3.Error, OSError):
+                            raise
+                        except Exception:
+                            state = "failed"
                         with closing(self.store.connect()) as db, db:
-                            db.execute("UPDATE skill_auto_capture SET state='processed' WHERE dispatch_id=?", (pending['dispatch_id'],))
+                            db.execute("UPDATE skill_auto_capture SET state=? WHERE dispatch_id=? AND state='queued'",
+                                       (state, pending['dispatch_id']))
                 worked = self.run_once(self._complete, bound_completion=self._bound_completion)
             except (sqlite3.Error, OSError):
                 if not Path(self.store.db_path).exists(): return
@@ -754,6 +786,10 @@ class SkillWorkbench:
         return SkillJobExecutor.call(complete, system, prompt)
 
     def _generation(self, job, payload, complete):
+        if (payload.get("conversation") or {}).get("source") == "unified":
+            with closing(self.store.connect()) as db:
+                db.execute("BEGIN")
+                payload = {**payload, "material": self._shared_material(db, job["owner_subject"], payload)}
         return self._job_executor().generation(job, payload, complete)
 
     def _evaluation(self, job, payload, complete):

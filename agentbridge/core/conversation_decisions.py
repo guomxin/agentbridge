@@ -62,6 +62,8 @@ def set_preference(db, subject, cid, choice):
         db.execute("INSERT INTO conversation_preferences VALUES(?,?)", (cid, json.dumps(choice)))
     from . import conversation_heads
     if conversation_heads.enabled(db, subject):
+        from .commit_notifications import mark_transaction_change
+        mark_transaction_change(db, user_subject=subject, topics=("conversation",))
         return  # Unified turns retain their own accepted preference.
     # Fence pending turns, including private updates received before the Web change.
     for row in db.execute(
@@ -470,8 +472,12 @@ def _prepare(db, service, claim, decision):
                 db.execute("INSERT OR IGNORE INTO conversation_summary_reads VALUES(?)", (tid,))
             for item in batch.summary:
                 compaction.inherit(db,tid,item,exact=True)
-            db.execute("UPDATE conversation_turn_contexts SET usage=? WHERE turn=?",
-                       (json.dumps(batch.usage),tid))
+            # Keep exact, bounded edges for later private method extraction.
+            # Do not make normal chat inherit every prior turn as a hard dependency.
+            origins = {r["id"]: compaction._hash(r) for r in batch.sources} if reference is None else {}
+            db.execute("""UPDATE conversation_turn_contexts SET usage=?,
+                       options=json_set(options,'$.historySources',json(?)) WHERE turn=?""",
+                       (json.dumps(batch.usage), json.dumps(origins), tid))
     elif reference is not None:
         compaction.inherit(db,tid,reference,exact=True)
     if decision or system:

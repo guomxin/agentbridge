@@ -108,10 +108,32 @@ def _telegram_route(workspace, db, account_id, owner, origin):
     return {**binding, "telegram_origin": origin}
 
 
-def snapshot(workspace, db, owner, *, source_dispatch=None, telegram_origin=None):
+def dispatch_selected(authoring, owner, body):
+    """A web-only routing envelope. The shared MCP argument schema stays unchanged."""
+    from agentbridge.core.skill_actions import parse_skill_action
+
+    if set(body) != {"action", "data", "hostSelection"} or body["action"] not in ("generate", "evaluate"):
+        raise ValueError("此操作不能选择模型宿主。")
+    args = parse_skill_action(body["action"], body["data"]).arguments
+    route = body["hostSelection"]
+    if not isinstance(route, dict) or args.get("automatic"):
+        raise ValueError("请在当前页面手动生成或评测。")
+    method = authoring.workbench._generate if body["action"] == "generate" else authoring.workbench._evaluate
+    return method(owner, **args, selection=route)
+
+
+def snapshot(workspace, db, owner, *, source_dispatch=None, telegram_origin=None, selection=None):
     account = db.execute(
         "SELECT account_id FROM workspace_accounts WHERE user_subject=?", (owner,)
     ).fetchone()
+    if selection is not None:
+        if (not account or source_dispatch or telegram_origin is not None or not isinstance(selection, dict)
+                or set(selection) != {"instanceId", "expectedRevision"}
+                or type(selection["expectedRevision"]) is not int
+                or not isinstance(selection["instanceId"], str) or not selection["instanceId"]):
+            raise ValueError("请确认当前页面的工作台宿主。")
+        return workspace.hosts.resolve(db, account[0], instance_id=selection["instanceId"],
+                                       expected_revision=selection["expectedRevision"], allow_selected=True)
     if account is None:
         if telegram_origin is not None:
             return _telegram_route(workspace, db, None, owner, telegram_origin)

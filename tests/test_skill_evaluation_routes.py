@@ -284,3 +284,41 @@ def test_existing_openclaw_private_author_needs_no_workspace_account(route):
     route.run()
     assert route.service.skill_authoring.workbench.jobs(owner, job["job_id"])["state"] == "succeeded"
     assert len(route.calls) == 4
+
+
+@pytest.mark.parametrize("action", ["generate", "evaluate"])
+def test_page_selection_is_checked_once_and_pinned_to_workspace_job(route, action):
+    from agentbridge.core import conversation_heads
+    from agentbridge.workspace.host_instances import HostInstanceConflict
+    from agentbridge.workspace.skill_model_route import dispatch_selected
+
+    app = route.app
+    authoring = route.service.skill_authoring
+    others = [host for host in HOSTS if host != route.host]
+    choice = route.select(others[0])
+    with app.store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        conversation_heads.activate(db, OWNER, {"fixture": {"channel": "web"}})
+    data = dict(route.data) if action == "evaluate" else {"material": "总结一项可复用的方法"}
+    data["request_key"] = "manual-" + action
+    selection = {"instanceId": route.instance, "expectedRevision": choice["revision"]}
+    body = {"action": action, "data": data, "hostSelection": selection}
+    with pytest.raises(HostInstanceConflict):
+        dispatch_selected(authoring, OWNER, {**body, "hostSelection": {**selection, "expectedRevision": -1}})
+    job = dispatch_selected(authoring, OWNER, body)
+    assert job["model_origin"] == {"channel": "workspace", "host": route.host, "instance": route.instance}
+    route.select(others[1])
+    assert dispatch_selected(authoring, OWNER, body)["job_id"] == job["job_id"]
+    if action == "evaluate":
+        route.run()
+        assert {call["host"] for call in route.calls} == {route.host}
+    else:
+        seen = []
+
+        def model(owner, binding, system, prompt):
+            seen.append((owner, binding["instance_id"]))
+            return {"text": json.dumps({"kind": "none", "summary": "合成回执"})}
+
+        assert authoring.workbench.run_once(None, bound_completion=model)
+        assert seen == [(OWNER, route.instance)]
+    assert authoring.workbench.jobs(OWNER, job["job_id"])["state"] == "succeeded"

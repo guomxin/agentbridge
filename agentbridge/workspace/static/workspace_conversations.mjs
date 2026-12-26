@@ -10,8 +10,10 @@ import { createTurnContext } from "./workspace_turn_context.mjs";
 
 export function conversationSelection(conversation, context = conversation?.context) {
   if (conversation?.create) return {conversation:{create:conversation.create,revision:conversation.revision}};
+  const preferenceRevision = conversation?.conversations?.find(c=>c.id===conversation.activeId)?.preferenceRevision;
   return conversation?.revision > 0
     ? {conversation: {id: conversation.activeId, revision: conversation.revision,
+      ...(preferenceRevision ? {preferenceRevision} : {}),
       ...(conversation.capabilities?.unified ? {epoch:conversation.epoch} : {}), ...(context ? {context} : {})}}
     : {};
 }
@@ -87,7 +89,7 @@ export function syncComposerGuard(state, form, {saving = false} = {}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, resetChat, alignHost, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, refreshPicker, resetChat, alignHost, syncSkillSources, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -98,8 +100,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const chat = $("#chat-messages");
   const path = "/api/conversations";
   const memory = createMemory({document,$,state,api,getScope,refresh});
-  const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
-  const directory=createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,request,sync,change,refresh,confirm});
+  const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage, resetComposer});
+  const directory=createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,resetComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   let inputs = [];
   let saving = false, polling = false;
@@ -182,6 +184,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       || (!state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web"));
     open.disabled = Boolean(saving || state.hostChanging || state.conversationSwitching || state.conversationBlocked);
     memory.sync();
+    syncSkillSources?.();
     directory?.update();
     const heading = $("#chat-title");
     heading.textContent = active?.title || "与智能体协作";
@@ -781,7 +784,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
         block("会话已在其他页面或设备上更改，请刷新对话后核对。");
         return false;
       }
+      const oldPreference = selected()?.preferenceRevision;
       state.conversation = result;
+      if (oldPreference !== selected()?.preferenceRevision) refreshPicker?.();
       sync();
       if (result.activeId || result.capabilities?.unified) {
         render();
@@ -819,6 +824,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         }
         state.conversation = result;
         render();
+        broadcastHead(result);
         toast("已更新此会话所有成员的默认助手设置。");
         return true;
       }
@@ -832,7 +838,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
       await reload(switching || (body.action === "clear" && Boolean(hasDraft)));
     } catch (error) {
       if (!scope.current()) return;
-      if (error.code === "CONVERSATION_CHANGED") block("会话已更改，请刷新对话后核对。");
+      if (preference && canFollow() && error.code === "CONVERSATION_CHANGED") {
+        toast("会话或默认助手已变化，正在刷新，请核对后再保存。", true);
+        deferSelection();
+      } else if (error.code === "CONVERSATION_CHANGED") block("会话已更改，请刷新对话后核对。");
       else if (preference && error.code === "INVALID_REQUEST") toast("默认助手未保存，请核对版本、模式和数据源。", true);
       else if (preference) block("未能确认会话设置，请刷新对话后核对。");
       else if (panel.open) status.textContent = error.message;
@@ -847,8 +856,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   function savePreference(skillChoice) {
     const active = selected();
-    if (!active?.available || !active.endpointIds.includes(currentWeb()?.id)) return;
-    return change({action:"preference", conversationId:active.id, skillChoice});
+    if (!active?.available || state.conversation.create || !active.endpointIds.includes(currentWeb()?.id)) return;
+    return change({action:"preference", conversationId:active.id, skillChoice,
+      ...(active.preferenceRevision ? {preferenceRevision:active.preferenceRevision} : {})});
   }
 
   function renderPanel() {

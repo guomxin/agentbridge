@@ -28,12 +28,14 @@ class SkillJobQueue:
         timestamp: Callable[[], str],
         validate_text: Callable[[object, str, int], str],
         now: Callable[[], datetime] | None = None,
+        validate_source: Callable | None = None,
     ) -> None:
         self._connect = connect
         self._event = event
         self._wake = wake
         self._timestamp = timestamp
         self._validate_text = validate_text
+        self._validate_source = validate_source
         self._now = now if now is not None else lambda: datetime.now(timezone.utc)
 
     def enqueue(self, owner, kind, payload: dict | Callable[[sqlite3.Connection, dict | None], dict], request_key):
@@ -153,6 +155,8 @@ class SkillJobQueue:
             payload = json.loads(row['payload_json'])
             if validate_target is not None:
                 validate_target(db, owner, payload)
+            if self._validate_source:
+                self._validate_source(db, owner, payload)
             if payload.get('automatic') and not self.auto_allowed(db, owner, payload['scope']):
                 raise PermissionError('自动沉淀已关闭')
             db.execute(
@@ -232,6 +236,8 @@ class SkillJobQueue:
             payload = json.loads(row['payload_json'])
             if payload.get('automatic') and not self.auto_allowed(db, row['owner_subject'], payload['scope']):
                 raise PermissionError('自动沉淀已关闭')
+            if self._validate_source:
+                self._validate_source(db, row['owner_subject'], payload)
             db.execute(
                 'UPDATE skill_jobs SET lease_until=?,progress_json=?,updated_at=? WHERE job_id=?',
                 ((self._now() + timedelta(minutes=5)).isoformat(),
@@ -260,6 +266,12 @@ class SkillJobQueue:
 
     def finish(self, job, result=None, error=None):
         with closing(self._connect()) as db, db:
+            if not error and self._validate_source:
+                db.execute("BEGIN IMMEDIATE")
+                payload = json.loads(job["payload_json"])
+                if payload.get("automatic") and not self.auto_allowed(db, job["owner_subject"], payload["scope"]):
+                    raise PermissionError("自动沉淀已关闭")
+                self._validate_source(db, job["owner_subject"], payload)
             db.execute(
                 "UPDATE skill_jobs SET state=?,result_json=?,error=?,claim_token=NULL,updated_at=? "
                 "WHERE job_id=? AND claim_token=? AND state='running'",

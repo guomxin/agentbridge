@@ -511,20 +511,31 @@ test("a rejected preference retains the selection and a stale revision blocks fu
   assert.equal(f.input.value, "草稿");
 });
 
-test("shared skill library uses the narrowed catalog and does not offer private methods in shared chat", async () => {
+test("shared catalog keeps private methods separate and reads actual load events independently", async () => {
+  let privateLoads = 0;
   const f = await fixture(), chosen = [], paths = [];
   const {$, document, state} = f;
   state.recentSkillEvents = [];
   const use = Object.assign(document.createElement("button"), {dataset:{section:"use"},classList:{toggle(){}}});
   $("#skill-sections").querySelectorAll = () => [use];
   const library = createSkillLibrary({$, document, state, getScope:() => f.scope,
-    api:async path => {paths.push(path); return catalog;}, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
-    personalMethods:{reset(){}, render(){}, load:assert.fail}, selectSkill:item => chosen.push(item.id)});
+    api:async path => {
+      paths.push(path);
+      return path.endsWith("/history") ? {items:[
+        {skill_id:"log-review",status:"succeeded"}, {skill_id:"log-review",status:"succeeded"},
+        {skill_id:"unassigned",status:"succeeded"}, {skill_id:"log-review",status:"failed"},
+      ]} : catalog;
+    }, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
+    personalMethods:{reset(){}, render(){}, load(){privateLoads++;}}, selectSkill:item => chosen.push(item.id)});
   library.bind();
   library.reset();
   await library.load();
   use.events.click();
-  assert.deepEqual(paths, ["/api/skills?shared=1"]);
+  assert.deepEqual(paths, ["/api/skills?shared=1", "/api/skills/history"]);
+  assert.ok(privateLoads);
+  $("#skill-order").value = "frequent";
+  $("#skill-order").events.change();
+  assert.match($("#skill-list").textContent, /近期加载 2 次/);
   assert.equal($("#skill-list").children.length,1);
   assert.match($("#skill-list").textContent, /人员编号____今天/);
   descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();
@@ -1600,4 +1611,25 @@ test("switching a unified page host keeps the same workspace and composer",async
     assert.deepEqual(f.reloads,[]);
     assert.deepEqual(f.sends,[]);
   } finally {f.scope.dispose();}
+});
+
+
+test("a provisional composer only changes this turn, never the conversation preference", async () => {
+  const f = await fixture();
+  f.state.conversation = {...f.state.conversation, create:{}, activeId:"draft",
+    conversations:[{id:"draft",epoch:0,available:true,endpointIds:["w1"]}]};
+  const {picker,save} = skillControls(f);
+  await picker.expand({disabled:true});
+  assert.equal(f.$("#composer-skill-default").hidden, true);
+  await save();
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(f.state.composerSkillChoice, {disabled:true});
+  assert.equal(f.state.conversationBlocked, false);
+});
+
+test("conversation sends carry the observed preference without changing head revision", () => {
+  const current = withSetting({disabled:true}, 7);
+  current.conversations[0].preferenceRevision="observed";
+  assert.equal(conversationSelection(current).conversation.preferenceRevision, "observed");
+  assert.equal(conversationSelection({...current, create:{}}).conversation.preferenceRevision, undefined);
 });

@@ -1,4 +1,5 @@
-// Mirror only safe ordinary plain-text drafts (never attachments, trusted form fields, or signed references) in sessionStorage.
+// Persist only plain text and public skill choices, never attachments or signed references.
+import {skillChoiceBinding} from "./workspace_skill_choice.mjs";
 const BLANK_DRAFT = "draft/0";
 
 export function draftKey(view) {
@@ -71,7 +72,7 @@ export function highlightSnippetParts(text, needle) {
   return parts;
 }
 
-export function createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,request,sync,change,refresh,confirm}) {
+export function createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,resetComposer,request,sync,change,refresh,confirm}) {
   const rail=$("#thread-directory");
   if (!rail?.querySelector) return;
   const history=$("#legacy-messages"), historyContent=$("#legacy-content");
@@ -339,26 +340,47 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     const prefix = storagePrefix();
     return prefix && key ? `${prefix}${key}` : null;
   }
-  function readStoredDraft(key) {
-    const sKey = storageKey(key);
-    if (!sKey) return "";
+  // Use a distinct key so old plain text, even pasted JSON, never becomes a selection.
+  const choiceKey = key => storageKey("with-skill:" + key);
+  const localKey = key => key.replace(/^with-skill:/, "");
+  function storedDraft(key) {
+    const plain = storageKey(key);
+    if (!plain) return null;
     try {
-      const value = globalThis.sessionStorage?.getItem(sKey);
-      return typeof value === "string" && value.length > 0 && value.length <= 20000 ? value : "";
-    } catch { return ""; }
+      const entry = globalThis.sessionStorage?.getItem(choiceKey(key));
+      const {value, choice} = entry ? JSON.parse(entry) : {value:globalThis.sessionStorage?.getItem(plain)};
+      if (typeof value !== "string" || !value.length || value.length > 20000) return null;
+      if (!entry) return {value};
+      if (choice?.disabled === true) return {value, choice:{disabled:true}};
+      const valid = typeof choice?.skill_id === "string" && typeof choice.version === "string" &&
+        [choice.profile, choice.source_id].every(v=>v===undefined || typeof v==="string");
+      // An unresolved choice must remain visible and prevent an automatic send.
+      return {value, choice:valid ? skillChoiceBinding(choice) : {skill_id:"!",version:""}};
+    } catch { return null; }
+  }
+  function readStoredDraft(key) {
+    return storedDraft(key)?.value || "";
   }
   function writeStoredDraft(key, text) {
-    const sKey = storageKey(key);
-    if (!sKey) return;
+    const plain = storageKey(key);
+    if (!plain) return;
+    removeStoredDraft(key);
+    if (!text || text.length > 20000) return;
+    const choice = state.composerSkillChoice;
     try {
-      if (text && text.length <= 20000) globalThis.sessionStorage?.setItem(sKey, text);
-      else globalThis.sessionStorage?.removeItem(sKey);
+      if (choice) globalThis.sessionStorage?.setItem(choiceKey(key), JSON.stringify({
+        value:text, choice:skillChoiceBinding(choice),
+      }));
+      else globalThis.sessionStorage?.setItem(plain, text);
     } catch {}
   }
   function removeStoredDraft(key) {
     const sKey = storageKey(key);
     if (!sKey) return;
-    try { globalThis.sessionStorage?.removeItem(sKey); } catch {}
+    try {
+      globalThis.sessionStorage?.removeItem(sKey);
+      globalThis.sessionStorage?.removeItem(choiceKey(key));
+    } catch {}
   }
   function hasParkedDraft(key) {
     return drafts.has(key) || Boolean(readStoredDraft(key));
@@ -410,7 +432,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
         if (storage) {
           for (const fullKey of Object.keys(storage)) {
             if (!fullKey.startsWith(prefix)) continue;
-            const key = fullKey.slice(prefix.length);
+            const key = localKey(fullKey.slice(prefix.length));
             if (!isValidKey(key)) storage.removeItem(fullKey);
           }
         }
@@ -429,7 +451,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
         const storage = globalThis.sessionStorage;
         if (storage) {
           for (const fullKey of Object.keys(storage)) {
-            if (fullKey.startsWith(prefix)) keys.add(fullKey.slice(prefix.length));
+            if (fullKey.startsWith(prefix)) keys.add(localKey(fullKey.slice(prefix.length)));
           }
         }
       } catch {}
@@ -546,6 +568,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     clearBtn.addEventListener("click", () => {
       state.restoredDraftNotice = null;
       input.value = "";
+      resetComposer?.();
       drafts.delete(key);
       removeStoredDraft(key);
       bar.replaceChildren();
@@ -573,9 +596,10 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
       return;
     }
     if (!input.value) {
-      const stored = readStoredDraft(key);
+      const stored = storedDraft(key);
       if (stored) {
-        input.value = stored;
+        input.value = stored.value;
+        if (stored.choice) restoreComposer(stored.choice);
         removeStoredDraft(key);
         renderDraftsBar();
         showRestoredDraftHint(key);
@@ -586,6 +610,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     const owner = state.account, previous = state.conversation;
     if (!owner || owner !== account || !previous || previous.create || !hasParkedDraft(BLANK_DRAFT)) return;
     const saved = drafts.get(BLANK_DRAFT);
+    const parked = saved || storedDraft(BLANK_DRAFT);
     const files = saved?.files || [];
     if (files.some(file => file.sharedConversation !== "draft")) {
       toast("附件所属会话已改变，请在原草稿中重新选择。", true);
@@ -599,11 +624,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
         previous.conversations.some(c => c.id === target.activeId) ||
         !target.conversations.some(c => c.id === target.activeId && c.available && c.epoch === 1) ||
         turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice || state.composerSkillTrial) return;
-    const value = saved?.value ?? readStoredDraft(BLANK_DRAFT);
+    const value = parked?.value;
     if (!saved && !value) return;
     input.value = value;
     state.composerAttachments = files.map(file => ({...file, sharedConversation: target.activeId}));
-    restoreComposer(saved?.choice);
+    restoreComposer(parked?.choice);
     discardDraft(BLANK_DRAFT);
     input.dispatchEvent?.(new Event("input"));
     showRestoredDraftHint(draftKey(target));
