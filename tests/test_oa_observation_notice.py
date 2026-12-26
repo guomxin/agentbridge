@@ -64,6 +64,54 @@ def test_local_only_once_per_owner_and_capability_across_transactions_and_days(h
     assert not ctx.workers and not ctx.read.called
 
 
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+def test_direct_workspace_notice_rechecks_binding_before_returning_detail(http_context, monkeypatch, host):
+    ctx = http_context
+    owner = "user-a"
+    account = ctx.accounts[owner]
+    aid = account["account_id"]
+    with ctx.app.store._connect() as db:
+        db.execute("UPDATE workspace_accounts SET endpoint_id=NULL WHERE account_id=?", (aid,))
+        db.execute("UPDATE client_endpoints SET state='revoked' WHERE endpoint_id=?", (account["endpoint_id"],))
+    directory = ctx.app.hosts
+    directory.save_instance("office", host_type=host, display_name="office", route_ref="route-office",
+                            adapter_version="0.4.2", state="enabled", subjects=[owner], expected_revision=0,
+                            actor="admin", reason="synthetic test")
+    endpoint, _ = ctx.service.tasks.ensure_endpoint(
+        user_subject=owner, agent_host=host, account_id=aid, token_id="test", client_type="web",
+        external_subject=aid, endpoint_key="direct-web", conversation_ref="direct-session")
+    directory.bind(aid, "office", endpoint_id=endpoint["endpoint_id"], credential_ref="cred-synthetic")
+    assert directory.choices(aid)["default_instance_id"] == "office"
+    assert _send(ctx)
+    status, _, page = request(ctx, "GET", PATH)
+    assert status == 200
+    notice, = page["items"]
+    assert notice["kind"] == "observation" and not notice["read"]
+    detail = PATH + "?detail=" + notice["id"]
+    mark = {"ids": [notice["id"]]}
+    assert "3 个有效样本" in request(ctx, "GET", detail)[2]["item"]["text"]
+    assert request(ctx, "GET", detail, subject="user-b")[0] == 400
+    assert request(ctx, "POST", PATH + "/read", subject="user-b", body=mark)[0] == 400
+    assert request(ctx, "POST", PATH + "/read", body=mark)[0] == 200
+    assert request(ctx, "GET", detail)[2]["item"]["read"]
+    assert request(ctx, "GET", PATH + "?view_instance=office")[0] == 400
+
+    # Revocation between resolving a private body and writing the HTTP response must win.
+    original = ctx.app.notifications
+
+    def revoke_after_read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with ctx.app.store._connect() as db:
+            db.execute("UPDATE client_endpoints SET state='revoked' WHERE endpoint_id=?", (endpoint["endpoint_id"],))
+        return result
+
+    monkeypatch.setattr(ctx.app, "notifications", revoke_after_read)
+    status, _, rejected = request(ctx, "GET", detail)
+    assert status == 401 and "item" not in rejected
+    assert request(ctx, "GET", PATH)[0] in (401, 403)
+    assert not ctx.workers and not ctx.read.called
+
+
 def test_read_permission_and_oa_rebinding_gate_publication_detail_and_receipts(http_context):
     ctx = http_context
     assert _send(ctx)

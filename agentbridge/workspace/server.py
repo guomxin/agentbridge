@@ -371,6 +371,10 @@ def create_workspace_http_server(
                         if (set(query) - {"feed", "detail", "before"}
                                 or any(len(values) != 1 or not values[0].strip() for values in query.values())):
                             raise ValueError("请重新打开通知。")
+                        # A standalone host has no legacy OpenClaw endpoint. Pin its
+                        # authorized binding for the session recheck after reading.
+                        if not account.get("endpoint_id"):
+                            account = {**account, "_workspace_view_instance": application.store.view_instance_id(account)}
                         result = application.notifications(account, **{k: _query_value(query, k) for k in query})
                     elif route.path == "/api/today":
                         result = application.today(account)
