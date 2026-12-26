@@ -48,6 +48,21 @@ class SkillAuthoringTests(unittest.TestCase):
         self.assertIsNone(self.s.user_grants.get('alice'))
         self.s.skills.bind('alice',d['skill_id'],'use')
 
+    def test_preview_matches_published_catalog_and_frozen_review_profiles(self):
+        from agentbridge.core.conversation_skills import preview, shared_catalog
+        d = self.draft()
+        modes = self.a.workbench.inspect("alice", d["draft_id"])["conversation_modes"]
+        self.assertEqual(modes["use"]["mode"], "text")
+        request = self.submit(d)
+        self.assertEqual(self.a.review_detail(request["request_id"])["conversation_modes"], modes)
+        self.approve(request)
+        self.assertEqual([item["id"] for item in shared_catalog(self.s, "alice")["items"]], [d["skill_id"]])
+        for sid, profile, expected in (("log-review", "review", "logs"), ("oa-pending", "single", "task")):
+            bundle = self.s.skills.registry.get(sid)
+            self.assertEqual(preview(self.s, bundle)[profile]["mode"], expected)
+            self.assertEqual(preview(self.s, {**bundle, "content_hash": "new"})[profile]["mode"], "separate")
+        self.assertIsNone(self.s.user_grants.get("alice"))
+
     def test_idempotency_and_revision(self):
         args={'proposal':self.proposal,'request_key':'one'}
         d=self.a.save('alice',**args)
@@ -84,6 +99,7 @@ class SkillAuthoringTests(unittest.TestCase):
         request = self.a.submit('alice', draft_id=draft['draft_id'], expected_revision=1,
                                 request_key='preview-only', reason='仅申请预览', profiles=['preview'])
         self.assertEqual(self.a.review_detail(request['request_id'])['profiles'], ['preview'])
+        self.assertEqual(list(self.a.review_detail(request["request_id"])["conversation_modes"]), ["preview"])
         self.a.withdraw('alice', request['request_id'])
         self.a.save('alice', draft_id=draft['draft_id'], expected_revision=1,
                     proposal={**proposal, 'instructions': '新修订需重新试用。'}, request_key='coverage-revision')

@@ -60,10 +60,10 @@ function cardMessage(message, task) {
   return message;
 }
 
-function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
+function preferenceLabel({skillChoice:choice, skillName, skillMode, sourceName}) {
   if (!choice) return "自动匹配";
   if (choice.disabled) return "已关闭自动匹配";
-  return [skillName || choice.skill_id, choice.version, profileLabel(choice.profile), sourceName || choice.source_id].filter(Boolean).join(" · ");
+  return [skillName || choice.skill_id, choice.version, profileLabel(choice.profile, skillMode), sourceName || choice.source_id].filter(Boolean).join(" · ");
 }
 
 export function syncComposerGuard(state, form, {saving = false} = {}) {
@@ -89,7 +89,7 @@ export function syncComposerGuard(state, form, {saving = false} = {}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, refreshPicker, resetChat, alignHost, syncSkillSources, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, refreshPicker, resetChat, alignHost, syncSkillSources, appendSkillFeedback, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -103,6 +103,15 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage, resetComposer});
   const directory=createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,resetComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
+  const feedback = new Map();
+  function releaseNode(key) {
+    feedback.get(key)?.();
+    feedback.delete(key);
+    nodes.delete(key);
+  }
+  function clearNodes() {
+    for (const key of nodes.keys()) releaseNode(key);
+  }
   let inputs = [];
   let saving = false, polling = false;
   const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
@@ -161,7 +170,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     saving = false;
     inputs = [];
     title.value = "";
-    nodes.clear();
+    clearNodes();
     clearSendError();
     $("#conversation-list").replaceChildren();
     $("#conversation-endpoints").replaceChildren();
@@ -247,7 +256,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     clearSendError();
     sync();
     chat.replaceChildren();
-    nodes.clear();
+    clearNodes();
     notice.hidden = false;
     notice.textContent = message;
   }
@@ -482,7 +491,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   // timeline, task cards or dispatch history into the shared conversation.
   function render() {
     if (!selected()?.available) {
-      nodes.clear();
+      clearNodes();
       turn.suspend();
       if (state.conversation?.capabilities?.unified && state.conversation.access === "choose") {
         const card = document.createElement("section");
@@ -528,18 +537,36 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const item = state.conversation.conversations.find(c => c.id === origin.id && c.available);
         return item && {id:item.id, title:item.title, created:origin.created};
       }).filter(Boolean);
-      const key = "shared:" + state.conversation.activeId + ":" + selected().epoch + ":" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
+      const use = message.role === "assistant" && message.skillUse;
+      const skillKey = use ? use.event_id + "/" + (use.feedback?.receipt?.feedback_id || "") : "";
+      const key = "shared:" + state.conversation.activeId + ":" + selected().epoch + ":" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + skillKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
       keys.add(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
         const skill = message.role === "assistant" && message.skill;
         const sourceLabel = [message.role === "user" && hostName(message), channel,
-          ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile), skill.source_id] : []),
+          ...(skill ? [skill.name || skill.id, skill.version, profileLabel(skill.profile, skill.conversation_mode), skill.source_id,
+            {picker:"本轮选择", named:"按名称或 ID 指定", default:"会话默认", auto:"自动匹配",
+              original:"沿用原任务或引用", proposal:"中央核验提案"}[skill.via]] : []),
         ].filter(Boolean).join(" · ");
         const rendered = origins.length
           ? {...message, text:"其他会话有匹配记录。请进入原会话核对后继续，本次未办理。"}
           : cardMessage(message, linked);
         const node = messageElement({...rendered, timestamp:message.createdAt, sourceLabel});
+        if (skill?.read) {
+          const read = skill.read;
+          const period = read.date_basis === "comment_created_at" ? "评论发表日期" : "日志日期";
+          const kind = read.capability === "database.comments.analyze" ? "评论" : "日志";
+          const note = document.createElement("p");
+          note.className = "skill-read-note";
+          note.textContent = `中央已读取 ${read.matching} 条${kind} · ${period}从 ${read.start_date} 至 ${read.end_date_exclusive}（不含）`
+            + (skill.id === "similar-cases" ? " · 未另行补查" : "");
+          node.append(note);
+        }
+        if (skill && use && appendSkillFeedback) {
+          const release = appendSkillFeedback(node, {...skill, ...use});
+          if (release) feedback.set(key, release);
+        }
         if (message.oaRows) appendSelection(node,message.oaRows);
         for (const origin of origins) {
           const button = document.createElement("button");
@@ -559,7 +586,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       rows.push(nodes.get(key));
     }
-    for (const key of nodes.keys()) if (!keys.has(key)) nodes.delete(key);
+    for (const key of nodes.keys()) if (!keys.has(key)) releaseNode(key);
     if (!state.activeStreams.size) for (const item of state.conversation.pendingTurns||[]) {
       const display = state.hostChoices?.items?.find(h => h.instance_id === item.instance)?.display_name
         || state.conversation.endpoints?.find(e => e.instanceId === item.instance)?.label?.split(" · ")[0]
@@ -727,7 +754,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     state.activeStreams.clear();
     turn.reset();
     memory.reset();
-    nodes.clear();
+    clearNodes();
     clearSendError();
     state.liveMessages.clear();
     state.localMessages.clear();

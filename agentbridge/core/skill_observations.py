@@ -54,6 +54,38 @@ def record_round(store, owner, binding_id, summary):
                    (json.dumps(summary), owner, binding_id))
 
 
+def directory_usage(db, owner, catalog):
+    """The last 50 loads projected onto currently usable modes. No legacy message or event details."""
+    active = {(i["id"], i["version"], name): profile
+              for i in catalog["items"] for name, profile in i["profiles"].items()}
+    result = []
+    for row in db.execute("""
+        WITH recent AS (
+            SELECT * FROM skill_load_events WHERE user_subject=? ORDER BY created_at DESC, rowid DESC LIMIT 50
+        )
+        SELECT e.created_at, b.skill_id, b.version, b.profile,
+               json_extract(b.settings_json,'$.source_id') AS source,
+               json_extract(e.payload_json,'$.read_summary.coverage') AS coverage,
+               (SELECT count(*) FROM skill_task_bindings s
+                 JOIN agent_tasks t ON t.task_id=s.task_id AND t.user_subject=s.user_subject
+                 JOIN conversation_business_tasks c ON c.task_id=t.task_id AND c.subject=t.user_subject
+                 WHERE s.binding_id=b.binding_id AND s.user_subject=b.user_subject AND c.binding=b.binding_id
+                   AND c.kind IN ('single','batch','fill') AND t.status='succeeded') AS finished
+        FROM recent e JOIN skill_bindings b ON e.dedupe_key=b.binding_id AND e.user_subject=b.user_subject
+        WHERE b.revoked=0 AND json_extract(e.payload_json,'$.status')='succeeded'
+          AND json_extract(e.payload_json,'$.skill_id')=b.skill_id
+          AND json_extract(e.payload_json,'$.profile')=b.profile
+          AND json_extract(e.payload_json,'$.version')=b.version
+        ORDER BY e.created_at DESC""", (owner,)):
+        profile = active.get((row["skill_id"], row["version"], row["profile"]))
+        if not profile or (row["source"] and row["source"] not in profile["sources"]):
+            continue
+        result.append(dict(skill_id=row["skill_id"], status="succeeded", created_at=row["created_at"],
+                           completed_reads=int(row["coverage"] in ("complete", "empty")),
+                           finished_tasks=row["finished"]))
+    return result
+
+
 def observed_usage(db, owner, *, limit=1000):
     """Bounded sample, no raw rejected skill labels, prompts or subject identifiers."""
     scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())

@@ -377,6 +377,7 @@ class SkillWorkbench:
                 break
 
     def inspect(self, owner, draft_id):
+        from .conversation_skills import preview
         draft = self.authoring.get(owner, draft_id)
         with closing(self.store.connect()) as db:
             pub = db.execute('SELECT version,payload_json FROM skill_versions WHERE skill_id=? ORDER BY rowid DESC LIMIT 1', (draft['skill_id'],)).fetchone()
@@ -404,6 +405,7 @@ class SkillWorkbench:
         regression = self.regression(owner, draft_id)
         source = self.jobs(owner, regression['job_id'])['result'] if regression and report else None
         return {'diagnostics': diagnostics(draft['bundle']), 'diff': bundle_diff(before, draft['bundle']),
+                'conversation_modes': preview(self.authoring.service, draft["bundle"]),
                 'published_version': pub['version'] if pub else None,
                 'evaluation': ({**report, 'display_scores': report_score_counts(report)}
                                if report and isinstance(report.get('scores'), dict) else report),
@@ -525,6 +527,29 @@ class SkillWorkbench:
             raise KeyError('使用记录与原版本绑定不一致')
         return row
 
+    def _load_feedback_state(self, db, owner, event_id):
+        fid = str(uuid5(NAMESPACE_URL, _json(['agentbridge.load-feedback.v1', owner, event_id])))
+        row = db.execute("""SELECT f.*,c.profile FROM skill_feedback f JOIN skill_feedback_context c USING(feedback_id)
+                            WHERE f.feedback_id=? AND f.owner_subject=?""", (fid, owner)).fetchone()
+        return {'available': row is None, 'receipt': self._task_receipt(row) if row else None}
+
+    def turn_feedback(self, db, owner, turn_id, skill):
+        """Only called for a visible, reauthorized answer. Never expose the private binding."""
+        event = db.execute("""SELECT e.event_id FROM conversation_decisions d
+            JOIN skill_load_events e ON e.dedupe_key=json_extract(d.proof,'$.binding_id')
+            WHERE d.turn=? AND e.user_subject=? AND json_extract(d.proof,'$.turn_id')=d.turn""",
+            (turn_id, owner)).fetchone()
+        if not event:
+            return None
+        try:
+            row = self._load_feedback_context(db, owner, event["event_id"])
+        except KeyError:
+            return None
+        if (row["revoked"] or row["skill_id"] != skill["id"]
+                or (row["profile"], row["version"]) != (skill["profile"], skill["version"])):
+            return None
+        return {"event_id": event["event_id"], "feedback": self._load_feedback_state(db, owner, event["event_id"])}
+
     def load_feedback_history(self, owner):
         items = self.store.load_history(owner)
         with closing(self.store.connect()) as db:
@@ -543,9 +568,7 @@ class SkillWorkbench:
                         if summary: item["read_summary"] = summary
                     except (KeyError, SkillRejected, PermissionError):
                         pass
-                fid = str(uuid5(NAMESPACE_URL, _json(['agentbridge.load-feedback.v1', owner, item['event_id']])))
-                row = db.execute('SELECT f.*,c.profile FROM skill_feedback f JOIN skill_feedback_context c USING(feedback_id) WHERE f.feedback_id=? AND f.owner_subject=?', (fid, owner)).fetchone()
-                item['feedback'] = {'available': row is None, 'receipt': self._task_receipt(row) if row else None}
+                item['feedback'] = self._load_feedback_state(db, owner, item['event_id'])
         return items
 
     def record_load_feedback(self, owner, event_id, *, rating, comment, request_key):

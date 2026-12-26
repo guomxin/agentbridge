@@ -12,9 +12,9 @@ const examples = new Map([
 const sharedExamples = new Map([
   ["oa-work-log", "请根据昨天的 OA 已办和已发准备填写工作日志，先核对，不提交。"],
   ["oa-pending", "办理第 1 条待办。"],
-  ["log-review", "请总结人员编号____今天的工作日志，分开展示成果和待办。"],
+  ["log-review", "请总结人员编号____今天的工作日志，分点列出。"],
   ["issue-tracking", "从人员编号____今天的工作日志中追踪接口联调进展。"],
-  ["similar-cases", "在人员编号____今天的工作日志中查找类似接口超时的案例。"],
+  ["similar-cases", "在人员编号____今天的工作日志中查找接口超时的相似案例。"],
 ]);
 
 const oneTurnOnly = choice => ["oa-pending", "oa-work-log"].includes(choice?.skill_id);
@@ -29,9 +29,11 @@ function available(item) {
   return item.assigned !== false && item.status !== "disabled" && skillCatalogModes(item.profiles).some(mode => mode.usable);
 }
 
-async function readCatalog(api, scope, state) {
-  const shared = Boolean(state.conversation?.activeId);
-  const result = await api(shared ? "/api/skills?shared=1" : "/api/skills", {scope});
+const isShared = state => Boolean(state.conversation?.activeId || state.conversation?.capabilities?.unified);
+
+async function readCatalog(api, scope, state, usage = false) {
+  const shared = isShared(state);
+  const result = await api(shared ? "/api/skills?shared=1" + (usage ? "&usage=1" : "") : "/api/skills", {scope});
   scope.assertCurrent();
   if (!shared) return result;
   // The server narrows the execution profiles. The picker never accepts drafts
@@ -60,8 +62,10 @@ export function skillDirectory(items, events, query = "", filter = "all", shared
   const counts = new Map();
   for (const event of events) {
     if (event.status !== "succeeded") continue;
-    const usage = counts.get(event.skill_id) || {count:0, last:event.created_at || ""};
+    const usage = counts.get(event.skill_id) || {count:0, reads:0, finished:0, last:event.created_at || ""};
     usage.count++;
+    usage.reads += event.completed_reads || 0;
+    usage.finished += event.finished_tasks || 0;
     counts.set(event.skill_id, usage);
   }
   const term = query.trim().toLowerCase();
@@ -146,7 +150,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
     assistant.value = choice?.disabled ? "-" : choice?.skill_id && !item ? "!" : item?.id || "";
     mode.hidden = !item || (eligible.length === 1 && active === eligible[0].id);
     mode.replaceChildren(option("", "按提问选择模式"));
-    for (const entry of modes) mode.append(option(entry.id, profileLabel(entry.id), !entry.usable));
+    for (const entry of modes) mode.append(option(entry.id, profileLabel(entry.id, item.profiles[entry.id].conversation_mode), !entry.usable));
     mode.value = active;
     source.hidden = !sources.length;
     source.replaceChildren(option("", "按提问确认来源"));
@@ -157,7 +161,7 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
       : choice.disabled ? "关闭会话自动匹配" : "设为会话默认";
     if (!valid) notice.textContent = "原助手版本、模式或来源已变化，请重新选择。";
     else if (item) {
-      const label = !mode.hidden || !active ? "" : " · " + profileLabel(active);
+      const label = !mode.hidden || !active ? "" : " · " + profileLabel(active, item.profiles[active]?.conversation_mode);
       const hint = current && oneTurnOnly(choice) ? "。请在原任务的可信卡中核对和授权。"
         : current && sources.length ? "。查询日志时请写明人员编号和日期。" : "";
       notice.textContent = "仅本轮 · " + item.version + label + hint;
@@ -291,9 +295,9 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     if (!catalog) return;
     list.replaceChildren();
     const rows = skillDirectory(catalog.items, state.recentSkillEvents, search.value, order.value,
-      Boolean(state.conversation?.activeId));
+      isShared(state));
     if (!rows.length) {
-      const message = !catalog.items.length && state.conversation?.activeId ? "暂无可在共享会话使用的助手。"
+      const message = !catalog.items.length && isShared(state) ? "暂无可在共享会话使用的助手。"
         : !catalog.items.length ? "尚未分配业务助手，请联系管理员配置。原有查询仍可在对话中使用。"
         : search.value.trim() ? "没有匹配的业务助手，请尝试其他关键词。"
         : order.value === "frequent" ? "最近的记录中还没有使用两次及以上的助手。" : "暂无最近使用的助手。";
@@ -303,7 +307,9 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
       const card = document.createElement("article");
       card.className = "skill-card";
       const status = item.status === "disabled" ? "已停用" : !usable ? "当前不可用" : item.status === "trial" ? "试用 · 结果请结合来源核对" : "可用";
-      const recent = usage ? " · 近期加载 " + usage.count + " 次" : "";
+      let recent = usage ? " · 近期加载 " + usage.count + " 次" : "";
+      if (usage?.reads) recent += " · 完整读取 " + usage.reads + " 次";
+      if (usage?.finished) recent += " · 办理任务成功 " + usage.finished + " 个";
       card.append(element("h3", item.name), element("p", item.description), element("p", status + recent));
       if (modes.length > 1 || modes.some(mode => mode.show)) {
         const modesList = document.createElement("ul");
@@ -333,18 +339,20 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
     const scope = getScope().replace("skills-list");
     catalog = null;
     list.textContent = "正在加载助手…";
-    $("#skill-library-scope").textContent = state.conversation?.activeId
+    $("#skill-library-scope").textContent = isShared(state)
       ? "OA 办理和工作日志助手仅供本轮选择。可在共享会话中续办原任务，提交前需本人核对和授权。"
       : "选择助手后描述需求，业务操作仍按你的权限执行。";
     personalMethods?.load();
     try {
+      const shared = isShared(state);
       const [result, history] = await Promise.all([
-        readCatalog(api, scope, state),
-        api("/api/skills/history", {scope}).catch(() => null),
+        readCatalog(api, scope, state, true),
+        shared ? null : api("/api/skills/history", {scope}).catch(() => null),
       ]);
       scope.assertCurrent();
-      state.recentSkillEvents = history?.items || [];
-      if (!history) $("#skill-library-scope").textContent += " 近期使用记录暂时无法加载。";
+      const recent = shared ? result.recent_usage : history?.items;
+      state.recentSkillEvents = recent || [];
+      if (!recent) $("#skill-library-scope").textContent += " 近期使用记录暂时无法加载。";
       catalog = result;
       render();
     } catch (error) {

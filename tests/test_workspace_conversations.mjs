@@ -521,21 +521,21 @@ test("shared catalog keeps private methods separate and reads actual load events
   const library = createSkillLibrary({$, document, state, getScope:() => f.scope,
     api:async path => {
       paths.push(path);
-      return path.endsWith("/history") ? {items:[
-        {skill_id:"log-review",status:"succeeded"}, {skill_id:"log-review",status:"succeeded"},
+      return {...catalog, recent_usage:[
+        {skill_id:"log-review",status:"succeeded",completed_reads:1}, {skill_id:"log-review",status:"succeeded"},
         {skill_id:"unassigned",status:"succeeded"}, {skill_id:"log-review",status:"failed"},
-      ]} : catalog;
+      ]};
     }, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
     personalMethods:{reset(){}, render(){}, load(){privateLoads++;}}, selectSkill:item => chosen.push(item.id)});
   library.bind();
   library.reset();
   await library.load();
   use.events.click();
-  assert.deepEqual(paths, ["/api/skills?shared=1", "/api/skills/history"]);
+  assert.deepEqual(paths, ["/api/skills?shared=1&usage=1"]);
   assert.ok(privateLoads);
   $("#skill-order").value = "frequent";
   $("#skill-order").events.change();
-  assert.match($("#skill-list").textContent, /近期加载 2 次/);
+  assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次/);
   assert.equal($("#skill-list").children.length,1);
   assert.match($("#skill-list").textContent, /人员编号____今天/);
   descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();
@@ -543,12 +543,14 @@ test("shared catalog keeps private methods separate and reads actual load events
 });
 
 test("shared answers identify the skill actually used by the responding host without displaying internal proof", async () => {
-  const used = {id:skill.id, name:skill.name, version:"1.2.3", profile:"review", source_id:"mine", content_hash:"private-hash"};
+  const used = {id:skill.id, name:skill.name, version:"1.2.3", profile:"review", source_id:"mine", content_hash:"private-hash",
+    via:"default", read:{start_date:"2026-08-30", end_date_exclusive:"2026-08-31", matching:4}};
   const f = await fixture({...active, messages:active.messages.map(row => ({...row, skill:used}))});
   f.ui.render();
   const chat = f.$("#chat-messages");
   assert.doesNotMatch(chat.children[0].textContent, /日志总结/);
   assert.match(chat.children[1].textContent, /NanoBot.*Telegram.*日志总结.*1.2.3.*总结与复核.*mine/);
+  assert.match(chat.children[1].textContent, /会话默认.*中央已读取 4 条日志.*2026-08-30 至 2026-08-31（不含）/);
   assert.doesNotMatch(chat.textContent, /private-hash/);
   f.data = {...active, messages:[]};
   await f.ui.refresh();

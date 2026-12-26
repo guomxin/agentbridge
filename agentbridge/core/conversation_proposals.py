@@ -702,9 +702,13 @@ def _execute_taihua_log_query(service, subject, token, host, claim, args, *, tod
         )
     # Validate the ENTIRE original scope first. A proposal cannot choose among
     # several sources, discard a filter, add comments, or narrow a week to a day.
+    original_source = skill_logs._source(catalog, raw_norm, allowed_sources, None)
+    if original_source is None:
+        return quality.direct("请明确本轮唯一的已授权日志来源，本次未查询。",
+                              "clarify", "SKILL_LOG_SOURCE", purpose="logs")
     query_msg = re.sub(r"(?:具体)?工作进展", "工作日志", raw_norm).replace("复盘", "总结")
     try:
-        scope = skill_logs.scope_for(catalog, query_msg, allowed_sources, None, today)
+        scope = skill_logs.scope_for(catalog, query_msg, allowed_sources, original_source, today)
     except SkillRejected as exc:
         return quality.direct(str(exc), "clarify", exc.code, purpose="logs")
     source_id = scope["source_id"]
@@ -772,6 +776,8 @@ def _commit_proposal(store, service, pclaim: ProposalClaim, *, effective_action:
         )
         if not decision:
             decision = quality.direct("当前无法核实该业务请求，请明确具体操作。本次未执行。", "clarify", "proposal_empty")
+        if decision.get("skill"):
+            decision["skill"]["via"] = "proposal"
         prepared = decisions._prepare(db, service, claim_obj, decision)
         if prepared.get("mode") != "shared":
             return prepared

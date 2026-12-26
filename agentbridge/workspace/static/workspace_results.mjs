@@ -386,7 +386,8 @@ export function displayTaskTitle(value) {
   );
 }
 
-export function skillProfileLabel(profile) {
+export function skillProfileLabel(profile, mode) {
+  if (mode === "text" && ["fill", "single", "batch"].includes(profile)) return "文字处理 · " + profile;
   return ({use: "使用", review: "总结与复核", track: "进展追踪", search: "相似案例检索",
     preview: "草稿预览", fill: "准备填写", single: "单项办理", batch: "批量办理"})[profile] || profile || "";
 }

@@ -701,10 +701,16 @@ class AdminControlPlane:
 
     def skill_config(self, user_subject=None):
         from agentbridge.core.business_skills import skill_catalog
+        from agentbridge.core.conversation_skills import preview
         if user_subject:
             self.user_grant_config(user_subject)
-            return {"user_subject": user_subject, **skill_catalog(self.service, user_subject, include_all=True),
-                    **self.service.skills.config("user:" + user_subject)}
+            catalog = skill_catalog(self.service, user_subject, include_all=True)
+            bundles = self.service.skills.all_items()
+            for item in catalog["items"]:
+                bundle = bundles.get(item["id"])
+                if bundle and bundle["content_hash"] == item["content_hash"]:
+                    item["conversation_modes"] = preview(self.service, bundle, item["profile_choices"])
+            return {"user_subject": user_subject, **catalog, **self.service.skills.config("user:" + user_subject)}
         return {**self.service.skills.config("global"), "items": [
             {"id": sid, "name": item["manifest"]["name"], "version": item["manifest"]["version"],
              "default_status": item["manifest"].get("status", "trial")}

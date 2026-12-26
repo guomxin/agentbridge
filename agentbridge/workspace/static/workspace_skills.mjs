@@ -5,7 +5,10 @@ import { skillReportHtml, skillProgressHtml, skillOriginHtml, comparisonText, sk
 import { createSkillConfigurationEditor, configurationProposal } from "./workspace_skill_editor.mjs";
 
 const profileLabels = {preview: "草稿预览", fill: "准备填单", review: "总结与复核", track: "进展追踪", search: "案例检索", single: "单项办理", batch: "批量办理", use: "使用"};
-export const profileLabel = profile => Object.hasOwn(profileLabels, profile) ? profileLabels[profile] : profile;
+export function profileLabel(profile, mode) {
+  if (mode === "text" && ["fill", "single", "batch"].includes(profile)) return "文字处理 · " + profile;
+  return Object.hasOwn(profileLabels, profile) ? profileLabels[profile] : profile;
+}
 
 async function readDraftImport(file) {
   if (file.size > 1024 * 1024) throw new Error('文件不能超过 1 MiB。');
@@ -32,7 +35,7 @@ export function skillCatalogModes(profiles) {
     const missing = state.missing || [];
     const usable = !missing.length && Boolean(state.available || state.needs_source);
     const note = missing.length ? `当前不可用（${missing.join('；')}）` : state.needs_source ? '使用时需选择数据源' : usable ? '' : '当前不可用';
-    return {id, usable, text: [profileLabel(id), state.description, note].filter(Boolean).join(' · '),
+    return {id, usable, text: [profileLabel(id, state.conversation_mode), state.description, note].filter(Boolean).join(' · '),
       show: Boolean(state.description || note)};
   });
 }
@@ -294,7 +297,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         <details class="skill-config"><summary>高级设置 · 适用场景、模式、执行范围与参考资料</summary>
         ${[["use_when","适用场景"],["not_for","不适用场景"],["output","输出结果"]].map(([k,t])=>`<label>${t}<textarea name="${k}" required maxlength="500">${escapeHtml(m.selection[k])}</textarea></label>`).join("")}
         <div id="skill-configuration"></div></details>
-        <label>试用或启用模式<select id="draft-test-profile">${Object.keys(m.profiles).map(p => `<option value="${escapeHtml(p)}">${escapeHtml(profileLabel(p))}（${escapeHtml(p)}）</option>`).join("")}</select></label>
+        <div id="skill-conversation-modes" class="skill-config"></div>
+        <label>试用或启用模式<select id="draft-test-profile">${Object.keys(m.profiles).map(p => `<option value="${escapeHtml(p)}">${escapeHtml(profileLabel(p, d.personal_method?.eligible ? "text" : null))}（${escapeHtml(p)}）</option>`).join("")}</select></label>
         <div class="draft-actions"><button type="submit">保存新修订</button><button type="button" id="draft-test" class="secondary">试用已保存修订 ${d.revision}</button><button type="button" id="draft-export" class="secondary">导出</button><button type="button" id="draft-archive" class="secondary">归档</button></div></fieldset><p id="draft-detail-error" role="alert" aria-live="assertive"></p></form>
         ${d.personal_method ? `<section class="draft-editor"><h4>个人方法 · 仅限本人</h4>
           <p id="personal-state" role="status"></p>
@@ -363,7 +367,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           $("#personal-state").textContent = d.state === "archived" ? "已归档，个人方法已停用。" :
             method.revision !== d.revision ? "修订已变更，需刷新后重新启用。" :
             !eligible ? "含业务依赖或执行能力，不能直接启用。请完成下方正式发布审批。" :
-            (method.enabled ? "已启用修订 " + d.revision + " · " + profileLabel(method.profile) + "。可前往「使用助手」处理文字。"
+            (method.enabled ? "已启用修订 " + d.revision + " · " + profileLabel(method.profile, "text") + "。可前往「使用助手」处理文字。"
               : "可启用已保存的修订，在工作台单独处理文字。") +
             "仅本人可用，不调用业务工具。保存新修订或归档即停用。共享与业务操作须另行审批。";
         }
@@ -409,6 +413,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         for(const profile of Object.keys(proposal.profiles)){const option=document.createElement('option');option.value=profile;option.textContent=profileLabel(profile);trialSelect.append(option);}
         trialSelect.value=Object.hasOwn(proposal.profiles,selectedMode)?selectedMode:Object.keys(proposal.profiles)[0];
         coverage = null;
+        $("#skill-conversation-modes").replaceChildren();
         $("#skill-publication-profiles").innerHTML = "<legend>本次发布模式</legend><p>新修订需重新核对样例。</p>";
         if (reviewDirty()) throw new Error(`修订 ${d.revision} 已保存，但复核说明又有修改；请先保存复核，再刷新报告。`);
         retainedEvaluation = {value: readEvaluation(), baseline: savedEvaluation};
@@ -804,6 +809,15 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     scope.assertCurrent();
     if (d.revision !== revision) return;
     const root=$('#skill-quality-panel');if(!root)return;
+    const channels = Object.entries(quality.conversation_modes || {});
+    const savedProfileLabel = (id, withCode = false) => {
+      const label = profileLabel(id, quality.conversation_modes?.[id]?.mode);
+      return withCode && label !== id && !label.endsWith(" · " + id) ? label + "（" + id + "）" : label;
+    };
+    for (const option of $("#draft-test-profile").options || []) option.textContent = savedProfileLabel(option.value);
+    $('#skill-conversation-modes').innerHTML = channels.length ?
+      `<h4>统一会话 · 已保存修订 ${d.revision}</h4><ul>${channels.map(([key, info]) =>
+        `<li>${escapeHtml(savedProfileLabel(key))} · ${escapeHtml(info.message)}</li>`).join("")}</ul>` : "";
     root.innerHTML=`<h4>方法检查与版本对照</h4><p>当前草稿修订 ${d.revision} · ${quality.published_version?'线上 '+escapeHtml(quality.published_version):'尚未发布'}</p>
       <p>${escapeHtml(quality.diagnostics.message)}</p>${quality.diagnostics.checks.map(c=>`<p>${c.level==='warning'?'待完善':'已识别'}：${escapeHtml(c.message)}</p>`).join('')}
       <details><summary>与线上版本的差异（${quality.diff.length} 项）</summary>${quality.diff.map(c=>`<p>${escapeHtml(c.field)}</p><pre>${escapeHtml(c.diff??JSON.stringify({原来:c.before,现在:c.after},null,2))}</pre>`).join('')}</details>
@@ -853,7 +867,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const coverage = skillPublicationCoverage(d, report, quality.publication_evidence);
       modes.innerHTML = '<legend>本次发布模式</legend>' +
         (quality.publication_evidence?.shared?.reason ? `<p>${escapeHtml(quality.publication_evidence.shared.reason)}</p>` : '') + coverage.map(c =>
-        `<label><input type="checkbox" name="profiles" value="${escapeHtml(c.profile)}" ${!c.eligible ? 'disabled' : !priorSelection || priorSelection.has(c.profile) ? 'checked' : ''}> ${escapeHtml(profileLabel(c.profile))}（${escapeHtml(c.profile)}） — ${escapeHtml(c.evidence)}</label>`).join('');
+        `<label><input type="checkbox" name="profiles" value="${escapeHtml(c.profile)}" ${!c.eligible ? 'disabled' : !priorSelection || priorSelection.has(c.profile) ? 'checked' : ''}> ${escapeHtml(savedProfileLabel(c.profile, true))} — ${escapeHtml(c.evidence)}
+          ${quality.conversation_modes?.[c.profile]?.message ? `<small>${escapeHtml(quality.conversation_modes[c.profile].message)}</small>` : ""}</label>`).join('');
       controls.setCoverage(coverage, report?.job_id || null);
       $('#skill-pin-regression').hidden = !report;
       const previous = quality.previous_report;
@@ -916,7 +931,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const cases=$('#skill-eval-cases');if(cases.children.length>=12)return;
       const missingProfile = seed && !profiles.includes(seed.profile);
       const node=document.createElement('fieldset');node.dataset.initialPlaceholder=String(placeholder);node.dataset.feedbackId=seed?.feedback_id || '';node.innerHTML=`<legend>验收样例</legend><p data-case-source></p><label>问题<textarea name="prompt" required maxlength="3000" placeholder="整理成周报：计划修复登录问题。"></textarea></label>
-        <label>模式<select name="profile" required>${missingProfile ? '<option value="">请选择当前修订的模式</option>' : ''}${profiles.map(p=>`<option value="${escapeHtml(p)}">${escapeHtml(profileLabel(p))}（${escapeHtml(p)}）</option>`).join('')}</select></label>
+        <label>模式<select name="profile" required>${missingProfile ? '<option value="">请选择当前修订的模式</option>' : ''}${profiles.map(p=>`<option value="${escapeHtml(p)}">${escapeHtml(savedProfileLabel(p, true))}</option>`).join('')}</select></label>
         <label>测试内容<select name="kind"><option value="output">回答质量</option><option value="trigger_true">适用场景：应该使用</option><option value="trigger_false">适用场景：不应使用</option></select></label>
         <label>应包含（每行一项）<textarea name="contains" placeholder="计划"></textarea></label><label>不应包含（每行一项）<textarea name="excludes" placeholder="已修复"></textarea></label><button type="button" class="secondary">移除此样本</button>`;
       node.querySelector('[data-case-source]').textContent = source + (missingProfile ? ` 原模式${seed.profile && seed.profile !== 'unknown' ? `“${seed.profile}”已不在当前修订` : '未记录'}，请明确选择当前模式。` : '');
@@ -1051,7 +1066,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         item.dataset.feedbackId=feedback.feedback_id;item.open=expanded.has(feedback.feedback_id);
         const summary = document.createElement('summary');
         const version = source.revision ? `修订 ${source.revision}` : feedback.version?.startsWith('draft:') ? `修订 ${feedback.version.slice(6)}` : `版本 ${feedback.version || '未记录'}`;
-        const mode = feedback.profile && feedback.profile !== 'unknown' ? profileLabel(feedback.profile) : '模式未记录';
+        const mode = feedback.profile && feedback.profile !== 'unknown' ? savedProfileLabel(feedback.profile) : '模式未记录';
         summary.textContent = `${version} · ${mode} · ${{useful:'有帮助',incorrect:'结果有误',not_applicable:'不适用'}[feedback.rating] || feedback.rating}`;
         const note = document.createElement('p'); note.textContent = `来源：${feedbackSource(source)}。${feedback.comment || '未填写说明。'}`;
         item.append(summary, note);

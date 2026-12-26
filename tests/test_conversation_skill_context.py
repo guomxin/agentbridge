@@ -56,6 +56,7 @@ def test_writing_reuses_only_the_requested_reply_and_style(lab, web_chat, mode):
     assert "周报结构 · 先写结论" in result["skillSystem"] and "项目统计周期" not in result["skillSystem"]
     last = messages(lab)[-1]
     assert last["skill"]["id"] == lab.weekly
+    assert last["skill"]["via"] == ("picker" if mode == "explicit" else mode)
     usage = last["contextUsage"]
     assert usage["memoryFields"] == ["周报结构"] and usage["quoteSource"] == 2
     assert not usage["summarySources"] and not lab.queries
@@ -145,3 +146,33 @@ def test_private_writing_reply_beyond_web_window_and_other_bot_rejection(chat, p
     assert "合成稿件" not in str(private.visible(chat))
     denied = private.send(chat, 1040, "请写周报", reply=11, host="nanobot")
     assert "未能核实" in denied["directReply"] and "skillSystem" not in denied
+
+
+def test_authorized_read_feedback_is_bound_to_one_load_and_hidden_after_revocation(lab, web_chat):
+    from agentbridge.core.conversation_skills import shared_catalog
+    from agentbridge.database.independent import IndependentDatabase
+    from tests.test_conversation_skills import LOGS, SOURCE
+
+    web_chat("使用日志总结与事项复核，" + LOGS, "合成结论")
+    first, last = messages(lab)[-2:]
+    assert "skillUse" not in first
+    read = last["skill"]["read"]
+    assert last["skill"]["via"] == "named" and read["start_date"] == "2026-08-30"
+    assert read["end_date_exclusive"] == "2026-08-31" and read["matching"] > 0
+    event = last["skillUse"]
+    assert event["feedback"] == {"available": True, "receipt": None}
+    assert "binding_id" not in str(last) and "log_receipt" not in str(last)
+    usage = shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
+    assert len(usage) == 1 and usage[0]["completed_reads"] == 1 and usage[0]["finished_tasks"] == 0
+    assert set(usage[0]) == {"skill_id", "status", "created_at", "completed_reads", "finished_tasks"}
+    workbench = lab.service.skill_authoring.workbench
+    feedback = dict(rating="useful", comment="已核对合成结果", request_key=uuid4().hex)
+    with pytest.raises(KeyError):
+        workbench.record_load_feedback("other", event["event_id"], **feedback)
+    receipt = workbench.record_load_feedback(OWNER, event["event_id"], **feedback)
+    assert workbench.record_load_feedback(OWNER, event["event_id"], **feedback) == receipt
+    assert messages(lab)[-1]["skillUse"]["feedback"] == {"available": False, "receipt": receipt}
+    IndependentDatabase(lab.service.home).grants.set(OWNER, [], source_id=SOURCE)
+    assert not shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
+    assert not messages(lab)
+    assert len(lab.queries) == 1

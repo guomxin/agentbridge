@@ -349,7 +349,8 @@ def create_workspace_http_server(
                     from agentbridge.core.business_skills import skill_catalog
                     if _query_value(query, "shared") == "1":
                         from agentbridge.core.conversation_skills import shared_catalog
-                        self._json(200, shared_catalog(application.service, account["user_subject"]))
+                        self._json(200, shared_catalog(application.service, account["user_subject"],
+                                                       usage=_query_value(query, "usage") == "1"))
                         return
                     self._json(200, skill_catalog(application.service, account["user_subject"], source_names=True))
                     return

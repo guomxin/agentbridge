@@ -144,6 +144,7 @@ const conversations = createConversations({
   executeChatMessage,
   resetComposer: () => { clearComposerAttachments(); skillPicker.clear(); },
   syncSkillSources: () => syncSkillSources(),
+  appendSkillFeedback: (...args) => appendSkillFeedback(...args),
   resetChat: () => {
     // Stop reading the old reply without canceling the accepted server job.
     state.chatScope?.dispose();
@@ -179,7 +180,7 @@ const { consumeChatStream } = createChatStream({
   agentFailureMessage: (...args) => legacyTimeline.agentFailureMessage(...args),
   renderRunFailure: (...args) => legacyTimeline.renderRunFailure(...args),
 });
-const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, resetTaskCardControllers, retireTaskCardControllers } = createTaskCards({
+const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, appendSkillFeedback, resetTaskCardControllers, retireTaskCardControllers } = createTaskCards({
   document, state, $,
   renderChatTimeline: (...args) => legacyTimeline.renderChatTimeline(...args),
   scrollChat: (...args) => legacyTimeline.scrollChat(...args),

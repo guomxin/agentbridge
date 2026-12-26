@@ -185,7 +185,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       view.root.hidden = !model.available && !model.receipt;
       if (view.root.open !== model.open) view.root.open = model.open;
       const skill = model.skill;
-      text(view.identity, skill ? `${skill.name} · 版本 ${skill.version} · ${skillProfileLabel(skill.profile)}` : "原任务绑定的业务助手");
+      text(view.identity, skill ? `${skill.name} · 版本 ${skill.version} · ${skillProfileLabel(skill.profile, skill.conversation_mode)}` : "原任务绑定的业务助手");
       view.form.hidden = Boolean(model.receipt); view.receipt.hidden = !model.receipt;
       const locked = model.pending || Boolean(model.request) || Boolean(model.receipt) || !model.available;
       for (const [rating, input] of view.inputs) { input.checked = model.rating === rating; input.disabled = locked; }
@@ -778,6 +778,25 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     if (focusWasInside && !detail.contains(focused)) view.resume.focus({preventScroll:true});
   }
 
+  function appendSkillFeedback(card, event) {
+    if (event.feedback && submitSkillFeedback) {
+      const key = `skill-load:${event.event_id}`;
+      const view = createFeedbackView(key, (_key, payload) => submitSkillFeedback(event.event_id, payload));
+      text(view.summary, '评价这次使用');
+      const model = feedbackModel(key);
+      model.skill = {name: event.name, version: event.version, profile: event.profile, conversation_mode: event.conversation_mode};
+      model.available = Boolean(event.feedback.available);
+      model.receipt = event.feedback.receipt || model.receipt;
+      if (model.receipt) {model.available = false; model.request = null;}
+      renderFeedbackModel(model);
+      card.append(view.root);
+      return () => {
+        model.views.delete(view);
+        if (!model.views.size && !model.pending) state.taskFeedback.delete(key);
+      };
+    }
+  }
+
   function renderSkillCard(event) {
     const card = document.createElement("article");
     card.className = "skill-activity-card";
@@ -818,18 +837,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       note.textContent = `最近一次读取 · ${period} · 本页 ${read.returned} / 匹配 ${read.matching} 条。${coverage || "覆盖范围待核实"}。读取范围不代表分析结论已经核实。`;
     };
     card.updateLastRead(event.last_read, event.read_summary);
-    if (event.feedback && submitSkillFeedback) {
-      const key = `skill-load:${event.event_id}`;
-      const view = createFeedbackView(key, (_key, payload) => submitSkillFeedback(event.event_id, payload));
-      text(view.summary, '评价这次使用');
-      const model = feedbackModel(key);
-      model.skill = {name: event.name, version: event.version, profile: event.profile};
-      model.available = Boolean(event.feedback.available);
-      model.receipt = event.feedback.receipt || model.receipt;
-      if (model.receipt) {model.available = false; model.request = null;}
-      renderFeedbackModel(model);
-      card.append(view.root);
-    }
+    appendSkillFeedback(card, event);
     setTimelineNode(card, {key: `skill:${event.event_id}`, createdAt: event.created_at});
     return card;
   }
@@ -842,7 +850,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     list.append(dt, dd);
   }
 
-  return { upsertTaskCard, upsertTaskCardVariant, renderTasks, renderTaskDetail, renderSkillCard, addDetail,
+  return { upsertTaskCard, upsertTaskCardVariant, renderTasks, renderTaskDetail, renderSkillCard, appendSkillFeedback, addDetail,
     retireTaskCardControllers: taskId => oaHistory.retire(taskId),
     resetTaskCardControllers: () => {
       recovery.reset();remaining.reset();actionable.reset();oaHistory.reset();clocks.clear();taskListRows.clear();

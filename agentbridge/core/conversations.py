@@ -416,6 +416,8 @@ def view(db, subject, routes, *, service=None, before=None):
                 None,
             )
             labels["skillName"] = item["name"] if item else "原助手已变更，请重新选择"
+            if item and choice.get("profile") in item["profiles"]:
+                labels["skillMode"] = item["profiles"][choice["profile"]].get("conversation_mode")
             if choice.get("source_id"):
                 labels["sourceName"] = catalog["source_names"].get(choice["source_id"], "来源不可用")
         items.append(
@@ -461,6 +463,14 @@ def view(db, subject, routes, *, service=None, before=None):
                     choices=row_choices(db,service,turn)
                 cancel = task and cancellation.projection(db, turn, task, status["revision"])
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
+                skill_use = None
+                if skill and not task and getattr(service, "skill_authoring", None):
+                    skill_use = service.skill_authoring.workbench.turn_feedback(db, subject, turn["id"], skill)
+                    proof = db.execute("SELECT proof FROM conversation_decisions WHERE turn=?", (turn["id"],)).fetchone()
+                    verified = json.loads(proof[0]) if proof and proof[0] else {}
+                    if verified.get("log_receipt") and verified.get("start_date"):
+                        skill = {**skill, "read": {key: verified.get(key) for key in (
+                            "start_date", "end_date_exclusive", "matching", "date_basis", "capability")}}
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 attachments=decisions.media.describe(db,turn)
@@ -481,6 +491,7 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"businessOrigins": origins} if idx and origins else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
+                            **({"skillUse": skill_use} if skill_use and idx else {}),
                             text=(conversation_cards.public_answer(turn[column], task) if idx else
                                   conversation_cards.public_prompt(turn[column], task)),
                             instanceId=turn["instance"],

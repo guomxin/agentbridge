@@ -88,6 +88,49 @@ def exclusive_selection(request, catalog):
     return decision
 
 
+def named_selector(text, catalog):
+    """Resolve only a complete, leading, assigned name or bare public ID.
+
+    This operates on the full shared catalog before ranking. A successful
+    match and its exact remainder are inseparable, even for quoted names.
+    """
+    prefix = _PREFIX.match(text)
+    if not prefix or catalog.get("has_more"):
+        return None
+    target = text[prefix.end():].lstrip()
+    if _PICK.match(target):
+        return None  # The explicit ID grammar verifies version, mode and source.
+    quoted = _QUOTED.match(target)
+    literal = next((s.strip() for s in quoted.groups() if s), "") if quoted else None
+    matches = []
+    near_name = False
+    for item in catalog["items"]:
+        if not item.get("assigned"):
+            continue
+        for field in ("name", "id"):
+            name = unicodedata.normalize("NFKC", item[field].strip())
+            if not name or (quoted and literal != name) or (not quoted and not target.startswith(name)):
+                continue
+            tail = target[quoted.end() if quoted else len(name):].lstrip()
+            if not _ACTION.match(tail):
+                near_name = True
+                continue
+            matches.append((item, tail))
+            break
+    if not matches:
+        if near_name:
+            return {"status": "stop", "reason": "skill_unassigned", "message": _UNKNOWN}
+        return None
+    if len(matches) != 1:
+        return {"status": "stop", "reason": "skill_ambiguous",
+                "message": "当前账号有多个同名助手，请指定目录中的技能 ID。已停止。"}
+    item, tail = matches[0]
+    if re.match(r"^[,;。:]?\s*(?:模式|来源)\s*[:=]", tail):
+        return {"status": "stop", "message": "指定模式或来源时，请按目录中的技能 ID 指令选择。"}
+    payload = re.sub(r"^[,;。:]\s*(?:请求:\s*)?", "", tail, count=1)
+    return {**_selected(item, {}), "payload": payload}
+
+
 def selector_payload(text):
     """Split a leading ID selector from NFKC text. This never authorizes its use."""
     prefix = _PREFIX.match(text)

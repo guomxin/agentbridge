@@ -481,6 +481,7 @@ class SkillAuthoring:
         return {'items': [self._review_public(r) for r in rows], **page}
 
     def review_detail(self, request_id):
+        from .conversation_skills import preview
         with closing(self.store.connect()) as db:
             r=db.execute('SELECT * FROM skill_review_requests WHERE request_id=?',(request_id,)).fetchone()
             if not r: raise KeyError('申请不存在')
@@ -494,7 +495,9 @@ class SkillAuthoring:
                 report = snapshot.get('evaluation')
                 if report and isinstance(report.get('scores'), dict):
                     snapshot['evaluation'] = {**report, 'display_scores': report_score_counts(report)}
-            return {**self._review_public(r),'bundle':bundle, 'quality': snapshot, 'tests':[dict(t) for t in db.execute(
+            modes = preview(self.service, bundle, json.loads(r["profiles_json"]))
+            return {**self._review_public(r),'bundle':bundle, 'quality': snapshot,
+                    'conversation_modes': modes, 'tests':[dict(t) for t in db.execute(
                 "SELECT t.profile,t.prompt,t.output,t.status FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) WHERE e.request_id=?",(request_id,))]}
 
     def decide(self, *, actor, request_id, decision, reason, reviewed_tests=False, manual_quality_reason=None,

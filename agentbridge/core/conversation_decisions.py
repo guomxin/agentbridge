@@ -4,7 +4,7 @@ Store only public selections, revisions, authorization proofs and digests.
 Raw instructions and database rows exist only in the response to the claiming adapter.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import logging
 
 from . import conversation_quality as quality, conversation_intent as intents
@@ -310,6 +310,7 @@ class Claim:
     choice: dict | None
     preference: dict | None
     intent: intents.Intent | None = None
+    skill_catalog: tuple | None = field(default=None, repr=False, compare=False)
 
 
 def claim(
@@ -597,6 +598,9 @@ def resolve_claim(store, service, host, token, claim):
                         ctx["selection"] = None
                         options["digestSelection"] = choice
                         claim = replace(claim, message="查询我的 OA 待办", intent=None, choice=None, preference=None)
+        catalog, payload = skills.catalog_for_selector(service, row["subject"], claim.message)
+        if catalog is not None:
+            claim = replace(claim, skill_catalog=catalog, intent=intents.parse(payload) if payload is not None else claim.intent)
         routing = claim.intent or intents.parse(claim.message)
         if notice := routing.stop(claim):
             with store_transaction(store) as db:

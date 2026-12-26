@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "OA product initiation approvals use the existing workflow, attachment review, and business grants. No database schema or host protocol changes."
+  "reason": "Unified conversation skill controls, source references for private drafts, and usage feedback reuse existing tables and optional JSON fields. No schema migration or host protocol change."
 }

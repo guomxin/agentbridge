@@ -747,8 +747,9 @@ async function openSkillConfig(userSubject = null) {
   const rows = config.items.map(item => {
     const selected = config.value[item.id];
     if (!userSubject) return `<label>${escapeHtml(item.name)} · ${escapeHtml(item.version)}<select name="status:${item.id}">${["enabled", "trial", "disabled"].map(status => `<option value="${status}" ${(selected || item.default_status) === status ? "selected" : ""}>${{enabled:"可用",trial:"试用",disabled:"停用"}[status]}</option>`).join("")}</select></label>`;
-    const reasons = Object.values(item.profiles).flatMap(p => p.missing);
-    return `<fieldset class="scope-group"><legend><label class="check"><input type="checkbox" name="skill" value="${item.id}" ${selected ? "checked" : ""}>${escapeHtml(item.name)}</label></legend><p>${escapeHtml(item.description)}</p><p class="muted">${escapeHtml(item.status === "trial" ? "试用" : item.status === "disabled" ? "全局已停用" : "可用")} · ${escapeHtml(reasons.join("；") || "执行时再次检查权限与所选来源")}</p><div class="checkbox-grid">${item.profile_choices.map(p => `<label class="check"><input type="checkbox" name="profiles:${item.id}" value="${p}" ${selected?.profiles.includes(p) ? "checked" : ""}>${labels[p] || escapeHtml(p)}</label>`).join("")}</div>${item.requires_source ? `<p class="muted">执行时从用户已获准的数据源中选择；只有一个适用来源时自动选择。</p>` : ""}<label>输出详细程度<select name="detail:${item.id}">${["brief","standard","detailed"].map(d => `<option value="${d}" ${(selected?.detail || "standard") === d ? "selected" : ""}>${{brief:"简要",standard:"标准",detailed:"详细"}[d]}</option>`).join("")}</select></label></fieldset>`;
+    const reasons = [...new Set(Object.values(item.profiles).flatMap(p => p.missing))];
+    const globalStatus = item.status === "trial" ? "全局试用" : item.status === "disabled" ? "全局已停用" : "全局已启用";
+    return `<fieldset class="scope-group"><legend><label class="check"><input type="checkbox" name="skill" value="${item.id}" ${selected ? "checked" : ""}>${escapeHtml(item.name)}</label></legend><p>${escapeHtml(item.description)}</p><p class="muted">${escapeHtml(globalStatus)} · ${escapeHtml(reasons.length ? "仍需满足 " + reasons.join("、") : "执行时再次检查权限与所选来源")}</p>${conversationModesHtml(item.conversation_modes)}<div class="checkbox-grid">${item.profile_choices.map(p => `<label class="check"><input type="checkbox" name="profiles:${item.id}" value="${p}" ${selected?.profiles.includes(p) ? "checked" : ""}>${item.conversation_modes?.[p]?.mode === "text" ? "文字处理 · " + escapeHtml(p) : labels[p] || escapeHtml(p)}</label>`).join("")}</div>${item.requires_source ? `<p class="muted">执行时从用户已获准的数据源中选择；只有一个适用来源时自动选择。</p>` : ""}<label>输出详细程度<select name="detail:${item.id}">${["brief","standard","detailed"].map(d => `<option value="${d}" ${(selected?.detail || "standard") === d ? "selected" : ""}>${{brief:"简要",standard:"标准",detailed:"详细"}[d]}</option>`).join("")}</select></label></fieldset>`;
   }).join("");
   openModal({title:userSubject ? `业务助手 · ${userSubject}` : "业务助手全局状态", submit:editable ? "保存" : "关闭",
     body:`<p>业务助手不增加业务权限。保存后下次调用生效，无需换发令牌；已提交操作继续核验。</p><fieldset ${editable ? "" : "disabled"}>${rows}</fieldset>${editable ? reasonField() : ""}`,
@@ -1045,6 +1046,12 @@ async function openCompatibilityReview() {
       await loadView("skillReviews");
     }});
 }
+function conversationModesHtml(modes) {
+  if (!modes || !Object.keys(modes).length) return "";
+  return `<h4>统一会话使用条件</h4><ul>${Object.entries(modes).map(([key, info]) =>
+    `<li>${escapeHtml(key)} · ${escapeHtml(info.message)}</li>`).join("")}</ul>`;
+}
+
 async function openSkillReview(id) {
   const read = beginModalRead();
   const r=await read("/api/skill-reviews?id="+encodeURIComponent(id));const m=r.bundle.manifest;
@@ -1052,7 +1059,7 @@ async function openSkillReview(id) {
   openModal({title:`${m.name} · 修订 ${r.draft_revision}`,submit:canReview?"提交审批决定":"关闭",body:`
     <p>${escapeHtml(m.description)}</p><p>申请人：${escapeHtml(r.owner_subject)} · 使用范围：${escapeHtml(r.audience.join("、"))}</p><p>发布说明：${escapeHtml(r.reason)}</p>
     <p>适用：${escapeHtml(m.selection.use_when)}<br>不适用：${escapeHtml(m.selection.not_for)}<br>输出：${escapeHtml(m.selection.output)}</p>
-    <p>本次发布模式：${escapeHtml(r.profiles.join('、'))}</p>${skillReviewQualityHtml(r.quality,r.profiles,{canReview})}
+    <p>本次发布模式：${escapeHtml(r.profiles.join('、'))}</p>${conversationModesHtml(r.conversation_modes)}${skillReviewQualityHtml(r.quality,r.profiles,{canReview})}
     <details open><summary>方法与依赖</summary><pre class="skill-review-text">${escapeHtml(JSON.stringify(m.profiles,null,2))}\n${escapeHtml(r.bundle.resources["SKILL.md"])}</pre></details>
     ${Object.entries(r.bundle.resources).filter(([k])=>k!=="SKILL.md").map(([k,v])=>`<details><summary>${escapeHtml(k)}</summary><pre class="skill-review-text">${escapeHtml(v)}</pre></details>`).join("")}
     <h3>样例结果（模型生成，待人工复核）</h3>${r.tests.map(t=>`<details open><summary>${escapeHtml(t.profile)} · ${escapeHtml(t.prompt)}</summary><pre class="skill-review-text">${escapeHtml(t.output)}</pre></details>`).join("")}

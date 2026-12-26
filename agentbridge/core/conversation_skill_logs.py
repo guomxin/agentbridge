@@ -238,6 +238,40 @@ def _page(result, scope, arguments, capability):
     return rows, page["matching"], result.get("next_cursor")
 
 
+# The same immutable bundle also serves hosts that fetch their own evidence.
+# Keep its analysis and citation rules. The central reader owns all retrieval.
+_ANALYSIS_STEPS = {
+    "log-review": (3, 4),
+    "issue-tracking": (2, 3, 4),
+    "similar-cases": (2, 4, 5),
+}
+
+
+def analysis_guide(binding):
+    """Use the approved analysis sections without instructing a second tool call."""
+    resources = binding["snapshot"]["resources"]
+    sections = dict(re.findall(r"(?ms)^([0-9]+)\. (.*?)(?=^[0-9]+\. |\Z)", resources["SKILL.md"]))
+    rules = resources["references/evidence.md"].partition("## 结论核对")[2].strip()
+    selected = [sections.get(str(n), "").strip() for n in _ANALYSIS_STEPS[binding["skill_id"]]]
+    _require(rules and all(selected))
+    return (
+        "## SKILL.md\n\n统一会话只分析中央已读取的本轮材料。仅报告实际日期范围、记录数和读取时间。"
+        "记录读完不保证语义无遗漏。只引用材料中实际提供的日期或证据编号，不补写作者、链接或未提供的字段。\n\n"
+        + "\n\n".join(selected)
+        + "\n\n## references/evidence.md\n\n" + rules
+    )
+
+
+def coverage_note(sid, scope, count):
+    kind = "评论" if "date_basis" in scope else "日志"
+    note = (f"中央读取范围从 {scope['start_date']} 至 {scope['end_date_exclusive']}（不含），"
+            f"共读取 {count} 条{kind}。请区分读取数量和筛选后的相关数量。")
+    if sid == "similar-cases":
+        note += ("按对象和日期在上述记录内核对进展，分别统计日志数和归并后的直接相关案例数。"
+                 "本轮未另行补查，请明确说明，不能声称执行过分词检索、二次查询或核实了范围外的结果。")
+    return note
+
+
 def read_logs(service, subject, binding, scope, authorize):
     """Recheck every actual read and fail closed on drift, partial pages or excess material."""
     sid = scope["source_id"]

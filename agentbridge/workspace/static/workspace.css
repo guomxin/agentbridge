@@ -1498,6 +1498,10 @@ code {
   outline-offset: 2px;
 }
 
+.skill-read-note { margin: 10px 0 4px; color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#skill-conversation-modes:empty { display: none; }
+#skill-conversation-modes ul { margin: 6px 0; padding-left: 20px; line-height: 1.6; }
+#skill-publication-profiles small { display: block; margin: 4px 0 4px 22px; color: var(--muted); }
 .task-feedback-identity { margin: 0 0 12px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
 .task-feedback-form { display: grid; gap: 12px; padding-bottom: 4px; }
 .task-feedback-choices { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; border: 0; }

@@ -24,7 +24,7 @@ export function createPersonalMethods({document, $, state, api, getScope, profil
     current = scope;
     const {default_instance_id:instanceId, revision:expectedRevision, items:hosts} = state.hostChoices || {};
     const host = hosts?.find(h => h.instance_id === instanceId && h.selectable);
-    $("#personal-title").textContent = item.name + " · 修订 " + item.revision + " · " + profileLabel(item.profile);
+    $("#personal-title").textContent = item.name + " · 修订 " + item.revision + " · " + profileLabel(item.profile, "text");
     $("#personal-host").textContent = host ? "当前宿主 · " + host.display_name : "请先选择可用宿主。";
     submit.disabled = !host;
     material.disabled = false;
@@ -70,7 +70,7 @@ export function createPersonalMethods({document, $, state, api, getScope, profil
     const query = $("#skill-search").value.trim().toLocaleLowerCase();
     list.replaceChildren();
     for (const item of items) {
-      if (!([item.name, item.description, profileLabel(item.profile)].join(" ").toLocaleLowerCase().includes(query))) continue;
+      if (!([item.name, item.description, profileLabel(item.profile, "text")].join(" ").toLocaleLowerCase().includes(query))) continue;
       const card = document.createElement("article");
       card.className = "skill-card";
       const use = element("button", "使用个人方法");
@@ -78,7 +78,7 @@ export function createPersonalMethods({document, $, state, api, getScope, profil
       use.className = "secondary";
       use.onclick = () => open(item);
       card.append(element("h4", item.name), element("p", item.description),
-        element("p", "修订 " + item.revision + " · " + profileLabel(item.profile)), use);
+        element("p", "修订 " + item.revision + " · " + profileLabel(item.profile, "text")), use);
       list.append(card);
     }
     panel.hidden = !list.children.length || $("#skill-order").value !== "all";

@@ -12,6 +12,13 @@ import { createTaskActions } from "../agentbridge/workspace/static/workspace_tas
 import { createLegacyTimeline } from "../agentbridge/workspace/static/workspace_legacy_timeline.mjs";
 import { createObservers } from "../agentbridge/workspace/static/workspace_observers.mjs";
 
+test("text-only profile codes do not promise a business operation", () => {
+  const modes = skillCatalogModes({fill: {available:true, conversation_mode:"text", description:"整理文字"}});
+  assert.match(modes[0].text, /文字处理.*fill/);
+  assert.doesNotMatch(modes[0].text, /填单|办理/);
+  assert.match(skillCatalogModes({fill: {available:true, conversation_mode:"task"}})[0].text, /准备填单/);
+});
+
 test('catalog distinguishes an actionable source choice from a missing business permission', () => {
   const [blocked, select] = skillCatalogModes({a: {description: '逐条核对', available: false, missing: ['流程查询'], needs_source: true},
     b: {description: '只列三点', available: false, missing: [], needs_source: true}});
