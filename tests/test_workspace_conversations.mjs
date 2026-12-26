@@ -1260,7 +1260,9 @@ test("a page does not redirect or detach an unacknowledged send",async()=>{
     assert.deepEqual(f.reloads,[]);
     f.state.activeStreams.get("pending").durable=true;
     await f.ui.followSelection();
-    assert.deepEqual(f.reloads,[true]);
+    assert.deepEqual(f.reloads,[]);
+    assert.equal(f.state.conversation.activeId,"b");
+    assert.equal(f.state.activeStreams.size,0);
     assert.deepEqual(f.sends,[]);
   } finally {f.scope.dispose();}
 });
@@ -1477,4 +1479,125 @@ test("provisional shared delta preview resets cleanly and is cleared on stream e
     }
     scope.dispose();
   }
+});
+
+test("a deferred head push follows the authoritative view when the final dialog closes", async () => {
+  for (const selector of ["#memory-panel", "#conversation-history", "#thread-edit", "#thread-defaults", "#conversation-panel"]) {
+    const f = await fixture(unified("a", 1));
+    try {
+      const dialog = f.$(selector);
+      f.state.conversationStreamOpen = true;
+      f.input.value = "原会话未发的草稿";
+      dialog.open = true;
+      f.data = unified("b", 2);
+      await f.ui.handleHeadEvent(f.data);
+      await f.ui.handleHeadEvent(unified("a", 3));
+      assert.equal(f.state.conversation.revision, 1);
+      assert.equal(f.input.value, "原会话未发的草稿");
+      const second = f.$("#conversation-history");
+      if (dialog !== second) second.open = true;
+      dialog.open = false;
+      f.data = unified("b", 4);
+      await dialog.events.close();
+      if (dialog !== second) {
+        assert.equal(f.state.conversation.revision, 1);
+        second.open = false;
+        await second.events.close();
+      }
+      assert.equal(f.state.conversation.activeId, "b");
+      assert.equal(f.state.conversation.revision, 4);
+      assert.equal(f.input.value, "");
+      f.data = unified("a", 5);
+      await dialog.events.close();
+      assert.equal(f.state.conversation.revision, 4, "no repeat refresh on a clean close");
+      await f.ui.handleHeadEvent(f.data);
+      assert.equal(f.input.value, "原会话未发的草稿");
+      assert.deepEqual(f.sends, []);
+    } finally { f.scope.dispose(); }
+  }
+});
+
+test("a dialog opening during an in-flight read postpones the switch until close", async () => {
+  const f = await fixture(unified("a", 1));
+  try {
+    f.data = unified("b", 2);
+    const reading = f.ui.handleHeadEvent(f.data);
+    const dialog = f.$("#memory-panel");
+    dialog.open = true;
+    await reading;
+    assert.equal(f.state.conversation.activeId, "a");
+    dialog.open = false;
+    await dialog.events.close();
+    assert.equal(f.state.conversation.activeId, "b");
+  } finally { f.scope.dispose(); }
+});
+
+test("deferred updates stay scoped to the original account and page, and coalesce while busy", async () => {
+  for (const stop of ["none", "account", "page", "reset", "blocked", "disposed"]) {
+    const f = await fixture(unified("a", 1));
+    try {
+      const timers = [];
+      f.scope.timeout = fn => timers.push(fn);
+      f.state.hostChanging = true;
+      f.data = unified("b", 2);
+      await f.ui.handleHeadEvent(f.data);
+      await f.ui.handleHeadEvent(f.data);
+      assert.equal(timers.length, 1);
+      f.state.hostChanging = false;
+      if (stop === "account") f.state.account = {};
+      if (stop === "page") f.state.webPage = "new-page";
+      if (stop === "blocked") f.state.conversationBlocked = true;
+      if (stop === "reset") f.ui.reset();
+      if (stop === "disposed") f.scope.dispose();
+      await timers[0]();
+      assert.equal(f.state.conversation?.activeId, stop === "none" ? "b" : stop === "reset" ? undefined : "a");
+      assert.deepEqual(f.sends, []);
+    } finally { f.scope.dispose(); }
+  }
+});
+
+test("a local selection uses the confirmed view without reloading the workspace or leaking drafts",async()=>{
+  const f=await fixture(unified("a",7));
+  try {
+    const tasks=f.state.tasks=[{id:"keep"}];
+    f.input.value="保留在甲";
+    f.$("#thread-query").value="查找";
+    f.respond=body=>{
+      assert.equal(f.$("#chat-form").inert,true);
+      assert.equal(body.action,"select");
+      assert.equal(body.expectedRevision,f.state.conversation.revision);
+      return unified(body.conversationId,body.expectedRevision+1);
+    };
+    const selected=await f.ui.directory.navigate({id:"b",epoch:1});
+    assert.equal(selected.activeId,"b");
+    assert.equal(f.input.value,"");
+    assert.equal(f.$("#chat-form").inert,false);
+    assert.equal(f.$("#thread-query").value,"查找");
+    assert.equal(f.state.tasks,tasks);
+    await f.ui.directory.navigate({id:"a",epoch:1});
+    assert.equal(f.input.value,"保留在甲");
+    assert.deepEqual(f.reloads,[]);
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
+});
+
+test("switching a unified page host keeps the same workspace and composer",async()=>{
+  const f=await fixture(unified("a",7));
+  try {
+    const source=readFileSync(new URL("../agentbridge/workspace/static/workspace.js",import.meta.url),"utf8");
+    const code=source.slice(source.indexOf("async function changeDefaultHost("),source.indexOf("async function reloadHostWorkspace("));
+    const select=f.$("#workspace-host");
+    select.value="nano1";
+    f.input.value="核对后再发送";
+    const bindings={state:f.state,$:f.$,sessionScope:f.scope,conversations:f.ui,loadGatewayStatus(){},
+      showHostChoices:choices=>{f.state.hostChoices=choices;select.value=choices.default_instance_id;f.ui.sync();}};
+    const change=new Function(...Object.keys(bindings),code+"\nreturn changeDefaultHost;")(...Object.values(bindings));
+    await change();
+    assert.equal(f.state.pageHost,"nano1");
+    assert.equal(f.state.hostChoices.default_instance_id,"nano1");
+    assert.equal(f.input.value,"核对后再发送");
+    assert.equal(f.state.conversation.activeId,"a");
+    assert.deepEqual(f.reloads,[]);
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
 });

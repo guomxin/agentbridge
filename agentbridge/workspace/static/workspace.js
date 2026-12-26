@@ -143,6 +143,14 @@ const conversations = createConversations({
   loadTaskDetail: (...args) => taskActions.loadTaskDetail(...args),
   executeChatMessage,
   resetComposer: () => { clearComposerAttachments(); skillPicker.clear(); },
+  resetChat: () => {
+    // Stop reading the old reply without canceling the accepted server job.
+    state.chatScope?.dispose();
+    state.chatScope = sessionScope.child();
+    lifecycle.clearTimer(state.chatTimer);
+    setBusy($("#chat-form"), false);
+    closeImageViewer();
+  },
   alignHost: () => { if (state.hostChoices) showHostChoices(state.hostChoices); },
   restoreComposer: choice => { renderComposerAttachments(); if (choice) void skillPicker.expand(choice); },
   reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),
@@ -163,7 +171,7 @@ const { ensureLiveMessage, adoptLiveMessage, handleChatProgress, addLiveProgress
   attachDispatchCancel: (...args) => legacyTimeline.attachDispatchCancel(...args),
 });
 const { consumeChatStream } = createChatStream({
-  state, getScope: () => sessionScope, fetchChatStreamResponse, adoptLiveMessage,
+  state, getScope: () => state.chatScope || sessionScope, fetchChatStreamResponse, adoptLiveMessage,
   addLiveProgress, ensureLiveMessage, handleChatProgress, handleChatDelta,
   attachDispatchCancel: (...args) => legacyTimeline.attachDispatchCancel(...args),
   agentFailureMessage: (...args) => legacyTimeline.agentFailureMessage(...args),
@@ -302,7 +310,7 @@ const skillPicker = createSkillPicker({
 });
 const { handleComposerPaste, handleComposerDragOver, handleComposerDragLeave,
   handleComposerDrop, addComposerFiles, clearComposerAttachments, renderComposerAttachments, beginComposerTrial, clearComposerTrial, renderComposerTrial, sendChat } = createComposer({
-  document, state, $, toast, getScope: () => sessionScope, executeChatMessage,
+  document, state, $, toast, getScope: () => state.chatScope || sessionScope, executeChatMessage,
   queryOaPending: (...args) => taskActions.queryOaPending(...args),
   openToday, skillPicker,
 });
@@ -631,6 +639,7 @@ async function changeDefaultHost() {
   conversations.sync();
   try {
     const local = state.webPage && state.conversation?.activeId;
+    const unified = local && state.conversation.capabilities?.unified;
     if (local) state.pageHost = target;
     const choices = local ? { ...state.hostChoices, default_instance_id: target, default_unavailable: false } :
       await scopedApi(scope)("/api/hosts/default", {
@@ -643,7 +652,10 @@ async function changeDefaultHost() {
       // selection or import a private history on an ordinary host switch.
       const verified = await conversations.refresh({ switchingHost: true });
       scope.assertCurrent();
-      if (verified) await reloadHostWorkspace({ sharedChoices: choices });
+      if (verified && unified) {
+        showHostChoices(choices);
+        loadGatewayStatus();
+      } else if (verified) await reloadHostWorkspace({ sharedChoices: choices });
       else {
         showHostChoices(choices);
         if (!state.conversationBlocked) conversations.block("宿主已切换，未能核对当前会话。请刷新对话后再发送。");
@@ -719,6 +731,7 @@ async function enterWorkspace(account, sharedChoices) {
   sessionScope = lifecycle.scope();
   viewScope = sessionScope.child();
   const accountScope = sessionScope;
+  state.chatScope = sessionScope.child();
   resetWorkspaceState(keepShared);
   state.account = account;
   taskSearch.restore();
@@ -907,7 +920,7 @@ async function executeChatMessage(
   contextOverride,
   digestSelection,
 ) {
-  if (state.conversationBlocked || state.hostChanging || state.conversation?.activeId &&
+  if (state.conversationBlocked || state.hostChanging || state.conversationSwitching || state.conversation?.activeId &&
       (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) {
     const reason = state.hostChanging ? "host_changing" :
       state.conversationBlocked ? "conversation_blocked" :
@@ -923,11 +936,11 @@ async function executeChatMessage(
     toast?.(text, true, "send-blocked");
     return;
   }
-  const scope = sessionScope;
+  const scope = state.chatScope || sessionScope;
   const api = scopedApi(scope);
   dismissTerminalLiveMessages();
   if (state.conversation?.activeId) {
-    scope.replace("conversation-read").dispose();
+    sessionScope.replace("conversation-read").dispose();
     conversations.clearSendError();
     state.localMessages.clear();
   }
@@ -983,11 +996,12 @@ async function executeChatMessage(
       }
       if (state.conversation.create) {
         conversations.directory.created();
-        await enterWorkspace(state.account);
+        if (!await conversations.refresh() && scope.current()) await enterWorkspace(state.account);
         return;
       }
       if (!contextOverride) {
         await conversations.turn.sent(idempotencyKey);
+        scope.assertCurrent();
         conversations.directory?.clearDraft?.(original);
       }
       state.localMessages.delete(idempotencyKey);
@@ -1004,7 +1018,7 @@ async function executeChatMessage(
       if (!scope.current()) return;
       if (receipt?.id) {
         conversations.directory.created();
-        await enterWorkspace(state.account);
+        if (!await conversations.refresh() && scope.current()) await enterWorkspace(state.account);
         if (receipt.state === "stopped") toast("会话已建立，首轮已停止。请核对后再发送。", true);
         return;
       }

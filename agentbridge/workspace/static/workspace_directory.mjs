@@ -1,4 +1,6 @@
 // Mirror only safe ordinary plain-text drafts (never attachments, trusted form fields, or signed references) in sessionStorage.
+const BLANK_DRAFT = "draft/0";
+
 export function draftKey(view) {
   return [view.activeId || "empty", view.conversations.find(c=>c.id===view.activeId)?.epoch || 0].join("/");
 }
@@ -69,7 +71,7 @@ export function highlightSnippetParts(text, needle) {
   return parts;
 }
 
-export function createDirectory({document,$,state,api,getScope,turn,toast,reload,switchView,restoreComposer,request,sync,change,refresh,confirm}) {
+export function createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,request,sync,change,refresh,confirm}) {
   const rail=$("#thread-directory");
   if (!rail?.querySelector) return;
   const history=$("#legacy-messages"), historyContent=$("#legacy-content");
@@ -119,6 +121,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   };
   function reset() {
     ++serial;
+    busy=state.conversationSwitching=false;
     clearTimeout(timer);
     clearTimeout(draftTimer);
     draftTimer=null;
@@ -206,6 +209,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       $("#thread-prev").disabled=!offset;
       $("#thread-next").disabled=!result.more;
       $("#thread-pages").hidden=!offset&&!result.more;
+      const top=list.scrollTop;
       list.replaceChildren();
       checks.clear();
       batch();
@@ -291,6 +295,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
         empty.textContent=query.value?"未找到可查看的会话":archived?"暂无归档会话":"还没有会话，点上方新建对话";
         list.replaceChildren(empty);
       }
+      list.scrollTop=top;
     } catch {
       if (id===serial) {
         visibleItems=[];
@@ -358,13 +363,20 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
   function hasParkedDraft(key) {
     return drafts.has(key) || Boolean(readStoredDraft(key));
   }
+  function hasDraft(view) {
+    if (!view?.activeId || !account || account !== state.account) return false;
+    const key = draftKey(view);
+    // A switch can clear history before the next directory render prunes it.
+    return hasParkedDraft(key) && (key === BLANK_DRAFT ||
+      Boolean(state.conversation?.conversations.some(c => c.available && c.id + "/" + c.epoch === key)));
+  }
   function parkedDraftPreview(key) {
     const mem = drafts.get(key)?.value;
     return String(mem || readStoredDraft(key) || "").replace(/\s+/g, " ").trim();
   }
   function syncActiveDraftStorage() {
     const view = state.conversation;
-    if (!view || account !== state.account || state.conversationBlocked || view.create || !view.activeId || state.composerSkillTrial) return;
+    if (!view || account !== state.account || state.conversationBlocked || !view.activeId || state.composerSkillTrial) return;
     const key = draftKey(view);
     const text = input?.value || "";
     if (text && text.length <= 20000 && !state.composerAttachments.length) writeStoredDraft(key, text);
@@ -377,7 +389,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (conv?.available) valid.set(conv.id, String(conv.epoch ?? 0));
     }
     const isValidKey = key => {
-      if (key === "draft/0") return Boolean(view.create);
+      // The provisional composer has no central row. It survives switching to a
+      // real thread until explicitly restored, sent, or discarded in this tab.
+      if (key === BLANK_DRAFT) return true;
       const slash = key.lastIndexOf("/");
       if (slash <= 0) return false;
       const id = key.slice(0, slash), epoch = key.slice(slash + 1);
@@ -422,11 +436,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     }
     const items = [];
     for (const key of keys) {
-      if (!key || key === activeKey || key === "draft/0") continue;
+      if (!key || key === activeKey) continue;
       const slash = key.lastIndexOf("/");
       if (slash <= 0) continue;
       const id = key.slice(0, slash), epoch = Number(key.slice(slash + 1));
-      const conv = byId.get(id);
+      const conv = key === BLANK_DRAFT ? {epoch: 0, title: "未发送的新对话"} : byId.get(id);
       if (!conv || conv.epoch !== epoch) continue;
       const preview = parkedDraftPreview(key);
       const mem = drafts.get(key);
@@ -476,8 +490,9 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       jump.addEventListener("click", () => {
         draftsExpanded = false;
         renderDraftsBar();
-        void navigate({ id: item.id, epoch: item.epoch });
+        return item.key === BLANK_DRAFT ? openBlankDraft() : navigate({ id: item.id, epoch: item.epoch });
       });
+      if (item.key === BLANK_DRAFT) jump.title = "新建对话并恢复草稿，不会自动发送";
       const drop = document.createElement("button");
       drop.type = "button";
       drop.className = "thread-draft-discard";
@@ -498,9 +513,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
     renderDraftsBar();
   }
   function saveDraft(old) {
-    if (!old || account!==state.account) return;
+    if (!old?.activeId || !account || account!==state.account) return false;
+    clearTimeout(draftTimer);
     const key=draftKey(old);
-    if (turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice) {
+    const content = key === BLANK_DRAFT ? input.value?.trim() : turn.hasDraft();
+    if (content || state.composerAttachments.length || state.composerSkillChoice) {
       drafts.set(key,{value:input.value, files:[...state.composerAttachments],
         choice:state.composerSkillChoice,context:turn.saveDraft()});
       // Mirror only safe ordinary plain text (never attachments, trusted form fields, or signed refs).
@@ -514,6 +531,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       removeStoredDraft(key);
     }
     renderDraftsBar();
+    return drafts.has(key);
   }
   function showRestoredDraftHint(key) {
     state.restoredDraftNotice = input?.value?.trim() ? key : null;
@@ -564,14 +582,40 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       }
     }
   }
+  async function openBlankDraft() {
+    const owner = state.account, previous = state.conversation;
+    if (!owner || owner !== account || !previous || previous.create || !hasParkedDraft(BLANK_DRAFT)) return;
+    const saved = drafts.get(BLANK_DRAFT);
+    const files = saved?.files || [];
+    if (files.some(file => file.sharedConversation !== "draft")) {
+      toast("附件所属会话已改变，请在原草稿中重新选择。", true);
+      return;
+    }
+    const target = await navigate();
+    // The user explicitly opened this draft. Only a confirmed, newly created
+    // empty thread may receive local files. Never transfer signed context.
+    if (!target || target !== state.conversation || account !== owner || state.account !== owner ||
+        drafts.get(BLANK_DRAFT) !== saved || state.conversationBlocked || target.create || target.messages.length ||
+        previous.conversations.some(c => c.id === target.activeId) ||
+        !target.conversations.some(c => c.id === target.activeId && c.available && c.epoch === 1) ||
+        turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice || state.composerSkillTrial) return;
+    const value = saved?.value ?? readStoredDraft(BLANK_DRAFT);
+    if (!saved && !value) return;
+    input.value = value;
+    state.composerAttachments = files.map(file => ({...file, sharedConversation: target.activeId}));
+    restoreComposer(saved?.choice);
+    discardDraft(BLANK_DRAFT);
+    input.dispatchEvent?.(new Event("input"));
+    showRestoredDraftHint(draftKey(target));
+  }
   async function navigate(item) {
     if (busy || state.conversationBlocked || state.hostChanging) return;
-    const detachable=state.webPage && state.activeStreams.size && [...state.activeStreams.values()].every(s=>s.durable);
+    const detachable=state.webPage && state.activeStreams.size && [...state.activeStreams.values()].every(s=>s.durable && !s.creating);
     if (!detachable && (state.activeStreams.size || input.disabled)) return toast("请等待本轮结束。",true);
     if (state.composerSkillTrial) return toast("请先完成或取消助手试用。",true);
     const scope=getScope(), old=state.conversation;
     if (switchView && await switchView("chat") === false) return;
-    if (!scope.current() || state.conversation !== old) return;
+    if (!scope.current() || state.conversation !== old || busy || state.hostChanging) return;
     setDrawer(false);
     if (item?.archived && old.capabilities?.unified) {
       toast("该会话已归档，请先恢复后再进入。");
@@ -584,25 +628,30 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       return;
     }
     if (!old.capabilities?.unified) return toast("请更新工作台后再切换会话。",true);
-    busy=true;
+    busy=state.conversationSwitching=true;
     scope.replace("conversation-read").dispose();
-    $("#chat-form").inert=true;
+    sync();
     try {
       const result=await request(scope,item ? {action:"select",conversationId:item.id,epoch:item.epoch} : {action:"create"});
       scope.assertCurrent();
-      if (!result.activeId) throw Error("missing selection");
-      saveDraft(old);
-      await reload(true);
-      if (account!==state.account || state.conversationBlocked || state.conversation?.activeId!==result.activeId) return;
-      restoreDraft();
-      if (item?.ticket) await turn.locate(item.ticket);
-      else input.focus();
+      if (!result.activeId || state.conversation!==old || result.revision<old.revision ||
+          (item && (item.id!==result.activeId || (item.epoch!=null && item.epoch!==result.epoch))))
+        throw Error("missing selection");
+      applySelection(result);
     } catch {
       if (scope.current()) {
         toast("未能确认切换结果，正在核对当前会话。",true);
-        await refresh();
+        await refresh({detach:true,reconcile:true});
       }
-    } finally {busy=false;sync();}
+      return;
+    } finally {
+      if (scope.current()) {busy=state.conversationSwitching=false;sync();}
+    }
+    if (account!==state.account || state.conversationBlocked) return;
+    const selected=state.conversation;
+    if (item?.ticket) await turn.locate(item.ticket);
+    else input.focus();
+    return selected;
   }
   function endRename() {
     renaming=null;
@@ -977,11 +1026,11 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,reload
       if (drafts.size||turn.hasDraft()||state.composerAttachments.length) {e.preventDefault();e.returnValue=true;}
     });
   }
-  return {reset,bind,decorate,update,read,saveDraft,restoreDraft,clearDraft,discardDraft,navigate,
+  return {reset,bind,decorate,update,read,saveDraft,hasDraft,restoreDraft,clearDraft,discardDraft,navigate,
     flushDraft:()=>{clearTimeout(draftTimer);syncActiveDraftStorage();},
     listParkedDrafts:collectParkedDrafts,
     openDrawer:()=>setDrawer(true),
     closeDrawer:()=>setDrawer(false),
     isBusy:()=>busy||menu.open||defaults.open||!!renaming,
-    created:()=>{drafts.delete("draft/0");removeStoredDraft("draft/0");renderDraftsBar();}};
+    created:()=>discardDraft(BLANK_DRAFT)};
 }

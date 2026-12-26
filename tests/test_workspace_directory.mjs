@@ -390,7 +390,7 @@ test("search snippets highlight safely, includeArchived opt-in works, and archiv
   scope.dispose();
 });
 
-test("parked drafts mirror plain text to sessionStorage, support jump/discard, prune stale epochs, and show restore banner", async () => {
+async function withDraftDirectory(check) {
   const {createDirectory} = await import("../agentbridge/workspace/static/workspace_directory.mjs");
   const {createDocument} = await import("./workspace_dom_fixture.mjs");
   const backing = new Map();
@@ -419,6 +419,7 @@ test("parked drafts mirror plain text to sessionStorage, support jump/discard, p
     $("#thread-rename").querySelector = () => document.createElement("span");
     $("#composer-context").hidden = true;
     const input = document.createElement("textarea");
+    input.value = "";
     input.focus = () => {};
     $("#chat-form").elements = {message: input};
     const scope = createLifecycle().scope();
@@ -439,21 +440,46 @@ test("parked drafts mirror plain text to sessionStorage, support jump/discard, p
         messages: [],
       },
     };
+    const calls = [], contexts = [];
     const dir = createDirectory({
       document, $, state, getScope: () => scope,
-      turn: {hasDraft: () => Boolean(input.value), saveDraft: () => ({}), restoreDraft() {}, locate: async () => {}},
+      turn: {hasDraft: () => Boolean(input.value), saveDraft: () => ({source:state.conversation.activeId}),
+        restoreDraft(context) { contexts.push(context); }, locate: async () => {}},
       toast() {}, reload: async () => {}, restoreComposer() {}, sync() {}, change: async () => {}, refresh: async () => {},
       confirm: () => true,
       api: async () => ({items: [
         {id: "c1", epoch: 1, title: "当前会话", activity: 1700000001, pinned: false, archived: false},
         {id: "c2", epoch: 2, title: "另一个会话", activity: 1700000000, pinned: false, archived: false},
       ], more: false}),
-      request: async () => state.conversation,
+      request: async (_scope, body) => {
+        calls.push(body);
+        const view = state.conversation;
+        const row = {id:"c3", epoch:1, title:"新对话", available:true, endpointIds:["w1"]};
+        return {...view, activeId:row.id, conversations:[row,...view.conversations], revision:view.revision+1};
+      },
+      applySelection(result) {
+        dir.saveDraft(state.conversation);
+        input.value = "";
+        state.composerAttachments = [];
+        state.conversation = result;
+        dir.update();
+        dir.restoreDraft();
+        return true;
+      },
     });
     const origAdd = globalThis.addEventListener;
     globalThis.addEventListener = () => {};
     try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
 
+    try { await check({dir, state, $, backing, input, calls, contexts}); }
+    finally { scope.dispose(); }
+  } finally {
+    Object.defineProperty(globalThis, "sessionStorage", {value: origStorage, configurable: true, writable: true});
+  }
+}
+
+test("parked drafts mirror plain text to sessionStorage, support jump/discard, prune stale epochs, and show restore banner", () =>
+  withDraftDirectory(({dir, state, $, backing, input}) => {
     // Seed a valid parked draft on c2/2 and a stale-epoch draft on c2/1.
     backing.set("agentbridge:draft:acc-draft:c2/2", "明天记得提交季度计划");
     backing.set("agentbridge:draft:acc-draft:c2/1", "旧代次残留草稿");
@@ -489,8 +515,107 @@ test("parked drafts mirror plain text to sessionStorage, support jump/discard, p
     assert.equal(input.value, "刷新后恢复的草稿");
     assert.equal($("#composer-context").hidden, false);
     assert.match($("#composer-context").textContent, /已恢复暂存草稿/);
-    scope.dispose();
-  } finally {
-    Object.defineProperty(globalThis, "sessionStorage", {value: origStorage, configurable: true, writable: true});
-  }
-});
+  }));
+
+test("a blank first message survives selection and only an explicit jump moves its local files into a new thread", () =>
+  withDraftDirectory(async ({dir, state, $, backing, input, calls, contexts}) => {
+    const current = state.conversation;
+    const blank = state.conversation = dir.decorate({...current, activeId:null, access:"empty", conversations:[]});
+    dir.update();
+    assert.equal(dir.saveDraft(blank), false);
+    input.value = "待修改的首条消息";
+    dir.flushDraft();
+    assert.equal(backing.get("agentbridge:draft:acc-draft:draft/0"), input.value);
+    const file = {id:"local", sharedConversation:"draft", content:"private"};
+    state.composerAttachments = [file];
+    assert.equal(dir.saveDraft(blank), true);
+    assert.equal(backing.size, 0);
+
+    // Mimic another device changing the central selection before first send.
+    state.conversation = current;
+    state.composerAttachments = [];
+    input.value = "";
+    dir.update();
+    dir.restoreDraft();
+    assert.equal(dir.hasDraft(blank), true);
+    assert.equal(input.value, "");
+    assert.deepEqual(state.composerAttachments, []);
+    assert.deepEqual(calls, []);
+    assert.equal(dir.listParkedDrafts()[0].preview, "待修改的首条消息");
+    $("#thread-drafts-toggle").onclick();
+    const jump = $("#thread-drafts-list").children[0].children[0];
+    assert.match(jump.textContent, /未发送的新对话/);
+    input.value = "当前会话的草稿";
+    await jump.events.click();
+    assert.deepEqual(calls, [{action:"create"}]);
+    assert.equal(state.conversation.activeId, "c3");
+    assert.equal(input.value, "待修改的首条消息");
+    assert.deepEqual(state.composerAttachments, [{...file, sharedConversation:"c3"}]);
+    assert.equal(file.sharedConversation, "draft");
+    assert.deepEqual(contexts, []);
+    assert.equal(dir.hasDraft(blank), false);
+    assert.equal(dir.listParkedDrafts()[0].preview, "当前会话的草稿");
+    dir.flushDraft();
+    assert.deepEqual([...backing], [["agentbridge:draft:acc-draft:c1/1", "当前会话的草稿"]]);
+  }));
+
+test("blank drafts stay account-local, keep their text when creation is blocked and clear after first send", () =>
+  withDraftDirectory(async ({dir, state, $, backing, input, calls}) => {
+    const key = "agentbridge:draft:acc-draft:draft/0";
+    backing.set(key, "此前未发送的草稿");
+    dir.update();
+    $("#thread-drafts-toggle").onclick();
+    state.hostChanging = true;
+    await $("#thread-drafts-list").children[0].children[0].events.click();
+    assert.equal(input.value, "");
+    assert.equal(backing.get(key), "此前未发送的草稿");
+    assert.deepEqual(calls, []);
+    state.hostChanging = false;
+    const owner = state.account;
+    state.account = {accountId:"other"};
+    dir.reset();
+    dir.update();
+    assert.deepEqual(dir.listParkedDrafts(), []);
+    dir.created();
+    assert.equal(backing.has(key), true);
+    state.account = owner;
+    dir.reset();
+    dir.update();
+    assert.equal(dir.listParkedDrafts().length, 1);
+    dir.created();
+    assert.equal(backing.has(key), false);
+    assert.deepEqual(dir.listParkedDrafts(), []);
+  }));
+
+test("a cleared history cannot report or restore a draft from the previous epoch", () =>
+  withDraftDirectory(({dir, state, backing, input}) => {
+    const before = state.conversation;
+    dir.update();
+    input.value = "原历史的草稿";
+    assert.equal(dir.saveDraft(before), true);
+    assert.equal(dir.hasDraft(before), true);
+    input.value = "";
+    state.conversation = {...before, conversations:before.conversations.map(c => c.id === "c1" ? {...c, epoch:2} : c)};
+    assert.equal(dir.hasDraft(before), false);
+    dir.restoreDraft();
+    dir.update();
+    assert.equal(input.value, "");
+    assert.deepEqual(dir.listParkedDrafts(), []);
+    assert.equal(backing.size, 0);
+  }));
+
+test("a persisted first message can be reopened after reload without leaking into an existing thread", () =>
+  withDraftDirectory(async ({dir, state, $, backing, input, calls}) => {
+    const key = "agentbridge:draft:acc-draft:draft/0";
+    backing.set(key, "刷新前的新对话");
+    dir.update();
+    dir.restoreDraft();
+    assert.equal(input.value, "");
+    $("#thread-drafts-toggle").onclick();
+    await $("#thread-drafts-list").children[0].children[0].events.click();
+    assert.deepEqual(calls, [{action:"create"}]);
+    assert.equal(state.conversation.activeId, "c3");
+    assert.equal(input.value, "刷新前的新对话");
+    assert.equal(backing.has(key), false);
+    assert.deepEqual(dir.listParkedDrafts(), []);
+  }));

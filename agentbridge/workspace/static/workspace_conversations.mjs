@@ -66,19 +66,19 @@ function preferenceLabel({skillChoice:choice, skillName, sourceName}) {
 
 export function syncComposerGuard(state, form, {saving = false} = {}) {
   if (!form) return;
-  const locked = Boolean(saving || state.conversationBlocked || state.hostChanging);
+  const locked = Boolean(saving || state.conversationBlocked || state.hostChanging || state.conversationSwitching);
   form.inert = locked;
   if (form.dataset) {
-    if (state.hostChanging || saving) form.dataset.switching = "1";
+    if (state.hostChanging || state.conversationSwitching || saving) form.dataset.switching = "1";
     else delete form.dataset.switching;
   }
   const sendButton = form.querySelector?.(".send-button");
   if (sendButton) {
     const busy = locked || Boolean(state.hostBlocked || state.turnNeedsReview || form.elements?.message?.disabled);
     sendButton.disabled = busy;
-    sendButton.setAttribute?.("aria-busy", state.hostChanging || saving ? "true" : "false");
+    sendButton.setAttribute?.("aria-busy", state.hostChanging || state.conversationSwitching || saving ? "true" : "false");
     sendButton.title = state.hostChanging ? "正在切换宿主，请稍候…" :
-      saving ? "正在保存会话设置…" :
+      state.conversationSwitching ? "正在切换会话…" : saving ? "正在保存会话设置…" :
       state.conversationBlocked ? "会话状态尚未确认，请刷新后再发送。" :
       state.hostBlocked ? "当前宿主不可用或未加入此会话。" :
       state.turnNeedsReview ? "原文或事项已变化，请先重新选择。" : "";
@@ -87,7 +87,7 @@ export function syncComposerGuard(state, form, {saving = false} = {}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, alignHost, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, resetChat, alignHost, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -99,7 +99,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const path = "/api/conversations";
   const memory = createMemory({document,$,state,api,getScope,refresh});
   const turn = createTurnContext({state, document, $, getScope, api, toast, executeChatMessage});
-  const directory=createDirectory({document,$,state,api,getScope,turn,toast,reload,switchView,restoreComposer,request,sync,change,refresh,confirm});
+  const directory=createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   let inputs = [];
   let saving = false, polling = false;
@@ -146,6 +146,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   function reset() {
+    clearDeferredSelection();
     directory?.reset();
     memory.reset();
     if (state.refreshingWorkspace) turn.suspend();
@@ -179,7 +180,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     // Unavailable entries are excluded from the directory. Keep their exit path.
     open.hidden = Boolean(directory && state.conversation?.capabilities?.directory && (state.conversation.capabilities.unified || active?.available!==false))
       || (!state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web"));
-    open.disabled = Boolean(saving || state.hostChanging || state.conversationBlocked);
+    open.disabled = Boolean(saving || state.hostChanging || state.conversationSwitching || state.conversationBlocked);
     memory.sync();
     directory?.update();
     const heading = $("#chat-title");
@@ -194,7 +195,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const sendButton = $("#chat-form .send-button");
     if (sendButton && sendButton !== form?.querySelector?.(".send-button")) {
       sendButton.disabled = Boolean(form.inert || state.hostBlocked || state.turnNeedsReview || form.elements?.message?.disabled);
-      sendButton.setAttribute?.("aria-busy", state.hostChanging || saving ? "true" : "false");
+      sendButton.setAttribute?.("aria-busy", state.hostChanging || state.conversationSwitching || saving ? "true" : "false");
     }
     if (state.conversationBlocked) return;
     if (state.conversation?.capabilities?.unified) {
@@ -633,16 +634,57 @@ export function createConversations({document, $, state, api, getScope, reload, 
     } catch {}
   }
 
+  const selectionDialogs = [panel, $("#memory-panel"), $("#conversation-history"), $("#thread-edit"), $("#thread-defaults")];
+  const selectionDialogOpen = () => selectionDialogs.some(dialog => dialog?.open);
+  const canFollow = () => state.webPage && state.conversation?.capabilities?.unified && !state.conversationBlocked;
+  const selectionBusy = () => saving || state.hostChanging || directory?.isBusy() || state.composerSkillTrial;
+  let deferredSelection = null;
+
+  // A live SSE stream only announces a change once. Keep one invalidation
+  // for this page, never a queued target, task or draft from another tab.
+  function clearDeferredSelection() {
+    if (deferredSelection) deferredSelection.scope.clearTimer(deferredSelection.timer);
+    deferredSelection = null;
+  }
+
+  function deferSelection() {
+    const scope = getScope();
+    if (!scope.current()) return;
+    if (deferredSelection?.scope !== scope) {
+      clearDeferredSelection();
+      deferredSelection = {scope, account:state.account, page:state.webPage, timer:null};
+    }
+    // Dialogs and hidden tabs resume on events. Other short-lived guards
+    // have no close event, so recheck locally without polling the server.
+    if (document.visibilityState === "hidden" || selectionDialogOpen() || deferredSelection.timer != null) return;
+    const pending = deferredSelection;
+    pending.timer = scope.timeout(() => {
+      if (pending !== deferredSelection) return;
+      pending.timer = null;
+      return resumeSelection();
+    }, 500);
+  }
+
+  function resumeSelection() {
+    const pending = deferredSelection;
+    if (!pending) return;
+    if (!pending.scope.current() || pending.account !== state.account || pending.page !== state.webPage || !canFollow())
+      return clearDeferredSelection();
+    if (document.visibilityState === "hidden" || selectionDialogOpen() || selectionBusy() || polling)
+      return deferSelection();
+    clearDeferredSelection();
+    return state.activeStreams.size ? followSelection() : refresh();
+  }
+
   async function handleHeadEvent(head) {
-    if (!head || saving || document.visibilityState === "hidden" || !state.webPage ||
-        state.hostChanging || directory?.isBusy() || state.composerSkillTrial || panel.open ||
-        $("#memory-panel")?.open || $("#conversation-history")?.open ||
-        !state.conversation?.capabilities?.unified || state.conversationBlocked) return;
+    if (!head || !canFollow()) return;
     const previous = state.conversation;
     if (!Number.isSafeInteger(head.revision) || head.revision < previous.revision) return;
     const sameSelection = head.revision === previous.revision && head.access === previous.access &&
         head.activeId === (previous.create ? null : previous.activeId);
     if (sameSelection && (state.activeStreams.size || head.activity === previous.activity)) return;
+    if (document.visibilityState === "hidden" || selectionDialogOpen() || selectionBusy()) return deferSelection();
+    clearDeferredSelection();
     if (state.activeStreams.size) {
       // Wait for an in-flight blank-conversation creation stream to finish so
       // its own head event does not tear down live progress and cancel controls.
@@ -650,8 +692,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       // Disposing only this reader is safe once the server durably accepted
       // the request. In particular, never forward an unacknowledged send.
       if ([...state.activeStreams.values()].every(s => s.durable) && state.activeView === "chat") {
-        directory?.saveDraft(previous);
-        await reload(true);
+        await refresh({detach:true});
       }
       return;
     }
@@ -661,10 +702,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
   // A change notification only invalidates our view. Never accept messages,
   // task state or a new target from the lightweight selection check.
   async function followSelection() {
-    if (polling || saving || document.visibilityState==="hidden" || !state.webPage ||
-        state.hostChanging || directory?.isBusy() || state.composerSkillTrial || panel.open ||
-        $("#memory-panel")?.open || $("#conversation-history")?.open ||
-        !state.conversation?.capabilities?.unified || state.conversationBlocked) return;
+    if (polling || !canFollow() || document.visibilityState === "hidden") return;
+    if (selectionDialogOpen() || selectionBusy()) return deferSelection();
     const scope=getScope(), previous=state.conversation;
     polling=true;
     try {
@@ -678,9 +717,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
     } finally {polling=false;}
   }
   function follow(result) {
-    const hadDraft = Boolean(turn.hasDraft() || state.composerAttachments.length || state.composerSkillChoice);
+    const previous = state.conversation;
     saveReading?.();
-    directory?.saveDraft(state.conversation);
+    const parked = directory?.saveDraft(previous);
+    resetChat?.();
+    state.activeStreams.clear();
     turn.reset();
     memory.reset();
     nodes.clear();
@@ -695,30 +736,42 @@ export function createConversations({document, $, state, api, getScope, reload, 
     state.conversationBlocked=false;
     alignHost?.();
     directory?.restoreDraft();
-    if (hadDraft) {
+    if (parked && directory.hasDraft(previous)) {
       const active = selected();
       toast(active ? "会话已切换至「" + active.title + "」，原草稿已暂存，切回可继续编辑。"
         : "会话已切换，原草稿已暂存，切回原会话可继续编辑。");
     }
   }
 
-  async function refresh({switchingHost = false} = {}) {
-    // Periodic polling must not abort the selector's own cursor check.
-    if ((state.hostChanging && !switchingHost) || saving || state.activeStreams.size || panel.open) return false;
+  function applySelection(result) {
+    const switched = !turn.owns(result);
+    if (switched) follow(result);
+    else state.conversation = result;
+    sync();
+    render();
+    if (switched) restoreReading ? restoreReading() : scrollChat(true);
+  }
+
+  async function refresh({switchingHost = false, detach = false, reconcile = false} = {}) {
+    // Do not tear down a reader before the central service has accepted the send.
+    const busy = () => saving || (state.conversationSwitching && !reconcile) ||
+      (state.hostChanging && !switchingHost) || (state.activeStreams.size &&
+        (!detach || [...state.activeStreams.values()].some(s => !s.durable || s.creating)));
+    if (busy() || panel.open) return false;
     const recovering = state.conversationBlocked;
     if (recovering && (!state.conversation?.activeId || !state.hostChoices)) return false;
     const scope = getScope().replace("conversation-read");
     try {
       const result = await request(scope);
-      if (!scope.current() || state.activeStreams.size || saving) return false;
+      if (!scope.current() || busy() || (state.activeStreams.size && turn.owns(result))) return false;
       const previous = state.conversation;
-      let followed = false;
       if (result.capabilities?.unified && directory) {
         if (result.revision < previous.revision) return false;
         if (!turn.owns(result)) {
+          if (selectionDialogOpen()) { deferSelection(); return false; }
           if (state.composerSkillTrial) return false;
-          follow(result);
-          followed = true;
+          applySelection(result);
+          return true;
         }
         state.conversationBlocked=false;
       } else if (recovering) {
@@ -732,8 +785,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       sync();
       if (result.activeId || result.capabilities?.unified) {
         render();
-        if (followed) restoreReading ? restoreReading() : scrollChat(true);
-        else if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
+        if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
       }
       return true;
     } catch (error) {
@@ -743,7 +795,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
 
   async function change(body) {
-    if (saving || state.hostChanging || state.conversationBlocked || state.activeStreams.size) return;
+    if (saving || state.hostChanging || state.conversationSwitching || state.conversationBlocked || state.activeStreams.size) return;
     const preference = body.action === "preference";
     const switching = ["create", "select"].includes(body.action)
       || body.action === "close" && body.conversationId === state.conversation.activeId;
@@ -770,7 +822,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
         toast("已更新此会话所有成员的默认助手设置。");
         return true;
       }
-      // Replace the entire scope to cancel old readers and detach private SSE.
+      if (result.capabilities?.unified && directory) {
+        if (result.revision < state.conversation.revision) throw Error("stale selection");
+        if (panel.open) panel.close();
+        applySelection(directory.decorate(result));
+        return true;
+      }
+      // Legacy private timelines require a new session reader.
       await reload(switching || (body.action === "clear" && Boolean(hasDraft)));
     } catch (error) {
       if (!scope.current()) return;
@@ -865,6 +923,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     directory?.bind();
     turn.bind();
     memory.bind();
+    for (const dialog of selectionDialogs) dialog?.addEventListener("close", resumeSelection);
+    document.addEventListener?.("visibilitychange", resumeSelection);
     openHeadChannel();
     open.addEventListener("click", async () => {
       if (state.activeStreams.size) return toast("请等待当前回复完成后再管理会话。", true);
