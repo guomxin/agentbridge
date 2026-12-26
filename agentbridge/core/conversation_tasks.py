@@ -302,7 +302,7 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
         if card.get("inactive") and reason == "worklog_waiting":
             text, outcome, reason = card["label"] + "。", "reselect", "card_inactive"
         elif task.get("canModify"):
-            text += " 请核对当天是否已有草稿或日志，避免重复填写。"
+            text += " 请核对当天是否已有草稿或日志，避免重复填写。可在工作台原任务中选择“核对当天已有日志”。"
         text += worklog.card_deadline(card)
     if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"

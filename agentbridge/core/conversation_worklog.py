@@ -401,7 +401,7 @@ def public_decision(service, subject, task_id):
             if type(included) is int and type(total) is int and 0 < included <= total:
                 summary = f"从 {total} 条 OA 记录中选入 {included} 条。"
             return direct(
-                "工作日志草稿已生成。" + summary + "请在原任务中核对正文和当天已有日志，未提交。",
+                "工作日志草稿已生成。" + summary + "请在工作台原任务中核对正文，选择“核对当天已有日志”可只读对照原日期。未提交。",
                 "continue", "worklog_preview",
             )
     if plan["state"] == "waiting_user":

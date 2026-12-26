@@ -4,17 +4,18 @@ import { completedInteractionPresentation, taskCardStatusForInteraction,
   taskPlanFailurePresentation, interactionLabel, interactionActionLabel,
   escapeClass, formatTime, statusLabel, eventLabel, taskInteractions,
   actionableTaskInteractions, batchItemStatusLabel, interactionStateLabel, trustedInteractionUrl,
-  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaLoginPresentation, oaExpiredPresentation, oaRecoveryPresentation, executionWaitMessage } from "./workspace_results.mjs";
+  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaLoginPresentation, oaExpiredPresentation, oaRecoveryPresentation, workLogExpiryMessage, executionWaitMessage } from "./workspace_results.mjs";
 
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming } from "./workspace_performance.mjs";
 import { createActionableResults } from "./workspace_actionable.mjs";
+import { renderWorkLogComparison } from "./workspace_work_log_comparison.mjs";
 import { createOaPendingRecovery } from "./workspace_recovery.mjs";
 import {createBatchRemaining} from './workspace_batch_remaining.mjs';
 import { createOaHistoryResults, oaHistoryPresentation } from './workspace_oa_history.mjs';
 
 export function createTaskCards({ document, state = {}, $, renderChatTimeline, scrollChat, setTimelineNode, loadTaskDetail, switchView, continueTask, emptyState, appendArtifactList, renderTaskPlan,
-  restartOaLogin, submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery, queryRemaining, probeRecovery, prepareRecovery, loadHistoryPage, onWatch, openPreparation, viewState, getScope, makeFeedbackRequestKey = () => crypto.randomUUID() }) {
+  compareWorkLog, getViewScope, restartOaLogin, submitTaskFeedback, submitSkillFeedback, prepareTargets, refreshQuery, queryRemaining, probeRecovery, prepareRecovery, loadHistoryPage, onWatch, openPreparation, viewState, getScope, makeFeedbackRequestKey = () => crypto.randomUUID() }) {
   const views = new WeakMap();
   const detailViews = new WeakMap();
   const taskListRows = new Map();
@@ -515,7 +516,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const execution = businessExecutionPresentation(result);
     const statusCopy = oaQuery && cardStatus === "succeeded" ?
       queryResultCopy(result) || "查询已完成，请查看本次查询结果。" : taskCardStatusMessage(cardStatus, task.summary, result.batch);
-    text(view.description, result.preparationHealth?.message || recovered?.message || failure?.message || queryWait?.message || scopedQueryCopy || (execution?.message ?
+    text(view.description, result.preparationHealth?.message || recovered?.message || workLogExpiryMessage(result) || failure?.message || queryWait?.message || scopedQueryCopy || (execution?.message ?
       task.summary?.batch ? `${statusCopy} ${execution.message}` : execution.message : statusCopy));
     if (historyQuery) {
       text(view.title, historyQuery.title); text(view.status, historyQuery.label); text(view.description, historyQuery.message);
@@ -580,6 +581,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const detail = $("#task-detail");
     let view = detailViews.get(detail);
     if (!view || view.taskId !== task.task_id || view.heading.parentNode !== detail) {
+      view?.comparison?.disposeCheck?.();
       if (view?.feedback) state.taskFeedback.get(view.taskId)?.views.delete(view.feedback);
       if (view?.recoveryPanel) recovery.detach(view.recoveryPanel);
       if (view?.remainingPanel) remaining.detach(view.remainingPanel);
@@ -673,8 +675,9 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       const remainingPanel = element('section');
       const feedback = createFeedbackView(task.task_id);
       const timeline = {root:element("div", "timeline"), rows:new Map()};
-      detail.append(heading, facts.root, outcomeNotice, wait, plan, active.root, batch.root, history.root, executionHistory.root, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback.root, timeline.root);
-      view = {taskId:task.task_id, heading, title, status, retryLogin, resume, resumeLink, sharedResume, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
+      const comparison = element("section");
+      detail.append(heading, facts.root, outcomeNotice, wait, comparison, plan, active.root, batch.root, history.root, executionHistory.root, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback.root, timeline.root);
+      view = {taskId:task.task_id, heading, title, comparison, status, retryLogin, resume, resumeLink, sharedResume, queryAction, facts, outcomeNotice, wait, plan, active, batch, history, executionHistory, artifacts, query, oaHistoryPanel, recoveryPanel,remainingPanel, feedback, timeline};
       detailViews.set(detail, view);
       detail.dataset.taskId = task.task_id;
     }
@@ -714,7 +717,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const sharedQuery = linkedTask(state.conversation, task.task_id)?.kind === "query";
     view.queryAction.hidden = sharedQuery || !view.readOnlyQuery || Boolean(recovered?.completed);
     view.queryAction.disabled = Boolean(view.queryPending) || !view.readOnlyQuery || typeof refreshQuery !== "function";
-    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || expired?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary, result.batch));
+    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || expired?.message || workLogExpiryMessage(result) || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary, result.batch));
     if (sharedQuery && task.status === "succeeded" && !historicalQuery(result) &&
         result.actionableResults?.some(group => group.coverage === "complete" && group.targets.length)) {
       text(view.outcomeNotice, queryResultCopy(result) + "请回到共享会话，按原清单中的编号选择待办。");
@@ -758,6 +761,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     });
     recovery.render(view.recoveryPanel, result);
     remaining.render(view.remainingPanel,result);
+    renderWorkLogComparison({document, panel:view.comparison, result, compare:compareWorkLog, getViewScope});
     const nodes = [];
     for (const event of [...(result.events || [])].reverse()) {
       const key = event.event_id || `${event.event_type}:${event.created_at}`;

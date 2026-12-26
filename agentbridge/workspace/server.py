@@ -788,6 +788,12 @@ def create_workspace_http_server(
                 if route.path == "/api/actions/oa-pending-query":
                     self._json(202, application.query_oa_pending(account, body))
                     return
+                comparison = re.fullmatch(r"/api/tasks/([0-9a-f-]{36})/work-log/compare", route.path)
+                if comparison:
+                    session = self._cookie(SESSION_COOKIE)
+                    self._json(200, application.compare_work_log(
+                        account, comparison[1], body, session_valid=lambda: self._stream_session_matches(account, session)))
+                    return
                 history_match = re.fullmatch(r"/api/tasks/([0-9a-f-]{36})/oa-history/next", route.path)
                 if history_match:
                     self._json(200, application.next_oa_history_page(account, history_match.group(1), body))

@@ -103,6 +103,8 @@ def result_label(db, task, status):
         proof = unsubmitted_input(db, task)
         if proof and proof[1]:
             state = "核对卡已过期，未提交"
+            if task["kind"] == "fill":
+                state += "。请先在工作台原任务中核对当天已有日志"
     if task["kind"] == "login":
         system = SYSTEMS.get(task["request_hash"])
         if system:

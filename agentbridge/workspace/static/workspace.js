@@ -193,6 +193,11 @@ const { upsertTaskCard, renderTasks, renderTaskDetail, renderSkillCard, appendSk
   submitSkillFeedback: (...args) => taskActions.submitSkillFeedback(...args),
   prepareTargets: (...args) => taskActions.prepareTargets(...args),
   refreshQuery: (...args) => taskActions.queryOaPending(...args),
+  getViewScope: () => viewScope,
+  compareWorkLog: (taskId, revision, scope) => scopedApi(scope)(
+    `/api/tasks/${encodeURIComponent(taskId)}/work-log/compare`,
+    { method: "POST", body: { revision }, csrf: true, timeoutMs: 45000 },
+  ),
   probeRecovery: (...args) => taskActions.probeOaPendingRecovery(...args),
   prepareRecovery: (...args) => taskActions.prepareOaPendingRecovery(...args),
   getScope: () => sessionScope,
@@ -861,7 +866,11 @@ function selectTaskPanel(panel, { load = true } = {}) {
     $(id).tabIndex = selected ? 0 : -1;
     $(id.replace("-tab", "-panel")).hidden = !selected;
   }
-  if (panel !== "records") { viewScope.replace("task-detail").dispose(); state.taskDetailRequest++; }
+  if (panel !== "records") {
+    viewScope.replace("task-detail").dispose();
+    viewScope.replace("work-log-comparison").dispose();
+    state.taskDetailRequest++;
+  }
   todayPanel.deactivate();
   businessWatches.deactivate();
   dailyDigestSettings.deactivate();

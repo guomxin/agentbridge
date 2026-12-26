@@ -261,6 +261,7 @@ test("partial OA stops keep expiry, cancellation and supersession separate from 
     const text = batchMessage(batch.state, {batch});
     assert.match(text, /成功 1 条.*失败 0 条.*结果未知 0 条.*未处理 2 条/);
     assert.ok(text.includes(label + " 1 条") && text.includes("第 2 条「合成事项」的卡片" + label));
-    assert.doesNotMatch(text, /失败 1 条|全部完成|重新提交/);
+    assert.match(text, /先核对原事项。不要重复办理已成功项/);
+    assert.doesNotMatch(text, /失败 1 条|全部完成|重新提交|重新发起/);
   }
 });

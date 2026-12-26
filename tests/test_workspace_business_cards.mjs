@@ -792,3 +792,103 @@ test("batch summary and detail display the same stopped-item breakdown only for 
     assert.doesNotMatch(f.detail.textContent,/其他批次汇总/);
   }
 });
+
+function workLogExample(phase = "expired") {
+  const r = result(1, phase === "preview" ? "succeeded" : "expired", []);
+  r.task.title = "工作日志";
+  r.workLogComparison = {readOnly: true, status:"unchecked", date:"2026-08-30", revision:"original",
+    profile:phase === "preview" ? "preview" : "fill", expired:phase === "expired"};
+  return r;
+}
+function checkResponse(status = "similar") {
+  const items = status === "empty" ? [] :
+    [{content:"<img onerror=private>合成库存盘点", hours:2, project:"合成项目", differences:["正文不同","工时不同"],
+      similar:status === "similar"}];
+  return {readOnly:true, date:"2026-08-30", revision:"original", status, count:items.length, items,
+    checkedAt:"2026-08-30T17:10:20Z", original:{content:"盘点", hours:1}};
+}
+const checkButton = root => descendants(root).find(node => node.tag === "button" && /核对当天已有日志/.test(node.textContent));
+
+test("an original date comparison stays private, tells an expired form from a failed write and is click-only", async () => {
+  const calls = [];
+  let finish;
+  const f = fixture({continueTask:assert.fail, compareWorkLog:(...args) => {
+    calls.push(args); return new Promise(resolve => {finish = resolve;});
+  }});
+  const r = workLogExample();
+  f.upsertTaskCard(r);
+  f.renderTaskDetail(r);
+  for (const surface of [f.detail, f.chat]) {
+    assert.match(surface.textContent, /填写卡已过期，本卡未提交。请先核对原日期/);
+    assert.doesNotMatch(surface.textContent, /请重新发起|整批重试/);
+  }
+  assert.match(f.detail.textContent, /2026-08-30 · 泰华本人日志.*未包含个人修改.*尚未查询/s);
+  assert.equal(checkButton(f.chat), undefined);
+  assert.equal(calls.length, 0);
+  const button = checkButton(f.detail);
+  const pending = button.events.click();
+  f.renderTaskDetail(r);
+  assert.equal(checkButton(f.detail), button);
+  assert.equal(button.disabled, true);
+  await button.events.click();
+  assert.deepEqual(calls, [["task", "original", undefined]]);
+  finish(checkResponse()); await pending;
+  assert.match(f.detail.textContent, /1 条内容相似，相似不代表重复.*核对时间（北京）.*01:10:20.*原草稿.*合成库存盘点.*工时不同/s);
+  assert.doesNotMatch(f.chat.textContent, /合成库存盘点/);
+  assert.equal(descendants(f.detail).some(node => node.tag === "img"), false);
+  assert.equal(links(f.detail).length, 0);
+  const recheck = button.events.click();
+  assert.doesNotMatch(f.detail.textContent, /合成库存盘点/);
+  finish(checkResponse("empty")); await recheck;
+  assert.match(f.detail.textContent, /已查完，当天没有本人日志/);
+  assert.equal(calls.length, 2);
+});
+
+test("a checked date is never shown after a task switch, stale reply, lost grant or session switch", async () => {
+  const {createLifecycle} = await import("../agentbridge/workspace/static/workspace_lifecycle.mjs");
+  let scope = createLifecycle().scope();
+  let finish;
+  const f = fixture({getViewScope:() => scope, compareWorkLog:() => new Promise(resolve => {finish = resolve;})});
+  const r = workLogExample("preview");
+  f.renderTaskDetail(r);
+  const request = checkButton(f.detail).events.click();
+  const other = result(3, "expired", []);
+  other.task.task_id = "different";
+  f.renderTaskDetail(other);
+  finish(checkResponse()); await request;
+  assert.doesNotMatch(f.detail.textContent, /合成库存盘点|本卡未提交|请重新发起/);
+  assert.match(f.detail.textContent, /先核对办理记录/);
+  f.renderTaskDetail(r);
+  const again = checkButton(f.detail).events.click();
+  finish(checkResponse("partial")); await again;
+  assert.match(f.detail.textContent, /未读全.*合成库存盘点/s);
+  scope.dispose();
+  assert.doesNotMatch(f.detail.textContent, /合成库存盘点/);
+  scope = createLifecycle().scope();
+  const denied = checkButton(f.detail).events.click();
+  finish({readOnly:true, status:"forbidden"}); await denied;
+  assert.match(f.detail.textContent, /当前无权核对/);
+  assert.equal(checkButton(f.detail).disabled, true);
+  r.workLogComparison = {status:"forbidden", readOnly:true};
+  f.renderTaskDetail(r);
+  assert.equal(checkButton(f.detail), undefined);
+  assert.match(f.detail.textContent, /查询权限/);
+});
+
+test("an uncertain read, wrong date, or unavailable data cannot stand for an empty day, and no automatic retry", async () => {
+  let calls = 0;
+  const f = fixture({compareWorkLog:async () => {
+    if (++calls === 1) throw new Error("合成私有错误");
+    if (calls === 2) return {...checkResponse(), date:"2026-08-29"};
+    return checkResponse("other");
+  }});
+  f.renderTaskDetail(workLogExample("preview"));
+  for (let i=1; i<=2; i++) {
+    await checkButton(f.detail).events.click();
+    assert.equal(calls, i);
+    assert.match(f.detail.textContent, /本次未能核实/);
+    assert.doesNotMatch(f.detail.textContent, /私有错误|合成库存盘点|没有本人日志/);
+  }
+  await checkButton(f.detail).events.click();
+  assert.match(f.detail.textContent, /已有 1 条。未发现相似项/);
+});

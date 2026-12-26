@@ -232,6 +232,13 @@ export function taskPrimaryAction(result) {
   return {kind:"progress", label:pending.length > 1 ? "查看当前操作" : "查看进度"};
 }
 
+export function workLogExpiryMessage(result) {
+  const check = result.workLogComparison;
+  if (!["expired", "failed"].includes(result.task.status) || check?.profile !== "fill" ||
+      check.expired !== true || !check.readOnly || result.task.summary?.batch) return "";
+  return "填写卡已过期，本卡未提交。请先核对原日期的已有日志。如原任务仍可恢复，请从原任务核对材料后再操作。";
+}
+
 export function oaExpiredPresentation(result, now = Date.now()) {
   const card = result?.oaExpiredInput, batch = result?.task?.summary?.batch;
   if (result?.task?.status !== "expired" || card?.card !== "expired_unsubmitted" ||
@@ -337,7 +344,7 @@ export function taskCardStatusMessage(status, summary = null, detail = null) {
     const ordinal = current?.ordinal || batch.currentOrdinal;
     const target = ordinal ? `第 ${ordinal} 条${title ? "「" + title + "」" : ""}` : "当前事项";
     if (reason) {
-      return `${progress}${target}的卡片${reason}，批次已停止。`;
+      return `${progress}${target}的卡片${reason}，批次已停止。请先核对原事项。${done ? "不要重复办理已成功项。" : ""}`;
     }
     if (unknown) {
       return `${progress}批次已停止，${target}结果待核对；请先到业务系统核对，核对前不要重复提交。`;
@@ -352,11 +359,11 @@ export function taskCardStatusMessage(status, summary = null, detail = null) {
       waiting_user: "等待填写并确认本次事项。",
       running: "智能体正在执行已确认的操作。",
       succeeded: "任务已经完成。",
-      partially_succeeded: "部分事项已完成，批次已停止，请查看进度。",
+      partially_succeeded: "部分事项已完成，批次已停止。请先核对各项进度，不要重复办理已成功项。",
       failed: "任务未能完成，请查看进度了解原因。",
       outcome_unknown: "最终结果未能确认，请先到业务系统核对。",
       canceled: "任务已取消。",
-      expired: "任务交互已过期，请重新发起。",
+      expired: "原操作已过期，请先核对办理记录和业务系统状态，避免重复提交。",
       superseded: "任务已被更新的可信交互替换。",
     }[status] || "任务状态已更新。"
   );

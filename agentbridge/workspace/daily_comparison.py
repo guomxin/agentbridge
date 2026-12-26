@@ -195,20 +195,26 @@ def _item(key, day, row, principal):
             "hours": float(hours), "project": public_mirror_text(row.get("projectName"), maximum=255)}
 
 
-def _project(key, day, operation, principal):
+def _project(key, day, operation, principal, *, require_owner=False):
     rows, complete, observed = _coverage(key, day, operation)
     if not (datetime.fromisoformat(operation["created_at"]) <= datetime.fromisoformat(observed)
             <= datetime.fromisoformat(operation["finished_at"])):
         raise ValueError
+    if require_owner and "nextOffset" not in operation["result"]:
+        complete = False
     unique = {}
     conflicts = set()
     for row in rows:
         try:
             value = _item(key, day, row, principal)
+            if require_owner and not (row.get("fullname") or row.get("username")):
+                value = None
         except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
             value = None
         if not value:
             complete = False
+            if require_owner and isinstance(row, dict) and isinstance(row.get("id"), str):
+                conflicts.add(row["id"])
         elif unique.setdefault(value["id"], value) != value:
             conflicts.add(value["id"])
             complete = False
@@ -225,7 +231,7 @@ def _unavailable(message):
 
 
 def _read_source(service, account, host, day, key, session, revision, refresh, *,
-                 verify=None, receipts=None, replay=False):
+                 verify=None, receipts=None, replay=False, require_owner=False):
     _, system, capability, limit = _SOURCES[key]
     subject = host["user_subject"]
     arguments = {"start_date": day, "end_date": day, "limit": limit}
@@ -257,7 +263,7 @@ def _read_source(service, account, host, day, key, session, revision, refresh, *
         operation = _receipt(service, account, host, day, capability, session, run, operation_id)
         if not operation:
             return _unavailable("近 24 小时没有可核验的同日查询，请刷新。")
-        projection = _project(key, day, operation, session.principal)
+        projection = _project(key, day, operation, session.principal, require_owner=require_owner)
         if receipts is not None and not replay:
             receipts[key] = operation["operation_id"]
         return projection

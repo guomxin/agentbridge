@@ -14,6 +14,12 @@ _PREPARE = "taihua.work_log.create.prepare"
 
 
 def _authority(service, host):
+    capabilities = ("oa.workflow.done.list", "oa.workflow.sent.list", "taihua.work_log.my.list", _PREPARE)
+    return host_authority(service, host, capabilities)
+
+
+def host_authority(service, host, capabilities):
+    """Resolve the current authorized host for exactly the requested capabilities."""
     subject, kind = host["user_subject"], host["host_type"]
     owner = instance_key(kind, host["instance_id"])
     with service.tasks._connect() as db:
@@ -32,7 +38,6 @@ def _authority(service, host):
         host_instance_id=row["host_instance_id"], host_version=row["host_version"], minimum_level="L3")
     if registration["registrationId"] != row["registration_id"]:
         raise PermissionError("宿主注册已变化。")
-    capabilities = ("oa.workflow.done.list", "oa.workflow.sent.list", "taihua.work_log.my.list", _PREPARE)
     scopes = set()
     for capability in capabilities:
         service.user_grants.require_capability(subject, capability)
