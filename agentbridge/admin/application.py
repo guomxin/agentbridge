@@ -413,11 +413,60 @@ class AdminControlPlane:
         )
         return finished
 
+    def _task_page(self, user_subject, task_status, skill, offset, limit):
+        """Count and page the same visible tasks, including detached and older records."""
+        where, params = [], []
+        if user_subject:
+            where.append("t.user_subject=?")
+            params.append(user_subject)
+        if skill:
+            if len(skill) != 3 or not all(skill):
+                raise ValueError("请同时指定助手、版本和模式")
+            where.append("""EXISTS (
+                SELECT 1 FROM skill_task_bindings x JOIN skill_bindings b USING(binding_id,user_subject)
+                WHERE x.task_id=t.task_id AND x.user_subject=t.user_subject AND b.revoked=0
+                  AND b.skill_id=? AND b.version=? AND b.profile=?)""")
+            params.extend(skill)
+        with self.service.tasks._connect() as db:
+            db.execute("BEGIN")
+            sql = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
+                            t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
+                            t.created_at, t.updated_at, t.finished_at, {admin_stage(db)} AS stage
+                     FROM agent_tasks t"""
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            counts = dict(db.execute(f"SELECT stage, count(*) FROM ({sql}) GROUP BY stage", params))
+            if "input_expired" in counts:
+                counts["expired"] = counts.get("expired", 0) + counts.pop("input_expired")
+            total = sum(counts.values())
+            matched = counts.get(task_status, 0) if task_status else total
+            offset = min(max(0, offset), max(0, (matched - 1) // limit) * limit)
+            if task_status:
+                sql = f"""SELECT * FROM ({sql})
+                    WHERE (CASE stage WHEN 'input_expired' THEN 'expired' ELSE stage END)=?"""
+                params.append(task_status)
+            rows = db.execute(f"""
+                SELECT page.*, e.client_type, e.label FROM (
+                    {sql} ORDER BY updated_at DESC, task_id DESC LIMIT ? OFFSET ?
+                ) page LEFT JOIN client_endpoints e ON e.endpoint_id=page.origin_endpoint_id
+                  AND e.user_subject=page.user_subject AND e.agent_host=page.agent_host
+                ORDER BY page.updated_at DESC, page.task_id DESC""", (*params, limit, offset))
+            tasks = []
+            for row in rows:
+                item = dict(row)
+                task = self._task_projection(item, origin_endpoint=item)
+                task["input_expired"] = row["stage"] == "input_expired"
+                task["effective_status"] = "expired" if task["input_expired"] else row["stage"]
+                tasks.append(task)
+        return tasks, dict(total=total, matched=matched, offset=offset, limit=limit, counts=counts)
+
     def coordination(
         self,
         *,
         user_subject: str | None = None,
         task_status: str | None = None,
+        task_offset: int = 0,
+        task_skill: tuple[str, str, str] | None = None,
         limit: int = 200,
     ) -> dict:
         limit = min(max(int(limit), 1), 500)
@@ -428,7 +477,7 @@ class AdminControlPlane:
             if not user_subject or item["user_subject"] == user_subject
         ]
         endpoints: list[dict] = []
-        tasks: list[dict] = []
+        tasks, task_page = self._task_page(user_subject, task_status, task_skill, task_offset, limit)
         deliveries: list[dict] = []
         continuations: list[dict] = []
         artifacts: list[dict] = []
@@ -445,32 +494,6 @@ class AdminControlPlane:
             endpoints.extend(
                 self._endpoint_projection(item) for item in subject_endpoints
             )
-            # This is a read-only administrative view. Load only the visible
-            # columns and classify them in the same snapshot as the task row.
-            with self.service.tasks._connect() as db:
-                db.execute("BEGIN")
-                query = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
-                               t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
-                               t.created_at, t.updated_at, t.finished_at, {admin_stage(db)} AS stage
-                        FROM agent_tasks t WHERE t.user_subject=?"""
-                params = [subject]
-                if task_status:
-                    # Filter before limiting the page, even for old unobserved cards.
-                    query = f"""SELECT * FROM ({query})
-                        WHERE (CASE stage WHEN 'input_expired' THEN 'expired' ELSE stage END)=?"""
-                    params.append(task_status)
-                subject_tasks = db.execute(
-                    query + " ORDER BY updated_at DESC, task_id DESC LIMIT ?", (*params, limit),
-                ).fetchall()
-            for item in subject_tasks:
-                stage = item["stage"]
-                effective = "expired" if stage == "input_expired" else stage
-                task = self._task_projection(
-                    dict(item), origin_endpoint=endpoint_index.get(item["origin_endpoint_id"]),
-                )
-                task["effective_status"] = effective
-                task["input_expired"] = stage == "input_expired"
-                tasks.append(task)
             deliveries.extend(
                 self._delivery_projection(item)
                 for item in self.service.tasks.list_outbox(
@@ -501,7 +524,6 @@ class AdminControlPlane:
             for item in self.service.task_plans.list(limit=limit)
             if item["user_subject"] in subjects
         )
-        tasks.sort(key=lambda item: item["updated_at"], reverse=True)
         plans.sort(key=lambda item: item["updated_at"], reverse=True)
         deliveries.sort(key=lambda item: item["updated_at"], reverse=True)
         continuations.sort(key=lambda item: item["updated_at"], reverse=True)
@@ -613,7 +635,8 @@ class AdminControlPlane:
             },
             "task_statuses": dict(task_statuses),
             "isolation": diagnostics.get("isolation", {}),
-            "tasks": tasks[:limit],
+            "tasks": tasks,
+            "task_page": task_page,
             "plans": plans[:limit],
             "endpoints": endpoints[:limit],
             "deliveries": deliveries[:limit],

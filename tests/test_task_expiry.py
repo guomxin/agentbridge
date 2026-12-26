@@ -394,3 +394,35 @@ def test_expiry_scan_advances_past_guarded_rows(lab):
     assert observe(service, first)[0] == "waiting_user"
     assert observe(service, second)[0] == "expired"
     lifecycle.assert_no_write(service)
+
+
+def test_task_history_global_counts_older_pages_and_exact_skill_scope(lab):
+    from agentbridge.admin.application import AdminControlPlane
+
+    service = lab.service
+    tid = lifecycle.prepare_oa(lab, oa.ONE)
+    with service.tasks._connect() as db:
+        scope = tuple(db.execute("""SELECT skill_id,version,profile FROM skill_task_bindings
+            JOIN skill_bindings USING(binding_id,user_subject) WHERE task_id=?""", (tid,)).fetchone())
+        db.executemany("""INSERT INTO agent_tasks
+            SELECT ?,user_subject,agent_host,?,origin_endpoint_id,'同名测试任务','succeeded','{}',
+                NULL,NULL,active_conversation_ref,1,created_at,'2099-01-01',NULL
+            FROM agent_tasks WHERE task_id=?""", [(f"test-{i:03}", f"key-{i}", tid) for i in range(305)])
+        db.execute("UPDATE agent_tasks SET status='outcome_unknown' WHERE task_id=?", (tid,))
+    admin = AdminControlPlane(service=service, identity_store=None)
+    first = admin.coordination(limit=300)
+    second = admin.coordination(limit=300, task_offset=300)
+    assert first["task_page"]["counts"]["outcome_unknown"] == 1
+    assert first["task_page"]["matched"] == len(first["tasks"]) + len(second["tasks"])
+    assert not {t["task_id"] for t in first["tasks"]} & {t["task_id"] for t in second["tasks"]}
+    assert tid in {t["task_id"] for t in second["tasks"]}
+    filtered = admin.coordination(task_status="outcome_unknown", task_skill=scope, task_offset=999)
+    assert filtered["task_page"]["offset"] == 0
+    assert filtered["task_page"]["total"] == filtered["task_page"]["matched"] == 1
+    assert [t["task_id"] for t in filtered["tasks"]] == [tid]
+    assert not admin.coordination(user_subject="other", task_skill=scope)["tasks"]
+    assert not admin.coordination(task_skill=(*scope[:2], "other"))["tasks"]
+    with service.tasks._connect() as db:
+        db.execute("""UPDATE skill_bindings SET revoked=1 WHERE binding_id IN
+            (SELECT binding_id FROM skill_task_bindings WHERE task_id=?)""", (tid,))
+    assert not admin.coordination(task_skill=scope)["tasks"]

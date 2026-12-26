@@ -1,10 +1,11 @@
 import { createHostDirectoryView } from "./admin_hosts.mjs";
-import { renderSkillReviewList, taskImpactText } from "./admin_skill_reviews.mjs";
-import { statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from "./admin_presentation.mjs";
+import { renderSkillReviewList, skillAssignmentCheckHtml, skillReviewChoicesHtml, taskImpactText } from "./admin_skill_reviews.mjs";
+import { taskPageControls, statusText, statusClass, escapeHtml, fmtTime, fmtBytes, fmtDuration, fmtMetric, boundaryLabel, shortId, badge, sessionStateBadge, empty, table, filterRow, filteredTable, scopeBadges, rowMenuButton, skillReviewQualityHtml, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from "./admin_presentation.mjs";
 import { createViewScope, createTimerSlot } from "./admin_lifecycle.mjs";
 import { createAdminApi, restoreAdminSession } from "./admin_request.mjs";
 import { createModalController, skillReviewDecision } from "./admin_forms.mjs";
 
+let taskFilter = {status:"", offset:0, scope:null};
 const state = { account: null, view: "overview", coordinationTab: "tasks", governanceTab: "events", incidents: [], selectedIncident: null, detailRevision: 0 };
 const titles = {
   hosts: ["WORKSPACE", "工作台宿主"],
@@ -119,6 +120,7 @@ function showLogin() {
   state.view = "overview";
   state.governanceTab = "events";
   state.coordinationTab = "tasks";
+  taskFilter = {status:"", offset:0, scope:null};
   content.innerHTML = "";
   $("#refresh-button").disabled = false;
   content.setAttribute("aria-busy", "false");
@@ -160,6 +162,7 @@ async function loadView(view) {
   const viewTicket = viewScope.begin();
   state.detailRevision++;
   state.view = view;
+  if (view !== "coordination") taskFilter = {status:"", offset:0, scope:null};
   setNavigation(false);
   document.querySelectorAll("#nav button").forEach(button => {
     button.classList.toggle("active", button.dataset.view === view);
@@ -643,7 +646,11 @@ async function selectIncident(id) {
 }
 
 async function renderCoordination() {
-  const data = await api("/api/coordination?limit=300");
+  const {status, offset, scope} = taskFilter;
+  const params = new URLSearchParams(scope || {});
+  if (status) params.set("status", status);
+  if (offset) params.set("offset", offset);
+  const data = params.size ? await api("/api/coordination?limit=300&" + params) : await api("/api/coordination?limit=300");
   data.artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
   data.plans = Array.isArray(data.plans) ? data.plans : [];
   const summary = data.summary;
@@ -675,7 +682,7 @@ async function renderCoordination() {
   </div>
   <div class="view-head section-spaced"><div><h2>任务协调明细</h2><p>只显示治理元数据；聊天正文、卡片链接、通道路由和业务字段不会进入此页面。</p></div></div>
   <div class="segmented" role="tablist" aria-label="多端任务视图">
-    <button role="tab" data-coordination-tab="tasks">任务 <span>${data.tasks.length}</span></button>
+    <button role="tab" data-coordination-tab="tasks">任务 <span>${data.task_page.matched}</span></button>
     <button role="tab" data-coordination-tab="plans">计划 <span>${data.plans.length}</span></button>
     <button role="tab" data-coordination-tab="endpoints">端点 <span>${data.endpoints.length}</span></button>
     <button role="tab" data-coordination-tab="continuations">接续 <span>${data.continuations.length}</span></button>
@@ -683,7 +690,8 @@ async function renderCoordination() {
     <button role="tab" data-coordination-tab="artifacts">文件 <span>${data.artifacts.length}</span></button>
     <button role="tab" data-coordination-tab="isolation">隔离 <span>${summary.isolation_violations}</span></button>
   </div>
-  <section data-coordination-panel="tasks">${filteredTable(["Task ID", "用户", "任务", "状态", "发起端", "当前操作", "当前交互", "更新", "结束"], taskRows, "搜索任务、用户、端点或关联 ID", ["active", "waiting_user", "running", "succeeded", "partially_succeeded", "expired", "failed", "outcome_unknown", "canceled", "superseded"])}</section>
+  <section data-coordination-panel="tasks">${taskPageControls(data.task_page, status, scope)}
+    ${filteredTable(["Task ID", "用户", "任务", "状态", "发起端", "当前操作", "当前交互", "更新", "结束"], taskRows, "仅搜索本页任务、用户和关联 ID")}</section>
   <section data-coordination-panel="plans">${filteredTable(["Plan ID", "用户", "状态", "协议", "系统", "步骤", "当前步骤", "效果结果", "覆盖", "时间范围", "结果摘要", "写终点", "终止原因", "更新"], planRows, "搜索计划、用户、系统、结果、覆盖或终止原因", ["validated", "running", "waiting_user", "succeeded", "failed", "outcome_unknown", "canceled"])}</section>
   <section data-coordination-panel="endpoints">${filteredTable(["Endpoint ID", "用户", "客户端", "投递方式", "标签", "能力", "状态", "同步状态", "最近活动"], endpointRows, "搜索端点、用户、客户端或能力", ["active", "inactive"])}</section>
   <section data-coordination-panel="continuations">${filteredTable(["Endpoint ID", "用户", "客户端", "状态", "执行模式", "选中任务", "候选", "原因", "到期"], continuationRows, "搜索用户、端点、任务或原因", ["selected", "awaiting_selection", "expired", "canceled"])}</section>
@@ -691,6 +699,17 @@ async function renderCoordination() {
   <section data-coordination-panel="artifacts">${filteredTable(["Artifact ID", "用户", "文件", "类型", "内容类型", "大小", "状态", "Task ID", "创建", "到期"], artifactRows, "搜索文件、用户、任务或类型", ["ready", "expired"])}</section>
   <section data-coordination-panel="isolation">${table(["检查项", "异常数", "结果"], violationRows)}</section>`;
   selectCoordinationTab(state.coordinationTab);
+  const reloadTasks = next => {
+    taskFilter = next;
+    state.coordinationTab = "tasks";
+    return loadView("coordination");
+  };
+  content.querySelector("[data-task-status]").onchange = e => reloadTasks({status:e.target.value, offset:0, scope});
+  content.querySelectorAll("[data-task-offset]").forEach(button => {
+    button.onclick = () => reloadTasks({status, offset:Number(button.dataset.taskOffset), scope});
+  });
+  const reset = content.querySelector("[data-task-reset]");
+  if (reset) reset.onclick = () => reloadTasks({status:"", offset:0, scope:null});
 }
 function selectCoordinationTab(tab) {
   state.coordinationTab = tab;
@@ -1017,12 +1036,13 @@ async function renderSkillReviews() {
 async function openCompatibilityReview() {
   const result = await beginModalRead()("/api/skill-compatibility");
   const rows = [...result.pending, ...result.active];
-  const blocked = (result.blocked || []).map(item => {
+  const blocked = (result.blocked || []).map((item,index) => {
     const why = item.reason === "contract_changed" ? "执行范围或必读资源已变更" : "无法核实版本或执行范围";
     const impact = taskImpactText(item.tasks);
     const title = `${item.skill} · ${item.profile} · ${item.previous} → ${item.current || "不可用"}`;
     return `<article><strong>${escapeHtml(title)}</strong><p>${escapeHtml(why)}，涉及 ${escapeHtml(String(item.bindings))} 个绑定。
-      ${escapeHtml(impact)}</p></article>`;
+      ${escapeHtml(impact)}</p>
+      ${item.tasks?.total ? `<button type="button" class="button secondary" data-task-scope="${index}">${item.tasks.unknown ? "查看待核实任务" : "查看关联任务"}</button>` : ""}</article>`;
   }).join("");
   const review = (item,index) => {
     const purpose = item.purpose === "resume" ? "原任务使用原版续办" : "仅查看旧结果";
@@ -1050,6 +1070,16 @@ async function openCompatibilityReview() {
       closeModal();
       await loadView("skillReviews");
     }});
+  modal.querySelectorAll("[data-task-scope]").forEach(button => {
+    button.onclick = () => {
+      const item = result.blocked[Number(button.dataset.taskScope)];
+      closeModal();
+      taskFilter = {status:item.tasks.unknown ? "outcome_unknown" : "", offset:0,
+        scope:{skill:item.skill, version:item.previous, profile:item.profile}};
+      state.coordinationTab = "tasks";
+      return loadView("coordination");
+    };
+  });
 }
 function conversationModesHtml(modes) {
   if (!modes || !Object.keys(modes).length) return "";
@@ -1061,13 +1091,15 @@ async function openSkillReview(id) {
   const read = beginModalRead();
   const r=await read("/api/skill-reviews?id="+encodeURIComponent(id));const m=r.bundle.manifest;
   const canReview=state.account.role==="admin"&&r.state==="submitted";
+  const canApprove=canReview&&r.assignment_check?.blocked===false;
   openModal({title:`${m.name} · 修订 ${r.draft_revision}`,submit:canReview?"提交审批决定":"关闭",body:`
     <p>${escapeHtml(m.description)}</p><p>申请人：${escapeHtml(r.owner_subject)} · 使用范围：${escapeHtml(r.audience.join("、"))}</p><p>发布说明：${escapeHtml(r.reason)}</p>
     <p>适用：${escapeHtml(m.selection.use_when)}<br>不适用：${escapeHtml(m.selection.not_for)}<br>输出：${escapeHtml(m.selection.output)}</p>
-    <p>本次发布模式：${escapeHtml(r.profiles.join('、'))}</p>${conversationModesHtml(r.conversation_modes)}${skillReviewQualityHtml(r.quality,r.profiles,{canReview})}
+    <p>本次发布模式：${escapeHtml(r.profiles.join('、'))}</p>${skillAssignmentCheckHtml(r.assignment_check)}
+    ${conversationModesHtml(r.conversation_modes)}${skillReviewQualityHtml(r.quality,r.profiles,{canReview:canApprove})}
     <details open><summary>方法与依赖</summary><pre class="skill-review-text">${escapeHtml(JSON.stringify(m.profiles,null,2))}\n${escapeHtml(r.bundle.resources["SKILL.md"])}</pre></details>
     ${Object.entries(r.bundle.resources).filter(([k])=>k!=="SKILL.md").map(([k,v])=>`<details><summary>${escapeHtml(k)}</summary><pre class="skill-review-text">${escapeHtml(v)}</pre></details>`).join("")}
     <h3>样例结果（模型生成，待人工复核）</h3>${r.tests.map(t=>`<details open><summary>${escapeHtml(t.profile)} · ${escapeHtml(t.prompt)}</summary><pre class="skill-review-text">${escapeHtml(t.output)}</pre></details>`).join("")}
-    ${canReview?`<label>决定<select name="decision"><option value="changes_requested">退回修改</option><option value="approve">通过并发布</option><option value="rejected">拒绝</option></select></label><label class="check"><input type="checkbox" name="reviewed_tests">我已检查方法、依赖、脱敏、发布范围和全部样例结果</label>${reasonField("审批意见")}`:`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
+    ${canReview?skillReviewChoicesHtml(r.assignment_check)+reasonField("审批意见"):`<p>${escapeHtml(r.decision_reason||r.state)}</p>`}`,
     action:async f=>{if(canReview)await api("/api/skill-reviews",{method:"POST",body:JSON.stringify(skillReviewDecision(f,id,r.quality?.candidate_problems || []))});closeModal();await loadView("skillReviews");}});
 }

@@ -1,5 +1,26 @@
 import {empty, escapeHtml, fmtTime, table} from './admin_presentation.mjs';
 
+export function skillAssignmentCheckHtml(check) {
+  if (!check?.blocked) return "";
+  const setting = value => {
+    if (!value) return "未分配";
+    const detail = {brief: "简要", standard: "标准", detailed: "详细"}[value.detail];
+    return escapeHtml(value.profiles.join("、")) + '<br>数据源 ' + escapeHtml(value.source_id || '默认') +
+      ' · ' + escapeHtml(detail || value.detail);
+  };
+  const rows = check.changes.map(change =>
+    `<tr><td>${escapeHtml(change.subject)}</td><td>${setting(change.submitted)}</td><td>${setting(change.current)}</td></tr>`);
+  return `<section><h3>分配核对未通过</h3><p class="form-error" role="alert">${escapeHtml(check.reason)}</p>
+    ${rows.length ? table(["用户", "提交时分配", "当前分配"], rows) : ""}</section>`;
+}
+
+export function skillReviewChoicesHtml(check) {
+  const canApprove = check?.blocked === false;
+  return `<label>决定<select name="decision"><option value="changes_requested">退回修改</option>
+    ${canApprove ? '<option value="approve">通过并发布</option>' : ''}<option value="rejected">拒绝</option></select></label>
+    ${canApprove ? '<label class="check"><input type="checkbox" name="reviewed_tests">我已检查方法、依赖、脱敏、发布范围和全部样例结果</label>' : ''}`;
+}
+
 export function taskImpactText(tasks) {
   if (!tasks) return "任务统计不可用";
   const {total, active, waiting, expired, unsubmitted, succeeded, unknown} = tasks;

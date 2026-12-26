@@ -294,6 +294,33 @@ test('approval requires every frozen problem reason while return and rejection r
   assert.equal(skillReviewDecision(values,'legacy').problem_resolutions,undefined,'old requests with no known problems remain compatible');
 });
 
+test('skill reviews distinguish proposed changes from live assignment conflicts and keep return available',async()=>{
+  const {skillAssignmentCheckHtml, skillReviewChoicesHtml}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
+  const frozen = {diagnostics:{message:'',checks:[]},diff:[],audience_diff:{added:['bob'],removed:[],
+    profile_changes:[{subject:'<alice>',before:['preview'],after:['fill','preview']}]}};
+  const quality = skillReviewQualityHtml(frozen);
+  assert.match(quality,/相对提交时的分配.*bob/);
+  assert.match(quality,/拟调整 &lt;alice&gt; 的模式，从 preview 改为 fill、preview/);
+  const previous={profiles:['preview','fill'],source_id:'source_a',detail:'standard'};
+  const changed={blocked:true,reason:'分配已变化，不能批准',changes:[
+    {subject:'<alice>',submitted:previous,current:{profiles:['preview'],source_id:'source_b',detail:'brief'}},
+    {subject:'bob',submitted:previous,current:null}]};
+  const html = skillAssignmentCheckHtml(changed);
+  assert.match(html,/提交时分配.*当前分配/);
+  assert.match(html,/&lt;alice&gt;.*preview、fill.*source_a.*标准.*preview.*source_b.*简要/);
+  assert.match(html,/bob.*未分配/);
+  assert.doesNotMatch(html,/<alice>/);
+  const legacy={blocked:true,reason:'旧申请缺少提交时的分配记录',changes:[]};
+  assert.match(skillAssignmentCheckHtml(legacy),/旧申请/);
+  for(const check of [legacy,changed,undefined]){
+    const choices=skillReviewChoicesHtml(check);
+    assert.match(choices,/退回修改.*拒绝/s);
+    assert.doesNotMatch(choices,/approve|reviewed_tests/);
+  }
+  assert.equal(skillAssignmentCheckHtml({blocked:false}),"");
+  assert.match(skillReviewChoicesHtml({blocked:false}),/通过并发布/);
+});
+
 test('skill reviews keep pending visible and history can load further pages and retry failures',async()=>{
   const {renderSkillReviewList}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
   const nodes=new Map();
@@ -406,4 +433,20 @@ test('legacy task impact separates expired inputs from live and uncertain tasks'
     host:'pi', channel:'workspace', loads:1, rejected:0, partial_reads:0, empty_reads:0, optional_reads:0,
     mean_elapsed_ms:null, waiting:2, succeeded:3, failed:4, expired:5, unknown:6, other:7}]});
   assert.match(usage, /2 \/ 3 \/ 5 \/ 6 \/ 4 \/ 7/);
+});
+
+test("server task controls show all-history counts, scope and paging even with no rows", async () => {
+  const {taskPageControls} = await import("../agentbridge/admin/static/admin_presentation.mjs");
+  const page = {matched:311,total:311,offset:0,limit:300,counts:{outcome_unknown:11}};
+  const html = taskPageControls(page,"",null);
+  assert.match(html,/全部历史任务/);
+  assert.match(html,/结果未知（11）/);
+  assert.match(html,/data-task-offset="300" >下一页/);
+  const last = taskPageControls({...page,offset:300},"",null);
+  assert.match(last,/301–311/);
+  assert.match(last,/disabled>下一页/);
+  const empty = taskPageControls({...page,matched:0},"waiting_user",{skill:"<script>",version:"1",profile:"review"});
+  assert.match(empty,/没有匹配任务/);
+  assert.match(empty,/waiting_user" selected/);
+  assert.doesNotMatch(empty,/<script>/);
 });

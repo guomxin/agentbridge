@@ -148,7 +148,8 @@ export function skillReviewQualityHtml(q, selectedProfiles = [], {canReview = fa
     }).join('')}</section>` : '';
   return `<h3>固定修订质量依据</h3><p>${escapeHtml(q.diagnostics.message)}</p>${q.diagnostics.checks.filter(c=>c.level==='warning').map(c=>`<p>待复核：${escapeHtml(c.message)}</p>`).join('')}
     <details><summary>版本差异（${q.diff.length} 项）</summary>${q.diff.map(c=>`<p>${escapeHtml(c.field)}</p><pre class="skill-review-text">${escapeHtml(c.diff??JSON.stringify({原来:c.before,现在:c.after},null,2))}</pre>`).join('')}</details>
-    <p>新增使用用户：${escapeHtml(q.audience_diff.added.join('、')||'无')}；移除：${escapeHtml(q.audience_diff.removed.join('、')||'无')}</p>
+    <p>相对提交时的分配，本次申请新增用户 ${escapeHtml(q.audience_diff.added.join('、')||'无')}，移除用户 ${escapeHtml(q.audience_diff.removed.join('、')||'无')}。</p>
+    ${(q.audience_diff.profile_changes || []).map(change=>`<p>拟调整 ${escapeHtml(change.subject)} 的模式，从 ${escapeHtml(change.before.join('、'))} 改为 ${escapeHtml(change.after.join('、'))}。</p>`).join('')}
     ${scoped?`<p><strong>${eligible?'本次申请的模式具备发布依据，仍需人工复核':'本次申请的模式存在阻断，不能批准'}</strong></p><p>${escapeHtml(q.publication_evidence.shared.reason)}</p>${rows.map((row,index)=>`<p>${escapeHtml(selectedProfiles[index])}：${escapeHtml(row?.evidence||'缺少发布依据')}</p>`).join('')}`:''}
     ${report?`${report.job_id ? `<p>提交时的评测报告：${escapeHtml(report.job_id)}</p>` : ''}${scoped?'':`<p><strong>${report.passed?'独立断言通过，语义仍需人工复核':'独立评测未通过，不能批准'}</strong></p>`}<p>${escapeHtml(report.limitations)}</p>
     ${Object.entries(report.display_scores || report.scores).map(([key, score]) => {
@@ -219,4 +220,21 @@ export function unifiedConversationHtml(report) {
     <p>目标占用：活跃 ${escapeHtml(claims.active ?? 0)} · 已消费 ${escapeHtml(claims.consumed ?? 0)} · 终态未释放 ${escapeHtml(claims.dead ?? 0)}。SQLite 埋点锁丢弃：${escapeHtml(drops.total ?? 0)}（action=${escapeHtml(drops.action ?? 0)} / dispatch=${escapeHtml(drops.dispatch ?? 0)}）。</p>
     <p>结果分布：${escapeHtml(outcomesSummary)}。前端脱敏诊断（共 ${escapeHtml(clientDiag.total ?? 0)} 条）：${escapeHtml(diagSummary)}。</p></div></div>
     ${table(["宿主", "入口", "总轮次", "完成", "停止", "过期", "重试", "首字 P50", "首字 P95", "端到端 P50", "端到端 P95", "排队 P95"], entryRows)}`;
+}
+
+export function taskPageControls(page, status, scope) {
+  const {matched, offset, limit, total, counts} = page;
+  const states = ["outcome_unknown", "waiting_user", "active", "running", "succeeded", "partially_succeeded",
+    "expired", "failed", "canceled", "superseded"];
+  const options = states.map(key => `<option value="${key}"${key === status ? " selected" : ""}>${escapeHtml(statusText[key] || key)}（${counts[key] || 0}）</option>`).join("");
+  const summary = matched ? `第 ${offset + 1}–${Math.min(offset + limit, matched)} 条，共 ${matched} 条` : "没有匹配任务";
+  const scopeName = scope ? escapeHtml([scope.skill, scope.version, scope.profile].join(" · ")) : "全部历史任务";
+  return `<div class="filters">
+    <strong>${scopeName}</strong>
+    ${scope ? '<button class="button secondary" type="button" data-task-reset>清除助手范围</button>' : ""}
+    <label class="filter-field"><span>状态</span><select data-task-status><option value="">全部状态（${total}）</option>${options}</select></label>
+    <span role="status">${summary}</span>
+    <button type="button" class="button secondary" data-task-offset="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"}>上一页</button>
+    <button type="button" class="button secondary" data-task-offset="${offset + limit}" ${offset + limit < matched ? "" : "disabled"}>下一页</button>
+  </div>`;
 }

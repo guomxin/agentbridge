@@ -66,6 +66,33 @@ def _next_page(rows, limit, scope, time_key, id_key):
     return rows, {'has_more': more, 'next_cursor': cursor}
 
 
+def _skill_assignments(db, sid):
+    """Only this skill's effective settings matter, not other skills in the same config row."""
+    assignments = {}
+    for subject, raw in db.execute(
+        "SELECT substr(owner,6), json_extract(value_json,?) FROM skill_config WHERE owner LIKE 'user:%'",
+        ('$.' + sid,),
+    ):
+        if raw is not None:
+            settings = json.loads(raw)
+            assignments[subject] = {'profiles': sorted(settings['profiles']),
+                                    'source_id': settings.get('source_id', ''),
+                                    'detail': settings.get('detail', 'standard')}
+    return assignments
+
+
+def _assignment_check(db, sid, snapshot):
+    submitted = snapshot.get('assignment_snapshot') if snapshot else None
+    if not isinstance(submitted, dict):
+        return {'blocked': True, 'changes': [],
+                'reason': '旧申请缺少提交时的分配记录，无法安全批准。请退回修改，由作者核对使用范围后重新申请。'}
+    current = _skill_assignments(db, sid)
+    changes = [{'subject': user, 'submitted': submitted.get(user), 'current': current.get(user)}
+               for user in sorted(submitted.keys() | current.keys()) if submitted.get(user) != current.get(user)]
+    return {'blocked': bool(changes), 'changes': changes,
+            'reason': '提交后助手分配已变化，不能批准。请核对差异并退回修改，由作者重新申请。' if changes else ''}
+
+
 class SkillAuthoring:
     def __init__(self, service):
         self.service = service
@@ -434,11 +461,17 @@ class SkillAuthoring:
             db.execute("INSERT INTO skill_review_tests SELECT ?,test_id FROM skill_draft_tests WHERE draft_id=? AND revision=? AND status='reported'",(rid,draft_id,draft['revision']))
             from agentbridge.core.skill_quality import diagnostics, bundle_diff
             prior = self.store.current(draft['skill_id'], db) if current else None
-            prior_audience = [x[0][5:] for x in db.execute("SELECT owner FROM skill_config WHERE owner LIKE 'user:%' AND json_type(value_json,?) IS NOT NULL", ('$.' + draft['skill_id'],))]
+            assignments = _skill_assignments(db, draft['skill_id'])
+            target_profiles = sorted(profiles)
+            profile_changes = [{'subject': user, 'before': assignments[user]['profiles'], 'after': target_profiles}
+                               for user in audience if user in assignments and assignments[user]['profiles'] != target_profiles]
             quality = {'diagnostics': diagnostics(bundle), 'diff': bundle_diff(prior, bundle), 'evaluation': report,
                        'publication_evidence': {**evidence, 'selected_profiles': profiles},
                        'candidate_problems': candidate_review_problems(report, profiles),
-                       'audience_diff': {'added': sorted(set(audience)-set(prior_audience)), 'removed': sorted(set(prior_audience)-set(audience))}}
+                       'assignment_snapshot': assignments,
+                       'audience_diff': {'added': sorted(set(audience) - assignments.keys()),
+                                         'removed': sorted(assignments.keys() - set(audience)),
+                                         'profile_changes': profile_changes}}
             db.execute('INSERT INTO skill_review_quality VALUES (?,?)', (rid, _json(quality)))
             self._event(db,owner,'release.submitted',rid,{'draft_id':draft_id,'revision':draft['revision']})
             return self._receipt(db,owner,request_key,digest,{'request_id':rid,'status':'submitted','message':'已提交，等待管理控制台审批','published':False})
@@ -483,6 +516,7 @@ class SkillAuthoring:
     def review_detail(self, request_id):
         from .conversation_skills import preview
         with closing(self.store.connect()) as db:
+            db.execute('BEGIN')
             r=db.execute('SELECT * FROM skill_review_requests WHERE request_id=?',(request_id,)).fetchone()
             if not r: raise KeyError('申请不存在')
             _,bundle=self._bundle(db,r['draft_id'],r['draft_revision'])
@@ -495,8 +529,10 @@ class SkillAuthoring:
                 report = snapshot.get('evaluation')
                 if report and isinstance(report.get('scores'), dict):
                     snapshot['evaluation'] = {**report, 'display_scores': report_score_counts(report)}
+            check = _assignment_check(db, bundle['manifest']['id'], snapshot) if r['state'] == 'submitted' else None
             modes = preview(self.service, bundle, json.loads(r["profiles_json"]))
             return {**self._review_public(r),'bundle':bundle, 'quality': snapshot,
+                    'assignment_check': check,
                     'conversation_modes': modes, 'tests':[dict(t) for t in db.execute(
                 "SELECT t.profile,t.prompt,t.output,t.status FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) WHERE e.request_id=?",(request_id,))]}
 
@@ -521,6 +557,14 @@ class SkillAuthoring:
                 report = snapshot.get('evaluation')
                 _,bundle=self._bundle(db,r['draft_id'],r['draft_revision'])
                 if bundle['content_hash']!=r['content_hash']: raise ValueError('申请内容不一致')
+                sid=bundle['manifest']['id']
+                current=db.execute('SELECT * FROM skill_publications WHERE skill_id=?',(sid,)).fetchone()
+                pubrev=current['revision'] if current else 0
+                if pubrev!=r['expected_publication_revision']: raise UserGrantConflict('发布版本已变化，请重新申请')
+                # Recheck in this write transaction even if the reviewer just opened the detail page.
+                check = _assignment_check(db, sid, snapshot)
+                if check['blocked']:
+                    raise UserGrantConflict(check['reason'] + ('重新打开申请可查看最新差异。' if check['changes'] else ''))
                 profiles=json.loads(r['profiles_json']); audience=json.loads(r['audience_json'])
                 tested = {t[0] for t in db.execute(
                     "SELECT t.profile FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) "
@@ -543,10 +587,6 @@ class SkillAuthoring:
                     snapshot['manual_quality_reason'] = manual_quality_reason
                 db.execute('INSERT INTO skill_review_quality VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET snapshot_json=excluded.snapshot_json',
                            (request_id, _json(snapshot)))
-                sid=bundle['manifest']['id']
-                current=db.execute('SELECT * FROM skill_publications WHERE skill_id=?',(sid,)).fetchone()
-                pubrev=current['revision'] if current else 0
-                if pubrev!=r['expected_publication_revision']: raise UserGrantConflict('发布版本已变化，请重新申请')
                 # Check every recipient at review time; never create identities or grants.
                 # The author is already authenticated; publishing a method needs no business grants.
                 tables={t[0] for t in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -564,12 +604,12 @@ class SkillAuthoring:
                 published=validate_skill_bundle(published['manifest'],published['resources'])
                 db.execute('INSERT INTO skill_versions VALUES (?,?,?,?)',(sid,version,published['content_hash'],_json(published)))
                 # Audience reduction must revoke old bindings, not merely hide the catalog.
-                for cfg in db.execute("SELECT owner,value_json,revision FROM skill_config WHERE owner LIKE 'user:%'").fetchall():
-                    subject=cfg['owner'][5:]; value=json.loads(cfg['value_json'])
-                    if sid in value and subject not in audience:
-                        del value[sid]
-                        db.execute('UPDATE skill_config SET value_json=?,revision=revision+1 WHERE owner=?',(_json(value),cfg['owner']))
-                        db.execute('UPDATE skill_bindings SET revoked=1 WHERE skill_id=? AND user_subject=?',(sid,subject))
+                for subject in snapshot['assignment_snapshot'].keys() - set(audience):
+                    owner = 'user:' + subject
+                    value = self.store.config(owner, db)['value']
+                    del value[sid]
+                    db.execute('UPDATE skill_config SET value_json=?,revision=revision+1 WHERE owner=?', (_json(value), owner))
+                    db.execute('UPDATE skill_bindings SET revoked=1 WHERE skill_id=? AND user_subject=?', (sid, subject))
                 for subject in audience:
                     cfg=self.store.config('user:'+subject,db); value=cfg['value']; old=value.get(sid,{})
                     value[sid]={'profiles':profiles,'source_id':old.get('source_id',''),'detail':old.get('detail','standard')}
