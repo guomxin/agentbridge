@@ -676,7 +676,8 @@ class SkillWorkbenchTests(unittest.TestCase):
         self.s.skills.record_load('bob','untrusted-id','private-text','SKILL.md', {'status':'rejected'}, agent_host='pi')
         usage = self.w.metrics('alice')['usage']
         self.assertEqual(usage['loads'], 1)
-        self.assertEqual(usage['groups'][0]['partial_reads'], 1)
+        self.assertEqual(usage['groups'][0]['partial_reads'], 0)
+        self.assertEqual(usage['groups'][0]['page_only_reads'], 1)
         self.assertIsNone(usage['groups'][0]['mean_elapsed_ms'])
         self.assertEqual(usage['groups'][0]['tasks'], 0)
         all_usage = self.w.metrics()['usage']

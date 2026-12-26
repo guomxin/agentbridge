@@ -62,9 +62,12 @@ export function skillDirectory(items, events, query = "", filter = "all", shared
   const counts = new Map();
   for (const event of events) {
     if (event.status !== "succeeded") continue;
-    const usage = counts.get(event.skill_id) || {count:0, reads:0, finished:0, last:event.created_at || ""};
+    const usage = counts.get(event.skill_id) || {count:0, reads:0, empty:0, partial:0, pages:0, finished:0, last:event.created_at || ""};
     usage.count++;
     usage.reads += event.completed_reads || 0;
+    usage.empty += event.empty_reads || 0;
+    usage.partial += event.partial_reads || 0;
+    usage.pages += event.page_only_reads || 0;
     usage.finished += event.finished_tasks || 0;
     counts.set(event.skill_id, usage);
   }
@@ -308,6 +311,9 @@ export function createSkillLibrary({document, $, state, api, getScope, selectSki
       const status = item.status === "disabled" ? "已停用" : !usable ? "当前不可用" : item.status === "trial" ? "试用 · 结果请结合来源核对" : "可用";
       let recent = usage ? " · 近期加载 " + usage.count + " 次" : "";
       if (usage?.reads) recent += " · 完整读取 " + usage.reads + " 次";
+      if (usage?.empty) recent += " · 查完无记录 " + usage.empty + " 次";
+      if (usage?.partial) recent += " · 未读全或未核实 " + usage.partial + " 次";
+      if (usage?.pages) recent += " · 仅有末页记录 " + usage.pages + " 次";
       if (usage?.finished) recent += " · 办理任务成功 " + usage.finished + " 个";
       card.append(element("h3", item.name), element("p", item.description), element("p", status + recent));
       if (modes.length > 1 || modes.some(mode => mode.show)) {

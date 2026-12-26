@@ -41,14 +41,14 @@ export function renderSkillUsage(usage) {
     const cells = [
       [row.skill_id, row.version, row.profile].map(label).join(' · '),
       [row.host, row.channel].map(label).join(' / '),
-      [row.loads, row.rejected].join(' / '), [row.partial_reads, row.empty_reads].join(' / '),
+      [row.loads, row.rejected].join(' / '), [row.completed_reads ?? 0, row.empty_reads, row.partial_reads, row.page_only_reads ?? 0].join(' / '),
       row.optional_reads, [row.waiting, row.succeeded, row.expired ?? 0, row.unknown ?? 0, row.failed, row.other].join(' / '), time
     ];
     return '<tr>' + cells.map(value => '<td>' + value + '</td>').join('') + '</tr>';
   });
   return '<p>最近 ' + usage.loads + ' 条加载记录' + (usage.truncated ? '，已省略更早记录' : '') +
-    '。入口按关联任务统计，一次加载可关联多个任务。读取范围只统计每次加载的最后一页。任务结束不代表已送达。</p>' +
-    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','部分 / 空页','选读文件','等待 / 成功 / 过期 / 待核实 / 失败 / 其他','平均任务时长'], rows);
+    '。入口按关联任务或可核实的同一回合统计。整轮读取与仅有末页的旧记录分列。一个加载可关联零个或多个任务，未记录加载的任务请在多端任务中查看。任务结束不代表已送达。</p>' +
+    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','读全 / 空 / 未读全或未核实 / 仅末页','选读文件','等待 / 成功 / 过期 / 待核实 / 失败 / 其他','平均任务时长'], rows);
 }
 
 export async function renderSkillReviewList({content, api, openReview, onError, openCompatibility}) {

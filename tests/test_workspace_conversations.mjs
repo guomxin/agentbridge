@@ -522,7 +522,7 @@ test("shared catalog keeps private methods separate and reads actual load events
     api:async path => {
       paths.push(path);
       return {...catalog, recent_usage:[
-        {skill_id:"log-review",status:"succeeded",completed_reads:1}, {skill_id:"log-review",status:"succeeded"},
+        {skill_id:"log-review",status:"succeeded",completed_reads:1}, {skill_id:"log-review",status:"succeeded",empty_reads:1},
         {skill_id:"unassigned",status:"succeeded"}, {skill_id:"log-review",status:"failed"},
       ]};
     }, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
@@ -535,7 +535,7 @@ test("shared catalog keeps private methods separate and reads actual load events
   assert.ok(privateLoads);
   $("#skill-order").value = "frequent";
   $("#skill-order").events.change();
-  assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次/);
+  assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次.*查完无记录 1 次/);
   assert.equal($("#skill-list").children.length,1);
   assert.match($("#skill-list").textContent, /人员编号____今天/);
   descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();

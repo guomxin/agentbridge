@@ -54,6 +54,14 @@ def record_round(store, owner, binding_id, summary):
                    (json.dumps(summary), owner, binding_id))
 
 
+def _reads(coverage, page):
+    # A page-only receipt cannot determine the coverage of the entire round.
+    return dict(completed_reads=int(coverage == "complete"),
+                empty_reads=int(coverage == "empty"),
+                partial_reads=int(coverage is not None and coverage not in ("complete", "empty")),
+                page_only_reads=int(coverage is None and page is not None))
+
+
 def directory_usage(db, owner, catalog):
     """The last 50 loads projected onto currently usable modes. No legacy message or event details."""
     active = {(i["id"], i["version"], name): profile
@@ -66,6 +74,7 @@ def directory_usage(db, owner, catalog):
         SELECT e.created_at, b.skill_id, b.version, b.profile,
                json_extract(b.settings_json,'$.source_id') AS source,
                json_extract(e.payload_json,'$.read_summary.coverage') AS coverage,
+               json_extract(e.payload_json,'$.last_read.coverage') AS page,
                (SELECT count(*) FROM skill_task_bindings s
                  JOIN agent_tasks t ON t.task_id=s.task_id AND t.user_subject=s.user_subject
                  JOIN conversation_business_tasks c ON c.task_id=t.task_id AND c.subject=t.user_subject
@@ -81,9 +90,28 @@ def directory_usage(db, owner, catalog):
         if not profile or (row["source"] and row["source"] not in profile["sources"]):
             continue
         result.append(dict(skill_id=row["skill_id"], status="succeeded", created_at=row["created_at"],
-                           completed_reads=int(row["coverage"] in ("complete", "empty")),
+                           **_reads(row["coverage"], row["page"]),
                            finished_tasks=row["finished"]))
     return result
+
+
+def _turn_channels(db):
+    """Only unambiguous, still-retained proofs. Never infer an entry from a host alone."""
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"conversation_decisions", "conversation_turns", "conversations"} <= tables:
+        return "SELECT NULL AS event, NULL AS channel WHERE 0"
+    return """
+        SELECT r.event, min(t.channel) AS channel
+          FROM conversation_decisions d
+          JOIN conversation_turns t ON t.id=d.turn
+          JOIN conversations v ON v.id=t.conversation AND v.subject=t.subject AND v.epoch=t.epoch
+          JOIN recent r ON r.user_subject=t.subject AND r.dedupe_key=json_extract(d.proof,'$.binding_id')
+          JOIN skill_bindings b ON b.user_subject=r.user_subject AND b.binding_id=r.dedupe_key AND b.revoked=0
+         WHERE json_extract(d.proof,'$.turn_id')=t.id
+           AND json_extract(d.proof,'$.version')=b.version
+           AND json_extract(d.proof,'$.profile')=b.profile
+           AND json_extract(r.payload_json,'$.agent_host')=t.host
+         GROUP BY r.event HAVING count(*)=1"""
 
 
 def observed_usage(db, owner, *, limit=1000):
@@ -93,11 +121,12 @@ def observed_usage(db, owner, *, limit=1000):
     scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())
     rows = db.execute(f"""WITH recent AS (
           SELECT e.rowid AS event,e.user_subject,e.dedupe_key,e.payload_json
-          FROM skill_load_events e {scope} ORDER BY e.rowid DESC LIMIT ?)
+          FROM skill_load_events e {scope} ORDER BY e.rowid DESC LIMIT ?),
+        entries AS ({_turn_channels(db)})
         SELECT r.event,r.payload_json,b.skill_id,b.version,b.profile,t.task_id,
-          t.agent_host,{admin_stage(db)} AS status,c.client_type,
+          t.agent_host,{admin_stage(db)} AS status, coalesce(c.client_type, entries.channel) AS client_type,
           round((julianday(t.finished_at)-julianday(t.created_at))*86400000) AS elapsed
-        FROM recent r LEFT JOIN skill_bindings b ON b.binding_id=r.dedupe_key AND b.user_subject=r.user_subject
+        FROM recent r LEFT JOIN entries USING(event) LEFT JOIN skill_bindings b ON b.binding_id=r.dedupe_key AND b.user_subject=r.user_subject
         LEFT JOIN skill_task_bindings s ON s.binding_id=b.binding_id AND s.user_subject=b.user_subject
         LEFT JOIN agent_tasks t ON t.task_id=s.task_id AND t.user_subject=s.user_subject
         LEFT JOIN client_endpoints c ON c.endpoint_id=t.origin_endpoint_id AND c.user_subject=t.user_subject
@@ -113,15 +142,16 @@ def observed_usage(db, owner, *, limit=1000):
         key = (row['skill_id'] or 'unknown', row['version'] or 'unknown', row['profile'] or 'unknown',
                host if host in HOSTS else 'unknown', channel)
         group = groups.setdefault(key, dict(zip(('skill_id', 'version', 'profile', 'host', 'channel'), key),
-            loads=0, rejected=0, partial_reads=0, empty_reads=0, optional_reads=0, tasks=0,
+            loads=0, rejected=0, completed_reads=0, partial_reads=0, empty_reads=0, page_only_reads=0, optional_reads=0, tasks=0,
             waiting=0, succeeded=0, failed=0, expired=0, unknown=0, other=0, elapsed_ms=0, timed_tasks=0, seen=set()))
         if row['event'] not in group['seen']:
             group['seen'].add(row['event'])
             group['loads'] += 1
             group['rejected'] += int(payload.get('status') == 'rejected')
-            coverage = (payload.get('read_summary') or payload.get('last_read') or {}).get('coverage')
-            group['partial_reads'] += int(coverage in ('partial', 'invalid', 'unknown'))
-            group['empty_reads'] += int(coverage == 'empty')
+            counts = _reads((payload.get('read_summary') or {}).get('coverage'),
+                            (payload.get('last_read') or {}).get('coverage'))
+            for key, value in counts.items():
+                group[key] += value
             group['optional_reads'] += len(payload.get('optional_resources_read') or [])
         if row['task_id']:
             group['tasks'] += 1
