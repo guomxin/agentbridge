@@ -906,6 +906,8 @@ class CentralCapabilityServiceTests(unittest.TestCase):
             "oa.overtime.approve",
             "oa.annual_leave_quota.approval.prepare",
             "oa.annual_leave_quota.approve",
+            "oa.product_initiation.approval.prepare",
+            "oa.product_initiation.approve",
             "oa.resignation.approval.prepare",
             "oa.work_handover.approval.prepare",
             "oa.resignation.approve",

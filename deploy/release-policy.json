@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Unified conversation selection and keyboard controls, TG delivery indicators, and OA list resolution on existing tables. Login filters are optional in stored context. No database schema or host protocol changes."
+  "reason": "OA product initiation approvals use the existing workflow, attachment review, and business grants. No database schema or host protocol changes."
 }

@@ -22,6 +22,7 @@ _FOCUS = {
     "travel_expense": ("差旅费应付金额合计", "出差申请和报销凭证", "按规定报销"),
     "business_settlement": ("结算单应付金额合计", "费用明细和付款记录", "按规定结算"),
     "intellectual_property_declaration": ("申报的知识产权类型", "权属信息及申报材料", "办理申报手续"),
+    "product_initiation": ("产品立项申请日期", "产品信息、立项类型和立项材料", "办理产品立项手续"),
     "efficiency_data": ("效能数据单据日期", "统计周期和指标口径", "按流程报送"),
     "standard_collaboration": ("协同事项日期", "正文所列要求和办理范围", "按流程办理"),
 }
@@ -139,6 +140,7 @@ def _anchor(kind, review):
         "resignation": "申请离职时间",
         "work_handover": "交接日期",
         "flight_application": "申请日期",
+        "product_initiation": "申请日期",
         "efficiency_data": "日期",
         "standard_collaboration": "日期",
     }[kind]

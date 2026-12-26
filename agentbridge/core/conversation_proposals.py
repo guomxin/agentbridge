@@ -108,6 +108,10 @@ _WORKFLOW_ALIASES = {
     "续签": "labor_contract_renewal",
     "知识产权申报": "intellectual_property_declaration",
     "知识产权奖励": "intellectual_property_reward",
+    "产品立项": "product_initiation",
+    "产品立项审批单": "product_initiation",
+    "产品审批": "product_initiation",
+    "产品审批单": "product_initiation",
     "年假": "annual_leave_quota",
 }
 

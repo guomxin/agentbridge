@@ -23,7 +23,7 @@ from tests.support.latency_acceptance import (
 QUERY = "查询我的 OA 待办"
 ONE = "办理第 1 项待办"
 TWO = "办理第 1、2 项待办"
-CHOICE = {"skill_id": "oa-pending", "version": "1.5.2", "profile": "single"}
+CHOICE = {"skill_id": "oa-pending", "version": "1.5.3", "profile": "single"}
 
 
 def register_fixture(fixture, monkeypatch):

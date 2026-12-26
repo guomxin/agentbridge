@@ -72,6 +72,7 @@ from agentbridge.adapters.seeyon_missed_punch import (
 from agentbridge.adapters.seeyon_pending_actions import (
     ATTENDANCE_CONFIRMATION_FIELD_CARD_SCHEMA,
     ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA,
+    PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA,
     BUSINESS_TRIP_APPROVAL_FIELD_CARD_SCHEMA,
     BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA,
     EFFICIENCY_DATA_APPROVAL_FIELD_CARD_SCHEMA,
@@ -108,6 +109,7 @@ from agentbridge.adapters.seeyon_pending_actions import (
     approve_travel_expense,
     approve_work_handover,
     approve_annual_leave_quota,
+    approve_product_initiation,
     confirm_attendance,
     preflight_pending_action,
     prepare_attendance_confirmation,
@@ -127,6 +129,7 @@ from agentbridge.adapters.seeyon_pending_actions import (
     prepare_quarterly_performance_acknowledgement,
     prepare_work_handover_approval,
     prepare_annual_leave_quota_approval,
+    prepare_product_initiation_approval,
 )
 from agentbridge.adapters.seeyon_pending_batch import (
     PENDING_BATCH_INPUT_SCHEMA,
@@ -235,6 +238,13 @@ _PENDING_ACTION_BINDINGS = {
         commit_function=approve_annual_leave_quota,
         field_message="The annual-leave-quota approval opinion must be entered in the trusted field card.",
         authorization_message="The annual-leave-quota approval requires trusted confirmation.",
+    ),
+    'product_initiation': _PendingActionBinding(
+        field_schema=PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA,
+        prepare_function=prepare_product_initiation_approval,
+        commit_function=approve_product_initiation,
+        field_message="The product initiation approval opinion must be entered in the trusted field card.",
+        authorization_message="The product initiation approval requires trusted confirmation.",
     ),
     'resignation': _PendingActionBinding(
         field_schema=RESIGNATION_APPROVAL_FIELD_CARD_SCHEMA,

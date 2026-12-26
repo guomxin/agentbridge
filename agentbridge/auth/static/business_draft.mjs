@@ -477,6 +477,7 @@ export const REVIEW_DESIGNS = {
   overtime: {title: "加班申请", family: "time", keys: ["姓名", "申请开始时间", "实际开始时间", "加班事由"]},
   leave: {title: "请假申请", family: "time", keys: ["申请人", "请假类型", "开始时间", "结束时间", "请假天数", "请假小时", "事由"]},
   annual_leave_quota: {title: "年假剩余额度处理材料", family: "time", keys: ["姓名", "年假总天数（天）", "已休年假（天）", "剩余年假（天）", "剩余年休假处理方式", "审批意见"]},
+  product_initiation: {title: "产品立项审批材料", family: "ownership", keys: ["产品名称", "立项类型", "产品类型", "产品编号", "财务编号", "产品经理", "相关业务部门", "姓名", "部门", "申请日期", "立项材料"]},
   resignation: {title: "离职申请材料", family: "personnel", keys: ["员工", "所属部门", "岗位", "入职时间", "申请离职时间", "离职原因"]},
   work_handover: {title: "工作与财务交接", family: "handover", keys: ["移交人", "移交人部门", "交接日期", "交接类别", "监交人"]},
   flight_application: {title: "乘机申请与航段", family: "journey", keys: ["申请人", "部门", "申请日期"]},
@@ -506,6 +507,7 @@ export const REVIEW_FOCUS = {
   overtime: [["申请与实际时段", ["申请开始时间", "申请结束时间", "实际开始时间", "实际结束时间"]], ["申请事由", ["姓名", "加班事由"]]],
   leave: [["假别与时段", ["请假类型", "开始时间", "结束时间"]], ["天数与小时口径", ["请假天数", "请假小时"]], ["请假事由", ["申请人", "事由"]]],
   annual_leave_quota: [["员工与处理方式", ["姓名", "剩余年休假处理方式"]], ["年假额度统计", ["年假总天数（天）", "已休年假（天）", "剩余年假（天）"]]],
+  product_initiation: [["产品与立项类型", ["产品名称", "立项类型", "产品类型", "产品编号", "财务编号"]], ["产品经理与业务部门", ["产品经理", "相关业务部门"]], ["立项材料", ["立项材料"]]],
   missed_punch: [["补签时段", ["开始时间", "结束时间"]], ["补签说明", ["申请人", "补签原因", "事由说明"]]],
   resignation: [["人员与日期", ["员工", "所属部门", "岗位", "入职时间", "申请离职时间"]], ["原申请说明", ["离职原因"]]],
   work_handover: [["交接责任", ["移交人", "移交人部门", "监交人"]], ["交接安排", ["交接日期", "交接类别"]]],
@@ -551,6 +553,7 @@ function pendingHeaderStart(review) {
 }
 
 function flatReviewLabel(kind, header, anchor, label) {
+  if (kind === 'product_initiation' && label === '日期' && header !== -1 && anchor === `review-field-${header + 2}`) return '待办日期';
   if (kind === 'business_settlement' && label === '日期' && header !== -1) {
     return anchor === `review-field-${header + 2}` ? '待办日期' : '结算单日期';
   }
@@ -563,7 +566,7 @@ function flatReviewLabel(kind, header, anchor, label) {
 export function reviewSourceAliases(review, kind = review?.kind || '') {
   const original = new Map(), structured = new Map(), aliases = new Map();
   const factSections = {business_settlement:['settlement-information'], intellectual_property_reward:['reward-information'], annual_leave_quota:['annual-leave-quota-information'], meeting_reply:['meeting'],
-    weekly_report:['current-week','next-week']};
+    product_initiation:['product-initiation-information'], weekly_report:['current-week','next-week']};
   const originalFacts = new Map(), structuredFacts = new Map();
   const uniqueFact = (map, field, anchor) => map.set(field.label, map.has(field.label) ? null : {field, anchor});
   const key = (label, value) => JSON.stringify([label, String(value ?? '')]);
@@ -620,7 +623,12 @@ export function reviewFocus(review, kind, aliases = reviewSourceAliases(review, 
   // Collapse copies in the focus only. All source groups and their independent
   // rows remain addressable, including equal line items and conflicting values.
   const fields = new Map();
+  // The raw 产品编号 row also contains type and manager even when the code
+  // is blank. Use only the individual CAP4 controls for product highlights.
+  const productSection = kind === 'product_initiation' && Array.isArray(review?.sections)
+    ? review.sections.findIndex(section => section?.id === 'product-initiation-information' && section.kind === 'facts') : -1;
   for (const field of sourceFields) {
+    if (productSection >= 0 && !field.sourceAnchor.startsWith(`review-section-${productSection}-field-`)) continue;
     if (!field.value.trim()) continue;
     const key = JSON.stringify([field.label, field.value]);
     if (!fields.has(key)) fields.set(key, {...field, sourceAnchor:aliases.get(field.sourceAnchor) || field.sourceAnchor});

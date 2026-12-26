@@ -779,8 +779,36 @@ test('weekly report and handover layouts retain full source material and distinc
   assert.deepEqual(descendants(target).filter(node => node.tag === 'tr' && node.dataset.rowId).map(node => node.dataset.rowId), ['a', 'b']);
 });
 
+test('product initiation separates pending and application dates and links to the exact read-only evidence', () => {
+  const document = createDocument(), target = document.createElement('div');
+  target.querySelectorAll = () => [];
+  const fields = [
+    {label:'产品名称', value:'合成产品'}, {label:'申请日期', value:'2026-12-26'},
+    {label:'产品经理', value:'合成经理'}, {label:'相关业务部门', value:'合成部门'},
+    {label:'立项材料', value:'申请书.pdf、说明书.pdf'}, {label:'财务编号', value:''},
+  ];
+  renderEvidence(document, target, {fields:[
+    {label:'事项', value:'产品立项审批单'}, {label:'发起人', value:'甲'}, {label:'日期', value:'2026-12-27'}, ...fields,
+  ], sections:[
+    {id:'product-initiation-information', kind:'facts', title:'产品立项信息（只读）', fields},
+    {id:'original-fields', kind:'facts', title:'原始表单字段', fields:[
+      {label:'产品编号',value:'产品类型 软件产品 产品经理 合成经理'},
+      {label:'立项材料',value:'批量下载'},
+    ]},
+  ]}, 'product_initiation');
+  assert.match(target.textContent, /待办日期2026-12-27/);
+  assert.match(target.textContent, /申请日期2026-12-26/);
+  const links = descendants(target).filter(node => node.tag === 'a');
+  assert.match(target.textContent, /产品类型 软件产品 产品经理 合成经理/);
+  assert.ok(!links.some(link => /产品类型 软件产品|批量下载/.test(link.textContent)));
+  for (const i of [0, 2, 3, 4]) {
+    assert.equal(links.find(link => link.textContent === fields[i].value)?.href, `#review-section-0-field-${i}`);
+  }
+  assert.ok(!descendants(target).some(node => ['input', 'select', 'textarea'].includes(node.tag)));
+});
+
 test('all registered review layouts expose their existing key facts without editable decisions', () => {
-  assert.equal(Object.keys(REVIEW_DESIGNS).length, 25);
+  assert.equal(Object.keys(REVIEW_DESIGNS).length, 26);
   for (const [kind, design] of Object.entries(REVIEW_DESIGNS)) {
     const document = createDocument(), target = document.createElement('div');
     target.querySelectorAll = () => [];

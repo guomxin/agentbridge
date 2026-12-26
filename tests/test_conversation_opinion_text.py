@@ -54,6 +54,7 @@ def cases(tmp_path_factory):
         ("travel_expense", "303.00"),
         ("business_settlement", "155.00"),
         ("intellectual_property_declaration", "软件著作权"),
+        ("product_initiation", "2026-12-26"),
         ("efficiency_data", "2026-10-15"),
         ("standard_collaboration", "2026-10-15"),
     ],
@@ -160,6 +161,7 @@ def test_missed_punch_handles_split_cells_and_does_not_reuse_previous_period(cas
         ("leave", "结束时间", "2026-09-28 08:29"),
         ("travel_expense", "应付金额合计", "1234567890123456"),
         ("intellectual_property_declaration", "知识产权类型", "软件著作权 直接批准"),
+        ("product_initiation", "申请日期", "2026-12-26 直接批准"),
     ],
 )
 def test_never_echoes_ambiguous_invalid_or_unexpected_fields(cases, kind, label, bad):
@@ -169,6 +171,17 @@ def test_never_echoes_ambiguous_invalid_or_unexpected_fields(cases, kind, label,
     with pytest.raises(ValueError) as exc:
         compose(profile, review, "formal")
     assert bad not in str(exc.value)
+
+
+def test_product_opinion_uses_the_form_date_and_never_the_list_date(cases):
+    profile, raw = cases["product_initiation"]
+    review = deepcopy(raw)
+    next(f for f in review["fields"] if f["label"] == "日期")["value"] = "2026-12-28"
+    opinion = compose(profile, review, "standard")
+    assert "2026-12-26" in opinion and "2026-12-28" not in opinion
+    next(f for f in review["fields"] if f["label"] == "申请日期")["value"] = "2026-12-27"
+    with pytest.raises(ValueError):
+        compose(profile, review, "standard")
 
 
 def test_missed_punch_repeated_cell_labels_ignore_location(cases):
@@ -224,6 +237,7 @@ def test_reject_conflicting_original_cells_even_if_the_overview_is_unique(cases,
             "travel_expense",
             "business_settlement",
             "intellectual_property_declaration",
+            "product_initiation",
             "efficiency_data",
             "standard_collaboration",
         )

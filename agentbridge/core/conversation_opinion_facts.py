@@ -26,6 +26,7 @@ _FIELDS = {
     "travel_expense": ("应付金额合计",),
     "business_settlement": ("应付金额合计",),
     "intellectual_property_declaration": ("知识产权类型",),
+    "product_initiation": ("申请日期",),
     "efficiency_data": ("日期",),
     "standard_collaboration": ("日期",),
 }
@@ -132,7 +133,9 @@ def _refs(review, labels):
     for label in labels:
         found = []
         for i, section in enumerate(review["sections"]):
-            if section.get("id") != "original-fields":
+            if section.get("id") != "original-fields" and not (
+                review["kind"] == "product_initiation" and section.get("id") == "product-initiation-information"
+            ):
                 continue
             for j, item in enumerate(section.get("fields", [])):
                 if item.get("label", "").strip() == label and str(item["value"]).strip():

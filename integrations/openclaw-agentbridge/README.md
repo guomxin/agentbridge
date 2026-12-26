@@ -20,6 +20,11 @@ Workspace 的“查询 OA 待办”与 Telegram 选择页的“重新查询”�
 固定 `oa.workflow.pending.list`；丢失响应使用同一请求标识恢复，不继承旧批次或选择。
 查询完成后的办理仍要求当前助手说明、材料校验及用户最终确认，查询不会授权或提交业务。
 
+产品立项审批需要独立权限 `oa.product_initiation.approve`。用户可在待办中选择一份或多份
+「【研发】产品立项审批单」，通过“核对产品立项”逐项检查只读信息和立项材料。每项仅支持同意，
+须单独确认。单项准备使用 `oa_product_initiation_approval_prepare`，批量准备使用
+`oa_workflow_pending_batch_prepare`。
+
 本版接入业务结算单的专用报销审批入口，支持完整只读材料、单项及批量准备，以及成功后的旧卡联动关闭。账号需独立授权 `oa.business_settlement.approve`，不调整金额或执行付款。
 
 本版补齐 Telegram 私聊业务卡：闭集业务入口、逐项批次进度、授权与业务核验状态区分；完整 OA 查询提供可信 Mini App 单选/多选入口。

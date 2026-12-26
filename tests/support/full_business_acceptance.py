@@ -28,11 +28,12 @@ from tests.test_seeyon_flight_application import FlightFrame, snapshot as flight
 from tests.test_seeyon_missed_punch import FakeAdapter as MissedAdapter, FakeApprovalPage
 from tests.test_seeyon_business_settlement import SettlementFrame, snapshot as settlement_snapshot
 from tests.test_seeyon_annual_leave_quota import AnnualLeaveQuotaFrame, snapshot as annual_leave_quota_snapshot
+from tests.test_seeyon_product_initiation import ProductInitiationFrame, product_initiation_case
 from tests.test_seeyon_quarterly_performance import PerformanceFrame, snapshot as performance_snapshot
 from tests.test_seeyon_intellectual_property_reward import RewardFrame, snapshot as reward_snapshot
 
 # Preserve ALL_PENDING_PROFILES as the historical 14-type benchmark contract.
-FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "annual_leave_quota", "quarterly_performance",
+FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "annual_leave_quota", "product_initiation", "quarterly_performance",
                         "intellectual_property_reward")
 
 
@@ -100,6 +101,9 @@ def oa_case(profile, affair_id):
         attitudes = ["agree", "disagree"] if profile in {"business_settlement", "annual_leave_quota"} else []
         fixture["signals"].update(node_policy=node_policy, node_policy_name=node_policy_name, attitude_codes=attitudes)
         fixture["signals"]["identity"].update(template_id=module.TEMPLATE_ID, form_app_id=module.FORM_APP_ID, body_type="20")
+    elif profile == "product_initiation":
+        fixture, data = product_initiation_case()
+        fixture.update(profile=profile, row_snapshot=data)
     elif profile == "missed_punch":
         source, detail = MissedAdapter().resolve_workflow_detail(None, collection="pending", affair_id="affair-1")
         fixture = {"profile": profile, "source": source, "detail": detail,
@@ -121,7 +125,8 @@ def oa_case(profile, affair_id):
         fixture = deepcopy(_fixture(profile))
     if profile == "leave":
         fixture["detail"]["fields"].append({"name": "证明材料", "value": "合成证明材料说明"})
-    fixture["source"].update(affair_id=affair_id, sender="合成申请人", date="2026-10-15")
+    source_date = fixture["source"]["date"] if profile == "product_initiation" else "2026-10-15"
+    fixture["source"].update(affair_id=affair_id, sender="合成申请人", date=source_date)
     fixture["detail"]["title"] = fixture["source"]["title"]
     fixture["detail"].setdefault("attachments", [])
     fixture["signals"]["identity"].update(summary_id=f"summary-{affair_id}", process_id=f"process-{affair_id}")
@@ -148,6 +153,7 @@ class FullOaPage(SyntheticOaPage):
             if fixture["profile"] == "flight_application":
                 return [FlightFrame(fixture["row_snapshot"])]
             frame = {"business_settlement": SettlementFrame, "annual_leave_quota": AnnualLeaveQuotaFrame,
+                     "product_initiation": ProductInitiationFrame,
                      "quarterly_performance": PerformanceFrame, "intellectual_property_reward": RewardFrame}.get(fixture["profile"])
             if frame:
                 return [frame(fixture["row_snapshot"])]

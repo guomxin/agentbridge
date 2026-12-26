@@ -86,6 +86,7 @@ _PENDING_CONTRACTS = (
     ("travel_expense", "差旅费报销"), ("business_trip", "出差申请"),
     ("business_settlement", "业务结算单"),
     ("labor_contract_renewal", "劳动合同续签"), ("intellectual_property_declaration", "知识产权申报"),
+    ("product_initiation", "产品立项"),
     ("overtime", "加班申请"), ("leave", "请假申请"), ("annual_leave_quota", "年假剩余额度处理"), ("resignation", "离职申请"),
     ("work_handover", "工作交接"), ("flight_application", "乘坐飞机申请"),
     ("standard_collaboration", "普通协同事项"),

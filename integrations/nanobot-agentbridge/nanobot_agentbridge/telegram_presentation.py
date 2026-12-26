@@ -56,6 +56,7 @@ BUSINESS_VIEWS: dict[str, tuple[str, str]] = {
     "oa.overtime.approval": ("approval", "核对加班材料"),
     "oa.leave.approval": ("approval", "核对请假材料"),
     "oa.annual_leave_quota.approval": ("approval", "核对年假剩余额度处理"),
+    "oa.product_initiation.approval": ("approval", "核对产品立项"),
     "oa.resignation.approval": ("approval", "核对离职材料"),
     "oa.work_handover.approval": ("approval", "核对交接材料"),
     "oa.flight_application.approval": ("approval", "核对乘机申请"),

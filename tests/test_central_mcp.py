@@ -388,6 +388,8 @@ class CentralMcpTests(unittest.TestCase):
             "oa_leave_approve",
             "oa_annual_leave_quota_approval_prepare",
             "oa_annual_leave_quota_approve",
+            "oa_product_initiation_approval_prepare",
+            "oa_product_initiation_approve",
             "oa_resignation_approval_prepare",
             "oa_work_handover_approval_prepare",
             "oa_resignation_approve",
@@ -1042,6 +1044,36 @@ class CentralMcpTests(unittest.TestCase):
             )
         self.assertFalse(addressbook.json()["result"]["isError"])
         self.assertTrue(workflow.json()["result"]["isError"])
+
+    def test_product_initiation_needs_its_own_grant_and_only_exposes_prepare_to_models(self):
+        tool = "oa_product_initiation_approval_prepare"
+        arguments = {"affair_id": "product-1", "opinion": "已核对立项材料"}
+        with self._server() as (service, store, token, client):
+            grant_permissions(store.user_grants, "user-a", ["oa.workflow.read", "oa.leave.approve"])
+            self.assertNotIn(tool, store.user_grants.available_tools("user-a"))
+            denied = self._request(client, "tools/call", request_id=802, token=token,
+                params={"name": tool, "arguments": arguments})
+            self.assertTrue(denied.json()["result"]["isError"])
+            service.invoke.assert_not_called()
+
+            grant_permissions(store.user_grants, "user-a", ["oa.product_initiation.approve"])
+            profile = self._request(client, "tools/call", request_id=803, token=token,
+                params={"name": "agentbridge_server_profile", "arguments": {}})
+            names = profile.json()["result"]["structuredContent"]["toolPlanes"]["model"]["toolNames"]
+            self.assertIn(tool, names)
+            self.assertNotIn("oa_product_initiation_approve", names)
+            self.assertNotIn("oa_leave_approval_prepare", names)
+            service.invoke.return_value = {
+                "protocolVersion": "0.1", "operationId": "op-1", "requestId": "req-1",
+                "status": "succeeded", "result": {}, "error": None,
+                "evidenceRefs": [], "nextAction": None, "interaction": None, "reused": False,
+            }
+            allowed = self._request(client, "tools/call", request_id=804, token=token,
+                params={"name": tool, "arguments": arguments})
+            self.assertFalse(allowed.json()["result"]["isError"])
+            service.invoke.assert_called_once()
+            self.assertEqual(service.invoke.call_args.kwargs["capability_name"], "oa.product_initiation.approval.prepare")
+            self.assertEqual(service.invoke.call_args.kwargs["arguments"], arguments)
 
     def test_expired_token_renews_on_same_mcp_server_and_client(self):
         from datetime import datetime, timedelta, timezone

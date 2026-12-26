@@ -3906,6 +3906,7 @@ function safeSucceededMessage(response) {
       overtime: "OA \u52a0\u73ed\u7533\u8bf7\u5ba1\u6838\u5355",
       leave: "OA \u8bf7\u5047\u7533\u8bf7\u5355",
       annual_leave_quota: "OA 年假剩余额度处理审批单",
+      product_initiation: "OA 产品立项审批单",
       resignation: "OA \u79bb\u804c\u7533\u8bf7\u5355",
       work_handover: "OA 工作交接单",
       flight_application: "OA 乘坐飞机申请单",

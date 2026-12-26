@@ -14,7 +14,8 @@ PENDING_BATCH_PREPARE_CAPABILITY = "oa.workflow.pending.batch.prepare"
 PENDING_BATCH_TYPES = (
     "meeting_reply", "missed_punch", "efficiency_data", "travel_expense", "business_trip", "business_settlement",
     "labor_contract_renewal",
-    "intellectual_property_declaration", "intellectual_property_reward", "overtime", "leave", "annual_leave_quota", "resignation", "work_handover",
+    "intellectual_property_declaration", "intellectual_property_reward", "overtime", "leave", "annual_leave_quota",
+    "product_initiation", "resignation", "work_handover",
     "flight_application",
     "attendance_confirmation", "weekly_report", "quarterly_performance", "standard_collaboration",
 )

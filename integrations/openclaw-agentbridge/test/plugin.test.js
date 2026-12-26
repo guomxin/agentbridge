@@ -6172,6 +6172,7 @@ test("reports a verified labor-contract renewal approval after authorization res
 });
 
 for (const [profile, prepareTool, actionKind, expected] of [
+  ["product_initiation", "oa_product_initiation_approval_prepare", "approval", "OA 产品立项审批单已审批通过。"],
   ["intellectual_property_declaration", "oa_intellectual_property_declaration_approval_prepare", "approval", "OA 知识产权申报审批单已审批通过。"],
   ["intellectual_property_reward", "oa_intellectual_property_reward_acknowledgement_prepare", "acknowledgement", "OA 知识产权奖励单已阅办。"],
 ]) test(`reports a verified ${profile} ${actionKind}`, async () => {

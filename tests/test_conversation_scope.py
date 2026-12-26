@@ -50,6 +50,8 @@ def test_web_and_telegram_scope(lab, shared_oa, chats):
         "除了第1 2条其他都办",
         "处理所有补签并提交",
         "处理全部补签？",
+        "办理产品",
+        "办理产品审批单并直接同意",
     ],
 )
 def test_not_scope(text):
@@ -60,6 +62,21 @@ def test_not_scope(text):
 
 def test_scope_without_query(lab, shared_oa):
     assert "查询" in shared_oa(ALL)[0]
+    assert not lab.oa.writes
+
+
+def test_product_shorthand_previews_only_the_matching_rows_and_requires_selection(lab, shared_oa):
+    lab.oa.data["affairs"].clear()
+    for n, kind in enumerate(("product_initiation", "leave", "product_initiation"), 1):
+        lab.oa.add_affair(f"synthetic-{n}", profile=kind)
+    shared_oa(QUERY)
+    cases.displayed(lab)
+    preview, _ = shared_oa("办理待办里的产品审批单")
+    assert "匹配 2 项" in preview and "第 1、3 项待办" in preview
+    assert "产品立项审批单" in preview and "请假" not in preview
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE profile!='query'").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
     assert not lab.oa.writes
 
 

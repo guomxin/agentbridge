@@ -313,6 +313,21 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
              turnId=opened_dis["turnId"], snapshotId=opened_dis["snapshotId"])
 
 
+def test_product_shorthand_lookup_is_a_workflow_filter_and_retains_source_numbers(oa_lab):
+    oa_lab.oa.add_affair("synthetic-product", profile="product_initiation")
+    req, opened = oa_lab.open_turn("帮我查一下 OA 待办里有没有产品审批单，先只查，不建卡")
+    response = oa_lab.op(
+        req, "propose", turnId=opened["turnId"], snapshotId=opened["snapshotId"],
+        proposal={"action": "oa_pending_lookup", "arguments": {"workflow_type": "产品审批单"}},
+    )
+    assert response["mode"] == "direct"
+    answer = response["directReply"]
+    assert "类别「产品立项审批」" in answer and "第 3 项" in answer and "月度考勤" not in answer
+    assert oa_lab.op(req, "finish", turnId=opened["turnId"], snapshotId=response["snapshotId"],
+                     answer=answer) == {"allowed": True}
+    assert not oa_lab.oa.writes
+
+
 def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
     service = oa_lab.service
 

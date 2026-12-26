@@ -17,12 +17,7 @@ from agentbridge.core.write_catalog import _TRUSTED_WRITE_DEFINITIONS
 from agentbridge.core.host_contract import HostLeaseConflict
 from tests.authorization_fixtures import grant_permissions
 from tests.support.latency_acceptance import LatencyAcceptanceFixture, LatencyContract, OWNER
-from tests.test_seeyon_pending_actions import ALL_PENDING_PROFILES
-from tests.support.telegram_result_acceptance import (
-    add_annual_leave_quota_affair, add_quarterly_affair, add_reward_affair, add_settlement_affair,
-)
-
-CURRENT_PROFILES = (*ALL_PENDING_PROFILES, "quarterly_performance", "intellectual_property_reward", "business_settlement", "annual_leave_quota")
+from tests.support.full_business_acceptance import FULL_REVIEW_PROFILES
 
 
 class TelegramResultViewTests(unittest.TestCase):
@@ -42,12 +37,8 @@ class TelegramResultViewTests(unittest.TestCase):
             route={"channel": "telegram", "to": "1001"})
         self.service.skills.save("user:" + OWNER, {"oa-pending": {"profiles": ["single", "batch"]}},
             expected_revision=0, actor="test-admin", reason="Explicit Telegram fixture Skill assignment")
-        for profile in ALL_PENDING_PROFILES:
+        for profile in FULL_REVIEW_PROFILES:
             self.fixture.oa.add_affair("synthetic-tg-" + profile, profile=profile)
-        add_quarterly_affair(self.fixture)
-        add_reward_affair(self.fixture)
-        add_settlement_affair(self.fixture)
-        add_annual_leave_quota_affair(self.fixture)
         self.source = self.query()
         self.views = ResultViewService(self.service)
 
@@ -193,7 +184,7 @@ class TelegramResultViewTests(unittest.TestCase):
              patch.object(self.service, "resume_interaction", side_effect=AssertionError("read cannot resume")):
             page = self.views.read(token)
         self.assertEqual(page["preparations"], [])
-        self.assertEqual({row["workflowType"] for row in page["groups"][0]["targets"]}, set(CURRENT_PROFILES))
+        self.assertEqual({row["workflowType"] for row in page["groups"][0]["targets"]}, set(FULL_REVIEW_PROFILES))
         self.assertNotIn("affair_id", json.dumps(page))
         with self.service.tasks._connect() as connection:
             serialized = " ".join(row[0] for row in connection.execute("SELECT payload_json FROM task_events"))
@@ -765,15 +756,17 @@ class TelegramResultViewTests(unittest.TestCase):
         self.assertEqual(self.fixture.audit()["downstreamWriteCount"], 0)
         self.assertEqual(len(self.fixture.oa.writes), 0)
 
-    def test_all_17_types_prepare_without_decision_and_registered_action_labels_are_closed(self):
+    def test_all_pending_types_prepare_without_decision_and_registered_action_labels_are_closed(self):
         token, _ = self.issue()
-        for profile in CURRENT_PROFILES:
+        for profile in FULL_REVIEW_PROFILES:
             with self.subTest(profile=profile):
                 queued = self.views.prepare(token, self.body(token, (profile,)))
                 response = self.execute(queued)
                 self.assertEqual(response["status"], "requires_user_action")
                 hint = response["interaction"]["display"]["actionView"]
                 self.assertIn(hint["capabilityId"], {item.commit for item in PROFILES})
+                if profile == "product_initiation":
+                    self.assertEqual(hint["capabilityId"], "oa.product_initiation.approve")
         self.assertEqual({item.commit for item in PROFILES} - {row["commit_capability"] for row in _TRUSTED_WRITE_DEFINITIONS.values()}, set())
         self.assertEqual(len(self.fixture.oa.writes), 0)
         self.assertEqual(self.counts()["business_draft_decisions"], 0)

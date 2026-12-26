@@ -38,13 +38,13 @@ def serving(fixture):
             thread.join(timeout=2)
 
 
-def test_all_29_field_profiles_plus_3_fieldless_and_18_type_mixed_batch_over_real_http(tmp_path):
+def test_all_field_profiles_plus_fieldless_and_mixed_batch_over_real_http(tmp_path):
     fixture = CardMaterialAcceptanceFixture(tmp_path, seed="coverage")
     rows = []
     try:
         actual = {case["capability"] for case in fixture.meta["material_cases"]}
         assert actual == {profile.prepare for profile in PROFILES} | set(FIELDLESS)
-        assert len(actual) == 33 and len(PROFILES) == 30
+        assert len(actual) == 34 and len(PROFILES) == 31
         assert set(FULL_REVIEW_PROFILES) == {profile.review_kind for profile in PROFILES if profile.view_kind == "approval"}
         assert len(ALL_PENDING_PROFILES) == 14  # Historical benchmark remains fixed.
         with serving(fixture):
@@ -68,13 +68,13 @@ def test_all_29_field_profiles_plus_3_fieldless_and_18_type_mixed_batch_over_rea
                 if index == 0:
                     case = {**case, "input_id": result["nextAction"]["inputSubmissionId"],
                         "input_interaction": result["interaction"]["interactionId"]}
-        assert len(rows) == 54
+        assert len(rows) == 56
         assert {row["capability"] for row in rows} == {profile.commit for profile in PROFILES} | {
             "smartlight.alarm.work_area.submit", "smartlight.alarm.work_area.revoke", "smartlight.alarm.dispose"}
         assert sum("synthetic OA prepare/commit boundary" in row["evidenceBoundary"] for row in rows) == len(SYNTHETIC_BINDINGS) == 8
         audit = fixture.audit()
-        assert audit["decisions"] == 51 and audit["authorizations"] == {"consumed": 54}
-        assert audit["syntheticWrites"] == 54 and audit["coordinatorErrors"] == []
+        assert audit["decisions"] == 53 and audit["authorizations"] == {"consumed": 56}
+        assert audit["syntheticWrites"] == 56 and audit["coordinatorErrors"] == []
         assert audit["modelDispatches"] == 0
         (tmp_path / "coverage-report.json").write_text(json.dumps({"rows": rows, "audit": audit}, ensure_ascii=False, indent=2))
     finally:
@@ -82,6 +82,7 @@ def test_all_29_field_profiles_plus_3_fieldless_and_18_type_mixed_batch_over_rea
 
 
 @pytest.mark.parametrize("profile,field_id", [("business_settlement", "field0002_id"),
+    ("product_initiation", "field0012_id"),
     ("quarterly_performance", "field0006_id"), ("intellectual_property_reward", "field0008_id")])
 def test_added_profile_raw_material_change_rejects_old_confirmation_without_effect(tmp_path, profile, field_id):
     fixture = CardMaterialAcceptanceFixture(tmp_path, seed="empty")
@@ -100,6 +101,32 @@ def test_added_profile_raw_material_change_rejects_old_confirmation_without_effe
         assert error.value.code == "DRAFT_REVIEW_CHANGED"
         assert fixture.audit()["decisions"] == fixture.audit()["syntheticWrites"] == 0
         assert fixture.audit()["authorizations"] == {}
+    finally:
+        fixture.close()
+
+
+def test_product_initiation_rechecks_attachment_identity_even_for_a_same_name_replacement(tmp_path):
+    fixture = CardMaterialAcceptanceFixture(tmp_path, seed="empty")
+    try:
+        case = fixture.add_pending_case("product_initiation")
+        raw = fixture.oa.data["affairs"][case["arguments"]["affair_id"]]["row_snapshot"]
+        drafts = BusinessDraftService(fixture.service)
+        opened = drafts.open(case["input_id"])
+        ui = opened["state"]["ui"]
+        assert [field["name"] for field in ui["fields"]] == ["opinion"]
+        assert ui["review"]["attachments"] == [{"name": item["name"]} for item in raw["files"]]
+        credentials = {"source_submission_id": case["input_id"], "csrf_token": opened["csrfToken"],
+                       "csrf_cookie": opened["csrfToken"]}
+        state = drafts.save(**credentials, expected_revision=opened["state"]["revision"], values={"opinion": "同意"})
+        preview = drafts.preview(**credentials, expected_revision=state["revision"])
+        raw["files"][0]["id"] = "999999"
+        fixture.oa.persist()
+        with pytest.raises(BusinessDraftError) as error:
+            drafts.approve(**credentials, expected_revision=preview["revision"],
+                preview_id=preview["preview"]["previewId"], request_key="same-name-replacement")
+        assert error.value.code == "DRAFT_REVIEW_CHANGED"
+        audit = fixture.audit()
+        assert audit["decisions"] == audit["syntheticWrites"] == 0 and not audit["authorizations"]
     finally:
         fixture.close()
 

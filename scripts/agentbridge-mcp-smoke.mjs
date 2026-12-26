@@ -435,6 +435,8 @@ const REQUIRED_RELEASE_TOOLS = [
   "oa_leave_approve",
   "oa_annual_leave_quota_approval_prepare",
   "oa_annual_leave_quota_approve",
+  "oa_product_initiation_approval_prepare",
+  "oa_product_initiation_approve",
   "oa_resignation_approval_prepare",
   "oa_work_handover_approval_prepare",
   "oa_flight_application_approval_prepare",

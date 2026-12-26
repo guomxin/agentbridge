@@ -328,27 +328,28 @@ class ActionableResultsTests(unittest.TestCase):
             self.queue({**body, "requestKey": uuid4().hex})
         self.assertEqual(len(self.fixture.oa.writes), 0)
 
-    def test_annual_leave_quota_selection_requires_its_independent_approval_permission(self):
-        self.mutate_source(lambda result: result["items"].append({
-            "affair_id": "synthetic-annual-leave-quota",
-            "title": "(自动发起)【HR】年假剩余额度处理审批单(合成员工 2026-12-11 16:28)",
-        }))
+    def test_product_initiation_selection_requires_its_independent_approval_permission(self):
+        self.fixture.oa.add_affair("synthetic-product", profile="product_initiation")
+        self.source = self.fixture.add_query_case(case_key=uuid4().hex)
         group = self.groups()[0]
         target = group["targets"][-1]
-        self.assertEqual(target["workflowType"], "annual_leave_quota")
-        self.assertEqual(target["workflowLabel"], "年假剩余额度处理")
+        self.assertEqual(target["workflowType"], "product_initiation")
+        self.assertEqual(target["workflowLabel"], "产品立项审批")
         self.assertTrue(target["enabled"])
-        body = {"operationId": group["operationId"], "targetKeys": [target["targetKey"]], "requestKey": uuid4().hex}
-        queued = self.queue(body)
-        self.assertEqual(self.command(queued)["capabilityName"], "oa.annual_leave_quota.approval.prepare")
-        self.assertEqual(self.command(queued)["affairIds"], ["synthetic-annual-leave-quota"])
+        body = self.body((-1,))
         grant_permissions(self.service.user_grants, OWNER,
-                          ["oa.workflow.read", "oa.leave.approve", "oa.standard_collaboration.approve"])
+                          ["oa.workflow.read", "oa.intellectual_property_declaration.approve", "oa.standard_collaboration.approve"])
         disabled = self.groups()[0]["targets"][-1]
         self.assertFalse(disabled["enabled"])
         self.assertIn("权限", disabled["disabledReason"])
         with self.assertRaises(PermissionError):
-            self.queue({**body, "requestKey": uuid4().hex})
+            self.queue(body)
+        grant_permissions(self.service.user_grants, OWNER, ["oa.workflow.read", "oa.product_initiation.approve"])
+        queued = self.queue(self.body((-1,)))
+        self.assertEqual(self.command(queued)["capabilityName"], "oa.product_initiation.approval.prepare")
+        self.assertEqual(self.command(queued)["affairIds"], ["synthetic-product"])
+        self.assertEqual(self.execute(queued)["status"], "requires_user_action")
+        self.assertEqual(self.count("write_authorizations"), 0)
         self.assertEqual(len(self.fixture.oa.writes), 0)
 
     def test_business_settlement_selection_requires_its_independent_approval_permission(self):

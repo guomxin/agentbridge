@@ -475,6 +475,22 @@
       "resource": "绑定下游账号实际可见范围"
     },
     {
+      "id": "oa.product_initiation.approve",
+      "label": "产品立项审批",
+      "capabilities": [
+        "oa.product_initiation.approval.prepare",
+        "oa.product_initiation.approve"
+      ],
+      "tools": [
+        "oa_product_initiation_approval_prepare"
+      ],
+      "legacy_scopes": [
+        "oa:write:approval"
+      ],
+      "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+      "resource": "绑定下游账号实际可见范围"
+    },
+    {
       "id": "oa.resignation.approve",
       "label": "离职审批",
       "capabilities": [

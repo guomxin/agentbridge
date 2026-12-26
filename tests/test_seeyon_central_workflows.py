@@ -85,6 +85,8 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
                 "oa.missed_punch.save_draft",
                 "oa.overtime.approval.prepare",
                 "oa.overtime.approve",
+                "oa.product_initiation.approval.prepare",
+                "oa.product_initiation.approve",
                 "oa.quarterly_performance.acknowledge",
                 "oa.quarterly_performance.acknowledgement.prepare",
                 "oa.resignation.approval.prepare",

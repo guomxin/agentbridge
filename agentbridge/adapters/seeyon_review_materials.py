@@ -87,6 +87,17 @@ def review_materials(profile, detail, business_snapshot=None):
     if profile == "flight_application" and snapshot:
         from agentbridge.adapters.seeyon_flight_application import FIELD_LABELS, LEG_FIELDS
         sections.append(_table("flight-legs", "航段明细", snapshot, FIELD_LABELS, LEG_FIELDS))
+    if profile == "product_initiation" and snapshot:
+        from agentbridge.adapters.seeyon_product_initiation import product_initiation_summary_fields
+        sections.append({"id": "product-initiation-information", "title": "产品立项信息（只读）", "kind": "facts",
+                         "fields": product_initiation_summary_fields(snapshot)})
+        # Expand the CAP4 group without hiding separate workflow attachments.
+        files = [{"name": item["name"]} for item in snapshot["files"]]
+        remaining = material["attachments"]
+        for link in [{"name": snapshot["archive_label"]}, *files]:
+            if link in remaining:
+                remaining.remove(link)
+        material["attachments"] = files + remaining
     if profile == "annual_leave_quota" and snapshot:
         from agentbridge.adapters.seeyon_annual_leave_quota import FIELD_LABELS, MASTER_FIELDS
         sections.append({"id": "annual-leave-quota-information", "title": "年假剩余额度处理信息（只读）", "kind": "facts",

@@ -116,7 +116,7 @@ python -m agentbridge.cli.main --home .agentbridge capability describe oa.busine
 - `oa.meeting_room.application.cancel.prepare` / `application.cancel`
 
 写入能力按具体业务流程组织，已覆盖出差和请假的发起与待办审批、补签、效能数据、差旅费、劳动合同续签、
-知识产权申报、加班、考勤确认、周报、普通协同、会议和流程撤销。智能体只调用每个流程的
+知识产权申报、产品立项审批、加班、考勤确认、周报、普通协同、会议和流程撤销。智能体只调用每个流程的
 准备入口；最终提交能力由可信授权续办，不作为普通模型工具公开。
 
 补签接收处理还提供 `oa.missed_punch.approval.batch.prepare`：中心端冻结当前用户的补签待办，逐项展示

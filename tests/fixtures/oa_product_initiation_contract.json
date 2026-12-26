@@ -1,0 +1,111 @@
+{
+  "capabilities": [
+    {
+      "name": "oa.product_initiation.approval.prepare",
+      "version": "0.2.0",
+      "description": "Collect a trusted opinion, validate one exact pending product initiation item, and create separate approval confirmation.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "affair_id": {
+            "type": "string"
+          },
+          "opinion": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "input_submission_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "affair_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "effect": "controlled_write",
+      "adapter": "seeyon-central",
+      "workflow": "product-initiation-prepare-v1",
+      "system": "oa"
+    },
+    {
+      "name": "oa.product_initiation.approve",
+      "version": "0.2.0",
+      "description": "Consume one trusted authorization, process the frozen product initiation item, and verify complete pending absence and the exact done identity.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "authorization_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "effect": "controlled_write",
+      "adapter": "seeyon-central",
+      "workflow": "product-initiation-commit-v1",
+      "system": "oa"
+    }
+  ],
+  "definition": {
+    "commit_capability": "oa.product_initiation.approve",
+    "field_schema": {
+      "schema_version": "agentbridge.oa_product_initiation_approval_fields.v1",
+      "title": "填写产品立项审批意见",
+      "system": "致远 OA",
+      "effect": "同意当前产品立项审批单，不修改产品信息或立项材料",
+      "submit_label": "提交审批意见",
+      "notice": "提交意见后还需在独立授权卡中核对精确事项；授权前不会处理待办。",
+      "fields": [
+        {
+          "name": "opinion",
+          "label": "处理意见",
+          "control": "textarea",
+          "required": true,
+          "max_length": 1000,
+          "rows": 4
+        }
+      ]
+    },
+    "context_fields": [
+      "affair_id"
+    ],
+    "prepare_function": "prepare_product_initiation_approval",
+    "commit_function": "approve_product_initiation",
+    "contract_error": "agentbridge.adapters.seeyon_pending_actions.PendingActionContractMismatch",
+    "outcome_error": "agentbridge.adapters.seeyon_pending_actions.PendingActionOutcomeUnknown",
+    "field_message": "The product initiation approval opinion must be entered in the trusted field card.",
+    "authorization_message": "The product initiation approval requires trusted confirmation.",
+    "preflight_function": "preflight_pending_action",
+    "preflight_profile": "product_initiation"
+  },
+  "permission": {
+    "id": "oa.product_initiation.approve",
+    "label": "产品立项审批",
+    "capabilities": [
+      "oa.product_initiation.approval.prepare",
+      "oa.product_initiation.approve"
+    ],
+    "tools": [
+      "oa_product_initiation_approval_prepare"
+    ],
+    "legacy_scopes": [
+      "oa:write:approval"
+    ],
+    "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+    "resource": "绑定下游账号实际可见范围"
+  },
+  "planning": {
+    "oa.product_initiation.approval.prepare": null,
+    "oa.product_initiation.approve": null
+  }
+}

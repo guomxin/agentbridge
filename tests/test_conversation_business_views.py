@@ -268,8 +268,8 @@ def test_full_controlled_write_catalog_is_closed():
     from agentbridge.core import conversation_task_import as imports
     from agentbridge.core.business_draft_profiles import BY_PREPARE
     from agentbridge.core.write_catalog import _TRUSTED_WRITE_DEFINITIONS as registered
-    assert len(registered) == 35 and set(registered) == BY_PREPARE.keys() | imports._EXTRA.keys()
-    assert len({v["commit_capability"] for v in registered.values()}) == 33
+    assert len(registered) == 36 and set(registered) == BY_PREPARE.keys() | imports._EXTRA.keys()
+    assert len({v["commit_capability"] for v in registered.values()}) == 34
     assert all(imports.label(name) for name in registered)
 
 

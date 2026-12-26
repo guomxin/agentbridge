@@ -27,6 +27,13 @@ from agentbridge.adapters.seeyon_business_trip import (
 from agentbridge.adapters.seeyon_flight_application import (
     flight_application_business_snapshot, flight_application_summary_fields,
 )
+from agentbridge.adapters.seeyon_product_initiation import (
+    FIELD_LABELS as PRODUCT_INITIATION_FIELDS,
+    TEMPLATE_ID as PRODUCT_INITIATION_TEMPLATE_ID,
+    FORM_APP_ID as PRODUCT_INITIATION_FORM_APP_ID,
+    product_initiation_business_snapshot,
+    product_initiation_summary_fields,
+)
 from agentbridge.adapters.seeyon_quarterly_performance import (
     TEMPLATE_ID as QUARTERLY_TEMPLATE_ID, FORM_APP_ID as QUARTERLY_FORM_APP_ID,
     quarterly_performance_business_snapshot, quarterly_performance_summary_fields,
@@ -72,6 +79,8 @@ LEAVE_APPROVAL_PREPARE_CAPABILITY = "oa.leave.approval.prepare"
 LEAVE_APPROVE_CAPABILITY = "oa.leave.approve"
 ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY = "oa.annual_leave_quota.approval.prepare"
 ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY = "oa.annual_leave_quota.approve"
+PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY = "oa.product_initiation.approval.prepare"
+PRODUCT_INITIATION_APPROVE_CAPABILITY = "oa.product_initiation.approve"
 RESIGNATION_APPROVAL_PREPARE_CAPABILITY = "oa.resignation.approval.prepare"
 RESIGNATION_APPROVE_CAPABILITY = "oa.resignation.approve"
 WORK_HANDOVER_APPROVAL_PREPARE_CAPABILITY = "oa.work_handover.approval.prepare"
@@ -194,6 +203,12 @@ ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
     schema_version="agentbridge.oa_annual_leave_quota_approval_fields.v1",
     title="填写年假剩余额度审批意见",
     effect="审批通过一条年假剩余额度处理审批单的审核节点，不修改处理方式或年假天数",
+    submit_label="提交审批意见",
+)
+PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
+    schema_version="agentbridge.oa_product_initiation_approval_fields.v1",
+    title="填写产品立项审批意见",
+    effect="同意当前产品立项审批单，不修改产品信息或立项材料",
     submit_label="提交审批意见",
 )
 RESIGNATION_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
@@ -511,6 +526,28 @@ _PROFILES = {
         "authorize_label": "授权审批通过",
         "business_snapshot_policy": "annual_leave_quota_v1",
     },
+    "product_initiation": {
+        "prepare_capability": PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY,
+        "commit_capability": PRODUCT_INITIATION_APPROVE_CAPABILITY,
+        "contract_version": "seeyon-product-initiation-approval-v1",
+        "plan_schema": "agentbridge.oa_product_initiation_approval_plan.v1",
+        "result_schema": "agentbridge.oa_product_initiation_approval_result.v1",
+        "business_intent": "approve_product_initiation",
+        "title_rule": {"kind": "prefix", "value": "【研发】产品立项审批单-"},
+        "required_fields": {"姓名", "产品名称", "相关业务部门", "立项材料"},
+        "allowed_fields": set(PRODUCT_INITIATION_FIELDS.values()),
+        "template_id": PRODUCT_INITIATION_TEMPLATE_ID,
+        "form_app_id": PRODUCT_INITIATION_FORM_APP_ID,
+        "node_policies": {"approve"},
+        "node_policy_names": {"审批"},
+        "action_kind": "approval",
+        "attitude_code": "agree",
+        "action_display": "同意产品立项",
+        "summary_title": "审批产品立项申请",
+        "summary_effect": "同意当前产品立项审批单，不修改产品信息或立项材料",
+        "authorize_label": "授权审批通过",
+        "business_snapshot_policy": "product_initiation_v1",
+    },
     "resignation": {
         "prepare_capability": RESIGNATION_APPROVAL_PREPARE_CAPABILITY,
         "commit_capability": RESIGNATION_APPROVE_CAPABILITY,
@@ -722,6 +759,8 @@ _SPECIALIZED_TITLE_MARKERS = (
     "【采购】",
     "【用印】",
     "【知识产权】",
+    "产品立项审批单",
+    "产品审批单",
     "乘坐飞机申请单",
 )
 
@@ -856,6 +895,26 @@ def approve_overtime(
         worker,
         plan,
         profile_key="overtime",
+        enter_commit_boundary=enter_commit_boundary,
+    )
+
+
+def prepare_product_initiation_approval(adapter, worker, arguments: dict) -> dict:
+    return _prepare_pending_action(adapter, worker, arguments, "product_initiation")
+
+
+def approve_product_initiation(
+    adapter,
+    worker,
+    plan: dict,
+    *,
+    enter_commit_boundary: Callable[[], None],
+) -> dict:
+    return _commit_pending_action(
+        adapter,
+        worker,
+        plan,
+        profile_key="product_initiation",
         enter_commit_boundary=enter_commit_boundary,
     )
 
@@ -1363,6 +1422,17 @@ def _validate_target(
     elif profile.get("business_snapshot_policy") == "leave_approval_v1":
         signals = dict(signals)
         signals["business_snapshot"] = _leave_business_snapshot(page)
+    elif profile.get("business_snapshot_policy") == "product_initiation_v1":
+        if node_policy != "approve" or node_policy_name != "审批" or attitudes != {"agree", "disagree"}:
+            raise PendingActionContractMismatch("The product initiation approval node is inconsistent.")
+        if (str(identity.get("body_type") or "").upper() not in {"20", "FORM"}
+                or not str(identity.get("form_record_id") or "").strip()):
+            raise PendingActionContractMismatch("The product initiation form record identity is unavailable.")
+        try:
+            signals = dict(signals)
+            signals["business_snapshot"] = product_initiation_business_snapshot(page)
+        except ValueError as exc:
+            raise PendingActionContractMismatch(str(exc)) from exc
     elif profile.get("business_snapshot_policy") == "annual_leave_quota_v1":
         if node_policy != "审核" or node_policy_name != "审核" or attitudes != {"agree", "disagree"}:
             raise PendingActionContractMismatch("The annual-leave-quota review node identity is inconsistent.")
@@ -2153,6 +2223,8 @@ def _summary(
                 fields.append({"label": label, "value": snapshot[name]})
     elif profile_key == "business_settlement":
         fields.extend(business_settlement_summary_fields(target["business_snapshot"]))
+    elif profile_key == "product_initiation":
+        fields.extend(product_initiation_summary_fields(target["business_snapshot"]))
     elif profile_key == "annual_leave_quota":
         fields.extend(annual_leave_quota_summary_fields(target["business_snapshot"]))
     elif profile_key == "intellectual_property_reward":
@@ -2167,11 +2239,12 @@ def _summary(
         for name in ("周报名称", "年度", "本周说明", "下周说明", "本周工作", "下周计划"):
             if values.get(name):
                 fields.append({"label": name, "value": values[name]})
+    review = review_materials(profile_key, detail, target.get("business_snapshot"))
     fields.extend(
         [
             {
                 "label": "附件数量",
-                "value": str(len(material["attachments"])),
+                "value": str(len(review["attachments"])),
             },
             {
                 "label": "已有意见数量",
@@ -2192,7 +2265,7 @@ def _summary(
         "authorize_label": profile["authorize_label"],
         "fields": fields,
         "processed_count": 1,
-        **review_materials(profile_key, detail, target.get("business_snapshot")),
+        **review,
     }
 
 
