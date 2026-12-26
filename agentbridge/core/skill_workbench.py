@@ -635,7 +635,17 @@ class SkillWorkbench:
             jobs = [dict(r) for r in db.execute('SELECT kind,state,count(*) AS count FROM skill_jobs' + where + ' GROUP BY kind,state', args)]
             from .skill_observations import observed_usage
             usage = observed_usage(db, owner)
-        return {'feedback': feedback, 'jobs': jobs, 'usage': usage, 'verification': 'user_feedback_not_independent_success_rate'}
+            captures = []
+            if not owner and db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_host_dispatches'").fetchone():
+                # Aggregate only. Never copy out old answers or purge historical data on startup.
+                captures = [dict(r) for r in db.execute("""
+                    SELECT CASE WHEN d.idempotency_key LIKE 'shared:%' THEN 'shared' ELSE 'legacy' END AS source,
+                           c.state, count(*) AS count, sum(c.assistant_text!='') AS with_text
+                    FROM skill_auto_capture c JOIN agent_host_dispatches d
+                      ON c.dispatch_id=d.dispatch_id AND c.owner_subject=d.user_subject
+                    GROUP BY source,c.state ORDER BY source,c.state""")]
+        return {'feedback': feedback, 'jobs': jobs, 'usage': usage, 'captures': captures,
+                'verification': 'user_feedback_not_independent_success_rate'}
 
     def recipients(self, owner):
         # Expose display identities only, never token/account/login configuration.

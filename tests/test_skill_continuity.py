@@ -193,7 +193,14 @@ def test_changed_contract_and_same_version_edits_do_not_qualify(case):
         approve(service, old, wrong, "fill")
     with pytest.raises(SkillRejected):
         approve(service, old, old, "fill")
-    assert not sc.overview(service.skills)["pending"]
+    review = sc.overview(service.skills)
+    assert not review["pending"]
+    assert review["blocked"] == [{
+        "skill": "oa-work-log", "profile": "fill",
+        "previous": old["manifest"]["version"], "current": wrong["manifest"]["version"],
+        "reason": "contract_changed", "bindings": 1, "tasks": {"total": 1, "active": 1, "unknown": 0},
+    }]
+    assert case.task_id not in json.dumps(review)
 
 
 def test_source_change_and_reassignment_never_restore_old_result(read_lab):
@@ -209,3 +216,45 @@ def test_source_change_and_reassignment_never_restore_old_result(read_lab):
         )
     with store._connect() as db:
         assert not reading.revalidate(read_lab.service, reading.OWNER, proof, db=db)
+
+
+@pytest.mark.parametrize("stage,label", [
+    ("pending", "等待本人核对"), ("approved", "已授权，尚未提交"),
+    ("uncertain", "结果未知"), ("succeeded", "办理成功"),
+])
+def test_incompatible_oa_contract_projects_status_only(lab, shared_oa, monkeypatch, stage, label):
+    from unittest.mock import patch
+    from agentbridge.core import skill_continuity as sc
+    from tests import test_conversation_cards as cards
+
+    service = lab.service
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-single", profile="missed_punch")
+    shared_oa(cards.QUERY)
+    _, tid = shared_oa("办理第1项待办")
+    if stage != "pending":
+        cards.approve(lab, tid)
+    if stage == "uncertain":
+        with patch.object(service, "resume_interaction", side_effect=TimeoutError):
+            cards.execution.cycle(service)
+    if stage == "succeeded":
+        cards.execution.cycle(service)
+    changed = deepcopy(service.skills.current("oa-pending"))
+    changed["manifest"]["version"] = "9.2.1"
+    changed["manifest"]["profiles"]["single"]["description"] = "执行范围变化"
+    new = validate_skill_bundle(changed["manifest"], changed["resources"])
+    service.skills.registry.items["oa-pending"] = new
+    SkillStore(service.skills.db_path, service.skills.registry)
+    monkeypatch.setattr(oa.cases.actions, "REVIEWED_SKILL_HASH", new["content_hash"])
+    cards.execution.cycle(service)
+    receipt = cards.view(lab)["messages"][-1]
+    assert receipt["readOnlyHistory"] and label in receipt["text"] and "不能接续" in receipt["text"]
+    assert not {"task", "oaRows", "skill", "businessOrigins"} & set(receipt)
+    assert "http" not in receipt["text"] and tid not in receipt["text"]
+    impact = sc.overview(service.skills)["blocked"][0]["tasks"]
+    assert impact["total"] == 1
+    assert impact["unknown"] == int(stage == "uncertain")
+    assert len(lab.oa.writes) == int(stage == "succeeded")
+    cfg = service.skills.config("user:" + cards.OWNER)
+    service.skills.save("user:" + cards.OWNER, {}, expected_revision=cfg["revision"], actor="qa", reason="撤回")
+    assert not any("旧版待办" in m["text"] for m in cards.view(lab)["messages"])

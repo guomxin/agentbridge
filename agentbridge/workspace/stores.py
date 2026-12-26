@@ -2164,8 +2164,10 @@ class WorkspaceStore:
             if state == 'completed' and event.get('text') and not is_skill_trial and connection.execute("SELECT 1 FROM sqlite_master WHERE name='skill_auto_capture'").fetchone():
                 from agentbridge.core.skill_workbench import SkillWorkbench
                 if SkillWorkbench._auto_allowed(connection, row['user_subject'], 'workspace:' + row['account_id']):
+                    # Shared turns are revocable. The outbox carries only the dispatch reference.
+                    answer = "" if row["idempotency_key"].startswith("shared:") else str(event["text"])[:12000]
                     connection.execute('INSERT OR IGNORE INTO skill_auto_capture VALUES (?,?,?,?,?)',
-                        (dispatch_id, row['user_subject'], str(event['text'])[:12000], 'queued', now))
+                        (dispatch_id, row['user_subject'], answer, 'queued', now))
             updated = connection.execute(
                 "SELECT * FROM agent_host_dispatches WHERE dispatch_id = ?",
                 (dispatch_id,),

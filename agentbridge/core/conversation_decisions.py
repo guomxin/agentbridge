@@ -497,10 +497,6 @@ def _prepare(db, service, claim, decision):
     decision_event = quality.record(db, claim, decision, payload, proof, reference)
     opts = row.get("context", {}).get("options") or {}
     already_proposed = int(opts.get("proposalCount") or 0) >= 1
-    skill_disabled = bool(
-        (claim.choice and claim.choice.get("disabled"))
-        or (not claim.choice and claim.preference and claim.preference.get("disabled"))
-    )
     streamable = bool(
         row["channel"] == "web"
         and not already_proposed
@@ -525,7 +521,7 @@ def _prepare(db, service, claim, decision):
     if (
         row.get("proposal_protocol") == 1
         and not already_proposed
-        and not skill_disabled
+        and skills.allows_proposals(claim.message, claim.choice, claim.preference)
         and decision_event.get("intent") == "ordinary"
         and decision_event.get("outcome") == "ordinary"
         and "directReply" not in payload

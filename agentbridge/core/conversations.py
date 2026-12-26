@@ -820,6 +820,10 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     db.execute("""UPDATE conversation_mirrors SET paused=1,label='' WHERE turn IN
         (SELECT id FROM conversation_turns WHERE conversation=?)""",(cid,))
     decisions.erase(db, cid)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_auto_capture'").fetchone():
+        db.execute("""DELETE FROM skill_auto_capture WHERE owner_subject=? AND dispatch_id IN
+                   (SELECT dispatch FROM conversation_turns WHERE subject=? AND conversation=?)""",
+                   (subject, subject, cid))
     # A cleared turn remains a dedupe tombstone. Never recreate its contents from an old receipt.
     db.execute(
         """UPDATE conversation_turns SET prompt='',answer=NULL,state='erased',snapshot=NULL

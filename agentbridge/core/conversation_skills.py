@@ -131,6 +131,17 @@ def shared_catalog(service, subject):
     return catalog
 
 
+def allows_proposals(message, choice, preference):
+    """An ordinary response may still prohibit all external actions."""
+    text = unicodedata.normalize("NFKC", message.strip())
+    return not (
+        (choice or preference or {}).get("disabled")
+        or skill_selection._DISABLED.match(text)
+        or skill_turn._NO_FETCH.search(skill_turn._normalize(text))
+        or conversation_compaction.only_current(text)
+    )
+
+
 def _decision(catalog, message, choice, preference):
     text = unicodedata.normalize("NFKC", message.strip())
     decision = skill_selection.selection_details(text, catalog)

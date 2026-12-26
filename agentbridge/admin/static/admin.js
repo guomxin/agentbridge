@@ -1010,6 +1010,14 @@ async function renderSkillReviews() {
 async function openCompatibilityReview() {
   const result = await beginModalRead()("/api/skill-compatibility");
   const rows = [...result.pending, ...result.active];
+  const blocked = (result.blocked || []).map(item => {
+    const why = item.reason === "contract_changed" ? "执行范围或必读资源已变更" : "无法核实版本或执行范围";
+    const tasks = item.tasks;
+    const impact = tasks ? `关联任务 ${tasks.total} 个，进行中 ${tasks.active} 个，结果待核实 ${tasks.unknown} 个` : "任务统计不可用";
+    const title = `${item.skill} · ${item.profile} · ${item.previous} → ${item.current || "不可用"}`;
+    return `<article><strong>${escapeHtml(title)}</strong><p>${escapeHtml(why)}，涉及 ${escapeHtml(String(item.bindings))} 个绑定。
+      ${escapeHtml(impact)}。</p></article>`;
+  }).join("");
   const review = (item,index) => {
     const purpose = item.purpose === "resume" ? "原任务使用原版续办" : "仅查看旧结果";
     const title = (item.review?"撤销":"批准")+" · "+item.skill+" · "+item.profile+" · "+
@@ -1020,7 +1028,8 @@ async function openCompatibilityReview() {
       '<pre class="skill-review-text">'+escapeHtml(JSON.stringify(details,null,2))+'</pre></details></article>';
   };
   openModal({title:"旧版接续审查",submit:rows.length?"提交所选决定":"关闭",
-    body:'<p>仅列出已有绑定且执行范围一致的版本组合。批准只在指定方向生效，原权限和材料仍需逐次核验。回滚后请单独审查。</p>'+
+    body:(blocked ? '<h3>无法接续的旧版</h3><p>以下版本不能批准接续。请先核对原任务状态，结果不明时请勿重新发起。</p>'+blocked : "")+
+      '<h3>接续决定</h3><p>仅执行范围一致的版本组合可审查。批准只在指定方向生效，原权限和材料仍需逐次核验。回滚后请单独审查。</p>'+
       (rows.length ? rows.map(review).join("")+
       '<label class="check"><input type="checkbox" name="checked" required>已对照两份已发布技能、资源摘要和评测记录，确认本次决定与使用范围</label>'+
       reasonField("审查依据或撤销原因") : "<p>当前没有可审查或已生效的旧版接续。</p>"),

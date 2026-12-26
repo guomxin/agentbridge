@@ -53,6 +53,34 @@ def _day(text, today):
     raise WorkLogRequestError("请指定一个有效的工作日志日期，可使用今天、昨天或年、月、日。")
 
 
+def proposal_request(message, *, today):
+    """Parse colloquial wording without filling in any fields from a model."""
+    text = unicodedata.normalize("NFKC", message).strip()
+    if re.search(r"[0-9]\s+[0-9]", text):
+        raise WorkLogRequestError("请核对工作日志日期和工时，不要拆分数字。")
+    # Keep the complete project value outside the wording normalization.
+    text = re.sub(r"项目(?:选(?:择)?\s*|\s+(?=[^:=为是\s]))", "项目:", text)
+    project = _PROJECT.search(text)
+    body = text[:project.start()] if project else text
+    body = re.sub(r"\s+", "", body)
+    body = re.sub(r"(?:不要|不用|不必|不|别)(?:建卡|开卡|生成填写卡|打开填写卡)", "只看草稿", body)
+    body = re.sub(r"只在对话里|仅在对话里", "只", body)
+    body = re.sub(r"整一下|整成|整理下", "整理", body)
+    body = re.sub(r"还有", "和", body)
+    body = re.sub(r"就(?:行|好|可以)[。.!]?$", "", body)
+    body = re.sub(r"记成(?=[0-9.小时]*(?:工作)?日志卡)", "填成", body)
+    # "记成…日志卡片" and "整理…草稿" are explicit even without the word 工作.
+    if not re.search(r"日志|草稿|预览", body):
+        raise WorkLogRequestError("请明确要预览草稿还是打开工作日志填写卡。")
+    body = re.sub(r"(?<!工作)日志", "工作日志", body)
+    if "日志" not in body:
+        body += "工作日志"
+    result = parse(body + (text[project.start():] if project else ""), today=today)
+    if not result:
+        raise WorkLogRequestError("请明确要预览草稿还是打开工作日志填写卡。")
+    return result
+
+
 def parse(message, profile=None, *, today):
     """Recognize a single-day request. Never infer a source, duration or project."""
     if profile not in (None, "preview", "fill"):
@@ -110,6 +138,22 @@ def parse(message, profile=None, *, today):
         "log_date": day,
         **arguments,
     }
+
+
+def proposal_message(request, *, today):
+    """Round-trip only verified user fields through the ordinary plan parser."""
+    sources = "和".join({"done": "已办", "sent": "已发"}[key] for key in request["collections"])
+    message = f"把我在 {request['log_date']} 的 OA {sources}"
+    if request["profile"] == "fill":
+        duration = f"{request['hours']:g} 小时" if "hours" in request else ""
+        message += f"填成{duration}工作日志"
+        if "project" in request:
+            message += f"，项目：{request['project']}"
+    else:
+        message += "整理成工作日志，只看草稿"
+    if parse(message, request["profile"], today=today) != request:
+        raise WorkLogRequestError("无法核实工作日志的来源和填写内容，请重新说明。")
+    return message
 
 
 def proposal_for(request):

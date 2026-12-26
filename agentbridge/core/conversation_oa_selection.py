@@ -44,6 +44,19 @@ def ordinal(text):
     return (1 + _DIGITS.index(tens) if tens else 1) * 10 + (1 + _DIGITS.index(ones) if ones else 0)
 
 
+def proposed_ordinals(message):
+    """Only literal, complete groups may anchor a host's numeric proposal."""
+    text = unicodedata.normalize("NFKC", message)
+    if re.search(r"[0-9]\s+[0-9]", text):
+        raise ValueError("Ambiguous ordinal")
+    text = re.sub(r"\s+", "", text)
+    group = re.compile(rf"第({_NUM}(?:[项条]?[、,和及]第?{_NUM})*)[项条个]")
+    numbers = [ordinal(n) for items in group.findall(text) for n in re.findall(_NUM, items)]
+    if re.search(r"第[0-9一二三四五六七八九十百]|[0-9]+[项条号]|[项条](?:到|至|[-~])", group.sub(" ", text)):
+        raise ValueError("Incomplete ordinal")
+    return numbers
+
+
 def selection(message):
     if not isinstance(message, str) or len(message) > 1024:
         return None

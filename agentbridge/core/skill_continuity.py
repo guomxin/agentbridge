@@ -102,7 +102,8 @@ def _edge(db, previous, current, profile, purpose, *, verified=False):
     _require(purpose == ("resume" if writing else "history"))
     _require(writing or b["executionMode"] not in {"durable_plan", "controlled_action"})
     contract = _contract(previous, profile)
-    _require(contract == _contract(current, profile))
+    if contract != _contract(current, profile):
+        raise SkillRejected("SKILL_CONTRACT_CHANGED", "执行范围或必读资源发生变化，不能批准旧版接续。")
     return {
         "skill": a["id"],
         "profile": profile,
@@ -177,6 +178,19 @@ def _revoked(db, binding):
     return False
 
 
+def contract_changed(store, db, binding):
+    """Recognize only a verified change, never a withdrawn or tampered binding."""
+    previous = binding["snapshot"]
+    if (previous["manifest"]["version"] != binding["version"]
+            or previous["manifest"]["id"] != binding["skill_id"] or _revoked(db, binding)):
+        return False
+    try:
+        _edge(db, previous, store.current(binding["skill_id"], db), binding["profile"], "resume")
+    except SkillRejected as exc:
+        return exc.code == "SKILL_CONTRACT_CHANGED"
+    return False
+
+
 def compatible(store, db, binding, purpose):
     try:
         sid, profile, subject = binding["skill_id"], binding["profile"], binding["user_subject"]
@@ -225,6 +239,30 @@ def _pair(store, db, sid, version, profile):
     return result, old, current
 
 
+def _task_impact(db, sid, version, profile):
+    """Only aggregate, non-revoked tasks. Never include a user or task identifier."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_tasks'").fetchone():
+        return None
+    from .task_state_rules import ACTIVE_TASK_STATUSES
+    uncertain = ""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_resumptions'").fetchone():
+        uncertain = """WHEN EXISTS (SELECT 1 FROM conversation_resumptions r
+            WHERE r.task_id=t.task_id AND r.interaction=t.current_interaction_id AND r.state='uncertain')
+            THEN 'outcome_unknown'"""
+    rows = dict(db.execute(f"""
+        SELECT CASE WHEN t.status='outcome_unknown' THEN t.status {uncertain} ELSE t.status END AS stage,
+               count(*) FROM skill_bindings b
+          JOIN skill_task_bindings x USING(binding_id, user_subject)
+          JOIN agent_tasks t ON t.task_id=x.task_id AND t.user_subject=b.user_subject
+        WHERE b.revoked=0 AND b.skill_id=? AND b.version=? AND b.profile=?
+        GROUP BY stage""", (sid, version, profile)))
+    return {
+        "total": sum(rows.values()),
+        "active": sum(rows.get(state, 0) for state in ACTIVE_TASK_STATUSES),
+        "unknown": rows.get("outcome_unknown", 0),
+    }
+
+
 def overview(store):
     """Never display resources, task titles, user scopes or private outputs in the list."""
     with store._connect() as db:
@@ -244,23 +282,28 @@ def overview(store):
             _sha(_json({k: m[k] for k in ("skill", "purpose", "profile", "from", "to", "contract")}))
             for m in active
         }
-        pending = []
-        for (
-            sid,
-            version,
-            profile,
-        ) in db.execute("""SELECT DISTINCT skill_id,version,profile FROM skill_bindings
-                               WHERE revoked=0 ORDER BY skill_id,version,profile"""):
+        pending, blocked = [], []
+        for sid, version, profile, count in db.execute("""
+                SELECT skill_id,version,profile,count(*) FROM skill_bindings
+                WHERE revoked=0 GROUP BY skill_id,version,profile ORDER BY skill_id,version,profile"""):
+            current = None
             try:
-                if store.current(sid, db)["manifest"]["version"] == version:
+                current = store.current(sid, db)["manifest"]["version"]
+                if current == version:
                     continue
                 spec, _, _ = _pair(store, db, sid, version, profile)
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, PermissionError) as exc:
+                changed = isinstance(exc, SkillRejected) and exc.code == "SKILL_CONTRACT_CHANGED"
+                blocked.append({
+                    "skill": sid, "profile": profile, "previous": version, "current": current,
+                    "reason": "contract_changed" if changed else "unverified",
+                    "bindings": count, "tasks": _task_impact(db, sid, version, profile),
+                })
                 continue
             checksum = _sha(_json(spec))
             if checksum not in allowed:
                 pending.append({**spec, "fingerprint": checksum})
-        return {"pending": pending, "active": active}
+        return {"pending": pending, "active": active, "blocked": blocked}
 
 
 def decide(store, actor, body, audit):

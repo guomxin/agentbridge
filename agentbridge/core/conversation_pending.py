@@ -131,6 +131,26 @@ def _check_source(service, db, source):
     return True
 
 
+def _blocked_history(service, db, source):
+    """Status only. Never reissue the old card, sign a reference or resume an operation."""
+    from . import conversation_cards, conversation_tasks, skill_continuity
+
+    if source["profile"] not in ("single", "batch") or not _check_source(service, db, source):
+        return
+    task = db.execute(conversation_tasks._JOIN + """
+        WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=? AND b.kind=?""",
+        (source["task"], source["subject"], source["conversation"], source["epoch"], source["profile"])
+    ).fetchone()
+    binding = service.skills.for_task(source["subject"], source["task"], db)
+    if (not task or not binding or task["binding"] != binding["binding_id"]
+            or task["content_hash"] != binding["snapshot"]["content_hash"]
+            or not skill_continuity.contract_changed(service.skills, db, binding)):
+        return
+    card = conversation_cards.describe(db, task, task["status"])
+    label = "等待本人核对" if card["action"] == "open" else card["label"]
+    return f"旧版待办（只读） · {label}。办理范围已变更，原卡不能接续。请在工作台核实原任务，勿重复提交。"
+
+
 def history(service, db, turn):
     """Reconstruct a display-only receipt after a verified same-account login.
 
@@ -156,7 +176,7 @@ def history(service, db, turn):
         return
     try:
         if _authority(service, db, subject) == source["authority"]:
-            return
+            return _blocked_history(service, db, source)
         session = actions._oa_session(db, subject)
         identity = actions._oa_identity(session)
         from datetime import datetime, timezone
@@ -191,7 +211,7 @@ def history(service, db, turn):
             return "历史清单（只读） · 请重新查询 OA 待办后办理。\n" + "\n".join(lines)
         result = conversation_cards.result_text(db, task)
         return "历史办理（只读） · " + (result or "请先核实原办理进度，勿重复提交。")
-    except (ValueError, TypeError, PermissionError, KeyError, SkillRejected):
+    except (ValueError, TypeError, PermissionError, KeyError, SkillRejected, actions.ActionableResultError):
         return
 
 

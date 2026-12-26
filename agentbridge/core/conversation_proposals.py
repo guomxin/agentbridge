@@ -32,7 +32,7 @@ from .business_skills import SkillRejected
 from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
 from .conversation_pending import match_oa_items as _match_oa_items
-from .conversation_oa_selection import WORKFLOW_NAMES
+from .conversation_oa_selection import WORKFLOW_NAMES, proposed_ordinals
 from .quick_queries import CAPABILITY as OA_PENDING_CAPABILITY
 from .store_transactions import store_transaction
 from .user_grants import CAPABILITY_PERMISSIONS
@@ -71,6 +71,8 @@ _READ_ONLY_GUARD = re.compile(
     r"|(?:暂不|先不|先别|不要|不用|无需|不|别|勿)(?:给我|帮我|替我)?(?:生成|创建|打开|发起|弹|出|建|开)(?:任何)?(?:审批|核对|填写|办理)?卡"
     r"|(?:暂不|先不|先别|不要|不用|无需|不|别|勿)(?:办理|审批|填报|填写|建卡|开卡)"
     r"|只在对话里(?:给我)?看草稿"
+    r"|(?:只|仅)(?:要|需|做|生成|给我|提供|看)?(?:文字|工作日志)?(?:草稿|预览|看)"
+    r"|(?:不必|不用|无需|不要|别|勿|不)(?:办|处理|核对|打开|写入|填单|填表|录入)"
     r"|到此为止",
     re.IGNORECASE,
 )
@@ -140,7 +142,7 @@ def forbids_card(message: str) -> bool:
     if not isinstance(message, str):
         return False
     plain = unicodedata.normalize("NFKC", message)
-    return bool(_READ_ONLY_GUARD.search(plain))
+    return bool(_READ_ONLY_GUARD.search(re.sub(r"\s+", "", plain)))
 
 
 def _has_capability_grant(service, subject: str, capability: str) -> bool:
@@ -278,12 +280,79 @@ def _clean_text(value, *, max_len: int) -> str | None:
     return text
 
 
-def _keyword_arg(args: dict) -> str | None:
-    for key in ("title_keyword", "keyword", "query"):
-        value = _clean_text(args.get(key), max_len=_MAX_KEYWORD_LEN)
-        if value:
-            return value
-    return None
+_SELECTION_CONFLICT = "待办标题、类别或序号与本轮要求不一致，请按当前清单明确选择。本次未操作。"
+
+
+def _filters(message, args, *, lookup=False):
+    """Never let a secondary selector silently override the first one."""
+    text = unicodedata.normalize("NFKC", message).casefold()
+    fields = {"title_keyword", "keyword", "query"}
+    keywords = {_clean_text(args[k], max_len=_MAX_KEYWORD_LEN) for k in fields if k in args}
+    if None in keywords or len(keywords) > 1 or set(args) - fields - {"workflow_type", "item_number", "item_numbers"}:
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    keyword = next(iter(keywords), None)
+    workflow = _normalize_workflow_type(args.get("workflow_type"))
+    if "workflow_type" in args:
+        if workflow is None:
+            # Unrecognized category labels can only be used as literal title filters.
+            raw = _clean_text(args["workflow_type"], max_len=_MAX_KEYWORD_LEN)
+            if not lookup or not raw or keyword not in (None, raw):
+                raise pending.PendingError(_SELECTION_CONFLICT)
+            keyword = raw
+        elif not any(alias.casefold() in text for alias, kind in _WORKFLOW_ALIASES.items() if kind == workflow):
+            raise pending.PendingError(_SELECTION_CONFLICT)
+    if lookup and not re.search(r"待办|(?<![a-z])oa(?![a-z])|流程|单子|单据|审批", text) and not workflow:
+        raise pending.PendingError("请明确是否要查询本人的 OA 待办，本次未查询。")
+    if keyword and keyword.casefold() not in text:
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    if re.search(r"标题|关键[字词]", text) and not keyword:
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    # A workflow mentioned outside a literal title is a separate filter.
+    remainder = text.replace(keyword.casefold(), "") if keyword else text
+    categories = {kind for alias, kind in _WORKFLOW_ALIASES.items() if alias.casefold() in remainder}
+    if len(categories) > 1 or (workflow and categories and workflow not in categories):
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    if not workflow and categories:
+        workflow = categories.pop()
+    titles = re.findall(r"""(?:标题|关键[字词])(?:含有|包含|含|为|是|[:=])?\s*['"‘“「《]([^'”’」》"]+)["'”’」》]""", text)
+    if titles and (not keyword or set(titles) != {keyword.casefold()}):
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    return keyword, workflow
+
+
+def _targets(message, args, items, visible, *, prepare):
+    keyword, workflow = _filters(message, args)
+    numbers = args.get("item_numbers", []) if prepare else [args["item_number"]] if "item_number" in args else []
+    try:
+        explicit = proposed_ordinals(message)
+    except ValueError as exc:
+        raise pending.PendingError(_SELECTION_CONFLICT) from exc
+    if (
+        ("item_number" if prepare else "item_numbers") in args
+        or not isinstance(numbers, list)
+        or len(numbers) > _MAX_PREPARE_ITEMS
+        or any(type(n) is not int or n not in visible for n in numbers)
+        or ("item_numbers" in args and not numbers)
+        or (explicit and set(explicit) != set(numbers))
+    ):
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    matches = [(n, it) for n, it in _match_oa_items(items, keyword=keyword, workflow=workflow) if n in visible]
+    allowed = {n for n, _ in matches}
+    if numbers and (not set(numbers) <= allowed or (not explicit and (not keyword or len(allowed) != 1))):
+        raise pending.PendingError(_SELECTION_CONFLICT)
+    if not numbers and not keyword:
+        raise pending.PendingError("请明确选择当前清单的序号或标题，本次未操作。")
+    if not matches:
+        raise pending.PendingError("当前清单未找到匹配的待办。请核对标题或重新查询，本次未操作。")
+    if not numbers and len(matches) > 1:
+        labels = "、".join(f"第 {n} 项" for n, _ in matches[:8])
+        raise pending.PendingError(
+            f"当前待办清单中有 {len(matches)} 项匹配（{labels}），请明确选择一个序号。本次未建卡。"
+        )
+    action = message.replace(keyword, "") if keyword else message
+    if prepare and not re.search(r"办理|处理|办一下|办了|核对|审批(?!单|表)|准备.{0,4}卡|打开.{0,4}卡", action):
+        raise pending.PendingError("请明确要查看详情还是准备办理核对卡，本次未建卡。")
+    return list(dict.fromkeys(numbers)) if numbers else [matches[0][0]]
 
 
 def _validate_proposal_payload(raw_proposal, offered: tuple[str, ...]) -> dict | None:
@@ -340,6 +409,12 @@ def claim_proposal(db, row, run: str, data: dict) -> ProposalClaim | dict:
         return {"allowed": False}
     if int(options.get("proposalCount") or 0) >= 1:
         return {"allowed": False}
+    choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
+    frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
+    chosen = json.loads(choice[0]) if choice and choice[0] else None
+    preference = json.loads(frozen[0]) if frozen else decisions.preference(db, row["conversation"])
+    if not skills.allows_proposals(row["prompt"] or "", chosen, preference):
+        return {"allowed": False}
     proposal = _validate_proposal_payload(data.get("proposal"), offered)
     if proposal is None:
         db.execute(
@@ -371,8 +446,6 @@ def claim_proposal(db, row, run: str, data: dict) -> ProposalClaim | dict:
            WHERE turn=?""",
         (row["id"],),
     )
-    choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
-    frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
     context = {
         "seen": dict(json.loads(ctx_row["sources"] or "[]")),
         "selected": ctx_row["selected"],
@@ -392,8 +465,8 @@ def claim_proposal(db, row, run: str, data: dict) -> ProposalClaim | dict:
         message=row["prompt"] or "",
         proposal=proposal,
         offered=offered,
-        choice=json.loads(choice[0]) if choice else None,
-        preference=json.loads(frozen[0]) if frozen else decisions.preference(db, row["conversation"]),
+        choice=chosen,
+        preference=preference,
     )
 
 
@@ -428,11 +501,9 @@ def _normalize_workflow_type(value) -> str | None:
 def _execute_oa_pending_lookup(
     service, subject, token, host, claim, args, still_active, *, notice_kind: str | None = None
 ):
-    keyword = _keyword_arg(args)
-    workflow = _normalize_workflow_type(args.get("workflow_type"))
-    if args.get("workflow_type") and workflow is None and not keyword:
-        # Preserve an unrecognized workflow label as a safe title keyword fallback.
-        keyword = _clean_text(args.get("workflow_type"), max_len=_MAX_KEYWORD_LEN)
+    keyword, workflow = _filters(claim.message, args, lookup=True)
+    if ("item_number" in args or "item_numbers" in args) and not (notice_kind and (keyword or workflow)):
+        raise pending.PendingError(_SELECTION_CONFLICT)
     query_filter = dict(keyword=keyword, workflow=workflow, notice=notice_kind) if keyword or workflow else None
     if query_filter:
         pending.check_filter(query_filter)
@@ -499,36 +570,7 @@ def _execute_oa_pending_detail(service, subject, host, claim, args, still_active
             "proposal_no_list",
             purpose="task",
         )
-    num = args.get("item_number")
-    keyword = _keyword_arg(args)
-    target_num = None
-    if isinstance(num, int) and not isinstance(num, bool) and 1 <= num <= len(items):
-        target_num = num
-    elif keyword:
-        matched = [(n, item) for n, item in _match_oa_items(items, keyword=keyword, workflow=None) if n in visible]
-        if not matched:
-            return quality.direct(
-                f"当前会话的 OA 待办清单中未找到包含「{keyword}」的事项；如需更新列表，请发送「查询我的 OA 待办」。本次未操作。",
-                "clarify",
-                "proposal_no_match",
-                purpose="task",
-            )
-        if len(matched) > 1:
-            nums = "、".join(f"第 {n} 项" for n, _ in matched[:6])
-            return quality.direct(
-                f"当前待办清单中有 {len(matched)} 项包含「{keyword}」（{nums}），请明确发送「查看最近清单第 X 项详情」。本次未操作。",
-                "clarify",
-                "proposal_ambiguous",
-                purpose="task",
-            )
-        target_num = matched[0][0]
-    else:
-        return quality.direct(
-            "请明确要查看当前清单的哪一项，例如「查看最近清单第 1 项详情」。本次未操作。",
-            "clarify",
-            "proposal_scope",
-            purpose="task",
-        )
+    target_num, = _targets(claim.message, args, items, visible, prepare=False)
     detail_claim = replace(claim, message=f"查看清单 {src['code']} 第 {target_num} 项详情")
     result = pending.start(
         service,
@@ -557,54 +599,7 @@ def _execute_oa_pending_prepare(service, subject, token, host, claim, args, stil
             service, subject, token, host, claim, args, still_active, notice_kind="no_list"
         )
 
-    raw_nums = args.get("item_numbers")
-    keyword = _keyword_arg(args)
-    selected_nums: list[int] = []
-    if isinstance(raw_nums, list) and raw_nums:
-        if (
-            len(raw_nums) > _MAX_PREPARE_ITEMS
-            or any(not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= len(items) for n in raw_nums)
-        ):
-            return quality.direct(
-                f"当前待办清单共有 {len(items)} 项，请提供有效的序号（1 至 {len(items)}），本次未发起办理。",
-                "clarify",
-                "proposal_invalid_number",
-                purpose="task",
-            )
-        seen: set[int] = set()
-        for n in raw_nums:
-            if n not in seen:
-                seen.add(n)
-                selected_nums.append(n)
-    elif keyword:
-        matched = [(n, item) for n, item in _match_oa_items(items, keyword=keyword, workflow=None) if n in visible]
-        if not matched:
-            return quality.direct(
-                f"当前待办清单中未找到标题包含「{keyword}」的事项。如需更新列表，请发送「查询我的 OA 待办」；本次未发起办理。",
-                "clarify",
-                "proposal_no_match",
-                purpose="task",
-            )
-        if len(matched) > 1:
-            preview = "\n".join(
-                f"第 {n} 项　{(pending._public_label(it.get('title')) or '待办')[:50]}"
-                for n, it in matched[:8]
-            )
-            return quality.direct(
-                f"当前待办清单中有 {len(matched)} 项匹配「{keyword}」，请明确发送「办理第 X 项」确认目标（本次未建卡）：\n{preview}",
-                "clarify",
-                "proposal_ambiguous",
-                purpose="task",
-            )
-        selected_nums = [matched[0][0]]
-    else:
-        return quality.direct(
-            "请明确要核对办理的待办序号（例如「办理第 1 项」），本次未发起办理。",
-            "clarify",
-            "proposal_scope",
-            purpose="task",
-        )
-
+    selected_nums = _targets(claim.message, args, items, visible, prepare=True)
     ordinal_text = "、".join(str(n) for n in selected_nums)
     prep_claim = replace(claim, message=f"办理清单 {src['code']} 第 {ordinal_text} 项待办")
     result = pending.start(
@@ -636,51 +631,31 @@ def _execute_work_log(service, subject, token, host, claim, args, *, profile: st
             purpose="task",
         )
     raw_cols = args.get("collections")
-    col_map = {"done": "已办", "sent": "已发", "已办": "已办", "已发": "已发"}
-    cols: list[str] = []
-    if isinstance(raw_cols, list):
-        for c in raw_cols:
-            mapped = col_map.get(str(c).strip().lower())
-            if mapped and mapped not in cols:
-                cols.append(mapped)
-    if not cols:
-        return quality.direct(
-            "请明确使用 OA 已办、已发或两者生成工作日志，本次未操作。",
-            "clarify",
-            "proposal_worklog_source",
-            purpose="task",
-        )
-    parts = [f"把我在 {day} 的 OA {'和'.join(cols)}"]
+    col_map = {"done": "done", "sent": "sent", "已办": "done", "已发": "sent"}
+    if not isinstance(raw_cols, list) or not raw_cols or any(
+        not isinstance(c, str) or c.strip().lower() not in col_map for c in raw_cols
+    ):
+        raise worklog.WorkLogRequestError("请明确使用 OA 已办、已发或两者生成工作日志，本次未操作。")
+    parsed = worklog.proposal_request(claim.message, today=today)
+    if (
+        set(args) - {"date", "collections", "hours", "project"}
+        or day != parsed["log_date"]
+        or {col_map[c.strip().lower()] for c in raw_cols} != set(parsed["collections"])
+        or (profile == "fill" and parsed["profile"] != "fill")
+    ):
+        raise worklog.WorkLogRequestError("日期、来源或操作与原话不一致，请确认后重试。本次未查询、未建卡。")
     if profile == "fill":
         hours = args.get("hours")
-        if hours is not None:
-            try:
-                h = float(hours)
-            except (TypeError, ValueError):
-                return quality.direct(
-                    "工时须为 0.5 至 16 小时（按半小时递增），本次未操作。",
-                    "clarify",
-                    "proposal_worklog_hours",
-                    purpose="task",
-                )
-            if not (0.5 <= h <= 16.0 and abs(h * 2 - round(h * 2)) < 1e-6):
-                return quality.direct(
-                    "工时须为 0.5 至 16 小时（按半小时递增），本次未操作。",
-                    "clarify",
-                    "proposal_worklog_hours",
-                    purpose="task",
-                )
-            h_str = str(int(h)) if h.is_integer() else f"{h:.1f}"
-            parts.append(f"填成 {h_str} 小时工作日志")
-        else:
-            parts.append("填成工作日志")
-        project = _clean_text(args.get("project"), max_len=255)
-        if project:
-            parts.append(f"，项目：{project}")
+        if (
+            (hours is not None and type(hours) not in (int, float))
+            or hours != parsed.get("hours")
+            or args.get("project") != parsed.get("project")
+        ):
+            raise worklog.WorkLogRequestError("工时或项目与原话不一致。请明确工时和项目，或留到填写卡中补充。")
     else:
-        parts.append("整理成工作日志，只看草稿")
-    canonical_msg = "".join(parts)
-    parsed = worklog.parse(canonical_msg, profile, today=today)
+        # Read-only downgrade must discard all proposed write fields.
+        parsed = {k: parsed[k] for k in ("log_date", "collections")}
+        parsed["profile"] = "preview"
     catalog, _ = skills._catalog(service, subject)
     item = next((i for i in catalog["items"] if i["id"] == "oa-work-log"), None)
     if not item or profile not in item.get("profiles", {}):
@@ -690,8 +665,8 @@ def _execute_work_log(service, subject, token, host, claim, args, *, profile: st
             "skill_unavailable",
             purpose="task",
         )
-    wl_claim = replace(claim, message=canonical_msg)
-    return tasks._new_log(service, subject, host, token, wl_claim, parsed, item, today, still_active)
+    verified = replace(claim, message=worklog.proposal_message(parsed, today=today))
+    return tasks._new_log(service, subject, host, token, verified, parsed, item, today, still_active)
 
 
 def _execute_taihua_log_query(service, subject, token, host, claim, args, *, today: date, still_active):
@@ -706,7 +681,7 @@ def _execute_taihua_log_query(service, subject, token, host, claim, args, *, tod
         "comments": ("log-review", "review"),
     }
     if purpose not in skill_map:
-        purpose = "review"
+        return quality.direct("请明确查询用途，未读取日志。", "clarify", "SKILL_LOG_SCOPE", purpose="logs")
     sid, profile = skill_map[purpose]
     catalog, _ = skills._catalog(service, subject)
     item = next((i for i in catalog["items"] if i["id"] == sid), None)
@@ -719,88 +694,37 @@ def _execute_taihua_log_query(service, subject, token, host, claim, args, *, tod
         )
     allowed_sources = item["profiles"][profile].get("sources") or []
     raw_norm = skill_turn._normalize(claim.message)
-    if skill_turn._NO_FETCH.search(raw_norm):
-        return quality.direct(
-            "本轮要求不查询日志库，未执行查询。",
-            "decline",
-            "SKILL_LOG_SCOPE",
-            purpose="logs",
-        )
-    skill_logs.require_readable(raw_norm)
-
-    # Source selection: strictly bound to user's authorized sources and any
-    # source explicitly named in the user's own message.
-    named_source = skill_turn._source(catalog, raw_norm)
     requested_source = _clean_text(args.get("source_id"), max_len=64)
-    if requested_source and requested_source not in allowed_sources:
+    if args.get("source_id") is not None and requested_source not in allowed_sources:
         return quality.direct(
             "指定的数据源当前不可用或未获授权，已停止查询。",
-            "reselect",
-            "SKILL_LOG_SOURCE",
-            purpose="logs",
+            "reselect", "SKILL_LOG_SOURCE", purpose="logs",
         )
-    if named_source:
-        if named_source not in allowed_sources or (requested_source and requested_source != named_source):
-            return quality.direct(
-                "指定的数据源当前不可用或与本轮消息不一致，已停止查询。",
-                "reselect",
-                "SKILL_LOG_SOURCE",
-                purpose="logs",
-            )
-        source_id = named_source
-    elif requested_source:
-        source_id = requested_source
-    elif len(allowed_sources) == 1:
-        source_id = allowed_sources[0]
-    else:
-        return quality.direct(
-            "请明确要查询的已获准日志数据源名称，本次未查询。",
-            "clarify",
-            "SKILL_LOG_SCOPE",
-            purpose="logs",
-        )
-
-    # Zero-trust owner anchor: extract ONLY from the user's raw message, never
-    # fabricated by the model or inferred from chat history.
-    owners = skill_turn._OWNER.findall(raw_norm)
+    # Validate the ENTIRE original scope first. A proposal cannot choose among
+    # several sources, discard a filter, add comments, or narrow a week to a day.
+    query_msg = re.sub(r"(?:具体)?工作进展", "工作日志", raw_norm).replace("复盘", "总结")
+    try:
+        scope = skill_logs.scope_for(catalog, query_msg, allowed_sources, None, today)
+    except SkillRejected as exc:
+        return quality.direct(str(exc), "clarify", exc.code, purpose="logs")
+    source_id = scope["source_id"]
+    expected = skill_turn._purpose(query_msg) or "log-review"
     if (
-        len(owners) != 1
-        or owners[0].startswith("0")
-        or int(owners[0]) >= 2**63
-        or skill_logs._ADDITIONAL_ID.search(skill_turn._DAY.sub(" ", raw_norm))
+        set(args) - {"date", "purpose", "source_id", "owner_id", "project_hint", "project_id"}
+        or (requested_source and requested_source != source_id)
+        or ("owner_id" in args and str(args["owner_id"]) != scope["owner_id"])
+        or any(k in args and str(args[k]) != scope.get("project_id") for k in ("project_id", "project_hint"))
+        or expected != sid
+        or (purpose == "comments" and "date_basis" not in scope)
+        or ("date" in args and (
+            _resolve_date(args["date"], today) != scope["start_date"]
+            or date.fromisoformat(scope["end_date_exclusive"]) - date.fromisoformat(scope["start_date"]) != timedelta(days=1)
+        ))
     ):
         return quality.direct(
-            "请明确已获准的日志来源、唯一人员编号（如「人员编号 17」）和日期。共享会话不会从历史推断人员。",
-            "clarify",
-            "SKILL_LOG_SCOPE",
-            purpose="logs",
+            "日志提案与本轮指定的人员编号、来源、日期、项目或用途不一致。请确认查询范围，本次未读取。",
+            "clarify", "SKILL_LOG_SCOPE", purpose="logs",
         )
-    owner_id = owners[0]
-
-    # Single valid date / calendar week resolution.
-    raw_date = args.get("date")
-    resolved_day = _resolve_date(raw_date, today)
-    if not resolved_day:
-        raw_dates = skill_turn._DAY.findall(raw_norm) + skill_logs._RELATIVE.findall(raw_norm)
-        if len(raw_dates) == 1:
-            resolved_day = raw_dates[0]
-    if not resolved_day:
-        return quality.direct(
-            "请明确一个要查询日志的日期（如今天、昨天或 YYYY-MM-DD），本次未查询。",
-            "clarify",
-            "SKILL_LOG_SCOPE",
-            purpose="logs",
-        )
-
-    source_name = (catalog.get("source_names") or {}).get(source_id) or source_id
-    pid = skill_logs.project(raw_norm)
-    project_clause = f" 项目编号 {pid}" if pid else ""
-    if purpose == "comments" or skill_logs.comments(raw_norm):
-        date_basis = "按评论发表日期" if skill_logs._COMMENT_DATE.search(raw_norm) else ""
-        query_msg = f"请查看{source_name}中人员编号 {owner_id} 在 {resolved_day} 的工作日志评论{project_clause}{date_basis}"
-    else:
-        verb = {"review": "总结", "track": "分析", "search": "分析"}.get(purpose, "总结")
-        query_msg = f"请{verb}{source_name}中人员编号 {owner_id} 在 {resolved_day} 的工作日志{project_clause}"
 
     choice = {
         "skill_id": sid,
