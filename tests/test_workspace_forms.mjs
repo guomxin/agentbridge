@@ -2533,3 +2533,29 @@ test("personal runner pins a tool-free receipt, rejects host drift, and clears m
   assert.equal(output.textContent, "");
   assert.equal(input.value, "");
 });
+
+test("selective adoption only appends checked content to the reviewed revision", async () => {
+  const job = replacementJob();
+  job.result.candidate.method = {exceptions:["无证据时先核实"], acceptance:["核对来源"]};
+  const f = skillFixture({jobs:[job]});
+  const jobs = mountCandidateJobs(f.$("#skill-jobs"));
+  await f.forms.refreshSkillJobs();
+  await jobs()[0].previewButton.onclick();
+  const root = f.$("#skill-candidate-preview");
+  assert.match(root.innerHTML,/只追加勾选内容/);
+  assert.doesNotMatch(root.innerHTML,/<img onerror/);
+  await f.$("#candidate-append").onclick();
+  assert.equal(f.calls.some(c => c.action === "save"), false);
+  root.queries.set("[data-candidate-part]", [0,1,2].map(i => ({checked:i===1,dataset:{candidatePart:String(i)}})));
+  await f.$("#candidate-append").onclick();
+  const {data} = f.calls.find(c => c.action === "save");
+  assert.equal(data.expected_revision,3);
+  const {manifest,resources} = editableDraft().bundle;
+  const saved = data.proposal;
+  assert.equal(saved.instructions, resources["SKILL.md"] + "\n\n## 补充例外\n无证据时先核实");
+  for (const key of ["name","description","profiles","executionMode","required_resources","selection"])
+    assert.deepEqual(saved[key],manifest[key]);
+  assert.equal(saved.references["references/evidence.md"],resources["references/evidence.md"]);
+  assert.equal(f.calls.some(c => ["adopt","submit"].includes(c.action)),false);
+  f.view.dispose();
+});

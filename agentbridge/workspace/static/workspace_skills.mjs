@@ -66,6 +66,33 @@ function proposalFromBundle(bundle) {
     instructions: bundle.resources["SKILL.md"], references: Object.fromEntries(Object.entries(bundle.resources).filter(([k]) => k !== "SKILL.md"))};
 }
 
+// Offer the exact displayed text. A selected line never replaces metadata or a dependency.
+function candidateAdditions(bundle, candidate) {
+  const seen = new Set(bundle.resources["SKILL.md"].split(/\r?\n/).map(s => s.trim()));
+  const rows = [];
+  function add(label, text) {
+    const value = text.trim();
+    if (!value || seen.has(value) || seen.has("- " + value)) return;
+    seen.add(value);
+    rows.push({label, value});
+  }
+  for (const paragraph of candidate.instructions.split(/\n\s*\n/)) {
+    // Keep indented blocks and Markdown lists intact when a paragraph is structured.
+    if (paragraph.trim() && !bundle.resources["SKILL.md"].includes(paragraph.trim())) add("规则", paragraph);
+  }
+  for (const [key, label] of [["inputs","输入"], ["steps","步骤"], ["exceptions","例外"], ["acceptance","验收条件"]]) {
+    for (const value of candidate.method?.[key] || []) add(label, value);
+  }
+  return rows;
+}
+
+function appendToProposal(bundle, selected) {
+  const proposal = proposalFromBundle(bundle);
+  const additions = selected.map(({label,value}) => "## 补充" + label + "\n" + value).join("\n\n");
+  proposal.instructions += "\n\n" + additions;
+  return proposal;
+}
+
 function ordered(value) {
   if (Array.isArray(value)) return value.map(ordered);
   if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(k => [k, ordered(value[k])]));
@@ -142,7 +169,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const pending = pendingAdoptions(view);
     $('#skill-jobs')?.querySelectorAll('[data-adopt-job]').forEach(b => { b.disabled = pending.has(b.dataset.adoptJob); });
     const jobId = $('#skill-candidate-preview')?.dataset.adoptJob;
-    for (const id of ['candidate-save-new', 'candidate-replace', 'candidate-refresh']) {
+    for (const id of ['candidate-save-new', 'candidate-replace', 'candidate-refresh', 'candidate-append']) {
       const button = $('#' + id);
       if (button) button.disabled = pending.has(jobId);
     }
@@ -769,22 +796,32 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const expectedRevision = target.revision;
       const changes = skillCandidateDiff(target.bundle, candidate);
       const removals = skillCandidateRemovals(changes);
+      const options = candidateAdditions(target.bundle, candidate);
+      const partial = options.length ? `<fieldset><legend>按条补充到原草稿</legend>
+        <p>只追加勾选的内容。原有模式、依赖和资料全部保留。补充验收条件后仍需实际测试。</p>
+        ${options.map(({label,value},i) => `<label class="check"><input type="checkbox" data-candidate-part="${i}"><span>${label}<pre>${escapeHtml(value)}</pre></span></label>`).join("")}
+        <button id="candidate-append" type="button">只追加勾选内容</button></fieldset>` : "";
       const display = value => value === undefined ? '（无）' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-      root.innerHTML = `<h3>替换“${escapeHtml(target.bundle.manifest.name)}”前核对</h3>
+      root.innerHTML = `<h3>核对“${escapeHtml(target.bundle.manifest.name)}”的更新</h3>
+        ${partial}<h4>整份替换前核对</h4>
         <p>目标：修订 ${expectedRevision}。候选会完整替换本草稿的方法、适用范围、模式与依赖、参考资料及必读清单；不会自动合并。旧修订保留，已发布版本不变。</p>
         <p>${changes.length ? `发现 ${changes.length} 项变化，请核对新增、修改和移除项。` : '候选与目标方法内容一致。'}</p>
         ${removals.length ? `<div role="note"><strong>替换将移除以下内容</strong><ul>${removals.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul><p>下方可展开查看完整前后内容。</p></div>` : ''}
         ${changes.map(c => `<details><summary>${escapeHtml(c.kind)} · ${escapeHtml(c.label)}</summary><p>当前修订 ${expectedRevision}</p><pre>${escapeHtml(display(c.before))}</pre><p>替换后</p><pre>${escapeHtml(display(c.after))}</pre></details>`).join('')}
         <div class="draft-actions"><button id="candidate-save-new" type="button" class="secondary">另存为新草稿</button><button id="candidate-replace" type="button">确认替换为新修订</button><button id="candidate-refresh" type="button" class="secondary">重新查看差异</button></div><p id="candidate-replace-status" role="status"></p>`;
       const pending = pendingAdoptions(view);
-      const adopt = async replace => {
+      const adopt = async (replace, selected = null) => {
         if (pending.has(job.job_id) || !scope.current()) return;
         pending.add(job.job_id); refreshAdoptionButtons(view);
         try {
           await navigateAfterAction(scope, async permit => {
             // The revision belongs to the displayed comparison. Never re-read it
             // at confirmation: a newer draft must conflict, not be overwritten.
-            const saved = await draftAction('adopt', {job_id:job.job_id, request_key:crypto.randomUUID(),
+            const saved = selected ? await draftAction('save', {
+              draft_id:targetId, expected_revision:expectedRevision, request_key:crypto.randomUUID(),
+              proposal:appendToProposal(target.bundle, selected),
+              provenance:{kind:"revision", summary:"从方法候选逐条追加", complete:false}
+            }) : await draftAction('adopt', {job_id:job.job_id, request_key:crypto.randomUUID(),
               ...(replace ? {draft_id:targetId, expected_revision:expectedRevision} : {})});
             scope.assertCurrent();
             await reloadDraft(saved.draft_id, permit);
@@ -794,6 +831,15 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         } finally {
           pending.delete(job.job_id); refreshAdoptionButtons(view);
         }
+      };
+      if (options.length) $('#candidate-append').onclick = () => {
+        const selected = [...root.querySelectorAll('[data-candidate-part]')].filter(el => el.checked)
+          .map(el => options[Number(el.dataset.candidatePart)]);
+        if (!selected.length) {
+          $('#candidate-replace-status').textContent = "请先勾选要补充的内容。";
+          return;
+        }
+        return adopt(false, selected);
       };
       $('#candidate-save-new').onclick = () => adopt(false);
       $('#candidate-replace').onclick = () => adopt(true);
