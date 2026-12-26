@@ -683,6 +683,13 @@ class SkillWorkbench:
             jobs = [dict(r) for r in db.execute('SELECT kind,state,count(*) AS count FROM skill_jobs' + where + ' GROUP BY kind,state', args)]
             from .skill_observations import observed_usage
             usage = observed_usage(db, owner)
+            categories = [] if owner is not None else [dict(r) for r in db.execute("""
+                SELECT f.skill_id, f.version, c.profile, json_extract(e.payload_json,'$.summary') AS category,
+                       count(DISTINCT f.feedback_id) AS count
+                FROM skill_authoring_events e JOIN skill_feedback f
+                  ON f.owner_subject=e.owner_subject AND f.feedback_id=e.object_id
+                JOIN skill_feedback_context c USING(feedback_id)
+                WHERE e.kind='issue.builtin' GROUP BY f.skill_id, f.version, c.profile, category""")]
             captures = []
             if not owner and db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_host_dispatches'").fetchone():
                 # Aggregate only. Never copy out old answers or purge historical data on startup.
@@ -692,7 +699,7 @@ class SkillWorkbench:
                     FROM skill_auto_capture c JOIN agent_host_dispatches d
                       ON c.dispatch_id=d.dispatch_id AND c.owner_subject=d.user_subject
                     GROUP BY source,c.state ORDER BY source,c.state""")]
-        return {'feedback': feedback, 'jobs': jobs, 'usage': usage, 'captures': captures,
+        return {'feedback': feedback, 'jobs': jobs, 'usage': usage, 'captures': captures, 'shared_categories': categories,
                 'verification': 'user_feedback_not_independent_success_rate'}
 
     def recipients(self, owner):

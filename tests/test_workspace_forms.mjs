@@ -2668,3 +2668,21 @@ test("candidate display compares complete lines, never a fragment that reverses 
   assert.equal(f.calls.some(c => c.action === "save"), false);
   f.view.dispose();
 });
+
+test('reporter can reopen a retested issue without revealing its private report', async () => {
+  const summary = {version:'1.0.0',profile:'use',summary:'事实或结论有误'};
+  const f = skillFixture({onRequest:(path,{body})=>{
+    if(path !== '/api/skill-issues') return;
+    if(body.action === 'mine') return {items:[{name:'共享周报',feedback_id:'mine',created_at:'2026-10-01T00:00:00Z',
+      shared:{...summary, state:'fixed',fixed_version:'1.0.1',revision:3,retest:'passed'}}]};
+    assert.deepEqual(body,{action:'reopen', feedback_id:'mine', expected_issue_revision:3});
+    return {...summary,state:'reopened'};
+  }});
+  await f.forms.loadSkillDrafts();
+  const panel = f.$('#skill-member-issues').children[0];
+  panel.open = true; await panel.ontoggle();
+  assert.ok(issueChild(panel,'作者已标记修复 · 版本 1.0.1，该版本的分类用例复测通过'));
+  await issueChild(panel,'重新打开反馈').onclick();
+  assert.ok(issueChild(panel,'反馈者已重新打开'));
+  assert.equal(issueChild(panel,'重新打开反馈'), undefined);
+});

@@ -98,7 +98,7 @@ def test_opt_in_redaction_concurrency_and_real_regression_editor(published):
         handle(a, updated, working, 'fixed', fixed_version='1.0.2')
     assert handle(a, updated, working, 'fixed', fixed_version='1.0.1')['state'] == 'fixed'
     mine = action(a, 'bob', {'action':'mine', 'offset':0, 'skill_id':sid})
-    assert mine['items'][0]['shared'] == {**second['summary'], 'state':'fixed', 'fixed_version':'1.0.1'}
+    assert mine['items'][0]['shared'] == {**second['summary'], 'state':'fixed', 'fixed_version':'1.0.1', 'revision':3, 'retest':'unverified'}
     assert 'alice' not in json.dumps(mine) and '私密原文' not in json.dumps(mine, ensure_ascii=False)
 
 
@@ -203,3 +203,73 @@ def test_workspace_http_requires_session_and_csrf_and_preserves_owner(published)
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def test_retest_must_grade_published_version_after_fix_and_reopen_is_scoped(published):
+    a, sid, draft = published
+    fid, _ = feedback(a, sid)
+    confirm(a, preview(a, fid))
+    row = handle(a, draft, inbox(a, draft)['items'][0], 'working')
+    _, updated = publish(a, draft)
+    marked = handle(a, updated, row, 'fixed', fixed_version='1.0.1')
+    assert marked['retest'] == 'unverified'
+
+    def read():
+        return action(a, 'bob', {'action':'mine', 'offset':0})['items'][0]['shared']
+
+    def evaluate(case, outputs):
+        job = a.workbench.evaluate('alice', **updated, cases=[case], repeats=2, request_key=str(uuid4()))
+        answers = iter(outputs)
+        for _ in range(20):
+            if not a.workbench.run_once(lambda *_: {'text': next(answers)}):
+                break
+        assert a.workbench.jobs('alice',job['job_id'])['state'] == 'succeeded'
+        return job['job_id']
+
+    evaluate({**row['example'], 'excludes': []}, ['计划'] * 6)
+    assert read()['retest'] == 'unverified'
+    evaluate(row['example'], ['计划'] * 5 + ['已完成'])
+    assert read()['retest'] == 'failed'
+    job = evaluate(row['example'], ['计划'] * 6)
+    assert read()['retest'] == 'passed'
+    assert inbox(a, updated)['items'][0]['retest'] == 'passed'
+    assert job not in str(read()) and 'prompt' not in str(read())
+    with closing(a.store.connect()) as db, db:
+        db.execute("UPDATE skill_jobs SET result_json=json_remove(result_json,'$.rows[5]') WHERE job_id=?", (job,))
+    assert read()['retest'] == 'unverified'
+    reopen = {'action':'reopen', 'feedback_id':fid, 'expected_issue_revision':3}
+    with pytest.raises(KeyError):
+        action(a, 'alice', reopen)
+    assert action(a, 'bob', reopen)['state'] == 'reopened'
+    with pytest.raises(UserGrantConflict):
+        action(a, 'bob', reopen)
+    reopened = inbox(a, updated)['items'][0]
+    assert reopened['revision'] == 4 and 'retest' not in reopened
+    assert handle(a, updated, reopened, 'working')['revision'] == 5
+
+
+def test_builtin_category_is_confirmed_aggregated_and_revocable_before_share(published):
+    a, _, _ = published
+    member = 'bob'
+    sid = 'oa-work-log'
+    a.service.user_grants.save(member, ['oa.workflow.read'], expected_revision=0, actor='admin', reason='fixture')
+    old = a.store.config('user:bob')
+    a.store.save('user:bob',{**old['value'],sid:{'profiles':['preview']}},
+                 expected_revision=old['revision'],actor='admin',reason='fixture')
+    binding = a.store.bind(member, sid, 'preview')
+    source = a.workbench.feedback(member, skill_id=sid, profile='preview', rating='incorrect',
+                                  binding_id=binding, comment='私人说明')
+    fid = source['feedback_id']
+    mine = action(a, member, {'action':'mine', 'offset':0, 'skill_id':sid})
+    assert mine['items'][0]['builtin'] and mine['items'][0]['shared'] is None
+    pending = preview(a, fid)
+    assert not a.workbench.metrics()['shared_categories']
+    assert confirm(a, pending)['state'] == 'counted'
+    assert confirm(a, pending)['state'] == 'counted'
+    assert a.workbench.metrics()['shared_categories'] == [
+        dict(skill_id=sid, profile='preview', version=source['version'], category='事实或结论有误', count=1)]
+    assert not a.workbench.metrics('bob')['shared_categories']
+    assert '私人说明' not in str(a.workbench.metrics())
+    a.store.save('global', {sid:'disabled'},expected_revision=0,actor='admin',reason='fixture')
+    with pytest.raises(KeyError):
+        confirm(a, pending)

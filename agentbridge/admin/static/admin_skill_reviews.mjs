@@ -128,7 +128,7 @@ export async function renderSkillReviewList({content, api, openReview, onError, 
         const captures = (result.metrics.captures || []).map(row =>
           `<p>自动提炼 · ${row.source === "shared" ? "统一会话" : "原时间线"} · ${states[row.state] || "其他"}
             ${Number(row.count)} 条，其中保留回答正文 ${Number(row.with_text)} 条</p>`).join("");
-        $('#review-metrics').innerHTML=`<details><summary>版本反馈与后台任务</summary><p>用户反馈不等于独立成功率，加载数量不作为质量证明。</p>${captures}${renderSkillUsage(result.metrics.usage)}${result.metrics.feedback.map(r=>`<p>${escapeHtml(r.skill_id)} · ${escapeHtml(r.version)} · ${escapeHtml(r.profile||'模式未记录')} · ${ratings[r.rating]} ${r.count} 次</p>`).join('')||'<p>暂无版本反馈。</p>'}${result.metrics.jobs.map(r=>`<p>${r.kind==='evaluation'?'评测':'生成'} · ${escapeHtml(r.state)} ${r.count} 项</p>`).join('')}</details>`;
+        $('#review-metrics').innerHTML=`<details><summary>版本反馈与后台任务</summary><p>用户反馈不等于独立成功率，加载数量不作为质量证明。</p>${captures}${renderSkillUsage(result.metrics.usage)}${result.metrics.feedback.map(r=>`<p>${escapeHtml(r.skill_id)} · ${escapeHtml(r.version)} · ${escapeHtml(r.profile||'模式未记录')} · ${ratings[r.rating]} ${r.count} 次</p>`).join('')||'<p>暂无版本反馈。</p>'}${(result.metrics.shared_categories || []).map(r=>`<p>内置助手主动共享 · ${escapeHtml(r.skill_id)} · ${escapeHtml(r.version)} · ${escapeHtml(r.profile)} · ${escapeHtml(r.category)} ${r.count} 次</p>`).join('')}${result.metrics.jobs.map(r=>`<p>${r.kind==='evaluation'?'评测':'生成'} · ${escapeHtml(r.state)} ${r.count} 项</p>`).join('')}</details>`;
       }
     } catch(e) {
       if(e.name!=='AbortError')$('#review-list-status').textContent=e.message;

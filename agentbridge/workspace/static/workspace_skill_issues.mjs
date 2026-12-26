@@ -1,6 +1,7 @@
 import {isCancellation} from './workspace_lifecycle.mjs';
 
-const progress = {new:"待作者查看", working:"作者处理中", dismissed:"作者暂不处理", fixed:"作者已标记修复"};
+const progress = {new:"待作者查看", working:"作者处理中", dismissed:"作者暂不处理", fixed:"作者已标记修复",
+  reopened:"反馈者已重新打开", counted:"已计入内置助手分类汇总"};
 
 // The member controls consent. The author receives a separate projection;
 // neither the original comment nor a pointer to it becomes an evaluation case.
@@ -40,12 +41,23 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
     }
   }
   const label = row => `版本 ${row.version} · 模式 ${row.profile} · ${row.summary}`;
-  const outcome = row => progress[row.state] + (row.fixed_version ? ` · 版本 ${row.fixed_version}，效果待验证` : "");
+  const outcome = row => progress[row.state] + (row.fixed_version ? ` · 版本 ${row.fixed_version}，` +
+    ({passed:"该版本的分类用例复测通过", failed:"该版本的分类用例复测未通过"}[row.retest] || "效果待验证") : "");
 
   function member(node, row) {
     node.append(element("strong", row.name), element("p", new Date(row.created_at).toLocaleString()));
     if (row.shared) {
       node.append(element("p", label(row.shared)), element("p", outcome(row.shared)));
+      if (row.shared.retest === "passed") node.append(element("p", "仅验证固定合成用例，实际效果请自行核对。"));
+      if (["fixed", "dismissed"].includes(row.shared.state) && row.shared.revision) {
+        node.append(button("重新打开反馈", () => run(async () => {
+          const shared = await send({action:"reopen", feedback_id:row.feedback_id, expected_issue_revision:row.shared.revision});
+          if (!current()) return;
+          node.replaceChildren();
+          member(node, {...row, shared});
+          status.textContent = "已重新打开，仍只共享原分类摘要。";
+        })));
+      }
       return;
     }
     node.append(element("p", `版本 ${row.version} · 模式 ${row.profile} · 私密，未共享`));
@@ -72,10 +84,10 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
         if (!current()) return;
         node.replaceChildren();
         member(node, {...row, shared});
-        status.textContent = "已共享分类摘要。可在这里刷新查看处理进度。";
+        status.textContent = row.builtin ? "已计入分类汇总。" : "已共享分类摘要。可在这里刷新查看处理进度。";
       }));
-      review.replaceChildren(element("p", "作者将看到下列内容"), element("strong", label(result.summary)),
-        element("p", "不发送姓名、说明原文、对话或任务信息。成员较少时，作者可能根据版本和模式推测来源。"),
+      review.replaceChildren(element("p", row.builtin ? "管理台将按以下分类汇总次数" : "作者将看到下列内容"), element("strong", label(result.summary)),
+        element("p", "不发送姓名、说明原文、对话或任务信息。成员较少时，接收人可能根据版本和模式推测来源。"),
         share, button("取消，保持私密", () => {if (!busy) {cancel();status.textContent = "未共享。";}}));
       status.textContent = "预览尚未共享。";
     }));
@@ -92,7 +104,7 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
       author(node, saved);
       status.textContent = "处理进度已更新，反馈者可查看。";
     }));
-    if (row.state === "new") node.append(change("开始处理", "working"));
+    if (["new", "reopened"].includes(row.state)) node.append(change("开始处理", "working"));
     if (row.state === "dismissed") node.append(change("继续处理", "working"));
     if (row.state === "working") {
       node.append(button("转为回归用例", () => {
@@ -101,7 +113,14 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
       if (row.fix_candidate) node.append(change(`标记在 ${row.fix_candidate} 修复`, "fixed"));
       else node.append(element("p", "发布内容有变化的后续版本后，可刷新并关联修复版本。"));
     }
-    if (["new","working"].includes(row.state)) node.append(change("暂不处理", "dismissed"));
+    if (row.state === "fixed") {
+      node.append(element("p", "只核对标记后使用该线上版本的固定分类用例。请保留原题、模式和断言，运行评测后刷新进度。"));
+      if (row.fixed_version === row.fix_candidate) node.append(button("载入复测用例", () => {
+        if (!busy && current()) reuse([row.example], "请核对合成用例并运行评测。复测只统计线上版本的实际输出。");
+      }));
+      else node.append(element("p", "该修复版本已被替换，只显示已有复测记录。"));
+    }
+    if (["new","working","reopened"].includes(row.state)) node.append(change("暂不处理", "dismissed"));
   }
 
   const load = next => run(async () => {
@@ -119,11 +138,11 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
     if (offset) page.append(button("上一页", () => load(offset - 20)));
     if (result.has_more) page.append(button("下一页", () => load(offset + 20)));
     status.textContent = result.items.length ? `第 ${offset + 1} 至 ${offset + result.items.length} 条` :
-      draft ? "暂未收到共享反馈。" : "暂无可共享反馈。仅限仍分配给你的其他作者已发布助手。";
+      draft ? "暂未收到共享反馈。" : "暂无可共享反馈。仅限仍分配给你的内置助手和其他作者已发布助手。";
   });
   panel.append(element("summary", draft ? "成员主动共享的反馈" : "向作者共享反馈与查看进度"),
     element("p", draft ? "只显示成员确认的分类摘要。处理进度和修复版本将向反馈者显示。" :
-      "反馈默认私密。可单独预览并确认把固定分类摘要共享给作者。"),
+      "反馈默认私密。可逐条预览并确认将分类摘要共享给作者。内置助手仅向管理台汇总分类次数。"),
     button("刷新进度", () => load(0)), status, items, page);
   panel.ontoggle = () => { if (panel.open) return load(0); };
   root.append(panel);
