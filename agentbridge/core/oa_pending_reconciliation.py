@@ -3,6 +3,7 @@
 Intent keys deliberately remain independent. This is post-success housekeeping,
 never authorization, cancellation of an execution, or a reason to replay a write.
 """
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -10,6 +11,7 @@ import json
 
 from agentbridge.adapters.seeyon_pending_verification import VERIFICATION_METHOD
 from agentbridge.adapters.seeyon_meeting_reply import VERSION as MEETING_VERSION
+from agentbridge.core.business_content_identity import identity_from_target
 from agentbridge.core.business_draft_profiles import BY_PREPARE
 from agentbridge.core.field_submissions import FieldSubmissionStateError, _submission_from_row
 from agentbridge.core.interactions import _interaction_from_row, build_interaction_envelope
@@ -41,7 +43,7 @@ def _completion_kind(capability, profile, definition):
     return None
 
 
-def _scope(service, operation):
+def _scope(service, operation, *, connection=None):
     if operation.get("status") != "succeeded":
         return None
     capability = operation.get("capability_name")
@@ -62,8 +64,8 @@ def _scope(service, operation):
                 or verification.get("pending_absence_confirmed") is not True
                 or verification.get("done_identity_confirmed") is not True))):
         return None
-    with service.tasks._connect() as connection:
-        rows = connection.execute(
+    with (nullcontext(connection) if connection is not None else service.tasks._connect()) as db:
+        rows = db.execute(
             "SELECT * FROM write_authorizations WHERE commit_operation_id=? AND user_subject=? "
             "AND system_id='oa' AND capability_name=? AND state='consumed'",
             (operation["operation_id"], operation["user_subject"], capability),
@@ -105,6 +107,7 @@ def _scope(service, operation):
     return {"subject": operation["user_subject"], "session": authorization["session_id"],
             "capability": capability, "affair": affair, "profile": profile.review_kind,
             "binding": binding, "operation": operation["operation_id"],
+            "content_identity": identity_from_target(profile, target),
             "meeting_target": target if meeting else None}
 
 

@@ -1,5 +1,6 @@
 """Original-task routing, fencing and idempotence with a real central plan and isolated workers."""
 
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -78,9 +79,13 @@ def test_shared_plan_binding_and_continuation(shared):
     assert (task["hostType"], task["instanceId"]) == ("openclaw", "openclaw-default")
     assert code not in msg["text"] and tid not in msg["text"]
     assert "http" not in msg["text"] and task["status"] == "waiting_user"
+    assert "核对当天是否已有" in msg["text"] and "截止北京时间" in msg["text"]
+    interaction = shared.service.tasks.get_task(tid, user_subject=OWNER)["current_interaction_id"]
+    assert task["card"]["expiresAt"] == shared.service.interactions.get(interaction, user_subject=OWNER)["expires_at"]
     assert shared.ask("继续原任务")["task"] == task
     assert shared.ask("查看原任务 " + code)["task"] == task
-    assert "未重复发起" in shared.ask(FILL)["text"]
+    duplicate = shared.ask(FILL)
+    assert duplicate["task"] == task and "未重复发起" in duplicate["text"] and "截止北京时间" in duplicate["text"]
     assert shared.read_calls == 2 and not shared.write.created_payload
     with shared.service.tasks._connect() as db:
         assert not db.execute(
@@ -89,6 +94,27 @@ def test_shared_plan_binding_and_continuation(shared):
         assert not db.execute(
             "SELECT 1 FROM notification_outbox WHERE task_id=? AND state='pending'", (tid,)
         ).fetchone()
+
+
+def test_same_preview_reopens_only_the_original_private_draft_until_explicit_refresh(shared):
+    text = "根据 2026-08-30 的 OA 已办和已发预览工作日志草稿。"
+    original = shared.ask(text)
+    assert "草稿已生成" in original["text"] and "从 2 条 OA 记录中选入" in original["text"]
+    assert original["task"]["kind"] == "preview" and "card" not in original["task"]
+    duplicate = shared.ask(text)
+    assert "未重新读取" in duplicate["text"] and original["task"] == duplicate["task"]
+    assert "离线" not in str(shared.view()) and shared.read_calls == 2
+    update = duplicate["text"].split("「")[1].split("」")[0]
+    refreshed = shared.ask(update)
+    assert refreshed["task"]["taskId"] != original["task"]["taskId"] and shared.read_calls == 4
+    assert shared.ask(text)["task"] == refreshed["task"]
+    assert shared.ask(text.replace("已办和", ""))["task"] != refreshed["task"] and shared.read_calls == 5
+    shared.new()
+    assert shared.ask(text)["task"] != refreshed["task"] and shared.read_calls == 7
+    with shared.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM field_submissions").fetchone()
+    assert not shared.write.created_payload
 
 
 def test_another_conversation_cannot_use_the_code(shared):
@@ -137,6 +163,24 @@ def approve(shared, task_id):
     return iid
 
 
+def test_expired_log_authorization_does_not_offer_another_submission(shared, monkeypatch):
+    tid = shared.ask(FILL)["task"]["taskId"]
+    submit_input(shared, tid)
+    shared.ask("继续原任务")
+    service = shared.service
+    iid = service.tasks.get_task(tid, user_subject=OWNER)["current_interaction_id"]
+    aid = service.interactions.get(iid, user_subject=OWNER)["resource_id"]
+    auth = service.write_authorizations
+    after = datetime.fromisoformat(auth.get(aid)["expires_at"]) + timedelta(seconds=1)
+    monkeypatch.setattr(auth, "clock", lambda: after)
+    assert auth.get(aid)["state"] == "expired"
+    duplicate = shared.ask(FILL)
+    assert duplicate["task"]["taskId"] == tid and duplicate["task"]["card"]["action"] is None
+    assert "授权已过期" in duplicate["text"] and "未重复发起" in duplicate["text"]
+    assert "截止北京时间" not in duplicate["text"] and "等待本人操作" not in duplicate["text"]
+    assert not shared.write.created_payload and shared.read_calls == 2
+
+
 def test_two_interactions_and_card_only_authorization(shared):
     task = shared.ask(FILL)["task"]
     tid = task["taskId"]
@@ -152,6 +196,9 @@ def test_two_interactions_and_card_only_authorization(shared):
     done = shared.ask(resume)
     assert "回读核验" in done["text"] and done["task"]["status"] == "succeeded"
     assert shared.ask(resume)["task"] == done["task"]
+    duplicate = shared.ask(FILL)
+    assert duplicate["task"] == done["task"]
+    assert "回读核验" in duplicate["text"] and "未重复发起" in duplicate["text"]
     assert "仅留在可信表单" not in str(shared.view())
     with shared.service.tasks._connect() as db:
         assert dict(
@@ -230,6 +277,9 @@ def test_uncertain_resume_is_never_reissued_or_reported_successful(shared, monke
     with shared.service.tasks._connect() as db:
         rows = list(conversation_quality.events(db, OWNER))
     assert [(r["outcome"], r["reason"]) for r in rows[-3:]] == [("lookup", "task_outcome_unknown")] * 3
+    blocked = shared.ask(FILL.replace("1 小时", "2 小时"))
+    assert "不要重复提交" in blocked["text"] and blocked["task"]["taskId"] == tid
+    assert len(attempts) == 1 and shared.read_calls == 2 and not shared.write.created_payload
 
 
 def test_uncreated_plan_does_not_block_later_explicit_request(shared, monkeypatch):

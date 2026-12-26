@@ -497,6 +497,7 @@ class SkillSuite:
             if third.endswith("telegram"):
                 time.sleep(1.02 - time.time() % 1)
             refresh = ("那昨天呢？","换成昨天","换成昨天的日志")[n%3]
+            before_calls = self.counters(models)[0]
             _, daily = dispatch(user, bots, third, refresh)
             assert daily and len(self.observer.queries) == queries + 1
             updated = view(user)["messages"][-1]
@@ -505,9 +506,15 @@ class SkillSuite:
             assert query["user_id"] == 17 and query["start_date"] == (date - timedelta(days=1)).isoformat()
             assert query["end_date_exclusive"] == date.isoformat()
             assert updated["contextUsage"]["newLogRead"] and updated["skill"]["source_id"] == SOURCE
-            actual = models[third.split("-")[0]].calls[-1]["messages"]
-            assert len(actual) == 2 and "暮云接口" not in content(actual[0])
-            assert content(actual[-1]) == refresh
+            if third.endswith("telegram") and updated["skill"]["read"]["matching"] == 0:
+                assert self.counters(models)[0] == before_calls
+                assert "修改条件后再查" in daily and daily.endswith(updated["logRetry"])
+                assert "人员编号17" in updated["logRetry"] and query["start_date"] in updated["logRetry"]
+                assert "暮云接口" not in daily
+            else:
+                actual = models[third.split("-")[0]].calls[-1]["messages"]
+                assert len(actual) == 2 and "暮云接口" not in content(actual[0])
+                assert content(actual[-1]) == refresh
             fourth = ENDPOINTS[(i+3*offset)%6]
             if fourth.endswith("telegram"):
                 time.sleep(1.02-time.time()%1)

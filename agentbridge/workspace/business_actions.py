@@ -49,16 +49,28 @@ class WorkspaceBusinessActionsMixin:
 
         origin = verify_origin()
         subject = account["user_subject"]
-        with self._comparison_lock:
-            if subject in self._comparing:
-                raise WorkspaceConflictError("本人已有对照查询正在进行，请稍后刷新已有记录。")
-            self._comparing.add(subject)
-        try:
+        with self._comparison_slot(subject):
             pinned = {**account, "_workspace_view_instance": refresh["instanceId"]}
             report = compare_day(self.service, pinned, day, refresh=True)
             if verify_origin() != origin:
                 raise PermissionError("工作台绑定已变化，请刷新。")
             return report
+
+    def compare_work_log(self, account, task_id, body, *, session_valid):
+        from .work_log_comparison import compare
+
+        self.require_task_origin(account, task_id)
+        with self._comparison_slot(account["user_subject"]):
+            return compare(self.service, account, task_id, body, session_valid=session_valid)
+
+    @contextmanager
+    def _comparison_slot(self, subject):
+        with self._comparison_lock:
+            if subject in self._comparing:
+                raise WorkspaceConflictError("本人已有对照查询正在进行，请稍后刷新已有记录。")
+            self._comparing.add(subject)
+        try:
+            yield
         finally:
             with self._comparison_lock:
                 self._comparing.discard(subject)

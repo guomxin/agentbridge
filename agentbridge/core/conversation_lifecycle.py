@@ -311,6 +311,8 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         original = _verify(db, service, task, source, profile, token, scopes, plan)
+        if plan and action != "取消":
+            conversation_worklog.check_refresh(db, task)
     _require(still_active())
     if action != "取消":
         schema = (

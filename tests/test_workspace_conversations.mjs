@@ -413,6 +413,7 @@ test("shared picker sends the approved choice separately, supports opt-out and r
   assert.deepEqual(paths, ["/api/skills?shared=1"]);
   assert.deepEqual(f.$("#composer-skill").children.map(option => option.value), ["", "-", "log-review"]);
   change("", "log-review");
+  assert.match(f.$("#composer-skill-notice").textContent, /自然周.*本轮选定来源/);
   change("-source", "mine");
   const prompt = "总结今天的工作日志";
   await send(prompt);
@@ -433,6 +434,17 @@ test("shared picker sends the approved choice separately, supports opt-out and r
     assert.equal(f.$("#composer-skill-default").hidden, true);
   }
   assert.equal(bodies.length, 3);
+});
+
+test("a revoked default exposes no previous identifier and can be reset without sending", async () => {
+  const f = await fixture(withSetting({unavailable:true}, 7));
+  const {picker, save, bodies} = skillControls(f);
+  await picker.expand();
+  assert.match(f.$("#composer-skill-notice").textContent, /默认助手不可用/);
+  assert.equal(f.$("#composer-skill-default").hidden, false);
+  await save();
+  assert.equal(f.posts.at(-1).skillChoice, null);
+  assert.equal(bodies.length, 0);
 });
 
 test("OA and work-log choices cannot be made a shared conversation default", async () => {
@@ -522,7 +534,7 @@ test("shared catalog keeps private methods separate and reads actual load events
     api:async path => {
       paths.push(path);
       return {...catalog, recent_usage:[
-        {skill_id:"log-review",status:"succeeded",completed_reads:1}, {skill_id:"log-review",status:"succeeded"},
+        {skill_id:"log-review",status:"succeeded",completed_reads:1}, {skill_id:"log-review",status:"succeeded",empty_reads:1},
         {skill_id:"unassigned",status:"succeeded"}, {skill_id:"log-review",status:"failed"},
       ]};
     }, addSkillFeedback(){}, loadSkillDrafts:assert.fail,
@@ -535,9 +547,11 @@ test("shared catalog keeps private methods separate and reads actual load events
   assert.ok(privateLoads);
   $("#skill-order").value = "frequent";
   $("#skill-order").events.change();
-  assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次/);
+  assert.match($("#skill-list").textContent, /近期加载 2 次.*完整读取 1 次.*查完无记录 1 次/);
   assert.equal($("#skill-list").children.length,1);
   assert.match($("#skill-list").textContent, /人员编号____今天/);
+  assert.match($("#skill-list").textContent, /来源____中人员编号____上周的工作日志生成周报草稿/);
+  assert.match($("#skill-list").textContent, /补查本周日志核对后续/);
   descendants($("#skill-list")).find(node => node.textContent === "使用此助手").events.click();
   assert.deepEqual(chosen,["log-review"]);
 });
@@ -551,6 +565,10 @@ test("shared answers identify the skill actually used by the responding host wit
   assert.doesNotMatch(chat.children[0].textContent, /日志总结/);
   assert.match(chat.children[1].textContent, /NanoBot.*Telegram.*日志总结.*1.2.3.*总结与复核.*mine/);
   assert.match(chat.children[1].textContent, /会话默认.*中央已读取 4 条日志.*2026-08-30 至 2026-08-31（不含）/);
+  assert.doesNotMatch(chat.textContent, /未自动扩大范围/);
+  f.data = {...active, messages:[{...active.messages[1], seq:4, skill:{...used, read:{...used.read,matching:0}}}]};
+  await f.ui.refresh();
+  assert.match(chat.textContent, /读取 0 条日志.*请核对来源、人员编号和日期.*未自动扩大范围/);
   assert.doesNotMatch(chat.textContent, /private-hash/);
   f.data = {...active, messages:[]};
   await f.ui.refresh();
@@ -1634,4 +1652,114 @@ test("conversation sends carry the observed preference without changing head rev
   current.conversations[0].preferenceRevision="observed";
   assert.equal(conversationSelection(current).conversation.preferenceRevision, "observed");
   assert.equal(conversationSelection({...current, create:{}}).conversation.preferenceRevision, undefined);
+});
+
+test("a verified weekly draft has an editable local copy, outside chat inputs and receipts", async () => {
+  const data = signedTasks();
+  const text = "周报草稿 · 合成\n进展 〔依据 1〕";
+  const read = {matching:1,start_date:"2026-08-24",end_date_exclusive:"2026-08-31"};
+  data.messages = [true,false].map((weeklyDraft, i) => ({...active.messages[1],seq:i*2+2,text,
+    skill:{id:"log-review", profile:"review", read:{...read,weeklyDraft}}}));
+  const f = await fixture(data);
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  const areas = descendants(chat).filter(n => n.tag === "textarea");
+  assert.equal(areas.length, 1);
+  assert.equal(areas[0].value, text);
+  areas[0].value = "手动修改";
+  const writes = [];
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{writeText:v=>writes.push(v)}}});
+  try {
+    const copy = taskButton(f,"复制修改稿");
+    await copy.events.click();
+    assert.deepEqual(writes,["手动修改"]);
+    assert.equal(f.input.value,"");
+    assert.equal(f.data.messages[0].text,text);
+    f.data = {...data, messages:[],revision:8};
+    await f.ui.refresh();
+    assert.equal(descendants(chat).includes(areas[0]),false);
+    await copy.events.click();
+    assert.deepEqual(writes,["手动修改"]);
+    assert.deepEqual(f.sends,[]);
+  } finally {
+    if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    else delete globalThis.navigator;
+  }
+});
+
+const retryText = "只使用技能 ID：log-review@1.0.0，模式：review，来源：synthetic_logs，请求：请总结人员编号17在2026-08-30的工作日志。";
+function emptyRead() {
+  const data = signedTasks();
+  const read = {matching:0, capability:"database.logs.query",start_date:"2026-08-30",end_date_exclusive:"2026-08-31"};
+  data.messages = [{...active.messages[1], text:"另一个来源，人员编号99", logRetry:retryText,
+    skill:{id:"log-review", profile:"review", read}}];
+  return data;
+}
+
+test("an empty read only fills editable verified fields, without selecting a quote or sending", async () => {
+  const f = await fixture(emptyRead());
+  f.ui.render();
+  const action = taskButton(f, "修改条件后再查");
+  await action.events.click();
+  assert.equal(f.input.value, retryText);
+  assert.equal(f.state.hasTurnDraft, true);
+  assert.deepEqual(f.sends, []);
+  assert.equal(f.state.composerSkillChoice, undefined);
+  assert.ok(f.posts.every(post => post.action === "present"));
+  f.input.value = "自己编辑的条件";
+  f.input.events.input();
+  await action.events.click();
+  assert.equal(f.input.value, "自己编辑的条件");
+  assert.deepEqual(f.sends, []);
+});
+
+test("an empty retry rechecks the account view and refuses a stale or concurrently edited composer", async () => {
+  for (const situation of ["withdrawn","typing","other","version","attachment","choice","quote"]) {
+    const f = await fixture(emptyRead());
+    f.ui.render();
+    const action = taskButton(f, "修改条件后再查");
+    if (situation === "withdrawn") f.data = {...f.data,messages:[]};
+    if (situation === "other") f.data = {...f.data,activeId:"b"};
+    if (situation === "version") f.data = {...f.data,context:{...f.data.context,seen:[[1,"newer"]]}};
+    if (situation === "attachment") f.state.composerAttachments = [{}];
+    if (situation === "choice") f.state.composerSkillChoice = {skill_id:"issue-tracking"};
+    if (situation === "quote") taskButton(f,"引用这条").events.click();
+    const click = action.events.click();
+    if (situation === "typing") f.input.value = "新草稿";
+    await click;
+    assert.equal(f.input.value, situation === "typing" ? "新草稿" : "", situation);
+    assert.deepEqual(f.sends, []);
+    assert.ok(f.warnings.length > 0);
+  }
+});
+
+test("withdrawn retry instructions disappear without deleting user edits", async () => {
+  for (const {edit,revision} of [{edit:false,revision:7},{edit:false,revision:8},{edit:true,revision:7}]) {
+    const f = await fixture(emptyRead());
+    f.ui.render();
+    const action = taskButton(f, "修改条件后再查");
+    await action.events.click();
+    assert.equal(f.input.value, retryText);
+    if (edit) f.input.value="本人修改";
+    f.data = {...f.data, messages:[], revision};
+    await f.ui.refresh();
+    assert.equal(f.input.value, edit ? "本人修改" : "");
+    await action.events.click();
+    assert.equal(f.input.value, edit ? "本人修改" : "");
+    assert.deepEqual(f.sends, []);
+  }
+});
+
+test("an isolated last page, nonempty read or comment cannot offer an empty-log retry", async () => {
+  for (const key of ["lastPage","nonempty","comments","history"]) {
+    const data = emptyRead(), row = data.messages[0];
+    if (key === "lastPage") delete row.logRetry;
+    if (key === "nonempty") row.skill.read.matching=1;
+    if (key === "comments") row.skill.read.capability="database.comments.analyze";
+    if (key === "history") row.readOnlyHistory=true;
+    const f = await fixture(data);
+    f.ui.render();
+    assert.equal(taskButton(f,"修改条件后再查"), undefined, key);
+  }
 });

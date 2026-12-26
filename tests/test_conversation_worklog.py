@@ -116,6 +116,11 @@ def test_parse_single_date_and_profile():
         worklog.parse("把昨天的 OA 已发整理成工作日志草稿，不填写。", "fill", today=TODAY)
     with pytest.raises(worklog.WorkLogRequestError):
         worklog.parse("预览昨天的 OA 已办工作日志草稿。", "fill", today=TODAY)
+    request = worklog.parse("根据昨天的 OA 已办和已发预览工作日志草稿。", today=TODAY)
+    assert request == {"profile": "preview", "collections": ("done", "sent"), "log_date": "2026-08-30"}
+    refresh = worklog.proposal_request("根据昨天的 OA 已办和已发重新预览工作日志草稿。", today=TODAY)
+    assert refresh == {**request, "refresh": True}
+    assert worklog.parse(worklog.proposal_message(refresh, today=TODAY), today=TODAY) == refresh
 
 
 @pytest.mark.parametrize(
@@ -127,6 +132,7 @@ def test_parse_single_date_and_profile():
         "今天的已办或已发填写工作日志",
         "用昨天的已发和待办填报工作日志",
         "今天只预览已办工作日志，打开填写卡",
+        "今天重新预览已办工作日志，打开填写卡",
         "今天的OA已办填写工作日志 1.2 小时",
         "已办填写工作日志",
         "别查询今天的 OA 已办填报工作日志",

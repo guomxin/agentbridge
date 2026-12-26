@@ -413,11 +413,98 @@ class AdminControlPlane:
         )
         return finished
 
+    def _review_hint(self, db, row):
+        """Expose only a reason. The original task owns all probes and authority."""
+        from agentbridge.core.oa_pending_recovery import pending_recovery_presentation
+
+        missing = "缺少核验依据"
+        manual = "需人工确认"
+        if row["status"] != "outcome_unknown":
+            return manual, "续办结果尚未确认，请核对原任务和业务系统"
+        operation = db.execute("""SELECT o.status FROM operations o
+            JOIN task_operations x USING(operation_id, user_subject)
+            WHERE x.user_subject=? AND x.task_id=? AND x.operation_id=?""",
+            (row["user_subject"], row["task_id"], row["current_operation_id"])).fetchone()
+        if not operation or operation[0] != "unknown":
+            return missing, "缺少可关联的原操作未知结果，请到业务系统核实"
+        try:
+            state = pending_recovery_presentation(self.service, subject=row["user_subject"],
+                                                  task_id=row["task_id"], snapshot=db)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return missing, "原操作记录不完整，请到业务系统核实"
+        reason = state["reason"]
+        if reason in {"origin_evidence_invalid", "assessment_evidence_invalid", "recovery_evidence_invalid"}:
+            return missing, "原提交或核验记录无法验证，请核实原业务凭据"
+        if state.get("recoveryTaskId"):
+            return manual, "已有后续任务，请比对原任务与后续核验记录"
+        if state["canProbe"]:
+            return "可核查原任务", "可由本人在原任务发起只读核查，仍需核对当前身份和权限"
+        return manual, {
+            "login_required": "需本人恢复原 OA 登录后核对",
+            "identity_changed": "当前身份与原提交不符，请本人确认",
+            "permission_required": "当前权限或助手范围已变化，请本人确认",
+            "recovery_chain_unsupported": "后续任务结果仍未知，请在业务系统核对",
+        }.get(reason, "此类操作暂不支持在原任务核查，请到业务系统确认")
+
+    def _task_page(self, user_subject, task_status, skill, offset, limit):
+        """Count and page the same visible tasks, including detached and older records."""
+        where, params = [], []
+        if user_subject:
+            where.append("t.user_subject=?")
+            params.append(user_subject)
+        if skill:
+            if len(skill) != 3 or not all(skill):
+                raise ValueError("请同时指定助手、版本和模式")
+            where.append("""EXISTS (
+                SELECT 1 FROM skill_task_bindings x JOIN skill_bindings b USING(binding_id,user_subject)
+                WHERE x.task_id=t.task_id AND x.user_subject=t.user_subject AND b.revoked=0
+                  AND b.skill_id=? AND b.version=? AND b.profile=?)""")
+            params.extend(skill)
+        with self.service.tasks._connect() as db:
+            db.execute("BEGIN")
+            sql = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
+                            t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
+                            t.created_at, t.updated_at, t.finished_at, {admin_stage(db, split_created=True)} AS stage
+                     FROM agent_tasks t"""
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            counts = dict(db.execute(f"SELECT stage, count(*) FROM ({sql}) GROUP BY stage", params))
+            total = sum(counts.values())
+            expiry = {"input_expired": counts.pop("input_expired", 0),
+                      "created_only": counts.pop("created_only", 0), "other_expired": counts.get("expired", 0)}
+            counts["expired"] = sum(expiry.values())
+            matched = expiry.get(task_status, counts.get(task_status, 0)) if task_status else total
+            offset = min(max(0, offset), max(0, (matched - 1) // limit) * limit)
+            if task_status == "expired":
+                sql = f"SELECT * FROM ({sql}) WHERE stage IN ('expired','input_expired','created_only')"
+            elif task_status:
+                sql = f"SELECT * FROM ({sql}) WHERE stage=?"
+                params.append("expired" if task_status == "other_expired" else task_status)
+            rows = db.execute(f"""
+                SELECT page.*, e.client_type, e.label FROM (
+                    {sql} ORDER BY updated_at DESC, task_id DESC LIMIT ? OFFSET ?
+                ) page LEFT JOIN client_endpoints e ON e.endpoint_id=page.origin_endpoint_id
+                  AND e.user_subject=page.user_subject AND e.agent_host=page.agent_host
+                ORDER BY page.updated_at DESC, page.task_id DESC""", (*params, limit, offset))
+            tasks = []
+            for row in rows:
+                item = dict(row)
+                task = self._task_projection(item, origin_endpoint=item)
+                task["input_expired"] = row["stage"] == "input_expired"
+                task["created_only"] = row["stage"] == "created_only"
+                task["effective_status"] = "expired" if task["input_expired"] or task["created_only"] else row["stage"]
+                if row["stage"] == "outcome_unknown":
+                    task["review_category"], task["review_reason"] = self._review_hint(db, row)
+                tasks.append(task)
+        return tasks, dict(total=total, matched=matched, offset=offset, limit=limit, counts=counts, expiry=expiry)
+
     def coordination(
         self,
         *,
         user_subject: str | None = None,
         task_status: str | None = None,
+        task_offset: int = 0,
+        task_skill: tuple[str, str, str] | None = None,
         limit: int = 200,
     ) -> dict:
         limit = min(max(int(limit), 1), 500)
@@ -428,7 +515,7 @@ class AdminControlPlane:
             if not user_subject or item["user_subject"] == user_subject
         ]
         endpoints: list[dict] = []
-        tasks: list[dict] = []
+        tasks, task_page = self._task_page(user_subject, task_status, task_skill, task_offset, limit)
         deliveries: list[dict] = []
         continuations: list[dict] = []
         artifacts: list[dict] = []
@@ -445,32 +532,6 @@ class AdminControlPlane:
             endpoints.extend(
                 self._endpoint_projection(item) for item in subject_endpoints
             )
-            # This is a read-only administrative view. Load only the visible
-            # columns and classify them in the same snapshot as the task row.
-            with self.service.tasks._connect() as db:
-                db.execute("BEGIN")
-                query = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
-                               t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
-                               t.created_at, t.updated_at, t.finished_at, {admin_stage(db)} AS stage
-                        FROM agent_tasks t WHERE t.user_subject=?"""
-                params = [subject]
-                if task_status:
-                    # Filter before limiting the page, even for old unobserved cards.
-                    query = f"""SELECT * FROM ({query})
-                        WHERE (CASE stage WHEN 'input_expired' THEN 'expired' ELSE stage END)=?"""
-                    params.append(task_status)
-                subject_tasks = db.execute(
-                    query + " ORDER BY updated_at DESC, task_id DESC LIMIT ?", (*params, limit),
-                ).fetchall()
-            for item in subject_tasks:
-                stage = item["stage"]
-                effective = "expired" if stage == "input_expired" else stage
-                task = self._task_projection(
-                    dict(item), origin_endpoint=endpoint_index.get(item["origin_endpoint_id"]),
-                )
-                task["effective_status"] = effective
-                task["input_expired"] = stage == "input_expired"
-                tasks.append(task)
             deliveries.extend(
                 self._delivery_projection(item)
                 for item in self.service.tasks.list_outbox(
@@ -501,7 +562,6 @@ class AdminControlPlane:
             for item in self.service.task_plans.list(limit=limit)
             if item["user_subject"] in subjects
         )
-        tasks.sort(key=lambda item: item["updated_at"], reverse=True)
         plans.sort(key=lambda item: item["updated_at"], reverse=True)
         deliveries.sort(key=lambda item: item["updated_at"], reverse=True)
         continuations.sort(key=lambda item: item["updated_at"], reverse=True)
@@ -613,7 +673,8 @@ class AdminControlPlane:
             },
             "task_statuses": dict(task_statuses),
             "isolation": diagnostics.get("isolation", {}),
-            "tasks": tasks[:limit],
+            "tasks": tasks,
+            "task_page": task_page,
             "plans": plans[:limit],
             "endpoints": endpoints[:limit],
             "deliveries": deliveries[:limit],

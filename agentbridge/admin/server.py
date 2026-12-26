@@ -209,11 +209,16 @@ def create_admin_http_server(
                         },
                     )
                 elif route.path == "/api/coordination":
+                    scope = tuple(_query_value(query, key) for key in ("skill", "version", "profile"))
+                    if any(scope) and actor["role"] != "admin":
+                        raise PermissionError("仅管理员可以查看助手版本关联任务")
                     self._json(
                         200,
                         control_plane.coordination(
                             user_subject=_query_value(query, "user"),
                             task_status=_query_value(query, "status"),
+                            task_offset=_query_int(query, "offset", 0),
+                            task_skill=scope if any(scope) else None,
                             limit=_query_int(query, "limit", 200),
                         ),
                     )

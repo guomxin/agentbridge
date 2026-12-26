@@ -191,6 +191,21 @@ def test_expiry_is_not_authority_to_change_original_oa_scope(lab, fault, monkeyp
     assert_no_write(service)
 
 
+@pytest.mark.parametrize("observe", [False, True])
+def test_duplicate_after_expiry_points_back_to_unsubmitted_worklog_without_replacing_it(shared, observe):
+    original = shared.ask(logs.FILL)["task"]
+    service, tid = shared.service, original["taskId"]
+    initial = current(service, tid)[2]
+    expire(service, tid, observe=observe)
+    repeated = shared.ask(logs.FILL)
+    assert repeated["task"]["taskId"] == tid and repeated["task"]["canRestore"]
+    assert "过期" in repeated["text"] and "未提交" in repeated["text"] and "恢复" in repeated["text"]
+    assert "截止北京时间" not in repeated["text"] and "等待本人操作" not in repeated["text"]
+    assert all("截止北京时间" not in msg["text"] for msg in shared.view()["messages"])
+    assert shared.read_calls == 2 and current(service, tid)[2] == initial
+    assert_no_write(service)
+
+
 def test_worklog_edit_expiry_restore_then_trusted_page_approval(shared, monkeypatch):
     service = shared.service
     task = shared.ask(logs.FILL + "项目：AB-01。")["task"]

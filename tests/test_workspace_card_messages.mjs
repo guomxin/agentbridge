@@ -253,3 +253,15 @@ test("OA reports group only trusted pure continuations and retain mixed or faile
   for (const id of ["untrusted","mismatch","file","older-file","interaction","failed"])
     assert.ok(output.includes(state.taskCards.get(`${id}:summary`)),id);
 });
+
+test("partial OA stops keep expiry, cancellation and supersession separate from failure", () => {
+  for (const [state, label] of [["expired","已过期"],["canceled","已取消"],["superseded","已被替换"]]) {
+    const batch = {systemId:"oa", totalCount:4, succeededCount:1, failedCount:1, skippedCount:0,
+      state:"partially_succeeded", currentOrdinal:2, currentItem:{ordinal:2, state, display:{title:"合成事项"}}};
+    const text = batchMessage(batch.state, {batch});
+    assert.match(text, /成功 1 条.*失败 0 条.*结果未知 0 条.*未处理 2 条/);
+    assert.ok(text.includes(label + " 1 条") && text.includes("第 2 条「合成事项」的卡片" + label));
+    assert.match(text, /先核对原事项。不要重复办理已成功项/);
+    assert.doesNotMatch(text, /失败 1 条|全部完成|重新提交|重新发起/);
+  }
+});

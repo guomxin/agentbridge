@@ -182,6 +182,12 @@ def resume(
     # does not consume the interaction. After reservation only observation is safe.
     with store_transaction(service.tasks) as db:
         _validate(db, service, claim, task)
+        if task["kind"] == "fill":
+            from .work_log_guard import unknown_day
+            from .conversation_worklog import WorkLogRequestError
+
+            if prior := unknown_day(db, subject, task["log_date"]):
+                raise WorkLogRequestError(prior.message, outcome="lookup", reason="task_outcome_unknown")
         if interaction["type"] == "execution_authorization":
             from .conversation_execution import authority
             from .conversation_tasks import _authorize

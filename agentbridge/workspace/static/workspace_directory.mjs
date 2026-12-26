@@ -363,7 +363,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
   }
   function writeStoredDraft(key, text) {
     const plain = storageKey(key);
-    if (!plain) return;
+    if (!plain || turn.isRetrySeed?.()) return;
     removeStoredDraft(key);
     if (!text || text.length > 20000) return;
     const choice = state.composerSkillChoice;
@@ -537,6 +537,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
   function saveDraft(old) {
     if (!old?.activeId || !account || account!==state.account) return false;
     clearTimeout(draftTimer);
+    if (turn.isRetrySeed?.() && !state.composerAttachments.length && !state.composerSkillChoice) return false;
     const key=draftKey(old);
     const content = key === BLANK_DRAFT ? input.value?.trim() : turn.hasDraft();
     if (content || state.composerAttachments.length || state.composerSkillChoice) {

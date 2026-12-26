@@ -50,27 +50,46 @@ def _context(row, proof):
         "project_anchor", "capability", "start_date", "end_date_exclusive",
         "date_basis", "matching", "parents", "pinned",
     )
+    if "weekly" in proof:
+        fields += ("weekly",)
+    if "empty_read" in proof:
+        fields += ("empty_read",)
     return json.dumps(
         ["shared-log-v1", row["subject"], row["conversation"], row["epoch"],
          *[proof.get(k) for k in fields]], sort_keys=True
     ).encode()
 
 
-def seal(service, row, proof, parents, pinned):
-    """Preserve a unique parent only after an entire authorized read succeeded."""
+def seal(service, row, proof, parents, pinned, *, retry=None):
+    """Seal the permitted parent locators only after the entire read succeeded."""
     proof.update(parents=len(parents), pinned=pinned)
     payload = next(iter(parents.values())) if len(parents) == 1 else None
+    if "weekly" in proof:
+        # Numbering follows the verified read order. Never reveal a private
+        # parent ID or use a model-supplied citation as a database selector.
+        payload = list(parents.values())
+    if retry:
+        # The command can contain a person number, a project and a literal
+        # topic. It belongs only inside the authenticated private receipt.
+        _check("empty_read" in proof and not parents and not pinned and proof["matching"] == 0)
+        payload = {"parents": payload, "retry": retry}
     proof["log_receipt"] = service.session_states.protector.protect(
         json.dumps(payload).encode(), context=_context(row, proof)
     ).hex()
 
 
-def unseal(service, row, proof):
+def unseal(service, row, proof, *, retry=False):
     try:
         raw = service.session_states.protector.unprotect(
             bytes.fromhex(proof["log_receipt"]), context=_context(row, proof)
         )
-        return json.loads(raw)
+        payload = json.loads(raw)
+        if "empty_read" in proof:
+            _check(proof["matching"] == proof["parents"] == 0 and proof["pinned"] is False
+                   and proof["capability"] == "database.logs.query" and isinstance(payload["retry"], str))
+            return payload["retry"] if retry else payload["parents"]
+        _check(not retry)
+        return payload
     except (KeyError, ValueError, TypeError, SessionSecretError) as exc:
         raise ValueError("missing or stale log receipt") from exc
 
@@ -78,13 +97,19 @@ def unseal(service, row, proof):
 def require_verified_read(db, service, subject, proof):
     """Old summaries without proof cannot become sources for new turns."""
     origin = db.execute(
-        "SELECT subject, conversation, epoch, state FROM conversation_turns WHERE id=? AND subject=?",
-        (proof["turn_id"], subject),
+        """SELECT subject, conversation, epoch, state, CASE WHEN ? THEN answer END AS answer
+           FROM conversation_turns WHERE id=? AND subject=?""",
+        ("weekly" in proof or "empty_read" in proof, proof["turn_id"], subject),
     ).fetchone()
     # During the original read, revalidation precedes receipt issuance.
     # Unpublished probes have no durable turn and cannot feed shared history.
     if origin and (origin["state"] == "answered" or "matching" in proof):
-        unseal(service, origin, proof)
+        parents = unseal(service, origin, proof)
+        if "weekly" in proof:
+            _check(isinstance(parents, list) and len(parents) == proof["matching"] == proof["parents"])
+        expected = proof.get("weekly", proof.get("empty_read", {})).get("answer_sha256")
+        if expected and origin["state"] == "answered":
+            _check(isinstance(origin["answer"], str) and sha256(origin["answer"].encode()).hexdigest() == expected)
 
 
 def check_page(page, direction, basis):

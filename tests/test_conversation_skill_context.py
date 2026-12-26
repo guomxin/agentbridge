@@ -164,7 +164,7 @@ def test_authorized_read_feedback_is_bound_to_one_load_and_hidden_after_revocati
     assert "binding_id" not in str(last) and "log_receipt" not in str(last)
     usage = shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
     assert len(usage) == 1 and usage[0]["completed_reads"] == 1 and usage[0]["finished_tasks"] == 0
-    assert set(usage[0]) == {"skill_id", "status", "created_at", "completed_reads", "finished_tasks"}
+    assert set(usage[0]) == {"skill_id", "status", "created_at", "completed_reads", "finished_tasks", "empty_reads", "partial_reads", "page_only_reads"}
     workbench = lab.service.skill_authoring.workbench
     feedback = dict(rating="useful", comment="已核对合成结果", request_key=uuid4().hex)
     with pytest.raises(KeyError):
@@ -176,3 +176,29 @@ def test_authorized_read_feedback_is_bound_to_one_load_and_hidden_after_revocati
     assert not shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
     assert not messages(lab)
     assert len(lab.queries) == 1
+
+
+def test_query_without_task_uses_only_retained_turn_and_round_receipts(lab, web_chat):
+    from agentbridge.core.conversation_skills import shared_catalog
+    from agentbridge.core.skill_observations import observed_usage
+    from tests.test_conversation_skills import LOGS
+
+    web_chat("使用日志总结与事项复核，" + LOGS, "合成结论")
+    with lab.service.skills._connect() as db:
+        group, = observed_usage(db, OWNER)["groups"]
+        assert group["channel"] == "workspace" and not group["tasks"]
+        assert group["completed_reads"] == 1
+        assert group["presented"] == 0
+        db.execute("""INSERT INTO conversation_renderings
+            SELECT id,CAST(cursor_revision AS TEXT),'test',1,1,'view','v1',1 FROM conversation_turns""")
+        assert observed_usage(db, OWNER)["presented"] == 0
+        db.execute("UPDATE conversation_renderings SET window=0")
+        assert observed_usage(db, OWNER)["presented"] == 1
+        db.execute("UPDATE skill_load_events SET payload_json=json_set(payload_json,'$.read_summary.coverage','empty')")
+        group, = observed_usage(db, OWNER)["groups"]
+        assert (group["empty_reads"], group["completed_reads"], group["page_only_reads"]) == (1, 0, 0)
+        db.execute("UPDATE conversations SET epoch=epoch+1")
+        assert observed_usage(db, OWNER)["groups"][0]["channel"] == "unknown"
+        assert observed_usage(db, OWNER)["presented"] == 0
+    item, = shared_catalog(lab.service, OWNER, usage=True)["recent_usage"]
+    assert item["empty_reads"] == 1 and not item["completed_reads"]

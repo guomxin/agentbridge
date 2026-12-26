@@ -209,6 +209,11 @@ class WriteAuthorizationStore:
         card_url = f"{base_url}/authorize/{authorization_id}"
 
         with store_transaction(self, connection) as connection:
+            if capability_name == "taihua.work_log.create":
+                from .work_log_guard import unknown_day
+
+                if prior := unknown_day(connection, user_subject, (plan.get("exact_input") or {}).get("log_date")):
+                    raise WriteAuthorizationAccessDenied(prior.message)
             connection.execute(
                 """
                 UPDATE write_authorizations

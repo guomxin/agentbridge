@@ -336,7 +336,7 @@ def create_workspace_http_server(
                         "preferences": authoring.preferences(account["user_subject"]),
                         "scope": 'workspace:' + account['account_id'],
                         "scopes": authoring.workbench.scopes(account['user_subject']),
-                        "jobs": authoring.workbench.jobs(account['user_subject']),
+                        "jobs": authoring.workbench.jobs_page(account['user_subject']),
                         "runtime": authoring.workbench.status()})
                     return
                 if route.path == "/api/skill-authoring-catalog":
@@ -680,7 +680,8 @@ def create_workspace_http_server(
                         from agentbridge.workspace.skill_model_route import dispatch_selected
                         result = dispatch_selected(authoring, account["user_subject"], body)
                     else:
-                        result = authoring.dispatch(account["user_subject"], action, body.get("data", {}))
+                        from agentbridge.workspace.skill_management import dispatch
+                        result = dispatch(authoring, account["user_subject"], action, body.get("data", {}))
                     self._json(200, result)
                     return
                 body = self._read_json(
@@ -758,6 +759,10 @@ def create_workspace_http_server(
                         application.check_business_watch(account,watch_id,body)
                     self._json(200,result)
                     return
+                if route.path == "/api/skill-issues":
+                    from agentbridge.workspace.skill_issues import action
+                    self._json(200, action(application.service.skill_authoring, account["user_subject"], body))
+                    return
                 if route.path == "/api/skill-regressions":
                     if not isinstance(body, dict) or set(body) != {'draft_id', 'expected_revision', 'job_id'}:
                         raise ValueError('常用回归题需要草稿、修订和报告标识')
@@ -783,6 +788,12 @@ def create_workspace_http_server(
                     return
                 if route.path == "/api/actions/oa-pending-query":
                     self._json(202, application.query_oa_pending(account, body))
+                    return
+                comparison = re.fullmatch(r"/api/tasks/([0-9a-f-]{36})/work-log/compare", route.path)
+                if comparison:
+                    session = self._cookie(SESSION_COOKIE)
+                    self._json(200, application.compare_work_log(
+                        account, comparison[1], body, session_valid=lambda: self._stream_session_matches(account, session)))
                     return
                 history_match = re.fullmatch(r"/api/tasks/([0-9a-f-]{36})/oa-history/next", route.path)
                 if history_match:

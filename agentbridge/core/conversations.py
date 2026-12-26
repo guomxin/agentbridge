@@ -407,19 +407,9 @@ def view(db, subject, routes, *, service=None, before=None):
                 from .conversation_skills import shared_catalog
 
                 catalog = shared_catalog(service, subject)
-            item = next(
-                (
-                    s
-                    for s in catalog["items"]
-                    if s["id"] == choice["skill_id"] and s["version"] == choice["version"]
-                ),
-                None,
-            )
-            labels["skillName"] = item["name"] if item else "原助手已变更，请重新选择"
-            if item and choice.get("profile") in item["profiles"]:
-                labels["skillMode"] = item["profiles"][choice["profile"]].get("conversation_mode")
-            if choice.get("source_id"):
-                labels["sourceName"] = catalog["source_names"].get(choice["source_id"], "来源不可用")
+            from . import conversation_skill_directory
+
+            labels = conversation_skill_directory.labels(catalog, choice)
         items.append(
             dict(
                 id=cid,
@@ -427,7 +417,7 @@ def view(db, subject, routes, *, service=None, before=None):
                 endpointIds=list(members(db, cid)),
                 epoch=row["epoch"],
                 available=valid,
-                skillChoice=choice,
+                skillChoice={"unavailable": True} if labels.get("skillInvalid") else choice,
                 **({"preferenceRevision": digest(choice)} if unified and valid else {}),
                 **labels,
             )
@@ -464,13 +454,34 @@ def view(db, subject, routes, *, service=None, before=None):
                 cancel = task and cancellation.projection(db, turn, task, status["revision"])
                 skill = json.loads(turn["skill"]) if turn["skill"] else None
                 skill_use = None
+                retry_prompt = None
                 if skill and not task and getattr(service, "skill_authoring", None):
                     skill_use = service.skill_authoring.workbench.turn_feedback(db, subject, turn["id"], skill)
-                    proof = db.execute("SELECT proof FROM conversation_decisions WHERE turn=?", (turn["id"],)).fetchone()
+                    proof = db.execute("SELECT proof, choice FROM conversation_decisions WHERE turn=?", (turn["id"],)).fetchone()
                     verified = json.loads(proof[0]) if proof and proof[0] else {}
                     if verified.get("log_receipt") and verified.get("start_date"):
                         skill = {**skill, "read": {key: verified.get(key) for key in (
                             "start_date", "end_date_exclusive", "matching", "date_basis", "capability")}}
+                        weekly = verified.get("weekly") or {}
+                        if weekly.get("mode") == "draft" and weekly.get("visible"):
+                            skill["read"]["weeklyDraft"] = True
+                        if "empty_read" in verified:
+                            from . import conversation_log_evidence
+
+                            # Only the current authenticated view receives
+                            # the editable selector, never the load ledger.
+                            retry_prompt = conversation_log_evidence.unseal(
+                                service, turn, verified, retry=True,
+                            )
+                        elif verified.get("matching") == 0 and verified.get("owner_anchor"):
+                            from . import conversation_log_followups
+                            from .conversation_skills import shared_catalog
+
+                            if catalog is None:
+                                catalog = shared_catalog(service, subject)
+                            retry_prompt = conversation_log_followups.historical_retry(
+                                db, turn, verified, skill, catalog, proof["choice"],
+                            )
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 attachments=decisions.media.describe(db,turn)
@@ -491,6 +502,7 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"businessOrigins": origins} if idx and origins else {}),
                             **({"task": task} if task else {}),
                             **({"skill": skill} if skill else {}),
+                            **({"logRetry": retry_prompt} if idx and retry_prompt else {}),
                             **({"skillUse": skill_use} if skill_use and idx else {}),
                             text=(conversation_cards.public_answer(turn[column], task) if idx else
                                   conversation_cards.public_prompt(turn[column], task)),

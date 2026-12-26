@@ -26,6 +26,12 @@ def public_answer(text, task):
     """Keep previously signed answers intact in storage, including their legacy receipts."""
     if not task:
         return text
+    if task["kind"] == "fill" and "本次操作截止北京时间" in text:
+        from .conversation_worklog import card_deadline
+
+        current = card_deadline(task.get("card") or {})
+        if not current or current not in text:
+            return "原工作日志卡片状态已变化，请核对下方的当前任务。"
     body, marker, _ = text.partition("\n任务编号 " + task["code"])
     if not marker:
         return text
@@ -39,7 +45,7 @@ def public_answer(text, task):
 
 def progress(db, tid, task=None):
     batch = db.execute(
-        """SELECT current_ordinal,total_count,succeeded_count,failed_count
+        """SELECT current_ordinal,total_count,succeeded_count,state,batch_id
         FROM task_batches WHERE parent_task_id=?""",
         (tid,),
     ).fetchone()
@@ -67,15 +73,19 @@ def progress(db, tid, task=None):
             pass
     if not batch:
         return source
-    current, total, done, failed = batch
+    from .task_projections import stopped_batch_text
+
+    current, total, done, state, batch_id = batch
+    counts = stopped_batch_text(state, total, db.execute(
+        "SELECT ordinal,state FROM task_batch_items WHERE batch_id=?", (batch_id,)
+    )) if state not in ("running", "waiting_user", "paused", "succeeded") else ""
     return " · ".join(
         filter(
             None,
             (
                 f"第 {current}/{total} 项",
                 source,
-                f"已核验成功 {done} 项",
-                f"未完成 {failed} 项" if failed else "",
+                counts or f"已核验成功 {done} 项",
             ),
         )
     )
@@ -93,6 +103,8 @@ def result_label(db, task, status):
         proof = unsubmitted_input(db, task)
         if proof and proof[1]:
             state = "核对卡已过期，未提交"
+            if task["kind"] == "fill":
+                state += "。请先在工作台原任务中核对当天已有日志"
     if task["kind"] == "login":
         system = SYSTEMS.get(task["request_hash"])
         if system:
@@ -148,7 +160,7 @@ def describe(db, task, status):
     row = db.execute(
         """SELECT i.interaction_type,l.last_state,
         json_extract(f.schema_json,'$._agentbridge_business_draft_profile.id') AS profile,
-        julianday(i.expires_at)<=julianday('now') AS elapsed,
+        i.expires_at,julianday(i.expires_at)<=julianday('now') AS elapsed,
         f.state AS fields,a.state AS decision,a.commit_operation_id,r.state AS dispatch
         FROM interactions i JOIN task_interactions l USING(interaction_id)
         LEFT JOIN field_submissions f ON i.interaction_type='business_input' AND f.submission_id=i.resource_id AND f.user_subject=i.user_subject
@@ -175,6 +187,8 @@ def describe(db, task, status):
             if state == "approved" or state == "expired" and kind == "execution_authorization"
             else "当前卡已失效，请核对办理记录"
         )
+        if task["kind"] == "fill":
+            card["inactive"] = True
         if kind == "business_input":
             proof = unsubmitted_input(db, task)
             if proof and proof[1]:
@@ -200,6 +214,8 @@ def describe(db, task, status):
         card.update(label="已完成填写或登录", action="continue")
     elif row["last_state"] == "processing":
         card.update(label="正在处理")
+    if task["kind"] == "fill" and card["action"] in ("open", "submit") and row["expires_at"]:
+        card["expiresAt"] = row["expires_at"]
     return card
 
 

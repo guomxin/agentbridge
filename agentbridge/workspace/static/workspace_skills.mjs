@@ -1,4 +1,5 @@
 import { personalCommand } from "./workspace_personal_methods.mjs";
+import { issuePanel } from "./workspace_skill_issues.mjs";
 import { isCancellation } from "./workspace_lifecycle.mjs";
 import { createSkillLeaveGuard } from "./workspace_skill_leave.mjs";
 import { skillReportHtml, skillProgressHtml, skillOriginHtml, comparisonText, skillReviewSummary } from "./workspace_skill_report.mjs";
@@ -64,6 +65,34 @@ function proposalFromBundle(bundle) {
   return {...Object.fromEntries(["name", "description", "selection", "profiles", "executionMode", "required_resources"].map(k => [k, bundle.manifest[k]])),
     ...(bundle.manifest.standard_metadata ? {standard_metadata: bundle.manifest.standard_metadata} : {}),
     instructions: bundle.resources["SKILL.md"], references: Object.fromEntries(Object.entries(bundle.resources).filter(([k]) => k !== "SKILL.md"))};
+}
+
+// Offer the exact displayed text. A selected line never replaces metadata or a dependency.
+function candidateAdditions(bundle, candidate) {
+  const original = bundle.resources["SKILL.md"];
+  const seen = new Set([...original.split(/\r?\n/), ...original.split(/\n\s*\n/)].map(s => s.trim()));
+  const rows = [];
+  function add(label, text) {
+    const value = text.trim();
+    if (!value || seen.has(value) || seen.has("- " + value)) return;
+    seen.add(value);
+    rows.push({label, value});
+  }
+  for (const paragraph of candidate.instructions.split(/\n\s*\n/)) {
+    // Keep indented blocks and Markdown lists intact when a paragraph is structured.
+    add("规则", paragraph);
+  }
+  for (const [key, label] of [["inputs","输入"], ["steps","步骤"], ["exceptions","例外"], ["acceptance","验收条件"]]) {
+    for (const value of candidate.method?.[key] || []) add(label, value);
+  }
+  return rows;
+}
+
+function appendToProposal(bundle, selected) {
+  const proposal = proposalFromBundle(bundle);
+  const additions = selected.map(({label,value}) => "## 补充" + label + "\n" + value).join("\n\n");
+  proposal.instructions += "\n\n" + additions;
+  return proposal;
 }
 
 function ordered(value) {
@@ -132,6 +161,8 @@ export function skillCandidateRemovals(changes) {
 export function createSkillForms({ document, state, $, api: request, startTrial, showManager, getScope, FormData: FormDataType = globalThis.FormData, eventTarget = globalThis, confirm }) {
   const leaveGuard = createSkillLeaveGuard({document, eventTarget, confirm});
   let updateGeneration = null, updateEvaluation = null, draftListPage = null, checkTurns = null;
+  let jobPage = {params:{}, prior:[]}, rememberCandidate = null;
+  const candidateChecks = new Map();
   const adoptionsByView = new WeakMap();
   const pendingAdoptions = view => {
     if (!adoptionsByView.has(view)) adoptionsByView.set(view, new Set());
@@ -142,7 +173,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const pending = pendingAdoptions(view);
     $('#skill-jobs')?.querySelectorAll('[data-adopt-job]').forEach(b => { b.disabled = pending.has(b.dataset.adoptJob); });
     const jobId = $('#skill-candidate-preview')?.dataset.adoptJob;
-    for (const id of ['candidate-save-new', 'candidate-replace', 'candidate-refresh']) {
+    for (const id of ['candidate-save-new', 'candidate-replace', 'candidate-refresh', 'candidate-append']) {
       const button = $('#' + id);
       if (button) button.disabled = pending.has(jobId);
     }
@@ -204,6 +235,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     parent.replace("skill-draft-detail").dispose();
     parent.replace("skill-jobs-request").dispose();
     parent.replace("skill-candidate-preview").dispose();
+    rememberCandidate = null;
+    candidateChecks.clear();
     const api = scopedApi(scope);
     const draftAction = draftActions(scope);
     const root=$("#skill-authoring"); if (!root) return;
@@ -214,11 +247,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         <div class="draft-actions"><button id="draft-generate" class="primary">描述需求生成</button><button id="draft-extract" class="secondary">从对话保存方法</button><button id="draft-import" class="secondary">导入草稿</button></div></header>
         <label class="draft-auto skill-create"><input type="checkbox" id="draft-auto" ${data.preferences.value.auto_draft?"checked":""}> 自动沉淀有价值的交互（仅私有草稿，不自动发布）</label>
         <div id="skill-workbench-home"></div><p id="draft-error" role="status"></p><div id="skill-candidate-preview"></div>
+        <div class="skill-manage" id="skill-member-issues"></div>
         <div class="skill-manage"><h3>我的草稿</h3><div class="draft-actions"><button id="draft-active" type="button" class="secondary" aria-pressed="true">活动草稿</button><button id="draft-archived" type="button" class="secondary" aria-pressed="false">已归档</button></div>
         <div id="draft-list"></div><button id="draft-more" class="secondary" type="button" hidden>加载更多草稿</button><p id="draft-page-status" role="status"></p></div>
         </section><div id="draft-detail" class="skill-manage"></div>`;
       $("#draft-generate").onclick=()=>{$("#skill-generate-form").hidden=false;$("#skill-generate-material").focus();};
       renderSkillWorkbenchHome(data);
+      issuePanel({document, root:$('#skill-member-issues'), api:request, scope});
       $("#draft-auto").onchange=async e=>{try { const result = await navigateAfterAction(scope, async permit => {await draftAction("preferences",{value:{auto_draft:e.target.checked},expected_revision:data.preferences.revision}); await loadSkillDrafts(permit);}); if (result === false) e.target.checked=!e.target.checked; } catch(err){if(!scope.current()||isCancellation(err))return;$("#draft-error").textContent=err.message;e.target.checked=!e.target.checked;} };
       $("#draft-import").onclick=()=>{
         const input=document.createElement("input");input.type="file";input.accept="application/json,.json";
@@ -279,6 +314,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       pageControls();
     } catch(e){if(!scope.current()||isCancellation(e))return false;root.textContent=e.message;return false;}
   }
+  const publicationLabel = row => row?.published?.length ? " · 已发布 " + escapeHtml(row.published.join("、")) : "";
   async function showSkillDraft(id, permit, carriedEvaluation = null) {
     const view = getScope();
     if (!await leaveGuard.request(permit) || !view.current()) return false;
@@ -304,11 +340,15 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           <p id="personal-state" role="status"></p>
           <div class="draft-actions"><button type="button" id="draft-personal-enable" class="primary">启用个人方法</button>
             <button type="button" id="draft-personal-disable" class="secondary">停用个人方法</button></div></section>` : ""}
-        <div class="draft-actions"><label>历史修订<select id="draft-revision">${d.revisions.map(v=>`<option value="${v.revision}">修订 ${v.revision}</option>`).join("")}</select></label><button type="button" id="draft-restore" class="secondary">恢复为新草稿修订</button></div><p>恢复不影响已发布版本；重新试用并审批后才会生效。</p>
+        <div class="draft-actions"><label>按修订号查找<input id="draft-revision-search" type="number" min="1" max="500" placeholder="全部"></label>
+        <button type="button" class="secondary" id="draft-revision-find">查找修订</button>
+        <label>历史修订<select id="draft-revision">${d.revisions.map(v=>`<option value="${v.revision}">修订 ${v.revision}${publicationLabel(v)}</option>`).join("")}</select></label><button type="button" id="draft-revision-more" class="secondary" ${d.revisions.length < d.revision ? "" : "hidden"}>更早修订</button>
+        <button type="button" id="draft-restore" class="secondary">查看恢复差异</button></div>
+        <div id="draft-restore-preview" aria-live="polite"></div><p>恢复会创建新草稿。线上版本保持不变，重新试用并通过审批后才会生效。</p>
         <h4>样例试运行</h4><p>以下为模型样例，未经独立验证，需人工核对。</p>
         <div id="skill-sample-list">${d.tests.map(t=>`<details><summary>修订 ${t.revision} · ${escapeHtml(profileLabel(t.profile))}（${escapeHtml(t.profile)}） · ${escapeHtml({reported:'已保存，待复核',running:'试用中'}[t.status] || t.status)}</summary><pre>${escapeHtml(t.prompt)}\n${escapeHtml(t.output||"等待样例结果")}</pre>${t.status === 'reported' && t.test_id ? `<button type="button" class="secondary" data-sample-case="${escapeHtml(t.test_id)}">转成验收样例</button><form data-sample-feedback="${escapeHtml(t.test_id)}" class="draft-editor"><label>这个样例是否有帮助？<select name="rating"><option value="useful">有帮助</option><option value="incorrect">结果有误</option></select></label><label>一句话说明<textarea name="comment" required maxlength="1000" placeholder="例如：把计划误写成已完成。"></textarea></label><button type="submit" class="secondary">保存反馈</button><p role="status"></p></form>` : ''}</details>`).join("")||"暂无样例"}</div>
         <details ${d.personal_method?.eligible ? "" : "open"}><summary>正式发布 · 评测、业务依赖与共享审批</summary>
-        <div id="skill-quality-panel"></div><form id="draft-submit" class="draft-editor"><h4 id="draft-publication-title">申请发布已保存修订 ${d.revision}</h4><fieldset id="skill-publication-profiles"><legend>本次发布模式</legend><p>正在核对本修订样例。</p></fieldset><p id="skill-publication-state" role="status"></p><fieldset id="skill-recipients"><legend>使用范围（默认仅自己）</legend></fieldset><label>发布说明<textarea name="reason" required maxlength="1000"></textarea></label><button id="draft-submit-button" type="submit" disabled>提交审批</button></form>
+        <div id="skill-quality-panel"></div><form id="draft-submit" class="draft-editor"><h4 id="draft-publication-title">申请发布已保存修订 ${d.revision}</h4><fieldset id="skill-publication-profiles"><legend>本次发布模式</legend><p>正在核对本修订样例。</p></fieldset><p id="skill-publication-state" role="status"></p><fieldset id="skill-recipients"><legend>使用范围</legend></fieldset><label>发布说明<textarea name="reason" required maxlength="1000"></textarea></label><section id="draft-release-preview" aria-live="polite"></section><button id="draft-submit-button" type="submit" disabled>预览使用范围与选择影响</button></form>
         <h4>发布申请</h4><div id="draft-requests"></div></details>`;
       const error=e=>{if (scope.current() && !isCancellation(e)) {
         const notice=$("#draft-detail-error");notice.textContent=e.message;
@@ -354,7 +394,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         configuration.setDisabled(blocked || d.state === "archived");
         $("#draft-test").textContent = dirty ? "保存后试用" : `试用已保存修订 ${d.revision}`;
         $("#draft-archive").disabled = blocked || d.state === "archived";
-        $("#draft-restore").disabled = blocked;
+        for (const id of ["draft-restore", "draft-revision", "draft-revision-find", "draft-revision-more", "draft-revision-search", "skill-recipients", "skill-publication-profiles"]) $("#"+id).disabled = blocked;
         if (d.personal_method) {
           const method = d.personal_method;
           const eligible = method.eligible && method.revision === d.revision;
@@ -439,7 +479,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           d.personal_method = await personalCommand(request, scope, d.personal_method, "disable");
         });
       }
-      $("#draft-submit").onchange = refreshState;
+      let release = null;
+      function invalidateRelease() {
+        release = null;
+        $("#draft-release-preview").replaceChildren();
+        $("#draft-submit-button").textContent = "预览使用范围与选择影响";
+      }
+      $("#draft-submit").onchange = () => { invalidateRelease(); refreshState(); };
       editor.onsubmit = async e => {
         e.preventDefault();
         if (editor.reportValidity && !editor.reportValidity()) return;
@@ -449,11 +495,56 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           await reloadDraft(id, leaveGuard.capture(), retainedEvaluation);
         });
       };
+      const history = $("#draft-revision");
+      let revisions = [...d.revisions], restore = null;
+      function clearRestore() {
+        restore = null;
+        $("#draft-restore-preview").replaceChildren();
+        $("#draft-restore").textContent = "查看恢复差异";
+      }
+      history.onchange = clearRestore;
+      $("#draft-revision-search").oninput = clearRestore;
+      function historyPage(more) {
+        return perform(async () => {
+          const search = $("#draft-revision-search");
+          if (search.reportValidity && !search.reportValidity()) return;
+          const target = search.value ? Number(search.value) : null;
+          const page = await draftAction("revision_page", {draft_id:id, expected_revision:d.revision,
+            ...(more ? {before:revisions.at(-1).revision} : target ? {target_revision:target} : {})});
+          scope.assertCurrent();
+          clearRestore();
+          revisions = more ? [...revisions, ...page.items] : page.items;
+          history.innerHTML = revisions.map(v => `<option value="${v.revision}">修订 ${v.revision}${publicationLabel(v)} · ${escapeHtml(new Date(v.created_at).toLocaleString())}</option>`).join("");
+          if (page.items.length) history.value = String(page.items[0].revision);
+          else $("#draft-restore-preview").textContent = "未找到此修订，请核对编号。";
+          $("#draft-revision-more").hidden = !page.has_more;
+        });
+      }
+      $("#draft-revision-more").onclick = () => historyPage(true);
+      $("#draft-revision-find").onclick = () => historyPage(false);
       $("#draft-restore").onclick = async () => {
+        const target = Number(history.value), expected = d.revision;
+        if (!target) return error(new Error("请先选择需要恢复的修订。"));
+        if (restore?.target !== target || restore.expected !== expected) {
+          return perform(async () => {
+            clearRestore();
+            const previous = await draftAction("revision_preview", {draft_id:id, expected_revision:expected, target_revision:target});
+            scope.assertCurrent();
+            const changes = skillCandidateDiff(d.bundle, proposalFromBundle(previous.bundle));
+            const display = value => escapeHtml(value === undefined ? "（无）" : typeof value === "string" ? value : JSON.stringify(value, null, 2));
+            $("#draft-restore-preview").innerHTML = `<h4>当前修订 ${expected} → 恢复修订 ${target}${publicationLabel(revisions.find(r=>r.revision===target))}，将另存为修订 ${expected+1}</h4>
+              <p>${changes.length ? "以下为保存内容的变化，未保存的编辑不会带入。" : "已保存的内容一致。"}</p>
+              ${changes.map(c => `<details><summary>${escapeHtml(c.kind)} · ${escapeHtml(c.label)}</summary>
+              <p>当前</p><pre>${display(c.before)}</pre><p>恢复后</p><pre>${display(c.after)}</pre></details>`).join("")}`;
+            restore = {target, expected};
+            $("#draft-restore").textContent = "确认恢复为新草稿修订";
+          });
+        }
         if (!await leaveGuard.request()) return;
+        if (!scope.current() || restore?.target !== target || restore.expected !== expected) return;
         const permit = leaveGuard.capture();
         return perform(async () => {
-          await draftAction("restore", {draft_id:id, expected_revision:d.revision, target_revision:Number($("#draft-revision").value), request_key:crypto.randomUUID()});
+          await draftAction("restore", {draft_id:id, expected_revision:expected, target_revision:target, request_key:crypto.randomUUID()});
           await reloadDraft(id, permit);
         });
       };
@@ -480,14 +571,29 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           const profiles = f.getAll("profiles");
           if (!profiles.length || !coverage || profiles.some(p => !coverage.some(c => c.profile === p && c.eligible))) throw new Error("请选择已有本修订输出样例的模式。");
           const audience = f.getAll("audience");
+          if (!audience.length || audience.length > 100) throw new Error("请明确选择 1 至 100 名成员。清空选择不会自动改为本人。");
+          const selection = {draft_id:id, expected_revision:d.revision, profiles, audience};
+          const key = JSON.stringify([selection, displayedReportId]);
           const permit = leaveGuard.capture();
           await perform(async () => {
-            await draftAction("submit", {draft_id:id, expected_revision:d.revision, expected_report_job_id:displayedReportId, request_key:crypto.randomUUID(), reason:f.get("reason"), profiles, ...(audience.length ? {audience} : {})});
+            if (release?.key !== key) {
+              invalidateRelease();
+              const result = await draftAction("release_preview", selection);
+              scope.assertCurrent();
+              $("#draft-release-preview").innerHTML = releaseSummary(result);
+              $("#draft-release-preview").scrollIntoView?.({block:"nearest"});
+              $("#draft-submit-button").textContent = "已核对范围，提交审批";
+              release = {key, preview:result.preview_id};
+              return;
+            }
+            const expected_preview = release.preview;
+            invalidateRelease();
+            await draftAction("submit", {...selection, expected_preview, expected_report_job_id:displayedReportId, request_key:crypto.randomUUID(), reason:f.get("reason")});
             await showSkillDraft(id, permit);
           });
         } catch (e) { error(e); }
       };
-      const controls = {requireSaved, refreshState, perform, setCoverage: (value, reportId) => {coverage = value; displayedReportId = reportId;},
+      const controls = {requireSaved, refreshState, perform, setCoverage: (value, reportId) => {invalidateRelease(); coverage = value; displayedReportId = reportId;},
         canSwitchReport: () => !busy && !leaveGuard.busy() && !reviewDirty(),
         setReviewForms: forms => {reviewForms = forms; leaveGuard.update();},
         reviewChanged: () => leaveGuard.update(),
@@ -540,7 +646,14 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     root.innerHTML=`<label class="draft-auto skill-create"><input id="skill-auto-scope" type="checkbox" ${autoEnabled?'checked':''}>允许从此工作台的新交互后台提炼（还需开启上方总开关）</label>
       <form id="skill-generate-form" class="draft-editor skill-create" hidden><p>${modelHint()}</p><label>想生成什么助手？<textarea id="skill-generate-material" required maxlength="16000" placeholder="做个周报助手，只整理我给的文字。"></textarea></label><button>后台生成草稿</button><p>可填写需求或粘贴选定过程。方法保存为私有草稿；偏好和事实单独提示。</p></form>
       <form id="skill-conversation" class="draft-editor skill-create" hidden><fieldset><legend>选择用于生成助手的对话回合</legend><p>${modelHint()}。仅列出可用的普通文字问答，按对话时间顺序提炼。</p><div id="skill-turns"></div></fieldset><button type="button" id="skill-turns-more" class="secondary" hidden>更早的回合</button><button id="skill-turns-submit" disabled>从选定回合生成草稿</button></form>
-      <details id="skill-background-jobs"><summary>后台生成与评测</summary><button id="skill-refresh-jobs" type="button" class="secondary">刷新任务</button><div id="skill-jobs"></div></details>`;
+      <details id="skill-background-jobs"><summary>后台生成与评测</summary>
+      <div class="draft-actions"><label>查找后台任务<input type="search" id="skill-job-query" maxlength="128" placeholder="助手名或任务编号"></label>
+      <label class="check"><input type="checkbox" id="skill-job-pending">只看待采纳候选</label>
+      <button id="skill-refresh-jobs" type="button" class="secondary">刷新任务</button></div>
+      <p>待采纳指尚无采纳记录的候选。早期任务可能缺少记录，请核对草稿后再采用。</p>
+      <div id="skill-jobs"></div><div class="draft-actions">
+      <button type="button" class="secondary" id="skill-job-prev">上一页</button><span id="skill-job-page"></span>
+      <button type="button" class="secondary" id="skill-job-next">下一页</button></div></details>`;
     const fail=e=>{if (scope.current() && !isCancellation(e)) $('#draft-error').textContent=e.message;};
     $('#skill-auto-scope').onchange=async e=>{try{await draftAction('scopes',{scope:data.scope,enabled:e.target.checked});}catch(err){if(!scope.current()||isCancellation(err))return;e.target.checked=!e.target.checked;fail(err);}};
     $('#skill-generate-form').onsubmit=async e=>{
@@ -688,17 +801,34 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       } catch (e) { fail(e); }
       finally { if(scope.current()) {submitting=false;updateTurnControls();} }
     };
-    $('#skill-refresh-jobs').onclick=()=>refreshSkillJobs().catch(fail);
-    renderSkillJobs(data.jobs?.items||[]);
+    const findJobs = () => refreshSkillJobs({params:{query:($("#skill-job-query").value || "").trim(),pending:!!$("#skill-job-pending").checked}, prior:[]}).catch(fail);
+    $("#skill-refresh-jobs").onclick = $("#skill-job-pending").onchange = findJobs;
+    $("#skill-job-query").onkeydown = e => { if(e.key === "Enter") { e.preventDefault(); return findJobs(); } };
+    $("#skill-job-next").onclick = () => jobPage.next && refreshSkillJobs({
+      params:{...jobPage.params, cursor:jobPage.next}, prior:[...jobPage.prior, jobPage.params]}).catch(fail);
+    $("#skill-job-prev").onclick = () => jobPage.prior.length && refreshSkillJobs({
+      params:jobPage.prior.at(-1), prior:jobPage.prior.slice(0,-1)}).catch(fail);
+    showJobPage(data.jobs || {items:[]}, {params:{}, prior:[]});
   }
 
-  async function refreshSkillJobs() {
+  function showJobPage(data, page, tracked=[]) {
+    jobPage = {...page, next:data.next_cursor};
+    $("#skill-job-prev").disabled = !page.prior.length;
+    $("#skill-job-next").disabled = !data.next_cursor;
+    $("#skill-job-page").textContent = "第 " + (page.prior.length+1) + " 页";
+    renderSkillJobs(data.items, tracked);
+  }
+  async function refreshSkillJobs(page=jobPage) {
     const scope = getScope().replace("skill-jobs-request");
-    const data = await draftActions(scope)("jobs");
+    const action = draftActions(scope);
+    const data = await action("jobs", page.params);
+    const otherPage = page.params.cursor || page.params.pending || page.params.query;
+    const tracked = otherPage && (updateEvaluation || updateGeneration) ? (await action("jobs")).items : [];
     scope.assertCurrent();
-    renderSkillJobs(data.items);
-    await updateEvaluation?.(data.items);
-    await updateGeneration?.(data.items);
+    showJobPage(data, page, tracked);
+    const updates = [...data.items, ...tracked];
+    await updateEvaluation?.(updates);
+    await updateGeneration?.(updates);
   }
   function openBackgroundJob(jobId) {
     const panel=$('#skill-background-jobs');if(panel)panel.open=true;
@@ -706,7 +836,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const report=job?.querySelector('[data-report-job]');if(report)report.open=true;
     (job||panel)?.scrollIntoView?.({block:'nearest',behavior:'smooth'});
   }
-  function renderSkillJobs(items) {
+  function renderSkillJobs(items, tracked=[]) {
     const scope = getScope();
     const view = scope;
     const draftAction = draftActions(scope);
@@ -714,17 +844,18 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const openReports = new Set([...root.querySelectorAll('[data-report-job]')].filter(d => d.open).map(d => d.dataset.reportJob));
     const openCandidates = new Set([...root.querySelectorAll('[data-candidate-job]')].filter(d => d.open).map(d => d.dataset.candidateJob));
     scope.clearTimer(state.skillJobTimer);
-    if(state.activeView==='skills'&&items.some(j=>['queued','running'].includes(j.state)))state.skillJobTimer=scope.timeout(()=>refreshSkillJobs().catch(e=>{if(scope.current()&&!isCancellation(e))$('#draft-error').textContent=e.message;}),3000);
+    if(state.activeView==='skills'&&[...items,...tracked].some(j=>['queued','running'].includes(j.state)))state.skillJobTimer=scope.timeout(()=>refreshSkillJobs().catch(e=>{if(scope.current()&&!isCancellation(e))$('#draft-error').textContent=e.message;}),3000);
     const labels={queued:'排队中',running:'执行中',succeeded:'已完成',failed:'失败',canceled:'已取消'};
     const kinds={method:'可复用方法',preference:'个人偏好',fact:'业务事实',none:'无需沉淀'};
     root.innerHTML=items.map(j=>`<article class="skill-job" data-background-job="${escapeHtml(j.job_id)}"><p><strong>${j.kind==='evaluation'?'独立评测':'方法提炼'}</strong> · ${labels[j.state]}${j.kind==='evaluation'?` · ${escapeHtml(j.name || '助手')} · 修订 ${escapeHtml(j.revision)}${j.progress_stats?'':` · 已完成 ${j.progress} 项`}`:''}</p>
+      <p>${escapeHtml(j.result?.candidate?.name || "")} · ${escapeHtml(j.created_at ? new Date(j.created_at).toLocaleString() : "")} · ${escapeHtml(j.job_id)}</p>
       ${skillOriginHtml(j.model_origin,{job:true})}${skillProgressHtml(j.progress_stats,{kind:j.kind})}
       ${j.result?`<p>${escapeHtml(kinds[j.result.classification]||'')} ${escapeHtml(j.result.summary||j.result.message||'')}</p>`:''}
       ${j.error?`<p role="status">${escapeHtml(j.error)}</p>`:''}
       ${j.kind==='evaluation' && j.result?.rows ? `<details data-report-job="${escapeHtml(j.job_id)}"><summary>查看本次报告</summary>${skillReportHtml(j.result)}</details>` : ''}
       ${j.result?.draft_id?`<button type="button" class="secondary" data-open-draft="${escapeHtml(j.result.draft_id)}">查看草稿</button>`:''}
       ${(j.result?.similar||[]).map(x=>`<button type="button" class="secondary" data-open-draft="${escapeHtml(x.draft_id)}">相似草稿：${escapeHtml(x.name)}</button>`).join('')}
-      ${j.result?.candidate?`<details data-candidate-job="${escapeHtml(j.job_id)}"><summary>查看候选方法并采用</summary><pre>${escapeHtml(j.result.candidate.instructions)}</pre><button type="button" class="secondary" data-adopt-job="${j.job_id}">另存为新草稿</button>${(j.result.similar||[]).map(x=>`<button type="button" class="secondary" data-preview-adopt="${escapeHtml(j.job_id)}" data-adopt-target="${escapeHtml(x.draft_id)}">查看替换“${escapeHtml(x.name)}”的差异</button>`).join('')}</details>`:''}
+      ${j.result?.candidate?`<details data-candidate-job="${escapeHtml(j.job_id)}"><summary>查看候选方法并采用</summary><pre>${escapeHtml(j.result.candidate.instructions)}</pre><button type="button" class="secondary" data-adopt-job="${j.job_id}">另存为新草稿</button>${(j.result.similar||[]).map(x=>`<button type="button" class="secondary" data-preview-adopt="${escapeHtml(j.job_id)}" data-adopt-target="${escapeHtml(x.draft_id)}">对比并更新“${escapeHtml(x.name)}”</button>`).join('')}</details>`:''}
       ${['queued','running'].includes(j.state)?`<button type="button" class="secondary" data-job-action="cancel_job" data-job="${j.job_id}">取消</button>`:''}
       ${j.state==='failed'&&j.attempts<3?`<button type="button" class="secondary" data-job-action="retry_job" data-job="${j.job_id}">重试</button>`:''}</article>`).join('')||'<p>暂无后台任务。</p>';
     root.querySelectorAll('[data-report-job]').forEach(d => {d.open = openReports.has(d.dataset.reportJob);});
@@ -760,6 +891,8 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     const draftAction = draftActions(scope);
     const root = $('#skill-candidate-preview');
     if (!root) return;
+    rememberCandidate?.();
+    rememberCandidate = null;
     root.dataset.adoptJob = job.job_id;
     root.innerHTML = '<p role="status">正在读取目标草稿，核对替换差异。</p>';
     try {
@@ -769,22 +902,40 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const expectedRevision = target.revision;
       const changes = skillCandidateDiff(target.bundle, candidate);
       const removals = skillCandidateRemovals(changes);
+      const options = candidateAdditions(target.bundle, candidate);
+      const partial = options.length ? `<fieldset><legend>按条补充到原草稿</legend>
+        <p>只追加勾选的内容。原有模式、依赖和资料全部保留。补充验收条件后仍需实际测试。</p>
+        ${options.map(({label,value},i) => `<label class="check"><input type="checkbox" data-candidate-part="${i}"><span>${label}<pre>${escapeHtml(value)}</pre></span></label>`).join("")}
+        <button id="candidate-append" type="button">只追加勾选内容</button></fieldset>` : "";
       const display = value => value === undefined ? '（无）' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-      root.innerHTML = `<h3>替换“${escapeHtml(target.bundle.manifest.name)}”前核对</h3>
+      root.innerHTML = `<h3>核对“${escapeHtml(target.bundle.manifest.name)}”的更新</h3>
+        ${partial}<h4>整份替换前核对</h4>
         <p>目标：修订 ${expectedRevision}。候选会完整替换本草稿的方法、适用范围、模式与依赖、参考资料及必读清单；不会自动合并。旧修订保留，已发布版本不变。</p>
         <p>${changes.length ? `发现 ${changes.length} 项变化，请核对新增、修改和移除项。` : '候选与目标方法内容一致。'}</p>
         ${removals.length ? `<div role="note"><strong>替换将移除以下内容</strong><ul>${removals.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul><p>下方可展开查看完整前后内容。</p></div>` : ''}
         ${changes.map(c => `<details><summary>${escapeHtml(c.kind)} · ${escapeHtml(c.label)}</summary><p>当前修订 ${expectedRevision}</p><pre>${escapeHtml(display(c.before))}</pre><p>替换后</p><pre>${escapeHtml(display(c.after))}</pre></details>`).join('')}
         <div class="draft-actions"><button id="candidate-save-new" type="button" class="secondary">另存为新草稿</button><button id="candidate-replace" type="button">确认替换为新修订</button><button id="candidate-refresh" type="button" class="secondary">重新查看差异</button></div><p id="candidate-replace-status" role="status"></p>`;
+      const checkKey = JSON.stringify([job.job_id, targetId, expectedRevision]);
+      const parts = [...root.querySelectorAll("[data-candidate-part]")];
+      for (const part of parts) part.checked = candidateChecks.get(checkKey)?.has(part.dataset.candidatePart) || false;
+      rememberCandidate = () => {
+        const checked = parts.filter(el => el.checked).map(el => el.dataset.candidatePart);
+        if (checked.length) candidateChecks.set(checkKey, new Set(checked));
+        else candidateChecks.delete(checkKey);
+      };
       const pending = pendingAdoptions(view);
-      const adopt = async replace => {
+      const adopt = async (replace, selected = null) => {
         if (pending.has(job.job_id) || !scope.current()) return;
         pending.add(job.job_id); refreshAdoptionButtons(view);
         try {
           await navigateAfterAction(scope, async permit => {
             // The revision belongs to the displayed comparison. Never re-read it
             // at confirmation: a newer draft must conflict, not be overwritten.
-            const saved = await draftAction('adopt', {job_id:job.job_id, request_key:crypto.randomUUID(),
+            const saved = selected ? await draftAction('save', {
+              draft_id:targetId, expected_revision:expectedRevision, request_key:crypto.randomUUID(),
+              candidate_job_id:job.job_id, proposal:appendToProposal(target.bundle, selected),
+              provenance:{kind:"revision", summary:"从方法候选逐条追加", complete:false}
+            }) : await draftAction('adopt', {job_id:job.job_id, request_key:crypto.randomUUID(),
               ...(replace ? {draft_id:targetId, expected_revision:expectedRevision} : {})});
             scope.assertCurrent();
             await reloadDraft(saved.draft_id, permit);
@@ -795,6 +946,15 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
           pending.delete(job.job_id); refreshAdoptionButtons(view);
         }
       };
+      if (options.length) $('#candidate-append').onclick = () => {
+        const selected = [...root.querySelectorAll('[data-candidate-part]')].filter(el => el.checked)
+          .map(el => options[Number(el.dataset.candidatePart)]);
+        if (!selected.length) {
+          $('#candidate-replace-status').textContent = "请先勾选要补充的内容。";
+          return;
+        }
+        return adopt(false, selected);
+      };
       $('#candidate-save-new').onclick = () => adopt(false);
       $('#candidate-replace').onclick = () => adopt(true);
       $('#candidate-refresh').onclick = () => { if (!pending.has(job.job_id)) return previewCandidateReplacement(job, targetId); };
@@ -802,10 +962,84 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     } catch(e) { if(scope.current() && !isCancellation(e)) root.textContent=e.message; }
   }
 
+  function recipientList(initial, scope, target) {
+    const root = $("#skill-recipients");
+    const selected = new Map((initial.selected || initial.items.slice(0,1)).map(m => [m.subject,m]));
+    root.innerHTML = `<legend>使用范围</legend><p>新版沿用当前分配，首次发布默认选本人。取消勾选会移除该成员。</p>
+      <div id="skill-picked-members"></div><div class="draft-actions">
+        <label>查找成员<input type="search" maxlength="100" id="skill-member-query" placeholder="姓名或编号"></label>
+        <button type="button" class="secondary" id="skill-member-find">查找成员</button></div>
+      <div id="skill-member-page"></div><button type="button" class="secondary" id="skill-member-more">更多成员</button>
+      <p id="skill-member-status" role="status"></p>`;
+    let members = new Map(), cursor, query = "";
+    const search = $("#skill-member-query"), more = $("#skill-member-more");
+    const status = $("#skill-member-status");
+    function draw() {
+      const line = (m, checked) => `<label class="check"><input type="checkbox" name="audience" value="${escapeHtml(m.subject)}" ${checked ? "checked" : ""}>${escapeHtml(m.name)}（${escapeHtml(m.subject)}）</label>`;
+      $("#skill-picked-members").innerHTML = `<strong>已选 ${selected.size} 人</strong>` + [...selected.values()].map(m => line(m,true)).join("");
+      $("#skill-member-page").innerHTML = [...members.values()].filter(m => !selected.has(m.subject)).map(m => line(m,false)).join("") || "<p>当前没有其他匹配成员。</p>";
+      more.hidden = !cursor;
+      status.textContent = !selected.size || selected.size>100 ? "请明确选择 1 至 100 名成员。" : "";
+    }
+    function receive(page, append) {
+      if (!append) members.clear();
+      for (const member of page.items) members.set(member.subject, member);
+      cursor = page.next_cursor;
+      draw();
+    }
+    receive(initial, false);
+    root.onchange = e => {
+      const input = e.target;
+      if (input.name !== "audience") return;
+      const member = selected.get(input.value) || members.get(input.value);
+      if (!member) return;
+      if (input.checked) selected.set(input.value, member);
+      else {selected.delete(input.value); members.set(input.value, member);}
+      draw();
+    };
+    async function load(append) {
+      const request = scope.replace("skill-member-list");
+      const term = search.value.trim();
+      append = append && term === query;
+      try {
+        const page = await draftActions(request)("recipients", {...target, query:term, ...(append ? {cursor} : {})});
+        request.assertCurrent();
+        if (term !== search.value.trim()) return;
+        query = term;
+        receive(page, append);
+      } catch (e) {if(request.current() && !isCancellation(e)) status.textContent=e.message;}
+    }
+    search.onkeydown = e => {if(e.key==="Enter") { e.preventDefault(); return load(false); }};
+    $("#skill-member-find").onclick = () => load(false);
+    more.onclick = () => load(true);
+  }
+
+  function releaseSummary({before, audience, profiles, added, removed, version, impact}) {
+    const members = values => values.map(value => escapeHtml(value)).join("、") || "无";
+    const modes = rows => rows.map(p => escapeHtml(profileLabel(p)) + "（" + escapeHtml(p) + "）").join("、");
+    const changes = audience.filter(s => Object.hasOwn(before,s)).map(s => {
+      const lost = before[s].filter(p => !profiles.includes(p)), extra = profiles.filter(p => !before[s].includes(p));
+      if (!lost.length && !extra.length) return "";
+      return `<li>${escapeHtml(s)}${lost.length ? " · 缩减模式 " + modes(lost) : ""}${extra.length ? " · 新增模式 " + modes(extra) : ""}</li>`;
+    }).join("");
+    return `<h4>发布前核对 · 拟发布 ${escapeHtml(version)}</h4>
+      <p>当前范围（${Object.keys(before).length} 人）</p>
+      <ul>${Object.entries(before).map(([who, list]) => `<li>${escapeHtml(who)} · ${modes(list)}</li>`).join("") || "<li>尚无分配</li>"}</ul>
+      <p>拟发布给 ${members(audience)} · ${modes(profiles)}</p>
+      <p>新增成员 · ${members(added)}</p><p><strong>移除成员 · ${members(removed)}</strong></p>
+      ${changes ? `<ul>${changes}</ul>` : ""}<p>审批通过后生效。被移除成员及缩减模式的原有绑定将失效。</p>
+      <h4>统一会话选择规则 · ${impact.recipients} 名接收人</h4>
+      <p>按名称需要澄清 ${impact.name_conflicts} 人。普通周报请求可自动选中本助手 ${impact.weekly_selected} 人，有多个候选 ${impact.weekly_conflicts} 人，原先能自动选择、更新后不能自动选择 ${impact.weekly_lost} 人。</p>
+      <p>名称唯一但还须选择模式的有 ${impact.mode_required || 0} 人。预览按当前分配计算，不带个人默认设置。为保护隐私只汇总影响人数。</p>
+      ${impact.separate.length ? `<p>统一会话不可选的模式 · ${modes(impact.separate)}</p>` : ""}
+      ${Object.values(impact.commands).map(command => `<p>发布后可按 ID 指定，请替换请求内容</p><pre>${escapeHtml(command)}</pre>`).join("")}
+      <h4>模型预测</h4><p>未运行模型。以上结果只验证选择规则，无法预测模型的回答。</p>`;
+  }
+
   async function renderSkillQuality(d, scope, controls) {
     const revision = d.revision;
     const draftAction = draftActions(scope);
-    const [quality, recipients]=await Promise.all([draftAction('inspect',{draft_id:d.draft_id}),draftAction('recipients')]);
+    const [quality, recipients]=await Promise.all([draftAction('inspect',{draft_id:d.draft_id}),draftAction('recipients',{draft_id:d.draft_id, expected_revision:revision})]);
     scope.assertCurrent();
     if (d.revision !== revision) return;
     const root=$('#skill-quality-panel');if(!root)return;
@@ -877,7 +1111,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       $('#skill-reuse-source').textContent = previous ? `来源：修订 ${previous.revision} 的上次评测。仅复用问题和验收条件，不继承通过结论。` : '';
     }
     bindReport();
-    $('#skill-recipients').innerHTML='<legend>使用范围（默认仅自己）</legend>'+recipients.items.map((x,i)=>`<label><input type="checkbox" name="audience" value="${escapeHtml(x.subject)}" ${i===0?'checked':''}>${escapeHtml(x.name)}</label>`).join('');
+    recipientList(recipients, scope, {draft_id:d.draft_id, expected_revision:revision});
     const profiles = Object.keys(d.bundle.manifest.profiles);
     const evalNotice = (message, selector = '#skill-eval-state', role = 'status', scroll = true) => {
       if (!scope.current()) return;
@@ -967,6 +1201,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         evalNotice(`已${clear ? '填入' : '追加'} ${additions.length} 道题，尚未运行或保存。请核对模式和验收条件。`);
       } catch (error) { evalError(error); }
     };
+    if (quality.published_version) issuePanel({document, root, api:request, scope, draft:d, reuse});
     const carried = controls.evaluation();
     const stored = quality.pending_cases;
     const feedbackItems = [...(quality.feedback?.items || [])];
@@ -1200,11 +1435,20 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       const status=details.querySelector('[role=status]'),button=details.querySelector('button');
       if(!eligible(profile)){status.textContent='请选择本次使用的具体可用模式。';return;}
       saving=true;button.disabled=true;
-      try{await draftAction('feedback',{skill_id:item.id,version:item.version,profile,rating:details.querySelector('[name=rating]').value,comment:details.querySelector('textarea').value});scope.assertCurrent();status.textContent='已保存反馈。';}
+      try{
+        await draftAction('feedback',{skill_id:item.id,version:item.version,profile,rating:details.querySelector('[name=rating]').value,comment:details.querySelector('textarea').value});
+        scope.assertCurrent();
+        status.textContent='已保存私密反馈。';
+        if (issues) {
+          status.textContent += ' 若是其他作者共享给你的助手，可在下方预览要共享的分类。';
+          issues.open = false;
+        }
+      }
       catch(e){if(scope.current()&&!isCancellation(e))status.textContent=e.message;}
       finally{saving=false;if(scope.current())button.disabled=false;}
     };
     card.append(details);
+    const issues = item.id.startsWith('usr-') && issuePanel({document, root:card, api:request, scope, skillId:item.id});
   }
 
   return { loadSkillDrafts, syncSkillSources: () => checkTurns?.(), showSkillDraft, refreshSkillJobs, addSkillFeedback, canLeaveSkillEditor: leaveGuard.request, canAutoReloadSkillEditor: leaveGuard.canAutoReload };

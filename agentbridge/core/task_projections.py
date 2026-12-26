@@ -6,6 +6,7 @@ retain the existing public versus internal payload boundaries.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import Any, Mapping
 
 from agentbridge.core.task_plans import json_hash, task_plan_response
@@ -35,6 +36,24 @@ def batch_task_summary(
     return summary
 
 
+def stopped_batch_text(state, total, items):
+    """Use recorded item states. failed_count includes every kind of stop."""
+    if state not in {"failed", "partially_succeeded", "expired", "canceled", "outcome_unknown"}:
+        return ""
+    items = sorted(items, key=lambda item: item["ordinal"])
+    counts = Counter(item["state"] for item in items)
+    optional = {"expired": "已过期", "canceled": "已取消", "skipped": "已跳过", "superseded": "已被替换"}
+    if (not items or len(items) != total or any(item["ordinal"] != i for i, item in enumerate(items, 1))
+            or counts.keys() - {"succeeded", "queued", "failed", "outcome_unknown", *optional}
+            or (state == "outcome_unknown") != bool(counts["outcome_unknown"])):
+        return "批次已停止，逐项结果待核对"
+    parts = [f"已核验成功 {counts['succeeded']} 项"]
+    parts.extend(f"{label} {counts[key]} 项" for key, label in optional.items() if counts[key])
+    parts.extend([f"失败 {counts['failed']} 项", f"结果未知 {counts['outcome_unknown']} 项",
+                  f"未开始 {counts['queued']} 项"])
+    return "，".join(parts)
+
+
 def workspace_batch_projection(batch: Mapping[str, Any] | None) -> dict | None:
     """Business queue view of an owned snapshot; never copy execution inputs.
 
@@ -46,7 +65,9 @@ def workspace_batch_projection(batch: Mapping[str, Any] | None) -> dict | None:
     if batch is None:
         return None
     current = int(batch["current_ordinal"])
+    outcome = stopped_batch_text(batch["state"], batch["total_count"], batch.get("items") or [])
     return {
+        **({"outcomeText": outcome} if outcome else {}),
         "batchId": batch["batch_id"],
         "parentTaskId": batch["parent_task_id"],
         "state": batch["state"],
@@ -88,7 +109,9 @@ def trusted_batch_projection(batch):
     """A content-free queue list shared by trusted forms, receipts and Telegram."""
     if batch is None:
         return None
+    outcome = stopped_batch_text(batch["state"], batch["total_count"], batch.get("items") or [])
     return {"schemaVersion":"agentbridge.batch-view.v1", "batchId":batch["batch_id"],
+        **({"outcomeText": outcome} if outcome else {}),
         "state":batch["state"], "version":batch["version"], "currentOrdinal":batch["current_ordinal"],
         "currentIndex":batch["current_ordinal"], "ordinal":batch["current_ordinal"],
         "completedCount":batch["succeeded_count"], "succeededCount":batch["succeeded_count"],

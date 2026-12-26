@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from agentbridge.core.business_skills import PROTOCOL, _json, validate_skill_bundle
 from agentbridge.core.skill_actions import dispatch_skill_action
+from agentbridge.core import skill_release_simulation
 from agentbridge.core.skill_quality import (candidate_review_problems, normalize_standard_metadata,
     proposal_from_bundle, publication_evidence, report_score_counts, standard_document, _standard_name)
 from agentbridge.core.user_grants import UserGrantConflict
@@ -25,6 +26,25 @@ _REPORT_NOT_SPECIFIED = object()
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def revision_history(db, draft, *, before=None, target=None):
+    """Only published requests for this exact owned draft and content count."""
+    params = [draft['draft_id'], before if before is not None else draft['revision'] + 1]
+    where = ''
+    if target is not None:
+        where = ' AND r.revision=?'
+        params.append(target)
+    rows = db.execute("""SELECT r.revision,r.content_hash,r.created_at,
+        (SELECT json_group_array(published_version) FROM (
+            SELECT q.published_version FROM skill_review_requests q
+            WHERE q.draft_id=r.draft_id AND q.draft_revision=r.revision AND q.content_hash=r.content_hash
+              AND q.state='published' AND q.published_version IS NOT NULL
+            ORDER BY q.decided_at DESC,q.rowid DESC)) AS published
+        FROM skill_draft_revisions r WHERE r.draft_id=? AND r.revision<?"""
+        + where + ' ORDER BY r.revision DESC LIMIT 101', params).fetchall()
+    return {'items': [{**dict(r), 'published': json.loads(r['published'])} for r in rows[:100]],
+            'has_more': len(rows) > 100}
 
 
 def text(value, name, maximum=500, *, empty=False):
@@ -64,6 +84,53 @@ def _next_page(rows, limit, scope, time_key, id_key):
     rows = rows[:limit]
     cursor = base64.urlsafe_b64encode(_json([scope, rows[-1][time_key], rows[-1][id_key]]).encode()).decode() if more else None
     return rows, {'has_more': more, 'next_cursor': cursor}
+
+
+def _skill_assignments(db, sid):
+    """Only this skill's effective settings matter, not other skills in the same config row."""
+    assignments = {}
+    for subject, raw in db.execute(
+        "SELECT substr(owner,6), json_extract(value_json,?) FROM skill_config WHERE owner LIKE 'user:%'",
+        ('$.' + sid,),
+    ):
+        if raw is not None:
+            settings = json.loads(raw)
+            assignments[subject] = {'profiles': sorted(settings['profiles']),
+                                    'source_id': settings.get('source_id', ''),
+                                    'detail': settings.get('detail', 'standard')}
+    return assignments
+
+
+def _assignment_check(db, sid, snapshot):
+    submitted = snapshot.get('assignment_snapshot') if snapshot else None
+    if not isinstance(submitted, dict):
+        return {'blocked': True, 'changes': [],
+                'reason': '旧申请缺少提交时的分配记录，无法安全批准。请退回修改，由作者核对使用范围后重新申请。'}
+    current = _skill_assignments(db, sid)
+    changes = [{'subject': user, 'submitted': submitted.get(user), 'current': current.get(user)}
+               for user in sorted(submitted.keys() | current.keys()) if submitted.get(user) != current.get(user)]
+    return {'blocked': bool(changes), 'changes': changes,
+            'reason': '提交后助手分配已变化，不能批准。请核对差异并退回修改，由作者重新申请。' if changes else ''}
+
+
+def _simulation_check(service, bundle, request, snapshot):
+    try:
+        current = skill_release_simulation.simulate(
+            service, bundle, json.loads(request['profiles_json']), request['owner_subject'],
+            json.loads(request['audience_json']), snapshot['assignment_snapshot'], request['expected_publication_revision'])
+    except ValueError as exc:
+        return str(exc)
+    if current != snapshot.get('routing_simulation'):
+        return '助手选择与权限模拟记录缺失或结果已变化，不能批准。请退回修改后重新申请。'
+    if current and current['blocked']:
+        return '助手选择与权限模拟未通过，不能批准。请核对失败项并退回修改。'
+    if 'recipient_impact' in snapshot:
+        impact = skill_release_simulation._recipient_impact(
+            service, bundle, json.loads(request['profiles_json']), json.loads(request['audience_json']),
+            f"1.0.{request['expected_publication_revision']}")
+        if impact != snapshot['recipient_impact']:
+            return '接收人实际选择结果已变化，不能批准。请退回作者重新预览后再申请。'
+    return None
 
 
 class SkillAuthoring:
@@ -207,6 +274,11 @@ class SkillAuthoring:
                 'verification': 'task_status_only' if facts else 'host_statement_only'}
 
     def save(self, owner, *, proposal, request_key, draft_id=None, expected_revision=None, provenance=None, _job=None):
+        return self._save(owner, proposal=proposal, request_key=request_key, draft_id=draft_id,
+                          expected_revision=expected_revision, provenance=provenance, _job=_job)
+
+    def _save(self, owner, *, proposal, request_key, draft_id=None, expected_revision=None, provenance=None,
+              _job=None, _adopt_job_id=None):
         source_input = provenance or {}
         provenance = self._provenance(owner, source_input)
         automatic = provenance['kind'] == 'automatic'
@@ -232,10 +304,18 @@ class SkillAuthoring:
                     raise PermissionError('请先开启自动沉淀草稿')
                 if _job is None and not self.workbench._auto_allowed(db, owner, source_input.get('scope', '')):
                     raise PermissionError('自动保存需要已开启的会话范围，请使用后台生成')
-            digest, previous = self._command(db, owner, request_key, {'op': 'save', 'proposal': proposal,
-                'draft_id': draft_id, 'revision': expected_revision, 'provenance': source_input})
+            command = {'op': 'save', 'proposal': proposal, 'draft_id': draft_id,
+                       'revision': expected_revision, 'provenance': source_input}
+            if _adopt_job_id is not None:
+                command['candidate_job_id'] = text(_adopt_job_id, '候选任务', 128)
+            digest, previous = self._command(db, owner, request_key, command)
             if previous:
                 return previous
+            if _adopt_job_id is not None:
+                if not db.execute("""SELECT 1 FROM skill_jobs WHERE job_id=? AND owner_subject=?
+                        AND state='succeeded' AND json_type(result_json,'$.candidate')='object'""",
+                        (_adopt_job_id, owner)).fetchone():
+                    raise ValueError('此任务没有可采用的方法候选')
             if automatic:
                 count = db.execute("SELECT count(*) FROM skill_authoring_events WHERE owner_subject=? AND kind='draft.automatic' AND created_at>=?",(owner,now()[:10])).fetchone()[0]
                 if count >= 3: raise ValueError('今日自动沉淀已达3次，仍可手动创作')
@@ -263,6 +343,8 @@ class SkillAuthoring:
             db.execute('INSERT INTO skill_draft_revisions VALUES (?,?,?,?,?,?)',
                        (draft_id, rev, _json(bundle), bundle['content_hash'], _json(provenance), now()))
             self._event(db, owner, 'draft.automatic' if automatic else 'draft.saved', draft_id, {'revision': rev, 'content_hash': bundle['content_hash']})
+            if _adopt_job_id is not None:
+                self._event(db, owner, 'candidate.adopted', _adopt_job_id, {'draft_id': draft_id, 'revision': rev})
             result = self._receipt(db, owner, request_key, digest, {'draft_id': draft_id, 'skill_id': sid,
                 'revision': rev, 'status': 'draft_saved', 'content_hash': bundle['content_hash'], 'published': False})
             if _job:
@@ -303,7 +385,8 @@ class SkillAuthoring:
         with closing(self.store.connect()) as db:
             draft = self._owned(db, owner, draft_id)
             row, bundle = self._bundle(db, draft_id, draft['revision'])
-            return {**dict(draft), 'revisions':[dict(r) for r in db.execute('SELECT revision,content_hash,created_at FROM skill_draft_revisions WHERE draft_id=? ORDER BY revision DESC LIMIT 100',(draft_id,))], 'bundle': bundle, 'provenance': json.loads(row['provenance_json']),
+            return {**dict(draft), 'revisions': revision_history(db, draft)['items'],
+                    'bundle': bundle, 'provenance': json.loads(row['provenance_json']),
                     # The display history is bounded; publication coverage must
                     # include every reported sample of this exact revision.
                     'tested_profiles': [r[0] for r in db.execute("SELECT DISTINCT profile FROM skill_draft_tests WHERE draft_id=? AND revision=? AND status='reported' ORDER BY profile", (draft_id, draft['revision']))],
@@ -395,12 +478,19 @@ class SkillAuthoring:
 
     def submit(self, owner, *, draft_id, expected_revision, request_key, reason, audience=None, profiles=None,
                expected_report_job_id=_REPORT_NOT_SPECIFIED):
+        return self._submit(owner, draft_id=draft_id, expected_revision=expected_revision, request_key=request_key,
+                            reason=reason, audience=audience, profiles=profiles, expected_report_job_id=expected_report_job_id)
+
+    def _submit(self, owner, *, draft_id, expected_revision, request_key, reason, audience=None, profiles=None,
+                expected_report_job_id=_REPORT_NOT_SPECIFIED, _expected_preview=None):
         reason = text(reason, '发布说明', 1000)
-        audience = audience or [owner]
+        audience = [owner] if audience is None else audience
         if not isinstance(audience,list) or not audience or len(audience)>100 or any(not isinstance(x,str) or not x or len(x)>256 for x in audience):
             raise ValueError('发布范围无效')
         audience = sorted(set(audience))
         command = {'op':'submit','draft_id':draft_id,'revision':expected_revision,'reason':reason,'audience':audience,'profiles':profiles}
+        if _expected_preview is not None:
+            command['expected_preview'] = _expected_preview
         if expected_report_job_id is not _REPORT_NOT_SPECIFIED:
             if expected_report_job_id is not None:
                 expected_report_job_id = text(expected_report_job_id, '评测报告编号', 128)
@@ -434,11 +524,27 @@ class SkillAuthoring:
             db.execute("INSERT INTO skill_review_tests SELECT ?,test_id FROM skill_draft_tests WHERE draft_id=? AND revision=? AND status='reported'",(rid,draft_id,draft['revision']))
             from agentbridge.core.skill_quality import diagnostics, bundle_diff
             prior = self.store.current(draft['skill_id'], db) if current else None
-            prior_audience = [x[0][5:] for x in db.execute("SELECT owner FROM skill_config WHERE owner LIKE 'user:%' AND json_type(value_json,?) IS NOT NULL", ('$.' + draft['skill_id'],))]
+            assignments = _skill_assignments(db, draft['skill_id'])
+            if _expected_preview is not None:
+                preview = skill_release_simulation.release_preview(
+                    self.service, db, draft, bundle, profiles, audience, assignments, current[0] if current else 0)
+                if preview['preview_id'] != _expected_preview:
+                    raise UserGrantConflict('分配、发布版本或接收人选择结果已变化，请重新预览后再申请。')
+            simulation = skill_release_simulation.simulate(self.service, bundle, profiles, owner, audience,
+                                                           assignments, current[0] if current else 0)
+            target_profiles = sorted(profiles)
+            profile_changes = [{'subject': user, 'before': assignments[user]['profiles'], 'after': target_profiles}
+                               for user in audience if user in assignments and assignments[user]['profiles'] != target_profiles]
             quality = {'diagnostics': diagnostics(bundle), 'diff': bundle_diff(prior, bundle), 'evaluation': report,
                        'publication_evidence': {**evidence, 'selected_profiles': profiles},
                        'candidate_problems': candidate_review_problems(report, profiles),
-                       'audience_diff': {'added': sorted(set(audience)-set(prior_audience)), 'removed': sorted(set(prior_audience)-set(audience))}}
+                       'assignment_snapshot': assignments,
+                       'routing_simulation': simulation,
+                       'audience_diff': {'added': sorted(set(audience) - assignments.keys()),
+                                         'removed': sorted(assignments.keys() - set(audience)),
+                                         'profile_changes': profile_changes}}
+            if _expected_preview is not None:
+                quality['recipient_impact'] = preview['impact']
             db.execute('INSERT INTO skill_review_quality VALUES (?,?)', (rid, _json(quality)))
             self._event(db,owner,'release.submitted',rid,{'draft_id':draft_id,'revision':draft['revision']})
             return self._receipt(db,owner,request_key,digest,{'request_id':rid,'status':'submitted','message':'已提交，等待管理控制台审批','published':False})
@@ -483,6 +589,7 @@ class SkillAuthoring:
     def review_detail(self, request_id):
         from .conversation_skills import preview
         with closing(self.store.connect()) as db:
+            db.execute('BEGIN')
             r=db.execute('SELECT * FROM skill_review_requests WHERE request_id=?',(request_id,)).fetchone()
             if not r: raise KeyError('申请不存在')
             _,bundle=self._bundle(db,r['draft_id'],r['draft_revision'])
@@ -495,8 +602,12 @@ class SkillAuthoring:
                 report = snapshot.get('evaluation')
                 if report and isinstance(report.get('scores'), dict):
                     snapshot['evaluation'] = {**report, 'display_scores': report_score_counts(report)}
+            check = _assignment_check(db, bundle['manifest']['id'], snapshot) if r['state'] == 'submitted' else None
+            simulation_error = _simulation_check(self.service, bundle, r, snapshot) if check and not check['blocked'] else None
             modes = preview(self.service, bundle, json.loads(r["profiles_json"]))
             return {**self._review_public(r),'bundle':bundle, 'quality': snapshot,
+                    'assignment_check': check,
+                    'simulation_error': simulation_error,
                     'conversation_modes': modes, 'tests':[dict(t) for t in db.execute(
                 "SELECT t.profile,t.prompt,t.output,t.status FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) WHERE e.request_id=?",(request_id,))]}
 
@@ -521,6 +632,16 @@ class SkillAuthoring:
                 report = snapshot.get('evaluation')
                 _,bundle=self._bundle(db,r['draft_id'],r['draft_revision'])
                 if bundle['content_hash']!=r['content_hash']: raise ValueError('申请内容不一致')
+                sid=bundle['manifest']['id']
+                current=db.execute('SELECT * FROM skill_publications WHERE skill_id=?',(sid,)).fetchone()
+                pubrev=current['revision'] if current else 0
+                if pubrev!=r['expected_publication_revision']: raise UserGrantConflict('发布版本已变化，请重新申请')
+                # Recheck in this write transaction even if the reviewer just opened the detail page.
+                check = _assignment_check(db, sid, snapshot)
+                if check['blocked']:
+                    raise UserGrantConflict(check['reason'] + ('重新打开申请可查看最新差异。' if check['changes'] else ''))
+                if error := _simulation_check(self.service, bundle, r, snapshot):
+                    raise UserGrantConflict(error)
                 profiles=json.loads(r['profiles_json']); audience=json.loads(r['audience_json'])
                 tested = {t[0] for t in db.execute(
                     "SELECT t.profile FROM skill_draft_tests t JOIN skill_review_tests e USING(test_id) "
@@ -543,10 +664,6 @@ class SkillAuthoring:
                     snapshot['manual_quality_reason'] = manual_quality_reason
                 db.execute('INSERT INTO skill_review_quality VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET snapshot_json=excluded.snapshot_json',
                            (request_id, _json(snapshot)))
-                sid=bundle['manifest']['id']
-                current=db.execute('SELECT * FROM skill_publications WHERE skill_id=?',(sid,)).fetchone()
-                pubrev=current['revision'] if current else 0
-                if pubrev!=r['expected_publication_revision']: raise UserGrantConflict('发布版本已变化，请重新申请')
                 # Check every recipient at review time; never create identities or grants.
                 # The author is already authenticated; publishing a method needs no business grants.
                 tables={t[0] for t in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -564,12 +681,12 @@ class SkillAuthoring:
                 published=validate_skill_bundle(published['manifest'],published['resources'])
                 db.execute('INSERT INTO skill_versions VALUES (?,?,?,?)',(sid,version,published['content_hash'],_json(published)))
                 # Audience reduction must revoke old bindings, not merely hide the catalog.
-                for cfg in db.execute("SELECT owner,value_json,revision FROM skill_config WHERE owner LIKE 'user:%'").fetchall():
-                    subject=cfg['owner'][5:]; value=json.loads(cfg['value_json'])
-                    if sid in value and subject not in audience:
-                        del value[sid]
-                        db.execute('UPDATE skill_config SET value_json=?,revision=revision+1 WHERE owner=?',(_json(value),cfg['owner']))
-                        db.execute('UPDATE skill_bindings SET revoked=1 WHERE skill_id=? AND user_subject=?',(sid,subject))
+                for subject in snapshot['assignment_snapshot'].keys() - set(audience):
+                    owner = 'user:' + subject
+                    value = self.store.config(owner, db)['value']
+                    del value[sid]
+                    db.execute('UPDATE skill_config SET value_json=?,revision=revision+1 WHERE owner=?', (_json(value), owner))
+                    db.execute('UPDATE skill_bindings SET revoked=1 WHERE skill_id=? AND user_subject=?', (sid, subject))
                 for subject in audience:
                     cfg=self.store.config('user:'+subject,db); value=cfg['value']; old=value.get(sid,{})
                     value[sid]={'profiles':profiles,'source_id':old.get('source_id',''),'detail':old.get('detail','standard')}

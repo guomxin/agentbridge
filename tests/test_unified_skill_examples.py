@@ -58,6 +58,23 @@ def test_named_selection_keeps_conflicts_and_restrictions(lab, extra):
     assert result.get("reply") and not lab.queries
 
 
+@pytest.mark.parametrize("profile", ["single", "batch"])
+def test_pending_profile_pin_cannot_turn_the_directory_example_into_a_write(oa_lab, profile):
+    version = oa_lab.service.skills.current("oa-pending")["manifest"]["version"]
+    pin = {"skill_id": "oa-pending", "version": version, "profile": profile}
+    for _ in range(2):
+        req, opened = oa_lab.open_turn("查询我的 OA 待办", choice=pin)
+        answer = opened["directReply"]
+        assert "样本一" in answer and "样本二" in answer and "办理第 X 项" in answer
+        assert not re.search(r"办理第\s*\d", answer)
+        assert oa_lab.op(req, "finish", turnId=opened["turnId"], snapshotId=opened["snapshotId"],
+                         answer=answer)["allowed"]
+    with oa_lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE profile!='query'").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    assert not oa_lab.oa.writes and not oa_lab.service.skills.load_history(cases.OA_OWNER)
+
+
 def test_disabled_directory_entry_and_duplicate_names_never_trigger_implicit_reselection(lab):
     catalog = shared_catalog(lab.service, reading.OWNER)
     log = next(item for item in catalog["items"] if item["id"] == "log-review")

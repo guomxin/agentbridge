@@ -1,5 +1,6 @@
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
@@ -151,6 +152,90 @@ class SkillAuthoringTests(unittest.TestCase):
         with ThreadPoolExecutor(2) as pool:results=list(pool.map(lambda _:self.approve(r),range(2)))
         self.assertEqual([x['published_version'] for x in results],['1.0.0','1.0.0'])
         self.assertEqual(self.s.skills.config('user:alice')['revision'],1)
+
+    def test_open_review_cannot_restore_revoked_recipient_or_erase_new_assignment(self):
+        from agentbridge.core.mcp_identities import McpIdentityTokenStore
+        McpIdentityTokenStore(self.s.db_path).issue(user_subject='bob', expected_principal_ref='Bob')
+        draft = self.draft()
+        sid = draft['skill_id']
+        self.sample(draft)
+        def share(key):
+            return self.a.submit('alice', draft_id=draft['draft_id'], expected_revision=1, request_key=key,
+                                 reason='共享周报', audience=['alice', 'bob'])
+        self.approve(share('first'))
+        binding = self.s.skills.bind('bob', sid, 'use')
+        request = share('update')
+        rid = request['request_id']
+        seen = self.a.review_detail(rid)
+        self.assertFalse(seen['assignment_check']['blocked'])
+        self.assertEqual(seen['quality']['audience_diff']['added'], [])
+        removed = self.s.skills.save('user:bob', {}, expected_revision=1, actor='admin', reason='撤销分配')
+        with self.assertRaisesRegex(UserGrantConflict, '分配已变化'):
+            self.approve(request, audit_callback=lambda *_: self.fail('不能记录成功审批'))
+        detail = self.a.review_detail(rid)
+        self.assertEqual(detail['state'], 'submitted')
+        self.assertEqual(detail['quality'], seen['quality'])
+        self.assertEqual(detail['assignment_check']['changes'], [
+            {'subject':'bob', 'submitted':{'profiles':['use'], 'source_id':'', 'detail':'standard'}, 'current':None}])
+        self.assertEqual(self.s.skills.config('user:bob'), removed)
+        self.assertEqual(self.s.skills.config('user:alice')['revision'], 1)
+        self.assertEqual(self.s.skills.current(sid)['manifest']['version'], '1.0.0')
+        with self.assertRaises(SkillRejected):
+            self.s.skills.bind('bob', sid, 'use')
+        self.a.withdraw('alice', rid)
+        private = self.submit(draft)
+        self.s.skills.save('user:bob', {sid:{}}, expected_revision=2, actor='admin', reason='重新分配')
+        with self.assertRaisesRegex(UserGrantConflict, '分配已变化'):
+            self.approve(private)
+        self.assertIn(sid, self.s.skills.config('user:bob')['value'])
+        self.a.decide(actor=self.admin, request_id=private['request_id'], decision='changes_requested', reason='核对分配')
+        self.assertEqual(self.approve(share('reviewed'))['published_version'], '1.0.1')
+        with self.assertRaises(SkillRejected):
+            self.s.skills.binding('bob', binding)
+
+    def test_mode_and_default_changes_require_new_review_but_unrelated_edits_do_not(self):
+        draft = self.a.save('alice', proposal={**self.proposal, 'profiles': {'preview': {}, 'fill': {}}}, request_key='two')
+        sid = draft['skill_id']
+        target = {'draft_id': draft['draft_id'], 'expected_revision': 1}
+        for profile in ('preview', 'fill'):
+            sample = self.a.test_start('alice', **target, profile=profile, prompt='合成输入', request_key=profile)
+            self.a.test_result('alice', test_id=sample['test_id'], output='合成回答')
+        def submit():
+            return self.a.submit('alice', **target, reason='复核', request_key=str(uuid4()))
+        self.approve(submit())
+        settings = {'profiles':['preview']}
+        for rev, update in enumerate(({}, {'detail':'brief'}, {'source_id':'limited'}), 1):
+            request = submit()
+            settings.update(update)
+            saved = self.s.skills.save('user:alice', {sid:settings}, expected_revision=rev, actor='admin', reason='更新设置')
+            with self.assertRaisesRegex(UserGrantConflict, '分配已变化'):
+                self.approve(request)
+            self.assertEqual(self.s.skills.config('user:alice'), saved)
+            self.a.withdraw('alice', request['request_id'])
+        request = submit()
+        detail = self.a.review_detail(request['request_id'])
+        self.assertEqual(detail['quality']['audience_diff']['profile_changes'], [
+            {'subject':'alice', 'before':['preview'], 'after':['fill', 'preview']}])
+        self.s.skills.save('user:alice', {sid:settings, 'log-review':{}}, expected_revision=4, actor='admin', reason='其他助手')
+        self.assertEqual(self.approve(request)['published_version'], '1.0.1')
+        values = self.s.skills.config('user:alice')['value']
+        self.assertIn('log-review', values)
+        self.assertEqual(values[sid]['detail'], 'brief')
+        self.assertEqual(values[sid]['source_id'], 'limited')
+        self.assertIsNone(self.a.review_detail(request['request_id'])['assignment_check'])
+
+    def test_legacy_review_without_assignment_snapshot_requires_resubmission(self):
+        draft = self.draft()
+        self.approve(self.submit(draft))
+        request = self.submit(draft)
+        rid = request['request_id']
+        with closing(self.s.skills.connect()) as db, db:
+            db.execute("UPDATE skill_review_quality SET snapshot_json=json_remove(snapshot_json,'$.assignment_snapshot') WHERE request_id=?", (rid,))
+        self.assertTrue(self.a.review_detail(rid)['assignment_check']['blocked'])
+        with self.assertRaisesRegex(UserGrantConflict, '缺少提交时的分配记录'):
+            self.approve(request)
+        self.a.decide(actor=self.admin, request_id=rid, decision='rejected', reason='重新核对')
+        self.assertEqual(self.approve(self.submit(draft))['published_version'], '1.0.1')
 
     def test_automatic_requires_opt_in_and_no_automatic_publication(self):
         with self.assertRaises(PermissionError):self.a.save('alice',proposal=self.proposal,request_key='auto',provenance={'kind':'automatic','scope':'test'})

@@ -232,6 +232,40 @@ export function taskPrimaryAction(result) {
   return {kind:"progress", label:pending.length > 1 ? "查看当前操作" : "查看进度"};
 }
 
+export function workLogExpiryMessage(result) {
+  const check = result.workLogComparison;
+  if (!["expired", "failed"].includes(result.task.status) || check?.profile !== "fill" ||
+      check.expired !== true || !check.readOnly || result.task.summary?.batch) return "";
+  return "填写卡已过期，本卡未提交。请先核对原日期的已有日志。如原任务仍可恢复，请从原任务核对材料后再操作。";
+}
+
+export function oaExpiredPresentation(result, now = Date.now()) {
+  const card = result?.oaExpiredInput, batch = result?.task?.summary?.batch;
+  if (result?.task?.status !== "expired" || card?.card !== "expired_unsubmitted" ||
+      card.scope !== (batch ? "first_item" : "single")) return null;
+  const message = batch ? "本批次在第 1 项核对卡过期时停止，原卡未提交。以下仅说明第 1 项。"
+    : "原核对卡已过期，本卡未提交。";
+  const unknown = {message, outcome:"缺少可核实的后续记录。请先核对 OA，避免重复提交。"};
+  const evidence = card.evidence;
+  const observed = Date.parse(evidence?.observedAt);
+  if (!Number.isFinite(observed)) return unknown;
+  const time = new Intl.DateTimeFormat("zh-CN", {year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", second:"2-digit"}).format(observed);
+  if (evidence.status === "verified_in_other_task" && evidence.method === "complete_pending_absence_and_done_identity") {
+    return {message, outcome:"本人已在另一任务办完此节点，无需重复提交。",
+      basis:"完整待办中已无此项，已办记录与原事项及流程标识一致。", time, timeLabel:"核验时间"};
+  }
+  const expires = Date.parse(evidence.expiresAt);
+  if (["listed", "historical_list"].includes(evidence.status) && evidence.method === "oa.workflow.pending.list" &&
+      Number.isFinite(expires) && expires > observed) {
+    const stale = evidence.status === "historical_list" || expires <= now;
+    return {message, outcome:stale ? "历史清单当时列有此项。清单已过期，当前状态待核对。"
+      : "最近一次查询时此项仍在待办清单中。请先查询最新待办，避免重复提交。",
+      basis:"完整清单中的事项编号和摘要与原选择一致，未复核流程详情。", time, timeLabel:"清单查询时间"};
+  }
+  return unknown;
+}
+
 export function oaLoginPresentation(result) {
   if (result.plan || result.batch) return null;
   const task = result.task;
@@ -270,7 +304,10 @@ export function taskCardStatusForInteraction(state, fallback) {
   );
 }
 
-export function taskCardStatusMessage(status, summary = null) {
+export function taskCardStatusMessage(status, summary = null, detail = null) {
+  if (status === "expired" && summary?.preparation?.kind === "oa_pending_prepare" && !summary?.batch) {
+    return "原卡片已过期。请查看任务详情并核对 OA 状态，避免重复提交。";
+  }
   if (status === 'failed' && summary?.failure?.code === 'ACTION_SOURCE_EXPIRED' && summary?.preparation?.kind === 'oa_pending_query') {
     return '本次查询等待已超过10分钟，请重新发送“查询 OA 待办”获取最新结果。';
   }
@@ -283,21 +320,32 @@ export function taskCardStatusMessage(status, summary = null) {
   const batch = summary?.batch;
   if (batch && Number.isInteger(batch.totalCount) && batch.totalCount > 0) {
     const done = Number(batch.succeededCount) || 0;
-    // The durable batch stops at its first unsuccessful item. failedCount also
-    // includes that item when its outcome is unknown; do not call it a failure.
+    // The durable counter includes a stopped card even after earlier
+    // successes. The current item's recorded state explains that stop.
     const unsuccessful = Number(batch.failedCount) || 0;
+    const current = batch.currentItem;
+    const known = current && current.ordinal === batch.currentOrdinal;
     const unknown = batch.state === "outcome_unknown" ? 1 : 0;
-    const failed = Math.max(0, unsuccessful - unknown);
+    const reason = known && !unknown && unsuccessful > 0 &&
+      ["expired", "canceled", "superseded"].includes(current.state) ? batchItemStatusLabel(current.state) : "";
+    const failed = Math.max(0, unsuccessful - unknown - (reason ? 1 : 0));
     const skipped = Number(batch.skippedCount) || 0;
-    const remaining = Math.max(0, batch.totalCount - done - failed - unknown - skipped);
+    const remaining = Math.max(0, batch.totalCount - done - Math.max(unsuccessful, unknown) - skipped);
     if (batch.state === "succeeded") return `批量事项全部完成，共 ${batch.totalCount} 条。`;
     if (["running", "waiting_user"].includes(batch.state)) {
       return `已确认成功 ${done}/${batch.totalCount} 条，待处理 ${remaining} 条。正在处理第 ${batch.currentOrdinal} 条。`;
     }
-    const progress = `共 ${batch.totalCount} 条：已确认成功 ${done} 条，失败 ${failed} 条，结果未知 ${unknown} 条，未处理 ${remaining} 条${skipped ? `，已跳过 ${skipped} 条` : ""}。`;
-    const current = batch.currentItem;
+    const sameBatch = batch.batchId && detail?.batchId === batch.batchId && detail.state === batch.state &&
+      detail.totalCount === batch.totalCount && detail.currentOrdinal === batch.currentOrdinal;
+    const progress = sameBatch && detail.outcomeText
+      ? `共 ${batch.totalCount} 项，${detail.outcomeText}。`
+      : `共 ${batch.totalCount} 条，已确认成功 ${done} 条${reason ? "，" + reason + " 1 条" : ""}，失败 ${failed} 条，结果未知 ${unknown} 条，未处理 ${remaining} 条${skipped ? `，已跳过 ${skipped} 条` : ""}。`;
     const title = current?.display?.title;
-    const target = title ? `第 ${current.ordinal || batch.currentOrdinal} 条「${title}」` : "当前事项";
+    const ordinal = current?.ordinal || batch.currentOrdinal;
+    const target = ordinal ? `第 ${ordinal} 条${title ? "「" + title + "」" : ""}` : "当前事项";
+    if (reason) {
+      return `${progress}${target}的卡片${reason}，批次已停止。请先核对原事项。${done ? "不要重复办理已成功项。" : ""}`;
+    }
     if (unknown) {
       return `${progress}批次已停止，${target}结果待核对；请先到业务系统核对，核对前不要重复提交。`;
     }
@@ -311,11 +359,11 @@ export function taskCardStatusMessage(status, summary = null) {
       waiting_user: "等待填写并确认本次事项。",
       running: "智能体正在执行已确认的操作。",
       succeeded: "任务已经完成。",
-      partially_succeeded: "部分事项已完成，批次已停止，请查看进度。",
+      partially_succeeded: "部分事项已完成，批次已停止。请先核对各项进度，不要重复办理已成功项。",
       failed: "任务未能完成，请查看进度了解原因。",
       outcome_unknown: "最终结果未能确认，请先到业务系统核对。",
       canceled: "任务已取消。",
-      expired: "任务交互已过期，请重新发起。",
+      expired: "原操作已过期，请先核对办理记录和业务系统状态，避免重复提交。",
       superseded: "任务已被更新的可信交互替换。",
     }[status] || "任务状态已更新。"
   );

@@ -58,7 +58,7 @@ def _digest(t):
     return conv.digest(t["subject"], t["conversation"], t["epoch"], t["id"], t["prompt"], t["answer"])
 
 
-def _text(db, service, row, ticket):
+def _text(db, service, row, ticket, *, weekly_draft=False):
     from .conversation_decisions import permitted
 
     turn = intake.source(db, row, ticket)
@@ -87,6 +87,19 @@ def _text(db, service, row, ticket):
             "SELECT 1 FROM conversation_decisions WHERE turn=? AND reply_hash IS NOT NULL", (turn["id"],)
         ).fetchone()
     ):
+        # Direct receipts normally cannot become writing material. Only a
+        # quoted nonempty draft whose signed read was revalidated above can
+        # feed the explicit text-only weekly writer.
+        if weekly_draft and db.execute(
+            """SELECT 1 FROM conversation_decisions d
+               JOIN conversation_provenance p ON p.turn=d.turn AND p.source=d.turn
+               WHERE d.turn=? AND json_extract(d.skill,'$.id')='log-review'
+               AND json_extract(d.proof,'$.weekly.mode')='draft'
+               AND json_array_length(d.proof,'$.weekly.visible')>0
+               AND d.reply_hash=json_extract(d.proof,'$.weekly.answer_sha256')""",
+            (turn["id"],),
+        ).fetchone():
+            return turn
         return None
     return turn
 
@@ -171,7 +184,7 @@ def _point(db, row, original, kind):
     )
 
 
-def plan(db, service, claim):
+def plan(db, service, claim, *, writer=False):
     """Resolve a quote/version before admitting any model work. Return a direct decision or one exact pair."""
     row = claim.row
     ctx = row.get("context")
@@ -193,7 +206,9 @@ def plan(db, service, claim):
             return None, None
         if output.blocked(db, quoted):
             return direct(output.NO_DRAFT, "reselect", "document_reselect", purpose="document"), None
-    quote = _text(db, service, row, selected) if selected else None
+    weekly_draft = (writer and ctx["selection"] == "reply" and enabled("derived-read")
+                    and re.fullmatch(r"(?:请)?写(?:一份)?周报[，,]只根据我引用的原文", text))
+    quote = _text(db, service, row, selected, weekly_draft=weekly_draft) if selected else None
     if selected and not quote:
         return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     if selected:

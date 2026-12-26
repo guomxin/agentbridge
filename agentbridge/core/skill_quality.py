@@ -181,8 +181,8 @@ def report_score_counts(report):
     return scores
 
 
-def _candidate_case_results(report, cases):
-    """Require the complete candidate matrix, independently of score summaries."""
+def variant_case_results(report, cases, variant):
+    """Require the complete variant matrix, independently of score summaries."""
     repeats, rows = report.get('repeats'), report.get('rows')
     if type(repeats) is not int or not 1 <= repeats <= 3 or not isinstance(rows, list):
         raise ValueError('评测行或重复次数不完整')
@@ -191,7 +191,7 @@ def _candidate_case_results(report, cases):
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError('评测行无效')
-        if row.get('variant') != 'candidate':
+        if row.get('variant') != variant:
             continue
         index, repeat = row.get('case'), row.get('repeat')
         if type(index) is not int or type(repeat) is not int:
@@ -209,6 +209,10 @@ def _candidate_case_results(report, cases):
     if set(found) != expected:
         raise ValueError('评测行未覆盖全部样例与重复次数')
     return [all(found[index, repeat] for repeat in range(repeats)) for index in range(len(cases))]
+
+
+def _candidate_case_results(report, cases):
+    return variant_case_results(report, cases, 'candidate')
 
 
 def candidate_matrix_passed(report):
@@ -266,7 +270,7 @@ def publication_evidence(bundle, revision, tested_profiles, report):
     return {'schema': 'agentbridge.skill-publication-evidence.v1', 'revision': revision,
             'content_hash': bundle['content_hash'], 'report_job_id': report.get('job_id') if report else None,
             'basis': 'latest_complete_report_only',
-            'shared': {'passed': not bool(reason), 'blocked': bool(reason), 'reason': reason,
+            'shared': {'passed': bool(shared_indexes) and not reason, 'blocked': bool(reason), 'reason': reason,
                        'case_indexes': shared_indexes}, 'profiles': profiles}
 
 

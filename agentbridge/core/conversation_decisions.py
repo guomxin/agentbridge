@@ -56,7 +56,7 @@ def preference(db, cid):
     return json.loads(row[0]) if row else None
 
 
-def set_preference(db, subject, cid, choice):
+def set_preference(db, subject, cid, choice, *, preserve=""):
     db.execute("DELETE FROM conversation_preferences WHERE conversation=?", (cid,))
     if choice:
         db.execute("INSERT INTO conversation_preferences VALUES(?,?)", (cid, json.dumps(choice)))
@@ -69,7 +69,30 @@ def set_preference(db, subject, cid, choice):
     for row in db.execute(
         "SELECT surface FROM conversation_cursors WHERE subject=? AND active=?", (subject, cid)
     ).fetchall():
-        conv.point(db, subject, row[0], cid)
+        conv.point(db, subject, row[0], cid, preserve=preserve)
+
+
+def _reset_preference(db, claim):
+    """Compare the accepted context and the active setting under one write lock."""
+    row = claim.row
+    subject, cid = row["subject"], row["conversation"]
+    surface = "web" if row["channel"] == "web" else row["endpoint"]
+    head = conv.cursor(db, subject, surface)
+    if claim.choice or row["context"].get("selected") or row["context"].get("selection") == "reply":
+        return quality.direct("请取消引用和本轮助手选择后单独发送「恢复会话自动匹配」。未更改设置。",
+                              "clarify", "skill_conflict")
+    if (head["active"] != cid or head["revision"] != row["cursor_revision"]
+            or preference(db, cid) != claim.preference):
+        return quality.direct("会话或默认设置已变化，未更改设置。请先发送「查看会话默认助手」。",
+                              "reselect", "skill_changed")
+    if claim.preference:
+        set_preference(db, subject, cid, None, preserve=row["id"])
+        # Legacy cursors advance on a settings change. Preserve only this
+        # authenticated settings reply, never another pending business turn.
+        revision = conv.cursor(db, subject, surface)["revision"]
+        if revision != head["revision"]:
+            db.execute("UPDATE conversation_turns SET cursor_revision=? WHERE id=?", (revision, row["id"]))
+    return quality.direct("已恢复本会话的助手自动匹配。", "continue", "skill_directory")
 
 
 def erase(db, cid):
@@ -120,13 +143,21 @@ def _check_single_permitted(db, service, cur, cache):
             (cur["id"],),
         ).fetchall()
     )
-    if (
-        dec_row
-        and dec_row["skill"] is not None
-        and (dec_row["reply_hash"] is None or dec_row["system_hash"] is not None)
-        and cur["id"] not in prov_rows
-    ):
-        return False, ()
+    if dec_row and dec_row["skill"] is not None and cur["id"] not in prov_rows:
+        # Fixed OA replies may carry a private editor revision. A fixed
+        # log reply still needs its own source edge even if the proof is lost.
+        if dec_row["reply_hash"] is None or dec_row["system_hash"] is not None:
+            return False, ()
+        try:
+            descriptor = json.loads(dec_row["skill"])
+            if not isinstance(descriptor, dict) or descriptor.get("source_id") or descriptor.get("conversation_mode") == "logs":
+                return False, ()
+            if dec_row["proof"] is not None:
+                receipt = json.loads(dec_row["proof"])
+                if not isinstance(receipt, dict) or set(receipt) != {"opinion"}:
+                    return False, ()
+        except (ValueError, TypeError):
+            return False, ()
     for source, proof in prov_rows.items():
         if source not in cache:
             try:
@@ -370,7 +401,9 @@ def _prepare(db, service, claim, decision):
     writing = (decision.get("skill") if decision.get("instructions")
                and not decision.get("clearHistory") and not decision["skill"].get("source_id") else None)
     if not decision or writing:
-        notice, reference = conversation_documents.plan(db, service, claim)
+        notice, reference = conversation_documents.plan(
+            db, service, claim, writer=bool(writing and writing["profile"] == "use")
+        )
         if notice:
             decision = notice
     if "logPrior" in decision:
@@ -393,6 +426,24 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Unsafe reply")
         payload["directReply"] = reply
         reply = digest(reply)
+        if "proof" in decision:
+            # Central weekly extracts and private empty-result instructions
+            # have the same source dependencies as a model-assisted read.
+            proof, descriptor = decision["proof"], decision["skill"]
+            fixed = proof.get("weekly") or proof.get("empty_read")
+            if (proof["turn_id"] != tid or not fixed or fixed["answer_sha256"] != reply
+                    or ("weekly" in proof and descriptor["id"] != "log-review")
+                    or ("weekly" not in proof and (row["channel"] != "telegram" or proof["matching"] != 0))
+                    or proof["capability"] != skills.QUERY
+                    or not proof["source_id"] or any(proof[key] != descriptor[key]
+                        for key in ("version", "profile", "content_hash", "source_id"))):
+                raise ValueError("Inconsistent log receipt")
+            # A verified direct response still performed the scoped follow-up
+            # read. It has no model context batch to record this observation.
+            if decision.get("logPrior"):
+                db.execute("""UPDATE conversation_turn_contexts
+                    SET usage=json_set(COALESCE(usage,'{}'),'$.newLogRead',json('true'))
+                    WHERE turn=?""", (tid,))
     elif decision.get("material"):
         material=decision["material"]
         payload["media"]=material
@@ -424,7 +475,7 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Inconsistent skill binding")
     history = []
     cache = memory.scope(row)
-    has_skill = bool(system) and "media" not in payload
+    has_skill = (bool(system) and "media" not in payload) or bool(proof and (proof.get("weekly") or proof.get("empty_read")))
     if not reply and "media" not in payload:
         items = []
         if (writing or (not decision and reference is None)) and not compaction.only_current(claim.message):
@@ -643,6 +694,11 @@ def resolve_claim(store, service, host, token, claim):
             with store_transaction(store) as db:
                 if _live(db, claim):
                     return _prepare(db,service,claim,selection)
+            return STOP
+        if claim.message.strip().rstrip("。.！!") == skills.directory.RESET:
+            with store_transaction(store) as db:
+                if _live(db, claim) and skills._authorized(service, row["subject"], token, host):
+                    return _prepare(db, service, claim, _reset_preference(db, claim))
             return STOP
         if not claim.choice:
             with store_transaction(store) as db:

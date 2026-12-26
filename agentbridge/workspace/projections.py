@@ -303,7 +303,14 @@ class WorkspaceProjectionsMixin:
         from agentbridge.workspace.credential_health import preparation_health
         delivery = preparation_health(self.service, task)
         business = self._business_task_presentation(account, task, interactions)
+        if include_history and task["status"] == "expired":
+            from agentbridge.workspace.oa_expired import presentation as expired_input
+            evidence = expired_input(self.service, account["user_subject"], task)
+            if evidence:
+                business["oaExpiredInput"] = evidence
         from agentbridge.core.oa_batch_remaining import remaining_presentation
+        from agentbridge.workspace.work_log_comparison import offer
+        comparison = offer(self.service, account, task, plan) if include_history else None
         from agentbridge.workspace.oa_history import grouping as history_grouping, presentation as history_presentation
         history_query = history_presentation(self.service, account["user_subject"], task_id)
         grouping = history_grouping(self.service, account["user_subject"], task, history_query, plan=plan, batch=batch)
@@ -311,6 +318,7 @@ class WorkspaceProjectionsMixin:
             "task": self._public_tasks(account, [task])[0],
             **({"expiredOaLoginInstance": login_instance} if login_instance and task["status"] == "expired" else {}),
             "oaHistoryQuery": history_query,
+            **({"workLogComparison": comparison} if comparison else {}),
             **({"oaHistoryGrouping": grouping} if grouping is not None else {}),
             "actionableResults": self.actionable_results(account, task_id),
             "actionableSourceTaskIds": actionable_sources,

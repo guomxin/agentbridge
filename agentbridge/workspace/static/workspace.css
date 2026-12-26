@@ -2748,6 +2748,11 @@ td {
   overflow-wrap: anywhere;
 }
 .skill-example:hover { border-color: var(--accent-border); }
+.skill-issues { margin-block: 12px; }
+.skill-issues section { padding-block: 12px; border-top: 1px solid var(--line); }
+.skill-issues section p { margin: 6px 0; }
+.skill-issues select, .skill-issues button { margin: 4px 6px 4px 0; max-width: 100%; white-space: normal; }
+.skill-issues section > div:not(:empty) { margin-top: 8px; padding: 10px; background: var(--accent-soft); border-radius: 8px; }
 #skill-authoring, #skill-list { min-width: 0; overflow-wrap: anywhere; }
 #skill-authoring, .skill-card { font-size: 14px; }
 #skill-authoring h3, .skill-card h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; color: var(--ink-strong); }
@@ -2894,6 +2899,22 @@ td {
 .oa-pending-recovery {display:grid;gap:10px;margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--soft)}
 .oa-pending-recovery[hidden], .oa-pending-recovery [hidden] {display:none}
 .oa-pending-recovery p {margin:0;line-height:1.6}
+.work-log-comparison:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 16px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.work-log-comparison p {margin: 0; line-height: 1.6; white-space: pre-wrap;}
+.work-log-comparison button {justify-self: start;}
+.work-log-comparison article {padding: 10px 0; border-top: 1px solid var(--line);}
+.work-log-comparison article strong {color: var(--accent-dark);}
 .oa-pending-recovery button {justify-self:start}
 .oa-recovery-risk {display:flex;align-items:flex-start;gap:9px;min-width:0;line-height:1.6;font-size:13px}
 .oa-recovery-risk input[type="checkbox"] {flex:0 0 1rem;width:1rem;height:1rem;min-width:1rem;padding:0;margin:3px 0 0;box-shadow:none}
@@ -3218,6 +3239,8 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 .shared-message-context button:hover { text-decoration: underline; }
 .shared-message-context details { flex: 1 1 210px; min-width: 0; }
 .shared-message-context summary { cursor: pointer; padding: 4px; }
+.shared-message-context .weekly-editor[open] { flex-basis: 100%; }
+.weekly-editor textarea { display: block; width: 100%; min-height: 12rem; margin: 8px 0; resize: vertical; box-sizing: border-box; }
 .shared-versions { max-height: 14rem; overflow: auto; }
 .shared-versions > div { display: flex; align-items: center; gap: 6px; padding: 5px; flex-wrap: wrap; }
 .shared-versions span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }

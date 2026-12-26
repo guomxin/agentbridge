@@ -988,6 +988,18 @@ class AdminHttpServerTests(unittest.TestCase):
                 for choice in ("changes_requested", "rejected"):
                     next_id = submit(choice)
                     self.assertEqual(post({"request_id":next_id, "decision":choice, "reason":"请先修正问题"})[0], 200)
+                pending = submit("stale-assignment")
+                path = "/api/skill-reviews?id=" + pending
+                _, _, opened = _request(port, "GET", path, cookies=cookies["admin"])
+                self.assertFalse(opened["assignment_check"]["blocked"])
+                service.skills.save("user:author", {}, expected_revision=1, actor="admin", reason="撤销分配")
+                stale = {**decision, "request_id":pending, "problem_resolutions":{"0:2:candidate":"已复核"}}
+                self.assertEqual(post(stale)[0], 409)
+                _, _, refreshed = _request(port, "GET", path, cookies=cookies["admin"])
+                self.assertTrue(refreshed["assignment_check"]["blocked"])
+                self.assertIsNone(refreshed["assignment_check"]["changes"][0]["current"])
+                self.assertEqual(refreshed["state"], "submitted")
+                self.assertEqual(post({"request_id":pending, "decision":"changes_requested", "reason":"核对范围"})[0], 200)
             finally:
                 server.shutdown(); server.server_close(); thread.join(timeout=5)
 

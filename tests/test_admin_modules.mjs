@@ -294,6 +294,53 @@ test('approval requires every frozen problem reason while return and rejection r
   assert.equal(skillReviewDecision(values,'legacy').problem_resolutions,undefined,'old requests with no known problems remain compatible');
 });
 
+test('skill reviews distinguish proposed changes from live assignment conflicts and keep return available',async()=>{
+  const {skillAssignmentCheckHtml, skillReviewChoicesHtml}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
+  const frozen = {diagnostics:{message:'',checks:[]},diff:[],audience_diff:{added:['bob'],removed:[],
+    profile_changes:[{subject:'<alice>',before:['preview'],after:['fill','preview']}]}};
+  const quality = skillReviewQualityHtml(frozen);
+  assert.match(quality,/相对提交时的分配.*bob/);
+  assert.match(quality,/拟调整 &lt;alice&gt; 的模式，从 preview 改为 fill、preview/);
+  const previous={profiles:['preview','fill'],source_id:'source_a',detail:'standard'};
+  const changed={blocked:true,reason:'分配已变化，不能批准',changes:[
+    {subject:'<alice>',submitted:previous,current:{profiles:['preview'],source_id:'source_b',detail:'brief'}},
+    {subject:'bob',submitted:previous,current:null}]};
+  const html = skillAssignmentCheckHtml(changed);
+  assert.match(html,/提交时分配.*当前分配/);
+  assert.match(html,/&lt;alice&gt;.*preview、fill.*source_a.*标准.*preview.*source_b.*简要/);
+  assert.match(html,/bob.*未分配/);
+  assert.doesNotMatch(html,/<alice>/);
+  const legacy={blocked:true,reason:'旧申请缺少提交时的分配记录',changes:[]};
+  assert.match(skillAssignmentCheckHtml(legacy),/旧申请/);
+  for(const check of [legacy,changed,undefined]){
+    const choices=skillReviewChoicesHtml(check);
+    assert.match(choices,/退回修改.*拒绝/s);
+    assert.doesNotMatch(choices,/approve|reviewed_tests/);
+  }
+  assert.equal(skillAssignmentCheckHtml({blocked:false}),"");
+  assert.match(skillReviewChoicesHtml({blocked:false}),/通过并发布/);
+});
+
+test('release simulations separate untested cases and block approval if the evidence has changed',async()=>{
+  const {skillSimulationHtml, skillReviewChoicesHtml}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
+  const report = {reasons:['shared','business'],version:'1.0.2',profiles:[{profile:'<restricted>',cases:[
+    {key:'explicit',status:'untested'}, {key:'unassigned',status:'failed'}, {key:'outdated',status:'passed'}]}]};
+  const html=skillSimulationHtml({routing_simulation:report,evaluation:{cases:[{kind:'trigger',expected_trigger:true}]}},'模拟未通过<原因>');
+  assert.match(html,/共享、涉及业务 · 目标版本 1.0.2/);
+  assert.match(html,/&lt;restricted&gt; · 通过 1 项，未通过 1 项，未测 1 项/);
+  assert.match(html,/未分配时拒绝 · 未通过/);
+  assert.match(html,/按指定版本和模式选中 · 未测/);
+  assert.match(html,/应该触发 1，不应触发 未测/);
+  assert.match(html,/未调用下游/);
+  assert.match(html,/模拟未通过&lt;原因&gt;/);
+  assert.doesNotMatch(html,/<restricted>|<原因>/);
+  assert.match(skillSimulationHtml({routing_simulation:null}),/个人纯文字使用/);
+  assert.match(skillSimulationHtml({}),/未记录/);
+  const choices=skillReviewChoicesHtml({blocked:false},'模拟结果已变化');
+  assert.doesNotMatch(choices,/approve|reviewed_tests/);
+  assert.match(choices,/退回修改.*拒绝/s);
+});
+
 test('skill reviews keep pending visible and history can load further pages and retry failures',async()=>{
   const {renderSkillReviewList}=await import('../agentbridge/admin/static/admin_skill_reviews.mjs');
   const nodes=new Map();
@@ -406,4 +453,40 @@ test('legacy task impact separates expired inputs from live and uncertain tasks'
     host:'pi', channel:'workspace', loads:1, rejected:0, partial_reads:0, empty_reads:0, optional_reads:0,
     mean_elapsed_ms:null, waiting:2, succeeded:3, failed:4, expired:5, unknown:6, other:7}]});
   assert.match(usage, /2 \/ 3 \/ 5 \/ 6 \/ 4 \/ 7/);
+});
+
+test("server task controls show all-history counts, scope and paging even with no rows", async () => {
+  const {taskPageControls} = await import("../agentbridge/admin/static/admin_presentation.mjs");
+  const page = {matched:311,total:311,offset:0,limit:300,counts:{outcome_unknown:11}};
+  const html = taskPageControls(page,"",null);
+  assert.match(html,/全部历史任务/);
+  assert.match(html,/结果未知（11）/);
+  assert.match(html,/data-task-offset="300" >下一页/);
+  const last = taskPageControls({...page,offset:300},"",null);
+  assert.match(last,/301–311/);
+  assert.match(last,/disabled>下一页/);
+  const empty = taskPageControls({...page,matched:0},"waiting_user",{skill:"<script>",version:"1",profile:"review"});
+  assert.match(empty,/没有匹配任务/);
+  assert.match(empty,/waiting_user" selected/);
+  assert.doesNotMatch(empty,/<script>/);
+});
+
+test("expiry components, unknown review reasons and receipt denominators are read only", async () => {
+  const {taskPageControls,taskReason} = await import("../agentbridge/admin/static/admin_presentation.mjs");
+  const {renderSkillUsage} = await import("../agentbridge/admin/static/admin_skill_reviews.mjs");
+  const page = {matched:3,total:10,offset:0,limit:300,counts:{expired:9},
+    expiry:{input_expired:4,created_only:3,other_expired:2}};
+  const html = taskPageControls(page,"created_only",null);
+  assert.match(html,/已过期（9）/);
+  assert.match(html,/value="created_only" selected>过期 · 仅创建任务（3）/);
+  assert.match(html,/无法据此判断/);
+  assert.match(taskReason({created_only:true}),/未进入业务操作/);
+  assert.match(taskReason({review_category:"需人工确认",review_reason:"需恢复登录"}),/需人工确认 · 需恢复登录/);
+  const usage = renderSkillUsage({loads:3, tasks:2, first_load:"2026-12-01",last_load:"2026-12-02",
+    groups:[{loads:3,presented:1,version:'2.0',rejected:0,tasks:2,mean_elapsed_ms:3000,timed_tasks:1,created_only:1}]});
+  assert.match(usage,/最近 3 条加载记录，关联 2 个任务/);
+  assert.match(usage,/3 \/ 0 \/ 1/);
+  assert.match(usage,/3.0 秒（1 条）/);
+  assert.match(usage,/没有凭据时无法判断/);
+  assert.doesNotMatch(usage,/undefined|NaN/);
 });

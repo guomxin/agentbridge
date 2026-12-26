@@ -654,7 +654,7 @@ def _execute_work_log(service, subject, token, host, claim, args, *, profile: st
             raise worklog.WorkLogRequestError("工时或项目与原话不一致。请明确工时和项目，或留到填写卡中补充。")
     else:
         # Read-only downgrade must discard all proposed write fields.
-        parsed = {k: parsed[k] for k in ("log_date", "collections")}
+        parsed = {k: parsed[k] for k in ("log_date", "collections", "refresh") if k in parsed}
         parsed["profile"] = "preview"
     catalog, _ = skills._catalog(service, subject)
     item = next((i for i in catalog["items"] if i["id"] == "oa-work-log"), None)

@@ -14,6 +14,8 @@ from . import conversation_compaction, conversation_context, conversation_log_ev
 from . import conversations as conv
 from .business_skills import SkillRejected
 from . import conversation_skill_logs as logs
+from . import conversation_log_weekly as weekly
+from .conversation_controls import enabled
 
 _REWRITE = re.compile(
     r"(?:请|帮我|请帮我)?(?:只|仅)?(?:把|将)?(?:刚才|上面|以上|上一条|这份|之前|这条|这个|那份)?(?:的)?"
@@ -88,10 +90,15 @@ class Followup:
     when: str | None = None
     capability: str | None = None
     single_parent: bool = False
+    number: int | None = None
 
 
 def interpret(text):
     """Consume the whole follow-up. An unsupported modifier cannot disappear."""
+    if match := weekly.CITATION.fullmatch(text):
+        return Followup("citation", capability=logs.QUERY, number=int(match[1]))
+    if re.match(r"(?:请)?(?:查看|复核|核对)(?:周报|补查)?(?:的)?依据(?:第)?[0-9]", text):
+        return Followup("invalid_citation")
     formatting = re.sub(rf"^(?:{_NO_LOOKUP})(?:,|(?=只|仅|把|将|改写))|[,。](?:{_NO_LOOKUP})[。!]?$", "", text)
     if _REWRITE.fullmatch(formatting) or re.fullmatch(r"(?:只|仅)(?:改写|润色|改格式)[。!]?", formatting):
         return Followup("rewrite")
@@ -130,8 +137,13 @@ def _window(db, row, proof):
     ).fetchone()
     page = json.loads(receipt[0]) if receipt and receipt[0] else None
     summary = json.loads(receipt[1]) if receipt and receipt[1] else None
+    compare = proof.get("weekly", {}).get("mode") == "compare"
+    if compare:
+        _require(weekly.valid_windows(proof, summary), _SOURCE)
+    last = proof["weekly"]["windows"][-1] if compare else proof
     _require(
-        page and all(page.get(k) == proof.get(k) for k in ("start_date", "end_date_exclusive", "capability"))
+        page and page.get("capability") == proof.get("capability")
+        and all(page.get(k) == last.get(k) for k in ("start_date", "end_date_exclusive"))
         and summary and summary.get("stop") == "end"
         and summary.get("transport") == logs.LOSSLESS
         and summary.get("coverage") == ("complete" if proof.get("matching") else "empty")
@@ -140,21 +152,36 @@ def _window(db, row, proof):
         and all(summary.get(k) == proof.get(k) for k in ("matching", "parents", "pinned", "capability")),
         _SOURCE,
     )
+    if proof["matching"] == 0:
+        # Empty across all requested periods, not just the last returned
+        # page. No fragment request or pagination can belong to an empty set.
+        _require(page.get("coverage") == "empty" and page.get("matching") == page.get("returned") == 0
+                 and summary.get("fragments") == 0 and all(
+                     summary.get(key) == (2 if compare else 1) for key in ("pages", "requested", "calls", "received")
+                 ), _SOURCE)
     try:
         start, end = (date.fromisoformat(proof[k]) for k in ("start_date", "end_date_exclusive"))
     except (ValueError, TypeError, KeyError) as exc:
         raise SkillRejected(_SOURCE, _CLARIFY) from exc
     days = (end - start).days
-    _require(days == 1 or (start.weekday() == 0 and 1 < days <= 7), _SOURCE)
+    if compare:
+        _require(start.weekday() == 0 and 7 < days <= 14, _SOURCE)
+    else:
+        _require(days == 1 or (start.weekday() == 0 and 1 < days <= 7), _SOURCE)
     return start.isoformat(), end.isoformat()
 
 
 def _owner(root, proof, catalog):
     """Recheck the original prompt, including any filters an old parser missed."""
-    from .conversation_skills import _question
+    from .conversation_skills import _decision, _question
 
     source = proof["source_id"]
-    question = _question({"status": "selected"}, root["prompt"])
+    # Reconstruct the original selector, including the assigned name or ID.
+    # Current defaults cannot supply a missing choice on the original turn.
+    choice = json.loads(root["choice"]) if root["choice"] else None
+    selector = _decision(catalog, root["prompt"], choice, None)
+    _require(selector["status"] in ("ordinary", "selected"), _SOURCE)
+    question = _question(selector, root["prompt"])
     text = skill_turn._normalize(question)
     owners = skill_turn._OWNER.findall(text)
     _require(
@@ -163,10 +190,15 @@ def _owner(root, proof, catalog):
         and proof["owner_anchor"]["selection"] == conv.digest(root["id"], source, owners[0]),
         _SOURCE,
     )
-    if not _CHANGE.fullmatch(text):
+    if "weekly" in proof:
+        _require(proof["weekly"]["prompt_hash"] == conv.digest(root["id"], root["prompt"]), _SOURCE)
+    elif not _CHANGE.fullmatch(text):
         original_day = datetime.fromtimestamp(root["created"], ZoneInfo("Asia/Shanghai")).date()
         try:
-            original = logs.scope_for(catalog, question, [source], source, original_day)
+            original = logs.scope_for(
+                catalog, question, [source], source, original_day,
+                explicit_source=selector.get("source_id") == source,
+            )
         except SkillRejected as exc:
             raise SkillRejected(_SOURCE, _CLARIFY) from exc
         if root["id"] == proof["turn_id"]:
@@ -175,7 +207,7 @@ def _owner(root, proof, catalog):
                 and bool(original.get("project_id")) == bool(proof.get("project_anchor")),
                 _SOURCE,
             )
-    return owners[0]
+    return owners[0], question
 
 
 def identify(claim, scope):
@@ -183,6 +215,43 @@ def identify(claim, scope):
         "root": claim.row["id"],
         "selection": conv.digest(claim.row["id"], scope["source_id"], scope["owner_id"]),
     }
+
+
+def historical_retry(db, turn, proof, skill, catalog, choice):
+    """Recover only a fully anchored original empty query, without replaying it."""
+    from .chat_mirror import public_mirror_text
+    from .conversation_turns import _hash
+
+    try:
+        source = proof["source_id"]
+        item = next((i for i in catalog["items"] if i["id"] == "log-review"), None)
+        _require(item and skill["id"] == item["id"] and proof["turn_id"] == turn["id"]
+                 and proof["profile"] == "review" and item["version"] == proof["version"]
+                 and proof["owner_anchor"]["root"] == turn["id"]
+                 and source in item["profiles"]["review"]["sources"]
+                 and not proof["pinned"] and proof["matching"] == 0 and proof["capability"] == logs.QUERY
+                 and _hash(turn["prompt"]) == turn["input_hash"], _SOURCE)
+        start, end = _window(db, turn, proof)
+        owner, question = _owner({**turn, "choice": choice}, proof, catalog)
+        if proof.get("weekly"):
+            day = datetime.fromtimestamp(turn["created"], ZoneInfo("Asia/Shanghai")).date()
+            original = weekly.selection(catalog, {"source_id": source}, question, day, explicit=True)
+            _require(original and original[2]["weekly"] == proof["weekly"]["mode"], _SOURCE)
+            scope = original[2]
+            _require(scope["start_date"] == start and scope["end_date_exclusive"] == end, _SOURCE)
+        else:
+            _require(not _CHANGE.fullmatch(skill_turn._normalize(question)), _SOURCE)
+            scope = dict(source_id=source, owner_id=owner, start_date=start, end_date_exclusive=end)
+        if anchor := proof.get("project_anchor"):
+            project = logs.project(skill_turn._normalize(question))
+            _require(project and anchor["root"] == turn["id"] and
+                     anchor["selection"] == conv.digest(turn["id"], source, project), _SOURCE)
+            scope["project_id"] = project
+        return public_mirror_text(
+            logs.retry_command(item, "review", scope, question, catalog["source_names"][source]), maximum=2000
+        )
+    except (KeyError, TypeError, ValueError, PermissionError):
+        return None
 
 
 def _source(db, service, claim):
@@ -241,6 +310,12 @@ def _source(db, service, claim):
 def resolve(service, claim, question, decision, catalog, today):
     text = skill_turn._normalize(question)
     request = interpret(text)
+    citation = request and request.action == "citation"
+    if request and request.action in ("citation", "invalid_citation"):
+        context = claim and claim.row.get("context")
+        if not (citation and enabled("derived-read") and context
+                and context.get("selection") == "reply" and context.get("selected")):
+            raise SkillRejected(_SOURCE, weekly.REFERENCE)
     if not claim or not claim.row.get("context"):
         return
     if not request:
@@ -259,6 +334,8 @@ def resolve(service, claim, question, decision, catalog, today):
         db.execute("BEGIN")
         result = _source(db, service, claim)
         if not result:
+            if citation:
+                raise SkillRejected(_SOURCE, weekly.REFERENCE)
             if _SUSPICIOUS.search(text) and len(logs._RELATIVE.findall(text) + skill_turn._DAY.findall(text)) > 1:
                 _require(False, _SCOPE)
             if ("日志" in text or comment or switch or logs.comments(text)
@@ -266,6 +343,10 @@ def resolve(service, claim, question, decision, catalog, today):
                 _require(False, _SOURCE)
             return
         prior, proof = result
+        if citation and prior["id"] != proof["turn_id"]:
+            raise SkillRejected(_SOURCE, weekly.REFERENCE)
+        if not rewrite and bool(proof.get("weekly")) != bool(citation):
+            raise SkillRejected(_SOURCE, weekly.REFERENCE)
         source = proof["source_id"]
         _require(
             decision.get("id", "log-review") == "log-review"
@@ -282,12 +363,13 @@ def resolve(service, claim, question, decision, catalog, today):
         _require(anchor, _SOURCE)
         row = claim.row
         root = db.execute(
-            """SELECT prompt,id,created FROM conversation_turns WHERE id=? AND subject=? AND conversation=?
+            """SELECT prompt,id,created,(SELECT choice FROM conversation_decisions WHERE turn=t.id) AS choice
+               FROM conversation_turns t WHERE id=? AND subject=? AND conversation=?
                       AND epoch=? AND state='answered' AND ticket<?""",
             (anchor["root"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
         ).fetchone()
         _require(root, _SOURCE)
-        owner = _owner(root, proof, catalog)
+        owner, original_question = _owner(root, proof, catalog)
         try:
             parent = conversation_log_evidence.unseal(service, row, proof)
         except ValueError as exc:
@@ -312,6 +394,8 @@ def resolve(service, claim, question, decision, catalog, today):
         if request.when:
             start, end = logs.window(request.when, today)
         scope = dict(source_id=source, owner_id=owner, start_date=start, end_date_exclusive=end)
+        if citation:
+            scope = weekly.cited_scope(scope, catalog, proof, root, parent, request.number, original_question)
         project_anchor = proof.get("project_anchor")
         if switch and not new_owner:
             scope["project_id"] = logs.project(text)
@@ -348,6 +432,7 @@ def resolve(service, claim, question, decision, catalog, today):
             "prior": prior["id"],
             "anchor": anchor,
             "project_anchor": project_anchor,
+            **({"prompt_hash": proof["weekly"]["prompt_hash"]} if citation else {}),
         }
 
 
