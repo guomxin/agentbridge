@@ -273,3 +273,24 @@ def test_builtin_category_is_confirmed_aggregated_and_revocable_before_share(pub
     a.store.save('global', {sid:'disabled'},expected_revision=0,actor='admin',reason='fixture')
     with pytest.raises(KeyError):
         confirm(a, pending)
+
+
+def test_reopened_issue_preserves_failed_baseline_and_needs_another_change(published):
+    a, sid, draft = published
+    fid, _ = feedback(a, sid)
+    confirm(a, preview(a, fid))
+    row = handle(a, draft, inbox(a, draft)['items'][0], 'working')
+    _, updated = publish(a, draft)
+    handle(a, updated, row, 'fixed', fixed_version='1.0.1')
+    a.workbench.evaluate('alice', **updated, cases=[row['example']], request_key='failed')
+    for _ in range(20):
+        if not a.workbench.run_once(lambda *_: {'text':'已完成'}):
+            break
+    previous = {'version':'1.0.1', 'retest':'failed'}
+    assert action(a, 'bob', {'action':'reopen', 'feedback_id':fid, 'expected_issue_revision':3})['last_fix'] == previous
+    working = handle(a, updated, inbox(a, updated)['items'][0], 'working')
+    assert working['last_fix'] == previous and not working['fix_candidate']
+    with pytest.raises(UserGrantConflict):
+        handle(a, updated, working, 'fixed', fixed_version='1.0.1')
+    _, changed = publish(a, updated)
+    assert handle(a, changed, working, 'fixed', fixed_version='1.0.2')['retest'] == 'unverified'

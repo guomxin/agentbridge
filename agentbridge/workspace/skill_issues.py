@@ -153,9 +153,26 @@ def _public(db, row, *, author):
         result['retest'] = _retest(db, row, progress['fixed_version'], example, last['created_at'])
     if not author and progress['state'] in ('fixed', 'dismissed'):
         result['revision'] = progress['revision']
+    newer = row['newer']
+    if last and progress['state'] != 'fixed':
+        previous = db.execute("""SELECT e.created_at, p.published_version,
+                   live.draft_revision > p.draft_revision AND live.content_hash != p.content_hash
+                   AND live.expected_publication_revision > p.expected_publication_revision AS newer
+            FROM skill_authoring_events e
+            JOIN skill_review_requests p ON p.draft_id=? AND p.owner_subject=e.owner_subject AND p.state='published'
+              AND p.published_version=json_extract(e.payload_json,'$.fixed_version')
+            JOIN skill_review_requests live ON live.draft_id=p.draft_id AND live.state='published'
+              AND live.published_version=?
+            WHERE e.kind='issue.handled' AND e.object_id=? AND e.owner_subject=?
+              AND json_extract(e.payload_json,'$.state')='fixed' ORDER BY e.rowid DESC LIMIT 1""",
+            (row['draft_id'], row['latest_version'], row['issue_id'], row['author'])).fetchone()
+        if previous:
+            newer = newer and previous['newer']
+            version = previous['published_version']
+            result['last_fix'] = {'version': version, 'retest': _retest(db, row, version, example, previous['created_at'])}
     if author:
         result.update(issue_id=row['issue_id'], revision=progress['revision'],
-                      fix_candidate=row['latest_version'] if row['newer'] else None,
+                      fix_candidate=row['latest_version'] if newer else None,
                       example=example)
     return result
 

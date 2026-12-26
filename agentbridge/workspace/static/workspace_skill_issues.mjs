@@ -41,8 +41,9 @@ export function issuePanel({document, root, api, scope, draft, skillId, reuse}) 
     }
   }
   const label = row => `版本 ${row.version} · 模式 ${row.profile} · ${row.summary}`;
-  const outcome = row => progress[row.state] + (row.fixed_version ? ` · 版本 ${row.fixed_version}，` +
-    ({passed:"该版本的分类用例复测通过", failed:"该版本的分类用例复测未通过"}[row.retest] || "效果待验证") : "");
+  const retest = value => ({passed:"该版本的分类用例复测通过", failed:"该版本的分类用例复测未通过"}[value] || "效果待验证");
+  const outcome = row => progress[row.state] + (row.fixed_version ? ` · 版本 ${row.fixed_version}，${retest(row.retest)}` :
+    row.last_fix ? ` · 上次标记版本 ${row.last_fix.version}，${retest(row.last_fix.retest)}` : "");
 
   function member(node, row) {
     node.append(element("strong", row.name), element("p", new Date(row.created_at).toLocaleString()));
