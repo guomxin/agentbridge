@@ -387,12 +387,43 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     if (!before) return;
     return button("查看更早的消息", () => older(before));
   }
+  function weeklyEditor(message) {
+    const panel = document.createElement("details");
+    panel.className = "weekly-editor";
+    const title = document.createElement("summary");
+    title.textContent = "编辑并复制周报";
+    const note = document.createElement("span");
+    note.textContent = "只修改本页副本，不会发送或保存。离开前请复制，修改后请重新核对依据。";
+    const area = document.createElement("textarea");
+    area.setAttribute("aria-label", "周报草稿副本");
+    area.setAttribute("autocomplete", "off");
+    area.spellcheck = false;
+    area.rows = 10;
+    area.value = message.text;
+    const id = latest().activeId;
+    panel.append(title, note, area, button("复制修改稿", async () => {
+      if (!$("#chat-messages").contains(panel) || latest()?.activeId !== id || !latest().messages.some(row =>
+        row.seq === message.seq && row.text === message.text && row.skill?.read?.weeklyDraft && !row.readOnlyHistory
+      )) return toast("原周报已变化，请重新核对。", true);
+      if (!area.value.trim()) return toast("请先填写周报内容。", true);
+      try {
+        await globalThis.navigator.clipboard.writeText(area.value);
+        toast("已复制周报副本。");
+      } catch {
+        area.focus();
+        area.select();
+        toast("请手动复制已选中的周报。", true);
+      }
+    }));
+    return panel;
+  }
   function actions(node, message) {
     if (!latest()?.context || message.role !== "assistant" || message.readOnlyHistory) return;
     const group = document.createElement("div");
     group.className = "shared-message-context";
     group.append(button("引用这条", () => reply(message)));
     if (canContinue(message)) group.append(button("切回此事项", () => change(message)));
+    if (message.skill?.read?.weeklyDraft === true) group.append(weeklyEditor(message));
     if (message.document) group.append(versionMenu(message));
     else if (message.canSaveDocument) group.append(button("保留为文稿", () =>
       documentCommand("保留为文稿", message)));

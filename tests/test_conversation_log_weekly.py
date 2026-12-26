@@ -29,6 +29,10 @@ TELEGRAM = f"只使用技能 ID：log-review@{skills.VERSION}，模式：review�
 def test_draft_and_exact_citation(lab, chat, prompt, choice):
     first = chat(prompt, choose=choice, admitted_at=DAY)
     answer = first["directReply"]
+    with lab.service.tasks._connect() as db:
+        owner = skills.OWNER
+        view = flow.conv.view(db, owner, flow.conv.endpoints(db, owner), service=lab.service)
+        assert view["messages"][-1]["skill"]["read"]["weeklyDraft"] is True
     assert "周报草稿 · 合成日志库 · 人员编号 17" in answer
     assert "2026-08-24 至 2026-08-30 · 已读完 2 条日报" in answer
     assert "蓝湾资料已归档。 〔依据 1" in answer

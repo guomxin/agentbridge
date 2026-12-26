@@ -461,6 +461,9 @@ def view(db, subject, routes, *, service=None, before=None):
                     if verified.get("log_receipt") and verified.get("start_date"):
                         skill = {**skill, "read": {key: verified.get(key) for key in (
                             "start_date", "end_date_exclusive", "matching", "date_basis", "capability")}}
+                        weekly = verified.get("weekly") or {}
+                        if weekly.get("mode") == "draft" and weekly.get("visible"):
+                            skill["read"]["weeklyDraft"] = True
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 attachments=decisions.media.describe(db,turn)

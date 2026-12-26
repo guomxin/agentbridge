@@ -3223,6 +3223,8 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 .shared-message-context button:hover { text-decoration: underline; }
 .shared-message-context details { flex: 1 1 210px; min-width: 0; }
 .shared-message-context summary { cursor: pointer; padding: 4px; }
+.shared-message-context .weekly-editor[open] { flex-basis: 100%; }
+.weekly-editor textarea { display: block; width: 100%; min-height: 12rem; margin: 8px 0; resize: vertical; box-sizing: border-box; }
 .shared-versions { max-height: 14rem; overflow: auto; }
 .shared-versions > div { display: flex; align-items: center; gap: 6px; padding: 5px; flex-wrap: wrap; }
 .shared-versions span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }

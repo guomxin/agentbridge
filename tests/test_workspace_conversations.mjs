@@ -1653,3 +1653,37 @@ test("conversation sends carry the observed preference without changing head rev
   assert.equal(conversationSelection(current).conversation.preferenceRevision, "observed");
   assert.equal(conversationSelection({...current, create:{}}).conversation.preferenceRevision, undefined);
 });
+
+test("a verified weekly draft has an editable local copy, outside chat inputs and receipts", async () => {
+  const data = signedTasks();
+  const text = "周报草稿 · 合成\n进展 〔依据 1〕";
+  const read = {matching:1,start_date:"2026-08-24",end_date_exclusive:"2026-08-31"};
+  data.messages = [true,false].map((weeklyDraft, i) => ({...active.messages[1],seq:i*2+2,text,
+    skill:{id:"log-review", profile:"review", read:{...read,weeklyDraft}}}));
+  const f = await fixture(data);
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  const areas = descendants(chat).filter(n => n.tag === "textarea");
+  assert.equal(areas.length, 1);
+  assert.equal(areas[0].value, text);
+  areas[0].value = "手动修改";
+  const writes = [];
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{writeText:v=>writes.push(v)}}});
+  try {
+    const copy = taskButton(f,"复制修改稿");
+    await copy.events.click();
+    assert.deepEqual(writes,["手动修改"]);
+    assert.equal(f.input.value,"");
+    assert.equal(f.data.messages[0].text,text);
+    f.data = {...data, messages:[],revision:8};
+    await f.ui.refresh();
+    assert.equal(descendants(chat).includes(areas[0]),false);
+    await copy.events.click();
+    assert.deepEqual(writes,["手动修改"]);
+    assert.deepEqual(f.sends,[]);
+  } finally {
+    if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    else delete globalThis.navigator;
+  }
+});
