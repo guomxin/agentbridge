@@ -470,3 +470,23 @@ test("server task controls show all-history counts, scope and paging even with n
   assert.match(empty,/waiting_user" selected/);
   assert.doesNotMatch(empty,/<script>/);
 });
+
+test("expiry components, unknown review reasons and receipt denominators are read only", async () => {
+  const {taskPageControls,taskReason} = await import("../agentbridge/admin/static/admin_presentation.mjs");
+  const {renderSkillUsage} = await import("../agentbridge/admin/static/admin_skill_reviews.mjs");
+  const page = {matched:3,total:10,offset:0,limit:300,counts:{expired:9},
+    expiry:{input_expired:4,created_only:3,other_expired:2}};
+  const html = taskPageControls(page,"created_only",null);
+  assert.match(html,/已过期（9）/);
+  assert.match(html,/value="created_only" selected>过期 · 仅创建任务（3）/);
+  assert.match(html,/无法据此判断/);
+  assert.match(taskReason({created_only:true}),/未进入业务操作/);
+  assert.match(taskReason({review_category:"需人工确认",review_reason:"需恢复登录"}),/需人工确认 · 需恢复登录/);
+  const usage = renderSkillUsage({loads:3, tasks:2, first_load:"2026-12-01",last_load:"2026-12-02",
+    groups:[{loads:3,presented:1,version:'2.0',rejected:0,tasks:2,mean_elapsed_ms:3000,timed_tasks:1,created_only:1}]});
+  assert.match(usage,/最近 3 条加载记录，关联 2 个任务/);
+  assert.match(usage,/3 \/ 0 \/ 1/);
+  assert.match(usage,/3.0 秒（1 条）/);
+  assert.match(usage,/没有凭据时无法判断/);
+  assert.doesNotMatch(usage,/undefined|NaN/);
+});

@@ -78,23 +78,36 @@ def unsubmitted_input(db, task):
     return row, expired
 
 
-def admin_stage(db):
+def only_created_sql(alias):
+    """Same negative evidence for maintenance and historical observations."""
+    return f"""{alias}.current_operation_id IS NULL AND {alias}.current_interaction_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM task_operations o WHERE o.task_id={alias}.task_id)
+        AND NOT EXISTS (SELECT 1 FROM task_interactions i WHERE i.task_id={alias}.task_id)
+        AND NOT EXISTS (SELECT 1 FROM task_artifacts a WHERE a.task_id={alias}.task_id)
+        AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id={alias}.task_id
+                        AND e.event_type <> 'task.created')"""
+
+
+def admin_stage(db, *, split_created=False):
     """Read-only SQL for an agent_tasks row aliased t. Never grant a task action."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     # The standalone task/skill stores can run without Workspace or card ledgers.
-    if "conversation_resumptions" not in tables:
-        return "t.status"
-    unsubmitted = ""
-    if {"interactions", "task_interactions", "field_submissions", "operations", "task_operations",
+    created = uncertain = unsubmitted = ""
+    if split_created and {"task_operations", "task_interactions", "task_artifacts", "task_events"} <= tables:
+        created = f"WHEN t.status='expired' AND {only_created_sql('t')} THEN 'created_only'"
+    if "conversation_resumptions" in tables:
+        uncertain = """WHEN t.status='outcome_unknown' OR EXISTS (
+            SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id
+            AND r.interaction=t.current_interaction_id AND r.state='uncertain') THEN 'outcome_unknown'"""
+    if {"conversation_resumptions", "interactions", "task_interactions", "field_submissions", "operations", "task_operations",
             "business_drafts", "business_draft_decisions", "write_authorizations", "task_batches",
             "task_batch_items", "task_plans", "task_plan_steps"} <= tables:
         unsubmitted = f"""WHEN t.status IN ('waiting_user','expired','failed') AND t.current_interaction_id IS NOT NULL
             AND EXISTS(SELECT 1 FROM ({_INPUT}) proof WHERE proof.task_id=t.task_id
               AND (proof.elapsed OR proof.state='expired')) THEN 'input_expired'"""
-    return f"""CASE WHEN t.status='outcome_unknown' OR EXISTS (
-        SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id
-        AND r.interaction=t.current_interaction_id AND r.state='uncertain') THEN 'outcome_unknown'
-        {unsubmitted} ELSE t.status END"""
+    if not created and not uncertain:
+        return "t.status"
+    return f"CASE {uncertain} {unsubmitted} {created} ELSE t.status END"
 
 
 # Cleared sessions deliberately keep their business tasks. Keep this observation

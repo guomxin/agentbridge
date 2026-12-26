@@ -454,6 +454,23 @@ def test_recovery_failure_and_unknown_remain_distinct_and_do_not_allow_a_second_
     assert counts(fixture) == (1, 1, 1)
 
 
+def test_admin_reuses_original_authority_without_discharging_or_exposing_it(fixture):
+    from agentbridge.admin.application import AdminControlPlane
+    admin = AdminControlPlane(service=fixture.service, identity_store=None)
+
+    def read():
+        return next(t for t in admin.coordination(task_status="outcome_unknown")["tasks"]
+                    if t["task_id"] == origin(fixture)["task_id"])
+
+    item = read()
+    assert item["review_category"] == "可核查原任务"
+    assert not {"canProbe", "plan", "assessmentId", "target"} & item.keys()
+    with fixture.service.tasks._connect() as db:
+        db.execute("UPDATE sessions SET state='expired' WHERE user_subject=? AND system_id='oa'", (OWNER,))
+    assert read()["review_category"] == "需人工确认"
+    assert "登录" in read()["review_reason"]
+
+
 def test_recovery_availability_explains_login_identity_and_grant_failures_without_reading_or_writing(fixture):
     session = fixture.service.sessions.find(user_subject=OWNER, system_id="oa")
     with fixture.service.tasks._connect() as db:

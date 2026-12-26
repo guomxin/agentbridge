@@ -702,34 +702,18 @@ class TaskHubStore:
         max_age_minutes: int = ORPHAN_TASK_MAX_AGE_MINUTES,
     ) -> int:
         """Expire stale task rows that have no remaining user action."""
+        from .task_expiry import only_created_sql
+
         cutoff = _utc_before(minutes=max_age_minutes)
         cursor = connection.execute(
-            """
+            f"""
             UPDATE agent_tasks
             SET status = 'expired',
                 version = version + 1,
                 finished_at = COALESCE(finished_at, updated_at)
             WHERE status IN ('active', 'waiting_user', 'running')
               AND created_at <= ?
-              AND current_operation_id IS NULL
-              AND current_interaction_id IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM task_operations
-                  WHERE task_operations.task_id = agent_tasks.task_id
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM task_interactions
-                  WHERE task_interactions.task_id = agent_tasks.task_id
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM task_artifacts
-                  WHERE task_artifacts.task_id = agent_tasks.task_id
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM task_events
-                  WHERE task_events.task_id = agent_tasks.task_id
-                    AND task_events.event_type <> 'task.created'
-              )
+              AND {only_created_sql('agent_tasks')}
             """,
             (cutoff,),
         )

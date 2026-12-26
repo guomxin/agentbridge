@@ -95,13 +95,12 @@ def directory_usage(db, owner, catalog):
     return result
 
 
-def _turn_channels(db):
+def _turn_channels(tables):
     """Only unambiguous, still-retained proofs. Never infer an entry from a host alone."""
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"conversation_decisions", "conversation_turns", "conversations"} <= tables:
-        return "SELECT NULL AS event, NULL AS channel WHERE 0"
+        return "SELECT NULL AS event, NULL AS channel, NULL AS turn WHERE 0"
     return """
-        SELECT r.event, min(t.channel) AS channel
+        SELECT r.event, min(t.channel) AS channel, min(t.id) AS turn
           FROM conversation_decisions d
           JOIN conversation_turns t ON t.id=d.turn
           JOIN conversations v ON v.id=t.conversation AND v.subject=t.subject AND v.epoch=t.epoch
@@ -117,14 +116,18 @@ def _turn_channels(db):
 def observed_usage(db, owner, *, limit=1000):
     """Bounded sample, no raw rejected skill labels, prompts or subject identifiers."""
     from .task_expiry import admin_stage
+    from .conversation_presentation import origin_status
 
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    receipts = {"conversation_renderings", "conversation_delivery_groups",
+                "conversation_turn_contexts", "conversation_presentations"} <= tables
     scope, params = ('WHERE e.user_subject=?', (owner,)) if owner is not None else ('', ())
     rows = db.execute(f"""WITH recent AS (
-          SELECT e.rowid AS event,e.user_subject,e.dedupe_key,e.payload_json
+          SELECT e.rowid AS event,e.user_subject,e.dedupe_key,e.payload_json,e.created_at
           FROM skill_load_events e {scope} ORDER BY e.rowid DESC LIMIT ?),
-        entries AS ({_turn_channels(db)})
-        SELECT r.event,r.payload_json,b.skill_id,b.version,b.profile,t.task_id,
-          t.agent_host,{admin_stage(db)} AS status, coalesce(c.client_type, entries.channel) AS client_type,
+        entries AS ({_turn_channels(tables)})
+        SELECT r.event,r.created_at,r.payload_json,b.skill_id,b.version,b.profile,t.task_id,entries.turn,
+          t.agent_host,{admin_stage(db, split_created=True)} AS status, coalesce(c.client_type, entries.channel) AS client_type,
           round((julianday(t.finished_at)-julianday(t.created_at))*86400000) AS elapsed
         FROM recent r LEFT JOIN entries USING(event) LEFT JOIN skill_bindings b ON b.binding_id=r.dedupe_key AND b.user_subject=r.user_subject
         LEFT JOIN skill_task_bindings s ON s.binding_id=b.binding_id AND s.user_subject=b.user_subject
@@ -132,10 +135,16 @@ def observed_usage(db, owner, *, limit=1000):
         LEFT JOIN client_endpoints c ON c.endpoint_id=t.origin_endpoint_id AND c.user_subject=t.user_subject
           AND c.agent_host=t.agent_host ORDER BY r.event DESC""", (*params, limit + 1))
     events, groups = set(), {}
+    timestamps, tasks, delivered = [], set(), set()
     for row in rows:
+        is_new = row['event'] not in events
         events.add(row['event'])
         if len(events) > limit:
             break
+        if is_new:
+            timestamps.append(row['created_at'])
+            if receipts and row['turn'] and origin_status(db, row['turn']) == 'complete':
+                delivered.add(row['event'])
         payload = json.loads(row['payload_json'])
         host = row['agent_host'] or payload.get('agent_host')
         channel = {'web': 'workspace', 'webchat': 'workspace', 'telegram': 'telegram'}.get(row['client_type'], 'unknown')
@@ -143,30 +152,37 @@ def observed_usage(db, owner, *, limit=1000):
                host if host in HOSTS else 'unknown', channel)
         group = groups.setdefault(key, dict(zip(('skill_id', 'version', 'profile', 'host', 'channel'), key),
             loads=0, rejected=0, completed_reads=0, partial_reads=0, empty_reads=0, page_only_reads=0, optional_reads=0, tasks=0,
-            waiting=0, succeeded=0, failed=0, expired=0, unknown=0, other=0, elapsed_ms=0, timed_tasks=0, seen=set()))
+            waiting=0, succeeded=0, failed=0, expired=0, unknown=0, other=0, elapsed_ms=0, timed_tasks=0,
+            input_expired=0, created_only=0, other_expired=0, presented=0, seen=set()))
         if row['event'] not in group['seen']:
             group['seen'].add(row['event'])
             group['loads'] += 1
+            group['presented'] += int(row['event'] in delivered)
             group['rejected'] += int(payload.get('status') == 'rejected')
             counts = _reads((payload.get('read_summary') or {}).get('coverage'),
                             (payload.get('last_read') or {}).get('coverage'))
             for key, value in counts.items():
                 group[key] += value
             group['optional_reads'] += len(payload.get('optional_resources_read') or [])
-        if row['task_id']:
+        if row['task_id'] and row['task_id'] not in tasks:
+            tasks.add(row['task_id'])
             group['tasks'] += 1
             outcome = {'waiting_user': 'waiting', 'succeeded': 'succeeded', 'failed': 'failed',
-                       'expired': 'expired', 'input_expired': 'expired',
+                       'expired': 'expired', 'input_expired': 'expired', 'created_only': 'expired',
                        'outcome_unknown': 'unknown'}.get(row['status'], 'other')
             group[outcome] += 1
-            if row['elapsed'] is not None and row['elapsed'] >= 0:
+            if outcome == 'expired':
+                group['other_expired' if row['status'] == 'expired' else row['status']] += 1
+            if row['status'] != 'created_only' and row['elapsed'] is not None and row['elapsed'] >= 0:
                 group['timed_tasks'] += 1
                 group['elapsed_ms'] += int(row['elapsed'])
     for group in groups.values():
         del group['seen']
         elapsed = group.pop('elapsed_ms')
         group['mean_elapsed_ms'] = round(elapsed / group['timed_tasks']) if group['timed_tasks'] else None
-    return {'loads': min(len(events), limit), 'truncated': len(events) > limit, 'groups': list(groups.values())}
+    return {'loads': min(len(events), limit), 'truncated': len(events) > limit, 'groups': list(groups.values()),
+            'first_load': min(timestamps, default=None), 'last_load': max(timestamps, default=None),
+            'tasks': len(tasks), 'presented': len(delivered)}
 
 
 def read_scope_digest(task_id, source_id, user_id, start, end):

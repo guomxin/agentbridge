@@ -1523,6 +1523,7 @@ td {
 }
 td strong { color: var(--ink-strong); font-weight: 640; }
 td small { color: var(--muted); }
+.task-reason { color: var(--muted); white-space: normal; width: 18em; margin-top: .35rem; line-height: 1.5; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr { transition: background-color 120ms ease-out; }
 tbody tr:hover { background: var(--table-row-hover); }

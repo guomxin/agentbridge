@@ -222,15 +222,26 @@ export function unifiedConversationHtml(report) {
     ${table(["宿主", "入口", "总轮次", "完成", "停止", "过期", "重试", "首字 P50", "首字 P95", "端到端 P50", "端到端 P95", "排队 P95"], entryRows)}`;
 }
 
+export function taskReason(item) {
+  if (item.input_expired) return "核对卡已过期，未提交";
+  if (item.created_only) return "仅创建任务，未进入业务操作";
+  if (item.review_category) return [item.review_category, item.review_reason].filter(Boolean).join(" · ");
+  return "";
+}
+
 export function taskPageControls(page, status, scope) {
   const {matched, offset, limit, total, counts} = page;
   const states = ["outcome_unknown", "waiting_user", "active", "running", "succeeded", "partially_succeeded",
     "expired", "failed", "canceled", "superseded"];
-  const options = states.map(key => `<option value="${key}"${key === status ? " selected" : ""}>${escapeHtml(statusText[key] || key)}（${counts[key] || 0}）</option>`).join("");
+  const reasons = {input_expired:"过期 · 核对卡未提交",created_only:"过期 · 仅创建任务",other_expired:"过期 · 其他"};
+  if (page.expiry) states.splice(states.indexOf("expired")+1, 0, ...Object.keys(reasons));
+  const options = states.map(key => `<option value="${key}"${key === status ? " selected" : ""}>${escapeHtml(reasons[key] || statusText[key] || key)}（${page.expiry?.[key] ?? counts[key] ?? 0}）</option>`).join("");
   const summary = matched ? `第 ${offset + 1}–${Math.min(offset + limit, matched)} 条，共 ${matched} 条` : "没有匹配任务";
   const scopeName = scope ? escapeHtml([scope.skill, scope.version, scope.profile].join(" · ")) : "全部历史任务";
   return `<div class="filters">
     <strong>${scopeName}</strong>
+    ${status === "outcome_unknown" ? '<span>只读核查清单。请本人核对原任务，确认前请勿重新提交。</span>' : ""}
+    ${status === "created_only" ? '<span>未发现后续操作、交互、产物或事件，无法据此判断回复是否送达。</span>' : ""}
     ${scope ? '<button class="button secondary" type="button" data-task-reset>清除助手范围</button>' : ""}
     <label class="filter-field"><span>状态</span><select data-task-status><option value="">全部状态（${total}）</option>${options}</select></label>
     <span role="status">${summary}</span>

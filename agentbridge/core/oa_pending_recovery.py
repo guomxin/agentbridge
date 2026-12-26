@@ -245,16 +245,17 @@ def _projection_time(value):
         return None
 
 
-def pending_recovery_presentation(service, *, subject, task_id):
+def pending_recovery_presentation(service, *, subject, task_id, snapshot=None):
     """Persisted current result, separate from the immutable unknown attempt.
 
     GET never reads OA, restores an assessment nonce, or grants preparation. Only
     an explicit fresh probe can produce the bounded evidence used by prepare.
     """
+    from contextlib import nullcontext
     result = {"originalTaskId": task_id, "status": "not_checked", "availability": "can_probe",
               "reason": "not_checked", "canProbe": True, "canPrepare": False, "canExecute": False,
               "nextAction": "probe", "stale": False}
-    with service.tasks._connect() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else service.tasks._connect()) as connection:
         try:
             origin = _origin(service, connection, subject, task_id, current=False)
         except OaPendingRecoveryError as error:

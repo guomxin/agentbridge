@@ -70,14 +70,19 @@ export function renderSkillUsage(usage) {
     const cells = [
       [row.skill_id, row.version, row.profile].map(label).join(' · '),
       [row.host, row.channel].map(label).join(' / '),
-      [row.loads, row.rejected].join(' / '), [row.completed_reads ?? 0, row.empty_reads, row.partial_reads, row.page_only_reads ?? 0].join(' / '),
-      row.optional_reads, [row.waiting, row.succeeded, row.expired ?? 0, row.unknown ?? 0, row.failed, row.other].join(' / '), time
+      [row.loads, row.rejected, row.presented ?? 0].join(' / '), [row.completed_reads ?? 0, row.empty_reads, row.partial_reads, row.page_only_reads ?? 0].join(' / '),
+      row.optional_reads ?? 0, row.tasks ?? 0, [row.waiting, row.succeeded, row.expired ?? 0, row.unknown ?? 0, row.failed, row.other].join(' / '),
+      [row.input_expired ?? 0, row.created_only ?? 0, row.other_expired ?? 0].join(' / '),
+      time + '（' + (row.timed_tasks ?? 0) + ' 条）'
     ];
     return '<tr>' + cells.map(value => '<td>' + value + '</td>').join('') + '</tr>';
   });
-  return '<p>最近 ' + usage.loads + ' 条加载记录' + (usage.truncated ? '，已省略更早记录' : '') +
-    '。入口按关联任务或可核实的同一回合统计。整轮读取与仅有末页的旧记录分列。一个加载可关联零个或多个任务，未记录加载的任务请在多端任务中查看。任务结束不代表已送达。</p>' +
-    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝','读全 / 空 / 未读全或未核实 / 仅末页','选读文件','等待 / 成功 / 过期 / 待核实 / 失败 / 其他','平均任务时长'], rows);
+  const period = usage.first_load && usage.last_load ? fmtTime(usage.first_load) + ' 至 ' + fmtTime(usage.last_load) + ' · ' : '';
+  return '<p>' + period + '最近 ' + usage.loads + ' 条加载记录' + (usage.truncated ? '，已省略更早记录' : '') +
+    '，关联 ' + (usage.tasks ?? 0) + ' 个任务。入口按关联任务或可核实的同一回合统计。整轮读取与仅有末页的旧记录分列。</p>' +
+    '<p>已呈现只计有原回合完整送达凭据的加载。没有凭据时无法判断是否送达。任务结束不代表已送达。仅创建后过期的任务不计平均时长。未记录加载的任务可在多端任务中查看。</p>' +
+    table(['助手 · 版本 · 模式','宿主 / 入口','加载 / 拒绝 / 已呈现','读全 / 空 / 未读全或未核实 / 仅末页','选读文件','任务数',
+      '等待 / 成功 / 过期 / 待核实 / 失败 / 其他','过期明细 · 未提交 / 仅创建 / 其他','平均任务时长（计时数）'], rows);
 }
 
 export async function renderSkillReviewList({content, api, openReview, onError, openCompatibility}) {

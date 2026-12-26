@@ -413,6 +413,39 @@ class AdminControlPlane:
         )
         return finished
 
+    def _review_hint(self, db, row):
+        """Expose only a reason. The original task owns all probes and authority."""
+        from agentbridge.core.oa_pending_recovery import pending_recovery_presentation
+
+        missing = "缺少核验依据"
+        manual = "需人工确认"
+        if row["status"] != "outcome_unknown":
+            return manual, "续办结果尚未确认，请核对原任务和业务系统"
+        operation = db.execute("""SELECT o.status FROM operations o
+            JOIN task_operations x USING(operation_id, user_subject)
+            WHERE x.user_subject=? AND x.task_id=? AND x.operation_id=?""",
+            (row["user_subject"], row["task_id"], row["current_operation_id"])).fetchone()
+        if not operation or operation[0] != "unknown":
+            return missing, "缺少可关联的原操作未知结果，请到业务系统核实"
+        try:
+            state = pending_recovery_presentation(self.service, subject=row["user_subject"],
+                                                  task_id=row["task_id"], snapshot=db)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return missing, "原操作记录不完整，请到业务系统核实"
+        reason = state["reason"]
+        if reason in {"origin_evidence_invalid", "assessment_evidence_invalid", "recovery_evidence_invalid"}:
+            return missing, "原提交或核验记录无法验证，请核实原业务凭据"
+        if state.get("recoveryTaskId"):
+            return manual, "已有后续任务，请比对原任务与后续核验记录"
+        if state["canProbe"]:
+            return "可核查原任务", "可由本人在原任务发起只读核查，仍需核对当前身份和权限"
+        return manual, {
+            "login_required": "需本人恢复原 OA 登录后核对",
+            "identity_changed": "当前身份与原提交不符，请本人确认",
+            "permission_required": "当前权限或助手范围已变化，请本人确认",
+            "recovery_chain_unsupported": "后续任务结果仍未知，请在业务系统核对",
+        }.get(reason, "此类操作暂不支持在原任务核查，请到业务系统确认")
+
     def _task_page(self, user_subject, task_status, skill, offset, limit):
         """Count and page the same visible tasks, including detached and older records."""
         where, params = [], []
@@ -431,20 +464,22 @@ class AdminControlPlane:
             db.execute("BEGIN")
             sql = f"""SELECT t.task_id, t.user_subject, t.agent_host, t.title, t.status,
                             t.origin_endpoint_id, t.current_operation_id, t.current_interaction_id,
-                            t.created_at, t.updated_at, t.finished_at, {admin_stage(db)} AS stage
+                            t.created_at, t.updated_at, t.finished_at, {admin_stage(db, split_created=True)} AS stage
                      FROM agent_tasks t"""
             if where:
                 sql += " WHERE " + " AND ".join(where)
             counts = dict(db.execute(f"SELECT stage, count(*) FROM ({sql}) GROUP BY stage", params))
-            if "input_expired" in counts:
-                counts["expired"] = counts.get("expired", 0) + counts.pop("input_expired")
             total = sum(counts.values())
-            matched = counts.get(task_status, 0) if task_status else total
+            expiry = {"input_expired": counts.pop("input_expired", 0),
+                      "created_only": counts.pop("created_only", 0), "other_expired": counts.get("expired", 0)}
+            counts["expired"] = sum(expiry.values())
+            matched = expiry.get(task_status, counts.get(task_status, 0)) if task_status else total
             offset = min(max(0, offset), max(0, (matched - 1) // limit) * limit)
-            if task_status:
-                sql = f"""SELECT * FROM ({sql})
-                    WHERE (CASE stage WHEN 'input_expired' THEN 'expired' ELSE stage END)=?"""
-                params.append(task_status)
+            if task_status == "expired":
+                sql = f"SELECT * FROM ({sql}) WHERE stage IN ('expired','input_expired','created_only')"
+            elif task_status:
+                sql = f"SELECT * FROM ({sql}) WHERE stage=?"
+                params.append("expired" if task_status == "other_expired" else task_status)
             rows = db.execute(f"""
                 SELECT page.*, e.client_type, e.label FROM (
                     {sql} ORDER BY updated_at DESC, task_id DESC LIMIT ? OFFSET ?
@@ -456,9 +491,12 @@ class AdminControlPlane:
                 item = dict(row)
                 task = self._task_projection(item, origin_endpoint=item)
                 task["input_expired"] = row["stage"] == "input_expired"
-                task["effective_status"] = "expired" if task["input_expired"] else row["stage"]
+                task["created_only"] = row["stage"] == "created_only"
+                task["effective_status"] = "expired" if task["input_expired"] or task["created_only"] else row["stage"]
+                if row["stage"] == "outcome_unknown":
+                    task["review_category"], task["review_reason"] = self._review_hint(db, row)
                 tasks.append(task)
-        return tasks, dict(total=total, matched=matched, offset=offset, limit=limit, counts=counts)
+        return tasks, dict(total=total, matched=matched, offset=offset, limit=limit, counts=counts, expiry=expiry)
 
     def coordination(
         self,
