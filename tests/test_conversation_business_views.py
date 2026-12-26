@@ -63,7 +63,7 @@ def test_two_cards_one_commit(lab, morning, paired, other, chats, prompt):
     assert view(lab)["messages"][-1]["task"]["card"]["action"] is None
 
 
-def test_an_ordinal_never_moves_to_the_replacement_after_a_commit(lab, morning, other, chats):
+def test_after_commit_an_ordinal_uses_the_new_query_but_a_quote_keeps_the_old_receipt(lab, morning, other, chats):
     source, _ = morning
     first = chats("处理第1项待办", "two")
     endpoint = other()["interaction"]["presentation"]["endpointId"]
@@ -71,14 +71,18 @@ def test_an_ordinal_never_moves_to_the_replacement_after_a_commit(lab, morning, 
     execution.cycle(lab.service)
     assert len(lab.oa.writes) == 1
     new = chats(QUERY, "two")
-    assert new.task != source
-    ambiguous = chats("处理第1项待办", "two")
-    assert not ambiguous.task and "选择" in ambiguous.text, ambiguous.text
+    assert new.task and new.task != source
+    # The first item was committed. Its successor is the unsupported stamp request.
+    assert "合成用印申请单" in next(line for line in new.text.splitlines() if line.startswith("第 1 项"))
+    current = chats("处理第1项待办", "two")
+    assert not current.task and "第 1 项暂不支持办理" in current.text, current.text
+    assert len(lab.oa.writes) == 1
     old = chats("处理第1项待办", reply=90)
     assert old.task == first.task and "办理成功" in old.text, old.text
     next_item = chats("处理第3项待办", reply=90)
     assert next_item.task and next_item.task not in (first.task, source)
     command = lab.service.tasks.get_task(next_item.task, user_subject=OWNER)["summary"]["command"]
+    assert command["sourceTaskId"] == source
     assert command["affairIds"] == ["today-3"]
     assert len(lab.oa.writes) == 1
 
