@@ -143,13 +143,21 @@ def _check_single_permitted(db, service, cur, cache):
             (cur["id"],),
         ).fetchall()
     )
-    if (
-        dec_row
-        and dec_row["skill"] is not None
-        and (dec_row["reply_hash"] is None or dec_row["system_hash"] is not None or dec_row["proof"] is not None)
-        and cur["id"] not in prov_rows
-    ):
-        return False, ()
+    if dec_row and dec_row["skill"] is not None and cur["id"] not in prov_rows:
+        # Fixed OA replies may carry a private editor revision. A fixed
+        # log reply still needs its own source edge even if the proof is lost.
+        if dec_row["reply_hash"] is None or dec_row["system_hash"] is not None:
+            return False, ()
+        try:
+            descriptor = json.loads(dec_row["skill"])
+            if not isinstance(descriptor, dict) or descriptor.get("source_id") or descriptor.get("conversation_mode") == "logs":
+                return False, ()
+            if dec_row["proof"] is not None:
+                receipt = json.loads(dec_row["proof"])
+                if not isinstance(receipt, dict) or set(receipt) != {"opinion"}:
+                    return False, ()
+        except (ValueError, TypeError):
+            return False, ()
     for source, proof in prov_rows.items():
         if source not in cache:
             try:

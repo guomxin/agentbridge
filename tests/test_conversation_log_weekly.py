@@ -20,6 +20,8 @@ TELEGRAM = f"只使用技能 ID：log-review@{skills.VERSION}，模式：review�
 
 @pytest.mark.parametrize("prompt,choice", [
     (DRAFT, None),
+    ("使用日志总结与事项复核，" + DRAFT, None),
+    ("使用 log-review，" + DRAFT, None),
     (DRAFT.replace("合成日志库中", "来源合成日志库中"), None),
     (DRAFT.replace("合成日志库中", ""), skills.MODE),
     (TELEGRAM + DRAFT.replace("合成日志库中", ""), None),
@@ -223,6 +225,7 @@ def test_fail_closed_when_second_window_unverified(lab, chat, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [
+    "missing_link", "missing_link_and_proof",
     "revoked", "regranted", "missing_part", "changed_boundary", "citation_order", "changed_answer", "disabled",
 ])
 def test_withdrawal_or_receipt_damage_hides_original_and_citation(lab, chat, monkeypatch, failure):
@@ -244,7 +247,11 @@ def test_withdrawal_or_receipt_damage_hides_original_and_citation(lab, chat, mon
         monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "logs-read")
     else:
         with flow.store_transaction(lab.service.tasks) as db:
-            if failure == "missing_part":
+            if failure.startswith("missing_link"):
+                db.execute("DELETE FROM conversation_provenance WHERE turn=source AND turn IN (SELECT id FROM conversation_turns WHERE ticket=1)")
+                if failure == "missing_link_and_proof":
+                    db.execute("UPDATE conversation_decisions SET proof=NULL WHERE turn IN (SELECT id FROM conversation_turns WHERE ticket=1)")
+            elif failure == "missing_part":
                 db.execute("UPDATE skill_load_events SET payload_json=json_remove(payload_json,'$.read_summary.windows[0]')")
             elif failure == "changed_boundary":
                 db.execute("""UPDATE skill_load_events SET payload_json=json_set(payload_json,

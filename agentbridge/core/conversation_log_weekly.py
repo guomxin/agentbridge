@@ -115,9 +115,7 @@ def valid_windows(proof, summary):
     )
 
 
-def cited_scope(scope, catalog, proof, root, parents, number):
-    from .conversation_skills import _question
-
+def cited_scope(scope, catalog, proof, root, parents, number, question):
     meta = proof["weekly"]
     if meta["mode"] not in ("draft", "compare") or not 1 <= number <= len(meta["visible"]):
         raise SkillRejected("SKILL_LOG_SOURCE", REFERENCE)
@@ -127,7 +125,6 @@ def cited_scope(scope, catalog, proof, root, parents, number):
     _require(scope["start_date"] <= parent["date"] < scope["end_date_exclusive"])
     # Re-parse the authenticated prompt to retain any original keyword or
     # ticket filter. Do not copy customer search text to the read ledger.
-    question = _question({"status": "selected"}, root["prompt"])
     admitted_day = datetime.fromtimestamp(root["created"], ZoneInfo("Asia/Shanghai")).date()
     original = selection(catalog, {"source_id": scope["source_id"]}, question, admitted_day, explicit=True)
     _require(original and all(original[2].get(k) == v for k, v in scope.items()))

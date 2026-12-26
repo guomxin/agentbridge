@@ -169,7 +169,12 @@ def _owner(root, proof, catalog):
     from .conversation_skills import _decision, _question
 
     source = proof["source_id"]
-    question = _question({"status": "selected"}, root["prompt"])
+    # Reconstruct the original selector, including the assigned name or ID.
+    # Current defaults cannot supply a missing choice on the original turn.
+    choice = json.loads(root["choice"]) if root["choice"] else None
+    selector = _decision(catalog, root["prompt"], choice, None)
+    _require(selector["status"] in ("ordinary", "selected"), _SOURCE)
+    question = _question(selector, root["prompt"])
     text = skill_turn._normalize(question)
     owners = skill_turn._OWNER.findall(text)
     _require(
@@ -183,10 +188,6 @@ def _owner(root, proof, catalog):
     elif not _CHANGE.fullmatch(text):
         original_day = datetime.fromtimestamp(root["created"], ZoneInfo("Asia/Shanghai")).date()
         try:
-            # Replay only the original selector, never the current turn's
-            # choice or the saved preference, when validating a calendar week.
-            choice = json.loads(root["choice"]) if root["choice"] else None
-            selector = _decision(catalog, root["prompt"], choice, None)
             original = logs.scope_for(
                 catalog, question, [source], source, original_day,
                 explicit_source=selector.get("source_id") == source,
@@ -199,7 +200,7 @@ def _owner(root, proof, catalog):
                 and bool(original.get("project_id")) == bool(proof.get("project_anchor")),
                 _SOURCE,
             )
-    return owners[0]
+    return owners[0], question
 
 
 def identify(claim, scope):
@@ -324,7 +325,7 @@ def resolve(service, claim, question, decision, catalog, today):
             (anchor["root"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
         ).fetchone()
         _require(root, _SOURCE)
-        owner = _owner(root, proof, catalog)
+        owner, original_question = _owner(root, proof, catalog)
         try:
             parent = conversation_log_evidence.unseal(service, row, proof)
         except ValueError as exc:
@@ -350,7 +351,7 @@ def resolve(service, claim, question, decision, catalog, today):
             start, end = logs.window(request.when, today)
         scope = dict(source_id=source, owner_id=owner, start_date=start, end_date_exclusive=end)
         if citation:
-            scope = weekly.cited_scope(scope, catalog, proof, root, parent, request.number)
+            scope = weekly.cited_scope(scope, catalog, proof, root, parent, request.number, original_question)
         project_anchor = proof.get("project_anchor")
         if switch and not new_owner:
             scope["project_id"] = logs.project(text)
