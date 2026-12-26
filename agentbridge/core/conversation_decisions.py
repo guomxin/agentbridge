@@ -56,7 +56,7 @@ def preference(db, cid):
     return json.loads(row[0]) if row else None
 
 
-def set_preference(db, subject, cid, choice):
+def set_preference(db, subject, cid, choice, *, preserve=""):
     db.execute("DELETE FROM conversation_preferences WHERE conversation=?", (cid,))
     if choice:
         db.execute("INSERT INTO conversation_preferences VALUES(?,?)", (cid, json.dumps(choice)))
@@ -69,7 +69,30 @@ def set_preference(db, subject, cid, choice):
     for row in db.execute(
         "SELECT surface FROM conversation_cursors WHERE subject=? AND active=?", (subject, cid)
     ).fetchall():
-        conv.point(db, subject, row[0], cid)
+        conv.point(db, subject, row[0], cid, preserve=preserve)
+
+
+def _reset_preference(db, claim):
+    """Compare the accepted context and the active setting under one write lock."""
+    row = claim.row
+    subject, cid = row["subject"], row["conversation"]
+    surface = "web" if row["channel"] == "web" else row["endpoint"]
+    head = conv.cursor(db, subject, surface)
+    if claim.choice or row["context"].get("selected") or row["context"].get("selection") == "reply":
+        return quality.direct("请取消引用和本轮助手选择后单独发送「恢复会话自动匹配」。未更改设置。",
+                              "clarify", "skill_conflict")
+    if (head["active"] != cid or head["revision"] != row["cursor_revision"]
+            or preference(db, cid) != claim.preference):
+        return quality.direct("会话或默认设置已变化，未更改设置。请先发送「查看会话默认助手」。",
+                              "reselect", "skill_changed")
+    if claim.preference:
+        set_preference(db, subject, cid, None, preserve=row["id"])
+        # Legacy cursors advance on a settings change. Preserve only this
+        # authenticated settings reply, never another pending business turn.
+        revision = conv.cursor(db, subject, surface)["revision"]
+        if revision != head["revision"]:
+            db.execute("UPDATE conversation_turns SET cursor_revision=? WHERE id=?", (revision, row["id"]))
+    return quality.direct("已恢复本会话的助手自动匹配。", "continue", "skill_directory")
 
 
 def erase(db, cid):
@@ -643,6 +666,11 @@ def resolve_claim(store, service, host, token, claim):
             with store_transaction(store) as db:
                 if _live(db, claim):
                     return _prepare(db,service,claim,selection)
+            return STOP
+        if claim.message.strip().rstrip("。.！!") == skills.directory.RESET:
+            with store_transaction(store) as db:
+                if _live(db, claim) and skills._authorized(service, row["subject"], token, host):
+                    return _prepare(db, service, claim, _reset_preference(db, claim))
             return STOP
         if not claim.choice:
             with store_transaction(store) as db:

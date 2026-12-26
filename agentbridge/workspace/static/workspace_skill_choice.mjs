@@ -165,10 +165,12 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
       const hint = item.id === "oa-pending" ? "。先查询我的 OA 待办，从原清单选定事项后再到可信卡核对。"
         : item.id === "oa-work-log" && active === "preview" ? "。仅预览草稿，正文请在原任务中核对。"
         : item.id === "oa-work-log" ? "。填写前先核对当天已有的日志和草稿，提交须在可信卡中单独授权。"
-        : current && sources.length ? "。查询日志时请写明人员编号和日期。" : "";
+        : current && sources.length ? "。查询日志请写明人员编号和日期。查自然周时请在本轮选定来源或在问题中点名来源。" : "";
       notice.textContent = "仅本轮 · " + item.version + label + hint;
     } else if (!choice && saved?.disabled) {
       notice.textContent = "已关闭会话自动匹配，可单独选择本轮助手。";
+    } else if (!choice && saved?.unavailable) {
+      notice.textContent = "默认助手不可用，请重新选择或恢复自动匹配。";
     } else if (!choice && saved?.skill_id) {
       const match = items.find(entry => entry.id === saved.skill_id);
       notice.textContent = matchesChoice(match, saved)

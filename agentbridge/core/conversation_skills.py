@@ -14,6 +14,7 @@ from agentbridge.workspace.skill_choice import normalize_choice
 
 from .conversation_quality import direct
 from . import conversation_compaction, conversation_log_evidence, conversation_tasks, skill_selection, skill_turn
+from . import conversation_skill_directory as directory
 from . import skill_continuity, conversation_log_followups as log_followups
 from .business_skills import (
     SkillRejected,
@@ -230,7 +231,7 @@ def _question(decision, message):
     return question
 
 
-def _pick(catalog, methods, decision, message, today):
+def _pick(catalog, methods, decision, message, today, *, explicit_source=False):
     question = _question(decision, message)
     hints = skill_turn.turn_hints(catalog, question, decision, methods, today=today)
     if decision["status"] == "ordinary":
@@ -272,7 +273,7 @@ def _pick(catalog, methods, decision, message, today):
         allowed = item["profiles"][profile]["sources"]
         _require(not requested or requested in allowed, _LOG_SCOPE)
         _require(not skill_turn._NO_FETCH.search(skill_turn._normalize(message)), _LOG_SCOPE)
-        scope = scope_for(catalog, question, allowed, requested, today)
+        scope = scope_for(catalog, question, allowed, requested, today, explicit_source=explicit_source)
         _require("date_basis" not in scope or item["id"] == "log-review", _COMMENT_FAILURE)
     return item, profile, scope, hints.get("optional_resource")
 
@@ -402,9 +403,16 @@ def resolve(
 
     try:
         catalog, methods = getattr(claim, "skill_catalog", None) or _catalog(service, subject)
+        details = directory.details(catalog, message)
+        inspect = message.strip().rstrip("。.！!？?") == "查看会话默认助手"
+        if details or inspect:
+            _require(_authorized(service, subject, token, host) and still_active())
+            return notice(details or directory.preference_text(catalog, preference), "continue", "skill_directory")
         decision = _decision(catalog, message, choice, None)
         if decision["status"] == "directory":
-            return notice(decision["message"], "continue", "skill_directory")
+            _require(_authorized(service, subject, token, host) and still_active())
+            listing = decision["message"]
+            return notice(listing + "\n" + directory.guide(catalog, listing), "continue", "skill_directory")
         if decision["status"] == "stop":
             reason = decision.get("reason", "skill_unavailable")
             outcome = {"skill_changed": "reselect", "skill_ambiguous": "clarify"}.get(reason, "decline")
@@ -475,11 +483,16 @@ def resolve(
                     routed["skill"]["via"] = "original" if original else via
                 return routed
         if not follow and decision["status"] == "ordinary" and preference:
+            if preference.get("skill_id") and directory.labels(catalog, preference).get("skillInvalid"):
+                return notice(directory.INVALID, "reselect", "skill_changed")
             decision = _decision(catalog, message, choice, preference)
             via = "default"
             if decision["status"] == "disabled":
                 return {}
-        selected = follow["selected"] if follow else _pick(catalog, methods, decision, message, today)
+        selected = follow["selected"] if follow else _pick(
+            catalog, methods, decision, message, today,
+            explicit_source=via in ("picker", "named") and bool(decision.get("source_id")),
+        )
         if not selected:
             return {}
         item, profile, scope, optional = selected

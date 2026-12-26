@@ -413,6 +413,7 @@ test("shared picker sends the approved choice separately, supports opt-out and r
   assert.deepEqual(paths, ["/api/skills?shared=1"]);
   assert.deepEqual(f.$("#composer-skill").children.map(option => option.value), ["", "-", "log-review"]);
   change("", "log-review");
+  assert.match(f.$("#composer-skill-notice").textContent, /自然周.*本轮选定来源/);
   change("-source", "mine");
   const prompt = "总结今天的工作日志";
   await send(prompt);
@@ -433,6 +434,17 @@ test("shared picker sends the approved choice separately, supports opt-out and r
     assert.equal(f.$("#composer-skill-default").hidden, true);
   }
   assert.equal(bodies.length, 3);
+});
+
+test("a revoked default exposes no previous identifier and can be reset without sending", async () => {
+  const f = await fixture(withSetting({unavailable:true}, 7));
+  const {picker, save, bodies} = skillControls(f);
+  await picker.expand();
+  assert.match(f.$("#composer-skill-notice").textContent, /默认助手不可用/);
+  assert.equal(f.$("#composer-skill-default").hidden, false);
+  await save();
+  assert.equal(f.posts.at(-1).skillChoice, null);
+  assert.equal(bodies.length, 0);
 });
 
 test("OA and work-log choices cannot be made a shared conversation default", async () => {
@@ -551,6 +563,10 @@ test("shared answers identify the skill actually used by the responding host wit
   assert.doesNotMatch(chat.children[0].textContent, /日志总结/);
   assert.match(chat.children[1].textContent, /NanoBot.*Telegram.*日志总结.*1.2.3.*总结与复核.*mine/);
   assert.match(chat.children[1].textContent, /会话默认.*中央已读取 4 条日志.*2026-08-30 至 2026-08-31（不含）/);
+  assert.doesNotMatch(chat.textContent, /未自动扩大范围/);
+  f.data = {...active, messages:[{...active.messages[1], seq:4, skill:{...used, read:{...used.read,matching:0}}}]};
+  await f.ui.refresh();
+  assert.match(chat.textContent, /读取 0 条日志.*请核对来源、人员编号和日期.*未自动扩大范围/);
   assert.doesNotMatch(chat.textContent, /private-hash/);
   f.data = {...active, messages:[]};
   await f.ui.refresh();

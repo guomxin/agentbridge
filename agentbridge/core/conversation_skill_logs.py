@@ -152,7 +152,7 @@ def _source(catalog, text, allowed, requested):
     return supplied if supplied in allowed else None
 
 
-def scope_for(catalog, question, allowed, requested, today):
+def scope_for(catalog, question, allowed, requested, today, *, explicit_source=False):
     """Accept exactly one owner and day or named-source calendar week."""
     text = skill_turn._normalize(question)
     require_readable(text)
@@ -172,9 +172,13 @@ def scope_for(catalog, question, allowed, requested, today):
         or int(owners[0]) >= 2**63
         or len(dates) != 1
         or ("项目" in text and not pid)
-        or (dates[0] in ("上周", "本周", "这周") and skill_turn._source(catalog, text) != sid)
     ):
         raise SkillRejected("SKILL_LOG_SCOPE", _SCOPE)
+    if (dates[0] in ("上周", "本周", "这周") and skill_turn._source(catalog, text) != sid
+            and not (explicit_source and requested == sid)):
+        raise SkillRejected(
+            "SKILL_LOG_SCOPE", "按自然周查询，请在本轮选择来源或在问题中写出来源名称。会话默认来源不能代替本次确认。"
+        )
     start, end = window(dates[0], today)
     scope = dict(source_id=sid, owner_id=owners[0], start_date=start, end_date_exclusive=end)
     if pid:
@@ -266,6 +270,9 @@ def coverage_note(sid, scope, count):
     kind = "评论" if "date_basis" in scope else "日志"
     note = (f"中央读取范围从 {scope['start_date']} 至 {scope['end_date_exclusive']}（不含），"
             f"共读取 {count} 条{kind}。请区分读取数量和筛选后的相关数量。")
+    if count == 0:
+        note += ("明确告知该范围未查到记录，不能推断没有工作或事项已完成。建议核对来源、人员编号和日期，"
+                 "需要更换范围时请用户明确指定，本轮不自动扩大查询。")
     if sid == "similar-cases":
         note += ("按对象和日期在上述记录内核对进展，分别统计日志数和归并后的直接相关案例数。"
                  "本轮未另行补查，请明确说明，不能声称执行过分词检索、二次查询或核实了范围外的结果。")
@@ -392,7 +399,7 @@ def read_logs(service, subject, binding, scope, authorize):
         stats["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         record_round(service.skills, subject, binding["binding_id"], stats)
     if comment and not total:
-        raise SkillRejected("SKILL_EVIDENCE_INVALID", "该范围未查到评论，不能据此判断是否完成。")
+        raise SkillRejected("SKILL_EVIDENCE_INVALID", "该范围未查到评论，不能据此判断是否完成。请核对来源、人员编号、日期及所选日期口径。")
     if comment and all(re.fullmatch(r"(?:已?收到|知悉|已阅|好的)?[，,。！!\s]*", x["content"].strip()) for x in logs.values()):
         raise SkillRejected("SKILL_EVIDENCE_INVALID", "评论仅表示收到或没有提供完成证据，不能据此判断是否完成。")
     fields = ("start_date", "end_date_exclusive", "date_basis") if comment else (

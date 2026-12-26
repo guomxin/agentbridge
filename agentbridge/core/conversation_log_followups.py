@@ -151,7 +151,7 @@ def _window(db, row, proof):
 
 def _owner(root, proof, catalog):
     """Recheck the original prompt, including any filters an old parser missed."""
-    from .conversation_skills import _question
+    from .conversation_skills import _decision, _question
 
     source = proof["source_id"]
     question = _question({"status": "selected"}, root["prompt"])
@@ -166,7 +166,14 @@ def _owner(root, proof, catalog):
     if not _CHANGE.fullmatch(text):
         original_day = datetime.fromtimestamp(root["created"], ZoneInfo("Asia/Shanghai")).date()
         try:
-            original = logs.scope_for(catalog, question, [source], source, original_day)
+            # Replay only the original selector, never the current turn's
+            # choice or the saved preference, when validating a calendar week.
+            choice = json.loads(root["choice"]) if root["choice"] else None
+            selector = _decision(catalog, root["prompt"], choice, None)
+            original = logs.scope_for(
+                catalog, question, [source], source, original_day,
+                explicit_source=selector.get("source_id") == source,
+            )
         except SkillRejected as exc:
             raise SkillRejected(_SOURCE, _CLARIFY) from exc
         if root["id"] == proof["turn_id"]:
@@ -282,7 +289,8 @@ def resolve(service, claim, question, decision, catalog, today):
         _require(anchor, _SOURCE)
         row = claim.row
         root = db.execute(
-            """SELECT prompt,id,created FROM conversation_turns WHERE id=? AND subject=? AND conversation=?
+            """SELECT prompt,id,created,(SELECT choice FROM conversation_decisions WHERE turn=t.id) AS choice
+               FROM conversation_turns t WHERE id=? AND subject=? AND conversation=?
                       AND epoch=? AND state='answered' AND ticket<?""",
             (anchor["root"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
         ).fetchone()

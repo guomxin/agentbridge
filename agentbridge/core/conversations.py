@@ -407,19 +407,9 @@ def view(db, subject, routes, *, service=None, before=None):
                 from .conversation_skills import shared_catalog
 
                 catalog = shared_catalog(service, subject)
-            item = next(
-                (
-                    s
-                    for s in catalog["items"]
-                    if s["id"] == choice["skill_id"] and s["version"] == choice["version"]
-                ),
-                None,
-            )
-            labels["skillName"] = item["name"] if item else "原助手已变更，请重新选择"
-            if item and choice.get("profile") in item["profiles"]:
-                labels["skillMode"] = item["profiles"][choice["profile"]].get("conversation_mode")
-            if choice.get("source_id"):
-                labels["sourceName"] = catalog["source_names"].get(choice["source_id"], "来源不可用")
+            from . import conversation_skill_directory
+
+            labels = conversation_skill_directory.labels(catalog, choice)
         items.append(
             dict(
                 id=cid,
@@ -427,7 +417,7 @@ def view(db, subject, routes, *, service=None, before=None):
                 endpointIds=list(members(db, cid)),
                 epoch=row["epoch"],
                 available=valid,
-                skillChoice=choice,
+                skillChoice={"unavailable": True} if labels.get("skillInvalid") else choice,
                 **({"preferenceRevision": digest(choice)} if unified and valid else {}),
                 **labels,
             )

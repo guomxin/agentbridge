@@ -60,7 +60,8 @@ function cardMessage(message, task) {
   return message;
 }
 
-function preferenceLabel({skillChoice:choice, skillName, skillMode, sourceName}) {
+function preferenceLabel({skillChoice:choice, skillName, skillMode, sourceName, skillInvalid}) {
+  if (skillInvalid || choice?.unavailable) return "默认助手不可用，请重新选择或恢复自动匹配";
   if (!choice) return "自动匹配";
   if (choice.disabled) return "已关闭自动匹配";
   return [skillName || choice.skill_id, choice.version, profileLabel(choice.profile, skillMode), sourceName || choice.source_id].filter(Boolean).join(" · ");
@@ -560,6 +561,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
           const note = document.createElement("p");
           note.className = "skill-read-note";
           note.textContent = `中央已读取 ${read.matching} 条${kind} · ${period}从 ${read.start_date} 至 ${read.end_date_exclusive}（不含）`
+            + (read.matching === 0 ? " · 请核对来源、人员编号和日期，未自动扩大范围" : "")
             + (skill.id === "similar-cases" ? " · 未另行补查" : "");
           node.append(note);
         }
