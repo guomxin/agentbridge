@@ -22,6 +22,48 @@ function result(version, status, interactions) {
 const findClass = (root, name) => descendants(root).find(node => node.className.split(" ").includes(name));
 const links = root => descendants(root).filter(node => node.tag === "a" && !node.hidden);
 
+test("an expired OA card is separate from a later verified node and cannot start a new decision", () => {
+  const f = fixture({probeRecovery:assert.fail, prepareRecovery:assert.fail});
+  const r = result(1, "expired", [interaction("old", "business_input", "expired")]);
+  r.task.summary = {preparation:{kind:"oa_pending_prepare"}};
+  const observedAt = "2026-10-14T08:30:00Z";
+  r.oaExpiredInput = {card:"expired_unsubmitted", scope:"single", evidence:{
+    status:"verified_in_other_task", method:"complete_pending_absence_and_done_identity", observedAt}};
+  f.upsertTaskCard(r);
+  f.renderTaskDetail(r);
+  assert.match(findClass(f.detail, "eyebrow").textContent, /过期/);
+  assert.match(f.detail.textContent, /原核对卡已过期，本卡未提交/);
+  assert.match(f.detail.textContent, /事项后续.*另一任务办完此节点.*待办.*已办.*核验时间.*2026/);
+  assert.doesNotMatch(f.chat.textContent + f.detail.textContent, /请重新发起|确认并审批/);
+  assert.equal(links(f.detail).length, 0);
+  r.oaExpiredInput.evidence = null;
+  f.renderTaskDetail(r);
+  assert.match(f.detail.textContent, /缺少可核实的后续记录/);
+  assert.doesNotMatch(f.detail.textContent, /另一任务办完|核验时间/);
+  r.task.status = "outcome_unknown";
+  f.renderTaskDetail(r);
+  assert.doesNotMatch(f.detail.textContent, /本卡未提交|事项后续/);
+});
+
+test("an expired OA batch shows the first item's snapshot only and downgrades a stale list", () => {
+  const f = fixture();
+  const r = result(1, "expired", [interaction("old", "business_input", "expired")]);
+  r.task.summary = {batch:{systemId:"oa", state:"expired", currentOrdinal:1, totalCount:3, failedCount:1,
+    currentItem:{ordinal:1, state:"expired", display:{title:"第一条"}}}};
+  const now = Date.now();
+  r.oaExpiredInput = {card:"expired_unsubmitted", scope:"first_item", evidence:{
+    status:"listed", method:"oa.workflow.pending.list", observedAt:new Date(now-2000).toISOString(),
+    expiresAt:new Date(now+60000).toISOString()}};
+  f.renderTaskDetail(r);
+  assert.match(f.detail.textContent, /第 1 项后续.*最近一次查询时.*未复核流程详情.*清单查询时间/);
+  assert.doesNotMatch(f.detail.textContent, /失败 1 条|批量事项全部完成/);
+  r.oaExpiredInput.evidence.expiresAt = new Date(now-1000).toISOString();
+  f.renderTaskDetail(r);
+  assert.match(f.detail.textContent, /历史清单.*清单已过期，当前状态待核对/);
+  assert.doesNotMatch(f.detail.textContent, /最近一次查询时/);
+  assert.equal(links(f.detail).length, 0);
+});
+
 test("shared detail keeps its private field link and offers continuation only for its own active task", async () => {
   const calls = [];
   const f = fixture({continueTask:task => calls.push(task.task_id)});

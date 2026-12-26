@@ -25,7 +25,7 @@ _DAYS_AGO = {"今天": 0, "今日": 0, "昨天": 1, "昨日": 1, "前天": 2}
 # query. This is not a free-form model prompt.
 _WORDS = re.compile(
     r"oa|泰华|已办|已发|事项|流程|记录|工作|日志|草稿|本人|所有|全部|当日|当天|个人|"
-    r"整理|汇总|合并|生成|创建|起草|撰写|写成|写入|转换|转成|准备|预览|文字|提供|展示|"
+    r"整理|汇总|合并|生成|创建|起草|撰写|写成|写入|转换|转成|准备|重新预览|预览|文字|提供|展示|"
     r"填写|填成|填报|填单|填入|填表|补填|录入|提交|核对|确认|可信|卡片|表单|打开|检查|"
     r"查询|查看|查一下|看看|一下|根据|依据|按照|基于|使用|利用|以及|并且|然后|一份|一条|"
     r"麻烦|帮忙|暂时|仅需|只要|只需|直接|系统|[请帮为我把给在的让将用按做并及与和从先再暂仅只需看成卡写填出到转]|"
@@ -127,6 +127,7 @@ def parse(message, profile=None, *, today):
     fill = re.search(r"填报|填成|填写|填单|填入|填表|补填|录入|提交|写入|填日志|填工作日志", text)
     if (
         (preview and (profile == "fill" or fill))
+        or ("重新预览" in text and (profile == "fill" or fill))
         or (profile == "fill" and not fill and re.search("草稿|预览", text))
         or (fill and profile == "preview")
         or (not profile and not fill and not re.search("草稿|预览|生成|起草|撰写|整理|写|汇总", text))
@@ -136,6 +137,7 @@ def parse(message, profile=None, *, today):
         "profile": profile or ("fill" if fill else "preview"),
         "collections": collections,
         "log_date": day,
+        **({"refresh": True} if "重新预览" in text else {}),
         **arguments,
     }
 
@@ -150,7 +152,7 @@ def proposal_message(request, *, today):
         if "project" in request:
             message += f"，项目：{request['project']}"
     else:
-        message += "整理成工作日志，只看草稿"
+        message += "重新预览工作日志草稿" if request.get("refresh") else "整理成工作日志，只看草稿"
     if parse(message, request["profile"], today=today) != request:
         raise WorkLogRequestError("无法核实工作日志的来源和填写内容，请重新说明。")
     return message
@@ -326,6 +328,20 @@ def public_reply(service, subject, task_id):
     return public_decision(service, subject, task_id)["reply"]
 
 
+def card_deadline(card):
+    """Use the original interaction deadline. No new presentation or TTL."""
+    if not card.get("expiresAt") or card.get("action") not in ("open", "submit"):
+        return ""
+    try:
+        deadline = datetime.fromisoformat(card["expiresAt"])
+        if deadline.tzinfo is None:
+            return ""
+        local = deadline.astimezone(ZoneInfo("Asia/Shanghai"))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return f" 本次操作截止北京时间 {local:%Y-%m-%d %H:%M:%S}。"
+
+
 def public_decision(service, subject, task_id):
     """Report only facts attested by this task. The private draft belongs on the task detail."""
     binding = _binding(service, subject, task_id)
@@ -380,7 +396,14 @@ def public_decision(service, subject, task_id):
             result = projection["result"]
             if result.get("source_incomplete") or (result.get("coverage") or {}).get("status") != "complete":
                 return direct("OA 来源不完整，原任务中的工作日志草稿仅供参考。未提交。", "decline", "worklog_source_incomplete")
-            return direct("工作日志草稿已生成，可在原任务中核对。未提交。", "continue", "worklog_preview")
+            included, total = result.get("included_count"), result.get("source_count")
+            summary = ""
+            if type(included) is int and type(total) is int and 0 < included <= total:
+                summary = f"从 {total} 条 OA 记录中选入 {included} 条。"
+            return direct(
+                "工作日志草稿已生成。" + summary + "请在原任务中核对正文和当天已有日志，未提交。",
+                "continue", "worklog_preview",
+            )
     if plan["state"] == "waiting_user":
         return direct("工作日志正在等待本人操作。", "continue", "worklog_waiting")
     if plan["state"] == "outcome_unknown" or plan.get("commit_operation_id"):

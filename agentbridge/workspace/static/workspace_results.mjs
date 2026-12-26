@@ -232,6 +232,33 @@ export function taskPrimaryAction(result) {
   return {kind:"progress", label:pending.length > 1 ? "查看当前操作" : "查看进度"};
 }
 
+export function oaExpiredPresentation(result, now = Date.now()) {
+  const card = result?.oaExpiredInput, batch = result?.task?.summary?.batch;
+  if (result?.task?.status !== "expired" || card?.card !== "expired_unsubmitted" ||
+      card.scope !== (batch ? "first_item" : "single")) return null;
+  const message = batch ? "本批次在第 1 项核对卡过期时停止，原卡未提交。以下仅说明第 1 项。"
+    : "原核对卡已过期，本卡未提交。";
+  const unknown = {message, outcome:"缺少可核实的后续记录。请先核对 OA，避免重复提交。"};
+  const evidence = card.evidence;
+  const observed = Date.parse(evidence?.observedAt);
+  if (!Number.isFinite(observed)) return unknown;
+  const time = new Intl.DateTimeFormat("zh-CN", {year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", second:"2-digit"}).format(observed);
+  if (evidence.status === "verified_in_other_task" && evidence.method === "complete_pending_absence_and_done_identity") {
+    return {message, outcome:"本人已在另一任务办完此节点，无需重复提交。",
+      basis:"完整待办中已无此项，已办记录与原事项及流程标识一致。", time, timeLabel:"核验时间"};
+  }
+  const expires = Date.parse(evidence.expiresAt);
+  if (["listed", "historical_list"].includes(evidence.status) && evidence.method === "oa.workflow.pending.list" &&
+      Number.isFinite(expires) && expires > observed) {
+    const stale = evidence.status === "historical_list" || expires <= now;
+    return {message, outcome:stale ? "历史清单当时列有此项。清单已过期，当前状态待核对。"
+      : "最近一次查询时此项仍在待办清单中。请先查询最新待办，避免重复提交。",
+      basis:"完整清单中的事项编号和摘要与原选择一致，未复核流程详情。", time, timeLabel:"清单查询时间"};
+  }
+  return unknown;
+}
+
 export function oaLoginPresentation(result) {
   if (result.plan || result.batch) return null;
   const task = result.task;
@@ -271,6 +298,9 @@ export function taskCardStatusForInteraction(state, fallback) {
 }
 
 export function taskCardStatusMessage(status, summary = null) {
+  if (status === "expired" && summary?.preparation?.kind === "oa_pending_prepare" && !summary?.batch) {
+    return "原卡片已过期。请查看任务详情并核对 OA 状态，避免重复提交。";
+  }
   if (status === 'failed' && summary?.failure?.code === 'ACTION_SOURCE_EXPIRED' && summary?.preparation?.kind === 'oa_pending_query') {
     return '本次查询等待已超过10分钟，请重新发送“查询 OA 待办”获取最新结果。';
   }
@@ -298,6 +328,9 @@ export function taskCardStatusMessage(status, summary = null) {
     const current = batch.currentItem;
     const title = current?.display?.title;
     const target = title ? `第 ${current.ordinal || batch.currentOrdinal} 条「${title}」` : "当前事项";
+    if (batch.systemId === "oa" && batch.state === "expired" && current?.state === "expired") {
+      return `共 ${batch.totalCount} 条，已确认成功 ${done} 条。${target}的卡片已过期，批次已停止。`;
+    }
     if (unknown) {
       return `${progress}批次已停止，${target}结果待核对；请先到业务系统核对，核对前不要重复提交。`;
     }

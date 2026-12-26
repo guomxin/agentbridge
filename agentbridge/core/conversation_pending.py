@@ -42,7 +42,7 @@ class ChooseList(PendingError):
 _CHANGED = "待办清单、身份或权限已变化。请重新查询我的 OA 待办。"
 _EXISTING = "所选事项已有办理任务，请从原任务继续，未重复准备。"
 _UNAVAILABLE = "当前入口、身份或权限无法办理，请检查登录状态和助手分配。"
-_CLARIFY = "请说明要查看或办理哪一项，例如「查看第 2 条详情」或「办理第 2 项待办」。"
+_CLARIFY = "请说明要查看或办理原清单中的哪一项。发送「查看第 X 条详情」或「办理第 X 项待办」，把 X 换成所选序号。"
 _UNSUPPORTED_WORKFLOW = "所选待办包含暂未适配的表单字段或审批节点，暂不支持自动办理，请前往 OA 人工处理（本次未提交）。"
 INCOMPLETE = "未能核实完整的 OA 待办清单，本次未办理。请重新发送「查询我的 OA 待办」后再选择。"
 
@@ -279,8 +279,10 @@ def _list(code, items, *, legacy=False, labeled=False):
         lines.append(line)
     if labeled and visible:
         available = visible & supported
-        if available:
+        if available and legacy:
             lines.append(f"在网页勾选，或在电报长按本清单选择「回复」，发送「办理第 {min(available)} 项待办」。多项用顿号分隔，逐项核对。")
+        elif available:
+            lines.append("请核对标题后在网页勾选，或在电报回复本清单「办理第 X 项待办」。请把 X 换成所选序号，多项用顿号分隔，逐项核对。")
         else:
             lines.append("本清单已显示的事项仅供查看，请在 OA 中办理。")
     elif visible:
@@ -347,7 +349,7 @@ def filtered_lookup(items, query_filter):
         )
     lines = [f"{prefix}已查询你的 OA 待办（共 {len(items)} 项），找到 {len(matched)} 项符合条件（{criteria}）："]
     size = 0
-    shown_nums: list[int] = []
+    shown = actionable = False
     for num, item in matched[:20]:
         valid_num, line = _labeled_line(num, item)
         size += len(line.encode("utf-16-le")) // 2 + 1
@@ -356,15 +358,14 @@ def filtered_lookup(items, query_filter):
             break
         lines.append(line)
         if valid_num is not None:
-            shown_nums.append(valid_num)
+            shown = True
+            actionable |= pending_workflow(item) in WORKFLOW_NAMES
     if len(matched) > 20:
         lines.append(f"（仅展示前 20 项，共 {len(matched)} 项匹配）")
-    if shown_nums:
-        first_num = shown_nums[0]
-        lines.append(
-            f"如需核对并办理，请发送「办理第 {first_num} 项」；"
-            f"查看详情可发送「查看最近清单第 {first_num} 项详情」。本次未生成审批卡，未提交。{extra_footer}"
-        )
+    if shown:
+        action = "需要办理时请发送「办理第 X 项待办」。" if actionable else ""
+        lines.append("查看详情可发送「查看最近清单第 X 项详情」。" + action
+                     + "请把 X 换成所选序号。本次未生成审批卡，未提交。" + extra_footer)
     else:
         lines.append(f"本次未生成审批卡，未提交。{extra_footer}")
     return "\n".join(lines)
@@ -381,6 +382,8 @@ def _verified_projection(source, items):
         raise PendingError.changed()
     # Old signed replies must still match the original numbered format exactly.
     shown, visible = _list(None, items, labeled=True)
+    if not (answer == shown or answer.startswith(shown + "\n")):
+        shown, visible = _list(None, items, labeled=True, legacy=True)
     if not (answer == shown or answer.startswith(shown + "\n")):
         shown, visible = _list(
             source["code"] if answer.startswith("OA 待办清单 ") else None, items,
@@ -934,7 +937,7 @@ def _read(service, subject, host, claim, task_id, authority, code, *, allow_logi
         shown += "\n" + review
     if visible:
         # Preserve the signed list prefix used by earlier ten-minute selections.
-        shown += f"\n查看清单记录可发送「查看最近清单第 {min(visible)} 项详情」。"
+        shown += "\n查看清单记录可发送「查看最近清单第 X 项详情」，请把 X 换成所选序号。"
     return direct(shown, "continue", "pending_list")
 
 

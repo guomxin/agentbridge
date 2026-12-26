@@ -303,6 +303,11 @@ class WorkspaceProjectionsMixin:
         from agentbridge.workspace.credential_health import preparation_health
         delivery = preparation_health(self.service, task)
         business = self._business_task_presentation(account, task, interactions)
+        if include_history and task["status"] == "expired":
+            from agentbridge.workspace.oa_expired import presentation as expired_input
+            evidence = expired_input(self.service, account["user_subject"], task)
+            if evidence:
+                business["oaExpiredInput"] = evidence
         from agentbridge.core.oa_batch_remaining import remaining_presentation
         from agentbridge.workspace.oa_history import grouping as history_grouping, presentation as history_presentation
         history_query = history_presentation(self.service, account["user_subject"], task_id)

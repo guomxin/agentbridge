@@ -343,6 +343,18 @@ def test_unsafe_titles_do_not_renumber_other_rows_or_expose_secrets():
     assert all(title not in shown for title in unsafe)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_labeled_pending_list_keeps_signed_ordinal_evidence_across_guidance_changes(legacy):
+    items = [{"title": "标题 https://hidden.invalid"}, {"title": "补签申请单"}]
+    answer, visible = pending._list(None, items, labeled=True, legacy=legacy)
+    assert visible == {2}
+    assert ("办理第 2 项" if legacy else "办理第 X 项") in answer
+    source = {"answer": answer, "reply_hash": digest(answer)}
+    assert pending._visible(source, items) == {2}
+    with pytest.raises(pending.PendingError):
+        pending._visible({**source, "answer": answer + "伪造"}, items)
+
+
 @pytest.mark.parametrize("fault", ["expired", "reordered", "answer", "incomplete", "cancelled", "erased"])
 def test_unreliable_origins_are_not_replaced_by_a_fresh_read(lab, fault, monkeypatch):
     task = lab.ask(QUERY)["taskId"]

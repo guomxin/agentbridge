@@ -291,6 +291,12 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
         text += " 请在安全卡片中" + card["label"] + "。"
     elif card.get("action") == "submit":
         text += " 授权尚未执行，请核对后再提交。"
+    if task["kind"] == "fill" and task["status"] == "waiting_user":
+        if card.get("inactive") and reason == "worklog_waiting":
+            text, outcome, reason = card["label"] + "。", "reselect", "card_inactive"
+        elif task.get("canModify"):
+            text += " 请核对当天是否已有草稿或日志，避免重复填写。"
+        text += worklog.card_deadline(card)
     if task.get("canModify") and not text.startswith("待确认取消"):
         text += " 要调整工时，可发送「换成两个小时」。"
     result = direct(text, outcome, reason, purpose="task")
@@ -314,6 +320,83 @@ def _reply(service, claim, tid, text=None, *, outcome="continue", reason="task_s
     return result
 
 
+def _existing_log(db, service, row, request, signature):
+    """Reference only an accessible original. Never renew, resume or submit it."""
+    from . import conversation_heads, conversation_lifecycle
+
+    subject, day = row["subject"], request["log_date"]
+    same_scope = (subject, row["conversation"], row["epoch"], day, signature)
+    if request["profile"] == "preview":
+        if request.get("refresh"):
+            return None
+        prior = db.execute(
+            _JOIN + """WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND b.log_date=?
+            AND b.request_hash=? AND b.kind='preview' ORDER BY t.created_at DESC LIMIT 1""",
+            same_scope,
+        ).fetchone()
+        if not prior or prior["status"] != "succeeded":
+            return None
+        _check(db, service, prior)
+        if worklog.public_decision(service, subject, prior["task_id"])["reason"] != "worklog_preview":
+            return None
+        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], prior["task_id"]))
+        sources = "和".join({"done": "已办", "sent": "已发"}[key] for key in request["collections"])
+        return direct(
+            f"已有 {day} 的同来源草稿，请在原任务中核对。未重新读取 OA，未提交。"
+            f"需要更新时可发送「根据 {day} 的 OA {sources}重新预览工作日志草稿」。",
+            "continue", "worklog_duplicate", purpose="task",
+        )
+
+    # Different projects or source scopes can legitimately share a date.
+    # An uncertain dispatch fences the entire day, ahead of any exact match.
+    prior = db.execute(
+        _JOIN + """LEFT JOIN conversation_resumptions r ON r.task_id=b.task_id
+            AND r.interaction=t.current_interaction_id AND r.state!='observed'
+        WHERE b.subject=? AND b.kind='fill' AND b.log_date=?
+        AND (t.status='outcome_unknown' OR r.task_id IS NOT NULL OR
+             (b.request_hash=? AND t.status NOT IN ('failed','expired','canceled','superseded')))
+        ORDER BY (t.status='outcome_unknown' OR r.state='uncertain') DESC,
+                 (r.task_id IS NOT NULL) DESC,t.created_at DESC LIMIT 1""",
+        (subject, day, signature),
+    ).fetchone()
+    if not prior:
+        # A swept, untouched card can still be restored on the original task.
+        prior = db.execute(
+            _JOIN + """WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND b.log_date=?
+            AND b.request_hash=? AND b.kind='fill' ORDER BY t.created_at DESC LIMIT 1""",
+            same_scope,
+        ).fetchone()
+        if not prior or not conversation_lifecycle.describe(db, prior).get("canRestore"):
+            return None
+    same = prior["conversation"] == row["conversation"] and prior["epoch"] == row["epoch"]
+    task = None
+    if same:
+        _check(db, service, prior)
+        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], prior["task_id"]))
+        task = describe(db, service, row)
+    if prior["status"] == "outcome_unknown" or task and task["status"] == "outcome_unknown":
+        return direct("当天的日志提交结果尚未核实，未重复发起。请核对原任务，不要重复提交。",
+                      "lookup", "task_outcome_unknown", purpose="task")
+    message = "已有填报任务或结果待核实，未重复发起。请在工作台核对原任务。"
+    if task and prior["request_hash"] == signature:
+        card = task.get("card") or {}
+        if task.get("canRestore"):
+            message = "原日志填写卡已过期，未提交，未重复发起。请在原任务中核对材料后恢复，个人修改需重新录入。"
+        elif card.get("inactive"):
+            message = "原日志" + card["label"] + "，未重复发起。"
+        elif task["status"] == "succeeded":
+            verified = worklog.public_decision(service, subject, prior["task_id"])
+            message = verified["reply"] + "未重复发起。"
+        elif card.get("action") == "open":
+            message = "已定位到原日志，请在安全卡片中核对，未重复发起。" + worklog.card_deadline(card)
+            if conversation_heads.enabled(db, subject):
+                return {**direct(message, "continue", "worklog_duplicate", purpose="task"),
+                        "requestedCard": task["cardRevision"]}
+        elif card.get("action") == "submit":
+            message = "原日志已授权，尚未提交。请在原任务中核对，未重复发起。" + worklog.card_deadline(card)
+    return direct(message, "decline", "worklog_duplicate", purpose="task")
+
+
 def _new_log(service, subject, host, token, claim, request, item, today, still_active):
     row = claim.row
     from .conversations import digest
@@ -328,37 +411,9 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     )
     with store_transaction(service.tasks) as db:
         _active(db, claim)
-        if profile == "fill":
-            # Different projects or source scopes can legitimately share a date.
-            # A lost commit receipt fences the entire day until verified.
-            prior = db.execute(
-                _JOIN
-                + """WHERE b.subject=? AND b.kind='fill' AND b.log_date=?
-                AND t.status NOT IN ('failed','expired','canceled','superseded')
-                AND (b.request_hash=? OR t.status='outcome_unknown' OR EXISTS (
-                    SELECT 1 FROM conversation_resumptions r WHERE r.task_id=b.task_id
-                    AND r.interaction=t.current_interaction_id AND r.state!='observed'))
-                LIMIT 1""",
-                (subject, day, signature),
-            ).fetchone()
-            if prior:
-                message = "已有填报任务或结果待核实，未重复发起。请在工作台核对原任务。"
-                card = None
-                if prior["conversation"] == row["conversation"] and prior["epoch"] == row["epoch"]:
-                    _check(db, service, prior)
-                    db.execute(
-                        "INSERT INTO conversation_task_turns VALUES(?,?)",
-                        (row["id"], prior["task_id"]),
-                    )
-                    from . import conversation_heads
-                    if prior["request_hash"] == signature and conversation_heads.enabled(db, subject):
-                        card = describe(db, service, row)
-                if prior["status"] == "outcome_unknown":
-                    return direct(message, "lookup", "task_outcome_unknown", purpose="task")
-                if card and (card.get("card") or {}).get("action") == "open":
-                    return {**direct("已定位到原日志，请在安全卡片中核对，未重复发起。", "continue",
-                                     "worklog_duplicate", purpose="task"), "requestedCard": card["cardRevision"]}
-                return direct(message, "decline", "worklog_duplicate", purpose="task")
+        prior = _existing_log(db, service, row, request, signature)
+        if prior:
+            return prior
         endpoint = db.execute(
             "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
             (row["endpoint"], subject),

@@ -2356,6 +2356,22 @@ test("skill directory searches examples and counts only successful loads still v
   assert.deepEqual(skillDirectory(catalogSample.items, [], "", "recent"), []);
 });
 
+test("OA examples only request a list or preview where permitted, including single-profile accounts", () => {
+  for (const shared of [false, true]) {
+    function example(id, ...profiles) {
+      const item = {id, profiles:Object.fromEntries(profiles.map(name => [name, {available:true}]))};
+      return skillDirectory([item], [], "", "all", shared)[0].example;
+    }
+    for (const modes of [["single"], ["batch"], ["single", "batch"]]) {
+      assert.equal(example("oa-pending", ...modes), "查询我的 OA 待办");
+    }
+    for (const modes of [["preview"], ["fill", "preview"]]) {
+      assert.equal(example("oa-work-log", ...modes), "根据昨天的 OA 已办和已发预览工作日志草稿。");
+    }
+    assert.match(example("oa-work-log", "fill"), /准备填写工作日志，先核对，不提交/);
+  }
+});
+
 test("skill library starts with the catalog, loads authoring on demand and ignores an expired response", async () => {
   const {document, $} = dom(), scope = createLifecycle().scope(), chosen = [];
   const buttons = ["use","create","manage"].map(section => Object.assign(new Element(), {dataset:{section},classList:{toggle(){}}}));

@@ -5,13 +5,13 @@ const examples = new Map([
   ["log-review", "总结我上周的工作日志，分开展示成果和待办。"],
   ["issue-tracking", "从我的本月日志追踪接口联调进度，列出时间线和待确认项。"],
   ["similar-cases", "查找以往接口超时的类似案例，列出当时的处理方法。"],
-  ["oa-work-log", "根据昨天的已办和已发预览工作日志草稿。"],
-  ["oa-pending", "核对第一条待办的办理依据，先让我确认。"],
+  ["oa-work-log", "根据昨天的 OA 已办和已发预览工作日志草稿。"],
+  ["oa-pending", "查询我的 OA 待办"],
 ]);
 
 const sharedExamples = new Map([
-  ["oa-work-log", "请根据昨天的 OA 已办和已发准备填写工作日志，先核对，不提交。"],
-  ["oa-pending", "办理第 1 条待办。"],
+  ["oa-work-log", examples.get("oa-work-log")],
+  ["oa-pending", examples.get("oa-pending")],
   ["log-review", "请总结人员编号____今天的工作日志，分点列出。"],
   ["issue-tracking", "从人员编号____今天的工作日志中追踪接口联调进展。"],
   ["similar-cases", "在人员编号____今天的工作日志中查找接口超时的相似案例。"],
@@ -77,11 +77,8 @@ export function skillDirectory(items, events, query = "", filter = "all", shared
     if (filter === "frequent" && !(usage?.count >= 2)) continue;
     const modes = skillCatalogModes(item.profiles);
     let example = (shared ? sharedExamples : examples).get(item.id);
-    if (shared && item.id === "oa-work-log" && !modes.some(m => m.id === "fill" && m.usable)) {
-      example = examples.get(item.id);
-    }
-    if (shared && item.id === "oa-pending" && !modes.some(m => m.id === "single" && m.usable)) {
-      example = "办理第 1、2 条待办。";
+    if (item.id === "oa-work-log" && !modes.some(m => m.id === "preview" && m.usable)) {
+      example = "请根据昨天的 OA 已办和已发准备填写工作日志，先核对，不提交。";
     }
     const searchable = [item.name, item.id, item.description, item.selection?.use_when, example, ...modes.map(m => m.text)];
     if (term && !searchable.join(" ").toLowerCase().includes(term)) continue;
@@ -162,7 +159,9 @@ export function createSkillPicker({document, $, state, api, getScope, toast, sav
     if (!valid) notice.textContent = "原助手版本、模式或来源已变化，请重新选择。";
     else if (item) {
       const label = !mode.hidden || !active ? "" : " · " + profileLabel(active, item.profiles[active]?.conversation_mode);
-      const hint = current && oneTurnOnly(choice) ? "。请在原任务的可信卡中核对和授权。"
+      const hint = item.id === "oa-pending" ? "。先查询我的 OA 待办，从原清单选定事项后再到可信卡核对。"
+        : item.id === "oa-work-log" && active === "preview" ? "。仅预览草稿，正文请在原任务中核对。"
+        : item.id === "oa-work-log" ? "。填写前先核对当天已有的日志和草稿，提交须在可信卡中单独授权。"
         : current && sources.length ? "。查询日志时请写明人员编号和日期。" : "";
       notice.textContent = "仅本轮 · " + item.version + label + hint;
     } else if (!choice && saved?.disabled) {

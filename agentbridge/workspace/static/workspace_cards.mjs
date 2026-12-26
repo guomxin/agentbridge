@@ -4,7 +4,7 @@ import { completedInteractionPresentation, taskCardStatusForInteraction,
   taskPlanFailurePresentation, interactionLabel, interactionActionLabel,
   escapeClass, formatTime, statusLabel, eventLabel, taskInteractions,
   actionableTaskInteractions, batchItemStatusLabel, interactionStateLabel, trustedInteractionUrl,
-  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaLoginPresentation, oaRecoveryPresentation, executionWaitMessage } from "./workspace_results.mjs";
+  TERMINAL_TASK_STATES, businessExecutionPresentation, taskResultTitle, taskPrimaryAction, oaLoginPresentation, oaExpiredPresentation, oaRecoveryPresentation, executionWaitMessage } from "./workspace_results.mjs";
 
 import { reconcileChildren } from "./workspace_dom.mjs";
 import { markWorkspaceTiming } from "./workspace_performance.mjs";
@@ -687,6 +687,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     updateClock(view.wait, result);
     const execution = businessExecutionPresentation(result);
     const recovered = oaRecoveryPresentation(result);
+    const expired = oaExpiredPresentation(result);
     const historyQuery = oaHistoryPresentation(result.oaHistoryQuery);
     const queryWait = pendingQueryWait(result);
     const primaryAction = taskPrimaryAction(result);
@@ -713,7 +714,7 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
     const sharedQuery = linkedTask(state.conversation, task.task_id)?.kind === "query";
     view.queryAction.hidden = sharedQuery || !view.readOnlyQuery || Boolean(recovered?.completed);
     view.queryAction.disabled = Boolean(view.queryPending) || !view.readOnlyQuery || typeof refreshQuery !== "function";
-    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary));
+    if (!view.queryRequestKey) text(view.outcomeNotice, result.preparationHealth?.message || recovered?.message || expired?.message || queryWait?.message || remainingQueryCopy(result) || queryResultCopy(result) || execution?.message || taskCardStatusMessage(task.status, task.summary));
     if (sharedQuery && task.status === "succeeded" && !historicalQuery(result) &&
         result.actionableResults?.some(group => group.coverage === "complete" && group.targets.length)) {
       text(view.outcomeNotice, queryResultCopy(result) + "请回到共享会话，按原清单中的编号选择待办。");
@@ -723,7 +724,9 @@ export function createTaskCards({ document, state = {}, $, renderChatTimeline, s
       view.queryAction.hidden = true;
     }
     renderOaLogin(view, result, view.outcomeNotice);
-    updateFacts(view.facts, [["来源", task.host_name || task.agent_host], ["创建时间", formatTime(task.created_at)],
+    updateFacts(view.facts, [[task.summary?.batch ? "第 1 项后续" : "事项后续", expired?.outcome],
+      ["核对依据", expired?.basis], [expired?.timeLabel, expired?.time],
+      ["来源", task.host_name || task.agent_host], ["创建时间", formatTime(task.created_at)],
       ["更新时间", formatTime(task.updated_at)], ["业务助手", result.skill
         ? `${result.skill.name} · ${skillProfileLabel(result.skill.profile)} · ${result.skill.version}${result.skill.revoked ? "（已撤销）" : ""}` : "未关联 Skill"],
       ["办理阶段", recovered?.label || execution?.phase], ["提交观察", recovered?.completed || recovered?.recoveryTaskId ? null : execution?.submission],
