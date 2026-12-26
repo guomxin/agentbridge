@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from threading import Event
 
 from agentbridge.core.business_skills import skill_bundle
+from agentbridge.core.conversation_skill_logs import analysis_guide
 from agentbridge.database.independent import IndependentDatabase
 from agentbridge.workspace.skill_choice import host_message
 from tests.support.conversation_matrix import (
@@ -90,6 +91,11 @@ class SkillSuite:
             sid: skill_bundle({"snapshot": self.snapshots[sid], "profile": profile})
             for sid, profile in self.profiles.items()
         }
+        # A reviewed log bundle is loaded in full. Only its analysis rules may reach the host.
+        self.guides = {
+            sid: analysis_guide({"skill_id": sid, "snapshot": self.snapshots[sid]})
+            if sid in LOG_SKILLS else bundle["content"] for sid, bundle in self.bundles.items()
+        }
         self.optional_text = self.snapshots[self.weekly]["resources"][OPTIONAL]
         self.records = []
 
@@ -122,11 +128,11 @@ class SkillSuite:
         """Emit distinct fixture answers only if the actual model input contains the evidence."""
         system = content(messages[0])
         if all(r["content"] in system for r in RECORDS):
-            if self.bundles[LOG]["content"] in system:
+            if self.guides[LOG] in system:
                 return f"{DAY} 的两条日志显示，暮云接口已完成联调，待回归。蓝湾资料已归档。"
-            if self.bundles[TRACK]["content"] in system:
+            if self.guides[TRACK] in system:
                 return f"{DAY} 暮云接口联调已完成，回归结果待核对。"
-            if self.bundles[SIMILAR]["content"] in system:
+            if self.guides[SIMILAR] in system:
                 return f"{DAY} 可参考暮云接口联调记录，回归结果未确认。"
         if self.bundles[self.weekly]["content"] in system:
             answer = "周报整理结果，联调已完成，测试待补。"
@@ -154,7 +160,7 @@ class SkillSuite:
         """Check the persisted binding, resource events and what reached the model independently."""
         with self.service.skills._connect() as db:
             row = db.execute(
-                """SELECT dedupe_key, payload_json FROM skill_load_events
+                """SELECT event_id, dedupe_key, payload_json FROM skill_load_events
                    WHERE user_subject=? ORDER BY rowid DESC LIMIT 1""",
                 (self.owner,),
             ).fetchone()
@@ -169,9 +175,16 @@ class SkillSuite:
         bundle = self.bundles[sid]
         assert event["loaded_resources"] == bundle["loaded_resources"]
         assert event.get("optional_resources_read", []) == ([OPTIONAL] if optional else [])
-        assert system.count(bundle["content"]) == 1
+        assert system.count(self.guides[sid]) == 1
         assert system.count(self.optional_text) == int(optional)
         if sid in LOG_SKILLS:
+            # Independently check the wire, including instructions that must never be sent.
+            rule = {LOG: "逐篇拆分独立事项", TRACK: "同项目不同故障分别建线", SIMILAR: "同事件连续记录归并"}[sid]
+            assert rule in system and "## references/evidence.md" in system
+            assert all(term not in system for term in ("首次查询前读取", "记录补查词组", "按获准标准查询"))
+            assert f"从 {DAY} 至 2026-08-31（不含），共读取 2 条日志" in system
+            if sid == SIMILAR:
+                assert "本轮未另行补查" in system
             assert event["last_read"]["coverage"] == "complete"
             (query,) = self.observer.queries[before:]
             assert query["capability"] == "database.logs.query" and query["source_id"] == SOURCE
@@ -179,7 +192,10 @@ class SkillSuite:
             assert sorted(query["returned_log_ids"]) == [71, 72]
             assert all(record["content"] in system for record in RECORDS)
         resources = event["loaded_resources"] + event.get("optional_resources_read", [])
-        return {
+        return row["event_id"], {
+            "conversation_mode": "logs" if sid in LOG_SKILLS else "text",
+            **({"read": {"start_date": DAY, "end_date_exclusive": "2026-08-31", "matching": 2,
+                         "date_basis": None, "capability": "database.logs.query"}} if sid in LOG_SKILLS else {}),
             "id": sid,
             "name": binding["snapshot"]["manifest"]["name"],
             "version": pin["version"],
@@ -207,7 +223,20 @@ class SkillSuite:
         assert after_reads == reads + int(sid in LOG_SKILLS)
         assert after_loads == loads + int(bool(sid))
         body = models[host].calls[-1]
-        assert not body.get("tools") and not body.get("previous_response_id")
+        assert not body.get("previous_response_id")
+        if case == "after-revoke" and body.get("tools"):
+            # This is ordinary chat after only the database grant was withdrawn.
+            # The reviewed OA proposal is allowed. No direct tool or revoked log query is.
+            (entry,) = body["tools"]
+            tool = entry.get("function", entry)
+            assert tool["name"] == "agentbridge_propose_action"
+            offered = tool["parameters"]["properties"]["action"]["enum"]
+            assert offered and set(offered) <= {
+                "oa_pending_lookup", "oa_pending_prepare", "oa_work_log_preview", "oa_work_log_prepare"
+            }
+            assert SOURCE not in json.dumps(tool, ensure_ascii=False)
+        else:
+            assert not body.get("tools")
         assert not marks(body)
         wire = json.dumps(body, ensure_ascii=False)
         assert all(word not in wire for word in ("FILE_SENTINEL_", "次日才开始回归", "雨桐采购"))
@@ -221,14 +250,25 @@ class SkillSuite:
         expected = [(row["role"], row["text"]) for row in history] + [("user", original)]
         assert [(row["role"], content(row)) for row in messages[1:]] == expected
         system = content(messages[0])
-        assert all(bundle["content"] not in system for key, bundle in self.bundles.items() if key != sid)
+        assert all(self.bundles[key]["content"] not in system for key in LOG_SKILLS)
+        assert all(guide not in system for key, guide in self.guides.items() if key != sid)
         if sid not in LOG_SKILLS:
             assert not any(record["content"] in system for record in RECORDS)
-        if prompt in RESTRICTED:
+        if prompt in RESTRICTED or case == "disabled-text":
             assert len(messages) == 2 and content(messages[1]) == original
             assert wire.count(original) == 1 and "暮云接口" not in wire and "蓝湾资料" not in wire
         optional = (prompt in RESTRICTED and sid == self.weekly)
-        skill = self.check_load(host, sid, optional, reads, body, system) if sid else None
+        skill = event_id = None
+        if sid:
+            event_id, skill = self.check_load(host, sid, optional, reads, body, system)
+            if choice:
+                skill["via"] = "picker" if channel == "web" else "named"
+            elif case in {"log-name", "log-id"}:
+                skill["via"] = "named"
+            elif "preference" in case:
+                skill["via"] = "default"
+            else:
+                skill["via"] = "auto"
         assert reply == self.model_reply(messages)
         current = view(user)["messages"]
         assert current[:-2] == previous
@@ -236,6 +276,12 @@ class SkillSuite:
             assert row["role"] == role and row["text"] == text
             assert (row["hostType"], row["instanceId"], row["channel"]) == (host, instance_id(host), channel)
             assert row.get("skill") == skill
+            if skill and role == "assistant":
+                assert row["skillUse"] == {
+                    "event_id": event_id, "feedback": {"available": True, "receipt": None}
+                }
+            else:
+                assert "skillUse" not in row
         self.records.append(
             {
                 "endpoint": endpoint,
@@ -243,6 +289,7 @@ class SkillSuite:
                 "previousPairs": len(history) // 2,
                 "replay": replay,
                 "skill": skill,
+                "analysisGuideSha256": sha256(self.guides[sid].encode()).hexdigest() if sid in LOG_SKILLS else None,
                 "requiredBundleSha256": sha256(self.bundles[sid]["content"].encode()).hexdigest()
                 if sid
                 else None,
@@ -513,6 +560,9 @@ class SkillSuite:
             ("weekly-explicit", "请写周报：需求已确认，文档待补。", self.weekly, self.selection(self.weekly)),
             ("tracking-auto", TRACKING, TRACK, None),
             ("search-auto", SEARCH, SIMILAR, None),
+            ("log-name", "使用日志总结与事项复核，" + SUMMARY, LOG, None),
+            ("log-id", "使用技能 ID：log-review，" + SUMMARY, LOG, None),
+            ("disabled-text", "本轮不使用任何助手，请求：" + WEEKLY, None, None),
         ]
         for start in range(len(ENDPOINTS)):
             for index, case in enumerate(cases):
