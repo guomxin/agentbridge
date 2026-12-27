@@ -68,17 +68,22 @@ def _pause(lab, endpoint, *, present=True):
 def _read(op, reply):
     view = reply["toolSession"]
     assert [t["name"] for t in view["tools"]] == ["read_result"]
-    hint, = json.loads(view["system"].splitlines()[-1])
-    assert hint["key"] == READ
+    hint = json.loads(view["system"].splitlines()[-1])
+    assert view["system"].splitlines()[-2] == READ and list(hint) == ["resultRef"]
+    assert "必须先调用 read_result" in view["system"] and "历史中上一条用户问题" in view["system"]
+    assert view["tools"][0]["parameters"] == dict(type="object", additionalProperties=False,
+        required=["resultRef"], properties={"resultRef": dict(type="string", enum=[hint["resultRef"]])})
     proof = _checked(op, reply)
     assert not op("finish", **proof, answer="未读结果")["allowed"]
     assert not op("toolStep", **proof, batchId=uuid4().hex, calls=[_call()])["allowed"]
-    call = dict(key="read_result", args=dict(resultRef=hint["resultRef"]), callId=uuid4().hex, nativeId=uuid4().hex)
+    call = dict(key="read_result", args=hint, callId=uuid4().hex, nativeId=uuid4().hex)
     req = dict(**proof, batchId=uuid4().hex, calls=[call])
     advanced = op("toolStep", **req)
     assert op("toolStatus", **req) == advanced
     assert advanced["mode"] == "continue"
     assert "X-174" in str(advanced) and "private-marker" not in str(advanced)
+    page = json.loads(advanced["toolSession"]["groups"][-1]["results"][0]["content"])
+    assert page["source"] == READ and page["returnedItemCount"] == 1 and page["nextOffset"] is None
     return advanced
 
 
@@ -263,3 +268,103 @@ def test_no_checkpoint_for_oversized_group(lab, monkeypatch):
     assert op("finish", **proof, answer=answer)["allowed"]
     with lab.service.workspace._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_tool_resume").fetchone()
+
+
+def _page_request(op, proof, args):
+    call = dict(key="read_result", args=args, callId=uuid4().hex, nativeId=uuid4().hex)
+    return op("toolStep", **proof, batchId=uuid4().hex, calls=[call])
+
+
+def _content(reply):
+    return json.loads(reply["toolSession"]["groups"][-1]["results"][0]["content"])
+
+
+@pytest.mark.parametrize("source,target", [("nanobot-web", "openclaw-telegram"), ("openclaw-web", "pi-telegram")])
+def test_resume_advertises_exact_first_call_and_rejects_guesses(lab, source, target):
+    ack = _pause(lab, source)
+    op, reply = lab.start(target, "继续分析")
+    view = reply["toolSession"]
+    assert not view["groups"] and "X-174" not in str(view)
+    assert view["history"] == [dict(prompt=PAUSE, answer=ack)]
+    args = json.loads(view["system"].splitlines()[-1])
+    proof = _checked(op, reply)
+    assert not op("finish", **proof, answer=ack)["allowed"]
+    for extra in (dict(fields=["count"]), dict(fields=[]), dict(limit=3), dict(offset=0),
+                  dict(offset=1), dict(key=READ), dict(resultRef=uuid4().hex)):
+        assert not _page_request(op, proof, {**args, **extra})["allowed"]
+    advanced = _page_request(op, proof, args)
+    assert _content(advanced)["returnedItemCount"] == 1
+    next_proof = _checked(op, advanced)
+    for text in (ack, READ, args["resultRef"], "已读取 " + args["resultRef"]):
+        assert not op("finish", **next_proof, answer=text)["allowed"]
+    assert op("finish", **next_proof, answer="实际返回 1 条。")["allowed"]
+    assert lab.calls == [(source, 1)]
+    with lab.service.workspace._connect() as db:
+        assert db.execute("SELECT name FROM conversation_tool_calls WHERE turn=?", (reply["turnId"],)).fetchone()[0] == "read_result"
+
+
+@pytest.mark.parametrize("count", [0, 2, 3])
+def test_returned_count_uses_sealed_items_across_character_pages(lab, monkeypatch, count):
+    actual = lab.service.invoke
+
+    def invoke(**kw):
+        output = actual(**kw)
+        output["result"].update(total=951, downstreamTotal=951, count=count,
+                                items=[dict(id=i + 1, name="设备" * 1300, model="X-174", private="private-marker")
+                                       for i in range(count)])
+        return output
+
+    monkeypatch.setattr(lab.service, "invoke", invoke)
+    _pause(lab, "nanobot-web")
+    op, reply = lab.start("openclaw-telegram", "继续分析")
+    args = json.loads(reply["toolSession"]["system"].splitlines()[-1])
+    advanced = _page_request(op, _checked(op, reply), args)
+    content = _content(advanced)
+    assert content["returnedItemCount"] == count and "private-marker" not in str(content)
+    assert content["nextOffset"] == (4096 if count else None)
+    text = content["text"]
+    if count == 2:
+        # The first fragment is incomplete JSON but the aggregate is already exact.
+        assert len(text) < content["length"]
+        _finish(op, advanced, "实际返回 2 条。")
+    else:
+        while content["nextOffset"] is not None:
+            tools = advanced["toolSession"]["tools"]
+            assert set(tools[0]["parameters"]["properties"]) == {"resultRef", "offset"}
+            proof = _checked(op, advanced)
+            assert not _page_request(op, proof, dict(**args, offset=1))["allowed"]
+            advanced = _page_request(op, proof, dict(**args, offset=content["nextOffset"]))
+            content = _content(advanced)
+            assert content["returnedItemCount"] == count and content["offset"] == len(text)
+            text += content["text"]
+        result = json.loads(text)["result"]
+        assert result["total"] == 951 and result["size"] == 3
+        assert result["count"] == len(result["items"]) == count and "private-marker" not in text
+        _finish(op, advanced, f"实际返回 {count} 条。")
+    assert lab.calls == [("nanobot-web", 1)]
+
+
+def test_discovery_before_pause_never_becomes_a_result(lab):
+    op, reply = lab.start("openclaw-web", PAUSE)
+    discover = dict(key="discover", args=dict(domain="smartlight"), nativeId=uuid4().hex, callId=uuid4().hex)
+    first = op("toolStep", **_checked(op, reply), batchId=uuid4().hex, calls=[discover])
+    assert first["mode"] == "continue" and not lab.calls
+    proof = _checked(op, first)
+    paused = op("toolStep", **proof, batchId=uuid4().hex, calls=[_call(), _call(2)])
+    assert paused["mode"] == "direct" and "2 项只读查询" in paused["directReply"]
+    proof.update(snapshotId=paused["snapshotId"])
+    assert op("finish", **proof, answer=paused["directReply"])["allowed"]
+    assert op("deliver", answerHash=_hash(paused["directReply"]))["allowed"]
+    mark_rendered(SimpleNamespace(store=lab.service.workspace, reply=paused))
+    other, opened = lab.start("pi-telegram", "继续分析")
+    view = opened["toolSession"]
+    args = [json.loads(line) for line in view["system"].splitlines() if line.startswith('{"resultRef"')]
+    assert len(args) == 2
+    assert sorted(arg["resultRef"] for arg in args) == view["tools"][0]["parameters"]["properties"]["resultRef"]["enum"]
+    calls = [dict(key="read_result", args=arg, nativeId=uuid4().hex, callId=uuid4().hex) for arg in args]
+    advanced = other("toolStep", **_checked(other, opened), batchId=uuid4().hex, calls=calls)
+    results = [json.loads(r["content"]) for r in advanced["toolSession"]["groups"][-1]["results"]]
+    assert [json.loads(row["text"])["result"]["page"] for row in results] == [1, 2]
+    assert all(row["source"] == READ and row["returnedItemCount"] == 1 for row in results)
+    _finish(other, advanced, "每页返回 1 条。")
+    assert lab.calls == [("openclaw-web", 1), ("openclaw-web", 2)]

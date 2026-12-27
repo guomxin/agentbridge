@@ -227,6 +227,8 @@ def operate(db, service, row, host, token, record, action, data):
             phase == "direct" and action == "finish" and data.get("answer") == state["direct"]):
         return DENIED
     if action == "finish" and isinstance(data.get("answer"), str):
+        if not progress.valid_answer(state, data["answer"]):
+            return DENIED
         if (state["private"].get("mediaLookup") or state["private"].get("chosenLink")
                 or state["private"].get("analysisRead")) and (
                 phase != "direct" and not state["view"]["groups"]):

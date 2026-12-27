@@ -32,7 +32,7 @@ SCHEMAS = {cap: dict(type="object", required=[field], additionalProperties=False
            for cap, (_, field) in _KEYS.items()}
 _DESCRIPTIONS = {
     EXPORT: "用已查结果的 queryRef 按原条件重查生成 CSV。须本人明确要求导出。仅生成，不代表送达。",
-    DOWNLOAD: "用已生成报告的 reportRef 在原渠道领取本人的 CSV。不会重查。",
+    DOWNLOAD: "用当前会话提供的 reportRef 在当前已授权入口领取本人的 CSV。不会重查。",
 }
 
 

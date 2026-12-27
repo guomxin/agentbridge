@@ -341,10 +341,23 @@ def validate(tools, key, args):
             raise ValueError
 
 
+def checkpoint_reader(refs, *, paging=False):
+    """Project only the sealed references on this turn. Leave the catalog stamp unchanged."""
+    fields = dict(resultRef={"type": "string", "enum": sorted(refs)})
+    description = "读取上次暂停时保存的只读结果。必须先读取再回答。每次只传一条给定的 resultRef。"
+    if paging:
+        fields["offset"] = {"type": "integer", "minimum": 1}
+        description = "读取另一条已保存结果时只传 resultRef。仅续读同一结果时加上 offset，值取上次返回的 nextOffset。"
+    return _tool("read_result", description, ["resultRef"], **fields)
+
+
 def visible(state):
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
         return conversation_media_lookup.visible(state)
+    analysis = state.get("analysis") or {}
+    if analysis.get("mode") == "resume" and analysis.get("readKeys"):
+        return {"read_result": checkpoint_reader(analysis["readKeys"], paging=bool(analysis.get("read")))}
     if state.get("analysisTools") is not None:
         return {k: t for k, t in state["index"].items() if k in state["analysisTools"]}
     if state.get("indexSummaryOnly"):
@@ -419,6 +432,18 @@ def page(state, ref, offset, size=4096, fields=None):
     rows = body.get(collection)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         rows = None
+    analysis = state.get("analysis") or {}
+    if analysis.get("mode") == "resume" and analysis.get("readKeys"):
+        if ref not in analysis["readKeys"] or fields is not None or offset >= len(value):
+            raise ValueError
+        end = min(len(value), offset + size)
+        result = dict(source=analysis["readKeys"][ref], resultRef=ref, offset=offset, text=value[offset:end],
+                      length=len(value), nextOffset=end if end < len(value) else None)
+        # Count the full sealed projection even if its JSON spans multiple pages.
+        # A requested page size or source-wide total is not evidence of rows returned.
+        if rows is not None:
+            result.update(returnedItemCount=len(rows))
+        return result
     available = set(body)
     if rows:
         available.update(k for row in rows for k in row)
