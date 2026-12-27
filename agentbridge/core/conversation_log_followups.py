@@ -229,7 +229,7 @@ def historical_retry(db, turn, proof, skill, catalog, choice):
                  and proof["profile"] == "review" and item["version"] == proof["version"]
                  and proof["owner_anchor"]["root"] == turn["id"]
                  and source in item["profiles"]["review"]["sources"]
-                 and not proof["pinned"] and proof["matching"] == 0 and proof["capability"] == logs.QUERY
+                 and not proof["pinned"] and proof["matching"] == 0 and proof["capability"] in logs.LOG_READS
                  and _hash(turn["prompt"]) == turn["input_hash"], _SOURCE)
         start, end = _window(db, turn, proof)
         owner, question = _owner({**turn, "choice": choice}, proof, catalog)

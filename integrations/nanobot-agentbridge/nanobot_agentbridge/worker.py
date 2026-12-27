@@ -65,6 +65,7 @@ async def verify_subject(session, request) -> tuple[dict,str]:
         raise PermissionError("Central token subject does not match the provisioned binding")
     accepted = payload.get("host",{}).get("acceptedLevel")
     request["conversationVersion"] = payload.get("conversationVersion") if accepted == "L3" else None
+    request["toolProtocol"] = payload.get("toolProtocol") if accepted == "L3" else None
     request["controlledPrepares"] = payload.get("controlledPrepares",{}) if accepted=="L3" else {}
     access = payload.get("agentToolAccess")
     allowed = access.get("allowedToolNames") if isinstance(access, dict) else None
@@ -158,12 +159,15 @@ async def run(request: dict) -> None:
                 raise PermissionError("Telegram identity has no active central binding")
 
         capability=None
+        native_route = None
         if session_request.get("conversationVersion")==1 and hasattr(config,"resolve_preset"):
             chosen=config.resolve_preset().model
             target=chosen if "/" in chosen else "custom/"+chosen
             if target in {"openai-codex/gpt-5.6-sol", "custom/agentbridge-sdk-probe"}:
                 capability={"version":1,"model":target,"images":True,
                             "protocol":"responses" if target.startswith("openai-codex/") else "chat"}
+                if type(session_request.get("toolProtocol")) is int and session_request["toolProtocol"] == 1:
+                    native_route = {"model": target, "mode": "nativeStep", "protocol": capability["protocol"]}
 
         streamed_shared = False
 
@@ -172,9 +176,12 @@ async def run(request: dict) -> None:
             streamed_shared = True
             await emit(chunk)
 
-        async def generate(system, history, check, page=None, *, on_delta=None, proposal_tool=None):
+        async def generate(system, history, check, page=None, *, on_delta=None, proposal_tool=None, native=None):
             from .provider import conversation_completion
             trace("model")
+            if native is not None:
+                from .native_provider import native_completion
+                return await native_completion(config, native_route, native, check)
             kwargs = {}
             if page is not None:
                 kwargs["page"] = page
@@ -189,7 +196,7 @@ async def run(request: dict) -> None:
             endpoint=request["endpointKey"], key=request.get("requestKey"), run=request["runId"],
             message=request["message"], extras=bool(request.get("media")) or request.get("trial") is not None,
             generate=generate, require_shared=request.get("requireShared", False), media_capability=capability,
-            on_delta=emit_shared_delta,
+            on_delta=emit_shared_delta, native_route=native_route,
         )
         if answer is not None:
             if not streamed_shared:

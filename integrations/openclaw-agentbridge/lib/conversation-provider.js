@@ -1,4 +1,6 @@
+import { runtimeNativeReply } from "./conversation-runtime.js";
 import { describePage } from "./conversation-page.js";
+import { readNativeCompletion } from "./conversation-native.js";
 import { digest } from "./conversation-turn.js";
 
 // OpenClaw's embedded runner remains in charge of the run. Only the final
@@ -62,13 +64,17 @@ function requestBody(modelId, ticket) {
   return JSON.stringify({ model: modelId, stream: true, messages });
 }
 
-// A Gateway with its own model credentials can use the public, stateless
-// plugin completion API. Never pass a session, native history or tool specs.
-export async function runtimeReply(api, pinned, ticket, active) {
+// Only a negotiated ticket may enter the Responses branch. A failed native
+// generation must never fall through to the text-only completion API.
+export async function runtimeReply(api, pinned, ticket, active, loadRuntimeSdk) {
   try {
     requireValid(active());
     let answer = ticket.directReply;
-    if (ticket.media?.proof.format==="image") {
+    if (ticket.nativeReply) {
+      requireValid(answer === undefined && !ticket.media && !ticket.proposals && !ticket.skillSystem && !ticket.history.length);
+      answer = await runtimeNativeReply(api, pinned, ticket, active, loadRuntimeSdk);
+      requireValid(validText(answer, 40000));
+    } else if (ticket.media?.proof.format==="image") {
       requireValid(answer===undefined);
       answer=await describePage(api,pinned,ticket,active);
       requireValid(validText(answer,40000));
@@ -119,6 +125,7 @@ export async function runtimeReply(api, pinned, ticket, active) {
     return STOPPED;
   } finally {
     ticket.ended = true;
+    delete ticket.nativeReply;
     delete ticket.history;
     delete ticket.message;
     delete ticket.directReply;
@@ -233,6 +240,33 @@ function terminal(model, reply) {
   };
 }
 
+// Use the same host-provided network guard as the text route. Check each
+// physical attempt after assembling its body, including a rate-limit retry.
+async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurrent, signal }) {
+  const send = async (body, allowed, authorize) => {
+    for (let retry = 0; retry < 2; retry++) {
+      await authorize();
+      const fresh = resolveTarget();
+      requireValid(isCurrent() && fresh.url === target.url &&
+        fresh.headers.Authorization === target.headers.Authorization);
+      const { response, release } = await sdk.fetchWithSsrFGuard({
+        url: target.url, policy: target.policy, maxRedirects: 0, capture: false,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+        init: { method: 'POST', headers: target.headers, body, redirect: 'error' },
+      });
+      try {
+        if (response.status === 200) return await readNativeCompletion(response, allowed);
+        await response.body?.cancel();
+        requireValid(response.status === 429 && retry === 0);
+      } finally {
+        await release();
+      }
+    }
+    throw new Error('Conversation model unavailable');
+  };
+  return ticket.nativeReply(pinned, send, isCurrent);
+}
+
 // Telegram can replay shared turns in an extra runtime block even when the
 // transcript was filtered in the context engine. Strip it at the payload too.
 function legacyPayload(payload, resetHistory) {
@@ -296,10 +330,18 @@ export function registerConversationProvider(api, {
               completed = true;
               return current() ? ticket.directReply : STOPPED;
             }
-            const timeout = AbortSignal.timeout(90000);
+            const timeout = AbortSignal.timeout(ticket.nativeReply ? 300000 : 90000);
             const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
             const isCurrent = () => !signal.aborted && current();
-            const target = destination(api.runtime?.config?.current?.() || api.config, providerId, modelId, model);
+            const resolveTarget = () => destination(api.runtime?.config?.current?.() || api.config, providerId, modelId, model);
+            const target = resolveTarget();
+            if (ticket.nativeReply) {
+              const answer = await nativeAnswer({ sdk: await loadSdk(), target, resolveTarget, ticket,
+                pinned: providerId + '/' + modelId, isCurrent, signal });
+              requireValid(isCurrent() && await ticket.finish(answer) === true);
+              completed = true;
+              return isCurrent() ? answer : STOPPED;
+            }
             const body = requestBody(modelId, ticket);
             const sdk = await loadSdk();
             let answer = await sharedAnswer({ sdk, target, body, ticket, isCurrent, signal });

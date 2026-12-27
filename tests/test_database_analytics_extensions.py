@@ -214,7 +214,8 @@ class DatabaseAnalyticsExtensionTests(unittest.TestCase):
         })
         _parse_pg(grouped.statement)
         self.assertIn('FULL OUTER JOIN', grouped.statement)
-        self.assertIn('IS NOT DISTINCT FROM', grouped.statement)
+        self.assertIn('(b.group_id IS NULL) = (c.group_id IS NULL)', grouped.statement)
+        self.assertIn('COALESCE(b.group_id, 0) = COALESCE(c.group_id, 0)', grouped.statement)
         self.assertIn('ORDER BY hours_delta DESC, group_id ASC NULLS LAST LIMIT %s', grouped.statement)
 
         # Invalid group_by for generalized comparison.

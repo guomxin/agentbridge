@@ -10,6 +10,7 @@ const WEB = "agent:main:agentbridge-workspace:direct:entry";
 const TG = "agent:main:telegram:direct:501";
 const GATEWAY = "agentbridge-shared";
 const SHARED = {mode:"shared",turnId:"turn",snapshotId:"snapshot",history:[{prompt:"from-pi",answer:"from-nano"}]};
+const MARKER = "[AgentBridge 已隔离的共享文字]";
 const MESSAGE = "plain question";
 const PROFILE = {conversationVersion:1,host:{hostInstanceId:OPENCLAW_HOST_INSTANCE_ID,
   hostVersion:OPENCLAW_HOST_VERSION, acceptedLevel:"L3"}};
@@ -239,7 +240,8 @@ test("pinned plugin completion sees only the shared projection and never falls t
   await bind();
   const ctx = context();
   const result = await plugin.beforeReply({cleanedBody:MESSAGE},ctx,assert.fail);
-  assert.deepEqual(result,{handled:true,reply:{text:"central answer"}});
+  assert.deepEqual(result,{handled:true,reply:{text:MARKER}});
+  assert.equal(calls.at(-1).data.answer, "central answer");
   assert.deepEqual(calls.map(c => c.action),["open","check","finish"]);
   assert.deepEqual(seen[0].messages.slice(1).map(m => m.content),["from-pi","from-nano",MESSAGE]);
   assert.ok(!seen[0].tools && !seen[0].sessionId && !hooks.engine);
@@ -256,7 +258,8 @@ test("pinned plugin replies block changed models and bypass completion for direc
   const direct = fixture({complete:assert.fail,open:{...SHARED,history:[],directReply:"prepare only"}});
   await direct.bind();
   const reply = await direct.plugin.beforeReply({cleanedBody:MESSAGE},direct.context(),assert.fail);
-  assert.equal(reply.reply.text,"prepare only");
+  assert.equal(reply.reply.text, MARKER);
+  assert.equal(direct.calls.at(-1).data.answer, "prepare only");
   assert.deepEqual(direct.calls.map(c => c.action),["open","finish"]);
 });
 
@@ -455,7 +458,8 @@ test("pinned runtimeReply executes single-step sentinel proposal (direct & synth
   });
   await fDirect.bind();
   const resDirect = await fDirect.plugin.beforeReply({ cleanedBody: MESSAGE }, fDirect.context(), assert.fail);
-  assert.equal(resDirect.reply.text, "已查完：0 项匹配，未建卡。");
+  assert.equal(resDirect.reply.text, MARKER);
+  assert.equal(fDirect.calls.at(-1).data.answer, "已查完：0 项匹配，未建卡。");
   assert.equal(seenDirect.length, 1);
   assert.ok(seenDirect[0].messages[0].content.includes("[[AGENTBRIDGE_PROPOSE:"));
   assert.deepEqual(fDirect.calls.map(c => c.action), ["open", "check", "propose", "finish"]);
@@ -490,7 +494,8 @@ test("pinned runtimeReply executes single-step sentinel proposal (direct & synth
   });
   await fSynth.bind();
   const resSynth = await fSynth.plugin.beforeReply({ cleanedBody: MESSAGE }, fSynth.context(), assert.fail);
-  assert.equal(resSynth.reply.text, "总结：已完成蓝湾资料整理。");
+  assert.equal(resSynth.reply.text, MARKER);
+  assert.equal(fSynth.calls.at(-1).data.answer, "总结：已完成蓝湾资料整理。");
   assert.equal(seenSynth.length, 2);
   assert.equal(seenSynth[1].messages[0].content, synthSystem);
   assert.deepEqual(fSynth.calls.map(c => c.action), ["open", "check", "propose", "check", "finish"]);
@@ -531,4 +536,51 @@ test("pinned runtimeReply executes single-step sentinel proposal (direct & synth
   await fLoop.bind();
   assert.equal((await fLoop.plugin.beforeReply({ cleanedBody: MESSAGE }, fLoop.context(), assert.fail)).reply.text, UNAVAILABLE);
   assert.deepEqual(fLoop.calls.map(c => c.action), ["open", "check", "propose", "check", "stop"]);
+});
+
+test("only centrally enabled, pinned Chat routes negotiate native tool sessions on Web and Telegram", async () => {
+  const profile = {...PROFILE,toolProtocol:1};
+  const open = { ...SHARED, history:[], streamable:false, toolSession:{
+    version:1, step:1, system:"system", prompt:MESSAGE, history:[], groups:[], catalogRevision:"1",
+    tools:[{name:"lookup",description:"search",parameters:{type:"object"}}],
+  }};
+  for (const key of [WEB,TG]) {
+    const f = fixture({profile,open});
+    if (key === WEB) await f.bind();
+    else await intake(f.plugin).dispatch();
+    const ctx = f.context(key);
+    const messages = await f.assemble(ctx);
+    assert.deepEqual(messages,[]);
+    assert.equal(f.hooks.before_agent_run({messages,prompt:MESSAGE},ctx).outcome,"pass");
+    const data = f.calls.find(c => c.action === "open").data;
+    assert.deepEqual(data.toolRoute,{model:GATEWAY+"/test",protocol:"chat",mode:"nativeStep"});
+    assert.equal(data.toolProtocol,1);
+    const ticket = f.tickets.get("sid");
+    assert.equal(typeof ticket.nativeReply,"function");
+    f.plugin.end(ctx);
+    assert.equal(ticket.nativeReply,undefined);
+  }
+  for (const options of [{open},{profile,open,complete:assert.fail}]) {
+    const f = fixture(options);
+    await f.bind();
+    const result = await f.plugin.beforeReply({cleanedBody:MESSAGE},f.context(),assert.fail);
+    assert.equal(result.reply.text,UNAVAILABLE);
+    assert.equal(f.calls[0].data.toolProtocol,undefined);
+    assert.equal(f.calls[0].data.toolRoute,undefined);
+    assert.deepEqual(f.calls.map(c => c.action),["open","stop"]);
+  }
+});
+
+test('a different Web run or non-user trigger cannot consume a pending Gateway reply', async () => {
+  const f = fixture({ complete: async () => ({ provider: GATEWAY, model: 'test', text: 'approved' }) });
+  await f.bind();
+  for (const extra of [{ runId: 'unrelated' }, { trigger: 'heartbeat' }]) {
+    const reply = await f.plugin.beforeReply({ cleanedBody: MESSAGE }, { ...f.context(), ...extra }, assert.fail);
+    assert.equal(reply.reply.text, UNAVAILABLE);
+    assert.deepEqual(f.calls, []);
+  }
+  const reply = await f.plugin.beforeReply({ cleanedBody: MESSAGE },
+    { sessionKey: WEB, sessionId: 'sid', trigger: 'user' }, assert.fail);
+  assert.equal(reply.reply.text, MARKER);
+  assert.equal(f.calls.at(-1).data.answer, "approved");
 });

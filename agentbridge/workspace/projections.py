@@ -717,9 +717,9 @@ class WorkspaceProjectionsMixin:
         except DatabaseRejected as exc:
             raise WorkspaceArtifactError(str(exc),'此文件不可下载，请检查权限或重新导出。') from exc
 
-    def database_original(self, account: dict, source_id: str, log_id: str) -> dict:
+    def database_original(self, account: dict, source_id: str, log_id: str, *, comment_offset=0) -> dict:
         from agentbridge.database.independent import IndependentDatabase
-        return IndependentDatabase(self.service.home).read_original(account['user_subject'], source_id, log_id)
+        return IndependentDatabase(self.service.home).read_original(account['user_subject'], source_id, log_id, comment_offset=comment_offset)
 
     def _database_artifact_identity(self, account: dict, artifact: dict) -> tuple[str, str]:
         match = re.fullmatch(r"/api/database/reports/([a-z][a-z0-9_-]{0,63})/([0-9a-f]{32})/download", str(artifact.get("download_url") or ""))

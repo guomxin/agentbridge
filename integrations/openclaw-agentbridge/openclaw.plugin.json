@@ -140,7 +140,7 @@
     "properties": {
       "conversationRuntimeModel": {
         "type": "string",
-        "description": "Pin the Gateway default provider/model for tool-free shared plugin replies. Exclusive with conversationModel.",
+        "description": "Pin the Gateway default provider/model for shared replies. Reviewed Responses routes can use centrally authorized tools. Exclusive with conversationModel.",
         "pattern": "^[^/\\s]+/[^\\s]+$",
         "maxLength": 256
       },

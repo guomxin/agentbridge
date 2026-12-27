@@ -357,7 +357,10 @@ def create_workspace_http_server(
                 if original_match:
                     from agentbridge.database.independent import DatabaseRejected, rejection_result
                     try:
-                        result = application.database_original(account, *original_match.groups())
+                        offset = _query_value(query, "comment_offset") or "0"
+                        if not re.fullmatch(r"[0-9]{1,10}", offset):
+                            raise DatabaseRejected("INVALID_DATABASE_ARGUMENTS")
+                        result = application.database_original(account, *original_match.groups(), comment_offset=int(offset))
                         if application.session(self._cookie(SESSION_COOKIE)) is None:
                             self._json(401, {'error': {'code': 'AUTH_REQUIRED'}})
                             return

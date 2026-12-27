@@ -375,6 +375,7 @@ async def connect(spec, record, token, *, catalog=True, on_trace=None):
             seen.add(cursor)
         tools = CentralTools(session, meta, definitions, level, record["user_subject"], governed, contextual_reads)
         tools.conversation_version = payload.get("conversationVersion") if level == "L3" else None
+        tools.tool_protocol = payload.get("toolProtocol") if level == "L3" else None
         tools.origins = spec.get("trustedCardOrigins", [])
         tools.file_tools = file_tools
         yield tools

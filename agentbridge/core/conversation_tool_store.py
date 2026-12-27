@@ -1,0 +1,221 @@
+"""Native turn receipts. Older readers cannot validate the new provenance type."""
+import json
+
+from . import conversation_tool_catalog as catalog, conversation_tasks
+
+MARK = "native-tools-v1"
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS conversation_tool_runs(
+          turn TEXT PRIMARY KEY, route_hash TEXT NOT NULL, owner_hash TEXT NOT NULL,
+          revision TEXT NOT NULL, step INTEGER NOT NULL, phase TEXT NOT NULL,
+          payload_hash TEXT NOT NULL, system_hash TEXT NOT NULL, session_pin TEXT, sealed BLOB);
+        CREATE TABLE IF NOT EXISTS conversation_tool_steps(
+          turn TEXT NOT NULL, step INTEGER NOT NULL, batch_id TEXT NOT NULL,
+          request_hash TEXT NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL,
+          PRIMARY KEY(turn,step), UNIQUE(turn,batch_id));
+        CREATE TABLE IF NOT EXISTS conversation_tool_calls(
+          turn TEXT NOT NULL, step INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+          call_id TEXT NOT NULL, native_hash TEXT NOT NULL, input_hash TEXT NOT NULL,
+          name TEXT NOT NULL, state TEXT NOT NULL, result_hash TEXT,
+          PRIMARY KEY(turn,call_id), UNIQUE(turn,native_hash), UNIQUE(turn,step,ordinal));
+        CREATE TABLE IF NOT EXISTS conversation_tool_sources(
+          turn TEXT NOT NULL, step INTEGER NOT NULL, ordinal INTEGER NOT NULL, sealed BLOB NOT NULL,
+          PRIMARY KEY(turn,step,ordinal));
+        CREATE TRIGGER IF NOT EXISTS conversation_tool_cleanup AFTER UPDATE OF state ON conversation_turns
+        WHEN NEW.state IN ('stopped','answered')
+        BEGIN
+          UPDATE conversation_tool_runs SET sealed=NULL,phase=NEW.state WHERE turn=NEW.id;
+          DELETE FROM conversation_tool_sources WHERE turn=NEW.id AND NEW.state='stopped';
+          UPDATE conversation_tool_steps SET state='stopped' WHERE turn=NEW.id AND state='pending';
+          UPDATE conversation_tool_calls SET state=CASE state WHEN 'running' THEN 'unknown' ELSE 'skipped' END
+            WHERE turn=NEW.id AND state IN ('pending','running');
+        END;
+    """)
+
+
+def erase(db, cid):
+    for table in ("conversation_tool_sources", "conversation_tool_steps", "conversation_tool_calls", "conversation_tool_runs"):
+        db.execute(f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)", (cid,))
+
+
+def run(db, tid):
+    return db.execute("SELECT * FROM conversation_tool_runs WHERE turn=?", (tid,)).fetchone()
+
+
+def inherited(db, tid):
+    return db.execute("""SELECT 1 FROM conversation_provenance p JOIN conversation_tool_runs t
+        ON t.turn=p.source WHERE p.turn=? LIMIT 1""", (tid,)).fetchone() is not None
+
+
+def scope_of(pin):
+    if not pin:
+        return None
+    # V1 used the bare Yuque digest. Never reinterpret an unknown new scope.
+    if ":" not in pin:
+        return "yuque"
+    name, value = pin.split(":", 1)
+    if not value or name not in catalog.SWITCHES:
+        raise PermissionError
+    return name
+
+
+def scope_domain(scope):
+    return "database" if scope == "freeSql" else scope
+
+
+def protected(db, tid):
+    return db.execute("""SELECT t.turn,t.session_pin FROM conversation_provenance p
+        JOIN conversation_tool_runs t ON t.turn=p.source
+        WHERE p.turn=? AND t.session_pin IS NOT NULL""", (tid,))
+
+
+def can_receive(db, tid, audience):
+    if not audience:
+        return not inherited(db, tid)
+    try:
+        for source, stamp in protected(db, tid):
+            scope = scope_of(stamp)
+            name = scope_domain(scope)
+            if (audience.get("topic") not in (None, name)
+                    or scope == "freeSql" and not audience.get("freeSql")
+                    or name == "operations" and audience.get("operations") != stamp.split(":", 1)[-1]):
+                return False
+            keys = {r[0] for r in db.execute("SELECT name FROM conversation_tool_calls WHERE turn=?", (source,))}
+            if not keys or not keys <= audience["keys"]:
+                return False
+    except (PermissionError, KeyError):
+        return False
+    return True
+
+
+def bind(db, service, row, token, host, record, scope):
+    previous = scope_of(record["session_pin"])
+    if previous and scope_domain(previous) != scope_domain(scope):
+        raise PermissionError
+    if not previous or scope == "freeSql" and previous != scope:
+        value = catalog.pin(service, row["subject"], token, scope, host)
+        db.execute("UPDATE conversation_tool_runs SET session_pin=? WHERE turn=?",
+                   (scope + ":" + value, row["id"]))
+
+
+def release_plain(db, tid):
+    # A successful tool-free answer with no native inputs retains the same
+    # history and indexing behavior as ordinary shared chat on older clients.
+    if db.execute("SELECT 1 FROM conversation_provenance WHERE turn=? AND source<>?", (tid, tid)).fetchone():
+        return
+    db.execute("DELETE FROM conversation_provenance WHERE turn=? AND source=?", (tid, tid))
+    db.execute("DELETE FROM conversation_tool_runs WHERE turn=?", (tid,))
+    db.execute("UPDATE conversation_decisions SET proof=NULL WHERE turn=?", (tid,))
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_remove(
+                  options,'$.toolProtocol','$.toolStamp','$.toolEvidence') WHERE turn=?""", (tid,))
+
+
+def seal(service, tid, state):
+    return service.session_states.protector.protect(catalog.encode(state), context=(MARK + tid).encode())
+
+
+def unseal(service, record):
+    return json.loads(service.session_states.protector.unprotect(
+        record["sealed"], context=(MARK + record["turn"]).encode()))
+
+
+def remember(db, service, tid, step, ordinal, result):
+    """Only the locator of an actually read document survives, never the request or its body."""
+    doc = result["document"]
+    book = doc.get("book") or {}
+    source = {k: doc[k] for k in ("id", "slug", "title", "updatedAt") if k in doc}
+    source["book"] = {k: book[k] for k in ("id", "slug", "name") if k in book}
+    source["truncated"] = result.get("truncated", False)
+    data = seal(service, f"source/{tid}/{step}/{ordinal}", source)
+    db.execute("INSERT INTO conversation_tool_sources VALUES(?,?,?,?)", (tid, step, ordinal, data))
+
+
+def sources(db, service, tid, budget):
+    """Only exact, reauthorized ancestors of this turn may supply an earlier locator."""
+    items = []
+    for entry in db.execute("""SELECT s.* FROM conversation_dependencies d
+              JOIN conversation_tool_sources s ON s.turn=d.source
+              JOIN conversation_turns t ON t.id=s.turn
+              WHERE d.turn=? AND substr(d.digest,1,1)!='[' AND t.state='answered'
+              ORDER BY t.ticket DESC, s.step DESC, s.ordinal DESC""", (tid,)):
+        scope = f"source/{entry['turn']}/{entry['step']}/{entry['ordinal']}"
+        item = unseal(service, dict(turn=scope, sealed=entry["sealed"]))
+        budget -= len(catalog.encode(item)) + 1
+        if budget < 0:
+            break
+        items.append(item)
+    return items
+
+
+def evidence(db, record, answer):
+    """Commit to every settled call and the delivered answer, including after the payload expires."""
+    tid = record["turn"]
+    steps = [tuple(r) for r in db.execute(
+        "SELECT step,request_hash,state FROM conversation_tool_steps WHERE turn=? ORDER BY step", (tid,))]
+    calls = [tuple(r) for r in db.execute(
+        """SELECT step,ordinal,name,input_hash,result_hash,state FROM conversation_tool_calls
+           WHERE turn=? ORDER BY step,ordinal""", (tid,))]
+    if (steps and not calls or len(steps) + 1 != record["step"] or any(s[-1] != "done" for s in steps)
+            or any(c[-1] != "done" or c[-2] is None for c in calls)):
+        raise PermissionError
+    documents = [tuple(r) for r in db.execute(
+        "SELECT step,ordinal,hex(sealed) FROM conversation_tool_sources WHERE turn=? ORDER BY step,ordinal", (tid,))]
+    return catalog.digest([tid, record["owner_hash"], record["revision"], record["session_pin"],
+                           steps, calls, documents, answer])
+
+
+def permitted(db, service, cur, options, proofs):
+    tid = cur["id"]
+    record = run(db, tid)
+    if record is None:
+        return "toolProtocol" not in options
+    if (not service or options.get("toolProtocol") != 1 or tid not in proofs or not cur["snapshot"]
+            or record["phase"] == "stopped"):
+        return False
+    try:
+        if json.loads(proofs[tid]) != {"type": MARK, "turn_id": tid, "revision": record["revision"]}:
+            return False
+        # Check the inverse of the exact-dependency check in conversation_decisions.
+        # A dropped provenance edge must not turn a restatement into unrestricted
+        # text, even if the matching dependency row was lost at the same time.
+        history = options.get("historySources")
+        if not isinstance(history, dict):
+            return False
+        if history:
+            parents = db.execute("""SELECT DISTINCT p.source FROM json_each(?) h
+                JOIN conversation_provenance p ON p.turn=h.key""", (json.dumps(history),))
+            if any(source not in proofs for source, in parents):
+                return False
+        from . import conversations as conv
+        subject = cur["subject"]
+        route = conv.endpoints(db, subject).get(cur["endpoint"])
+        binding = db.execute("SELECT generation FROM conversation_turn_bindings WHERE turn=?", (tid,)).fetchone()
+        if not route or not binding or not conv._matches(route, binding[0]):
+            return False
+        identity = route["credential"]
+        if record["owner_hash"] != catalog.digest([subject, identity, cur["conversation"], cur["epoch"], cur["endpoint"]]):
+            return False
+        # The sealed run is disposable. Read-side proofs survive completion and feature rollback.
+        if not options.get("toolStamp") or options["toolStamp"] != catalog.digest(service.skill_catalog_stamps(subject)):
+            return False
+        conversation_tasks._authorize(service, subject, identity, set())
+        if cur["state"] == "answered" and (
+            record["phase"] != "answered" or options.get("toolEvidence") != evidence(db, record, cur["answer"])
+        ):
+            return False
+        if record["session_pin"] is not None:
+            scope = scope_of(record["session_pin"])
+            expected = catalog.pin(service, subject, identity, scope, route["hostType"])
+            if scope == "oa":
+                from .conversation_tool_oa import _scope
+                names = db.execute("SELECT DISTINCT name FROM conversation_tool_calls WHERE turn=?", (tid,))
+                scopes = {_scope(r[0]) for r in names if catalog.domain(r[0]) == "oa"}
+                conversation_tasks._authorize(service, subject, identity, scopes)
+            if record["session_pin"].split(":", 1)[-1] != expected:
+                return False
+        return True
+    except Exception:
+        return False

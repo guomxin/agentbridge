@@ -60,6 +60,8 @@ def initialize(db):
     """)
 
     from . import conversation_directory
+    from . import conversation_tool_store
+    conversation_tool_store.initialize(db)
     conversation_directory.initialize(db)
     from . import conversation_mirrors
     conversation_mirrors.initialize(db)
@@ -340,7 +342,7 @@ def require(db, subject, cid, routes, eid):
 
 
 def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=False,
-           ordinary_sources=False, project_scope=None, selected_memory=()):
+           ordinary_sources=False, project_scope=None, selected_memory=(), native_route=None):
     # Direct replies and file operations do not consume the recent text window.
     # Filter before LIMIT, otherwise one confirmation disables early summaries.
     filters = """AND d.reply_hash IS NULL
@@ -353,12 +355,14 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
         # material, preference or summary. A deliberate quote is resolved and
         # checked separately; this filter never removes its dependencies.
         filters += """ AND d.skill IS NULL
-            AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id)
+            AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id AND NOT EXISTS (
+                SELECT 1 FROM conversation_tool_runs tr WHERE tr.turn=cp.source AND ?))
             AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources ms WHERE ms.turn=t.id
                 AND NOT EXISTS (SELECT 1 FROM json_each(?) m WHERE m.key=ms.item AND m.value=ms.revision))
             AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads sr WHERE sr.turn=t.id)
             AND NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)
             AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)"""
+        params.append(bool(native_route))
         params.append(json.dumps({m["id"]: m["revision"] for m in selected_memory}))
     if project_scope is not None:
         # Missing project keys on older turns do not attest an unbound project.
@@ -374,8 +378,14 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
         LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
         WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<? """ + filters + " ORDER BY ticket DESC LIMIT ?",
-        (*params, limit),
+        (*params, -1 if ordinary_sources and native_route else limit),
     ):
+        if len(selected) == limit:
+            break
+        if ordinary_sources and native_route:
+            from . import conversation_tool_store
+            if not conversation_tool_store.can_receive(db, row["id"], native_route):
+                continue
         budget -= len(row["prompt"]) + len(row["answer"])
         if budget < 0:
             break

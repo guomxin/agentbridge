@@ -196,6 +196,9 @@ def index(db, row, answer):
 
 def inherit(db, turn, source, *, exact=False):
     """Preserve the original sources of every excerpt, including second-order restatements."""
+    from . import conversation_tool_store
+    if conversation_tool_store.run(db, source["id"]):
+        exact = True
     if exact and "standalone" in source.keys() and source["standalone"]:
         # Only an authenticated standalone user span was supplied. No answer
         # or other model input from that turn crossed this boundary.
@@ -668,6 +671,7 @@ def _recent(db, row, opts, focus, readable, items):
                 budget=10**7,
                 ordinary=True,
                 ordinary_sources=True,
+                native_route=row.get("tool_history"),
                 project_scope=opts,
                 selected_memory=items,
             )
@@ -718,7 +722,19 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
     focus = _Focus(claim.message, project)
 
     def readable(item):
-        return permitted(db, service, item, cache)
+        from . import conversation_tool_store
+        if not conversation_tool_store.can_receive(db, item["id"], row.get("tool_history")):
+            return False
+        if not permitted(db, service, item, cache):
+            return False
+        # On an ambiguous continuation, carry only the most recent readable
+        # business domain. Do not concatenate independent private materials.
+        audience = row.get("tool_history")
+        if audience and not audience.get("topic"):
+            for _, stamp in conversation_tool_store.protected(db, item["id"]):
+                audience["topic"] = conversation_tool_store.scope_domain(conversation_tool_store.scope_of(stamp))
+                break
+        return True
 
     if stripped:
         items = ()

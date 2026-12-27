@@ -17,7 +17,77 @@ HOST_QUALIFICATION_TESTS = (
 )
 
 
+SHARED_TOOL_TESTS = (
+    'tests/test_native_tool_protocol.py', 'tests/test_native_tool_baseline.py',
+    'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
+    'tests/test_native_tool_yuque.py', 'tests/test_native_read_routes.py',
+    'tests/test_native_read_groups.py', 'tests/test_native_database_history.py',
+    'tests/test_native_read_schemas.py',
+)
+NANOBOT_TOOL_TESTS = (
+    'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
+    'tests/test_nanobot_shared_provider.py', 'tests/test_conversation_adapters.py',
+)
+PI_TOOL_TESTS = (
+    'tests/test_native_pi_tools.py', 'tests/test_pi_sdk_runtime.py',
+    'tests/test_pi_shared_payload.py', 'tests/test_pi_server.py',
+)
+
+
+DATABASE_READ_TESTS = (
+    'tests/test_native_database_windows.py',
+    'tests/test_native_database_history.py', 'tests/test_native_read_groups.py',
+    'tests/test_native_database_tools.py', 'tests/test_native_database_exploration.py',
+    'tests/test_native_read_routes.py', 'tests/test_native_log_evidence.py',
+    'tests/test_database_analytics_extensions.py', 'tests/test_database_project_hours.py',
+    'tests/test_database_content.py', 'tests/test_database_closure.py', 'tests/test_database_evidence.py',
+)
+LOG_REVIEW_TESTS = (
+    'tests/test_native_log_evidence.py', 'tests/test_conversation_skills.py',
+    'tests/test_conversation_log_followups.py', 'tests/test_conversation_log_contract.py',
+)
+
 NATIVE_TESTS = {
+    'agentbridge/database/content.py': DATABASE_READ_TESTS,
+    'agentbridge/database/independent.py': DATABASE_READ_TESTS,
+    'agentbridge/core/conversation_tool_database.py': DATABASE_READ_TESTS,
+    'agentbridge/core/conversation_tool_operations.py': (
+        'tests/test_native_tool_operations.py', 'tests/test_native_read_groups.py',
+    ),
+    'agentbridge/core/conversation_tool_field.py': ('tests/test_native_tool_field.py', 'tests/test_native_read_routes.py'),
+    'agentbridge/core/conversation_tool_field_projection.py': ('tests/test_native_tool_field.py',),
+    'agentbridge/core/conversation_tool_oa.py': ('tests/test_native_tool_oa.py', 'tests/test_native_read_routes.py'),
+    'agentbridge/core/conversation_tool_oa_results.py': ('tests/test_native_tool_oa.py',),
+    'agentbridge/core/conversation_skills.py': LOG_REVIEW_TESTS,
+    'agentbridge/core/conversation_log_followups.py': LOG_REVIEW_TESTS,
+    'agentbridge/core/skill_turn.py': (*LOG_REVIEW_TESTS, 'tests/test_python_skill_turn.py'),
+    'agentbridge/workspace/server.py': ('tests/test_workspace.py', 'tests/test_database_evidence.py'),
+    'agentbridge/workspace/projections.py': ('tests/test_workspace.py', 'tests/test_database_evidence.py'),
+    'agentbridge/core/conversation_tool_catalog.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_store.py': (
+        *SHARED_TOOL_TESTS, 'tests/test_conversation_mirrors.py', 'tests/test_conversation_terminal_delivery.py',
+    ),
+    'agentbridge/core/conversation_tools.py': (*SHARED_TOOL_TESTS, 'tests/test_conversation_proposals.py'),
+    'agentbridge/core/conversation_tool_yuque.py': (
+        *SHARED_TOOL_TESTS, 'tests/test_native_yuque_binding.py', 'tests/test_yuque_adapter.py',
+        'tests/test_yuque_read_extensions.py', 'tests/test_native_openclaw_yuque.py',
+    ),
+    'agentbridge/mcp/central.py': (
+        'tests/test_central_mcp.py', 'tests/test_central_mcp_cli.py', 'tests/test_mcp_presentation.py',
+        'tests/test_native_openclaw_yuque.py', 'tests/test_native_six_endpoints.py',
+    ),
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/native_provider.py': NANOBOT_TOOL_TESTS,
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/native_turn.py': (*NANOBOT_TOOL_TESTS, *PI_TOOL_TESTS),
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/shared_conversation.py': (
+        *NANOBOT_TOOL_TESTS, *PI_TOOL_TESTS, 'tests/test_native_database_exploration.py',
+    ),
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/worker.py': (
+        *NANOBOT_TOOL_TESTS, 'tests/test_nanobot_worker_library.py', 'tests/test_nanobot_release_workspace.py',
+    ),
+    'integrations/pi-agentbridge/pi_agentbridge/runtime.py': PI_TOOL_TESTS,
+    'integrations/pi-agentbridge/pi_agentbridge/worker.mjs': PI_TOOL_TESTS,
+    'tests/support/native_tool_scenarios.py': (*SHARED_TOOL_TESTS, 'tests/test_native_yuque_binding.py'),
+    'tests/support/native_openclaw_yuque.mjs': ('tests/test_native_openclaw_yuque.py',),
     'scripts/native/host_scope.py': ('tests/test_native_host_qualification.py', 'tests/test_pi_native_publish.py'),
     'scripts/native/host_observation.py': HOST_QUALIFICATION_TESTS,
     'scripts/native/host_qualification.py': HOST_QUALIFICATION_TESTS,
@@ -240,8 +310,11 @@ def _development_checks(root, paths, output):
             node_tests.update(p for p in WORKSPACE_NODE if p.startswith('tests/test_workspace_'))
         elif name.startswith('agentbridge/admin/static/') and path.suffix in {'.js', '.mjs', '.html', '.css'}:
             node_tests.add('tests/test_admin_modules.mjs')
-        elif name.startswith('integrations/openclaw-agentbridge/') and path.suffix in {'.js', '.mjs'}:
+        elif name.startswith('integrations/openclaw-agentbridge/') and (
+                path.suffix in {'.js', '.mjs'} or path.name in {'README.md', 'openclaw.plugin.json'}):
             packages.add('openclaw-agentbridge')
+            if path.name.startswith('conversation') or path.name == 'openclaw.plugin.json':
+                python_tests.add('tests/test_native_openclaw_yuque.py')
         elif name.startswith('integrations/mcp-app/') and path.suffix in {'.ts', '.js', '.mjs', '.html', '.css'}:
             packages.add('mcp-app')
         elif name.startswith('agentbridge/business_skills/') and path.suffix in {'.json', '.md'}:

@@ -1,4 +1,4 @@
-"""Checked central text and single-page turns shared by NanoBot and Pi."""
+"""Checked central text, native tools and single-page turns shared by NanoBot and Pi."""
 
 import asyncio
 import base64
@@ -11,6 +11,7 @@ import time
 
 INPUT_BYTES = 88_000
 VERSION_META = "io.agentbridge/conversation-version"
+NATIVE_PROTOCOL = 1
 PROPOSAL_PROTOCOL = 1
 PROPOSAL_TOOL_NAME = "agentbridge_propose_action"
 STOPPED = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。"
@@ -123,7 +124,7 @@ async def _call(session, meta, action, data):
 
 
 async def shared_turn(session, meta, *, level, version, endpoint, key, run, message, extras, generate,
-                      require_shared=False, media_capability=None, on_delta=None):
+                      require_shared=False, media_capability=None, on_delta=None, native_route=None):
     """Return None only for an isolated legacy request. Never stream unverified output."""
     explicit = require_shared or (isinstance(key, str) and key.startswith("shared:"))
     if version is None and not explicit:
@@ -159,6 +160,9 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
     try:
         request = {**scope, "message": message, "hasExtras": bool(extras), "skillProtocol": 1,
                    "inputBudget": INPUT_BYTES, "contextProtocol": 1, "proposalProtocol": PROPOSAL_PROTOCOL}
+        if native_route is not None and not extras:
+            from .native_turn import route_info
+            request.update(route_info(native_route))
         if media_capability:
             request["mediaCapability"]=media_capability
         async with asyncio.timeout(120):
@@ -190,7 +194,14 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
             and not endpoint.startswith("telegram:")
         )
         history = _history(reply.get("history"))
-        if "directReply" in reply:
+        native_proof = {}
+        if "toolSession" in reply:
+            if "toolProtocol" not in request:
+                return STOPPED
+            from .native_turn import native_turn
+            async with asyncio.timeout(300):
+                answer, native_proof = await native_turn(session, meta, scope, reply, message, generate)
+        elif "directReply" in reply:
             answer = reply["directReply"]
             if history or "skillSystem" in reply or "media" in reply or "proposals" in reply or not _text(answer, 12_000):
                 return STOPPED
@@ -296,7 +307,7 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
                 answer = outcome
                 if not attempts or denied or not isinstance(answer, str) or not _text(answer, 40_000):
                     return STOPPED
-        finish_data = {**scope, "answer": answer}
+        finish_data = {**scope, **native_proof, "answer": answer}
         if first_token_at is not None:
             finish_data["firstTokenAt"] = first_token_at
             finish_data["firstTokenSource"] = "host_delta"

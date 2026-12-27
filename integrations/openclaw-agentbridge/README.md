@@ -177,9 +177,19 @@ openclaw config set "mcp.servers.agentbridge.timeout" 150
 L3 受管入口须支持会话协议，协议不匹配时暂停办理。两种配置都使用标准内嵌 Gateway、本人 L3 身份绑定、按渠道与对端分开的私聊，以及下表中的两项 hooks 权限。
 
 使用 Gateway 已登录的模型时，把插件配置项 `conversationRuntimeModel` 设为当前默认的完整 `provider/model`，
-关闭模型回退，各 Agent 不另选模型。插件在共享回复钩子中通过 `api.runtime.llm.complete` 只提交中央投影，
-核对返回模型与终答。中央业务直答跳过模型。历史消息不自动迁入新会话。
-插件只调用一次 SDK，SDK 内部的网络重试由宿主管理。禁止同时配置 `conversationModel`。
+关闭模型回退，各 Agent 不另选模型。禁止同时配置 `conversationModel`。常规共享文本仍走
+`api.runtime.llm.complete`，中央业务直答跳过模型。历史消息不自动迁入新会话。
+
+已登录模型的原生工具路线默认关闭。当前验证的组合为 OpenClaw 2026.7.1 自带的 OpenAI SDK 6.45.0、
+`openai/gpt-5.6-sol` 和 ChatGPT 登录的 Responses 服务。仅当中央按本人、OpenClaw 实例与插件版本、渠道、
+完整模型名、`protocol=responses`、`mode=nativeStep` 精确准入，并且本轮返回工具会话时才启用。
+Web 和 Telegram 分别准入。语雀还需中央开通 `yuque` 并验证本人权限及业务会话。
+[验收记录](../../docs/测试与验收/统一会话自主调用业务工具验收矩阵.md#L195)列出开关与回退方式。
+
+每步沿用 Gateway 默认 Agent 的模型选择、登录和网络保护。模型可以选工具、生成参数、一次请求多项查询或结束。
+SDK 保留重试，每次发送都复验当前绑定、模型、登录身份和中央快照。只发送中央批准的历史与本轮配对结果，
+不接入私有历史、宿主工具执行器、模型端的历史续接或备用模型。凭据变化、重定向、请求变形、权限失效或流不完整时
+停止本轮。请勿配置自定义认证、请求头或 `OPENAI_CUSTOM_HEADERS`。复验或交付失败时不转交给通用助手。
 
 使用专用 Chat Completions 模型时，同时设置下表中的字段。
 
@@ -198,7 +208,8 @@ Chat Completions 事件流。共享请求不支持自定义认证头、请求覆
 
 插件通过 `agentbridge.workspace.bind` 确认网页本轮的共享能力，Telegram 按已核验的 Bot、本人私聊及原消息编号核对。
 专用模型请求和获准的限流重试均先向中央复验，完整终答经过确认后才交付。共享文字不写入原业务时间线。
-网页保留脱敏的运行锚点，Telegram 在发送前另核对终答。此能力不负责清除已发出的 Telegram 消息或 Gateway 自身的通道缓存。
+网页通过中央核验当前运行与查阅权限后显示终答。已登录模型的网页共享回复只向 Gateway 返回脱敏标记，避免它把终答另存到本地历史。
+Telegram 在发送前另核对终答。此能力不负责清除已发出的 Telegram 消息、既有历史或 Gateway 自身的通道缓存。
 
 共享会话沿用中央审批、版本和用户分配。网页可点选助手，符合条件的只读模式可设为会话默认，私聊发送“查看可用助手”可列出当前目录。
 插件在 `open` 时声明 `skillProtocol: 1`。中央按本轮原文和结构化选择加载固定版本与材料，执行获准的只读日志查询。

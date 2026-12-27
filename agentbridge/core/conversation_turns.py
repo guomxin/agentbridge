@@ -547,6 +547,7 @@ def _open(db, row, data, run, service):
             context_protocol=protocol,
             media_capability=data.get("mediaCapability"),
             proposal_protocol=proposal_protocol,
+            tool_request=(data.get("toolProtocol"), data.get("toolRoute")),
         )
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
@@ -571,7 +572,7 @@ def _open(db, row, data, run, service):
     return opened
 
 
-def _operate(db, row, action, data, service):
+def _operate(db, row, action, data, service, host=None, token=None):
     run = data.get("runId")
     if not isinstance(run, str) or not 0 < len(run) <= 256:
         return STOP
@@ -591,6 +592,8 @@ def _operate(db, row, action, data, service):
             return context_store.presentation.negotiate(row, data)
         return dict(allowed=allowed)
     if row["deadline"] <= time.time():
+        if row["state"] == "running" and decisions.tool_store.run(db, row["id"]):
+            conv.stop_turns(db, "id=?", (row["id"],))
         return STOP
     if row["dispatch"]:
         if row["host"] == "openclaw" and run != row["request_key"]:
@@ -604,6 +607,12 @@ def _operate(db, row, action, data, service):
             return STOP
     if action == "open":
         return _open(db, row, data, run, service)
+    from . import conversation_tools, conversation_tool_store
+    native = conversation_tool_store.run(db, row["id"])
+    if native and row["state"] == "running":
+        result = conversation_tools.operate(db, service, row, host, token, native, action, data)
+        if result is not None:
+            return result
     if action == "stop" and row["state"] == "queued" and row["run"] == run:
         conv.stop_turns(db, "id=?", (row["id"],))
         return dict(allowed=True)
@@ -649,6 +658,8 @@ def _operate(db, row, action, data, service):
         db.execute(
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
+        if native and native["step"] == 1:
+            conversation_tool_store.release_plain(db, row["id"])
         context_store.completed(db, row, data["answer"])
         if "firstTokenAt" in data:
             completed_row = db.execute(
@@ -756,11 +767,14 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                     allowed=False
                 db.execute("RELEASE media_part")
                 return {"allowed":allowed}
-            result = _operate(db, row, action, data, service)
+            result = _operate(db, row, action, data, service, host, token)
     if stop_turn_id:
         with store_transaction(store) as db:
             conv.stop_turns(db, "id=?", (stop_turn_id,))
         return STOP
+    from . import conversation_tools
+    if isinstance(result, conversation_tools.Claim):
+        return conversation_tools.resolve(store, service, host, token, result)
     if isinstance(result, decisions.Claim):
         return decisions.resolve_claim(store, service, host, token, result)
     from . import conversation_proposals

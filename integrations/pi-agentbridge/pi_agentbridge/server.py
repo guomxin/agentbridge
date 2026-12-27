@@ -209,6 +209,7 @@ class Host:
                 central.binding_check = original_pair
             version = getattr(central, "conversation_version", None)
             if version is not None or require_shared or (request_key or "").startswith("shared:"):
+                from nanobot_agentbridge import shared_conversation
                 from nanobot_agentbridge.shared_conversation import ProposalCall, shared_turn
 
                 runtime=getattr(self,"runtime",None)
@@ -219,6 +220,15 @@ class Host:
                         "protocol":"responses" if selected["provider"]=="openai-codex" else "chat",
                         "images":runtime.images is True}
 
+                native_options = {}
+                protocol = getattr(central, "tool_protocol", None)
+                if (type(protocol) is int and protocol == 1 and capability
+                        and getattr(shared_conversation, "NATIVE_PROTOCOL", None) == 1
+                        and getattr(runtime, "native_protocol", None) == capability["protocol"]):
+                    native_options["native_route"] = {
+                        "mode": "nativeStep", "model": capability["model"], "protocol": capability["protocol"],
+                    }
+
                 streamed_shared = False
 
                 def emit_shared_delta(chunk):
@@ -226,8 +236,12 @@ class Host:
                     streamed_shared = True
                     emit("delta", chunk)
 
-                async def generate(system, shared_history, check, page=None, *, on_delta=None, proposal_tool=None):
+                async def generate(system, shared_history, check, page=None, *, on_delta=None, proposal_tool=None, native=None):
                     invoke_kwargs = {}
+                    if native is not None:
+                        if not native_options:
+                            raise PermissionError("Native route was not negotiated")
+                        invoke_kwargs["native"] = native
                     if page is not None:
                         invoke_kwargs["page"] = page
                     if proposal_tool is not None:
@@ -241,10 +255,13 @@ class Host:
                         invoke_kwargs["emit"] = shared_emit
                     event = await self.invoke_model(
                         "chat", run=run, subject=record["user_subject"], history=shared_history,
-                        message=message, system=system, trace=trace, conversation_check=check,
+                        message=message if native is None else native["prompt"],
+                        system=system, trace=trace, conversation_check=check,
                         **invoke_kwargs,
                     )
                     self.ledger.record_usage(run, event.get("usage"))
+                    if native is not None and "nativeCalls" in event:
+                        return event["nativeCalls"]
                     if "proposal" in event:
                         prop = event["proposal"]
                         return ProposalCall(action=prop["action"], arguments=prop.get("arguments") or {})
@@ -254,7 +271,7 @@ class Host:
                     central.session, central.meta, level=central.level, version=version,
                     endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
                     extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
-                    media_capability=capability, on_delta=emit_shared_delta,
+                    media_capability=capability, on_delta=emit_shared_delta, **native_options,
                 )
                 if answer is not None:
                     self.ledger.exclude_from_history(run)

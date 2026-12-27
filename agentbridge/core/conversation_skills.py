@@ -27,7 +27,7 @@ from .business_skills import (
 from .chat_mirror import public_mirror_text
 from .conversation_skill_logs import (
     COMMENTS,
-    QUERY,
+    LOG_READS,
     analysis_guide,
     coverage_note,
     comments,
@@ -75,7 +75,7 @@ def _log_mode(manifest, profile):
         and skill_turn._LOGS.get(manifest["id"]) == profile
         and contract.get("effects") == ["read"]
         and not contract.get("allow_batch")
-        and QUERY in contract.get("capabilities", ())
+        and any(cap in contract.get("capabilities", ()) for cap in LOG_READS)
         and not requirements.get("all")
         and not requirements.get("any")
     )
@@ -127,10 +127,13 @@ def _catalog(service, subject, *, entries=None):
                 continue
             mode = _mode(service, current, name)
             if mode == "logs":
-                sources = [source for source, paths in state.get("read_paths", {}).items() if QUERY in paths]
-                if not sources:
+                contract = current["manifest"]["profiles"][name]["execution"]["capabilities"]
+                paths = {sid: [cap for cap in LOG_READS if cap in granted and cap in contract]
+                         for sid, granted in state.get("read_paths", {}).items()}
+                paths = {sid: available for sid, available in paths.items() if available}
+                if not paths:
                     continue
-                state = {**state, "sources": sources, "read_paths": {source: [QUERY] for source in sources}}
+                state = {**state, "sources": list(paths), "read_paths": paths}
             elif mode == "separate":
                 continue
             profiles[name] = {**state, "conversation_mode": mode}
@@ -233,7 +236,7 @@ def _question(decision, message):
     return question
 
 
-def _pick(catalog, methods, decision, message, today, *, explicit_source=False):
+def _pick(catalog, methods, decision, message, today, *, explicit_source=False, native_logs=False):
     question = _question(decision, message)
     hints = skill_turn.turn_hints(catalog, question, decision, methods, today=today)
     if decision["status"] == "ordinary":
@@ -246,7 +249,7 @@ def _pick(catalog, methods, decision, message, today, *, explicit_source=False):
         elif (
             "日志" in question
             and (purpose := "log-review" if comments(question) else (
-                skill_turn._purpose(question) or ("log-review" if re.search("查|读取", question) else None)
+                skill_turn._purpose(question, native_logs=native_logs) or ("log-review" if re.search("查|读取", question) else None)
             ))
             and not skill_turn._NO_FETCH.search(question)
             and re.search(
@@ -314,7 +317,9 @@ def revalidate(service, subject, proof, *, db):
                 log_followups._window(db, {"subject": subject}, proof)
             sid = proof["source_id"]
             pinned = proof["source_revision"]
-            current = source_revision(service.home, subject, sid, proof.get("capability", QUERY))
+            capability = proof["capability"]
+            validate_binding(service, subject, binding, capability=capability)
+            current = source_revision(service.home, subject, sid, capability)
             if current == pinned:
                 return True
             # In-flight turns pin the management revision through finish.
@@ -355,7 +360,7 @@ def _authorized(service, subject, token, host):
         )
 
 
-def _load(service, subject, host, item, profile, source):
+def _load(service, subject, host, item, profile, source, read_path):
     """The same fixed snapshot, scope, bundle and load ledger as agentbridge_skill_get."""
     sid = item["id"]
     store = service.skills
@@ -364,7 +369,7 @@ def _load(service, subject, host, item, profile, source):
         binding_id = store.bind(subject, sid, profile, source, item["version"])
         binding = store.binding(subject, binding_id)
         _require(_same_snapshot(binding, item["content_hash"]) and binding["settings"]["source_id"] == source)
-        validate_binding(service, subject, binding, capability=QUERY if source else None)
+        validate_binding(service, subject, binding, capability=read_path)
         bundle = skill_bundle(binding)
         result = {
             "status": "succeeded",
@@ -497,8 +502,21 @@ def resolve(
         selected = follow["selected"] if follow else weekly.selection(
             catalog, decision, question, today, explicit=explicit_source,
         )
+        native_logs = False
+        if not selected and claim and decision["status"] == "ordinary" and allows_proposals(message, choice, preference):
+            from . import conversation_tool_catalog as tools
+            route = claim.row.get("tool_route") or {}
+            domain = tools.topic(question)
+            # Explicit helpers, original tasks, follow-ups and review requests
+            # retain their existing evidence pipeline ahead of ordinary reads.
+            native_logs = domain == "database" and route.get(domain) is True
+            if (domain in ("taihua", "smartlight") and route.get(domain)) or (native_logs and (
+                    re.search(r"SQL|工时|统计|覆盖", question, re.I)
+                    or not (skill_turn._purpose(question, native_logs=True) or comments(question)))):
+                return {}
         if not selected:
-            selected = _pick(catalog, methods, decision, message, today, explicit_source=explicit_source)
+            selected = _pick(catalog, methods, decision, message, today,
+                             explicit_source=explicit_source, native_logs=native_logs)
         if not selected:
             return {}
         item, profile, scope, optional = selected
@@ -509,8 +527,11 @@ def resolve(
                 "新查询不能与本次引用合并。请取消引用后单独查询，或引用原日志总结并说明要改查的日期。",
                 "clarify", "log_reference_conflict",
             )
+        read_path = None
         if scope:
-            capability = COMMENTS if "date_basis" in scope else QUERY
+            read_path = item["profiles"][profile]["read_paths"][scope["source_id"]][0]
+            scope = {**scope, "read_path": read_path}
+            capability = COMMENTS if "date_basis" in scope else read_path
             read_purpose = "comments" if capability == COMMENTS else "logs"
             _require(not conversation_compaction.only_current(question), "本轮只使用当前材料，未查询日志或评论。", "SKILL_CONFLICT")
             _require(readable(capability), "当前已暂停此类读取，请稍后重试。")
@@ -523,7 +544,7 @@ def resolve(
                 if capability == COMMENTS:
                     raise SkillRejected("SKILL_EVIDENCE_INVALID", _COMMENT_FAILURE) from exc
                 raise
-        binding, bundle = _load(service, subject, host, item, profile, source)
+        binding, bundle = _load(service, subject, host, item, profile, source, read_path)
         paths = list(bundle["loaded_resources"])
         content = analysis_guide(binding) if scope else bundle["content"]
         proof = {
@@ -600,7 +621,7 @@ def resolve(
                 proof["matching"] = json.loads(evidence)["count"]
             if claim:
                 retry = None
-                if capability == QUERY and proof["matching"] == 0 and "parent" not in scope:
+                if capability in LOG_READS and proof["matching"] == 0 and "parent" not in scope:
                     retry = public_mirror_text(
                         retry_command(item, profile, scope, question, catalog["source_names"][source]),
                         maximum=2000,
@@ -621,7 +642,7 @@ def resolve(
                     "只依据评论证据。收到、知悉不等于完成，缺乏明确完成证据时说明不能判断。"
                     "说明日期口径，log_date 指日志日期，comment_created_at 指评论发表日期。"
                     if capability == COMMENTS
-                    else "只依据以下已核验范围和完整日志作答。"
+                    else "只依据以下已核验范围和完整日志作答。未查评论，不能据此推断有无评论或跟进。"
                 )
                 instructions += (
                     f"\n中央已在本轮完成只读查询 {capability}。"

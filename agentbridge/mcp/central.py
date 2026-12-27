@@ -6214,6 +6214,9 @@ def create_central_mcp_server(
                                     identity["token_id"], host_context,
                                     _request_meta(ctx).get("io.agentbridge/conversation-telegram"))
             governed_prepares["conversationVersion"] = 1
+            from agentbridge.core import conversation_tool_catalog
+            if conversation_tool_catalog.approved(identity["user_subject"], host_context):
+                governed_prepares["toolProtocol"] = 1
         return {
             **stamps,
             **governed_prepares,

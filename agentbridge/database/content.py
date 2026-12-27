@@ -80,8 +80,9 @@ LOG_METRICS = {
     'unassigned_project_logs': 'count(*) FILTER(WHERE l.project_id IS NULL)',
     'unassigned_project_hours': 'COALESCE(sum(l.hours) FILTER(WHERE l.project_id IS NULL),0)',
 }
+OFFSET = {'type': 'integer', 'minimum': 0, 'maximum': 2147483647, 'default': 0}
 INPUT_SCHEMAS = {
-    'database.schema': object_schema({'include_freshness': {'type': 'boolean', 'default': False,
+    'database.schema': object_schema({'offset': OFFSET, 'include_freshness': {'type': 'boolean', 'default': False,
                                                             'description': '可选返回核心日志表的时间范围与总量估算。'}}),
     'database.directory': object_schema({'entity': {'enum': ['users', 'departments', 'projects']},
                                           'keyword': {'type': 'string', 'maxLength': 100},
@@ -93,6 +94,7 @@ INPUT_SCHEMAS = {
         'page_size': {**PAGE_PROPERTIES['page_size'], 'default': 200},
         'order': {'enum': ['asc', 'desc'], 'default': 'desc'}}, DATES),
     'database.logs.analyze': object_schema({**FILTER_PROPERTIES,
+        'offset': {**OFFSET, 'description': '仅用于人员覆盖续页，不与 top_n 同用。'},
         'baseline_start_date': {'type': 'string', 'format': 'date',
                                 'description': '双窗口比较基期开始。未指定 baseline_end_date_exclusive 时为两期各七天且 group_by=none。'},
         'baseline_end_date_exclusive': {'type': 'string', 'format': 'date',
@@ -301,7 +303,9 @@ def _compile_week_comparison(arguments):
                    COALESCE(b.logged_person_days, 0) AS baseline_logged_person_days,
                    COALESCE(c.logged_person_days, 0) AS current_logged_person_days,
                    COALESCE(c.logged_person_days, 0) - COALESCE(b.logged_person_days, 0) AS person_days_delta
-            FROM baseline b FULL OUTER JOIN current_week c ON b.group_id IS NOT DISTINCT FROM c.group_id
+            FROM baseline b FULL OUTER JOIN current_week c
+              ON (b.group_id IS NULL) = (c.group_id IS NULL)
+             AND COALESCE(b.group_id, 0) = COALESCE(c.group_id, 0)
         )
         SELECT * FROM joined ORDER BY {sort_col} {direction}, group_id ASC NULLS LAST'''
     params = baseline.params + current.params + bounds
@@ -451,6 +455,11 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                 raise ValueError()
             if top_n is not None and (type(top_n) is not int or not 1 <= top_n <= 200):
                 raise ValueError()
+            if 'offset' in arguments and (
+                group != 'person_coverage' or top_n is not None or type(arguments['offset']) is not int
+                or not 0 <= arguments['offset'] <= OFFSET['maximum']
+            ):
+                raise ValueError()
             if group == 'person_coverage':
                 if not (roots or user_ids is not None or arguments.get('user_id') is not None):
                     raise ValueError()
@@ -530,7 +539,7 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                     f"user_last_log AS ("
                     f"SELECT l.user_id, max(l.log_date) AS last_log_date "
                     f"FROM analysis.work_logs l JOIN scoped_users su ON su.id = l.user_id GROUP BY 1) "
-                    f"SELECT su.id AS group_id, su.fullname AS group_label, su.username, "
+                    f"SELECT su.id AS group_id, su.fullname AS group_label, su.username, count(*) OVER () AS total_people, "
                     f"su.dept_id AS department_id, su.current_department, su.user_status, "
                     f"count(fl.id) AS log_count, COALESCE(sum(fl.hours), 0) AS registered_hours, "
                     f"count(DISTINCT (fl.user_id,fl.log_date)) FILTER (WHERE fl.id IS NOT NULL) AS logged_person_days, "
@@ -549,6 +558,9 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                     sql += ' LIMIT %s'
                     cov_params.append(top_n)
                     limit = top_n
+                elif arguments.get('offset'):
+                    sql += ' OFFSET %s'
+                    cov_params.append(arguments['offset'])
                 return QueryPlan(sql, cov_params, limit=limit,
                                  department_roots=roots, include_descendants=descendants)
             groups = {'day': ('l.log_date', 'l.log_date'),

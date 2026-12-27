@@ -1,5 +1,7 @@
 // Private MCP calls. No turn ids, server responses or route metadata enter the model.
+import { RUNTIME_MODEL } from "./conversation-runtime.js";
 import { validatePage } from "./conversation-page.js";
+import { nativeRequest, runNativeSession } from "./conversation-native.js";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "./host-contract.js";
@@ -29,7 +31,8 @@ export async function authorizeConversation(config, client, binding) {
       result.host.hostInstanceId !== OPENCLAW_HOST_INSTANCE_ID || result.host.hostVersion !== OPENCLAW_HOST_VERSION) {
     throw new Error("Conversation identity rejected");
   }
-  return meta["io.agentbridge/conversation-telegram"]?.routeRef;
+  return { routeRef: meta["io.agentbridge/conversation-telegram"]?.routeRef,
+    native: result.toolProtocol === 1 };
 }
 
 export function conversationCall(client, action, data, timeout = 8000) {
@@ -65,18 +68,20 @@ function validProposals(value) {
   return { version: value.version, toolName: value.toolName, promptHint: value.promptHint, actions };
 }
 
-export async function openConversation({client, scope, message, active, mediaCapability}) {
+export async function openConversation({client, scope, message, active, mediaCapability, toolRoute}) {
   let projection = {};
   let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
   const call = (action, data, timeout) => conversationCall(client, action, {...scope, ...data}, timeout);
   async function stop() {
     refused = true;
+    projection = {};
     if (!reserved || completed) return;
     reserved = false;
     await call("stop", {}, 3000).catch(() => {});
   }
   async function check(attempt, loadedHash) {
+    if (projection.native) return false;
     if (projection.directReply || (projection.skillSystem && digest(projection.skillSystem) !== loadedHash)) return false;
     if (!active() || completed || refused || attempt !== attempts + 1 || (projection.media && attempt !== 1)) return false;
     refused = true;
@@ -136,10 +141,24 @@ export async function openConversation({client, scope, message, active, mediaCap
     }
     return stopTicket();
   }
+  async function nativeReply(model, send, current) {
+    if (!active() || completed || refused || !projection.request || toolRoute.model !== model) {
+      throw new Error("Shared model not approved");
+    }
+    const request = projection.request;
+    delete projection.request;
+    const result = await runNativeSession({
+      request, prompt: message, protocol: toolRoute.protocol, model: model.slice(model.indexOf("/") + 1), send, call, scope,
+      active: () => active() && current() && !refused && !completed,
+    });
+    projection = { native: true, directReply: result.answer, receipt: result.receipt };
+    return result.answer;
+  }
   async function finish(answer) {
+    if (projection.native && !projection.receipt) return false;
     if (!active() || completed || refused || (projection.directReply ? answer !== projection.directReply : attempts < minAttempt) || !valid(answer, 80000) || [...answer].length > 40000) return false;
     refused = true;
-    const decision = await call("finish", {answer});
+    const decision = await call("finish", {answer, ...projection.receipt});
     if (decision?.allowed !== true) return false;
     completed = true;
     projection = {};
@@ -147,7 +166,8 @@ export async function openConversation({client, scope, message, active, mediaCap
   }
   try {
     while (active() && Date.now() < deadline) {
-      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1, proposalProtocol:PROPOSAL_PROTOCOL, ...(mediaCapability?{mediaCapability}:{})}, Math.max(1, deadline - Date.now()));
+      const reply = await call("open", {message, hasExtras:false, skillProtocol:1, inputBudget:INPUT_BYTES, contextProtocol:1, proposalProtocol:PROPOSAL_PROTOCOL, ...(mediaCapability?{mediaCapability}:{}),
+        ...(toolRoute ? {toolProtocol:1, toolRoute} : {})}, Math.max(1, deadline - Date.now()));
       if (reply?.mode === "stop") return stopTicket(reply.reason);
       if (reply?.mode === "wait") {
         reserved = true;
@@ -158,7 +178,16 @@ export async function openConversation({client, scope, message, active, mediaCap
       scope = {...scope, turnId:reply.turnId, snapshotId:reply.snapshotId};
       reserved = true;
       if (!active() || !validHistory(reply.history)) break;
-      if ("directReply" in reply) {
+      if ("toolSession" in reply) {
+        const supported = (toolRoute?.protocol === "chat" && toolRoute.model?.startsWith("agentbridge-shared/")) ||
+          (toolRoute?.protocol === "responses" && toolRoute.model === RUNTIME_MODEL);
+        if (!supported || toolRoute.mode !== "nativeStep" || reply.streamable !== false ||
+            reply.history.length || "media" in reply || "proposals" in reply ||
+            "skillSystem" in reply || "directReply" in reply) break;
+        const request = nativeRequest(reply.toolSession, message, toolRoute.model.slice(toolRoute.model.indexOf("/") + 1), toolRoute.protocol);
+        if (request.proof.step !== 1 || reply.toolSession.groups.length || !request.allowed.size) break;
+        projection = { native: true, request };
+      } else if ("directReply" in reply) {
         if ("skillSystem" in reply || "proposals" in reply || reply.history.length || !valid(reply.directReply,24000)
             || [...reply.directReply].length > 12000) break;
         projection = {directReply:reply.directReply};
@@ -175,13 +204,13 @@ export async function openConversation({client, scope, message, active, mediaCap
         validatePage(reply.media,mediaCapability);
         projection.media=reply.media;
       }
-      if (!projection.directReply) {
+      if (!projection.native && !projection.directReply) {
         const charged = reply.history.reduce((size, p) =>
           size + 96 + Buffer.byteLength(p.prompt) + Buffer.byteLength(p.answer),
           2048 + Buffer.byteLength(projection.media?.prompt ?? message) + Buffer.byteLength(projection.skillSystem || ""));
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
-      return {mode:"shared", message, history:reply.history, ...projection, check, propose, finish, stop,
+      return {mode:"shared", message, history:reply.history, ...(projection.native ? {nativeReply} : projection), check, propose, finish, stop,
         async deliver(answer) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
           const result = await call("deliver", {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1}, 1500);

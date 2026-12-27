@@ -8,6 +8,7 @@ from hashlib import sha256
 from agentbridge.database.content import LOSSLESS
 
 from .session_secrets import SessionSecretError
+from .skill_turn import LOG_READS
 
 
 def _check(value):
@@ -86,7 +87,7 @@ def unseal(service, row, proof, *, retry=False):
         payload = json.loads(raw)
         if "empty_read" in proof:
             _check(proof["matching"] == proof["parents"] == 0 and proof["pinned"] is False
-                   and proof["capability"] == "database.logs.query" and isinstance(payload["retry"], str))
+                   and proof["capability"] in LOG_READS and isinstance(payload["retry"], str))
             return payload["retry"] if retry else payload["parents"]
         _check(not retry)
         return payload

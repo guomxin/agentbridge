@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import * as zlib from "node:zlib";
 
 let runId;
 let currentStage = "startup";
@@ -32,6 +34,78 @@ function validateProposalTool(tool) {
   return tool;
 }
 
+const invalid = () => { throw failWith("invalid_data"); };
+const object = v => v !== null && typeof v === "object" && !Array.isArray(v);
+const nonempty = v => typeof v === "string" && !!v.trim();
+
+function nativeProtocol(model) {
+  if (model.api === "openai-completions" && model.provider !== "openai-codex") return "chat";
+  if (model.api === "openai-codex-responses" && model.provider === "openai-codex") return "responses";
+  return null;
+}
+
+function snapshotMessages(request, responses) {
+  const messages = [{ role: responses ? "developer" : "system", content: request.system }];
+  for (const pair of request.history) {
+    messages.push({ role: "user", content: pair.prompt }, { role: "assistant", content: pair.answer });
+  }
+  messages.push({ role: "user", content: request.message });
+  if (messages.some(m => !nonempty(m.content))) invalid();
+  return messages;
+}
+
+// Preserve call/result ids but never replay provider conversation or reasoning state.
+function nativePayload(request, model, candidate, additionalTools) {
+  const { tools, groups, protocol } = request.native;
+  const responses = protocol === "responses";
+  if (!request.shared || request.page || request.proposalTool || request.streamable ||
+      request.tools?.length || request.images?.length ||
+      !nativeProtocol(model) || protocol !== nativeProtocol(model) ||
+      !Array.isArray(tools) || !Array.isArray(groups) || additionalTools.length > 1 ||
+      (candidate.tools !== undefined && !Array.isArray(candidate.tools)) ||
+      (additionalTools.length && (candidate.tools?.length || additionalTools[0].role !== "developer"))) invalid();
+  const offered = additionalTools.length ? additionalTools[0].tools : (candidate.tools ?? []);
+  if (!Array.isArray(offered) || offered.length !== tools.length ||
+      new Set(tools.map(t => t.name)).size !== tools.length) invalid();
+  const definitions = tools.map(({ name, description, parameters }, i) => {
+    const tool = offered[i];
+    const fn = responses ? tool : tool?.function;
+    if (tool?.type !== "function" || !nonempty(name) || !nonempty(description) ||
+        fn?.name !== name || fn.description !== description || !object(parameters) ||
+        !isDeepStrictEqual(fn.parameters, parameters)) invalid();
+    const def = { name, description, parameters };
+    return responses ? { type: "function", ...def, strict: null } : { type: "function", function: def };
+  });
+  const messages = snapshotMessages(request, responses);
+  const seen = new Set();
+  for (const { calls, results } of groups) {
+    if (!Array.isArray(calls) || !calls.length || !Array.isArray(results) || calls.length !== results.length) invalid();
+    const declarations = calls.map(({ nativeId, key, args }, index) => {
+      if (!nonempty(nativeId) || seen.has(nativeId) || !nonempty(key) || !object(args) ||
+          results[index]?.nativeId !== nativeId || !nonempty(results[index].content)) invalid();
+      seen.add(nativeId);
+      const fn = { name: key, arguments: JSON.stringify(args) };
+      return responses ? { type: "function_call", call_id: nativeId, ...fn }
+        : { type: "function", id: nativeId, function: fn };
+    });
+    if (responses) messages.push(...declarations);
+    else messages.push({ role: "assistant", content: null, tool_calls: declarations });
+    for (const { nativeId, content } of results) {
+      messages.push(responses ? { type: "function_call_output", call_id: nativeId, output: content }
+        : { role: "tool", tool_call_id: nativeId, content });
+    }
+  }
+  const body = { model: model.id, stream: true, store: false, [responses ? "input" : "messages"]: messages };
+  if (!responses && candidate.stream_options?.include_usage === true) body.stream_options = { include_usage: true };
+  if (definitions.length) {
+    if (additionalTools.length) messages.unshift({ type: "additional_tools", role: "developer", tools: definitions });
+    else body.tools = definitions;
+    body.tool_choice = "auto";
+    if (responses) body.parallel_tool_calls = true;
+  }
+  return body;
+}
+
 // Only transport fields and the central snapshot cross the provider boundary.
 // In particular, never forward Pi's native instructions, ids or cached transcript.
 export function sharedPayload(request, model, candidate) {
@@ -48,6 +122,7 @@ export function sharedPayload(request, model, candidate) {
   const additionalItems = responses
     ? candidateInput.filter(item => item && typeof item === "object" && item.type === "additional_tools")
     : [];
+  if (request.native) return nativePayload(request, model, candidate, additionalItems);
   const isProposalFn = (item) => Boolean(
     item && typeof item === "object" && item.type === "function" && item.name === PROPOSAL_TOOL_NAME
   );
@@ -67,14 +142,7 @@ export function sharedPayload(request, model, candidate) {
   }
   // Responses uses a leading developer item for the system prompt. Plain
   // content keeps past assistant text independent of provider response ids.
-  const messages = [{ role: responses ? "developer" : "system", content: request.system }];
-  for (const pair of request.history) {
-    messages.push({ role: "user", content: pair.prompt }, { role: "assistant", content: pair.answer });
-  }
-  messages.push({ role: "user", content: request.message });
-  if (messages.some(item => typeof item.content !== "string" || !item.content.trim())) {
-    throw failWith("invalid_data");
-  }
+  const messages = snapshotMessages(request, responses);
   if (request.page) {
     const {prompt, proof, content} = request.page;
     const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -154,12 +222,149 @@ export function sharedPayload(request, model, candidate) {
     ...(candidate.stream_options?.include_usage ? { stream_options: { include_usage: true } } : {}) };
 }
 
+// Pi's JSON parser can repair incomplete argument strings. Cross-check the
+// terminated SDK response against the original, independently parsed arguments.
+function nativeCollector(responses) {
+  const rows = new Map();
+  let end;
+  function responseEvent(event) {
+    const {type, item, output_index: index} = event;
+    if (end) invalid();
+    if (type === "response.completed" || type === "response.done") {
+      if (event.response?.status !== "completed") invalid();
+      for (const [i, final] of (event.response.output ?? []).entries()) {
+        if (final.type !== "function_call") continue;
+        const row = rows.get(i);
+        if (!row || row.nativeId !== final.call_id || row.itemId !== final.id ||
+            row.key !== final.name || row.raw !== final.arguments) invalid();
+      }
+      end = true;
+    } else if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
+      const row = rows.get(index);
+      if (!row || row.complete || row.argumentsDone || (event.item_id && row.itemId !== event.item_id)) invalid();
+      if (type.endsWith(".delta")) {
+        if (typeof event.delta !== "string") invalid();
+        row.raw += event.delta;
+      } else {
+        if (row.raw && row.raw !== event.arguments) invalid();
+        row.raw = event.arguments;
+        row.argumentsDone = true;
+      }
+    } else if (type === "response.output_item.added" || type === "response.output_item.done") {
+      if (item?.type !== "function_call") {
+        if (rows.has(index) || !["message", "reasoning"].includes(item?.type)) invalid();
+        return;
+      }
+      const row = rows.get(index);
+      const complete = type === "response.output_item.done";
+      if (!Number.isSafeInteger(index) || index < 0 || !nonempty(item.call_id) || !nonempty(item.id) ||
+          item.call_id.includes("|") || item.id.includes("|") || item.namespace != null ||
+          (row && (row.complete || !complete || row.nativeId !== item.call_id || row.itemId !== item.id ||
+            row.key !== item.name || (row.raw && row.raw !== item.arguments)))) invalid();
+      rows.set(index, {
+        nativeId: item.call_id, itemId: item.id, key: item.name, raw: item.arguments, complete,
+      });
+    }
+  }
+  function observe(event) {
+    if (responses) return responseEvent(event);
+    if (!event.choices?.length) return; // usage trailer
+    if (end || event.choices.length !== 1 || (event.choices[0].index ?? 0) !== 0) invalid();
+    const choice = event.choices[0];
+    if (choice.delta?.function_call) invalid();
+    for (const part of choice.delta?.tool_calls ?? []) {
+      const {index, id, function: fn} = part;
+      if (!Number.isSafeInteger(index) || index < 0 || !object(fn) || part.custom ||
+          (part.type && part.type !== "function")) invalid();
+      const row = rows.get(index) ?? {raw:""};
+      if (id && row.nativeId && id !== row.nativeId || fn.name && row.key && fn.name !== row.key) invalid();
+      if (id) row.nativeId = id;
+      if (fn.name) row.key = fn.name;
+      if (fn.arguments != null) {
+        if (typeof fn.arguments !== "string") invalid();
+        row.raw += fn.arguments;
+      }
+      rows.set(index, row);
+    }
+    end = choice.finish_reason;
+  }
+  function finish(output) {
+    const blocks = output.content.filter(p => p.type === "toolCall");
+    if (!end || !responses && end !== (blocks.length ? "tool_calls" : "stop") ||
+        rows.size !== blocks.length || output.stopReason !== (blocks.length ? "toolUse" : "stop")) invalid();
+    const ids = new Set();
+    const items = new Set();
+    return [...rows].sort(([a], [b]) => a - b).map(([index, row], ordinal) => {
+      const {nativeId, itemId, key, raw} = row;
+      const id = responses ? nativeId + "|" + itemId : nativeId;
+      const block = blocks.find(p => p.id === id);
+      if ((responses ? !row.complete : index !== ordinal) || !nonempty(nativeId) || !nonempty(key) || !nonempty(raw) ||
+          ids.has(nativeId) || responses && items.has(itemId) || !block || block.name !== key ||
+          block.argumentsError || !object(block.arguments) || !isDeepStrictEqual(JSON.parse(raw), block.arguments)) invalid();
+      ids.add(nativeId);
+      items.add(itemId);
+      return { nativeId, key, args: block.arguments, arguments: raw };
+    });
+  }
+  return { observe, finish };
+}
+
+// A fresh Pi ModelRuntime performs one native generation only. Deliberately
+// avoid AgentSession: it auto-dispatches a completed call group to local tools.
+async function nativeStep(request, model, runtime, input) {
+  if (request.page || request.streamable || request.proposalTool ||
+      !request.shared || request.native.protocol !== nativeProtocol(model)) invalid();
+  const collector = nativeCollector(request.native.protocol === "responses");
+  let bodyJson, sent = false;
+  currentStage = "model";
+  const result = await runtime.completeSimple(model, {
+    systemPrompt: request.system, tools: structuredClone(request.native.tools),
+    messages: [{role:"user",content:request.message,timestamp:Date.now()}],
+  }, {
+    transport: "sse", cacheRetention: "none", disableContinuation: true, maxRetries: 0,
+    onProviderStreamEvent: collector.observe,
+    onPayload(candidate, selected) {
+      if (bodyJson || selected.api !== model.api || selected.provider !== model.provider ||
+          selected.id !== model.id || selected.baseUrl !== model.baseUrl) invalid();
+      const body = sharedPayload(request, selected, candidate);
+      bodyJson = JSON.stringify(body);
+      return body;
+    },
+    async fetch(url, options) {
+      if (sent || !bodyJson || options.method !== "POST" ||
+          new URL(url).origin !== new URL(model.baseUrl).origin) invalid();
+      sent = true;
+      // The pinned Codex SSE transport may zstd-compress the approved body.
+      const raw = options.body instanceof Uint8Array
+        ? zlib.zstdDecompressSync(options.body, {maxOutputLength: Buffer.byteLength(bodyJson)}).toString("utf8")
+        : options.body;
+      if (raw !== bodyJson) invalid();
+      send("conversation_check", {attempt:1});
+      const next = await input.next();
+      if (next.done) invalid();
+      const reply = JSON.parse(next.value);
+      if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== 1) invalid();
+      return globalThis.fetch(url, {...options, redirect:"error"});
+    },
+  });
+  if (!sent || result.stopReason === "error") throw failWith("model_provider");
+  const nativeCalls = collector.finish(result);
+  if (nativeCalls.length) send("native_calls", {nativeCalls, usage:result.usage});
+  else {
+    const text = result.content.filter(p => p.type === "text").map(p => p.text).join("\n");
+    if (!nonempty(text)) throw failWith("model_incomplete");
+    send("final", {text,usage:result.usage});
+  }
+}
+
 async function main() {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
   const first = await input.next();
   if (first.done) throw new Error("Missing request");
   const request = JSON.parse(first.value);
   runId = request.runId;
+  if ((request.mode === "nativeStep") !== !!request.native) invalid();
+  if (request.native) request.mode = "chat";
   const sdkDir = process.argv[2];
   const manifest = JSON.parse(await readFile(join(sdkDir, "package.json"), "utf8"));
   if (manifest.name !== "@earendil-works/pi-coding-agent" || manifest.version !== "1.6.0") {
@@ -180,6 +385,7 @@ async function main() {
   if (request.shared && (request.mode !== "chat"
       || !(model.api === "openai-completions" || model.api === "openai-codex-responses" && model.provider === "openai-codex")
       || request.tools.length || request.images.length || !request.system)) throw failWith("invalid_data");
+  if (request.native) return nativeStep(request, model, runtime, input);
   if (request.mode === "ready") {
     let serviceOrigin = null;
     if (typeof model.baseUrl === "string") {
@@ -188,7 +394,8 @@ async function main() {
         if (url.protocol === "https:" || url.protocol === "http:") serviceOrigin = url.origin;
       } catch {}
     }
-    send("ready", { model: model.provider + "/" + model.id, images: model.input?.includes("image") === true, serviceOrigin });
+    send("ready", { model: model.provider + "/" + model.id, images: model.input?.includes("image") === true, serviceOrigin,
+      nativeProtocol: typeof runtime.completeSimple === "function" ? nativeProtocol(model) : null });
     return;
   }
   if (request.mode === "completion") {

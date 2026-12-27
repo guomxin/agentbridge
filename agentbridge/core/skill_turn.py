@@ -13,7 +13,8 @@ from agentbridge.core.oa_query_temporal import calendar_week
 _DAY = re.compile(r"(?<![0-9])(?:[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])")
 _OWNER = re.compile(r"(?:人员编号|员工编号|用户编号|用户ID)[:=]?([0-9]{1,19})(?![0-9A-Za-z_.-])", re.I)
 _NEGATIVE = re.compile(r"(?:无需|不用|不必|不要|禁止|不准|不|别|勿|未要求)(?:再|去|做|找|写|用|作|进行|进行任何|提供)?"
-                       r"(?:类似|相似|追踪|跟踪|汇总|总结|归纳|比较|分析|整理|周报)")
+                       r"(?:类似|相似|追踪|跟踪|汇总|总结|归纳|复盘|比较|分析|整理|周报)")
+LOG_READS = ("database.logs.query", "database.logs.content_analyze")
 _LOGS = {"log-review": "review", "issue-tracking": "track", "similar-cases": "search"}
 _NO_FETCH = re.compile(r"(?:不要|不必|不准|禁止|无需|不用|别|勿|不)(?:再|去|另行|重新|实际|从库中)?(?:查|读|检索|访问|调用|加载|使用|联网|执行|取数)"
                        r"|仅(?:解释|举例|讨论)|假如|假设|示例|(?:原样|照抄|翻译|转述|复述|复制)(?:这|下|以|引|如)")
@@ -37,13 +38,13 @@ def broken_selector(text):
     return bool(re.search(r"[0-9] +[0-9]", unconsumed) or _CLOCK.search(re.sub(LOG_FORMAT, " ", unconsumed)))
 
 
-def _purpose(text):
+def _purpose(text, *, native_logs=False):
     positive = _NEGATIVE.sub("", text)
     if re.search(r"相似|类似|可借鉴|能借鉴|对比案例", positive):
         return "similar-cases"
     if re.search(r"追踪|跟踪|后来怎么样|进展到哪|到哪一步|进展如何", positive):
         return "issue-tracking"
-    if re.search(r"总结|归纳|汇总|忙了哪些|做了什么", positive):
+    if re.search(r"总结|归纳|汇总|忙了哪些|做了什么", positive) or (native_logs and "复盘" in positive):
         return "log-review"
     return None
 
@@ -107,7 +108,11 @@ def _matches_catalog(item, profile, *, source=None):
 def _readable(item, profile, source_id):
     state = item["profiles"][profile]
     fixed = (item.get("settings") or {}).get("source_id")
-    return (not fixed or fixed == source_id) and "database.logs.query" in state.get("read_paths", {}).get(source_id, ())
+    # Legacy host hints encode a logs.query request. Only the shared reader
+    # selects a capability from the live, source-specific read paths.
+    paths = LOG_READS if state.get("conversation_mode") == "logs" else LOG_READS[:1]
+    return (not fixed or fixed == source_id) and any(
+        cap in state.get("read_paths", {}).get(source_id, ()) for cap in paths)
 
 
 def _pin(item, profile):

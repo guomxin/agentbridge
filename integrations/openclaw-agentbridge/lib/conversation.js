@@ -1,6 +1,7 @@
 // The provider, channel hooks and Context Engine can be registered by separate
 // plugin instances. Share the current, one-use route only in the Gateway process.
 import { randomUUID } from "node:crypto";
+import { RUNTIME_MODEL } from "./conversation-runtime.js";
 import { capability } from "./conversation-page.js";
 import { sharedUpload, appendUpload } from "./conversation-media.js";
 import { registerConversationProvider, runtimeReply } from "./conversation-provider.js";
@@ -76,10 +77,18 @@ function pinnedDefault(config, pinned) {
     (config.agents?.list || []).every(agent => !agent.model || selected(agent.model));
 }
 
-export function registerConversations(api, {modelId, runtimeModel, router, sharedState, telegramReferenceReply}) {
+export function registerConversations(api, {modelId, runtimeModel, router, sharedState, telegramReferenceReply, loadRuntimeSdk}) {
   if (!modelId && !runtimeModel) return null;
   const ready = () => runtimeModel ? !modelId &&
-    pinnedDefault(api.runtime?.config?.current?.() || api.config, runtimeModel) : configured(api.config,modelId);
+    pinnedDefault(api.runtime?.config?.current?.() || api.config, runtimeModel) :
+    configured(api.runtime?.config?.current?.() || api.config,modelId);
+  function toolRoute(native) {
+    if (!native) return;
+    if (!runtimeModel) return {model:PROVIDER + "/" + modelId, mode:"nativeStep", protocol:"chat"};
+    if (runtimeModel === RUNTIME_MODEL && api.runtime?.version === "2026.7.1") {
+      return {model:runtimeModel, mode:"nativeStep", protocol:"responses"};
+    }
+  }
   if (!router.enabled || !ready()) throw new Error("Invalid AgentBridge shared model route");
   const {routes, tickets, received, sharedRuns} = sharedState.conversations ||= {
     routes:new Map(), tickets:new Map(), received:new Map(), sharedRuns:new Set(),
@@ -114,12 +123,13 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   async function bind({sessionKey:key, endpointKey, turnRef, message, client, binding, trial}) {
     if (!WEB.test(key) || !ready()) return false;
     const shared = turnRef.startsWith("shared:");
+    let route;
     if (shared) {
       if (!message || trial) return false;
-      await authorizeConversation(api.config,client,binding);
+      route = toolRoute((await authorizeConversation(api.config,client,binding)).native);
       remember(key, turnRef);
     }
-    install(key, {mode:shared ? "pending" : "legacy", client, bindingKey:binding.key, message,
+    install(key, {mode:shared ? "pending" : "legacy", client, bindingKey:binding.key, message, toolRoute:route,
       scope:{endpointKey, requestKey:turnRef, runId:turnRef}});
     return true;
   }
@@ -194,7 +204,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
           peer(input.From) !== sender || peer(source.context.conversationId) !== sender ||
           !sameTelegramAccount(account, binding.accountId) || !sameTelegramAccount(account, input.AccountId) ||
           event.isTailDispatch || event.sendPolicy !== "allow") return reply();
-      const routeRef = await authorizeConversation(api.config,identity.client,binding);
+      const {routeRef, native} = await authorizeConversation(api.config,identity.client,binding);
       if (!routeRef || routeRef !== telegramBotRouteRef(api.config,account,sender)) return reply();
       const requestKey = "tg:" + endpointKey.slice(9) + ":" + id;
       const raw = input.BodyForCommands || input.RawBody || input.Body;
@@ -220,6 +230,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       if (decision?.mode !== "shared" || (intent.kind !== "text" && !upload)) return reply(decision?.reason);
       if (upload) await appendUpload(api,identity.client,scope,upload.files);
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
+        toolRoute:toolRoute(native),
         scope:{...scope,runId:randomUUID()}});
       if (!runtimeModel) return undefined;
       // Own delivery in this inbound dispatch. A short-circuited native
@@ -239,7 +250,9 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     if (!routed(key)) return legacy();
     const route = routes.get(key);
     if (route?.mode === "legacy" && active(route)) return legacy();
-    if (!route || route.mode !== "pending" || !active(route) || !event.cleanedBody?.includes(route.message)) {
+    if (!route || route.mode !== "pending" || !active(route) || !event.cleanedBody?.includes(route.message) ||
+        (runtimeModel && WEB.test(key) && ((context.trigger && context.trigger !== "user") ||
+          (context.runId && context.runId !== route.scope.runId)))) {
       api.logger.warn("AgentBridge conversation rejected ingress");
       return {handled:true,reply:{text:UNAVAILABLE}};
     }
@@ -257,10 +270,14 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       return {handled:true,reply:{text:route.reason || UNAVAILABLE}};
     }
     if (runtimeModel) {
-      const answer = await runtimeReply(api, runtimeModel, route, () => active(route));
+      const answer = await runtimeReply(api, runtimeModel, route, () => active(route), loadRuntimeSdk);
       const allowed = active(route) && (!TG.test(key) || await route.deliver(answer).catch(() => false));
       if (allowed && TG.test(key)) route.approvedDigest = digest(answer.trim());
-      return {handled:true,reply:{text:allowed ? answer : UNAVAILABLE}};
+      // Gateway persists short-circuit replies as "gateway-injected" without
+      // before_message_write. Workspace gets the answer from gateway_result
+      // after Central checks the accepted run and current viewer again.
+      const text = WEB.test(key) && answer !== UNAVAILABLE ? MARKER : answer;
+      return {handled:true,reply:{text:allowed ? text : UNAVAILABLE}};
     }
   }
 
@@ -332,6 +349,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       delete ticket.skillSystem;
       delete ticket.directReply;
       delete ticket.message;
+      delete ticket.nativeReply;
     }
   }
   async function delivery(event,key,runId) {

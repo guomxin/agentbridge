@@ -23,7 +23,9 @@ async function load() {
   status('正在读取日志……');
   if (!target) { status('原文链接无效。'); return; }
   try {
-    const response = await fetch(`/api/database/logs/${target[1]}/${target[2]}`, {cache:'no-store'});
+    const url = new URL(location.href);
+    const offset = Number(url.searchParams.get('comment_offset') || 0);
+    const response = await fetch(`/api/database/logs/${target[1]}/${target[2]}?comment_offset=${offset}`, {cache:'no-store'});
     const data = await response.json();
     if (response.status === 401) { status('请登录后查看。'); $('#auth').hidden = false; return; }
     if (!response.ok) { status(errorMessages[data.error?.code] || '暂时无法读取日志，请稍后重试。'); $('#retry').hidden = false; return; }
@@ -43,7 +45,7 @@ async function load() {
       element.id = `paragraph-${paragraph.number}`; element.textContent = paragraph.text || '\u00a0';
       $('#paragraphs').append(element);
     }
-    if (commentsSection && commentsNode && data.comments_visible && Array.isArray(data.comments) && data.comments.length) {
+    if (commentsSection && commentsNode && data.comments_visible && Array.isArray(data.comments) && (data.comments.length || offset)) {
       for (const comment of data.comments) {
         const item = document.createElement('div');
         item.className = 'comment-item';
@@ -57,6 +59,17 @@ async function load() {
         item.append(meta, body);
         commentsNode.append(item);
       }
+      const navigation = document.createElement('nav');
+      for (const [name, start] of [['上一页评论', offset ? Math.max(0, offset - 200) : null], ['下一页评论', data.next_comment_offset]]) {
+        if (start == null) continue;
+        const link = document.createElement('a');
+        url.searchParams.set('comment_offset', start);
+        url.hash = 'comments-section';
+        link.href = url.href;
+        link.textContent = name;
+        navigation.append(link, ' ');
+      }
+      commentsNode.append(navigation);
       commentsSection.hidden = false;
     }
     $('#record').hidden = false;

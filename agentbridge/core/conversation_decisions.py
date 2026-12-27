@@ -21,6 +21,7 @@ from . import conversation_log_followups as log_followups
 from .chat_mirror import public_mirror_text
 from .store_transactions import store_transaction
 from . import conversation_skills as skills
+from . import conversation_tool_store as tool_store, conversation_tool_catalog as tool_catalog
 from . import conversation_media as media
 from . import conversation_media_consent as consent
 
@@ -97,6 +98,7 @@ def _reset_preference(db, claim):
 
 def erase(db, cid):
     memory.erase(db,cid)
+    tool_store.erase(db, cid)
     media.erase(db,cid)
     compaction.erase(db, cid)
     conversation_documents.erase(db, cid)
@@ -159,6 +161,11 @@ def _check_single_permitted(db, service, cur, cache):
         except (ValueError, TypeError):
             return False, ()
     for source, proof in prov_rows.items():
+        if tool_store.run(db, source):
+            # Each inherited native source must also be checked as an exact ancestor.
+            if source != cur["id"] and not any(d["source"] == source and not d["digest"].startswith("[") for d in deps):
+                return False, ()
+            continue
         if source not in cache:
             try:
                 receipt = json.loads(proof)
@@ -189,6 +196,8 @@ def _check_single_permitted(db, service, cur, cache):
         except (TypeError, ValueError):
             return False, ()
 
+    if not tool_store.permitted(db, service, cur, options, prov_rows):
+        return False, ()
     if dec_row and dec_row["system_hash"] == digest(compaction.GUARD + log_followups.REWRITE_GUARD):
         if not enabled("derived-read") or not any(r["kind"] == "log-summary" for r in refs):
             return False, ()
@@ -354,6 +363,7 @@ def claim(
     context_protocol=0,
     media_capability=None,
     proposal_protocol=0,
+    tool_request=(None, None),
 ):
     from .conversation_turns import STOP
 
@@ -372,7 +382,8 @@ def claim(
         context["options"]["skipMemory"] = True
     return Claim(
         dict(row, context=context, input_budget=input_budget, context_protocol=context_protocol,
-             media_capability=consent.capability(media_capability), proposal_protocol=proposal_protocol),
+             media_capability=consent.capability(media_capability), proposal_protocol=proposal_protocol,
+             tool_request=tool_request),
         run,
         message,
         json.loads(choice[0]) if choice else None,
@@ -383,7 +394,10 @@ def claim(
 
 def _live(db, claim):
     from .conversation_turns import resolving
+    from .conversation_tools import Login
 
+    if isinstance(claim, Login):
+        return claim.live(db)
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (claim.row["id"],)).fetchone()
     return resolving(db, row, claim.run)
 
@@ -434,7 +448,7 @@ def _prepare(db, service, claim, decision):
             if (proof["turn_id"] != tid or not fixed or fixed["answer_sha256"] != reply
                     or ("weekly" in proof and descriptor["id"] != "log-review")
                     or ("weekly" not in proof and (row["channel"] != "telegram" or proof["matching"] != 0))
-                    or proof["capability"] != skills.QUERY
+                    or proof["capability"] not in skills.LOG_READS
                     or not proof["source_id"] or any(proof[key] != descriptor[key]
                         for key in ("version", "profile", "content_hash", "source_id"))):
                 raise ValueError("Inconsistent log receipt")
@@ -485,6 +499,13 @@ def _prepare(db, service, claim, decision):
         # A trusted edit binding is charged and hashed like other system text,
         # without inventing a skill assignment or a new authority dependency.
         instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""), claim.message)
+        if (row.get("tool_route") and not decision and reference is None and not instructions
+                and not row.get("context", {}).get("options", {}).get("proposalCount")
+                and skills.allows_proposals(claim.message, claim.choice, claim.preference)):
+            # The receiving credential must independently allow every supplied domain.
+            route = row["tool_route"]
+            allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
+            row["tool_history"] = tool_catalog.audience(service, row["tool_token"], allowed, route, claim.message)
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     instructions, permitted, cache, items=items)
         if batch is None and items:
@@ -555,6 +576,15 @@ def _prepare(db, service, claim, decision):
     decision_event = quality.record(db, claim, decision, payload, proof, reference)
     opts = row.get("context", {}).get("options") or {}
     already_proposed = int(opts.get("proposalCount") or 0) >= 1
+    context_system = payload.get("skillSystem", "")
+    if (row.get("tool_history") and not already_proposed and not decision and reference is None
+            and "directReply" not in payload and "media" not in payload
+            and (not context_system or context_system.startswith(compaction.GUARD))
+            and decision_event.get("intent") == decision_event.get("outcome") == "ordinary"):
+        from . import conversation_tools
+        return conversation_tools.start(db, service, claim, history, context_system.removeprefix(compaction.GUARD))
+    if tool_store.inherited(db, tid):
+        raise PermissionError("Unnegotiated native evidence")
     streamable = bool(
         row["channel"] == "web"
         and not already_proposed
@@ -627,6 +657,11 @@ def resolve_claim(store, service, host, token, claim):
 
     try:
         row = claim.row
+        row["tool_route"] = tool_catalog.select(row, host, *row.get("tool_request", (None, None)))
+        if row["tool_route"] and tool_catalog.legacy_request(claim.message, row["tool_route"]):
+            row["tool_route"] = None
+        if row["tool_route"]:
+            row["tool_host"], row["tool_token"] = host, token
         ctx = row.get("context", {})
         options = ctx.get("options", {})
         if ctx.get("selection") == "unavailable" and options.get("unmatchedReply"):

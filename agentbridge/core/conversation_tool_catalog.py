@@ -1,0 +1,354 @@
+"""Closed function registry for shared native generation. Never dispatch arbitrary MCP names."""
+from hashlib import sha256
+import json
+import os
+import re
+
+from . import conversation_skills as skills, conversation_tasks as tasks
+from .chat_mirror import public_mirror_text
+
+NAVIGATION = {"discover", "describe", "read_result"}
+
+ROUTES = "AGENTBRIDGE_CONVERSATION_TOOL_ROUTES"
+PROFILE = "agentbridge_server_profile"
+CATALOG = "agentbridge_skill_catalog"
+DETAIL = "agentbridge_skill_get"
+MAPPING = {"host": "agentHost", "instance": "hostInstanceId", "version": "hostVersion"}
+ROUTE_KEYS = {"model", "mode", "protocol"}
+FIELDS = {*MAPPING, *ROUTE_KEYS, "subject", "channel"}
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return sha256(encode(value)).hexdigest()
+
+
+SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations"}
+LABELS = {"yuque": "语雀公共知识库", "database": "数据库", "oa": "OA", "smartlight": "智慧照明",
+          "taihua": "泰华", "operations": "本人操作"}
+TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号",
+          "oa": r"待办|审批|致远|已办|已发|证照|营业执照|会议室|通讯录|私人联系人|(?<![a-z])oa(?![a-z])",
+          "smartlight": r"照明|路灯|灯杆|告警|单灯|巡检(?:日志|任务)|能耗|维修记录|控制柜|电测记录|smartlight|RTU",
+          "taihua": r"泰华|taihua",
+          "operations": r"操作(?:记录|历史|状态|编号)|operation[_ -]?id"}
+
+
+# A user's statement stays in the sealed request for this turn only. Never
+# retain an arbitrary query literal in the shared prompt, answer or receipts.
+_STATEMENT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:select(?=\s|/\*|\()|with\s+(?:recursive\s+)?[\w\"]+\s+as\s*\("
+    r"|delete\s+from\b|insert\s+into\b|update\s+[^\s]+\s+set\b|drop\s+table\b)", re.I)
+_FENCED = re.compile(r"```(?:postgresql|postgres|sql)\b\s*(.*?)```", re.S | re.I)
+
+
+def statement(text):
+    fenced = _FENCED.search(text)
+    if fenced:
+        return fenced.group(1).strip()
+    match = _STATEMENT.search(text)
+    if match:
+        return text[match.start():].strip().rstrip("。；`").strip()
+
+
+def topic(message):
+    if statement(message):
+        return "database"
+    matches = [name for name, pattern in TOPICS.items() if re.search(pattern, message, re.I)]
+    # These measures also occur in Taihua and OA. Use them as a database
+    # hint only when the user has not already named a business system.
+    if not matches and re.search("工时|填报", message):
+        return "database"
+    return matches[0] if len(matches) == 1 else None
+
+
+def domain(key):
+    if key.startswith("agentbridge_operation_"):
+        return "operations"
+    prefix = key.partition("_")[0]
+    return prefix if prefix in LABELS else "platform"
+
+
+def _adapter(name):
+    if name == "database":
+        from . import conversation_tool_database as adapter
+    elif name == "oa":
+        from . import conversation_tool_oa as adapter
+    elif name in ("taihua", "smartlight"):
+        from . import conversation_tool_field as adapter
+    elif name == "operations":
+        from . import conversation_tool_operations as adapter
+    else:
+        raise PermissionError
+    return adapter
+
+
+def legacy_request(message, route):
+    if route.get(topic(message)):
+        return False
+    # Preserve pending / work-log and materials-only lanes during staged rollout.
+    return bool(re.search(r"待办|审批|泰华|日志|致远|(?<![a-z])oa(?![a-z])", message, re.I)
+                and not re.search(r"语雀|yuque", message, re.I))
+
+
+def approved(subject, host):
+    try:
+        routes = json.loads(os.environ.get(ROUTES, "[]"))
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(routes, list):
+        return []
+    matches = []
+    for item in routes:
+        if (not isinstance(item, dict) or set(item) - SWITCHES != FIELDS
+                or any(not isinstance(item[k], str) or not item[k].strip() for k in FIELDS)
+                or any(type(item.get(k, False)) is not bool for k in SWITCHES)
+                or item.get("freeSql") and not item.get("database") or item["mode"] != "nativeStep"
+                or item["protocol"] not in ("chat", "responses") or item["channel"] not in ("web", "telegram")
+                or item["host"] not in ("nanobot", "pi", "openclaw")):
+            return []
+        if item["subject"] == subject and all(item[k] == host.get(field) for k, field in MAPPING.items()):
+            matches.append(item)
+    return matches
+
+
+def select(row, host, version, route):
+    if type(version) is not int or version != 1 or not isinstance(route, dict) or set(route) != ROUTE_KEYS:
+        return None
+    matches = [r for r in approved(row["subject"], host)
+               if r["channel"] == row["channel"] and all(r[k] == route[k] for k in ROUTE_KEYS)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def verify(service, subject, host, token):
+    if not skills._authorized(service, subject, token, host):
+        raise PermissionError
+    service.require_host_registration(user_subject=subject, agent_host=host["agentHost"],
+                                      host_instance_id=host["hostInstanceId"],
+                                      host_version=host["hostVersion"], minimum_level="L3")
+    tasks._authorize(service, subject, token, set())
+
+
+def _tool(name, description, required=(), **fields):
+    return dict(name=name, description=description,
+                parameters=dict(type="object", properties=fields, required=list(required), additionalProperties=False))
+
+
+_TEXT = {"type": "string", "minLength": 1, "maxLength": 256}
+_BASE = (
+    _tool(PROFILE, "查看当前可用的业务范围。"),
+    _tool(CATALOG, "查看本人可用的业务助手和版本。"),
+    _tool(DETAIL, "按目录中的 skill_id 查看助手模式。不会切换或启动助手。",
+          ["skill_id"], skill_id=_TEXT, profile=_TEXT),
+    _tool("discover", "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。", domain=_TEXT, keywords={"type": "string", "maxLength": 256}),
+    _tool("describe", "查看已授权函数的参数。", ["keys"],
+          keys={"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True}),
+    _tool("read_result", "在本轮脱敏结果中选字段，按字符位置续读。翻页时保留 fields。",
+          ["resultRef"], resultRef=_TEXT, offset={"type": "integer", "minimum": 0},
+          fields={"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True}),
+)
+
+
+def definitions(service, subject, token, route):
+    tools = list(_BASE)
+    if route.get("yuque"):
+        from . import conversation_tool_yuque
+        tools.extend(conversation_tool_yuque.definitions(service, subject, token))
+    for name in ("database", "oa", "smartlight", "operations"):
+        if route.get(name) or name == "smartlight" and route.get("taihua"):
+            for tool in _adapter(name).definitions(service, subject, token, route):
+                if not route.get(domain(tool["name"])):
+                    raise PermissionError
+                tools.append(tool)
+    if len({t["name"] for t in tools}) != len(tools):
+        raise PermissionError
+    return tools
+
+
+def audience(service, token, tools, route, message):
+    # Use exact function grants on the receiving endpoint. An explicit change of
+    # topic also starts a fresh business scope, without discarding ordinary chat.
+    keys = {t["name"] for t in tools}
+    result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=topic(message))
+    if "agentbridge_operation_list" in keys:
+        result["operations"] = pin(service, route["subject"], token, "operations", route["host"])
+    return result
+
+
+def pin(service, subject, token, scope, host):
+    if scope == "yuque":
+        from . import conversation_tool_yuque
+        service.user_grants.require(subject, "yuque.content.read")
+        tasks._authorize(service, subject, token, {"yuque:read"})
+        return conversation_tool_yuque.pin(service, subject)
+    name = "database" if scope == "freeSql" else scope
+    route = {"host": host, name: True, "freeSql": scope == "freeSql"}
+    return _adapter(name).pin(service, subject, token, route)
+
+
+def preflight(service, token, row, state, calls):
+    # Until the cross-system object handoff is available, a document or a
+    # query result must not become arguments to a different downstream system.
+    names = {domain(c["key"]) for c in calls} - {"platform"}
+    if len(names) > 1 or state.get("domain") and names - {state["domain"]}:
+        raise ValueError
+    for call in calls:
+        key, args = call["key"], call["args"]
+        name = domain(key)
+        if len(calls) > 1 and key.endswith(("_session_login", "_session_status")):
+            raise ValueError
+        if key == "describe" and names and any(domain(k) not in names | {"platform"} for k in args["keys"]):
+            raise ValueError
+        if name in ("platform", "yuque"):
+            continue
+        adapter = _adapter(name)
+        if len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ()):
+            raise ValueError
+        if name == "oa":
+            adapter.preflight(service, row["subject"], token, row, state, key, args)
+        elif name in ("smartlight", "taihua"):
+            adapter.validate_source(state, key, args)
+    if len(calls) > 1 and names & {"database", "operations"}:
+        name, = names
+        members = [c for c in calls if domain(c["key"]) == name]
+        if name == "database":
+            _adapter(name).preflight_group(service, token, row, state, members)
+        else:
+            _adapter(name).preflight_group(state, members)
+    if names:
+        name = names.pop()
+        if name == "database" and any(c["args"].get("capability") == "database.free.read" for c in calls):
+            return "freeSql"
+        if not all(c["key"].endswith("_session_login") for c in calls):
+            return name
+
+
+def free_sql_listing(key, output):
+    # Only the returned page determines whether this listing disclosed a
+    # free-SQL source. A different source may allow templates alone.
+    if key != "database_capabilities" or output.get("status") != "succeeded":
+        return False
+    return any(cap["name"] == "database.free.read" for source in output["result"].get("sources", ())
+               for cap in source["capabilities"])
+
+
+def revision(service, subject, token, route, tools):
+    # The same schema can describe two different databases. Bind the initial
+    # catalog to the actual sources and grant revisions, even before discovery.
+    parts = [service.skill_catalog_stamps(subject), tools]
+    if any(t["name"] == "database_execute" for t in tools):
+        parts.append(_adapter("database").pin(service, subject, token, route))
+    return digest(parts)
+
+
+def validate(tools, key, args):
+    if key not in tools or not isinstance(args, dict):
+        raise ValueError
+    if key.startswith("yuque_"):
+        from . import conversation_tool_yuque
+        conversation_tool_yuque.validate(key, args)
+        return
+    if domain(key) != "platform":
+        _adapter(domain(key)).validate(key, args)
+        return
+    spec = tools[key]["parameters"]
+    if set(args) - spec["properties"].keys() or not set(spec["required"]) <= args.keys():
+        raise ValueError
+    for field, value in args.items():
+        if field == "offset":
+            if type(value) is not int or value < 0:
+                raise ValueError
+        elif field == "fields":
+            if (not isinstance(value, list) or not value
+                    or any(not isinstance(k, str) or not 1 <= len(k) <= 256 for k in value)
+                    or len(set(value)) != len(value)):
+                raise ValueError
+        elif field == "keywords" and value == "":
+            continue
+        elif field == "keys":
+            if (not isinstance(value, list) or not value or any(not isinstance(k, str) or k not in tools for k in value)
+                    or len(set(value)) != len(value)):
+                raise ValueError
+        elif not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError
+
+
+def visible(state):
+    return {k: t for k, t in state["index"].items()
+            if not state.get("domain") or domain(k) in ("platform", state["domain"])}
+
+
+def execute(service, host, token, row, state, key, args, call_id, check_current):
+    subject = row["subject"]
+    tools = visible(state)
+    validate(tools, key, args)
+    if key.startswith("yuque_"):
+        from . import conversation_tool_yuque
+        return conversation_tool_yuque.execute(service, host, token, row, key, args, call_id)
+    if domain(key) == "database":
+        return _adapter("database").execute(service, host, token, row, state, key, args, call_id,
+                                            before_query=check_current)
+    if domain(key) != "platform":
+        return _adapter(domain(key)).execute(service, host, token, row, state, key, args, call_id)
+    if key == "discover":
+        keyword = args.get("keywords", "").casefold()
+        return {"items": [dict(name=k, description=t["description"], domain=domain(k))
+                          for k, t in tools.items()
+                          if args.get("domain", domain(k)) == domain(k) and keyword in (k + t["description"]).casefold()]}
+    if key == "describe":
+        # Schemas are installed on the next native request. Avoid duplicating
+        # entire schemas inside the message on small model windows.
+        return {"items": [dict(name=k, description=tools[k]["description"]) for k in args["keys"]]}
+    if key == "read_result":
+        return page(state, args["resultRef"], args.get("offset", 0), fields=args.get("fields"))
+    service.user_grants.require_tool(subject, key, args)
+    if key == PROFILE:
+        return {"domains": ["业务助手"] + [label for name, label in LABELS.items()
+                                          if any(domain(k) == name for k in tools)]}
+    if key not in (CATALOG, DETAIL):
+        raise PermissionError
+    entries = skills.shared_catalog(service, subject)["items"]
+    projected = [dict(id=i["id"], name=public_mirror_text(i["name"]) or i["id"],
+                      version=i["version"], profiles=sorted(i["profiles"]))
+                 for i in entries]
+    if key == CATALOG:
+        return {"items": projected}
+    for entry, item in zip(entries, projected, strict=True):
+        if item["id"] == args["skill_id"] and ("profile" not in args or args["profile"] in item["profiles"]):
+            return dict(item=item, description=public_mirror_text(entry["description"]) or "",
+                        modes=[dict(profile=name, description=public_mirror_text(mode.get("description")) or "",
+                                    needsSource=bool(mode.get("needs_source")), sourceCount=len(mode.get("sources") or []))
+                               for name, mode in entry["profiles"].items() if args.get("profile", name) == name])
+    raise ValueError
+
+
+def page(state, ref, offset, size=4096, fields=None):
+    value = state["refs"].get(ref)
+    if value is None:
+        raise ValueError
+    parsed = json.loads(value)
+    body = parsed.get("result", parsed)
+    if not isinstance(body, dict):
+        body = parsed
+    collection = "rows" if "rows" in body else "items"
+    rows = body.get(collection)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        rows = None
+    available = set(body)
+    if rows:
+        available.update(k for row in rows for k in row)
+    if fields:
+        if set(fields) - available:
+            raise ValueError
+        selected = {k: v for k, v in body.items() if k in fields}
+        if rows and set(fields) - body.keys():
+            selected[collection] = [{k: v for k, v in row.items() if k in fields} for row in rows]
+        value = encode(selected).decode()
+    if offset >= len(value):
+        raise ValueError
+    end = min(len(value), offset + size)
+    return dict(resultRef=ref, availableFields=sorted(available), fields=fields,
+                offset=offset, text=value[offset:end], length=len(value),
+                nextOffset=end if end < len(value) else None)

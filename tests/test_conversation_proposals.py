@@ -85,6 +85,8 @@ def _enqueue_and_open(
     *,
     account_id: str | None = None,
     proposal_protocol: int | None = 1,
+    tool_route: dict | None = None,
+    input_budget: int | None = None,
     choice: dict | None = None,
     with_view: bool = True,
     created_ts: float | None = None,
@@ -142,6 +144,10 @@ def _enqueue_and_open(
         "skillProtocol": 1,
         "contextProtocol": 1,
     }
+    if input_budget is not None:
+        open_data["inputBudget"] = input_budget
+    if tool_route is not None:
+        open_data.update(toolProtocol=1, toolRoute=tool_route)
     if proposal_protocol is not None:
         open_data["proposalProtocol"] = proposal_protocol
     opened = turns.host_call(service.workspace, subject, token, host, "open", open_data, service=service)

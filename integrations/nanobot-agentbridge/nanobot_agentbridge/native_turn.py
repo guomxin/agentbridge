@@ -1,0 +1,131 @@
+"""Isolated nativeStep orchestration shared by the NanoBot and Pi adapters.
+
+The host never calls business functions. Central supplies a new authorized
+view after each complete group. No SDK memory survives the transition.
+"""
+import asyncio
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+from .shared_conversation import INPUT_BYTES, NATIVE_PROTOCOL, _call, _history, _text
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("Invalid shared native tool protocol")
+
+
+def route_info(route):
+    _require(isinstance(route, dict) and set(route) == {"model", "protocol", "mode"}
+             and _text(route["model"], 256) and route["protocol"] in {"chat", "responses"}
+             and route["mode"] == "nativeStep")
+    return {"toolProtocol": NATIVE_PROTOCOL, "toolRoute": dict(route)}
+
+
+def _encoded(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _validate_calls(calls, seen, names=None):
+    _require(isinstance(calls, list) and bool(calls))
+    for call in calls:
+        _require(isinstance(call, dict) and set(call) == {"nativeId", "key", "args"}
+                 and _text(call["nativeId"], 256) and call["nativeId"] not in seen
+                 and _text(call["key"], 128) and (names is None or call["key"] in names)
+                 and isinstance(call["args"], dict))
+        seen.add(call["nativeId"])
+
+
+def _validate_view(view, message, step, previous_calls, final):
+    _require(isinstance(view, dict) and set(view) == {
+        "version", "step", "catalogRevision", "system", "history", "prompt", "tools", "groups"}
+        and type(view["version"]) is int and view["version"] == NATIVE_PROTOCOL
+        and type(view["step"]) is int and view["step"] == step
+        and _text(view["catalogRevision"], 256) and _text(view["system"], INPUT_BYTES)
+        and view["prompt"] == message and isinstance(view["tools"], list)
+        and bool(view["tools"]) != final and isinstance(view["groups"], list))
+    _history(view["history"])
+    names = set()
+    for tool in view["tools"]:
+        _require(isinstance(tool, dict) and set(tool) == {"name", "description", "parameters"}
+                 and _text(tool["name"], 128) and tool["name"] not in names
+                 and _text(tool["description"], INPUT_BYTES) and isinstance(tool["parameters"], dict)
+                 and tool["parameters"].get("type") == "object")
+        names.add(tool["name"])
+    seen = set()
+    for group in view["groups"]:
+        _require(isinstance(group, dict) and set(group) == {"calls", "results"})
+        _validate_calls(group["calls"], seen)
+        _require(isinstance(group["results"], list))
+        for call, result in zip(group["calls"], group["results"], strict=True):
+            _require(isinstance(result, dict) and set(result) == {"nativeId", "content"}
+                     and result["nativeId"] == call["nativeId"] and _text(result["content"], INPUT_BYTES))
+    if previous_calls is None:
+        _require(not view["groups"])
+    else:
+        _require(view["groups"] and _encoded(view["groups"][-1]["calls"]) == previous_calls)
+    payload = _encoded(view)
+    _require(len(payload) <= INPUT_BYTES)
+    return names, seen, payload
+
+
+async def native_turn(session, meta, scope, reply, message, generate):
+    """Return terminal text and proof. scope always points at the current snapshot."""
+    _require(reply.get("history") == [] and reply.get("streamable") is False)
+    attempt = 0
+    step = 1
+    previous_calls = None
+    while True:
+        _require(not {"proposals", "media", "skillSystem", "directReply"}.intersection(reply))
+        view = reply["toolSession"]
+        names, seen, payload = _validate_view(view, message, step, previous_calls, reply["mode"] == "final_only")
+        proof = {
+            "step": step, "catalogRevision": view["catalogRevision"],
+            "loadedHash": sha256(view["system"].encode()).hexdigest(),
+            "payloadDigest": sha256(payload).hexdigest(),
+        }
+        denied = False
+        start = attempt
+
+        async def check():
+            nonlocal attempt, denied
+            _require(not denied)
+            denied = True
+            _require(_encoded(view) == payload)
+            attempt += 1
+            proof["attempt"] = attempt
+            decision = await _call(session, meta, "check", {**scope, **proof})
+            _require(decision.get("allowed") is True)
+            denied = False
+
+        outcome = await generate(view["system"], view["history"], check, native=view)
+        _require(not denied and attempt > start and _encoded(view) == payload)
+        if isinstance(outcome, str):
+            _require(_text(outcome, 40_000))
+            return outcome, proof
+        _validate_calls(outcome, seen, names)
+        previous_calls = _encoded(outcome)
+        _require(len(previous_calls) <= INPUT_BYTES)
+        request = {
+            **scope, **proof, "batchId": uuid4().hex,
+            "calls": [{**call, "callId": uuid4().hex} for call in outcome],
+        }
+        # A lost receipt permits status reconciliation only. Never issue a new group.
+        try:
+            reply = await _call(session, meta, "toolStep", request)
+        except (TimeoutError, ConnectionError):
+            reply = await _call(session, meta, "toolStatus", request)
+        while reply.get("mode") == "waiting":
+            await asyncio.sleep(0.25)
+            reply = await _call(session, meta, "toolStatus", request)
+        new_snapshot = reply.get("snapshotId")
+        _require(reply.get("turnId") == scope["turnId"] and _text(new_snapshot, 256)
+                 and new_snapshot != scope["snapshotId"])
+        scope["snapshotId"] = new_snapshot
+        if reply.get("mode") == "direct":
+            _require(_text(reply.get("directReply"), 12_000)
+                     and not {"proposals", "media", "skillSystem", "toolSession"}.intersection(reply))
+            return reply["directReply"], proof
+        _require(reply.get("mode") in {"continue", "final_only"})
+        step += 1

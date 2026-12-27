@@ -14,7 +14,8 @@ from .business_skills import SkillRejected
 from .oa_query_temporal import calendar_week
 from .skill_observations import page_receipt, record_page, record_round
 
-QUERY = "database.logs.query"
+LOG_READS = skill_turn.LOG_READS
+QUERY, CONTENT = LOG_READS
 COMMENTS = "database.comments.analyze"
 _PROJECT = re.compile(
     r"(?:(?:仅|只)(?:限|看|查|按))?项目(?:编号|ID)[:=]?([1-9][0-9]{0,18})(?![0-9A-Za-z_.-])", re.I
@@ -72,7 +73,7 @@ _REQUEST_WORD = re.compile(
     r"请|帮我|帮忙|麻烦|为我|给我|一下|看看|我本人|本人|我的|使用|采用|调用|助手|日志总结与事项复核|"
     rf"{skill_turn.LOG_FORMAT}|"
     r"查询|查看|查阅|读取|查下|查一下|查|列出|归纳|概括|总结|汇总|分析|整理成|整理|复核|核实|核对|确认|"
-    r"重点工作|工作内容|工作情况|工作|日志|记录|内容|全部|所有|当天|当日|那天|做了什么|忙了哪些|"
+    r"复盘|具体工作进展|工作进展|重点工作|工作内容|工作情况|工作|日志|记录|内容|全部|所有|当天|当日|那天|做了什么|忙了哪些|"
     r"仅依据|只依据|仅根据|只根据|仅凭|只凭|依据|根据|基于|判断|是否|有没有|有无|已经|完成|办结|落实|"
     r"(?:只|仅)(?:看|查|读)(?:评论|评语|留言)|评论|评语|留言|任务|事项|为准|"
     r"并且|并|然后|简要|简短|简洁|分点|要点|列为|"
@@ -242,16 +243,12 @@ def readable(capability):
 
 def source_revision(home, subject, sid, capability=QUERY):
     """Only persist revisions, never the source connection or credentials."""
-    _require(readable(capability))
-    grant = IndependentDatabase(home).grants.authorize(subject, QUERY, sid)
+    _require(capability in (*LOG_READS, COMMENTS) and readable(capability))
+    grant = IndependentDatabase(home).grants.authorize(subject, capability, sid)
     source = Sources(home, initialize=False).get(sid)
-    _require(source["state"] == "enabled" and QUERY in Sources.capabilities(source["active"]))
-    _require(capability in (QUERY, COMMENTS))
-    if capability == COMMENTS:
-        current = IndependentDatabase(home).grants.authorize(subject, COMMENTS, sid)
-        _require(
-            current["revision"] == grant["revision"] and COMMENTS in Sources.capabilities(source["active"])
-        )
+    _require(source["state"] == "enabled")
+    available = set(grant["capabilities"]).intersection(Sources.capabilities(source["active"]))
+    _require({capability, "database.directory"} <= available and available.intersection(LOG_READS))
     return {"grant": grant["revision"], "source": source["revision"]}
 
 
@@ -340,10 +337,15 @@ def read_logs(service, subject, binding, scope, authorize, *, windows=None):
         "end_date_exclusive": scope["end_date_exclusive"],
     }
     comment = "date_basis" in scope
-    capability = COMMENTS if comment else QUERY
+    capability = COMMENTS if comment else scope.get("read_path", QUERY)
+    _require(capability in (*LOG_READS, COMMENTS))
     column = "created_at" if comment else "log_date"
     if comment:
         base.update(date_basis=scope["date_basis"], mode="feedback")
+    elif capability == CONTENT:
+        # The content endpoint defaults to ascending pages. Keep the same
+        # descending order and lossless parent/fragment checks as logs.query.
+        base.update(order="desc", mode="summary")
     if scope.get("project_id"):
         base["project_id"] = scope["project_id"]
     if scope.get("weekly") and scope.get("keyword"):

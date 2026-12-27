@@ -37,6 +37,35 @@ def private_dir(path):
     return path
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate Pi tool argument")
+    return result
+
+
+def _native_calls(event, native):
+    """Compare original provider JSON to Pi's decoded arguments. Never accept SDK repairs."""
+    allowed = {tool["name"] for tool in native["tools"]}
+    seen = {call["nativeId"] for group in native["groups"] for call in group["calls"]}
+    calls = event.get("nativeCalls")
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("Empty Pi tool group")
+    result = []
+    for call in calls:
+        native_id, key = call["nativeId"], call["key"]
+        if (not isinstance(native_id, str) or not native_id.strip() or native_id in seen or key not in allowed
+                or not isinstance(call["arguments"], str) or not isinstance(call["args"], dict)):
+            raise ValueError("Invalid Pi tool call")
+        seen.add(native_id)
+        args = json.loads(call["arguments"], object_pairs_hook=_unique_fields)
+        if not isinstance(args, dict) or args != call["args"]:
+            raise ValueError("Altered Pi tool arguments")
+        json.dumps(args, allow_nan=False, ensure_ascii=False).encode()
+        result.append({"nativeId": native_id, "key": key, "args": args})
+    return result
+
+
 class PiRuntime:
     def __init__(self, spec, state):
         self.state = state
@@ -55,10 +84,11 @@ class PiRuntime:
                 private_file(self.model[k])
         self.images = False
         self.ready = False
+        self.native_protocol = None
 
     async def invoke(self, mode, *, subject="readiness", run=None, central=None, history=(), emit=None,
                      trace=None, message="", images=(), system=None, conversation_check=None, page=None,
-                     streamable=False, proposal_tool=None):
+                     streamable=False, proposal_tool=None, native=None):
         run = run or str(uuid4())
         directory = private_dir(self.state / "workers" / hashlib.sha256(subject.encode()).hexdigest())
         agent_dir = private_dir(directory / "agent")
@@ -75,6 +105,16 @@ class PiRuntime:
             if mode != "chat" or central is not None or images or not system:
                 raise ValueError("Invalid shared text request")
             payload["shared"] = True
+        if native is not None:
+            if (conversation_check is None or page is not None or streamable or proposal_tool is not None
+                    or self.native_protocol not in ("chat", "responses")
+                    or not isinstance(native, dict) or type(native.get("version")) is not int or native["version"] != 1
+                    or native.get("system") != system or native.get("prompt") != message
+                    or native.get("history") != history):
+                raise ValueError("Invalid native Pi snapshot")
+            # An old worker must reject this mode, even if replaced after the readiness probe.
+            payload["mode"] = "nativeStep"
+            payload["native"] = {"protocol": self.native_protocol, "tools": native["tools"], "groups": native["groups"]}
         if streamable:
             if conversation_check is None or page is not None or central is not None or images or mode != "chat":
                 raise ValueError("Invalid streamable shared request")
@@ -120,15 +160,23 @@ class PiRuntime:
                     if event.get("runId") != run or final is not None:
                         raise RuntimeError("Invalid Pi worker frame")
                     kind = event.get("kind")
+                    if native is not None and kind not in ("conversation_check", "native_calls", "final", "failed"):
+                        raise RuntimeError("Unexpected native Pi worker frame")
                     if kind == "ready" and mode == "ready":
                         final = event
                     elif kind == "conversation_check" and conversation_check is not None:
                         attempts += 1
+                        if native is not None and attempts != 1:
+                            raise RuntimeError("Unexpected native Pi retry")
                         if event.get("attempt") != attempts or page and (attempts!=1 or event.get("proof")!=page["proof"]):
                             raise RuntimeError("Invalid Pi conversation attempt")
                         await conversation_check()
                         await write({"runId": run, "kind": "conversation_allowed", "attempt": attempts})
+                    elif kind == "native_calls" and native is not None and attempts == 1:
+                        final = {"nativeCalls": _native_calls(event, native), "usage": event.get("usage")}
                     elif kind == "final" and mode != "ready" and isinstance(event.get("text"), str) and len(event["text"]) <= 200_000:
+                        if native is not None and (attempts != 1 or "nativeCalls" in event):
+                            raise RuntimeError("Invalid Pi terminal frame")
                         last_stage = "answer_generated"
                         if trace is not None:
                             trace("answer_generated")
@@ -209,4 +257,5 @@ class PiRuntime:
 
     async def check(self):
         checked = await self.invoke("ready")
+        self.native_protocol = checked.get("nativeProtocol")
         self.images, self.ready = checked.get("images") is True, True
