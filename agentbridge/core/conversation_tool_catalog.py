@@ -86,7 +86,7 @@ def local_preview(route, message):
         return False
     from . import skill_turn
     text = skill_turn._normalize(message)
-    if unquoted(text) != text or statement(text):
+    if unquoted(text) != text or statement(text) or re.search(TOPICS["database"], text, re.I):
         return False
     if not re.search(r"(?:只|仅)(?:需|要|做|作|给我|进行)?(?:本地)?(?:预检|预览|试填|核对字段)", text):
         return False
@@ -500,8 +500,6 @@ def validate(tools, key, args):
     if key in ("search_context", "read_context"):
         from . import conversation_tool_context
         return conversation_tool_context.validate(key, args)
-    if key == "database_execute" and args.get("capability") not in tools[key]["parameters"]["properties"]["capability"]["enum"]:
-        raise ValueError
     if domain(key) != "platform":
         _adapter_for_key(key).validate(key, args)
         return

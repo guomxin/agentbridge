@@ -324,6 +324,13 @@ def _project(raw, cap, arguments, private):
 def _prepare(service, subject, credential, row, state, key, args, *, before_query=None):
     validate(key, args)
     allowed = _allowed(state["route"])
+    # The rendered enum can shrink after a grant change. Keep stale requests
+    # on the typed denial path so the host can recover without opening a new
+    # turn. Constrain discovery and execution by the same scope.
+    if state.get("independentOnly"):
+        allowed = allowed & READS
+        if args.get("capability") in reports.CAPABILITIES:
+            raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
     if not allowed or subject != row["subject"]:
         raise PermissionError
     _require(service, subject, credential, key, args)
@@ -493,7 +500,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
                 if raw["has_more"] or len(people) > 1:
                     private["ambiguous"] = sorted({str(x["id"]) for x in people} | set(private.get("ambiguous", ())))
             result = _project(raw, cap, arguments, private)
-            if state["route"].get("reports") and reports.EXPORT in grant["capabilities"]:
+            if (not state.get("independentOnly") and state["route"].get("reports")
+                    and reports.EXPORT in grant["capabilities"]):
                 reports.remember(state, row, grant, arguments, raw, result)
     except DatabaseRejected as exc:
         if str(exc) == "DATABASE_AUTHORIZATION_CHANGED":

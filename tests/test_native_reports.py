@@ -399,3 +399,16 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
                 break
             assert reply["mode"] == "continue"
         assert len(fixture.queries) == 2 and fixture.queries[0] == fixture.queries[1]
+
+
+def test_independent_reads_exclude_report_actions_even_with_account_grants(csv_lab):
+    case = csv_lab
+    case.grant(FREE, EXPORT)
+    assert {EXPORT, DOWNLOAD} <= _names(case)
+    case.state["independentOnly"] = True
+    assert _names(case) == {FREE}
+    case.state["view"]["prompt"] = "查询数据库条数"
+    assert "queryRef" not in case.run(FREE, CASES[FREE])["result"]
+    for cap, name in ((EXPORT, "queryRef"), (DOWNLOAD, "reportRef")):
+        assert case.run(cap, {name: "0" * 32})["code"] == "DATABASE_CAPABILITY_DENIED"
+    case.stage.assert_not_called()
