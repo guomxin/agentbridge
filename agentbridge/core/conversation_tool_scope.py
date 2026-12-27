@@ -11,6 +11,14 @@ from uuid import uuid4
 from . import conversation_tool_catalog as catalog, conversation_tool_links as links
 from . import conversation_tool_store as store
 
+# These platform actions inspect authorized metadata or evidence. They may
+# share preflight with unrelated reads but still run serially to preserve
+# each call's provenance. Never infer eligibility from the platform prefix.
+_PLATFORM_READS = frozenset(catalog.NAVIGATION | {
+    catalog.PROFILE, catalog.CATALOG, catalog.DETAIL,
+    "analyze_results", "resolve_object", "search_context", "read_context",
+})
+
 
 def enabled(state):
     return (state.get("route", {}).get("autonomy") and not state.get("choice")
@@ -136,8 +144,7 @@ def reserve(db, service, token, row, host, state, calls):
     errors, reads, bindings = {}, [], []
     visible = catalog.visible(state)
     pure = all(independent(c) for c in calls)
-    local = catalog.NAVIGATION | {"analyze_results", "resolve_object", "search_context", "read_context"}
-    separable = all(independent(c) or c["key"] in local for c in calls)
+    separable = all(independent(c) or c["key"] in _PLATFORM_READS for c in calls)
     if not separable and len(calls) > 1:
         # Mixed groups keep their former atomic preflight and effect checks.
         for call in calls:

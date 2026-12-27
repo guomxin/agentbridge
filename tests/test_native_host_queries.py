@@ -308,3 +308,35 @@ def test_multisource_document_read_uses_only_offered_ids(shared, monkeypatch, li
     view, (via_link,) = _group(op, view, (LINK, chosen["link"]))
     assert via_link["result"]["document"]["id"] == 9
     assert observed == [dict(document="9", max_rows=40), dict(document="9")]
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_platform_inspection_does_not_block_a_multisource_first_group(shared, monkeypatch, endpoint):
+    from agentbridge.core import conversation_tool_catalog as catalog
+
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        observed.append(kw["capability_name"])
+        return dict(status="succeeded", result=_result(kw["capability_name"]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start(endpoint, "查 OA 待办和智慧照明告警，同时看看可用的助手。")
+    _, (items, pending, profile, invalid, alarms, unavailable) = _group(
+        op, view, (catalog.CATALOG, {}), (OA, {}), (catalog.PROFILE, {}),
+        (catalog.DETAIL, {}), (ALARM, {}), (catalog.DETAIL, {"skill_id": "unassigned"}))
+    assert "items" in items and {"OA", "智慧照明"} <= set(profile["domains"])
+    assert invalid["status"] == unavailable["status"] == "invalid_arguments"
+    assert invalid["executed"] is False
+    assert pending["returnedItemCount"] == 1 and alarms["returnedItemCount"] == 2
+    assert observed == ["oa.workflow.pending.list", "smartlight.alarm.list"]
+
+
+def test_reviewed_platform_metadata_complete_and_separate_from_side_effects():
+    from agentbridge.core import conversation_tool_catalog as catalog
+    from agentbridge.core import conversation_tool_proposal as proposal
+
+    assert {spec["name"] for spec in catalog._BASE} <= scope._PLATFORM_READS
+    assert not (catalog.FILE_KEYS | catalog.WATCH_KEYS | oa.SINGLE_ONLY | set(proposal.KEYS)) & scope._PLATFORM_READS
+    assert "inspect_material" not in scope._PLATFORM_READS
