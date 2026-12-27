@@ -83,7 +83,7 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     const actions = document.createElement("div");
     const page = used ? null : document.createElement("select");
     const sheet = file.mime === XLSX;
-    const selectedPage = () => used ? file.page : sheet ? 1 : Number(page.value);
+    const selectedPage = () => used ? file.page : sheet && file.pages === 1 ? 1 : Number(page.value);
     const preview = document.createElement("div");
     let serial=0;
     const hide = () => { serial++; preview.replaceChildren(); };
@@ -142,10 +142,21 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     const expiry = new Date(file.expires*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
     meta.textContent = file.pages + " 页 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
     if (sheet) {
-      meta.textContent = "1 张工作表 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
+      meta.textContent = file.pages + " 张工作表 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
       const note = document.createElement("small");
       note.textContent = "仅在上传入口核对设备字段。确认后才会查询智慧照明，不会发送原件。";
       if (sheetEntry(state) && sheetEntry(state) === message.instanceId) {
+        if (file.pages > 1) {
+          page.setAttribute("aria-label",label+"的工作表");
+          for (let i=1; i<=file.pages; i++) {
+            const option=document.createElement("option");
+            option.value=String(i);
+            option.textContent="第 "+i+" 张工作表";
+            page.append(option);
+          }
+          page.value="1";
+          actions.append(page);
+        }
         actions.append(button("核对编号查详情",()=>command("detail")),button("核对编码查告警",()=>command("alarms")));
       }
       actions.append(button("移除",()=>manage("mediaDelete")));

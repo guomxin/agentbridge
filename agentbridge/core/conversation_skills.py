@@ -182,9 +182,14 @@ def native_choice(claim):
     """Let the host decide on ordinary turns, including read-and-write-up requests."""
     if not claim or not (claim.row.get("tool_route") or {}).get("autonomy"):
         return False
-    if claim.choice or claim.preference or not allows_proposals(claim.message, None, None):
+    if claim.choice or claim.preference:
         return False
     text = skill_turn._normalize(claim.message)
+    if not allows_proposals(claim.message, None, None):
+        from . import conversation_tool_catalog as tools
+        if (skill_selection._DISABLED.match(unicodedata.normalize("NFKC", claim.message.strip()))
+                or conversation_compaction.only_current(claim.message) or not tools.read_scope(claim.message)):
+            return False
     # Restrict to supplied evidence when the person asked for a local edit.
     # A document or an example embedded in the question grants no permission.
     return not re.search(
@@ -400,7 +405,7 @@ def _load(service, subject, host, item, profile, source, read_path):
         )
 
 
-def method_reference(service, subject, agent, turn, sid):
+def method_reference(service, subject, agent, turn, sid, *, profile=None):
     """Read published text guidance as data. No special tools or delegated execution."""
     from . import conversation_tool_catalog as tools
 
@@ -409,7 +414,7 @@ def method_reference(service, subject, agent, turn, sid):
     item = next((i for i in entries if i["id"] == sid), None)
     if not item:
         raise ValueError
-    eligible = [p for p, mode in item["profiles"].items() if mode.get("available")
+    eligible = [p for p, mode in item["profiles"].items() if (not profile or p == profile) and mode.get("available")
                 and mode["conversation_mode"] == "text" and not mode.get("sources")]
     if len(eligible) != 1 or item["settings"]["source_id"]:
         raise ValueError
@@ -517,8 +522,17 @@ def resolve(
             except conversation_worklog.WorkLogRequestError:
                 worklog = bool(re.search("填写|填报|填成|提交|准备|申请|草稿", question))
             context = claim.row.get("context") or {}
+            followup = log_followups.interpret(normalized)
+            # A tentative continuation such as "再查" cannot establish a log
+            # binding when a fresh request names a different business system.
+            if (followup and followup.action == "unresolved" and not context.get("selected")
+                    and not comments(normalized) and "日志" not in normalized):
+                from . import conversation_tool_catalog as tools
+                if any(re.search(pattern, tools.unquoted(question), re.I)
+                       for system, pattern in tools.TOPICS.items() if system != "database"):
+                    followup = None
             if (not worklog and not conversation_pending.intent(question)
-                    and not log_followups.interpret(normalized)
+                    and not followup
                     and not (getattr(claim, "intent", None) and claim.intent.target)
                     and not context.get("options", {}).get("digestSelection")):
                 return {}

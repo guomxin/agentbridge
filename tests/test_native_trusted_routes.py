@@ -353,11 +353,18 @@ def test_pending_and_lost_result_never_repeat_the_original(lab, start, monkeypat
     assert calls == ["oa.meeting.create.prepare"]
 
 
-def test_model_can_decline_preparation_and_clarify_without_task(lab, start):
+def test_model_can_decline_preparation_and_clarify_without_task(lab, start, ephemeral_key):
+    from agentbridge.core import conversation_heads
+    from tests.test_native_cross_endpoint import _finish
+    with store_transaction(lab.service.tasks) as db:
+        conversation_heads.activate(db, OWNER, conv.endpoints(db, OWNER))
     start.route(autonomy=True)
     op, opened = start("帮我新建一个 OA 会议")
-    assert {t["name"] for t in opened["toolSession"]["tools"]} == {"oa_meeting_create_prepare", "clarify_action"}
-    call = dict(key="clarify_action", args={"reason": "time"}, nativeId=uuid4().hex, callId=uuid4().hex)
-    data = dict(**_checked(op, opened), calls=[call], batchId=uuid4().hex)
-    answer, task = finish(lab, op, data)
-    assert not task and "起止时间" in answer and "未执行" in answer
+    choices = {t["name"] for t in opened["toolSession"]["tools"]}
+    assert {"oa_meeting_create_prepare", "oa_meeting_room_availability_list"} <= choices
+    # Ordinary proposals can be declined with a tailored clarification,
+    # without performing a preparation or invoking a fixed question.
+    _finish(op, opened, "请补充起止时间，需要几人的会议室？未执行任何操作。")
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()
+        assert not db.execute("SELECT 1 FROM operations").fetchone()

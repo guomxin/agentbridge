@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from uuid import uuid4
+import pytest
 
 from agentbridge.core import conversation_opinion_facts as facts
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tools as tools
@@ -31,7 +32,8 @@ def test_projection_exposes_decimal_disagreement_as_an_observation(cases):
     assert "明细" in after["conflict"] and "facts" not in after
 
 
-def test_read_one_original_card_and_recheck_manual_edits(lab, shared_oa, editor, monkeypatch):
+@pytest.mark.parametrize("multiple", [False, True])
+def test_read_original_cards_and_recheck_manual_edits(lab, shared_oa, editor, monkeypatch, multiple):
     app, task, sid = editor
     owner, service, eid = prior.cases.OWNER, lab.service, lab.account["endpoint_id"]
     page = app.open(sid)
@@ -44,6 +46,12 @@ def test_read_one_original_card_and_recheck_manual_edits(lab, shared_oa, editor,
     config = dict(client.rule, oa=True, autonomy=True, subject=owner)
     monkeypatch.setenv(catalog.ROUTES, json.dumps([config]))
     message = "看原核对卡的材料，拟两句审批意见，指出金额疑点。"
+    if multiple:
+        lab.oa.add_affair("synthetic-second-opinion", profile="missed_punch")
+        shared_oa(prior.cases.QUERY)
+        answer, second = shared_oa("办理最近清单第四条")
+        assert second and second != task["task_id"] and "尚未提交" in answer, answer
+        message = "对比最近两张原核对卡的材料，逐单拟写意见，只给建议，不建卡，不提交。"
     run = uuid4().hex
     with store_transaction(service.tasks) as db:
         conversation_heads.activate(db, owner, routes)
@@ -67,8 +75,9 @@ def test_read_one_original_card_and_recheck_manual_edits(lab, shared_oa, editor,
     client.op = operate
     result, = client.call(("search_context", dict(kind="approval")))
     assert result["status"] == "succeeded", result
-    observation, = result["result"]["items"]
-    assert "补签" in observation["summary"] and "未读取附件" in observation["basis"]
+    assert len(result["result"]["items"]) == (2 if multiple else 1)
+    for observation in result["result"]["items"]:
+        assert "补签" in observation["summary"] and "未读取附件" in observation["basis"]
     assert "保留本人的个人意见" not in json.dumps(result, ensure_ascii=False)
     presentation = service.field_submissions.create_presentation(
         sid, user_subject=owner, endpoint_id=eid)["presentation_id"]

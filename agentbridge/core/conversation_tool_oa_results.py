@@ -105,10 +105,18 @@ def _directory(state, key, args, data, raw):
         items.append(entry)
     if key in {"oa_addressbook_group_list", "oa_addressbook_organization_tree"}:
         _link_visible_parents(raw["items"], items, groups=key == "oa_addressbook_group_list")
+        # Preserve only relationships proven by a unique parent in this
+        # projection. Conflicting parents in subsequent reads lose authority.
+        ref = "groupRef" if key == "oa_addressbook_group_list" else "departmentRef"
+        parent = "parentGroupRef" if ref == "groupRef" else "parentDepartmentRef"
+        for entry in items:
+            private = state["private"]["oa"][entry[ref]]
+            if private.setdefault("parentRef", entry.get(parent)) != entry.get(parent):
+                private["parentRef"] = None
     return {**public, "items": items}
 
 
-def _meeting(key, raw):
+def _meeting(state, key, args, raw):
     public = _common(raw)
     public["query"] = _project(raw.get("query", {}), "start_time end_time room_name minimum_capacity only_available "
         "application_start_date application_end_date usage_start_date usage_end_date audit_status")
@@ -121,10 +129,21 @@ def _meeting(key, raw):
              "busy_intervals": [_project(slot, "start_time end_time status_code status_label booked_by_name booked_by_department")
                                 for slot in room.get("busy_intervals", [])]}
             for room in raw["rooms"]]
+        if "oa_meeting_room_application_prepare" in state.get("index", {}):
+            for room in public["rooms"]:
+                if room.get("available") is True and room.get("room_name"):
+                    room["roomRef"] = _issue(state, "roomRef", room=room["room_name"],
+                                             start=args.get("start_time"), end=args.get("end_time"))
     else:
         public["items"] = [_project(row, "room_name room_capacity administrator_names meeting_name description "
             "applied_at start_time end_time audit_status audit_status_code audit_status_label usage_status_code usage_status_label")
             for row in raw["items"]]
+        if "oa_meeting_room_application_cancel_prepare" in state.get("index", {}):
+            for source, item in zip(raw["items"], public["items"], strict=True):
+                if source.get("application_id") and item.get("room_name"):
+                    item["applicationRef"] = _issue(state, "applicationRef", collection="my_applications",
+                        title=item["room_name"], application_id=str(source["application_id"]),
+                        date=item.get("start_time"))
     return public
 
 
@@ -225,7 +244,7 @@ def project(state, key, args, data, raw, task):
     if key.startswith("oa_addressbook_"):
         return _directory(state, key, args, data, raw)
     if key.startswith("oa_meeting_room_"):
-        return _meeting(key, raw)
+        return _meeting(state, key, args, raw)
     if key == "oa_observation_progress":
         return {**_project(raw, "total ready"), "items": [
             {**_project(row, "capability label state samples target observing"), **_strings(row, "missing")}

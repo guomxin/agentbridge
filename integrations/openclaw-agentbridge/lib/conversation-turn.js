@@ -68,11 +68,33 @@ function validProposals(value) {
   return { version: value.version, toolName: value.toolName, promptHint: value.promptHint, actions };
 }
 
-export async function openConversation({client, scope, message, active, mediaCapability, toolRoute}) {
+export async function openConversation({client, scope, message, active, mediaCapability, toolRoute, trace}) {
   let projection = {};
   let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
   const call = (action, data, timeout) => conversationCall(client, action, {...scope, ...data}, timeout);
+  // Reconcile a missing response only with Central's read-only, run-bound
+  // answer hash. Never retry a finish, business call or Telegram send.
+  async function deliveryProof(answer, recovery = false) {
+    const data = {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1};
+    for (let n = 0; n < 2 && active(); n++) {
+      const start = performance.now();
+      let result;
+      try {
+        result = await call("deliver", data, 4000);
+      } catch (error) {
+        trace?.("deliver", error?.name === "TimeoutError" ? "timeout" : "transport", start);
+        continue;
+      }
+      const mismatch = (recovery || result?.presentationVersion != null) &&
+        (result?.presentationVersion !== 2 || result?.partCount !== 1);
+      const status = !active() ? "stale" : result?.allowed !== true ? "denied" :
+        mismatch ? "version" : "verified";
+      trace?.("deliver", status, start);
+      return status === "verified" ? result : null;
+    }
+    return null;
+  }
   async function stop() {
     refused = true;
     projection = {};
@@ -158,7 +180,16 @@ export async function openConversation({client, scope, message, active, mediaCap
     if (projection.native && !projection.receipt) return false;
     if (!active() || completed || refused || (projection.directReply ? answer !== projection.directReply : attempts < minAttempt) || !valid(answer, 80000) || [...answer].length > 40000) return false;
     refused = true;
-    const decision = await call("finish", {answer, ...projection.receipt});
+    const start = performance.now();
+    let decision;
+    try {
+      decision = await call("finish", {answer, ...projection.receipt});
+    } catch {
+      trace?.("finish", "transport", start);
+      if (!scope.requestKey?.startsWith("tg:") || !active()) return false;
+      decision = await deliveryProof(answer, true);
+    }
+    trace?.("finish", decision?.allowed === true ? "verified" : "denied", start);
     if (decision?.allowed !== true) return false;
     completed = true;
     projection = {};
@@ -213,8 +244,7 @@ export async function openConversation({client, scope, message, active, mediaCap
       return {mode:"shared", message, history:reply.history, ...(projection.native ? {nativeReply} : projection), check, propose, finish, stop,
         async deliver(answer, onFiles) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
-          const result = await call("deliver", {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1}, 1500);
-          if (result?.presentationVersion != null && (result.presentationVersion !== 2 || result.partCount !== 1)) return false;
+          const result = await deliveryProof(answer);
           if (!active() || result?.allowed !== true) return false;
           if ("fileCount" in result) {
             if (!Number.isSafeInteger(result.fileCount) || result.fileCount < 1 || !onFiles) return false;

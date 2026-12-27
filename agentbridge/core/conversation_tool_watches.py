@@ -22,13 +22,24 @@ _UPDATE_HELP = ("请用完整标题指明操作，例如“停止关注《流程
                 "每30分钟检查一次”。恢复时请确认关注期间的已读同意。")
 
 
-def _tools(create):
+_PROPOSAL = dict(type="object", additionalProperties=False, properties={
+    "interval_seconds": dict(type="integer", minimum=900, maximum=86400),
+    "expires_in_days": dict(type="integer", minimum=1, maximum=30),
+    "event_types": dict(type="array", minItems=1, maxItems=3, items=dict(type="string", enum=list(_EVENTS.values()))),
+    "endpointRefs": dict(type="array", maxItems=20, items=_REF),
+})
+
+
+def _tools(create, autonomous=False):
+    changes = {"preview": _PROPOSAL} if create and autonomous else {}
     return [
         _tool(LIST, "列出本人已设置的 OA 关注，非 OA 跟踪列表。续页保留状态筛选。",
               cursorRef=_REF, state=dict(type="string", enum=sorted(WATCH_STATES | {"all"})),
               limit=dict(type="integer", minimum=1, maximum=100)),
-        _tool(GET, "用关注列表的 watchRef 查看本人关注的末次核验、观察时间及变化，非实时查询。",
-              ["watchRef"], watchRef=_REF),
+        _tool(GET, "用关注列表的 watchRef 查看本人关注的末次核验、观察时间及变化，非实时查询。"
+              + ("可传 preview 比较候选频率、期限、事件和本人提醒端点。endpointRefs 来自 list，空数组只在工作台查看。"
+                 "不会变更关注、发送或授权已读。" if changes else ""),
+              ["watchRef"], watchRef=_REF, **changes),
         _tool(UPDATE, "仅按本人明确要求管理此前展示的关注。停止不会取消流程。"
               + (_UPDATE_HELP if create else "当前只可暂停或停止。"),
               ["watchRef", "action", "expected_version"], watchRef=_REF,
@@ -51,13 +62,17 @@ def definitions(service, subject, credential, route):
         _require(service, subject, credential, route)
     except (KeyError, PermissionError):
         return []
-    return _tools(route.get("watchCreate") is True)
+    return _tools(route.get("watchCreate") is True, route.get("autonomy"))
 
 
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
-    oa._validate(args, next(t["parameters"] for t in _tools(True) if t["name"] == key))
+    oa._validate(args, next(t["parameters"] for t in _tools(True, True) if t["name"] == key))
+    if "preview" in args:
+        preview = args["preview"]
+        if not preview or any(len(set(v)) != len(v) for v in preview.values() if isinstance(v, list)):
+            raise ValueError
 
 
 def _resume(state):
@@ -71,6 +86,8 @@ def preflight(service, subject, credential, row, state, key, args):
             key == CREATE or key == UPDATE and args["action"] not in ("pause", "stop"))):
         raise PermissionError
     _require(service, subject, credential, route)
+    if "preview" in args and not (route.get("autonomy") and route.get("watchCreate")):
+        raise PermissionError
     if key == LIST:
         if "cursorRef" not in args:
             return None
@@ -115,6 +132,9 @@ def _options(row, key, args, source, peers):
             field, value = "expires_in_days", int(period[1])
             if value > 30:
                 return None
+        elif regular := re.fullmatch(r"(?:改为)?每(?:隔)?(半小时|一刻钟|天|日)(?:检查|查询)?(?:一次|1次)?", part):
+            field = "interval_seconds"
+            value = {"半小时": 1800, "一刻钟": 900, "天": 86400, "日": 86400}[regular[1]]
         elif interval := re.fullmatch(r"(?:改为)?每([1-9][0-9]{0,4})?(分钟|小时|秒)(?:检查|查询)?(?:一次|1次)?", part):
             field = "interval_seconds"
             value = int(interval[1] or 1) * {"分钟": 60, "小时": 3600, "秒": 1}[interval[2]]
@@ -252,6 +272,39 @@ def _manage(service, row, state, key, args, source):
     return {"status": "succeeded", "result": dict(watch=_watch(state, verified), reused=bool(outcome.get("reused")))}
 
 
+def _endpoints(service, row, state):
+    """Expose opaque, turn-local choices. Never feed them to create/update."""
+    from uuid import uuid4
+    subject = row["subject"]
+    owned = {e["endpoint_id"]: e for e in service.tasks.list_endpoints(
+        user_subject=subject, active_only=True, limit=500)}
+    refs = state["private"].setdefault("watchEndpoints", {})
+    options = {}
+    for endpoint in service.business_watch.options(subject)["endpoints"]:
+        identity = endpoint["endpoint_id"]
+        if identity not in owned:
+            continue
+        ref = refs.setdefault(identity, uuid4().hex)
+        options[ref] = dict(endpointRef=ref, channel=endpoint["client_type"],
+                            host=owned[identity]["agent_host"], current=identity == row["endpoint"])
+    return options
+
+
+def _preview(service, row, state, watch, proposal):
+    endpoints = _endpoints(service, row, state)
+    if not set(proposal.get("endpointRefs", ())) <= endpoints.keys():
+        raise ValueError
+    before = {k: watch[k] for k in ("interval_seconds", "event_types") if k in proposal}
+    if "expires_in_days" in proposal:
+        before["expires_at"] = watch["expires_at"]
+    if "endpointRefs" in proposal:
+        refs = state["private"]["watchEndpoints"]
+        before["endpointRefs"] = [refs[k] for k in watch.get("endpoint_ids", ()) if refs.get(k) in endpoints]
+        before["unavailable"] = len(watch.get("endpoint_ids", ())) - len(before["endpointRefs"])
+    return dict(before=before, proposed=proposal, changed=False, sent=False,
+                requiresConfirmation=True, markReadConsent=watch["allow_mark_read"])
+
+
 def execute(service, host, credential, row, state, key, args, call_id):
     subject, route = row["subject"], state["route"]
     if route["host"] != host["agentHost"]:
@@ -264,6 +317,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
         if key == LIST:
             page = watches.list(subject, cursor=source, limit=args.get("limit", 32), state=args.get("state"))
             public = {"items": [_watch(state, item) for item in page["items"]], "hasMore": page["hasMore"]}
+            if route.get("autonomy") and route.get("watchCreate"):
+                public["endpoints"] = list(_endpoints(service, row, state).values())
             if page["hasMore"]:
                 public["cursorRef"] = _issue(state, "watchCursor", cursor=page["nextCursor"],
                                              filter=args.get("state", "all"))
@@ -272,6 +327,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
             detail = watches.get(subject, source["watch_id"])
             result = {"status": "succeeded", "result": dict(watch=_watch(state, detail["watch"]),
                       events=[_event(item) for item in detail["events"]])}
+            if "preview" in args:
+                result["result"]["preview"] = _preview(service, row, state, detail["watch"], args["preview"])
         else:
             result = _manage(service, row, state, key, args, source)
     except BusinessWatchError as exc:

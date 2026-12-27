@@ -115,6 +115,8 @@ def definitions(service, subject, credential, route):
         description += "项目工时前十用 database.logs.analyze 的 group_by=project_hours_top10。"
     if FREE in names:
         description += "自由只读 SQL 可按获准结构编写，中央先预检再读取。仅预检请传 dry_run=true，执行须原样传同一 SQL。"
+        if route.get("autonomy"):
+            description += "有其他来源时可单独用 database_capabilities(source_id, capability=database.free.read) 进入该库隔离查询。"
     if reports.EXPORT in names:
         description += reports.GUIDE
     return [
@@ -188,19 +190,25 @@ def _select(db, subject, sources, multiple, sid, prompt, *, state=None):
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
     if multiple:
         text = " ".join(prompt.lower().split())
+        autonomous = state and state["route"].get("autonomy")
         mentioned = [key for key, source in sources.items()
                      if _mentions(text, key) or _mentions(text, source["name"])]
-        if state and state["route"].get("autonomy"):
-            if not mentioned and sid in state.get("private", {}).get("databaseCatalog", ()):
-                return sid
-            if sid in mentioned:
-                names = [sources[k]["name"] for k in mentioned]
-                same_name = names.count(sources[sid]["name"]) > 1 and not _mentions(text, sid)
-                if not same_name and not any(
-                        re.search(r"(?:不要|别查|不查|排除|除了|不用|禁止|不得|不要查)\s*" +
-                                  re.escape(label.casefold()), text) for label in (sid, sources[sid]["name"])):
-                    return sid
-            raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
+        if autonomous:
+            # An excluded source is never a positive choice. Candidates for
+            # an open-ended lookup must have been disclosed by this catalog.
+            exclusions = re.findall(r"(?:不要|别查|不查|排除|除了|不用|禁止|不得|不允许|不含)"
+                                    r"([^。；;，,！？\n]{1,128})", text)
+            excluded = {k for k in mentioned if any(
+                _mentions(clause, k) or _mentions(clause, sources[k]["name"]) for clause in exclusions)}
+            selected = set(mentioned) - excluded
+            if sid in excluded or (selected and sid not in selected):
+                raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
+            if not selected and sid not in state.get("private", {}).get("databaseCatalog", ()):
+                raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
+            if (sid in selected and not _mentions(text, sid)
+                    and sum(sources[k]["name"] == sources[sid]["name"] for k in selected) > 1):
+                raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
+            return sid
         if mentioned != [sid]:
             raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
     return sid
@@ -461,7 +469,22 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
                     raise DatabaseRejected("DATABASE_REPORT_INTENT_REQUIRED")
                 return reports.execute(service, row, state, db, args, grant, record, recheck)
 
-            raw = _query(db, subject, sid, cap, arguments, private, prompt, recheck, record)
+            try:
+                raw = _query(db, subject, sid, cap, arguments, private, prompt, recheck, record)
+            except DatabaseRejected as exc:
+                if str(exc) != "DATABASE_SCHEMA_CHANGED" or not state["route"].get("autonomy"):
+                    raise
+                # The source changed. Do not reuse its old schemas, queries
+                # or previews. Original evidence remains accessible by ref.
+                private["schemaVersion"] = private.get("schemaVersion", 0) + 1
+                private.pop("previews", None)
+                recheck()
+                result = rejection_result(exc)
+                from .conversation_tool_catalog import statement
+                if SCHEMA in grant["capabilities"] and not statement(prompt):
+                    result["recovery"] = dict(action="inspect_schema", retry_same_request=False,
+                                              instruction="按相同 source_id 重读 database.schema，核对字段和范围，再预检修正后的语句。")
+                return _clean(result)
             recheck()
             if (raw["source_id"], raw["capability"], raw["source_revision"]) != (sid, cap, record["revision"]):
                 raise PermissionError

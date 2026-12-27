@@ -234,6 +234,11 @@ def _resolve(db, service, host, token, claim):
     if selected := pending.selection(claim.message):
         key, binding = _pending(db, service, token, claim, selected)
     elif route and (parsed := prepare.parse(claim.message, created=row["created"])):
+        if route.get("autonomy"):
+            from . import conversation_tool_proposal as proposal
+            # A standalone form belongs in the ordinary multi-read session.
+            # Only original-card and prebound task operations stay exclusive.
+            _require(prepare.KEYS[parsed.capability] not in proposal.KEYS)
         focus.guard(db, row)
         binding = prepare.bind(db, service, token, row, parsed)
         key = prepare.KEYS[binding.capability]

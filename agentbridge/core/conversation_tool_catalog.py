@@ -52,6 +52,45 @@ def unquoted(prompt):
     return re.sub(r'```.*?```|`[^`]*`|“[^”]*”|‘[^’]*’|「[^」]*」|《[^》]*》|"[^"]*"|\'[^\']*\'', "", prompt, flags=re.S)
 
 
+_SYSTEMS = {
+    "oa": r"(?:致远(?:oa)?|oa)", "yuque": r"(?:语雀|yuque)(?:公共知识库|知识库)?",
+    "smartlight": r"(?:智慧照明|照明|smartlight)", "taihua": r"(?:泰华|taihua)",
+    "database": r"(?:数据库|日志库|database)",
+}
+_EXCLUSION = re.compile(
+    r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
+    r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|使用|调用)(.+)", re.I)
+
+
+def read_scope(message):
+    """Only narrow a standalone source ban paired with a separate positive read.
+
+    Keep global prohibitions, mixed clauses, quotations and local rewrites on
+    the no-fetch path. Resolve names to service domains before schema discovery.
+    """
+    from . import skill_turn
+    if not message or not skill_turn._NO_FETCH.search(text := skill_turn._normalize(message)):
+        return
+    if unquoted(text) != text or statement(text):
+        return
+    excluded, requests = set(), []
+    for clause in re.split(r"[,。.;!?、\n]", text):
+        if ban := _EXCLUSION.fullmatch(clause):
+            for term in re.split(r"和|及|与|或", ban[1]):
+                names = [k for k, pattern in _SYSTEMS.items() if re.fullmatch(pattern + r"(?:系统)?", term, re.I)]
+                if len(names) != 1:
+                    return
+                excluded.update(names)
+        elif skill_turn._NO_FETCH.search(clause):
+            return
+        elif re.search(r"查|检索|读取|核对|查看|列出|统计", clause):
+            requests.append({k for k, pattern in TOPICS.items()
+                             if k in _SYSTEMS and re.search(pattern, clause, re.I)})
+    allowed = {k for names in requests if names.isdisjoint(excluded) for k in names}
+    if allowed and excluded:
+        return frozenset(allowed)
+
+
 def statement(text):
     fenced = _FENCED.search(text)
     if fenced:
@@ -118,6 +157,9 @@ def _adapter(name):
 
 
 def _adapter_for_key(key):
+    from . import conversation_tool_proposal as proposal
+    if key in proposal.KEYS:
+        return proposal
     if key in WATCH_KEYS:
         from . import conversation_tool_watches as adapter
         return adapter
@@ -253,7 +295,11 @@ _BASE = (
 )
 
 
-def definitions(service, subject, token, route):
+def definitions(service, subject, token, route, *, message=None):
+    scope = read_scope(message) if route.get("autonomy") else None
+    if scope:
+        # Do not even look up an excluded adapter or issue cross-system links.
+        route = {**route, **{k: False for k in SWITCHES - scope - {"navigation", "freeSql"}}}
     tools = list(_BASE)
     if route.get("yuque"):
         from . import conversation_tool_yuque
@@ -278,6 +324,13 @@ def definitions(service, subject, token, route):
         from . import conversation_tool_analysis, conversation_tool_context
         tools.extend(conversation_tool_analysis.definitions())
         tools.extend(conversation_tool_context.definitions())
+        if route.get("trustedPrepare"):
+            from . import conversation_tool_proposal as proposal
+            tools.extend(proposal.definitions(service, subject, token, route))
+    if scope:
+        from .conversation_tool_scope import independent
+        tools = [t for t in tools if (k := t["name"]) in NAVIGATION | {"analyze_results"}
+                 or domain(k) in scope and (independent({"key": k, "args": {}}) or k == "database_execute")]
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
@@ -314,7 +367,7 @@ def pin(service, subject, token, scope, host):
 
 
 def preflight(service, token, row, state, calls):
-    from . import conversation_tool_progress
+    from . import conversation_tool_progress, conversation_tool_proposal
     conversation_tool_progress.preflight(state, calls)
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
@@ -344,7 +397,7 @@ def preflight(service, token, row, state, calls):
         adapter = _adapter_for_key(key)
         if len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ()):
             raise ValueError
-        if name == "oa" or name in ASSISTANT_DOMAINS or key in FILE_KEYS:
+        if name == "oa" or name in ASSISTANT_DOMAINS or key in FILE_KEYS or key in conversation_tool_proposal.KEYS:
             adapter.preflight(service, row["subject"], token, row, state, key, args)
         elif name in ("smartlight", "taihua"):
             adapter.validate_source(state, key, args)
@@ -386,6 +439,9 @@ def revision(service, subject, token, route, tools):
 def validate(tools, key, args):
     if key not in tools or not isinstance(args, dict):
         raise ValueError
+    if key == "inspect_material":
+        from . import conversation_media_lookup
+        return conversation_media_lookup.validate_inspect(args)
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
         conversation_tool_yuque.validate(key, args)
@@ -396,6 +452,8 @@ def validate(tools, key, args):
     if key in ("search_context", "read_context"):
         from . import conversation_tool_context
         return conversation_tool_context.validate(key, args)
+    if key == "database_execute" and args.get("capability") not in tools[key]["parameters"]["properties"]["capability"]["enum"]:
+        raise ValueError
     if domain(key) != "platform":
         _adapter_for_key(key).validate(key, args)
         return
@@ -403,7 +461,7 @@ def validate(tools, key, args):
     if set(args) - spec["properties"].keys() or not set(spec["required"]) <= args.keys():
         raise ValueError
     for field, value in args.items():
-        if field == "offset":
+        if field in ("offset", "rowIndex"):
             if type(value) is not int or value < 0:
                 raise ValueError
         elif field == "fields":
@@ -432,6 +490,12 @@ def checkpoint_reader(refs, *, paging=False):
 
 
 def visible(state):
+    if state.get("independentOnly"):
+        from .conversation_tool_scope import independent
+        local = NAVIGATION | {"analyze_results"}
+        return {k: t for k, t in state["index"].items()
+                if k in local or independent({"key": k, "args": {}})
+                or k == "database_execute" and state.get("sourceScope")}
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
         return conversation_media_lookup.visible(state)
@@ -465,6 +529,9 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     subject = row["subject"]
     tools = visible(state)
     validate(tools, key, args)
+    if key == "inspect_material":
+        from . import conversation_media_lookup
+        return conversation_media_lookup.inspect_material(state, args)
     if key == "analyze_results":
         from . import conversation_tool_analysis
         output = conversation_tool_analysis.execute(state, args)

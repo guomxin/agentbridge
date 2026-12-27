@@ -16,7 +16,10 @@ _NEGATIVE = re.compile(r"(?:无需|不用|不必|不要|禁止|不准|不|别|�
                        r"(?:类似|相似|追踪|跟踪|汇总|总结|归纳|复盘|比较|分析|整理|周报)")
 LOG_READS = ("database.logs.query", "database.logs.content_analyze")
 _LOGS = {"log-review": "review", "issue-tracking": "track", "similar-cases": "search"}
-_NO_FETCH = re.compile(r"(?:不要|不必|不准|禁止|无需|不用|别|勿|不)(?:再|去|另行|重新|实际|从库中)?(?:查|读|检索|访问|调用|加载|使用|联网|执行|取数)"
+# Keep 分别 (separately) intact. A following negative, e.g. 不要分别查询,
+# still controls the operation. Preserve the prohibition after 这部分.
+_NO_FETCH = re.compile(r"(?:不要|不必|不准|禁止|无需|不用|(?<!分)别|(?<=部分)别|勿|不)(?:再|去|另行|重新|实际|从库中)?"
+                       r"(?:分别)?(?:查|读|检索|访问|调用|加载|使用|联网|执行|取数)"
                        r"|仅(?:解释|举例|讨论)|假如|假设|示例|(?:原样|照抄|翻译|转述|复述|复制)(?:这|下|以|引|如)")
 _RANGE = re.compile(r"昨天|前天|今天|本周|这周|上周|最近|过去|至今|起至|截[至止]|以来|所有人|多人|其他人|全体|全员|部门|同事"
                     r"|(?:日|[0-9])(?:起|至|到|到现在|之前|之后|以前|以后)|(?:至|到|和|及|、)[0-9]+(?:月|日)")

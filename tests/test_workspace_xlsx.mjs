@@ -130,3 +130,16 @@ test("Telegram text files offer local extraction and explicit text consent only"
   assert.equal(f.sends[0][0], "把第 3 个文件第 1 页的文字发给模型");
   assert.deepEqual(f.posts, []);
 });
+
+test("multi-sheet lookup uses the selected worksheet number", async () => {
+  const f = fixture();
+  const message = {role:"user", seq:3, instanceId:"pi1", sharedFiles:[{mime:XLSX,id:"doc1",number:2,
+    name:"设备.xlsx",pages:2,bytes:121,expires:Date.now()/1000 + 600}]};
+  f.state.conversation.messages = [message];
+  const node = f.document.createElement("article");
+  sharedFiles({...f, message, node});
+  const select = descendants(node).find(n => n.tag === "select");
+  select.value = "2";
+  await descendants(node).find(n => n.textContent === "核对编码查告警").events.click();
+  assert.equal(f.sends[0][0], "按第 2 个文件第 2 页的设备编码查询智慧照明告警");
+});

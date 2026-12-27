@@ -32,7 +32,7 @@ _REPORTS = {
     "alarm_analysis": ("smartlight_alarm_analysis", "告警|报警"),
     "lamp_alarm_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
     "leakage_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
-    "asset_inventory": ("smartlight_asset_search", "资产|设施|灯杆|控制柜|RTU|清单|台账"),
+    "asset_inventory": ("smartlight_asset_search", "资产|设施|清单|台账"),
     "inspection_progress": ("smartlight_inspection_task_detail", "巡检"),
     "energy_records": ("smartlight_energy_record_list", "能耗|用电"),
     "energy_analysis": ("smartlight_energy_analysis", "能耗|用电"),
@@ -234,6 +234,39 @@ def named_certificates(text, candidates):
     return named
 
 
+def _named_entry(prompt, state, kind, ref):
+    """Only a unique named path in the returned hierarchy can resolve a tie."""
+    source = resolve(state, ref, kind)
+    name = _text(source.get("name") or "")
+    if not name or name not in prompt:
+        return False
+    entries = state["private"]["oa"]
+    candidates = {key: value for key, value in entries.items() if value["kind"] == kind
+                  and name == _text(value.get("name") or "")}
+    if len(candidates) == 1:
+        return True
+    scores = {}
+    for key, entry in candidates.items():
+        depth, seen = 0, {key}
+        prefix = prompt[:prompt.find(name)]
+        while parent := entry.get("parentRef"):
+            if parent in seen:
+                return False
+            seen.add(parent)
+            entry = resolve(state, parent, kind)
+            label = _text(entry.get("name") or "")
+            if not label:
+                break
+            match = re.search(re.escape(label) + r"(?:下属|下级|旗下|的|/|>|-|·)*$", prefix)
+            if not match:
+                break
+            depth += 1
+            prefix = prefix[:match.start()]
+        scores[key] = depth
+    return (prompt.count(name) == 1 and scores[ref] > 0
+            and all(score < scores[ref] for key, score in scores.items() if key != ref))
+
+
 def _address_intent(prompt, args, state):
     source = args["source"]
     private = source == "private_contacts" or args.get("group_type") == "private"
@@ -248,29 +281,24 @@ def _address_intent(prompt, args, state):
     if source == "private_contacts" and not args.get("query") and not args.get("groupRef"):
         return bool(re.search("全部|所有|完整", prompt))
     for ref in ("departmentRef", "groupRef"):
-        if ref in args:
-            item = resolve(state, args[ref], ref)
-            name = item.get("name")
-            if not name or _text(name) not in prompt or any(
-                v != item and v["kind"] == ref and v.get("name") == name for v in state["private"]["oa"].values()
-            ):
-                return False
+        if ref in args and not _named_entry(prompt, state, ref, args[ref]):
+            return False
     return True
 
 
 def _report_intent(prompt, args):
     kind = args["report_type"]
-    if not re.search(_REPORTS[kind][1], prompt, re.I):
+    if kind == "asset_inventory":
+        types = {key for key, labels in field.ASSET_LABELS.items() if re.search(labels, prompt, re.I)}
+        if (types != {args["asset_type"]} or re.search("告警|报警|漏电|检修|维修|能耗|巡检|电测", prompt)):
+            return False
+    elif not re.search(_REPORTS[kind][1], prompt, re.I):
         return False
     if kind in ("lamp_alarm_analysis", "leakage_analysis") and (
             not re.search("告警|报警", prompt) or "漏电" in prompt):
         return False
     if kind == "alarm_analysis" and re.search("单灯|漏电", prompt):
         return False
-    if kind == "asset_inventory":
-        labels = {"cabinet": "控制柜|配电柜", "rtu": "rtu|终端", "lamppost": "灯杆|灯柱"}
-        if {kind for kind, label in labels.items() if re.search(label, prompt)} != {args["asset_type"]}:
-            return False
     for name in ("keyword", "group", "overhaul_user", "clockin_user", "alarm_type"):
         if name in args and _text(args[name]) not in prompt:
             return False

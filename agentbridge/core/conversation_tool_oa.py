@@ -15,7 +15,7 @@ from . import conversation_tool_oa_results as results
 from .conversation_tasks import _authorize
 from .input_validation import ValidationProfile, schema_value_issue
 from .oa_observation_query import read_progress
-from .oa_query_temporal import normalize_oa_query_temporal, validate_oa_query_temporal
+from .oa_query_temporal import normalize_oa_query_temporal, validate_oa_query_temporal, oa_query_temporal_schema
 from .store_transactions import store_transaction
 
 _REGISTERED = build_central_capability_registry()
@@ -26,6 +26,7 @@ _GROUPS = "oa_addressbook_group_list"
 _MEMBERS = "oa_addressbook_group_members"
 _CERTIFICATES = "oa_certificate_search"
 _HISTORY = "oa_workflow_history_query"
+_DATE_LISTS = {"oa_workflow_sent_list", "oa_workflow_done_list"}
 _NEXT = "oa_workflow_history_next"
 _DETAIL = "oa_workflow_detail_get"
 _OPINIONS = "oa_workflow_opinions_list"
@@ -68,7 +69,7 @@ _RENAME = {"department_id": "departmentRef", "group_id": "groupRef", "person_ref
            "contact_ref": "contactRef", "cursor": "cursorRef", "target_ref": "rowRef", "affair_id": "rowRef"}
 
 
-def _schema(key, group_types=_GROUP_TYPES):
+def _schema(key, group_types=_GROUP_TYPES, *, autonomous=False):
     if key in _LOCAL:
         return dict(type="object", properties={}, additionalProperties=False)
     schema = deepcopy(_REGISTERED.get(_READS[key]).input_schema)
@@ -106,6 +107,8 @@ def _schema(key, group_types=_GROUP_TYPES):
     for name in ("start_date", "end_date"):
         if name in fields:
             fields[name].update(format="date", maxLength=10)
+    if autonomous and key in _DATE_LISTS:
+        fields["temporal"] = oa_query_temporal_schema()
     return schema
 
 
@@ -153,7 +156,12 @@ def definitions(service, subject, credential, route):
             description = _LOCAL.get(key) or _HINTS[_READS[key]]
             if key in _MAY_MARK_READ:
                 description += " 可能标为已读，需本人明确同意。"
-            tools.append(dict(name=key, description=description, parameters=_schema(key, types)))
+            if route.get("autonomy") and key in _DATE_LISTS:
+                description += " 每次可单独指定 temporal（按受理时刻换算）或 start_date/end_date，比较多个周期可并查。"
+            if route.get("autonomy") and key.startswith("oa_workflow_") and key not in {_DETAIL, _OPINIONS, _STATE}:
+                description += " rowRef 是内部定位引用，禁止展示或当作 OA 编号。答复中以标题和日期标明依据。"
+            tools.append(dict(name=key, description=description,
+                              parameters=_schema(key, types, autonomous=route.get("autonomy"))))
     return tools
 
 
@@ -191,22 +199,61 @@ def _validate(value, schema):
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
-    _validate(args, _schema(key))
+    _validate(args, _schema(key, autonomous=True))
     if key == _CERTIFICATES:
         _validated_document_requests(args, document_type=args.get("document_type", "all"))
     elif key == "oa_meeting_room_availability_list":
         _normalize_availability_arguments(args)
     elif key == "oa_meeting_room_my_applications_list":
         _normalize_my_applications_arguments(args)
-    elif key == _HISTORY:
+    elif key == _HISTORY or key in _DATE_LISTS and "temporal" in args:
+        if {"start_date", "end_date"} & args.keys():
+            raise ValueError
         validate_oa_query_temporal(args["temporal"])
     elif args.get("start_date") and args.get("end_date") and args["start_date"] > args["end_date"]:
         raise ValueError
 
 
-def _dates(row, key, data):
+def _dates(row, key, data, *, autonomous=False):
     accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
     last_month = re.search(r"上个?月|上一个月", row["prompt"])
+    if autonomous:
+        # A comparison can use different periods in adjacent calls. Only a
+        # single, exclusive user constraint overrides an explicit time window.
+        from .conversation_tool_catalog import unquoted
+        from .conversation_tool_plans import _PERIODS
+        text = unquoted(row["prompt"])
+        periods = {_PERIODS[p] for p in _PERIODS if p in text}
+        if "上一个月" in text:
+            periods.add("previous_calendar_month")
+        basis = ("initiated_at" if (key == "oa_workflow_sent_list" or data.get("collection") == "sent")
+                 else "processed_at")
+        supported = ("initiated_at", "processed_at") if key == _HISTORY and basis == "processed_at" else (basis,)
+        temporal = data.get("temporal")
+        if not temporal and not {"start_date", "end_date"} & data.keys() and periods:
+            if len(periods) > 1:
+                raise ValueError
+            temporal = {"kind": next(iter(periods))}
+        if temporal:
+            normalized = normalize_oa_query_temporal(temporal, accepted_at=accepted, default_date_basis=basis,
+                                                       supported_date_bases=supported)
+            bounds = normalized["absoluteRange"]
+            if key == _HISTORY:
+                if bounds["start"] and bounds["end"]:
+                    data["temporal"] = dict(kind="absolute_range", date_basis=normalized["dateBasis"], **bounds)
+            else:
+                data.pop("temporal", None)
+                data.update({name + "_date": value for name, value in bounds.items() if value})
+        else:
+            bounds = {name: data.get(name + "_date") for name in ("start", "end")}
+        if len(periods) == 1 and re.search(r"仅限|仅查|只查|范围限定|不得超出", text):
+            window = normalize_oa_query_temporal({"kind": next(iter(periods))}, accepted_at=accepted)["absoluteRange"]
+            if not (bounds["start"] and bounds["end"]
+                    and window["start"] <= bounds["start"] <= bounds["end"] <= window["end"]):
+                raise ValueError
+        return
+    if key in _DATE_LISTS and "temporal" in data:
+        raise ValueError
     if key == _HISTORY:
         basis = "initiated_at" if data["collection"] == "sent" else "processed_at"
         normalized = normalize_oa_query_temporal(data["temporal"], accepted_at=accepted, default_date_basis=basis,
@@ -244,8 +291,8 @@ def _arguments(row, state, key, args):
         if not source.get(name):
             raise PermissionError
         data[name] = source[name]
-    if key in {_HISTORY, "oa_workflow_sent_list", "oa_workflow_done_list"}:
-        _dates(row, key, data)
+    if key == _HISTORY or key in _DATE_LISTS:
+        _dates(row, key, data, autonomous=state.get("route", {}).get("autonomy"))
     return data
 
 

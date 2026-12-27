@@ -47,9 +47,9 @@ JOBS = threading.BoundedSemaphore(2)
 DEADLINE = 22
 PART = 192 * 1024
 UNAVAILABLE = "无法核验原附件或授权已失效。请回到原会话，查看附件清单后重新选择。"
-SHEET_ONLY = "表格仅支持核对设备编号后查询智慧照明，不支持预览、提取文字或发送给模型。"
+SHEET_ONLY = "表格仅支持核对设备字段后查询智慧照明，不支持预览、提取全文或发送原件。"
 ERRORS = {
-    "sheet": "仅支持单张工作表的 .xlsx，最多 256 KiB。A1 填设备编号或设备编码，A2 或 B1 填文本值。请移除其他数据、公式和链接。",
+    "sheet": "支持单张工作表或最多 8 张可见工作表的纯文本 .xlsx，最多 256 KiB、共 32 行数据。首行须有设备编号或设备编码，移除公式和链接。",
     "type": "当前入口不支持这种共享附件，请改用 PNG、JPEG 或 PDF。",
     "text_length": "请拆分文本后上传。最多 60 页，按完整行分页，每页最多 4000 字符、12000 字节。",
     "size": "每个文件最多 6 MiB，每次最多 4 份共 12 MiB。",
@@ -147,7 +147,8 @@ def _run(body, mime, page, op):
         if op not in ("inspect", "text"):
             raise Refused(TEXT_ONLY)
         mime = "text/plain"
-    if mime == xlsx.MIME and (page != 1 or op not in ("inspect", "lookup") or len(body) > xlsx.MAX_BYTES):
+    if mime == xlsx.MIME and (not 1 <= page <= xlsx.MAX_SHEETS or op not in ("inspect", "lookup", "inventory")
+                             or len(body) > xlsx.MAX_BYTES):
         raise Refused(SHEET_ONLY)
     if (
         not 0 < DEADLINE <= 30
@@ -459,7 +460,7 @@ def telegram_part(db, row, data, route):
     return True
 
 
-def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
+def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, caption=False):
     source = db.execute(
         """SELECT r.*,t.ticket,t.endpoint,t.state AS turn_state,t.host,t.channel,
         o.generation,o.album,o.platform_message FROM conversation_media_refs r
@@ -467,7 +468,7 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
         JOIN conversation_members m ON t.conversation=m.conversation AND t.endpoint=m.endpoint
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND r.subject=t.subject AND r.conversation=t.conversation
         AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND r.expires>?
-        AND r.state=? AND t.state=?""",
+        AND r.state=? AND (t.state=? OR (t.id=? AND t.state='running' AND r.mime=?))""",
         (
             row["subject"],
             row["conversation"],
@@ -477,6 +478,8 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
             time.time(),
             "pending" if pending else "ready",
             "running" if pending else "answered",
+            row["id"] if caption else None,
+            xlsx.MIME,
         ),
     ).fetchone()
     if not source:
@@ -528,7 +531,7 @@ def valid(db, row, cache=None):
                         return False
             if use["purpose"] == "local" and not enabled("extraction"):
                 return False
-            item = _source(db, row, ref=use["ref"])
+            item = _source(db, row, ref=use["ref"], caption=use["purpose"] == "lookup-offer")
             if item["mime"] in EXTENDED and use["purpose"] == "model":
                 route = conv.endpoints(db, row["subject"]).get(row["endpoint"])
                 approved = conv.approved_tool_route(db, row["subject"], route, "files",
@@ -603,7 +606,7 @@ def _label(item):
     if item["mime"] in TEXT_TYPES:
         return f"第 {item['slot']} 个文件（UTF-8 文本，按行分为 {item['pages']} 页）"
     if item["mime"] == xlsx.MIME:
-        return f"第 {item['slot']} 个文件（Excel，仅核对单张工作表的设备字段）"
+        return f"第 {item['slot']} 个文件（Excel，共 {item['pages']} 张工作表，仅核对设备字段）"
     return f"第 {item['slot']} 个文件" + (
         "（图片）" if item["mime"] != "application/pdf" else f"（PDF，共 {item['pages']} 页）"
     )
@@ -951,6 +954,18 @@ def resolve(store, claim):
             lines.append(_album_note(received + len(files)) + "可查看附件清单核对原消息顺序。")
         location = f"第 {files[0][0]['slot']} 个文件第 1 页"
         if files[0][0]["mime"] == xlsx.MIME:
+            kind = conversation_media_lookup.table_goals(claim, question)
+            tables = conversation_media_lookup.tables
+            if (kind and not row["context"]["selected"] and not tables._LOCATION.search(question)
+                    and not tables._SHEET.search(question)):
+                item, raw = files[0]
+                first = dict(item, endpoint=row["endpoint"], host=row["host"], channel=row["channel"])
+                try:
+                    fields = _run(raw, xlsx.MIME, 1, "inventory")
+                    return dict(conversation_media_lookup.candidate(first, 1, fields, kind, "inventory"),
+                                upload=(files, True))
+                except Refused as exc:
+                    return dict(exc.decision("attachment"), upload=(files, False))
             lines.append("仅本会话原网页入口可用，保留 24 小时。" + SHEET_ONLY)
             lines.append(f"可说“按{location}的设备编号查询智慧照明 RTU 详情”或“按{location}的设备编码查询智慧照明告警”。")
         else:
@@ -974,7 +989,9 @@ def resolve(store, claim):
     operation, item, page, raw = result.pop("job")
     extracted = _run(raw, item["mime"], page, operation)
     if "lookupKind" in result:
-        return conversation_media_lookup.candidate(item, page, extracted, result["lookupKind"])
+        return conversation_media_lookup.candidate(item, page, extracted, result["lookupKind"], operation)
+    if "lookupConfirm" in result:
+        return dict(result, extracted=extracted)
     if result.get("consent"):
         from . import conversation_media_consent
 
@@ -996,7 +1013,7 @@ def apply(db, claim, decision):
         ))
     if "evidence" in decision:
         item, page, purpose, proof = decision.pop("evidence")
-        current = _source(db, row, ref=item["id"])
+        current = _source(db, row, ref=item["id"], caption=purpose == "lookup-offer")
         if current["sha"] != item["sha"] or _hash(_read(db, current)) != item["sha"]:
             raise Refused.source_unavailable()
         _link(db, row, current, page, purpose, proof)

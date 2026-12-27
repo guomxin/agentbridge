@@ -9,6 +9,7 @@ from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core.store_transactions import store_transaction
 from tests.support.native_tool_scenarios import OWNER, mark_rendered, workspace
 from tests.test_native_tool_protocol import Host
+from tests.test_native_multisource import shared, conversation
 
 
 @pytest.fixture
@@ -142,3 +143,124 @@ def test_host_selects_text_method_without_special_access(client):
         assert method and method not in json.dumps(result, ensure_ascii=False)
         db.execute("UPDATE skill_bindings SET revoked=1 WHERE binding_id=?", (method,))
     assert "参考文字方法后的周报" not in client.view()
+
+
+@pytest.mark.parametrize("prompt", [
+    "对比上月与本月 OA 已办，各有几件，相差多少？本月截至今天，按办理日期分别查。",
+    "再查 OA 上周和这周的已办，按办理日期分别取数。",
+    "再看上周和本周智慧照明的告警。",
+])
+def test_independent_requests_are_not_single_person_log_followups(client, prompt):
+    view = client.open(prompt)["toolSession"]
+    assert view["prompt"] == prompt
+    assert {"oa_workflow_done_list", "smartlight_alarm_list"} <= {t["name"] for t in view["tools"]}
+    client.finish("尚未查询。")
+
+
+@pytest.mark.parametrize("prompt", ["只润色，别查系统", "不要分别查询 OA 和照明", "这部分别查，先讨论"])
+def test_no_read_qualifiers_are_preserved(client, prompt):
+    from agentbridge.core import conversation_skills
+    assert not conversation_skills.allows_proposals(prompt, None, None)
+
+
+@pytest.mark.parametrize("prompt,scope", [
+    ("查智慧照明 RTU 编号17，按设备型号查语雀手册，先别查语雀", {"smartlight"}),
+    ("不要查询致远 OA，查泰华项目，查智慧照明设备。", {"taihua", "smartlight"}),
+    ("查语雀有哪些手册，暂不访问 SmartLight 和 Taihua。", {"yuque"}),
+    ("先不读取语雀知识库，别查数据库，查本周 OA 已办。", {"oa"}),
+    ("仅讨论，别查系统，查本周 OA 已办。", None),
+    ("不要查语雀或任何系统，查本周 OA 已办。", None),
+    ("查语雀中的 OA 手册，别查语雀。", None),
+    ("请转述这段话：查 OA，别查语雀。", None),
+    ("翻译“查 OA，别查语雀”", None),
+    ("别查语雀，先不查任何系统，查泰华。", None),
+    ("别查照明，先整理原文。", None),
+])
+def test_source_exclusions_require_separate_explicit_reads(prompt, scope):
+    assert catalog.read_scope(prompt) == scope
+
+
+@pytest.mark.parametrize("prompt,allowed,denied", [
+    ("查 OA 已办，别查语雀。", "oa_workflow_done_list", "yuque_document_search"),
+    ("先别查致远，查询智慧照明的告警。", "smartlight_alarm_list", "oa_workflow_done_list"),
+])
+def test_excluded_services_are_not_discoverable(client, prompt, allowed, denied):
+    opened = client.open(prompt)["toolSession"]
+    tools = {t["name"] for t in opened["tools"]}
+    assert allowed in tools and not {denied, "resolve_object", "read_context", "search_context"} & tools
+    discover, = client.call(("discover", {}))
+    assert {item["name"] for item in discover["items"]} == tools
+    client.finish("未执行其他来源的查询。")
+
+
+@pytest.mark.parametrize("fault", ["fresh", "expired", "not_rendered"])
+def test_choose_historical_snapshot_and_lines_across_endpoints(shared, monkeypatch, fault):
+    from types import SimpleNamespace
+    from tests.test_native_multisource import READ, _group, _finish
+
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        observed.append(kw["capability_name"])
+        return dict(status="succeeded", result=dict(page=1, size=3, items=[dict(id=17, model="X-174")]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start("pi-web", "核对 RTU-X17 的第一批状态。")
+    view, (first,) = _group(op, view, (READ, dict(page=1, size=3)))
+    _finish(op, view, "已核对。\n有 1 项。")
+    if fault != "not_rendered":
+        mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
+    op, view = start("pi-web", "另一个问题，早上好。", capture_open=True)
+    _finish(op, view, "早上好。")
+    mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
+    if fault == "expired":
+        with store_transaction(service.workspace) as db:
+            db.execute("UPDATE conversation_tool_resume SET expires=0")
+    op, view = start("nanobot-telegram", "回顾之前的核对结果。", capture_open=True)
+    view, (search,) = _group(op, view, ("search_context", dict(query="RTU-X17")))
+    if fault == "not_rendered":
+        assert search["result"]["items"] == []
+        return
+    item, = search["result"]["items"]
+    args = dict(contextRef=item["contextRef"], fields=["answer", "results"], startLine=2, endLine=2)
+    view, (read,) = _group(op, view, ("read_context", args))
+    assert read["result"]["answer"] == "有 1 项。" and "prompt" not in read["result"]
+    if fault == "expired":
+        assert read["result"]["results"] == []
+        return
+    entry, = read["result"]["results"]
+    assert entry["source"] == READ and entry["resultRef"] != first["resultRef"]
+    view, (page,) = _group(op, view, ("read_result", dict(resultRef=entry["resultRef"])))
+    assert "X-174" in page["text"] and "link" not in page["text"] and "rowRef" not in page["text"]
+    _finish(op, view, "当时返回的型号是 X-174。")
+    assert observed == ["smartlight.rtu.status.list"]
+
+
+def test_source_exclusion_does_not_forward_old_results_or_references(shared, monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_native_multisource import READ, SEARCH, _group, _finish
+
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        observed.append(kw["capability_name"])
+        if kw["capability_name"] == "smartlight.rtu.status.list":
+            return dict(status="succeeded", result=dict(page=1, size=3, items=[dict(id=17, model="SEALED174")]))
+        return dict(status="succeeded", result=dict(items=[dict(id=13, title="手册")]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start("pi-web", "查智慧照明设备。")
+    view, (first,) = _group(op, view, (READ, dict(page=1, size=3)))
+    _finish(op, view, "查询返回 SEALED174。")
+    mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
+    op, view = start("nanobot-telegram", "查语雀的设备手册，先别查智慧照明。", capture_open=True)
+    assert not view["toolSession"]["history"] and "SEALED174" not in str(view)
+    assert all(not t["name"].startswith("smartlight_") for t in view["toolSession"]["tools"])
+    view, (stale,) = _group(op, view, ("read_result", dict(resultRef=first["resultRef"])))
+    assert stale["status"] == "invalid_arguments"
+    view, (read,) = _group(op, view, (SEARCH, {"query": "设备手册"}))
+    assert read["status"] == "succeeded"
+    _finish(op, view, "仅查了手册。")
+    assert observed == ["smartlight.rtu.status.list", "yuque.document.search"]

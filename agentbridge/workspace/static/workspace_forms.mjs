@@ -103,7 +103,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     if (shared && webpEntry(state)) picker.accept += ",image/webp";
     if (sheetEntry(state)) {
       picker.accept += ",.xlsx," + XLSX;
-      attach.title += "。Excel 限 256 KiB，仅一张表。A1 填设备编号或设备编码，A2 或 B1 填文本值。";
+      attach.title += "。Excel 限 256 KiB、8 张可见工作表、共 32 行数据。首行填写设备编号或设备编码，纯文本，无公式。";
     }
     attach.disabled = picker.disabled = Boolean(trial || input.disabled);
     if (shared) attach.setAttribute("aria-disabled", String(attach.disabled));
@@ -363,7 +363,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       note.className = "shared-file-note";
       note.textContent = "仅保存 24 小时。不会自动发送给模型或 Bot。";
       if (state.composerAttachments.some(item => item.mimeType === XLSX))
-        note.textContent = "仅保存 24 小时。A1 填设备编号或设备编码，A2 或 B1 填文本值。确认后才查询智慧照明。";
+        note.textContent = "仅保存 24 小时。首行填设备编号或设备编码，如 A1，下方如 A2 填文本值。支持多表。确认后才查询智慧照明。";
       container.append(note);
     }
   }

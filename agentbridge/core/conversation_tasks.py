@@ -535,6 +535,13 @@ def original_command(question, *, service, claim, disabled):
                 return followups.focus(db, claim.row, follow) is not None
         return follow is not None
     except followups.Clarify:
+        # An ambiguous follow-up is not necessarily a task command. In the
+        # native lane a proposal may refer to a rendered business list. It
+        # cannot cancel a task or bypass a missing source.
+        if claim and not disabled and (claim.row.get("tool_route") or {}).get("trustedPrepare"):
+            from . import conversation_skills
+            if conversation_skills.native_choice(claim) and not claim.row["context"]["selected"]:
+                return False
         return True
 
 

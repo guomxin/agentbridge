@@ -1,4 +1,4 @@
-"""Isolated OOXML reader for one explicit label and one text identifier.
+"""Isolated OOXML reader for visible text columns and exact device identifiers.
 
 No filesystem extraction, link resolution, formula evaluation, rendering or
 generic text output. This module is loaded directly by the document worker.
@@ -40,6 +40,10 @@ PARTS = {
     "docProps/core.xml": ("package.core-properties", PACKAGE + "relationships/metadata/core-properties",
                           "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}coreProperties"),
 }
+MAX_SHEETS = 8
+MAX_ROWS = 32
+SHEETS = {f"xl/worksheets/sheet{i}.xml" for i in range(1, MAX_SHEETS + 1)}
+PARTS.update(dict.fromkeys(SHEETS, PARTS[SHEET]))
 REQUIRED = {MANIFEST, ROOT_REL, BOOK_REL, BOOK, SHEET}
 
 
@@ -113,7 +117,7 @@ def _package(parts):
                      expected.pop(part.attrib["PartName"]) == part.attrib["ContentType"])
     _require(not defaults and not expected)
     seen = set()
-    sheet_id = None
+    sheet_ids = {}
     for name in (ROOT_REL, BOOK_REL):
         relationships = parts[name]
         _require(relationships.tag == RELS + "Relationships")
@@ -129,8 +133,8 @@ def _package(parts):
                      and link.attrib["Type"] == PARTS[path][1] and parts[path].tag == PARTS[path][2])
             seen.add(path)
             ids.add(key)
-            if path == SHEET:
-                sheet_id = key
+            if path in SHEETS:
+                sheet_ids[key] = path
     _require(seen == PARTS.keys() & parts.keys())
     book = parts[BOOK]
     # Some writers emit an empty protection marker even for an unprotected workbook.
@@ -139,10 +143,17 @@ def _package(parts):
     _require(all(child.tag in {MAIN + tag for tag in ("fileVersion", "workbookPr", "workbookProtection",
                                                        "bookViews", "sheets", "definedNames", "calcPr")} for child in book))
     sheets, = book.findall(MAIN + "sheets")
-    sheet, = sheets
-    _require(list(book.iter(MAIN + "sheet")) == [sheet])
-    _require(sheet.tag == MAIN + "sheet" and len(sheet) == 0 and sheet.get("state", "visible") == "visible"
-             and sheet.get("{" + OFFICE + "}id") == sheet_id)
+    _require(1 <= len(sheets) == len(sheet_ids) <= MAX_SHEETS and list(book.iter(MAIN + "sheet")) == list(sheets))
+    order = []
+    names, numbers = set(), set()
+    for sheet in sheets:
+        name, number = sheet.attrib["name"].casefold(), int(sheet.attrib["sheetId"])
+        _require(sheet.tag == MAIN + "sheet" and len(sheet) == 0 and sheet.get("state", "visible") == "visible"
+                 and name and number > 0 and name not in names and number not in numbers)
+        names.add(name)
+        numbers.add(number)
+        order.append(sheet_ids.pop(sheet.attrib["{" + OFFICE + "}id"]))
+    return order
 
 
 def _text(container):
@@ -151,49 +162,84 @@ def _text(container):
     return node.text
 
 
-def _field(parts):
+def _rows(sheet, strings):
+    _require(all(node.tag in {MAIN + tag for tag in ("sheetPr", "dimension", "sheetViews", "sheetFormatPr",
+                                                      "sheetData", "pageMargins")} for node in sheet))
+    _require(not any(node.get("zeroHeight", "0") not in ("0", "false") for node in sheet.iter()))
+    rows, = sheet.findall(MAIN + "sheetData")
+    _require(1 <= len(rows) <= MAX_ROWS + 1 and list(sheet.iter(MAIN + "row")) == list(rows)
+             and len(list(sheet.iter(MAIN + "c"))) == sum(map(len, rows)))
+    entries = []
+    last = 0
+    for row in rows:
+        n = int(row.attrib["r"])
+        _require(row.tag == MAIN + "row" and last < n <= 99999 and 1 <= len(row) <= 26
+                 and set(row.attrib) <= {"r", "spans"})
+        last = n
+        cells = {}
+        for cell in row:
+            ref = cell.attrib["r"]
+            _require(cell.tag == MAIN + "c" and re.fullmatch(r"[A-Z]" + str(n), ref)
+                     and ref[0] not in cells and cell.get("s", "0") == "0" and set(cell.attrib) <= {"r", "s", "t"})
+            data, = cell
+            if cell.get("t") == "s":
+                _require(data.tag == MAIN + "v" and len(data) == 0 and re.fullmatch("[0-9]{1,4}", data.text))
+                value = strings[int(data.text)]
+            else:
+                _require(cell.get("t") == "inlineStr" and data.tag == MAIN + "is")
+                value = _text(data)
+            _require(0 < len(value) <= 256 and not re.search(r"[\x00-\x1f\x7f]", value))
+            cells[ref[0]] = value
+        entries.append((n, cells))
+    return entries
+
+
+_IDENTIFIER = re.compile(r"(?:设备|终端|RTU)[ _-]{0,3}(?:编号|编码|代码|ID|CODE)", re.I | re.ASCII)
+_STATUS = re.compile(r"(?:设备|巡检|检查|运行|处理|检测)?(?:结果|状态|情况|结论)|是否异常|异常类型|异常现象")
+
+
+def _field(sheet, strings, number):
+    (head_row, headers), *rows = _rows(sheet, strings)
+    # Retain the original horizontal, single-field workbook layout.
+    if not rows and set(headers) == {"A", "B"}:
+        rows, headers = [(head_row, {"B": headers["B"]})], {"A": headers["A"]}
+        col = "B"
+    else:
+        col = None
+    key, = [k for k, v in headers.items() if _IDENTIFIER.fullmatch(v)]
+    _require(rows and len(set(headers.values())) == len(headers))
+    selected = {k: v for k, v in headers.items() if _STATUS.fullmatch(v)}
+    entries = []
+    for row, data in rows:
+        _require(col or data.keys() <= headers.keys())
+        value = data[col or key]
+        _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", value) and re.search("[0-9]", value))
+        fields = [dict(cell=k + str(row), label=label, value=data[k])
+                  for k, label in selected.items() if k in data]
+        entries.append(dict(sheet=number, row=row, labelCell=key + str(head_row), label=headers[key],
+                            cell=(col or key) + str(row), code=value, fields=fields))
+    return entries
+
+
+def process(raw, page, operation):
+    _require(operation in ("inspect", "lookup", "inventory"))
+    parts = _archive(raw)
+    order = _package(parts)
+    _require(1 <= page <= len(order))
     strings = []
     if STRINGS in parts:
         for item in parts[STRINGS]:
             _require(item.tag == MAIN + "si")
             strings.append(_text(item))
-        _require(len(strings) == 2)
-    sheet = parts[SHEET]
-    _require(all(node.tag in {MAIN + tag for tag in ("sheetPr", "dimension", "sheetViews", "sheetFormatPr",
-                                                      "sheetData", "pageMargins")} for node in sheet))
-    _require(not any(node.get("zeroHeight", "0") not in ("0", "false") for node in sheet.iter()))
-    rows, = sheet.findall(MAIN + "sheetData")
-    _require(1 <= len(rows) <= 2 and list(sheet.iter(MAIN + "row")) == list(rows)
-             and len(list(sheet.iter(MAIN + "c"))) == 2)
-    result = {}
-    for index, row in enumerate(rows, 1):
-        _require(row.tag == MAIN + "row" and row.get("r") == str(index) and 1 <= len(row) <= 2
-                 and set(row.attrib) <= {"r", "spans"})
-        for cell in row:
-            ref = cell.attrib["r"]
-            _require(cell.tag == MAIN + "c" and ref in ("A1", "A2", "B1") and ref[-1] == str(index)
-                     and ref not in result and cell.get("s", "0") == "0" and set(cell.attrib) <= {"r", "s", "t"})
-            data, = cell
-            if strings:
-                _require(cell.get("t") == "s" and data.tag == MAIN + "v" and len(data) == 0
-                         and data.text in ("0", "1"))
-                result[ref] = strings[int(data.text)]
-            else:
-                _require(cell.get("t") == "inlineStr" and data.tag == MAIN + "is")
-                result[ref] = _text(data)
-    _require(list(result) in (["A1", "A2"], ["A1", "B1"]))
-    label, value = result.values()
-    _require(re.fullmatch(r"(?:设备|终端|RTU)[ _-]{0,3}(?:编号|编码|代码|ID|CODE)", label, re.I | re.ASCII)
-             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", value) and re.search("[0-9]", value))
-    return label, value, next(reversed(result))
-
-
-def process(raw, page, operation):
-    _require(page == 1 and operation in ("inspect", "lookup"))
-    parts = _archive(raw)
-    _package(parts)
-    label, value, address = _field(parts)
+    tables = [_field(parts[path], strings, i) for i, path in enumerate(order, 1)]
+    _require(sum(map(len, tables)) <= MAX_ROWS)
     if operation == "inspect":
-        return {"pages": 1}
-    return dict(pages=1, method="xlsx", parser=VERSION, coverage="single-sheet-field", sheet=1,
-                labelCell="A1", cell=address, text=f"{label}: {value}", sourceSha256=hashlib.sha256(raw).hexdigest())
+        return {"pages": len(order)}
+    source = dict(pages=len(order), method="xlsx", parser=VERSION, sourceSha256=hashlib.sha256(raw).hexdigest())
+    if operation == "lookup" and len(tables) == len(tables[0]) == 1:
+        entry = tables[0][0]
+        if entry["labelCell"] == "A1" and entry["cell"] in ("A2", "B1") and not entry["fields"]:
+            return dict(source, coverage="single-sheet-field", sheet=1, labelCell="A1", cell=entry["cell"],
+                        text=entry["label"] + ": " + entry["code"])
+    selected = tables[page - 1] if operation == "lookup" else [r for table in tables for r in table]
+    return dict(source, coverage="device-fields", entries=selected)

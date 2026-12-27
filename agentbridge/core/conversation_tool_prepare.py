@@ -1,4 +1,4 @@
-"""Closed prepare-only surface. The adapter, never the model, owns form fields and targets."""
+"""Reviewed form preparations shared between legacy commands and verified native proposals."""
 
 from datetime import date, datetime, time, timedelta
 import re
@@ -60,6 +60,7 @@ class Form(NamedTuple):
     target: str = ""
     schedule: tuple = ()
     room: str = ""
+    ordinary: tuple = ()
 
 
 _RELATIVE = {"前天": -2, "昨天": -1, "今天": 0, "明天": 1, "后天": 2}
@@ -224,9 +225,14 @@ def _attach(db, service, host, row, binding, key):
     return tid, lease["version"]
 
 
-def start(service, host, token, claim, binding, verify):
+def start(service, host, token, claim, binding, verify, *, resolve_form=None):
     """Create an untouched input or a pending authorization. No presentation or commit is returned."""
     from . import conversation_quality as quality
+
+    def recheck(db):
+        verify(db, service, host, token, claim)
+        parsed = (resolve_form() if resolve_form else parse(claim.message, created=row["created"]))
+        _require(bind(db, service, token, row, parsed) == binding)
 
     row, name = claim.row, binding.capability
     subject = row["subject"]
@@ -246,6 +252,8 @@ def start(service, host, token, claim, binding, verify):
         args = dict(zip(("start_time", "end_time"), binding.schedule))
         if binding.room:
             args["room"] = binding.room
+    if resolve_form:
+        args.update(binding.ordinary)
     details = dict(user_subject=subject, host_type=host["agentHost"], host_instance_id=host["hostInstanceId"],
                    host_run_id=claim.run, origin_endpoint_id=row["endpoint"])
     try:
@@ -254,8 +262,7 @@ def start(service, host, token, claim, binding, verify):
         return quality.direct("未能核实本人可用的 OA 申请模板。请在工作台检查登录和权限，本次未建卡。",
                               "decline", "task_unavailable")
     with store_transaction(service.tasks) as db:
-        verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
+        recheck(db)
         # Reserve a single central target across hosts before any downstream work.
         # An unknown outcome is never a retry signal. Never attach a foreign or private task.
         if name == LOG and (conflict := work_log_guard.conflict(db, subject, binding.schedule[0])):
@@ -278,14 +285,12 @@ def start(service, host, token, claim, binding, verify):
         endpoint_id=row["endpoint"], expected_lease_version=version, require_coordinator_lease=True)
     with service.tasks._connect() as db:
         db.execute("BEGIN")
-        verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
+        recheck(db)
     response = service.invoke(**details, task_id=tid, capability_name=name, arguments=args,
                               request_id=row["id"], idempotency_key="shared-prepare:" + row["id"])
     with service.tasks._connect() as db:
         db.execute("BEGIN")
-        verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
+        recheck(db)
         task = tasks.describe(db, service, row)
     if (response.get("status") != "requires_user_action" or task["status"] != "waiting_user"
             or task.get("card", {}).get("action") != "open"):

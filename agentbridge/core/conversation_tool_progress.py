@@ -24,6 +24,16 @@ _READS = {
     "smartlight_maintenance_record_list", "smartlight_runtime_overview", "smartlight_system_overview",
     "taihua_project_search", "yuque_public_books_list", "yuque_document_search", "yuque_document_catalog",
 }
+# Only independently projected rows, without authority-bearing locators.
+# Do not add media, private files, raw SQL, opinion or mark-read operations.
+_SNAPSHOTS = _READS | {
+    "oa_workflow_pending_list", "oa_workflow_sent_list", "oa_workflow_done_list", "oa_workflow_tracked_list",
+    "oa_meeting_room_availability_list", "oa_meeting_room_my_applications_list",
+    "taihua_work_log_my_list", "taihua_work_log_team_list", "smartlight_asset_search",
+    "smartlight_asset_detail", "smartlight_energy_analysis", "smartlight_energy_record_list",
+    "smartlight_inspection_log_list", "smartlight_inspection_task_list", "smartlight_lamp_alarm_list",
+    "smartlight_lamp_alarm_analysis", "smartlight_lamp_status_list", "smartlight_lamppost_list",
+}
 _RESUME = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[。！!]?")
 _MORE = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[，。,:：；;\s]+\S")
 _START = re.compile(r"^(?:请)?(分阶段分析|连续只读分析)[，。,:：；;\n]")
@@ -106,15 +116,18 @@ def start(db, service, row, state, audience):
         return True
     text = catalog.unquoted(message).strip()
     match = _START.match(text)
-    if not match or not _START.match(message.strip()) or _NO_REUSE.search(text):
+    staged = bool(match and match[1] == "分阶段分析")
+    explicit = route.get("autonomy") and _PAUSE.search(text)
+    if (not explicit and not (match and _START.match(message.strip()))) or _NO_REUSE.search(text):
         return False
-    staged = match[1] == "分阶段分析"
+    staged = staged or bool(explicit)
     if route.get("autonomy") and not staged:
         return False  # general read receipts provide cross-tool reuse without a forced analysis workflow
     if staged and (not _PAUSE.search(text) or not enabled("derived-read") or not enabled("presentation-use")):
         return False
     domain = catalog.topic(text)
-    keys = [k for k in state["index"] if k in _READS and catalog.domain(k) == domain]
+    reads = _SNAPSHOTS if route.get("autonomy") else _READS
+    keys = [k for k in state["index"] if k in reads and catalog.domain(k) == domain]
     if (not keys or not route.get(domain) or state["domain"] not in (None, domain)
             or store.joined(db, row["id"])):
         return False
@@ -197,7 +210,8 @@ def pause(db, state, claim, outputs):
         return
     if not analysis or analysis["mode"] not in ("foreground", "pause"):
         return
-    reads = [(call, result) for call, result in zip(claim.calls, outputs, strict=True) if call["key"] in _READS]
+    allowed = _SNAPSHOTS if state["route"].get("autonomy") else _READS
+    reads = [(call, result) for call, result in zip(claim.calls, outputs, strict=True) if call["key"] in allowed]
     if not reads:
         return
     if analysis["mode"] == "foreground":
@@ -207,7 +221,7 @@ def pause(db, state, claim, outputs):
             or state["private"].get("objectLinks") or state["private"].get("delivery")):
         return "本组查询未完整成功，已停止分析，没有保存接续进度。"
     expires = time.time() + resume.LIFETIME
-    data = [dict(key=call["key"], output=result) for call, result in reads]
+    data = [dict(key=call["key"], output=resume.projection(result)) for call, result in reads]
     if len(catalog.encode(data)) > resume.LIMIT - 2048:
         return "本组结果超过可保留的分析范围，未保存进度，请缩小查询范围。"
     analysis.update(expires=expires, data=data)
@@ -304,7 +318,8 @@ def _claim(db, service, row, state, audience, original):
         return False
     refs, keys = {}, {}
     for result in value["data"]:
-        if result["key"] not in _READS or result["key"] not in state["index"]:
+        allowed = _SNAPSHOTS if state["route"].get("autonomy") else _READS
+        if result["key"] not in allowed or result["key"] not in state["index"]:
             return False
         ref = uuid4().hex
         refs[ref] = catalog.encode(result["output"]).decode()

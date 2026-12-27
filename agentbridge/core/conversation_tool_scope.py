@@ -28,7 +28,8 @@ def independent(call):
     if key in oa._READS:
         return key not in oa.SINGLE_ONLY
     if key == database.EXECUTE:
-        return call["args"].get("capability") in database.READS
+        cap = call["args"].get("capability")
+        return isinstance(cap, str) and cap in database.READS
     return key in field._READS or key in yuque._READS or key == database.CATALOG
 
 
@@ -98,6 +99,11 @@ def _foreign(state, key, args):
         if not foreign:
             return False
         schema = state["index"][key]["parameters"]
+        if domain == "taihua" and "project_code" in args:
+            from .conversation_tool_field import LOG_LISTS
+            if key in LOG_LISTS:
+                # Checked by validate_source; stripped before service.invoke.
+                args = {k: v for k, v in args.items() if k != "project_code"}
     prompt = catalog.unquoted(state["view"]["prompt"])
     return not _scalar("", args, schema, domain, prompt)
 
@@ -117,19 +123,25 @@ def _invalid(state, call):
     elif call["key"] == "database_execute":
         text = "按该来源的 input_schema 修正参数。语句若有变化须重新预检。"
     elif call["key"] == "resolve_object":
-        text = "关联参数不一致。请原样传入对应条目的完整 link，不要修改字段或目标。"
+        text = "请传完整 link 或指定原始 resultRef、页内行号、可关联的列和目标参数。计算结果和自由 SQL 不可转传。"
+    elif "project_code" in args:
+        text = "项目编码须来自用户原文、已引用文稿或当前泰华返回的项目字段。"
+    elif call["key"] in ("oa_workflow_done_list", "oa_workflow_sent_list"):
+        text = "每次选择一个时间段，传 temporal 或起止日期，两者不能混用。"
     return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text)
 
 
 def reserve(db, service, token, row, host, state, calls):
     """Return per-call errors and whether these reads may run concurrently."""
     errors, reads, bindings = {}, [], []
+    visible = catalog.visible(state)
     pure = all(independent(c) for c in calls)
-    related = all(c["key"] == "resolve_object" for c in calls)
-    if not pure and not related and len(calls) > 1:
+    local = catalog.NAVIGATION | {"analyze_results", "resolve_object", "search_context", "read_context"}
+    separable = all(independent(c) or c["key"] in local for c in calls)
+    if not separable and len(calls) > 1:
         # Mixed groups keep their former atomic preflight and effect checks.
         for call in calls:
-            catalog.validate(catalog.visible(state), call["key"], call["args"])
+            catalog.validate(visible, call["key"], call["args"])
             if _foreign(state, call["key"], call["args"]):
                 raise PermissionError
         scope = catalog.preflight(service, token, row, state, calls)
@@ -139,35 +151,62 @@ def reserve(db, service, token, row, host, state, calls):
         return errors, False
     for i, call in enumerate(calls):
         key, args = call["key"], call["args"]
+        document = None
         try:
-            catalog.validate(state["index"], key, args)
-            if _foreign(state, key, args):
+            catalog.validate(visible, key, args)
+            foreign = _foreign(state, key, args)
+            if foreign and key == links.READ:
+                document = links.document_link(state, args)
+            if foreign and not document:
                 errors[i] = dict(status="source_condition_required", executed=False, canRevise=True,
                                  constraint="跨来源仅可用本人明确给出的检索条件或已核准的 link。可分别查询后本地比较。")
                 if key == "database_execute" and args.get("capability") == "database.free.read":
                     errors[i]["constraint"] = ("请单独调用 database_capabilities，传目标库 source_id 和 "
                                                 "capability=database.free.read。在隔离请求中再生成只读语句。")
+                elif key in ("taihua_work_log_my_list", "taihua_work_log_team_list"):
+                    errors[i]["constraint"] += ("项目编码请用 project_code 在本地筛选，不要将文稿内容传入 keyword。")
+                elif key == links.READ:
+                    errors[i]["constraint"] += "请从语雀检索或目录结果取文档 id，按字符串传入 document，或照抄对应 link。"
                 continue
             if key == "read_result":
                 catalog.page(state, args["resultRef"], args.get("offset", 0), fields=args.get("fields"))
             scope = catalog.preflight(service, token, row, state, [call])
         except (TypeError, ValueError):
-            if not pure and key not in ("discover", "describe", "read_result", "analyze_results", "resolve_object",
-                                       "search_context", "read_context"):
+            if not separable:
                 raise
-            errors[i] = _invalid(state, call)
+            errors[i] = (_invalid(state, call) if key in visible else
+                         dict(status="invalid_arguments", executed=False, canRevise=True,
+                              constraint="该操作不在本轮可见范围内。请按当前目录重新选择。"))
             continue
-        if related:
+        if key == "resolve_object":
             links.bind(db, service, token, row, host, state, args)
+        if document:
+            links.bind(db, service, token, row, host, state, document)
+            state["private"]["joined"] = True
         if scope:
-            bindings.append((scope, key))
+            bindings.append((i, scope, key))
             if store.scope_domain(scope) == "database":
-                reads.append(call)
+                reads.append(i)
     if len(reads) > 1:
         from . import conversation_tool_database as database
-        database.preflight_group(service, token, row, state, reads)
-    for scope, key in bindings:
-        store.bind_read(db, service, row, token, host, scope, key)
+        # Dependencies on a preview or a people lookup belong to one source.
+        # Reject that subset without losing unrelated reads or other databases.
+        batches = {}
+        for i in reads:
+            batches.setdefault(calls[i]["args"].get("source_id"), []).append(i)
+        if None in batches:
+            # An omitted source might resolve to a named sibling's source.
+            batches = {None: reads}
+        for batch in batches.values():
+            try:
+                database.preflight_group(service, token, row, state, [calls[i] for i in batch])
+            except (TypeError, ValueError):
+                for i in batch:
+                    errors[i] = _invalid(state, calls[i])
+                    errors[i]["constraint"] = "此库组合无法预检。请逐项确认来源、参数和前一步回执，分别发起。"
+    for i, scope, key in bindings:
+        if i not in errors:
+            store.bind_read(db, service, row, token, host, scope, key)
     names = {catalog.domain(c["key"]) for c in calls}
     # Separate state per service. The database worker may be thread-affine
     # and several independent queries can still share a credential or browser page.
@@ -207,7 +246,7 @@ def isolate(state, calls, outputs):
     sid = args.get("source_id")
     if (not sid or args != {"source_id": sid, "capability": database.FREE}
             or not _foreign(state, database.EXECUTE, dict(args, arguments={}))
-            or state.get("analysis") or state.get("reference") or database.EXECUTE not in state["index"]):
+            or database.EXECUTE not in state["index"]):
         return
     spec = deepcopy(state["index"][database.EXECUTE])
     params = spec["parameters"]
@@ -225,13 +264,28 @@ def isolate(state, calls, outputs):
                         "执行 database.free.read 后自动返回主问题，中央会先预检。"))
 
 
+def _read_key(state, call):
+    parts = [call["key"], call["args"]]
+    if call["key"] == "database_execute":
+        sources = state.get("private", {}).get("databaseSources", {})
+        sid = call["args"].get("source_id")
+        parts.append({k: data["schemaVersion"] for k, data in sources.items()
+                      if (not sid or sid == k) and "schemaVersion" in data})
+    return catalog.digest(parts)
+
+
 def remember(state, call, output):
     """Expose references only to the already projected, authorized result."""
-    if (output.get("status") != "succeeded" or not isinstance(output.get("result"), dict)
-            or not (independent(call) or call["key"] in ("resolve_object", "analyze_results"))):
+    if output.get("status") != "succeeded" or not isinstance(output.get("result"), dict):
+        return
+    if call["key"] == "read_context":
+        from .conversation_tool_field import remember_document
+        remember_document(state, output["result"])
+        return
+    if not (independent(call) or call["key"] in ("resolve_object", "analyze_results")):
         return
     raw = catalog.encode(output).decode()
-    key = catalog.digest([call["key"], call["args"]])
+    key = _read_key(state, call)
     known = state.setdefault("cachedReads", {})
     prior = known.get(key)
     if prior and state["refs"].get(prior) == raw:
@@ -239,8 +293,9 @@ def remember(state, call, output):
     ref = uuid4().hex
     state["refs"][ref] = raw
     known[key] = ref
-    from .conversation_tool_progress import _READS
-    if call["key"] in _READS:
+    links.register(state, call, ref)
+    from .conversation_tool_progress import _SNAPSHOTS
+    if call["key"] in _SNAPSHOTS:
         state.setdefault("snapshotKeys", {})[ref] = call["key"]
     return ref
 
@@ -251,7 +306,7 @@ def reuse(state, call):
     # A preflight receipt can be consumed only once and must be refreshed.
     if call["key"] == "database_execute" and call["args"]["capability"] == "database.free.read":
         return
-    ref = state.get("cachedReads", {}).get(catalog.digest([call["key"], call["args"]]))
+    ref = state.get("cachedReads", {}).get(_read_key(state, call))
     if ref and ref in state["refs"]:
         return json.loads(state["refs"][ref])
 

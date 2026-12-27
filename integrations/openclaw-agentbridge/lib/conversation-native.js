@@ -25,7 +25,10 @@ function canonical(value, depth = 0) {
     return '{' + Object.keys(value).sort().map(key =>
       JSON.stringify(key) + ':' + canonical(value[key], depth + 1)).join(',') + '}';
   }
-  requireValid(value === null || typeof value === 'boolean' || Number.isSafeInteger(value)
+  // Central also uses half-hour units. Integers and exact halves in this
+  // range have identical decimal encodings in Python and JavaScript.
+  const exactHalf = typeof value === 'number' && Number.isSafeInteger(value * 2);
+  requireValid(value === null || typeof value === 'boolean' || Number.isSafeInteger(value) || exactHalf
     || (typeof value === 'string' && value.isWellFormed()));
   return JSON.stringify(value);
 }

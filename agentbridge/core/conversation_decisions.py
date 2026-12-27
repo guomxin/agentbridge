@@ -413,12 +413,38 @@ def _live(db, claim):
     return resolving(db, row, claim.run)
 
 
+def _can_read_independently(db, claim, decision):
+    """A missing task anchor must not veto an independent part of the request."""
+    if (not decision or decision.get("reason") not in {"task_scope", "multiple_actions", "reference_unavailable"}
+            or set(decision) - {"reply", "reason", "outcome"} or not skills.native_choice(claim)):
+        return False
+    ctx = claim.row.get("context") or {}
+    if (ctx.get("options", {}).get("proposalCount") or ctx.get("resolved_task")
+            or tool_catalog.statement(claim.message)
+            or db.execute("SELECT 1 FROM conversation_media_origins WHERE turn=?", (claim.row["id"],)).fetchone()):
+        return False
+    # Only the user's own request can supply another independent clause.
+    # No reply payload, list or embedded material is copied into this turn.
+    text = tool_catalog.unquoted(claim.message)
+    return len([p for p in intents._SPLIT.split(text) if p.strip()]) > 1
+
+
 def _prepare(db, service, claim, decision):
     row = claim.row
     tid = row["id"]
     system = reply = proof = None
     payload = {}
     reference = None
+    unresolved = _can_read_independently(db, claim, decision)
+    if unresolved or (not decision and skills.native_choice(claim) and tool_catalog.read_scope(claim.message)
+                      and not row.get("context", {}).get("options", {}).get("proposalCount")):
+        from . import conversation_tools
+        if not _live(db, claim) or not permitted(db, service, row, memory.scope(row)):
+            raise PermissionError
+        db.execute("""UPDATE conversation_turn_contexts SET
+                   options=json_set(options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
+        quality.record(db, claim, decision, {}, None, None)
+        return conversation_tools.start(db, service, claim, [], "", unresolved=unresolved)
     if decision:
         if "lookupCandidate" in decision or "lookupConfirm" in decision:
             from . import conversation_media_lookup
@@ -551,7 +577,7 @@ def _prepare(db, service, claim, decision):
                 and (consult or local_reference or (plain or row.get("draft_action"))
                      and skills.allows_proposals(command, claim.choice, claim.preference))):
             # The receiving credential must independently allow every supplied domain.
-            allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
+            allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route, message=claim.message)
             row["tool_history"] = tool_catalog.audience(service, row["tool_token"], allowed, route, claim.message)
             if reference is not None:
                 if not tool_store.can_receive(db, reference["id"], row["tool_history"]):

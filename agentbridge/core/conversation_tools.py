@@ -78,11 +78,35 @@ def _fit(view, budget, *, reference=False):
             raise ValueError("native turn exceeds model input budget")
 
 
-def start(db, service, claim, history, notes):
+def _initial_catalog(view, budget):
+    """Page schemas without routing the user's question by its wording.
+
+    Keep the complete, authorized index available to discover/describe.
+    Defer management schemas before dropping the ordinary read or draft
+    tools. Leave space for the first result and recent context.
+    """
+    tools = view["tools"]
+    if not catalog.NAVIGATION <= {t["name"] for t in tools}:
+        return
+    room = budget - len(catalog.encode({**view, "tools": [], "history": view["history"][-1:]}))
+    costs = {t["name"]: len(catalog.encode(t)) + 1 for t in tools}
+    if len(tools) <= 128 and sum(costs.values()) + 4096 <= room:
+        return
+    keep = set(catalog.NAVIGATION)
+    room -= sum(costs[key] for key in keep) + 4096
+    for key in sorted(costs, key=lambda k: (catalog.domain(k) in catalog.ASSISTANT_DOMAINS, costs[k])):
+        if key not in keep and len(keep) < 128 and costs[key] <= room:
+            keep.add(key)
+            room -= costs[key]
+    view["tools"] = [t for t in tools if t["name"] in keep]
+    view["system"] += "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
+
+
+def start(db, service, claim, history, notes, *, unresolved=False):
     row = claim.row
     subject, route, token = row["subject"], row["tool_route"], row["tool_token"]
     catalog.verify(service, subject, row["tool_host"], token)
-    tools = catalog.definitions(service, subject, token, route)
+    tools = catalog.definitions(service, subject, token, route, message=claim.message)
     audience = catalog.audience(service, token, tools, route, claim.message)
     if not receipts.can_receive(db, row["id"], audience):
         raise PermissionError
@@ -116,7 +140,20 @@ def start(db, service, claim, history, notes):
             state["private"]["contextSource"] = True
         view["system"] += ("\n可独立查询多个授权系统，再对照结果。跨系统传值须引用获准的 link，"
                            "不能转发材料原文。resultRef 是已查结果的本轮引用，可用于复查和本地分析。")
-    if row.get("draft_action"):
+    if autonomy and catalog.read_scope(claim.message):
+        state.update(independentOnly=True, sourceScope=True)
+        view["system"] += "\n仅执行本轮未排除来源的独立只读请求，其余来源及跨系统关联均不执行。"
+        if unresolved:
+            view["system"] += "原引用或办理目标未能核实，请说明哪些部分没有处理。"
+    elif unresolved:
+        if not autonomy or domains or history:
+            raise PermissionError
+        state["independentOnly"] = True
+        view["system"] += ("\n原引用、办理目标或复合操作未能唯一核实。本轮不办理、不改稿、不使用原清单。"
+                           "仅完成原话中明确且不依赖缺失材料的独立查询，没有独立请求时只追问缺项。"
+                           "说明哪些部分没有处理。")
+        links.prepare(service, subject, token, state)
+    elif row.get("draft_action"):
         from . import conversation_tool_authoring as authoring, conversation_tool_drafts as drafts
         if domains - {"authoring"}:
             raise PermissionError
@@ -139,12 +176,17 @@ def start(db, service, claim, history, notes):
     else:
         resume.restore(db, service, row, state, audience=audience)
         links.prepare(service, subject, token, state)
+        if autonomy and route.get("trustedPrepare"):
+            from . import conversation_tool_proposal
+            conversation_tool_proposal.restore(db, service, row, state, audience)
     view["tools"] = list(catalog.visible(state).values())
-    if (not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
+    if (not state.get("independentOnly") and not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
             and any(t["name"] == "yuque_document_read" for t in tools)):
         docs = receipts.sources(db, service, tid, min(budget // 8, budget - len(catalog.encode(view)) - 256))
         if docs:
             view["system"] += "\n此前核验过的语雀来源（仅供定位，需要最新内容时重新读取）" + catalog.encode(docs).decode()
+    if autonomy:
+        _initial_catalog(view, budget)
     if len(catalog.encode({**view, "history": []})) + 1024 > budget:
         view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
     _fit(view, budget, reference=state.get("reference", False))
@@ -176,10 +218,10 @@ def _active(db, service, row, record, host, token):
     if not route:
         raise PermissionError
     catalog.verify(service, row["subject"], host, token)
-    tools = catalog.definitions(service, row["subject"], token, route)
+    state = receipts.unseal(service, record)
+    tools = catalog.definitions(service, row["subject"], token, route, message=state["view"]["prompt"])
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
-    state = receipts.unseal(service, record)
     if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):
         raise PermissionError
     resume.validate(db, service, row, state)
@@ -273,12 +315,17 @@ def operate(db, service, row, host, token, record, action, data):
             return DENIED
         if not catalog.public_mirror_text(data["answer"], maximum=40000):
             return DENIED
-        if state["private"].get("choices"):
+        if state.get("independentOnly"):
+            pass  # No new list selection, preparation target or history snapshot.
+        elif state["private"].get("choices"):
             choices.save(db, service, row, state, data["answer"])
         elif state.get("analysis"):
             progress.save(db, service, row, state, data["answer"])
         else:
             resume.save(db, service, row, state, data["answer"])
+            if reads.enabled(state) and state["route"].get("trustedPrepare"):
+                from . import conversation_tool_proposal
+                conversation_tool_proposal.save(db, service, row, state, data["answer"])
         delivery.save(db, service, row, state)
         if phase != "direct":
             tool_decision(db, tid, state["view"], answer="model")
@@ -472,6 +519,7 @@ def resolve(store, service, host, token, claim):
 
 def _advance(db, service, state, claim, outputs):
     tid, step = claim.turn, claim.step
+    state["refs"].update(state["private"].pop("historyResults", {}))
     view = state["view"]
     needs_login = next((o for o in outputs if o.get("status") == "login_required"), None)
     autonomous = reads.enabled(state)
@@ -482,7 +530,8 @@ def _advance(db, service, state, claim, outputs):
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
         text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
-        text = (delivery.telegram_reply(state, outputs) or choices.render(state, claim.calls, outputs)
+        text = (state["private"].pop("preparationReply", None)
+                or delivery.telegram_reply(state, outputs) or choices.render(state, claim.calls, outputs)
                 or progress.pause(db, state, claim, outputs))
     tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),
                   parallel=claim.concurrent, answer="central" if text else None)
@@ -509,6 +558,8 @@ def _advance(db, service, state, claim, outputs):
     if requested - previous:
         repeated = False
         view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION]
+        if autonomous and len(view["tools"]) > 128:
+            _initial_catalog(view, state["budget"])
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
         if (call["key"] == "yuque_document_read" or call["key"] == "resolve_object"

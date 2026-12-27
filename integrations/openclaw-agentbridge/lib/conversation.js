@@ -113,6 +113,14 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     if (previous?.sessionId) tickets.delete(previous.sessionId);
     if (previous?.stop) void previous.stop();
     const route = {...fields, key, expires: Date.now()+300_000};
+    if (TG.test(key)) {
+      // Random per-dispatch correlation only. Never log route, answer or MCP data.
+      const trace = randomUUID();
+      route.trace = (stage, status, start) => {
+        const elapsedMs = Math.round(performance.now() - start);
+        api.logger.info?.("AgentBridge shared Telegram " + JSON.stringify({trace, stage, status, elapsedMs}));
+      };
+    }
     routes.set(key, route);
     return route;
   }
@@ -161,9 +169,21 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     const current = () => routes.get(route.key) === route && (route.mode === "stop" || active(route));
     const confirmed = route.mode === "shared" && route.approvedDigest === digest(text.trim());
     const scope = {...route.scope, answerHash:digest(text.trim())};
-    const present = data => confirmed && conversationCall(route.client, "present", {
-      ...scope, ...data, presentationVersion:2, partCount:1,
-    }, 1800);
+    const present = async data => {
+      if (!confirmed) return false;
+      const start = performance.now();
+      try {
+        const reply = await conversationCall(route.client, "present", {
+          ...scope, ...data, presentationVersion:2, partCount:1,
+        }, 4000);
+        route.presented = data.complete && reply?.allowed === true;
+        route.trace("present", route.presented ? "verified" : data.complete ? "denied" : "failed", start);
+        return reply;
+      } catch (error) {
+        route.trace("present", "transport", start);
+        throw error;
+      }
+    };
     // Only the private sender can obtain the file bytes. No file handle or
     // contents are attached to the model's request or the outgoing text.
     const files = confirmed && route.fileCount ? {
@@ -188,6 +208,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     const dispatch = async text => {
       let sent = false;
       const route = routes.get(key);
+      const start = performance.now();
       try {
         if (runtimeModel) {
           route.ownDelivery = true;
@@ -198,8 +219,11 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         }
       } catch { /* A send with an unknown outcome must never be replayed. */ }
       if (runtimeModel) {
-        if (sent) api.logger.info?.("AgentBridge shared Telegram delivery confirmed");
-        else api.logger.warn("AgentBridge shared Telegram delivery unconfirmed");
+        const answer = route?.approvedDigest === digest(text.trim()) && text !== UNAVAILABLE;
+        const status = !sent ? "unknown" : !answer ? "notice" :
+          route.presented ? "confirmed" : "unconfirmed";
+        route?.trace?.("dispatch", status, start);
+        if (status !== "confirmed") api.logger.warn("AgentBridge shared Telegram answer " + status);
       }
       context.recordProcessed?.("completed", {reason:"agentbridge-shared"});
       context.markIdle?.("message_completed");

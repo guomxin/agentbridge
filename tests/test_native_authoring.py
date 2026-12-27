@@ -231,3 +231,32 @@ def test_read_only_questions_enter_native_turn_with_both_domains(client, monkeyp
     assert not client.rows("SELECT * FROM task_plans")
     assert not client.rows("SELECT * FROM skill_jobs")
     client.finish("已核对。")
+
+
+def test_transient_revisions_use_origin_without_saving_or_review_evidence(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    observed = []
+
+    def complete(owner, recorded, system, prompt):
+        assert owner == OWNER and recorded["telegram_origin"]["channel"] == "workspace"
+        observed.append((system, prompt))
+        return {"text": "合计三。" if "给出合计" in system else "三。", "execution": "tool_free_completion"}
+
+    monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", complete)
+    def saved():
+        return [client.rows(f"SELECT * FROM {table} ORDER BY rowid")
+                for table in ("skill_drafts", "skill_draft_tests", "operations")]
+
+    initial = saved()
+    client.open("试改一个汇总助手，用合成问题反复试跑和评测，不保存。")
+    results = []
+    for change in ("", "给出合计。"):
+        args = dict(proposal=dict(PROPOSAL, instructions=PROPOSAL["instructions"]+change),
+                    profile="use", prompt="合成数字一和二", contains=["合计"], excludes=["明细"])
+        result, = client.call((drafts.PREVIEW, args))
+        assert not result["result"]["saved"] and not result["result"]["recorded"]
+        results.append(result["result"])
+    assert len(observed) == 2 and results[0]["candidateHash"] != results[1]["candidateHash"]
+    assert results[0]["missing"] == ["合计"] and results[1]["missing"] == []
+    assert saved() == initial
+    client.finish("第二版覆盖了合计要求，均未保存。")

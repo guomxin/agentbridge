@@ -35,7 +35,9 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_drafts.py', 'tests/test_native_evaluations.py',
     'tests/test_conversation_autonomy.py', 'tests/test_native_multisource.py',
     'tests/test_native_context_decisions.py', 'tests/test_native_media_autonomy.py',
-    'tests/test_native_opinion_context.py',
+    'tests/test_native_opinion_context.py', 'tests/test_native_host_queries.py',
+    'tests/test_native_partial_requests.py', 'tests/test_native_form_proposals.py',
+    'tests/test_native_material_selection.py',
 )
 NANOBOT_TOOL_TESTS = (
     'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
@@ -82,6 +84,10 @@ NATIVE_TESTS = {
     'agentbridge/workspace/formatting.py': (
         'tests/test_native_xlsx.py', 'tests/test_workspace.py', 'tests/test_workspace_attachment_text_delivery.py',
     ),
+    'agentbridge/core/conversation_tool_proposal.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_targets.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_time.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_media_tables.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_progress.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_analysis.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_context.py': SHARED_TOOL_TESTS,

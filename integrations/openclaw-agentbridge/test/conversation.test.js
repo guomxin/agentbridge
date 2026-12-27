@@ -30,6 +30,7 @@ function fixture(options = {}) {
     }
     assert.equal(name, "agentbridge_host_conversation");
     calls.push(args);
+    if (args.action === "finish" && options.finish) return options.finish(args);
     if (options.delivery && ["deliver","fileClaim","fileAck"].includes(args.action)) return options.delivery(args,entry,api.config);
     if (args.action === "present" && options.present) return options.present(entry);
     if (args.action === "open") return options.open ?? SHARED;
@@ -41,7 +42,7 @@ function fixture(options = {}) {
     endpointKeyForSession:key => key === WEB ? "workspace:user" : binding.key};
   const api = {
     on(name, callback) { hooks[name] = callback; },
-    logger: {warn() {}},
+    logger: {warn() {}, info:options.info},
     registerProvider(provider) { assert.equal(provider.id,GATEWAY); },
     registerContextEngine(name, factory) { hooks.engine = factory(); },
     config: {
@@ -769,4 +770,44 @@ test("shared text and WebP files require explicit extended-media admission befor
   }
   const event = {metadata:{mediaPath,mediaType:"application/octet-stream"}};
   assert.equal(sharedUpload(event,{MediaPath:mediaPath},10), undefined);
+});
+
+test("Telegram reconciles a lost finish only with the original versioned answer proof", async () => {
+  for (const mode of ["finish", "deliver", "timeout", "offline", "revoked", "stale", "wrong-version", "no-proof", "present"]) {
+    const logs = [], lost = ["finish","no-proof"].includes(mode);
+    let reads = 0;
+    const f = runtimeTelegram({
+      info: msg => logs.push(msg),
+      finish() {
+        if (lost) throw Error("lost finish");
+        return {allowed:true};
+      },
+      delivery({action, data}) {
+        assert.equal(action, "deliver");
+        assert.equal(data.answerHash, digest("<pending>&"));
+        reads++;
+        if (mode === "offline" || (mode === "deliver" && reads === 1)) throw Error("lost");
+        if (mode === "timeout" && reads === 1) throw new DOMException("deadline", "TimeoutError");
+        if (mode === "no-proof") return {allowed:true};
+        if (mode === "stale" && reads === 1) throw Error("lost");
+        return {allowed: !["revoked","stale"].includes(mode),presentationVersion:2,
+          partCount:mode === "wrong-version" ? 2 : 1};
+      },
+      present: () => ({allowed:mode !== "present"}),
+    });
+    await intake(f.plugin).dispatch();
+    const success = ["finish","deliver","timeout","present"].includes(mode);
+    assert.equal(f.native.length, 1, mode);
+    assert.equal(f.native[0].text, success ? "&lt;pending&gt;&amp;" : UNAVAILABLE, mode);
+    assert.equal(f.calls.filter(c=>c.action === "finish").length, 1);
+    assert.equal(reads, ["finish","deliver","timeout","offline","stale"].includes(mode) ? 2 : 1);
+    const proofs = f.calls.filter(c=>c.action === "deliver");
+    assert.deepEqual(proofs[0],proofs.at(-1));
+    assert.equal(f.calls.filter(c=>c.action === "present").length, Number(success));
+    const entries = logs.filter(s=>s.startsWith("AgentBridge shared Telegram ")).map(s=>JSON.parse(s.slice(s.indexOf("{"))));
+    assert.equal(new Set(entries.map(e=>e.trace)).size,1);
+    assert.ok(entries.every(e=>Number.isInteger(e.elapsedMs) && e.elapsedMs >= 0));
+    assert.ok(!JSON.stringify(entries).includes("pending"));
+    assert.equal(entries.at(-1).status, mode === "present" ? "unconfirmed" : success ? "confirmed" : "notice");
+  }
 });

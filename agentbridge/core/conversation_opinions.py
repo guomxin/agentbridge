@@ -1,4 +1,4 @@
-"""Material-bound suggestions for one unsubmitted approval in a shared conversation.
+"""Read-only comparison of presented approvals and single-card suggestions.
 
 Only the short-lived trusted editor receives the suggestion. A direct turn stores
 a digest of the revision it edited, never the review, opinion or a card URL.
@@ -117,7 +117,7 @@ def _editor(db, source, task):
 
 
 def context_request(row, question):
-    """Allow a read of the one referenced card. This grants no right to edit it."""
+    """Reading referenced approval material grants no right to edit a card."""
     from .conversation_tool_catalog import unquoted
     question = unquoted(question)
     route = row.get("tool_route") or {}
@@ -128,7 +128,7 @@ def context_request(row, question):
                                   r"(?:再|去|向模型)?(?:读取|读|看|查|发|使用|参考|分析|核对|提供)", question))
 
 
-def _inspect(db, service, row, token):
+def _card_review(db, service, row, token):
     """Recheck the original, delivered single-task receipt and its exact live revision."""
     from . import conversation_context as context, conversation_followups as followups
     from . import conversation_tasks as tasks
@@ -159,10 +159,42 @@ def _inspect(db, service, row, token):
     return stamp, profile, source["form_schema"]["review"]
 
 
+def _inspect(db, service, row, token):
+    """Reconstruct the exact requested set in user-visible order at each check."""
+    from .conversation_oa_selection import ordinal
+    from .conversation_tool_catalog import unquoted
+    question = re.sub(r"\s+", "", unquoted(row["prompt"]))
+    count = re.findall(r"(?:最近|刚才|前面|上面|上述|这)(?:的)?([\d两一二三四五六七八九十百]+)"
+                       r"[张份个](?:原|审批|办理)?核对卡", question)
+    if not count:
+        # Never substitute a single card for an ambiguous group.
+        _require(not re.search(r"[\d几两二三四五六七八九十百多][张份个](?:原|审批|办理)?核对卡|"
+                               r"(?:逐[张单份]|每[张份]|所有|全部|这批|这些)", question))
+        value = _card_review(db, service, row, token)
+        return value[0], [value]
+    ctx = row["context"]
+    _require(len(count) == 1 and not ctx["selected"] and ctx["selection"] in (None, "switch"))
+    size = ordinal(count[0].replace("两", "二"))
+    _require(1 <= size <= len(ctx["seen"]))
+    # Select before checking delivery, state and revision. A stale source
+    # invalidates this comparison instead of silently shifting the window.
+    tickets = db.execute("""SELECT max(t.ticket) AS ticket FROM conversation_turns t
+        JOIN conversation_task_turns l ON l.turn=t.id
+        JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
+          AND b.conversation=t.conversation AND b.epoch=t.epoch
+        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND b.kind='single'
+        GROUP BY b.task_id ORDER BY max(t.ticket) DESC LIMIT ?""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"], size)).fetchall()
+    _require(len(tickets) == size and all(t[0] in ctx["seen"] for t in tickets))
+    reviews = [_card_review(db, service, dict(row, context=dict(ctx, selected=t[0])), token)
+               for t in reversed(tickets)]
+    return digest(*(v[0] for v in reviews)), reviews
+
+
 def inspect(db, service, row, token):
     try:
-        stamp, profile, review = _inspect(db, service, row, token)
-        result = facts.projection(profile, review)
+        stamp, reviews = _inspect(db, service, row, token)
+        result = [facts.projection(profile, review) for _, profile, review in reviews]
     except (BusinessDraftError, PermissionError, FieldSubmissionIntegrityError,
             FieldSubmissionStateError, CapabilityRejected, ValueError):
         # A missing card is a local gap. Do not disclose why it was inaccessible.
@@ -179,7 +211,7 @@ def valid_observation(db, service, row, expected):
         ctx = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
         scope = dict(seen=dict(json.loads(ctx["sources"])), selected=ctx["selected"], selection=ctx["selection"])
         token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
-        stamp, _, _ = _inspect(db, service, dict(row, context=scope), token)
+        stamp, _ = _inspect(db, service, dict(row, context=scope), token)
         return bool(expected and expected == stamp and enabled("derived-read"))
     except Exception:
         return False

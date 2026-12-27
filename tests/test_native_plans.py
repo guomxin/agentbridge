@@ -266,3 +266,20 @@ def test_history_consent_and_v1_source_pointer_required(client, history):
     client.check()
     denied = client.op("toolStep", **client.batch((plans.PREPARE, args)))
     assert denied.get("allowed") is False and not client.rows("SELECT * FROM task_plans")
+
+
+def test_compile_independent_windows_without_starting_or_relaxing_prepare(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    args = _args(client)
+    constraints = args.pop("constraints")
+    args["windows"] = [dict(constraints, temporal={"kind": k}) for k in ("previous_day", "current_day")]
+    preview, = client.call((plans.PREVIEW, args))
+    result = preview["result"]
+    assert result["compiled"] and result["independent"] and not result["started"]
+    first, second = result["windows"]
+    assert first["dateRange"] != second["dateRange"] and not first["started"] and not second["started"]
+    assert not client.rows("SELECT * FROM task_plans")
+    with pytest.raises(ValueError):
+        plans.validate(plans.PREPARE, args)
+    with pytest.raises(ValueError):
+        plans.validate(plans.PREVIEW, dict(args, constraints=constraints))

@@ -90,6 +90,16 @@ def _selected(private, route, answer):
             hints[ref] = {k: source[k] for k in fields if source.get(k)}
 
 
+def projection(data):
+    """Carry immutable business facts, never authority from a previous turn."""
+    if isinstance(data, list):
+        return [projection(v) for v in data]
+    if isinstance(data, dict):
+        return {k: projection(v) for k, v in data.items()
+                if not k.endswith("Ref") and k not in ("link", "links", "availableCalls", "canCheckState")}
+    return data
+
+
 def save(db, service, row, state, answer):
     private = state["private"]
     _selected(private, state["route"], answer)
@@ -101,7 +111,7 @@ def save(db, service, row, state, answer):
     snapshots = state.get("snapshotKeys")
     from .conversation_compaction import only_current
     if (not state["route"].get("links") or not enabled("derived-read") or not enabled("presentation-use")
-            or private.get("objectLinks") or private.get("contextSource")
+            or private.get("mediaLookup") or private.get("delivery")
             or snapshots and (only_current(state["view"]["prompt"])
                               or re.search(r"不保存|不记录|不记忆", state["view"]["prompt"]))):
         snapshots = None
@@ -122,7 +132,8 @@ def save(db, service, row, state, answer):
         # Keep only the same bounded projections as an explicit checkpoint.
         # Never evict a live OA/report handle to make room for ordinary reads.
         extra = dict(value, binding=state["binding"], grant=service.user_grants.get(row["subject"])["revision"],
-                     snapshots=[[key, state["refs"][ref]] for ref, key in snapshots.items()])
+                     snapshots=[[key, catalog.encode(projection(json.loads(state["refs"][ref]))).decode()]
+                                for ref, key in snapshots.items()])
         if len(catalog.encode(extra)) <= LIMIT:
             value = extra
         elif not resume or not hints:
@@ -147,21 +158,28 @@ def validate(db, service, row, state):
     if parent := state["private"].get("snapshotProof"):
         from . import conversation_tool_continuation as prior
         prior.validate(db, service, row, parent)
+    if parents := state["private"].get("historyProofs"):
+        from . import conversation_tool_continuation as prior
+        for proof in parents.values():
+            prior.validate(db, service, row, proof)
     if not origins_current(db, service, row, state["private"].get("reportOrigins", {})):
         raise PermissionError
 
 
-def _snapshots(db, service, row, state, original, audience):
+def _snapshots(db, service, row, state, original, audience, *, historical=False):
     from . import conversation_tool_continuation as prior, conversation_tool_progress as progress
-    previous = prior.previous(db, row)
-    if not previous or previous["id"] != original["id"]:
+    if not historical:
+        previous = prior.previous(db, row)
+        if not previous or previous["id"] != original["id"]:
+            return
+    if not state["route"].get("links"):
         return
-    value = prior.load(db, service, row, original, audience)
+    value = prior.load(db, service, row, original, audience, historical=historical)
     if not value or not value.get("snapshots"):
         return
     refs, summary = {}, []
     for key, raw in value["snapshots"]:
-        if key not in progress._READS or key not in state["index"]:
+        if key not in progress._SNAPSHOTS or key not in state["index"]:
             return
         ref = uuid4().hex
         result = json.loads(raw)["result"]
@@ -172,6 +190,19 @@ def _snapshots(db, service, row, state, original, audience):
     if len(suffix.encode()) > min(16384, state["budget"] // 4):
         return
     proof = prior.proof(db, original, value)
+    if historical:
+        proof["historical"] = True
+        prior.validate(db, service, row, proof)
+        private = state["private"]
+        if cached := private.get("historyIndex", {}).get(original["id"]):
+            return cached
+        if len(private.get("historyProofs", {})) >= 8:
+            return
+        private.setdefault("historyProofs", {})[original["id"]] = proof
+        private.setdefault("historyIndex", {})[original["id"]] = summary
+        private["resumeExpiry"] = min(value["expires"], private.get("resumeExpiry", value["expires"]))
+        private.setdefault("historyResults", {}).update(refs)
+        return summary
     prior.validate(db, service, row, proof)
     state["private"].update(snapshotProof=proof, resumeExpiry=value["expires"])
     state["view"]["system"] += suffix

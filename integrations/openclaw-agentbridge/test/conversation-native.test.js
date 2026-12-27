@@ -252,3 +252,17 @@ test('native route follows newly disclosed documents beyond eight calls with com
   assert.equal(result.bodies.at(-1).messages.at(-1).content, '第十篇证据');
   assert.ok(result.bodies.slice(1).every(b => b.tools[0].function.name === read.name));
 });
+
+test('native schema and arguments preserve exact half hours across request digests', async () => {
+  const hours = { type: 'number', minimum: 0.5, maximum: 16 };
+  const tool = { ...fn, parameters: { type: 'object', properties: { hours } } };
+  const request = nativeRequest({ ...first, tools: [tool] }, prompt, model, 'responses');
+  assert.deepEqual(JSON.parse(request.body).tools[0].parameters.properties.hours, hours);
+  const response = await complete(event({ tool_calls: [begin(0, '{"hours":7.5}')] }, 'tool_calls') + done);
+  assert.equal(response.calls[0].args.hours, 7.5);
+  for (const value of [0.123, 1e-12, Number.MAX_SAFE_INTEGER + 1, Infinity]) {
+    assert.throws(() => nativeRequest({ ...first, tools: [{ ...tool, parameters: {
+      type: 'object', properties: { hours: { ...hours, maximum: value } },
+    } }] }, prompt, model));
+  }
+});

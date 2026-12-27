@@ -19,7 +19,8 @@ from .user_grants import UserGrantConflict
 _PREFIX = "agentbridge_skill_authoring_"
 LIST, GET, INSPECT, JOBS, SAVE, SAMPLE, EVALUATE, SUBMIT = KEYS = tuple(
     _PREFIX + k for k in ("list", "get", "inspect", "jobs", "save", "sample", "evaluate", "submit"))
-SINGLE_ONLY = {SAVE, SAMPLE, EVALUATE, SUBMIT}
+PREVIEW = _PREFIX + "preview"
+SINGLE_ONLY = {SAVE, SAMPLE, EVALUATE, SUBMIT, PREVIEW}
 _ID = dict(type="string", minLength=1, maxLength=128)
 _DRAFT = dict(draft_id=_ID, expected_revision=dict(type="integer", minimum=1))
 _WORDS = dict(type="array", maxItems=20, items=dict(type="string", minLength=1, maxLength=500))
@@ -39,6 +40,10 @@ _TOOLS = {
         _tool(JOBS, "查看本人助手生成或评测进度，传 job_id 核对结果。未完成不能算通过。", job_id=_ID),
         _tool(SAVE, "按本人明确要求新建私有助手草稿。修改已有草稿须先 get 并同时传 draft_id 和当前 expected_revision。"
               "只用脱敏方法材料，纯文字模式为 use。不会发布。", ["proposal"], proposal=_PROPOSAL, **_DRAFT),
+        _tool(PREVIEW, "试改助手时可重复传临时 proposal 和合成问题，按 profile 在原入口无工具试用。"
+              "可传 contains、excludes 核对用词。不会保存草稿、登记试用、提交评测或送审。",
+              ["proposal", "profile", "prompt"], proposal=_PROPOSAL, profile=_ID, prompt=_PROMPT,
+              contains=_WORDS, excludes=_WORDS),
         _tool(SAMPLE, "按本人要求在原入口隔离试用指定修订。只用合成问题，不调用业务工具。",
               [*_DRAFT, "profile", "prompt"], **_DRAFT, profile=_ID, prompt=_PROMPT),
         _tool(EVALUATE, "按本人要求发起草稿独立评测。output 题须有 contains 或 excludes，trigger 须有 expected_trigger。",
@@ -50,7 +55,7 @@ _TOOLS = {
               profiles=dict(type="array", minItems=1, maxItems=8, items=_ID), reason=dict(_PROMPT, maxLength=1000)),
     )
 }
-_TOOLS[SAVE]["parameters"]["$defs"] = _DEFS
+_TOOLS[SAVE]["parameters"]["$defs"] = _TOOLS[PREVIEW]["parameters"]["$defs"] = _DEFS
 _TOOLS.update(resources.TOOLS)
 KEYS = (*KEYS, *resources.KEYS)
 _EXTENSIONS = (drafts, preferences, evaluations)
@@ -84,6 +89,8 @@ def definitions(service, subject, credential, route):
         return []
     _authorize(service, subject, credential, set())
     tools = dict(_TOOLS)
+    if not route.get("autonomy"):
+        tools.pop(PREVIEW)
     if route["host"] == "openclaw" or route.get("autonomy") is True:
         for adapter in _EXTENSIONS:
             tools.update(adapter.TOOLS)
@@ -123,7 +130,17 @@ def validate(key, args):
             or not set(schema["required"]).issubset(args)):
         raise ValueError
     _safe(args)
-    SkillAuthoringData.model_validate(args)
+    if key == PREVIEW:
+        SkillProposal.model_validate(args["proposal"])
+        for field in ("contains", "excludes"):
+            words = args.get(field, [])
+            if (not isinstance(words, list) or len(words) > 20
+                    or any(not isinstance(w, str) or not w.strip() or len(w) > 500 for w in words)):
+                raise ValueError
+        if any(not isinstance(args[k], str) or not args[k].strip() for k in ("profile", "prompt")):
+            raise ValueError
+    else:
+        SkillAuthoringData.model_validate(args)
     for field in args:
         value = args[field]
         if value is None and field != "expected_report_job_id":
@@ -278,7 +295,13 @@ def preflight(service, subject, credential, row, state, key, args):
         return _BY_KEY[key].preflight(service, subject, credential, row, state, key, args)
     if key in resources.KEYS:
         resources.preflight(service, subject, state, key, args)
-    if key in SINGLE_ONLY:
+    if key == PREVIEW:
+        instruction = unquoted(state["view"]["prompt"])
+        if (not state["route"].get("autonomy") or not re.search(r"助手|草稿", instruction)
+                or not re.search(r"试用|试跑|测试|评测|试改|试写|试一试", instruction)
+                or re.search(r"(?:不|别|无需|禁止|取消|未|不要)(?:再|做)?(?:试|测|评)|假设|举例|如何|怎么|是否|吗", instruction)):
+            raise PermissionError
+    elif key in SINGLE_ONLY:
         _authorize_step(service.skill_authoring, subject, state, key, args)
         if key == SAVE and "draft_id" in args and state["private"].get("editing") != [
                 args["draft_id"], args["expected_revision"]]:
@@ -385,7 +408,19 @@ def _sample(service, owner, data, binding, check_current):
     if (not row or row["status"] != "running" or row["test_id"] != start["test_id"]
             or start["mode"] != "isolated_sample" or start["prompt"] != data["prompt"]):
         raise PermissionError
-    bundle = skill_bundle({"snapshot": start["bundle"], "profile": data["profile"]})
+    output = _complete(service, owner, data, start["bundle"], binding, check_current)
+    current = authoring.get(owner, data["draft_id"])
+    if current["revision"] != data["expected_revision"] or current["state"] == "archived":
+        raise PermissionError
+    result = authoring.dispatch(owner, "test_result", {"test_id": row["test_id"], "output": output})
+    return {**result, "output": output}
+
+
+def _complete(service, owner, data, candidate, binding, check_current):
+    complete = service.skill_authoring.workbench._bound_completion
+    if not callable(complete) or data["profile"] not in candidate["manifest"]["profiles"]:
+        raise ValueError
+    bundle = skill_bundle({"snapshot": candidate, "profile": data["profile"]})
     _safe(bundle["content"])
     system = "仅按给定模式输出合成样例及不足。不能调用工具，不能执行真实业务。\n" + data["profile"] + "\n" + bundle["content"]
     check_current()
@@ -396,11 +431,17 @@ def _sample(service, owner, data, binding, check_current):
         raise PermissionError
     check_current()
     checked_binding(service.workspace, owner, binding)
-    current = authoring.get(owner, data["draft_id"])
-    if current["revision"] != data["expected_revision"] or current["state"] == "archived":
-        raise PermissionError
-    result = authoring.dispatch(owner, "test_result", {"test_id": row["test_id"], "output": output})
-    return {**result, "output": output}
+    return output
+
+
+def _preview(service, owner, args, binding, check_current):
+    # The candidate is normalized exactly like a new draft, but never enters
+    # the authoring ledger. A transient test cannot satisfy publication gates.
+    candidate = service.skill_authoring.normalize("transient-preview", args["proposal"])
+    output = _complete(service, owner, args, candidate, binding, check_current)
+    return dict(output=output, saved=False, recorded=False, candidateHash=candidate["content_hash"],
+                missing=[w for w in args.get("contains", []) if w not in output],
+                unexpected=[w for w in args.get("excludes", []) if w in output])
 
 
 def execute(service, host, credential, row, state, key, args, call_id, *, check_current):
@@ -418,7 +459,9 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 state["private"]["draftCommand"] = key
             _safe(reply)
             return reply
-        if key in resources.KEYS:
+        if key == PREVIEW:
+            result = _preview(service, owner, args, binding, check_current)
+        elif key in resources.KEYS:
             result = resources.read(service, host, row, state, key, args, check_current)
         elif key not in SINGLE_ONLY:
             result = _read(authoring, owner, key, args, state)

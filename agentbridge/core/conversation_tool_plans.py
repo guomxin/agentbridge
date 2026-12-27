@@ -1,6 +1,7 @@
 """Shared entry to the central planning compiler and the owning user's durable plans."""
 from datetime import datetime, timezone
 import re
+from copy import deepcopy
 
 from pydantic import TypeAdapter
 
@@ -84,7 +85,11 @@ _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 _TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
     "仅在本地编译候选计划，检查来源、节点、依赖与日期，返回可执行性和缺项。不会启动、查业务或建卡。"
-    "先从目录取得 expected_revision。正式启动和已读同意另行核对。"}
+    "先从目录取得 expected_revision。正式启动和已读同意另行核对。"
+    "编排多个时间窗时传 windows 代替 constraints，逐窗编译同一组步骤，互相独立。",
+    "parameters": deepcopy(_TOOLS[PREPARE]["parameters"])}
+_TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
+    type="array", minItems=1, maxItems=12, items=_CONSTRAINTS)
 
 
 def _identity(service, subject, credential, scopes=()):
@@ -141,7 +146,7 @@ def validate(key, args):
             or not set(spec["required"]).issubset(args)):
         raise ValueError
     for field, value in args.items():
-        if field in ("steps", "constraints"):
+        if field in ("steps", "constraints", "windows"):
             continue
         rule = spec["properties"][field]
         if (not isinstance(value, str) or public_mirror_text(value) != value
@@ -155,7 +160,13 @@ def validate(key, args):
         if not isinstance(args["steps"], list) or not 2 <= len(args["steps"]) <= 12:
             raise ValueError
         _STEPS.validate_python(args["steps"], strict=True)
-        if args.get("schema_version") == _V1:
+        if "windows" in args:
+            windows = args["windows"]
+            if (key != PREVIEW or "constraints" in args or args.get("schema_version") == _V1
+                    or not isinstance(windows, list) or not 1 <= len(windows) <= 12
+                    or not all(TaskPlanConstraintsInput.model_validate(w, strict=True).temporal for w in windows)):
+                raise ValueError
+        elif args.get("schema_version") == _V1:
             if "constraints" in args:
                 raise ValueError
         elif not TaskPlanConstraintsInput.model_validate(args.get("constraints"), strict=True).temporal:
@@ -277,6 +288,19 @@ def _preview(service, owner, credential, row, state, args):
     catalog = _catalog(service, owner, credential, state["route"])
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
         return {"compiled": False, "reason": "catalog_changed", "started": False}
+    if "windows" not in args:
+        return _compile_window(service, owner, credential, row, catalog, args)
+    windows = []
+    for index, constraints in enumerate(args["windows"]):
+        try:
+            compiled = _compile_window(service, owner, credential, row, catalog, dict(args, constraints=constraints))
+        except ValueError as exc:
+            compiled = dict(compiled=False, started=False, reason=getattr(exc, "code", "invalid_plan"))
+        windows.append(dict(index=index, **compiled))
+    return dict(started=False, independent=True, compiled=all(w["compiled"] for w in windows), windows=windows)
+
+
+def _compile_window(service, owner, credential, row, catalog, args):
     steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
     for step in steps:
         capability = step["kind"] == "capability"

@@ -237,3 +237,23 @@ def test_only_a_presented_history_row_can_start_a_watch_and_supply_a_stop_select
     assert changed["result"]["watch"]["state"] == "stopped"
     assert lab.watches.list(OWNER)["items"][0]["state"] == "stopped"
     lab.observe.assert_called_once()
+
+
+def test_preview_changes_and_owned_delivery_choices_is_read_only(lab):
+    lab.route["autonomy"] = True
+    created = lab.call(CREATE, rowRef=lab.ref)["result"]["watch"]
+    lab.follow("把频次改为每半小时，同时给我看看可以提醒到哪些端，先不改。")
+    prior = lab.watches.list(OWNER)["items"]
+    options = lab.call(LIST)["result"]["endpoints"]
+    assert all(set(e) == {"channel", "host", "current", "endpointRef"} for e in options)
+    proposal = dict(interval_seconds=1800, expires_in_days=14, event_types=["ended"],
+                    endpointRefs=[e["endpointRef"] for e in options])
+    ref = created["watchRef"]
+    preview = lab.call(GET, watchRef=ref, preview=proposal)["result"]["preview"]
+    assert preview["before"]["interval_seconds"] == 3600 and preview["proposed"] == proposal
+    assert not preview["sent"] and not preview["changed"] and preview["requiresConfirmation"]
+    with pytest.raises(ValueError):
+        lab.call(GET, watchRef=ref, preview=dict(endpointRefs=[uuid4().hex]))
+    with pytest.raises(ValueError):
+        lab.call(GET, watchRef=ref, preview=dict(allow_mark_read=True))
+    assert lab.watches.list(OWNER)["items"] == prior and lab.observe.call_count == 1

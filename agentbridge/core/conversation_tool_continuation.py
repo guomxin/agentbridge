@@ -43,10 +43,12 @@ def _authorized(db, service, row, parent, data, *, switch="links"):
     return True
 
 
-def load(db, service, row, parent, audience):
+def load(db, service, row, parent, audience, *, historical=False):
+    # Only a separately authorized history selection may look past the prior
+    # ticket. Positional choices and checkpoint transfers always require it.
     from . import conversation_decisions as decisions
     if (not parent or parent["state"] != "answered"
-            or context.previous_ticket(row) != parent["ticket"]
+            or (not historical and context.previous_ticket(row) != parent["ticket"])
             or not context.source(db, row, parent["ticket"])
             or not presentation.delivered(db, row, parent)
             or not store.can_receive(db, parent["id"], audience)
@@ -87,7 +89,12 @@ def inherit(db, row, parent, value):
 
 def validate(db, service, row, data):
     """Revalidate both sides on each model request, tool step and finish."""
-    parent = previous(db, row)
+    if data.get("historical"):
+        parent = db.execute("""SELECT * FROM conversation_turns WHERE id=? AND subject=? AND conversation=?
+            AND epoch=? AND ticket<? AND state='answered'""",
+            (data["parent"], row["subject"], row["conversation"], row["epoch"], row["ticket"])).fetchone()
+    else:
+        parent = previous(db, row)
     edge = db.execute("SELECT digest FROM conversation_dependencies WHERE turn=? AND source=?",
                       (row["id"], data["parent"])).fetchone()
     if (not parent or parent["id"] != data["parent"] or not edge or edge[0] != compact._hash(parent)

@@ -12,7 +12,9 @@ _NAMES = {"type": "array", "minItems": 1, "maxItems": 32, "items": _NAME, "uniqu
 _COLS = dict.fromkeys(("resultRef", "collection", "rightRef", "rightCollection", "leftKey", "rightKey",
                        "field", "sortBy", "filterField", "dateField"), _NAME)
 _COLS.update(
-    fields=_NAMES, groupBy=_NAMES, distinct=_NAMES,
+    fields=_NAMES, groupBy=_NAMES, distinct=_NAMES, additionalRefs=_NAMES, rightAdditionalRefs=_NAMES,
+    leftKeys=_NAMES, rightKeys=_NAMES, leftTime=_NAME, rightTime=_NAME,
+    minGapSeconds={"type": "number"}, maxGapSeconds={"type": "number"},
     join={"type": "string", "enum": ["inner", "left", "unmatched"]},
     aggregate={"type": "string", "enum": ["count", "sum", "min", "max", "avg"]},
     period={"type": "string", "enum": ["day", "month", "week"]},
@@ -25,7 +27,10 @@ _COLS.update(
 def definitions():
     return [dict(name=KEY,
                  description=("在本轮 resultRef 已返回的 items 或 rows 上计算，可指定 collection。"
-                              "先按 leftKey/rightKey 与 rightRef 精确连接（右列加 right.），再用 filterField、"
+                              "additionalRefs/rightAdditionalRefs 可分别追加左右表的其他页，每侧合计最多2000行。"
+                              "按 leftKey/rightKey 或等长数组 leftKeys/rightKeys 与 rightRef 精确连接（右列加 right.）。"
+                              "可用 leftTime/rightTime 指定 ISO 时间列，minGapSeconds/maxGapSeconds 限定右减左秒数。"
+                              "再用 filterField、"
                               "filterOp 和文本 filterValue 筛选，dateField 按 period 生成 period 列，"
                               "field 乘 scale，distinct 按列去重，按 groupBy 和 aggregate 汇总 field，"
                               "最后按 sortBy 排序和 fields 选列。仅代表输入已返回范围，缺页须先补查。"),
@@ -51,10 +56,16 @@ def validate(key, args):
             _check(type(value) in (int, float) and abs(value) <= 10**12)
         else:
             _check(type(value) is bool)
-    for names in (("rightRef", "leftKey", "rightKey", "join"), ("filterField", "filterOp"), ("dateField", "period")):
+    for names in (("rightRef", "join"), ("leftKey", "rightKey"), ("leftKeys", "rightKeys"),
+                  ("leftTime", "rightTime"), ("filterField", "filterOp"), ("dateField", "period")):
         _check(len(set(names) & args.keys()) in (0, len(names)))
+    _check(len({"leftKeys", "leftKey"} & args.keys()) == int("rightRef" in args))
+    if "leftKeys" in args:
+        _check(len(args["leftKeys"]) == len(args["rightKeys"]))
+    _check(("leftTime" in args) == bool({"minGapSeconds", "maxGapSeconds"} & args.keys()))
+    _check(args.get("minGapSeconds", -math.inf) <= args.get("maxGapSeconds", math.inf))
     _check(("filterValue" in args) == ("filterOp" in args and args["filterOp"] != "missing"))
-    _check("rightCollection" not in args or "rightRef" in args)
+    _check(not {"rightCollection", "rightAdditionalRefs", "leftTime"} & args.keys() or "rightRef" in args)
     _check("groupBy" not in args or "aggregate" in args)
     _check("descending" not in args or "sortBy" in args)
     if "scale" in args or args.get("aggregate") not in (None, "count"):
@@ -74,7 +85,28 @@ def _table(state, ref, name):
         obj.get("truncated") or obj.get("hasMore") or obj.get("has_more") or obj.get("nextCursor")
         or obj.get("nextOffset") or obj.get("next_cursor") or obj.get("next_offset") or obj.get("partial")
         or obj.get("complete") is False or obj.get("content_complete") is False
-        or obj.get("coverage") in ("partial", "top_n") or type(obj.get("total")) is int and obj["total"] > len(rows))}
+        or obj.get("coverage") in ("partial", "top_n") or type(obj.get("total")) is int and obj["total"] > len(rows)
+        or isinstance(obj.get("coverage"), dict) and (
+            obj["coverage"].get("complete") is False or obj["coverage"].get("status") == "partial"
+            or obj["coverage"].get("hasMore")))}
+
+
+def _pages(state, ref, extra, collection):
+    refs = [ref, *extra]
+    _check(len(refs) == len(set(refs)))
+    rows, pages, size = [], [], 0
+    for token in refs:
+        size += len(state["refs"].get(token, ""))
+        _check(size <= 4_000_000)
+        batch, metadata = _table(state, token, collection)
+        _check(len(rows) + len(batch) <= LIMIT)
+        rows.extend(batch)
+        pages.append(metadata)
+    if not extra:
+        return rows, pages[0]
+    # No inference of exhaustive coverage from a set of page lengths. A
+    # provider total could change between requests or hide a missing page.
+    return rows, dict(rowCount=len(rows), pages=pages, partial=any(p["partial"] for p in pages))
 
 
 def _scalar(value):
@@ -105,26 +137,53 @@ def _keys(rows, keys):
     _check(not rows or set(keys) <= set().union(*(r.keys() for r in rows)))
 
 
+def _times(rows, key):
+    _keys(rows, [key])
+    values = {}
+    for row in rows:
+        value = row.get(key)
+        if value not in (None, ""):
+            _check(isinstance(value, str))
+            values[id(row)] = datetime.fromisoformat(value)
+    return values
+
+
 def _join(left, right, args, report):
-    lk, rk = args["leftKey"], args["rightKey"]
-    _keys(left, [lk])
-    _keys(right, [rk])
+    lk, rk = ((args["leftKeys"], args["rightKeys"]) if "leftKeys" in args
+              else ([args["leftKey"]], [args["rightKey"]]))
+    _keys(left, lk)
+    _keys(right, rk)
     _check(not any(k.startswith("right.") for r in left for k in r))
     index = defaultdict(list)
     counts = Counter()
     for r in right:
-        if r.get(rk) not in (None, ""):
-            index[_tuple(r, [rk])].append(r)
+        if all(r.get(k) not in (None, "") for k in rk):
+            index[_tuple(r, rk)].append(r)
+    timed = "leftTime" in args
+    if timed:
+        lt, rt = _times(left, args["leftTime"]), _times(right, args["rightTime"])
+        minimum, maximum = args.get("minGapSeconds", -math.inf), args.get("maxGapSeconds", math.inf)
+        report.update(leftMissingTime=len(left) - len(lt), rightMissingTime=len(right) - len(rt))
+    matched_right, checks = set(), 0
     out, unmatched, missing, cells, byte_count = [], 0, 0, 0, 0
     sizes = {}
     for row in left:
-        if row.get(lk) in (None, ""):
+        if any(row.get(k) in (None, "") for k in lk):
             missing += 1
             matches = ()
         else:
-            key = _tuple(row, [lk])
+            key = _tuple(row, lk)
             counts[key] += 1
             matches = index.get(key, ())
+            if timed:
+                checks += len(matches)
+                _check(checks <= 100_000)
+                try:
+                    matches = [r for r in matches if id(row) in lt and id(r) in rt
+                               and minimum <= (rt[id(r)] - lt[id(row)]).total_seconds() <= maximum]
+                except TypeError:
+                    raise ValueError("mixed timezones") from None
+                matched_right.update(map(id, matches))
         if not matches:
             unmatched += 1
             if args["join"] != "inner":
@@ -140,11 +199,12 @@ def _join(left, right, args, report):
                 _check(cells <= 100_000 and byte_count <= 4_000_000)
                 out.append({**row, **{"right." + k: v for k, v in other.items()}})
         _check(len(out) <= LIMIT)
-    report.update(leftMissing=missing, rightMissing=sum(r.get(rk) in (None, "") for r in right),
+    matched = len(matched_right) if timed else sum(len(v) for k, v in index.items() if k in counts)
+    report.update(leftMissing=missing, rightMissing=len(right) - sum(map(len, index.values())),
                   leftDuplicateKeys=sum(v > 1 for v in counts.values()),
                   rightDuplicateKeys=sum(len(v) > 1 for v in index.values()),
                   manyToManyKeys=sum(counts[k] > 1 and len(v) > 1 for k, v in index.items()),
-                  unmatchedLeft=unmatched, unmatchedRight=len(right) - sum(len(v) for k, v in index.items() if k in counts),
+                  unmatchedLeft=unmatched, unmatchedRight=len(right) - matched,
                   joinedRows=len(out))
     return out
 
@@ -191,10 +251,11 @@ def _summarize(rows, args):
 
 def execute(state, args):
     validate(KEY, args)
-    rows, left = _table(state, args["resultRef"], args.get("collection"))
+    rows, left = _pages(state, args["resultRef"], args.get("additionalRefs", ()), args.get("collection"))
     report = {"left": left}
     if "rightRef" in args:
-        other, report["right"] = _table(state, args["rightRef"], args.get("rightCollection"))
+        other, report["right"] = _pages(state, args["rightRef"], args.get("rightAdditionalRefs", ()),
+                                        args.get("rightCollection"))
         rows = _join(rows, other, args, report)
     if "filterOp" in args:
         _keys(rows, [args["filterField"]])
@@ -236,6 +297,7 @@ def execute(state, args):
         _keys(rows, args["fields"])
         rows = [{k: r[k] for k in args["fields"] if k in r} for r in rows]
     _check(sum(len(json.dumps(r, ensure_ascii=False, allow_nan=False).encode()) for r in rows) <= 2_000_000)
-    partial = any(report.get(k, {}).get("partial") for k in ("left", "right"))
+    partial = (any(report.get(k, {}).get("partial") for k in ("left", "right"))
+               or report.get("leftMissingTime") or report.get("rightMissingTime"))
     return dict(status="succeeded", result=dict(rows=rows, counts=report, returnedItemCount=len(rows),
                                               coverage="partial" if partial else "input_rows_only"))

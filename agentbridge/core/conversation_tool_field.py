@@ -51,6 +51,8 @@ _REGISTERED = {
     "smartlight": build_smartlight_capability_registry(),
     "taihua": build_taihua_capability_registry(),
 }
+LOG_LISTS = {"taihua_work_log_my_list", "taihua_work_log_team_list"}
+_CODE = {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"}
 _NAMES = {
     "smartlight.rtu.leakage_alarm.analysis": "smartlight_rtu_leakage_analysis",
     "smartlight.rtu.off_hours_current.list": "smartlight_off_hours_current_list",
@@ -72,7 +74,7 @@ for _domain, _label in _LABELS.items():
 KEYS = frozenset((*_DESCRIPTIONS, *_ALIASES))
 
 
-def _schema(key):
+def _schema(key, *, autonomous=False):
     capability = _READS.get(key) or _LEGACY.get(key)
     if not capability:
         return {"type": "object", "properties": {}, "additionalProperties": False}
@@ -85,6 +87,8 @@ def _schema(key):
             rule["maxLength"] = 10 if name.endswith("_date") else 19 if name.endswith("_time") else 200
             if name in schema.get("required", ()) or name.endswith(("_id", "_date", "_time")):
                 rule["minLength"] = 1
+    if autonomous and key in LOG_LISTS:
+        schema["properties"]["project_code"] = _CODE
     return schema
 
 
@@ -114,7 +118,11 @@ def definitions(service, subject, credential, route):
                 _require(service, subject, key, {})
             except (PermissionError, KeyError):
                 continue
-            tools.append({"name": key, "description": description, "parameters": _schema(key)})
+            if route.get("autonomy") and key in LOG_LISTS:
+                description += (" project_code 按当前页项目编码精确筛选，可用所引文稿中的编码。"
+                                "不向业务系统传编码。keyword 只查正文。total 为筛选前总数，注意续查。")
+            tools.append({"name": key, "description": description,
+                          "parameters": _schema(key, autonomous=route.get("autonomy"))})
     return tools
 
 
@@ -160,7 +168,7 @@ class ReadExpired(PermissionError):
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
-    schema = _schema(key)
+    schema = _schema(key, autonomous=True)
     fields = schema["properties"]
     if (type(args) is not dict or args.keys() - fields.keys()
             or not set(schema.get("required", ())).issubset(args)):
@@ -179,6 +187,8 @@ def validate(key, args):
                 raise ValueError
             if name.endswith("_date") and date.fromisoformat(value).isoformat() != value:
                 raise ValueError
+    if "project_code" in args and not re.fullmatch(_CODE["pattern"], args["project_code"]):
+        raise ValueError
     start, end = args.get("start_date"), args.get("end_date")
     if (start and end and start > end) or ("last_days" in args and (start or end)):
         raise ValueError
@@ -204,9 +214,10 @@ _OBJECTS = {
     "alarm_id": "alarm", "task_id": "task", "rtu_id": "rtu", "device_id": "rtu",
     "lamp_post_id": "lamppost", "plan_id": "plan",
 }
+ASSET_LABELS = {"rtu": "RTU|终端", "lamppost": "灯杆|灯柱|lamp_?post", "cabinet": "控制柜|配电柜|cabinet"}
 _OBJECT_LABELS = {
-    "alarm": "告警|报警|alarm", "task": "任务|task", "rtu": "RTU|终端|设备|device",
-    "lamppost": "灯杆|灯柱|lamp_?post", "cabinet": "控制柜|配电柜|柜|cabinet", "plan": "计划|plan",
+    **ASSET_LABELS, "alarm": "告警|报警|alarm", "task": "任务|task", "plan": "计划|plan",
+    "rtu": ASSET_LABELS["rtu"] + "|设备|device", "cabinet": ASSET_LABELS["cabinet"] + "|柜",
 }
 _SOURCES = {
     "smartlight.alarm.analysis": (("recentRecords", "id", "alarm"),),
@@ -228,7 +239,49 @@ _SOURCES = {
 }
 
 
+def remember_document(state, result):
+    # Search snippets and ambient history cannot supply a filter. A full,
+    # authorized page of original document text can, including selected lines.
+    if result.get("document") and result.get("answer"):
+        for code in re.findall(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?![A-Za-z0-9_.-])",
+                               result["answer"]):
+            state["private"].setdefault("projectCodes", {})[code] = True
+
+
+def _project_source(state, code):
+    """A local selector is data. It is never a keyword or a downstream identifier."""
+    from .conversation_tool_catalog import unquoted
+    if not state.get("route", {}).get("autonomy"):
+        return False
+    view = state["view"]
+    if code in state["private"].get("projectCodes", ()):
+        return True
+    texts = [unquoted(view["prompt"])]
+    # The document binding and all on-demand reads inherit exact revision
+    # dependencies. Do not grant this provenance to ambient chat or summaries.
+    if state.get("reference") and view.get("history"):
+        texts.append(view["history"][-1]["answer"])
+    identifier = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(code) + r"(?![A-Za-z0-9_.-])")
+    return any(identifier.search(text) for text in texts)
+
+
+def _filter_project(result, code):
+    rows = result["items"]
+    matched = [r for r in rows if r.get("projectCode") == code]
+    unknown = sum(not r.get("projectCode") for r in rows)
+    result.update(items=matched, count=len(matched), returnedCount=len(matched),
+                  projectFilter=dict(projectCode=code, sourcePageCount=len(rows), matchedCount=len(matched),
+                                     missingCode=unknown, basis="returned_page", totalBeforeFilter=result.get("total")))
+    # An empty filtered page is not proof the source is exhausted.
+    if unknown:
+        result["partial"] = True
+        if isinstance(result.get("coverage"), dict):
+            result["coverage"]["complete"] = False
+
+
 def validate_source(state, key, args):
+    if "project_code" in args and (key not in LOG_LISTS or not _project_source(state, args["project_code"])):
+        raise ValueError
     if not key.startswith("smartlight_"):
         return
     objects = state.get("private", {}).get("smartlight", {})
@@ -314,6 +367,8 @@ def _bind(state, capability, args, result):
 def execute(service, host, credential, row, state, key, args, call_id):
     validate(key, args)
     validate_source(state, key, args)
+    args = dict(args)
+    project_code = args.pop("project_code", None)
     lookup = state.get("private", {}).get("mediaLookup")
     if lookup:
         from . import conversation_media_lookup
@@ -332,7 +387,7 @@ def execute(service, host, credential, row, state, key, args, call_id):
     if lookup:
         if lookup["pin"] != before.stamp():
             raise PermissionError
-        conversation_media_lookup.consume(lookup, key)
+        conversation_media_lookup.consume(lookup, key, args)
     login = {"status": "login_required", "nextStep": "登录照明" if domain == "smartlight" else "登录泰华"}
     if key.endswith("_session_login"):
         return login
@@ -365,6 +420,13 @@ def execute(service, host, credential, row, state, key, args, call_id):
         if lookup:
             result = conversation_media_lookup.project(lookup, result)
         _bind(state, _READS[canonical], args, result)
+        if project_code is not None:
+            _filter_project(result, project_code)
+        if state.get("route", {}).get("autonomy") and (key in LOG_LISTS or key == "taihua_project_search"):
+            for item in result["items"]:
+                code = item.get("projectCode" if key in LOG_LISTS else "code")
+                if isinstance(code, str) and re.fullmatch(_CODE["pattern"], code):
+                    state["private"].setdefault("projectCodes", {})[code] = True
         return {"status": "succeeded", "result": result}
     code = (response.get("error") or {}).get("code")
     if code == "LOGIN_REQUIRED":
