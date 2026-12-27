@@ -127,6 +127,10 @@ def test_same_group_and_previous_domain_do_not_supply_outbound_inputs(client, mo
     ("昨天的巡检任务执行进度", "smartlight_inspection_task_list"),
     ("矿区的维修记录", "smartlight_maintenance_record_list"),
     ("查询我的营业执照", "oa_certificate_search"),
+    ("查我近一周的 OA 操作记录", "agentbridge_operation_list"),
+    ("查看我在泰华的操作历史", "agentbridge_operation_list"),
+    ("查询我在语雀的操作状态", "agentbridge_operation_get"),
+    ("查智慧照明系统的操作记录", "agentbridge_operation_list"),
 ])
 def test_change_system_after_project_search(client, monkeypatch, question, key):
     monkeypatch.setattr(client.service, "invoke", lambda **kw: dict(
@@ -137,6 +141,11 @@ def test_change_system_after_project_search(client, monkeypatch, question, key):
     opened = client.open(question)
     assert key in _names(opened)
     assert "南区乙项目" not in str(opened)
+
+
+def test_separate_operation_and_business_requests_remain_ambiguous():
+    assert catalog.topic("查我的操作记录和 OA 待办") is None
+    assert catalog.topic("查泰华项目并核对 OA 操作历史") is None
 
 
 def test_login_and_progress_authorized_before_sending(client, monkeypatch):

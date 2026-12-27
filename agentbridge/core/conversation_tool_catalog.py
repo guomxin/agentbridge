@@ -56,6 +56,12 @@ def statement(text):
 def topic(message):
     if statement(message):
         return "database"
+    # A system qualifying "my operation history" is a receipt filter. Leave
+    # separate business requests in the text so mixed requests stay ambiguous.
+    message = re.sub(
+        r"(?:致远(?:\s*oa)?|泰华|语雀|(?:智慧)?照明|(?<![a-z])(?:oa|taihua|yuque|smartlight))"
+        r"\s*(?:系统\s*)?(?:的\s*)?(?=" + TOPICS["operations"] + ")",
+        "", message, flags=re.I)
     matches = [name for name, pattern in TOPICS.items() if re.search(pattern, message, re.I)]
     # These measures also occur in Taihua and OA. Use them as a database
     # hint only when the user has not already named a business system.
