@@ -76,8 +76,10 @@ _LISTINGS = frozenset("""
     taihua_project_search taihua_work_log_my_list taihua_work_log_team_list
     yuque_document_catalog yuque_document_search yuque_public_books_list
 """.split())
-_NO_DETAIL = re.compile(r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
-                        r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|打开|查看|看|点开)(?:任何|具体|单项)?(?:详情|明细|正文|详细信息)")
+_DETAIL_OBJECT = r"(?:详情|明细|正文|全文|详细信息)"
+_DENY_READ = (r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
+              r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|打开|查看|看|点开)")
+_NO_DETAIL = re.compile(rf"(?:{_DENY_READ}(?:任何|具体|单项)?{_DETAIL_OBJECT}|{_DETAIL_OBJECT}{_DENY_READ})")
 
 
 def local_preview(route, message):

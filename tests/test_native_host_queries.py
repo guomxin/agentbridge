@@ -7,6 +7,7 @@ import pytest
 
 from agentbridge.core import conversation_tool_oa as oa, conversation_tool_scope as scope
 from agentbridge.core import conversation_tool_files as files
+from agentbridge.core import conversation_tool_links as links
 from agentbridge.core import conversation_tool_analysis as analysis
 from agentbridge.database.independent import DatabaseRejected, IndependentDatabase
 from tests.database_fixtures import configured_source
@@ -19,6 +20,9 @@ from tests.test_native_files import client as reports, _report
 DONE = "oa_workflow_done_list"
 TEAM = "taihua_work_log_team_list"
 MINE = "taihua_work_log_my_list"
+X12 = ("这周南区项目交付风险在哪？结合告警、维修、泰华团队日志、OA 待办和语雀资料给出依据，"
+       "更新我引用的周报，先别发送。请把已交付和待验收项目都列全，逐项写清各自的交付状态、告警状态、"
+       "记录中的编号是什么编号，说明哪些对应关系尚不能确定。")
 
 
 def test_each_query_window_uses_its_own_arguments():
@@ -64,6 +68,10 @@ def test_multiple_periods_survive_unrelated_failure(shared, monkeypatch, endpoin
     ("，不要把结果发给别人", True), ("，先别发送", True), ("，不办理", True), ("，只查不发送", True),
     ("，不得把型号传给语雀", False), ("，先别查语雀", False), ("，不跨系统传值", False),
     ("，别把设备型号发给语雀", False), ("，不能传给语雀", False),
+    ("，说明哪些对应关系尚不能确定", True), ("，把仍不能证实的部分标出来", True),
+    ("，哪些判断还不能直接下结论？", True), ("，不可据此断定两者相同", True),
+    ("，不能确认的单列，不能把型号带到语雀", False), ("，不能确定时禁止传值", False),
+    ("，不能确认后再转给语雀", False),
 ])
 def test_user_restriction_applies_to_its_action(shared, monkeypatch, suffix, allowed):
     service, start, _ = shared
@@ -308,6 +316,90 @@ def test_multisource_document_read_uses_only_offered_ids(shared, monkeypatch, li
     view, (via_link,) = _group(op, view, (LINK, chosen["link"]))
     assert via_link["result"]["document"]["id"] == 9
     assert observed == [dict(document="9", max_rows=40), dict(document="9")]
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_evidence_limits_do_not_block_verified_document_navigation(shared, monkeypatch, endpoint):
+    service, start, _ = shared
+    read_ids = []
+
+    def invoke(**kw):
+        key = kw["capability_name"]
+        if key == "yuque.document.search":
+            result = dict(items=[dict(id=15, title="旧版"), dict(id=29, title="南区验收")])
+        elif key == "yuque.document.read":
+            read_ids.append(kw["arguments"]["document"])
+            result = dict(document=dict(id=29), content="分批验收")
+        else:
+            result = _result(key)
+        return dict(status="succeeded", result=result)
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start(endpoint, X12)
+    view, (_, _, found) = _group(op, view, (OA, {}), (ALARM, {}), (SEARCH, dict(query="南区 项目 交付 风险")))
+    page = dict(fromRef=found["resultRef"], rowIndex=1, field="id", targetTool=links.READ, targetArgument="document")
+    link = found["result"]["items"][1]["link"]
+    _, (direct, via_link, via_page, forged) = _group(
+        op, view, (links.READ, dict(document="29")), (LINK, link), (LINK, page), (links.READ, dict(document="30")))
+    assert [r["result"]["content"] for r in (direct, via_link, via_page)] == ["分批验收"] * 3
+    assert forged["status"] == "source_condition_required" and read_ids == ["29"] * 3
+
+
+@pytest.mark.parametrize("suffix", ["禁止跨系统传值", "各自查，不能把型号交给语雀", "不跨系统关联"])
+def test_navigation_pin_cannot_be_used_for_cross_source_search(shared, monkeypatch, suffix):
+    service, start, _ = shared
+    queries = []
+
+    def invoke(**kw):
+        key = kw["capability_name"]
+        if key == "smartlight.asset.detail":
+            result = dict(assetType="rtu", assetId="17", found=True, detail=dict(assetType="rtu", id="17", model="M17"))
+        elif key == "yuque.document.search":
+            queries.append(kw["arguments"]["query"])
+            result = dict(items=[dict(id=29, title="南区资料")])
+        else:
+            assert key == "yuque.document.read" and kw["arguments"] == dict(document="29")
+            result = dict(document=dict(id=29), content="南区记录")
+        return dict(status="succeeded", result=result)
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start("pi-web", "查智慧照明 RTU 编号17，核对语雀南区资料，" + suffix)
+    view, (device, docs) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")),
+                                  (SEARCH, dict(query="南区")))
+    assert not device["result"]["detail"].get("link")
+    page = dict(fromRef=device["resultRef"], rowIndex=0, field="model", targetTool=SEARCH, targetArgument="query")
+    _, (typed, raw, linked, direct) = _group(op, view, (LINK, page), (SEARCH, dict(query="M17")),
+                                            (LINK, docs["result"]["items"][0]["link"]),
+                                            (links.READ, dict(document="29")))
+    assert typed["status"] == "invalid_arguments" and raw["status"] == "source_condition_required"
+    assert direct["result"]["content"] == linked["result"]["content"] == "南区记录"
+    assert queries == ["南区"]
+
+
+@pytest.mark.parametrize("suffix", ["正文不要读", "只看标题", "仅查看文档标题", "全文暂时别打开", "不用读取正文"])
+def test_user_metadata_only_limit_blocks_typed_and_raw_document_read(shared, monkeypatch, suffix):
+    service, start, _ = shared
+    prompt = "查语雀南区资料，文档编号29，" + suffix
+    assert not links.permits_content(prompt)
+    assert scope._foreign(dict(view=dict(prompt=prompt), private={}), links.READ, dict(document="29"))
+
+    def invoke(**kw):
+        assert kw["capability_name"] == "yuque.document.search"
+        return dict(status="succeeded", result=dict(items=[dict(id=29, title="南区资料")]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start("nanobot-web", prompt, capture_open=True)
+    names = {tool["name"] for tool in view["toolSession"]["tools"]}
+    assert SEARCH in names
+    view, (docs,) = _group(op, view, (SEARCH, dict(query="南区")))
+    assert "link" not in docs["result"]["items"][0]
+    if links.READ not in names:  # Explicit detail bans may also narrow the catalog.
+        assert LINK not in names
+        return
+    page = dict(fromRef=docs["resultRef"], rowIndex=0, field="id", targetTool=links.READ, targetArgument="document")
+    _, (typed, direct) = _group(op, view, (LINK, page), (links.READ, dict(document="29")))
+    assert typed["status"] == "invalid_arguments"
+    assert direct["status"] == "source_condition_required" and direct["canRevise"] is False
 
 
 @pytest.mark.parametrize("endpoint", ENDS)

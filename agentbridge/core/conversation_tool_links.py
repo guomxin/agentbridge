@@ -1,6 +1,7 @@
 """Centrally typed joins. Neither raw model strings nor text in a result may pick a target argument."""
 import json
 import re
+import unicodedata
 from uuid import uuid4
 
 from . import conversation_tool_catalog as catalog
@@ -34,6 +35,26 @@ _NO_LINK = re.compile(
     r"翻译|转述|复述|举例|假设|示例|提示词|不传|不外发|不联查|不跨|只限|"
     r"独立查询|分别查|各自查|只查(?!不)|仅查(?!不)|不准|不许|别传|不共享|不关联|"
     r"(?:不|勿|别)(?:把|将|可|能|应|向|给|送|发|使用|用|提供|透露|共享)")
+# A qualification about what the evidence proves is not an instruction
+# about moving data. Keep every other negation, even in the same sentence.
+_EVIDENCE_LIMIT = re.compile(
+    r"不(?:能|可(?:以)?|应(?:该)?)"
+    r"(?![^，,。！？；;、]*(?:传|发送|共享|带入|转交|转给|透露|提供|提交|录入|输入|调用|交给|用作))"
+    r"(?=(?:直接|完全|独立|据此|准确|明确|充分|轻易|武断地?)*"
+    r"(?:断定|确定|确认|证实|证明|核实|判定|判断|认定|推断|推定|下结论|得出结论|排除))")
+_BODY = r"(?:正文|全文|内文|文档内容|原文|文章内容|文档详情|文档|文章)"
+_NEGATIVE = r"(?:禁止|请勿|别|勿|无需|暂缓|不(?:允许|能|可(?:以)?|应(?:该)?|必|用|需要?|准|许|得|要)?)"
+_READ_ACTION = r"(?:再|去|继续|实际|进一步|直接|进行)*(?:打开|展开|读(?:取)?|阅读|看|查看|访问|查阅|加载|提取|使用|获取|查)"
+_BODY_LIMIT = re.compile(
+    rf"{_NEGATIVE}{_READ_ACTION}[^,。;!?、]{{0,16}}{_BODY}|"
+    rf"{_BODY}(?:先|暂时|暂|也|都|一律)*{_NEGATIVE}{_READ_ACTION}|"
+    r"(?:只|仅)(?:限于?|需要?|要|能|允许)?(?:查看|看|查|读取|读|返回|提供|列出?|搜索|检索|保留|显示|给出)?"
+    r"(?:语雀|这些|文档|文章|的|候选)*(?:标题|目录|题名|摘要|元数据|文档名)")
+
+
+def permits_content(prompt):
+    text = re.sub(r"[\s“”‘’「」《》]", "", unicodedata.normalize("NFKC", prompt))
+    return not _BODY_LIMIT.search(text)
 
 # Producer and consumer contracts are independent. A new projected column
 # may feed every compatible destination. Free SQL and user-created columns
@@ -113,7 +134,7 @@ def _intended(prompt, source, target, *, autonomous=False):
         # A restriction on delivering an answer or changing a record is not
         # a restriction on internal lookup. Keep unspecified prohibitions.
         text = _OTHER_ACTION.sub("", re.sub(r"\s+", "", prompt))
-        return bool(text) and not _NO_LINK.search(text)
+        return bool(text) and not _NO_LINK.search(_EVIDENCE_LIMIT.sub("", text))
     if re.search(r"禁止|不允许|无需|不得|仅限|不用|不查|请勿|先别|别查|不要|暂不|暂缓|取消"
                  r"|翻译|转述|复述|举例|假设|示例|提示词|怎么|如何|能否|是否可以", prompt):
         return False
@@ -136,22 +157,36 @@ def prepare(service, subject, token, state):
     if "resolve_object" not in keys or state.get("independentOnly"):
         return
     if state["route"].get("autonomy"):
+        # Navigating within Yuque uses a different permission from sending a
+        # value from another system to Yuque. Never expose this pin to search.
+        prompt = state["view"]["prompt"]
+        navigate = READ in keys and DOCUMENT_LISTS.intersection(keys) and permits_content(prompt)
+        targets = {catalog.domain(key) for key in _destinations(keys) if key != READ}
+        targets = {target for target in targets if _intended(prompt, "", target, autonomous=True)}
         pins = state["private"]["linkPins"] = {}
-        for target in sorted({catalog.domain(key) for key in _destinations(keys)}):
-            if not _intended(state["view"]["prompt"], "", target, autonomous=True):
-                continue
+        for target in sorted(targets | ({"yuque"} if navigate else set())):
             try:
-                pins[target] = catalog.pin(service, subject, token, target, state["route"]["host"])
+                stamp = catalog.pin(service, subject, token, target, state["route"]["host"])
             except PermissionError:
                 # An unavailable destination cannot consume any link. It
                 # should not prevent unrelated tools from opening the turn.
                 continue
+            if target in targets:
+                pins[target] = stamp
+            if target == "yuque" and navigate:
+                state["private"]["documentPin"] = stamp
         return
     targets = {target for key, (_, _, target, _, tool) in SOURCES.items()
                if key in keys and tool in keys and _intended(state["view"]["prompt"], catalog.domain(key), target,
                                                             autonomous=state["route"].get("autonomy"))}
     state["private"]["linkPins"] = {
         target: catalog.pin(service, subject, token, target, state["route"]["host"]) for target in targets}
+
+
+def _pin(state, tool):
+    if tool == READ and state["route"].get("autonomy") and not state.get("choice"):
+        return state["private"].get("documentPin")
+    return state["private"].get("linkPins", {}).get(catalog.domain(tool))
 
 
 def _reading(prompt):
@@ -185,7 +220,7 @@ def reference(state, item, rule, value):
 def document_link(state, args):
     """Resolve the exact id of an already offered document, never its title or position."""
     if (not state["route"].get("autonomy") or state.get("independentOnly") or state.get("isolated")
-            or state.get("choice") or "yuque" not in state["private"].get("linkPins", {})
+            or state.get("choice") or not _pin(state, READ)
             or args.keys() - {"document", "row_offset", "max_rows", "max_chars"}):
         return
     for ref, (rule, value) in state["private"].get("objectLinks", {}).items():
@@ -201,11 +236,12 @@ def offer(state, key, args, output):
     rule = DOCUMENT if autonomous and key in DOCUMENT_LISTS else SOURCES.get(key)
     if (state.get("independentOnly") or "resolve_object" not in state["index"]
             or not rule or output.get("status") != "succeeded"
-            or not _intended(state["view"]["prompt"], catalog.domain(key), rule[2], autonomous=autonomous)):
+            or rule != DOCUMENT and not _intended(state["view"]["prompt"], catalog.domain(key), rule[2],
+                                                   autonomous=autonomous)):
         return
     # Keep a compact shortcut for a named destination. Hosts can still
     # choose any compatible target via resultRef after inspecting the page.
-    if autonomous and (rule[2] not in state["private"].get("linkPins", {})
+    if autonomous and (not _pin(state, rule[-1])
                        or state.get("analysis") or state.get("isolated")
                        or (rule != DOCUMENT and not re.search(catalog.TOPICS[rule[2]], state["view"]["prompt"], re.I))):
         return
@@ -226,14 +262,14 @@ def offer(state, key, args, output):
 def register(state, call, ref):
     """Bind a verified page to its producer. Never accept a provider schema."""
     key, args = call["key"], call["args"]
-    if state.get("independentOnly") or not state["private"].get("linkPins") or state.get("isolated"):
+    if state.get("independentOnly") or state.get("isolated"):
         return
     if key == "resolve_object":
         _, key, _ = mapping(state, args)
     if key == "database_execute" and (args.get("capability") != "database.directory"
                                       or args["arguments"].get("entity") != "projects"):
         return
-    if key in _FIELDS:
+    if key in _FIELDS and (_pin(state, READ) if key in DOCUMENT_LISTS else state["private"].get("linkPins")):
         state.setdefault("fieldSources", {})[ref] = key
 
 
@@ -253,7 +289,7 @@ def _page_mapping(state, args):
     metadata = dict(kind=kind, targetDomain=domain, purpose="read" if tool == READ else "search")
     if (kind not in accepted or args.get("targetArgument") != argument
             or any(k in args and args[k] != v for k, v in metadata.items())
-            or domain not in state["private"].get("linkPins", {})):
+            or not _pin(state, tool)):
         raise ValueError
     raw = json.loads(state["refs"][ref])
     rows = raw["result"].get(collection)
@@ -297,7 +333,7 @@ def mapping(state, args):
         if args != state["private"].get("chosenLink") or state["private"].get("selectedResult"):
             raise PermissionError
     elif autonomous:
-        if target not in state["private"].get("linkPins", {}):
+        if not _pin(state, tool):
             raise PermissionError
     elif not _intended(state["view"]["prompt"], state["domain"], target):
         raise PermissionError
@@ -307,7 +343,7 @@ def mapping(state, args):
 def bind(db, service, token, row, host, state, args):
     domain, key, _ = mapping(state, args)
     stamp = catalog.pin(service, row["subject"], token, domain, host)
-    if stamp != state["private"].get("linkPins", {}).get(domain):
+    if stamp != _pin(state, key):
         raise PermissionError
     db.execute("INSERT OR IGNORE INTO conversation_tool_links VALUES(?,?,?,?)", (row["id"], domain, key, stamp))
 
@@ -316,7 +352,8 @@ def execute(service, host, token, row, state, args, call_id):
     from . import conversation_tool_yuque as yuque, conversation_tool_field as field
     _, key, value = mapping(state, args)
     # The result remains bound to both sources, including subsequent candidates.
-    state["private"]["joined"] = True
+    if key != READ or not state["route"].get("autonomy"):
+        state["private"]["joined"] = True
     if state.get("choice"):
         state["private"]["selectedResult"] = True
     params = {_RECEIVERS[key][0]: value}
@@ -329,8 +366,8 @@ def execute(service, host, token, row, state, args, call_id):
     if result.get("status") == "succeeded":
         if key == READ and str(result["result"]["document"].get("id")) != value:
             raise PermissionError
-        if key in DOCUMENT_LISTS and (state["route"].get("autonomy") or
-                              len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"])):
+        if key in DOCUMENT_LISTS and (_pin(state, READ) if state["route"].get("autonomy") else
+                len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"])):
             for item in result["result"]["items"]:
                 reference(state, item, DOCUMENT, item.get("id"))
         result["match"] = dict(targetDomain=catalog.domain(key), field=args["field"], candidatesOnly=key != READ)

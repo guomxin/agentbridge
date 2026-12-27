@@ -85,6 +85,8 @@ def _scalar(name, value, schema, domain, prompt):
 
 def _foreign(state, key, args):
     domain = catalog.domain(key)
+    if key == links.READ and not links.permits_content(state["view"]["prompt"]):
+        return True
     if only := state.get("isolated"):
         # The isolated model sees no foreign data. Only its exact source and
         # contract are in scope, even if a provider disregards the shown schema.
@@ -172,6 +174,10 @@ def reserve(db, service, token, row, host, state, calls):
         try:
             catalog.validate(visible, key, args)
             foreign = _foreign(state, key, args)
+            if foreign and key == links.READ and not links.permits_content(state["view"]["prompt"]):
+                errors[i] = dict(status="source_condition_required", executed=False, canRevise=False,
+                                 constraint="用户限制了正文读取，仅可依据检索或目录返回的元数据回答。")
+                continue
             if foreign and key == links.READ:
                 document = links.document_link(state, args)
             if foreign and not document:
@@ -199,7 +205,6 @@ def reserve(db, service, token, row, host, state, calls):
             links.bind(db, service, token, row, host, state, args)
         if document:
             links.bind(db, service, token, row, host, state, document)
-            state["private"]["joined"] = True
         if scope:
             bindings.append((i, scope, key))
             if store.scope_domain(scope) == "database":
