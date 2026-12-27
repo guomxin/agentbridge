@@ -152,6 +152,15 @@ class CentralStorageTests(unittest.TestCase):
                     ['table', 'conversation_provenance'],
                     ['table', 'conversation_resumptions'],
                     ['table', 'conversation_task_turns'],
+                    ['table', 'conversation_tool_calls'],
+                    ['table', 'conversation_tool_files'],
+                    ['table', 'conversation_tool_links'],
+                    ['table', 'conversation_tool_resume'],
+                    ['table', 'conversation_tool_runs'],
+                    ['table', 'conversation_tool_sources'],
+                    ['table', 'conversation_tool_steps'],
+                    ['index', 'conversation_tool_file_receipts'],
+                    ['trigger', 'conversation_tool_cleanup'],
                     ['table', 'conversation_turns'],
                     ['table', 'conversations'],
                     ['table', 'skill_feedback_context'],
@@ -240,6 +249,9 @@ class CentralStorageTests(unittest.TestCase):
                                  'CREATE INDEX conversation_activity ON conversation_turns(conversation,epoch,created DESC)')
                 self.assertEqual(index_sql['conversation_mirror_endpoint'],
                                  'CREATE INDEX conversation_mirror_endpoint ON conversation_mirrors(destination,paused)')
+                self.assertEqual(index_sql['conversation_tool_file_receipts'],
+                                 'CREATE UNIQUE INDEX conversation_tool_file_receipts '
+                                 'ON conversation_tool_files(turn,receipt) WHERE receipt IS NOT NULL')
                 self.assertEqual(index_sql['idx_taihua_log_reminders_due'],
                                  'CREATE INDEX idx_taihua_log_reminders_due ON taihua_log_reminders(next_run_at, user_subject) WHERE next_run_at IS NOT NULL')
                 self.assertEqual(index_sql['agent_tasks_subject_created'],

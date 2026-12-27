@@ -22,7 +22,7 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
     'tests/test_native_tool_yuque.py', 'tests/test_native_read_routes.py',
     'tests/test_native_read_groups.py', 'tests/test_native_database_history.py',
-    'tests/test_native_read_schemas.py', 'tests/test_native_links.py',
+    'tests/test_native_read_schemas.py', 'tests/test_native_links.py', 'tests/test_central_storage.py',
     'tests/test_native_delivery.py', 'tests/test_native_reports.py',
     'tests/test_native_files.py', 'tests/test_native_watches.py',
 )
