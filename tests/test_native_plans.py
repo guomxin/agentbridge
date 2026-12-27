@@ -8,6 +8,7 @@ import pytest
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_plans as plans
 from agentbridge.core.conversation_worklog import proposal_for
 from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
+from tests.support.skill_host_acceptance import SyntheticWorker
 from tests.support.skill_three_host_scenarios import DAY, DONE
 from tests.test_native_tool_protocol import Host
 
@@ -16,6 +17,9 @@ from tests.test_native_tool_protocol import Host
 def client(tmp_path, monkeypatch):
     with workspace(tmp_path) as lab:
         c = Host(lab, monkeypatch)
+        # The synthetic adapter still runs inside the OA session worker.
+        monkeypatch.setitem(c.service._worker_factories_by_system, "oa",
+                            lambda session, adapter: SyntheticWorker(session))
         session = c.service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
         c.service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
         c.service.session_states.save(session["session_id"], {"cookies": []})

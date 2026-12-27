@@ -1,32 +1,50 @@
 """The performance workload must retain real security and outcome semantics."""
+from contextlib import ExitStack
 import threading
+from unittest.mock import patch
 
 import pytest
 
+from agentbridge.auth.server import AuthHTTPServer
+from agentbridge.workspace.server import WorkspaceHTTPServer
+from tests.support.interaction_acceptance import FIXTURE_VERSION, write_metadata
 from tests.support.latency_acceptance import (
     HttpWorkload, JsonHttpClient, LatencyAcceptanceFixture, LatencyContract, SelectedPreparationWorkload,
     compare_reports, distribution, OWNER,
 )
 
 
+def _use_listener(server):
+    def attach(address, handler):
+        assert address == server.server_address
+        server.RequestHandlerClass = handler
+        return server
+    return attach
+
+
 @pytest.fixture
 def workload(tmp_path):
-    fixture = LatencyAcceptanceFixture(tmp_path, latency=LatencyContract(io_delay_seconds=0, worker_start_seconds=0), seed=False)
-    servers = fixture.servers()
-    threads = []
-    for server in servers:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
-        thread.start()
-        threads.append(thread)
-    fixture._acceptance_test_workspace_server = servers[1]
-    try:
+    # Both origins are fixed during setup. Keep the actual listeners bound from
+    # port assignment through shutdown so concurrent workers cannot claim them.
+    with ExitStack() as stack:
+        cards = stack.enter_context(AuthHTTPServer(("127.0.0.1", 0), None))
+        workspace = stack.enter_context(WorkspaceHTTPServer(("127.0.0.1", 0), None))
+        write_metadata(tmp_path / "acceptance.json", {
+            "fixture": FIXTURE_VERSION, "card_port": cards.server_port, "workspace_port": workspace.server_port,
+        })
+        fixture = LatencyAcceptanceFixture(tmp_path, latency=LatencyContract(io_delay_seconds=0, worker_start_seconds=0), seed=False)
+        stack.callback(fixture.close)
+        with (patch("agentbridge.auth.server.AuthHTTPServer", _use_listener(cards)),
+              patch("agentbridge.workspace.server.WorkspaceHTTPServer", _use_listener(workspace))):
+            servers = fixture.servers()
+        assert servers == (cards, workspace)
+        for server in servers:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+            thread.start()
+            stack.callback(thread.join, 2)
+            stack.callback(server.shutdown)
+        fixture._acceptance_test_workspace_server = workspace
         yield HttpWorkload(fixture), fixture
-    finally:
-        for server, thread in zip(servers, threads):
-            server.shutdown()
-            server.server_close()
-            thread.join(2)
-        fixture.close()
 
 
 @pytest.mark.parametrize("scenario,expected_writes,outcome", [
@@ -61,7 +79,6 @@ def test_query_serve_case_projects_the_real_result_without_authorization(workloa
 
 
 def test_workspace_selection_requires_csrf_and_persists_only_preparation_intent(workload):
-    from unittest.mock import patch
     from uuid import uuid4
     runner, fixture = workload
     case = fixture.add_query_case()
@@ -158,7 +175,6 @@ def test_measurement_contract_rejects_external_origins_and_records_actual_delay(
 @pytest.mark.parametrize("scale", [0, 1])
 def test_fixed_wait_measurement_separates_legacy_settle_from_new_readiness_window(scale):
     from types import SimpleNamespace
-    from unittest.mock import patch
     from agentbridge.browser.central import OA_DETAIL_STABILITY_MS
     from tests.support.latency_acceptance import TimedWorker, FullOaWorker
     worker = object.__new__(TimedWorker)
