@@ -2775,6 +2775,7 @@ class CentralCapabilityService:
         host_instance_id: str,
         host_version: str,
         minimum_level: str = "L1",
+        touch_last_seen: bool = True,
     ) -> dict:
         registration = self.host_contract.require_registration(
             user_subject=user_subject,
@@ -2782,6 +2783,7 @@ class CentralCapabilityService:
             host_instance_id=host_instance_id,
             host_version=host_version,
             minimum_level=minimum_level,
+            touch_last_seen=touch_last_seen,
         )
         if agent_host == "pi":
             _, ceiling = self._pi_deployment(user_subject, {"agentHost":agent_host,"hostInstanceId":host_instance_id,"hostVersion":host_version})

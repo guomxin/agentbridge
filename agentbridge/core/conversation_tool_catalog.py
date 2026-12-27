@@ -157,9 +157,12 @@ def select(row, host, version, route):
 def verify(service, subject, host, token):
     if not skills._authorized(service, subject, token, host):
         raise PermissionError
+    # The outer host request handles liveness. This recheck runs inside the
+    # turn writer, so a second connection must not try to update last_seen_at.
     service.require_host_registration(user_subject=subject, agent_host=host["agentHost"],
                                       host_instance_id=host["hostInstanceId"],
-                                      host_version=host["hostVersion"], minimum_level="L3")
+                                      host_version=host["hostVersion"], minimum_level="L3",
+                                      touch_last_seen=False)
     tasks._authorize(service, subject, token, set())
 
 

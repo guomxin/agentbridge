@@ -856,6 +856,7 @@ class HostContractStore:
         host_instance_id: str,
         host_version: str,
         minimum_level: str = "L1",
+        touch_last_seen: bool = True,
     ) -> dict[str, Any]:
         minimum_level = str(minimum_level or "L1").upper()
         if minimum_level not in HOST_LEVELS:
@@ -889,7 +890,7 @@ class HostContractStore:
                 raise HostRegistrationRequired(
                     f"Agent host requires compatibility level {minimum_level}"
                 )
-            if _should_touch_timestamp(
+            if touch_last_seen and _should_touch_timestamp(
                 row["last_seen_at"],
                 now_dt,
                 self.last_seen_touch_interval_seconds,

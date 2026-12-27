@@ -78,6 +78,39 @@ def test_unapproved_combinations_remain_legacy(client, monkeypatch, change):
     assert "toolSession" not in opened and opened["proposals"]
 
 
+def test_native_recheck_does_not_compete_for_the_turn_writer(client, monkeypatch):
+    from contextlib import contextmanager
+
+    contract = client.service.host_contract
+    connect = contract._connect
+
+    @contextmanager
+    def fail_fast():
+        with connect() as db:
+            db.execute("PRAGMA busy_timeout=0")
+            yield db
+
+    monkeypatch.setattr(contract, "_connect", fail_fast)
+    monkeypatch.setattr(contract, "last_seen_touch_interval_seconds", 0)
+    with client.store._connect() as db:
+        db.execute("UPDATE agent_host_registrations SET last_seen_at='2000-01-01T00:00:00+00:00'")
+    seen = "SELECT last_seen_at FROM agent_host_registrations"
+    before = client.rows(seen)
+    client.open()
+    client.call((PROFILE, {}))
+    client.finish("已核对。")
+    assert client.rows(seen) == before
+    client.service.require_host_registration(
+        user_subject=OWNER, agent_host=client.host["agentHost"],
+        host_instance_id=client.host["hostInstanceId"], host_version=client.host["hostVersion"],
+        minimum_level="L3")
+    assert client.rows(seen) != before
+    with client.store._connect() as db:
+        db.execute("UPDATE agent_host_registrations SET accepted_level='L2'")
+    with pytest.raises(PermissionError):
+        catalog.verify(client.service, OWNER, client.host, client.token)
+
+
 def test_catalog_exact_view_and_replay(client):
     opened = client.open()
     assert not {"skillSystem", "media", "proposals", "directReply"}.intersection(opened)
