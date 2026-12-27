@@ -62,20 +62,62 @@ _EXCLUSION = re.compile(
     r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|使用|调用)(.+)", re.I)
 
 
+# Reading a listing must never silently opt in to an object's detail,
+# a file, or an action. Only reviewed collection reads may enter this view.
+_LISTINGS = frozenset("""
+    oa_addressbook_organization_tree oa_addressbook_group_list oa_addressbook_person_search
+    oa_addressbook_private_contact_search oa_certificate_search oa_meeting_room_availability_list
+    oa_meeting_room_my_applications_list oa_template_list oa_workflow_pending_list
+    oa_workflow_done_list oa_workflow_sent_list oa_workflow_tracked_list
+    smartlight_asset_search smartlight_alarm_list smartlight_energy_record_list
+    smartlight_inspection_log_list smartlight_inspection_task_list smartlight_lamp_alarm_list
+    smartlight_lamp_status_list smartlight_lamppost_list smartlight_maintenance_record_list
+    smartlight_off_hours_current_list smartlight_rtu_leakage_alarm_list smartlight_rtu_status_list
+    taihua_project_search taihua_work_log_my_list taihua_work_log_team_list
+    yuque_document_catalog yuque_document_search yuque_public_books_list
+""".split())
+_NO_DETAIL = re.compile(r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
+                        r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|打开|查看|看|点开)(?:任何|具体|单项)?(?:详情|明细|正文|详细信息)")
+
+
+def local_preview(route, message):
+    """A local draft check may not turn into a lookup, persistent card or task."""
+    if not message or not route.get("autonomy") or not route.get("trustedPrepare"):
+        return False
+    from . import skill_turn
+    text = skill_turn._normalize(message)
+    if unquoted(text) != text or statement(text):
+        return False
+    if not re.search(r"(?:只|仅)(?:需|要|做|作|给我|进行)?(?:本地)?(?:预检|预览|试填|核对字段)", text):
+        return False
+    remaining, count = re.subn(r"(?:不要|禁止|别|不|勿)(?:真的|实际|直接)?执行(?=$|[,。.;!?、])", "", text)
+    return bool(count and not skill_turn._NO_FETCH.search(remaining))
+
+
 def read_scope(message):
-    """Only narrow a standalone source ban paired with a separate positive read.
+    scope, _ = _read_limits(message) or (None, False)
+    return scope
+
+
+def _read_limits(message):
+    """Only narrow a source or detail ban paired with a separate positive read.
 
     Keep global prohibitions, mixed clauses, quotations and local rewrites on
     the no-fetch path. Resolve names to service domains before schema discovery.
     """
     from . import skill_turn
-    if not message or not skill_turn._NO_FETCH.search(text := skill_turn._normalize(message)):
+    if not message:
+        return
+    text = skill_turn._normalize(message)
+    if not skill_turn._NO_FETCH.search(text) and not _NO_DETAIL.search(text):
         return
     if unquoted(text) != text or statement(text):
         return
-    excluded, requests = set(), []
+    excluded, requests, listings = set(), [], False
     for clause in re.split(r"[,。.;!?、\n]", text):
-        if ban := _EXCLUSION.fullmatch(clause):
+        if _NO_DETAIL.fullmatch(clause):
+            listings = True
+        elif ban := _EXCLUSION.fullmatch(clause):
             for term in re.split(r"和|及|与|或", ban[1]):
                 names = [k for k, pattern in _SYSTEMS.items() if re.fullmatch(pattern + r"(?:系统)?", term, re.I)]
                 if len(names) != 1:
@@ -83,12 +125,13 @@ def read_scope(message):
                 excluded.update(names)
         elif skill_turn._NO_FETCH.search(clause):
             return
-        elif re.search(r"查|检索|读取|核对|查看|列出|统计", clause):
+        elif (re.search(r"查|检索|读取|核对|查看|列出|统计", clause)
+              or requests and clause.startswith(("以及", "还有", "和", "及"))):
             requests.append({k for k, pattern in TOPICS.items()
                              if k in _SYSTEMS and re.search(pattern, clause, re.I)})
     allowed = {k for names in requests if names.isdisjoint(excluded) for k in names}
-    if allowed and excluded:
-        return frozenset(allowed)
+    if allowed and (excluded or listings):
+        return frozenset(allowed), listings
 
 
 def statement(text):
@@ -296,7 +339,11 @@ _BASE = (
 
 
 def definitions(service, subject, token, route, *, message=None):
-    scope = read_scope(message) if route.get("autonomy") else None
+    if local_preview(route, message):
+        from . import conversation_tool_proposal as proposal
+        return proposal.definitions(service, subject, token, route, preview_only=True)
+    limits = _read_limits(message) if route.get("autonomy") else None
+    scope, listings = limits or (None, False)
     if scope:
         # Do not even look up an excluded adapter or issue cross-system links.
         route = {**route, **{k: False for k in SWITCHES - scope - {"navigation", "freeSql"}}}
@@ -330,7 +377,8 @@ def definitions(service, subject, token, route, *, message=None):
     if scope:
         from .conversation_tool_scope import independent
         tools = [t for t in tools if (k := t["name"]) in NAVIGATION | {"analyze_results"}
-                 or domain(k) in scope and (independent({"key": k, "args": {}}) or k == "database_execute")]
+                 or domain(k) in scope and (not listings or k in _LISTINGS)
+                 and (independent({"key": k, "args": {}}) or k == "database_execute")]
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
@@ -490,6 +538,8 @@ def checkpoint_reader(refs, *, paging=False):
 
 
 def visible(state):
+    if state.get("previewOnly"):
+        return state["index"]
     if state.get("independentOnly"):
         from .conversation_tool_scope import independent
         local = NAVIGATION | {"analyze_results"}

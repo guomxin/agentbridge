@@ -429,6 +429,14 @@ def _can_read_independently(db, claim, decision):
     return len([p for p in intents._SPLIT.split(text) if p.strip()]) > 1
 
 
+def _restricted_request(claim):
+    row = claim.row
+    return (skills.native_choice(claim)
+            and not row.get("context", {}).get("options", {}).get("proposalCount")
+            and (tool_catalog.read_scope(claim.message)
+                 or tool_catalog.local_preview(row["tool_route"], claim.message)))
+
+
 def _prepare(db, service, claim, decision):
     row = claim.row
     tid = row["id"]
@@ -436,8 +444,7 @@ def _prepare(db, service, claim, decision):
     payload = {}
     reference = None
     unresolved = _can_read_independently(db, claim, decision)
-    if unresolved or (not decision and skills.native_choice(claim) and tool_catalog.read_scope(claim.message)
-                      and not row.get("context", {}).get("options", {}).get("proposalCount")):
+    if unresolved or (not decision and _restricted_request(claim)):
         from . import conversation_tools
         if not _live(db, claim) or not permitted(db, service, row, memory.scope(row)):
             raise PermissionError
@@ -839,6 +846,11 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db,claim):
                     return _prepare(db,service,claim,result)
             return STOP
+        # A scoped read or local preflight has no actionable target. Do not
+        # reinterpret a form's contents as an unrelated log-review request.
+        if catalog is None and _restricted_request(claim):
+            with store_transaction(store) as db:
+                return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
         if trusted_route and (trusted_route.get("trustedPrepare") or trusted_route.get("trustedCards")):
             from . import conversation_tool_trusted as trusted
             # Let the approved prepare-only adapter inspect the original route.

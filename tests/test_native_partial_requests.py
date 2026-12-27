@@ -109,3 +109,44 @@ def test_full_native_catalog_roundtrips_through_openclaw(conversation, monkeypat
         digests = subprocess.check_output([node, "--input-type=module", "-e", program],
             cwd=Path(__file__).resolve().parents[1], input=catalog.encode([first, last]))
         assert digests.decode().splitlines() == [catalog.digest(first), catalog.digest(last)]
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_listing_only_request_keeps_independent_reads_and_no_object_details(conversation, monkeypatch, end):
+    from tests.test_native_multisource import _group
+    service, start, _ = conversation
+    routes = json.loads(os.environ[catalog.ROUTES])
+    for r in routes:
+        assert r.pop("subject") == OWNER
+        r.update(dict.fromkeys(catalog.SWITCHES, True))
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(dict(version=2, subjects=[OWNER], routes=routes)))
+    calls = []
+
+    def invoke(**kw):
+        key = kw["capability_name"]
+        calls.append(key)
+        if key == "oa.addressbook.organization.tree":
+            rows = [dict(department_id="1", name="合成", has_children=True)]
+        else:
+            assert key == "smartlight.rtu.status.list"
+            rows = [dict(id=15, name="灯具")]
+        return dict(status="succeeded", result=dict(items=rows, total=len(rows)))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, opened = start(end, "分别查 OA 通讯录组织树，以及智慧照明 RTU 状态列表的本页数量。只答关系和数量，不读详情，不办理。",
+                       capture_open=True)
+    session = opened["toolSession"]
+    names = {s["name"] for s in session["tools"]}
+    assert not session["history"]
+    assert names <= catalog._LISTINGS | catalog.NAVIGATION | {"analyze_results"}
+    assert not names & {"oa_workflow_detail_get", "smartlight_asset_detail", "yuque_document_search"}
+    view, rows = _group(op, opened, ("oa_addressbook_organization_tree", {}),
+                        ("smartlight_rtu_status_list", dict(page=1, size=3)))
+    assert all(r["status"] == "succeeded" for r in rows)
+    _finish(op, view, "有下级，本页一条。")
+    assert sorted(calls) == ["oa.addressbook.organization.tree", "smartlight.rtu.status.list"]
+
+
+@pytest.mark.parametrize("text", ["不要访问任何系统，查询 OA 列表，不查详情。", "不查详情。", "翻译“查询 OA”，不读详情。"])
+def test_no_detail_is_not_a_new_grant(text):
+    assert catalog.read_scope(text) is None

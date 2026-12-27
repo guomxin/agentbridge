@@ -140,7 +140,10 @@ def start(db, service, claim, history, notes, *, unresolved=False):
             state["private"]["contextSource"] = True
         view["system"] += ("\n可独立查询多个授权系统，再对照结果。跨系统传值须引用获准的 link，"
                            "不能转发材料原文。resultRef 是已查结果的本轮引用，可用于复查和本地分析。")
-    if autonomy and catalog.read_scope(claim.message):
+    if catalog.local_preview(route, claim.message):
+        state.update(independentOnly=True, previewOnly=True)
+        view["system"] += "\n仅用本轮用户给出的字段在本地预检。未查询业务系统、未建卡、未提交。"
+    elif autonomy and catalog.read_scope(claim.message):
         state.update(independentOnly=True, sourceScope=True)
         view["system"] += "\n仅执行本轮未排除来源的独立只读请求，其余来源及跨系统关联均不执行。"
         if unresolved:

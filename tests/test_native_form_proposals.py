@@ -264,3 +264,30 @@ def test_numbered_room_without_a_model_preference_and_with_a_conflicting_referen
         kind="roomRef", room="2号会议室", start=start_time, end=end_time))))
     with pytest.raises(ValueError):
         proposals._form(forms.ROOM, state, dict(roomRef="r1"), prompt, 0)
+
+
+@pytest.mark.parametrize("mode", ["prepare", "preview"])
+def test_explicit_local_check_never_offers_reads_or_persists(lab, open_proposals, monkeypatch, mode):
+    def unexpected(**kw):
+        pytest.fail("Local checks must never reach the business adapter")
+
+    monkeypatch.setattr(lab.service, "invoke", unexpected)
+    op, view = open_proposals("只做预检，不建卡，不执行。明天9点至10点新建 OA 会议，主题是周报")
+    offered = view["toolSession"]["tools"]
+    assert not view["toolSession"]["history"] and offered
+    assert all(t["name"] in proposals.KEYS and t["parameters"]["properties"]["mode"]["enum"] == ["preview"]
+               for t in offered)
+    view, result = _step(op, view, forms.KEYS[forms.MEETING], dict(mode=mode, subject="周报"))
+    assert result["preview"] and not result["created"] and not result["submitted"]
+    _finish(op, view, "仅本地核对，未创建核对卡。")
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()
+
+
+def test_local_worklog_preview_does_not_require_a_prior_log_review(lab, open_proposals):
+    op, view = open_proposals("只做预检，不建卡，不执行。帮我新建泰华昨天的工作日志，工时7.5小时")
+    view, result = _step(op, view, forms.KEYS[forms.LOG], dict(mode="preview", hours=7.5))
+    assert result["preview"] and result["verified"] and not result["created"]
+    _finish(op, view, "仅核对了日期和工时，没有填写日志。")
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()

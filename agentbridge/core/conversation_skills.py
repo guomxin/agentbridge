@@ -188,7 +188,8 @@ def native_choice(claim):
     if not allows_proposals(claim.message, None, None):
         from . import conversation_tool_catalog as tools
         if (skill_selection._DISABLED.match(unicodedata.normalize("NFKC", claim.message.strip()))
-                or conversation_compaction.only_current(claim.message) or not tools.read_scope(claim.message)):
+                or conversation_compaction.only_current(claim.message)
+                or not (tools.read_scope(claim.message) or tools.local_preview(claim.row["tool_route"], claim.message))):
             return False
     # Restrict to supplied evidence when the person asked for a local edit.
     # A document or an example embedded in the question grants no permission.

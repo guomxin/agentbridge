@@ -72,14 +72,18 @@ def _authorize(service, subject, token, route, key):
         oa._authorize(service, subject, token, service.planning_required_scopes("oa.template.list"))
 
 
-def definitions(service, subject, token, route):
+def definitions(service, subject, token, route, *, preview_only=False):
     tools = []
     for key in KEYS:
         try:
             _authorize(service, subject, token, route, key)
         except (KeyError, ValueError, PermissionError):
             continue
-        tools.append(_definition(key))
+        tool = _definition(key)
+        if preview_only:
+            tool["description"] = tool["description"].split("。", 1)[0] + "。仅限本地预检，不创建任务或核对卡。"
+            tool["parameters"]["properties"]["mode"] = dict(type="string", enum=["preview"])
+        tools.append(tool)
     return tools
 
 
@@ -95,7 +99,7 @@ def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     _require(subject == row["subject"] and not state.get("isolated") and not state.get("analysisTools"))
     _authorize(service, subject, credential, state["route"], key)
-    if args["mode"] == "prepare":
+    if args["mode"] == "prepare" and not state.get("previewOnly"):
         domain = catalog.domain(key)
         expected = state["private"].get("proposalOrigins", {}).get(domain)
         _require(expected and expected == _stamp(service, credential, row, domain))
@@ -242,6 +246,9 @@ def execute(service, host, token, row, state, key, args, call_id):
     from .conversation_decisions import digest
 
     preflight(service, row["subject"], token, row, state, key, args)
+    if state.get("previewOnly"):
+        # Do not rely on the model following the single-value schema.
+        args = dict(args, mode="preview")
     cap, prompt = KEYS[key], row["prompt"]
     _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == row["input_hash"])
 
