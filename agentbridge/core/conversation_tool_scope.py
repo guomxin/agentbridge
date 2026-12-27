@@ -21,10 +21,11 @@ _PLATFORM_READS = frozenset(catalog.NAVIGATION | {
 
 
 def enabled(state):
+    analysis = state.get("analysis") or {}
     return (state.get("route", {}).get("autonomy") and not state.get("choice")
-            and (not state.get("analysis") or state["analysis"].get("expand"))
-            and not state.get("indexSummaryOnly")
-            and state.get("analysisTools") is None and not state["private"].get("mediaLookup"))
+            and (analysis.get("mode") == "pause"
+                 or (not analysis or analysis.get("expand")) and state.get("analysisTools") is None)
+            and not state.get("indexSummaryOnly") and not state["private"].get("mediaLookup"))
 
 
 def independent(call):
@@ -41,6 +42,36 @@ def independent(call):
     return key in field._READS or key in yuque._READS or key == database.CATALOG
 
 
+_TERM = re.compile(r"[一-鿿]{2,80}|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_HAN_SPACE = re.compile(r"(?<=[一-鿿])[ \t]+(?=[一-鿿])")
+
+
+def _terms(value, prompt):
+    """Prove each search term against the user's text, never a model paraphrase.
+
+    Word breaks within a literal Han phrase are harmless. Separate words
+    may also be selected from disjoint spans. Keep ASCII identifiers whole,
+    require a fresh occurrence per term, and never concatenate partial words.
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    literal = _HAN_SPACE.sub("", value)
+    if literal in _HAN_SPACE.sub("", prompt) and re.fullmatch("[一-鿿]+", literal):
+        return True
+    terms = re.split(r"[ \t]+", value)
+    if not 1 <= len(terms) <= 8 or any(not _TERM.fullmatch(t) for t in terms):
+        return False
+    for term in sorted(terms, key=len, reverse=True):
+        pattern = re.escape(term)
+        if term.isascii():
+            pattern = r"(?<![A-Za-z0-9_.-])" + pattern + r"(?![A-Za-z0-9_.-])"
+        match = re.search(pattern, prompt)
+        if not match:
+            return False
+        prompt = prompt[:match.start()] + "\0" + prompt[match.end():]
+    return True
+
+
 def _scalar(name, value, schema, domain, prompt):
     if value is None or type(value) is bool or value in schema.get("enum", ()):
         return True
@@ -52,17 +83,12 @@ def _scalar(name, value, schema, domain, prompt):
     if name in ("page", "size", "limit", "offset", "row_offset", "text_limit", "max_chars", "max_rows",
                 "page_size", "last_days", "top_n", "days", "text_offset") and type(value) is int:
         return True
+    if domain == "yuque" and name in {"query", "keyword"} and value:
+        if _terms(value, prompt):
+            return True
+        return bool(re.search(r"(?<![a-zA-Z0-9_.-])" + re.escape(str(value)) + r"(?![a-zA-Z0-9_.-])", prompt))
     if not value or re.search(r"(?<![a-zA-Z0-9_])" + re.escape(str(value)) + r"(?![a-zA-Z0-9_])", prompt):
         return True
-    if domain == "yuque" and name in {"query", "keyword"} and isinstance(value, str):
-        # Tokenizing an original phrase between Han characters does not
-        # introduce words. Preserve identifiers and all other boundaries.
-        boundary = r"(?<=[一-鿿])[ \t]+(?=[一-鿿])"
-        joined = re.sub(boundary, "", value)
-        if (joined != value or re.search(boundary, prompt)) and re.search(
-                r"(?<![a-zA-Z0-9_])" + re.escape(joined) + r"(?![a-zA-Z0-9_])",
-                re.sub(boundary, "", prompt)):
-            return True
     if domain == "oa" and name.endswith("Ref"):
         return True  # OA independently resolves the exact opaque locator
     if domain == "smartlight":
@@ -85,6 +111,8 @@ def _scalar(name, value, schema, domain, prompt):
 
 def _foreign(state, key, args):
     domain = catalog.domain(key)
+    if not links.permits_search(state, key, args):
+        return True
     if key == links.READ and not links.permits_content(state["view"]["prompt"]):
         return True
     if only := state.get("isolated"):
@@ -125,6 +153,11 @@ def _foreign(state, key, args):
                 # Checked by validate_source; stripped before service.invoke.
                 args = {k: v for k, v in args.items() if k != "project_code"}
     prompt = catalog.unquoted(state["view"]["prompt"])
+    if domain == "yuque" and key in links.DOCUMENT_LISTS:
+        from .conversation_tool_yuque import _HEADER, _URL, redact_sensitive_text
+        if statement := catalog.statement(prompt):
+            prompt = prompt.replace(statement, "\0")
+        prompt = _HEADER.sub("\0", _URL.sub("\0", redact_sensitive_text(prompt)[0]))
     return not _scalar("", args, schema, domain, prompt)
 
 
@@ -148,13 +181,18 @@ def _invalid(state, call):
         text = "项目编码须来自用户原文、已引用文稿或当前泰华返回的项目字段。"
     elif call["key"] in ("oa_workflow_done_list", "oa_workflow_sent_list"):
         text = "每次选择一个时间段，传 temporal 或起止日期，两者不能混用。"
-    return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text)
+    return links.corrections(state, call["key"], args,
+                             dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text))
 
 
 def reserve(db, service, token, row, host, state, calls):
     """Return per-call errors and whether these reads may run concurrently."""
     errors, reads, bindings = {}, [], []
     visible = catalog.visible(state)
+    if state.get("analysis", {}).get("mode") == "pause":
+        from . import conversation_tool_progress as progress
+        progress.preflight(state, calls)
+    links.record_display(state)
     pure = all(independent(c) for c in calls)
     separable = all(independent(c) or c["key"] in _PLATFORM_READS for c in calls)
     if not separable and len(calls) > 1:
@@ -190,6 +228,9 @@ def reserve(db, service, token, row, host, state, calls):
                     errors[i]["constraint"] += ("项目编码请用 project_code 在本地筛选，不要将文稿内容传入 keyword。")
                 elif key == links.READ:
                     errors[i]["constraint"] += "请从语雀检索或目录结果取文档 id，按字符串传入 document，或照抄对应 link。"
+                elif key in links.DOCUMENT_LISTS:
+                    errors[i]["constraint"] += "可用空格分隔用户原话中的检索词，完整保留编码。"
+                links.corrections(state, key, args, errors[i])
                 continue
             if key == "read_result":
                 catalog.page(state, args["resultRef"], args.get("offset", 0), fields=args.get("fields"))

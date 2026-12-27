@@ -14,6 +14,7 @@ from agentbridge.adapters.smartlight import (
 )
 from agentbridge.adapters.taihua import _normalize_team_log_dates, build_taihua_capability_registry
 from .conversation_tasks import _authorize
+from .conversation_tool_evidence import field_roles
 from .conversation_tool_field_projection import project
 
 
@@ -427,7 +428,10 @@ def execute(service, host, credential, row, state, key, args, call_id):
                 code = item.get("projectCode" if key in LOG_LISTS else "code")
                 if isinstance(code, str) and re.fullmatch(_CODE["pattern"], code):
                     state["private"].setdefault("projectCodes", {})[code] = True
-        return {"status": "succeeded", "result": result}
+        output = {"status": "succeeded", "result": result}
+        if state.get("route", {}).get("autonomy") and (roles := field_roles(_READS[canonical], result)):
+            output["fieldRoles"] = roles
+        return output
     code = (response.get("error") or {}).get("code")
     if code == "LOGIN_REQUIRED":
         return login

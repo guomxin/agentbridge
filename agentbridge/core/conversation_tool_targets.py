@@ -22,6 +22,14 @@ def _eligible(state):
             and not re.search("不保存|不记录|不记忆", state["view"]["prompt"]))
 
 
+_DAY = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+
+
+def _day(item):
+    match = _DAY.match(str(item.get("date") or ""))
+    return match[0] if match else None
+
+
 def _positioned(rows, answer):
     """Ordinal references require a complete ordered presentation, even if the query had another order."""
     numbers = list(re.finditer(r"(?:^|[。；\n])\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*", answer))
@@ -31,6 +39,12 @@ def _positioned(rows, answer):
     for start, end in zip(numbers, [m.start() for m in numbers[1:]] + [len(answer)]):
         line = answer[start.end():end]
         matches = [ref for ref, row in rows.items() if resume._shown_title(line, row["title"])]
+        if len(matches) > 1 and len({rows[r]["title"] for r in matches}) == 1:
+            # A date disambiguates only if all competing records supply
+            # one, and the numbered line itself displays just that date.
+            dates = _DAY.findall(line)
+            if len(dates) == 1 and all(_day(rows[r]) for r in matches):
+                matches = [r for r in matches if _day(rows[r]) == dates[0]]
         if len(matches) != 1 or matches[0] in refs:
             return {}
         refs.extend(matches)
@@ -47,10 +61,12 @@ def _shown(state, answer):
     rows = {}
     for ref, entry in candidates.items():
         title, kind = entry["title"], entry["kind"]
-        if (titles[title] > 1 or answer.count(title) != 1
+        repeated = titles[title] > 1
+        if (answer.count(title) != titles[title]
+                or repeated and any(r not in positions for r, v in candidates.items() if v["title"] == title)
                 or ref not in positions and not resume._shown_title(answer, title)):
             continue
-        rows[ref] = dict(kind=kind, title=title, target=entry[_ALLOWED[kind][2]],
+        rows[ref] = dict(kind=kind, title=title, repeated=repeated, target=entry[_ALLOWED[kind][2]],
                          date=entry.get("date"), position=positions.get(ref),
                          unique=sum(v["kind"] == kind for v in candidates.values()) == 1)
     return rows
@@ -99,12 +115,17 @@ def target(state, ref, kind, prompt):
     item = shown.get(ref)
     if not item or item["kind"] != kind:
         raise ValueError
-    if any(key != ref and other["title"] in prompt for key, other in shown.items()):
+    if any(other["title"] != item["title"] and other["title"] in prompt for other in shown.values()):
+        raise ValueError
+    dates = _DAY.findall(prompt)
+    if dates and dates != [_day(item)]:
         raise ValueError
     numbers = proposed_ordinals(re.sub(r"(第\s*[一二三四五六七八九十百0-9]+\s*)份", r"\1条", prompt))
     if numbers:
         if numbers != [item["position"]]:
             raise ValueError
+    elif item.get("repeated") and (not dates or item["title"] not in prompt):
+        raise ValueError
     elif item["title"] not in prompt:
         # Only an unqualified deictic may point to the sole result. A
         # different named application must never match just by recency.

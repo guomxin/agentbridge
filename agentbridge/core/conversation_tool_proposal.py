@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from . import conversation_tool_catalog as catalog, conversation_tool_prepare as prepare
 from . import conversation_tool_oa as oa, conversation_tool_targets as targets
+from . import conversation_tool_form_evidence as evidence
 from .conversation_controls import enabled
 from .conversation_tool_time import bounds
 from .conversation_tasks import _require
@@ -152,14 +153,30 @@ _IDS = re.compile(r"(?:编号|#)\s*[:：]?\s*(-?[0-9A-Za-z][0-9A-Za-z_-]{0,255})
 _ROOM_NUMBER = re.compile(r"[一二三四五六七八九十百零两0-9]+号会议室")
 
 
+def _command(clause, scope):
+    verb, *roles = scope
+    action = re.search(verb, clause, re.I)
+    if not action or not all(re.search(role, clause, re.I) for role in roles):
+        return False
+    # A field label, historical description or lookup is not an instruction.
+    prefix = clause[:action.start()]
+    if re.search(r"查看|查询|查一下|看看|分析|比较|讨论|说明|示范|复盘|预览|预检|记录|历史|材料|"
+                 r"已经|曾经|之前|上次|是谁|关于|主题|标题|内容|指令|(?<![0-9])[:：=]", prefix):
+        return False
+    return not re.search(r"的方法|的步骤|的流程|的条件|的记录|的历史|的示范|的说明", clause[action.end():])
+
+
 def _requested(cap, prompt):
     if cap in _DIRECT:
         # These operations lead directly to a pending authorization, never
         # a draft editor. Keep the original exact request contract.
         original = prepare.parse(prompt, created=0)
         return bool(original and original.capability == cap)
-    text = re.sub(r"\s+", "", catalog.unquoted(prompt))
-    if _PROHIBITED.search(text) or not all(re.search(s, text, re.I) for s in _SCOPE[cap]):
+    text = re.sub(r"[ \t]+", "", catalog.unquoted(prompt))
+    # A request to prepare one object does not authorize a neighbouring
+    # query, example or comparison merely mentioning another object.
+    clauses = re.split(r"[，,。；;！!\n]|(?:同时|另外|然后|以及|并且)", text)
+    if _PROHIBITED.search(text) or not any(_command(clause, _SCOPE[cap]) for clause in clauses):
         return False
     if cap in (TRIP, LEAVE) and "正式提交" in text or cap in (TRIP_SUBMIT, LEAVE_SUBMIT) and "草稿" in text:
         return False
@@ -189,7 +206,7 @@ def _target(cap, state, args, prompt):
 
 def _form(cap, state, args, prompt, created):
     """Resolve proposed values with their own evidence, independent of clause order."""
-    prompt = catalog.unquoted(prompt)
+    original, prompt = prompt, catalog.unquoted(prompt)
     data = {k: v for k, v in args.items() if k != "mode"}
     target, schedule, room = "", (), ""
     if cap in prepare._TARGETS:
@@ -201,11 +218,6 @@ def _form(cap, state, args, prompt, created):
         schedule = (prepare._day(dates[0], created).isoformat(),)
         if data.pop("log_date", schedule[0]) != schedule[0]:
             raise ValueError
-        if "hours" in data:
-            values = re.findall(r"(?<![0-9.])([0-9]{1,2}(?:\.\d+)?)\s*(?:个)?小时", prompt)
-            if (len(values) != 1 or float(values[0]) != data["hours"]
-                    or data["hours"] < 0.5 or data["hours"] % 0.5):
-                raise ValueError
     if cap in (prepare.ROOM, prepare.MEETING) or _ENDS.keys() & data.keys():
         checked = bounds(prompt, created)
         if any(data.get(k, value) != value for k, value in zip(_ENDS, checked, strict=True)):
@@ -227,9 +239,7 @@ def _form(cap, state, args, prompt, created):
                 if len(matches) != 1 or (room and not _meeting_room_name_matches(matches[0], room)):
                     raise ValueError
                 room = room or matches[0]
-    for k, value in data.items():
-        if k not in _ENDS and k != "hours" and value not in prompt:
-            raise ValueError
+    evidence.check(prompt, data, _FIELDS[cap], original=original)
     return prepare.Form(cap, target=target, schedule=schedule, room=room, ordinary=tuple(sorted(data.items())))
 
 
@@ -257,12 +267,13 @@ def execute(service, host, token, row, state, key, args, call_id):
 
     try:
         proposed = resolve_form()
-    except ValueError:
+    except ValueError as exc:
+        issues = getattr(exc, "issues", {})
         if args["mode"] == "preview":
             return dict(status="succeeded", result=dict(preview=True, created=False, submitted=False,
-                        verified=False, proposed={k: v for k, v in args.items() if k != "mode"},
+                        verified=False, fieldsToCheck=issues, proposed={k: v for k, v in args.items() if k != "mode"},
                         note="仅是建议。尚不能依本人原话及引用核对，未创建核对卡。"))
-        return dict(status="clarification_required", executed=False, canRevise=True,
+        return dict(status="clarification_required", executed=False, canRevise=True, fieldsToCheck=issues,
                     constraint="请核对本人原话中的字段、日期时段和所选清单引用。缺项可补查或仅追问，未建卡。")
     if args["mode"] == "preview" or not _requested(cap, prompt):
         return dict(status="succeeded", result=dict(preview=True, created=False, submitted=False,

@@ -216,9 +216,10 @@ def _adapter_for_key(key):
 
 def legacy_request(message, route):
     if route.get("autonomy"):
-        # Existing deployments without the named service still have their legacy path.
-        names = [name for name, pattern in TOPICS.items() if re.search(pattern, message, re.I)]
-        if all(route.get(name) for name in names):
+        # Preserve fallback when none of the named systems has a native
+        # adapter. An absent sibling cannot suppress a working read path.
+        names = [name for name, pattern in TOPICS.items() if re.search(pattern, unquoted(message), re.I)]
+        if not names or any(route.get(name) for name in names):
             return False
     if route.get(topic(message)):
         return False
@@ -390,7 +391,7 @@ def audience(service, token, tools, route, message):
     # Use exact function grants on the receiving endpoint. An explicit change of
     # topic also starts a fresh business scope, without discarding ordinary chat.
     keys = {t["name"] for t in tools}
-    result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=topic(message))
+    result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=None if route.get("autonomy") else topic(message))
     if route.get("autonomy"):
         result["autonomy"] = True
     if route.get("links"):

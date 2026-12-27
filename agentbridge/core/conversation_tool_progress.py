@@ -125,11 +125,16 @@ def start(db, service, row, state, audience):
         return False  # general read receipts provide cross-tool reuse without a forced analysis workflow
     if staged and (not _PAUSE.search(text) or not enabled("derived-read") or not enabled("presentation-use")):
         return False
-    domain = catalog.topic(text)
-    reads = _SNAPSHOTS if route.get("autonomy") else _READS
-    keys = [k for k in state["index"] if k in reads and catalog.domain(k) == domain]
-    if (not keys or not route.get(domain) or state["domain"] not in (None, domain)
-            or store.joined(db, row["id"])):
+    if route.get("autonomy"):
+        # A pause describes *when* to stop. Its sources come from the actual
+        # first group, each independently authorized by the normal read path.
+        keys = [k for k in state["index"] if k in _SNAPSHOTS]
+    else:
+        domain = catalog.topic(text)
+        if not route.get(domain) or state["domain"] not in (None, domain) or store.joined(db, row["id"]):
+            return False
+        keys = [k for k in state["index"] if k in _READS and catalog.domain(k) == domain]
+    if not keys:
         return False
     state["analysisTools"] = [*keys, *sorted(catalog.NAVIGATION)]
     state["analysis"] = dict(mode="pause" if staged else "foreground", known={},
@@ -226,7 +231,7 @@ def pause(db, state, claim, outputs):
         return "本组结果超过可保留的分析范围，未保存进度，请缩小查询范围。"
     analysis.update(expires=expires, data=data)
     state["private"]["resumeExpiry"] = expires
-    label = catalog.LABELS[state["domain"]]
+    label = "、".join(dict.fromkeys(catalog.LABELS[catalog.domain(c["key"])] for c, _ in reads))
     return (f"已完成{label}的 {len(data)} 项只读查询，按要求暂停，尚未归纳。"
             f"请在北京时间 {_local(expires)} 前在本会话发送“继续分析”，可换宿主。")
 

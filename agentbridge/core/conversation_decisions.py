@@ -426,7 +426,12 @@ def _can_read_independently(db, claim, decision):
     # Only the user's own request can supply another independent clause.
     # No reply payload, list or embedded material is copied into this turn.
     text = tool_catalog.unquoted(claim.message)
-    return len([p for p in intents._SPLIT.split(text) if p.strip()]) > 1
+    if len([p for p in intents._SPLIT.split(text) if p.strip()]) > 1:
+        return True
+    # An explicit read and a conflicting action can share a single clause.
+    # Never use the quoted payload as the independent read request.
+    actions = set(intents.parse(text, allow_document_reads=True).actions)
+    return "read" in actions and "task" in actions
 
 
 def _restricted_request(claim):
@@ -481,9 +486,11 @@ def _prepare(db, service, claim, decision):
         from . import conversation_tool_authoring, conversation_tool_drafts
         if conversation_tool_authoring.explicit_sample(claim.message):
             draft_action = "sample"
+        elif route.get("autonomy") and conversation_tool_authoring.explicit_trials(claim.message):
+            draft_action = "trials"
         elif route["host"] == "openclaw":
             draft_action = conversation_tool_drafts.explicit(claim.message)
-        if draft_action in ("import", "restore", "sample"):
+        if draft_action in ("import", "restore", "sample", "trials"):
             row["draft_action"] = draft_action
     if (not decision or writing) and not row.get("draft_action"):
         notice, reference = conversation_documents.plan(

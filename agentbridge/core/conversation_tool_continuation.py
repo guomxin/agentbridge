@@ -43,7 +43,7 @@ def _authorized(db, service, row, parent, data, *, switch="links"):
     return True
 
 
-def load(db, service, row, parent, audience, *, historical=False):
+def load(db, service, row, parent, audience, *, historical=False, snapshots_only=False):
     # Only a separately authorized history selection may look past the prior
     # ticket. Positional choices and checkpoint transfers always require it.
     from . import conversation_decisions as decisions
@@ -61,15 +61,23 @@ def load(db, service, row, parent, audience, *, historical=False):
     value = store.unseal(service, dict(turn="resume/" + tid, sealed=record["sealed"]))
     # This table also contains ordinary, non-transferable file references.
     if (not {"binding", "grant", "expires", "answer"} <= value.keys()
-            or value["answer"] != catalog.digest(parent["answer"])
-            or value["expires"] != record["expires"] or not _authorized(db, service, row, parent, value)):
+            or value["answer"] != catalog.digest(parent["answer"]) or value["expires"] != record["expires"]):
         return
-    return value
+    if snapshots_only and value["grant"] != service.user_grants.get(row["subject"])["revision"]:
+        import json
+        from .conversation_tool_revalidation import renew
+        options = db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (tid,)).fetchone()
+        value = renew(db, service, parent, store.run(db, tid), json.loads(options[0]),
+                      service.skill_catalog_stamps(row["subject"]))
+    if value and _authorized(db, service, row, parent, value):
+        return value
 
 
 def proof(db, parent, value):
     from .conversation_tool_links import dependencies
     tid = parent["id"]
+    if "renewedPin" in value:
+        return dict(parent=tid, pins=[value["renewedPin"]], binding=value["binding"], grant=value["grant"])
     pins = []
     for source, pin in store.protected(db, tid):
         pins.append((store.scope_of(pin), pin.split(":", 1)[-1]))

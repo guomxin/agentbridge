@@ -2,9 +2,11 @@
 import json
 import re
 import unicodedata
+from itertools import islice
 from uuid import uuid4
 
 from . import conversation_tool_catalog as catalog
+from . import conversation_tool_link_pages as pages
 
 SEARCH = "yuque_document_search"
 READ = "yuque_document_read"
@@ -30,20 +32,97 @@ _OTHER_ACTION = re.compile(
     rf"(?:(?:把|将)?{_OUTPUT})?(?:给{_PEOPLE})?"
     rf"(?:提交|申请|办理|保存|导出|发布|发送|转发|通知|发){_OUTPUT}?"
     rf"(?:给?{_PEOPLE})?(?=$|[，,。！？、；;])")
-_NO_LINK = re.compile(
-    r"禁止|不允许|无需|不得|仅限|不用|不查|请勿|先别|别查|不要|暂不|暂缓|取消|"
-    r"翻译|转述|复述|举例|假设|示例|提示词|不传|不外发|不联查|不跨|只限|"
-    r"独立查询|分别查|各自查|只查(?!不)|仅查(?!不)|不准|不许|别传|不共享|不关联|"
-    r"(?:不|勿|别)(?:把|将|可|能|应|向|给|送|发|使用|用|提供|透露|共享)")
-# A qualification about what the evidence proves is not an instruction
-# about moving data. Keep every other negation, even in the same sentence.
-_EVIDENCE_LIMIT = re.compile(
-    r"不(?:能|可(?:以)?|应(?:该)?)"
-    r"(?![^，,。！？；;、]*(?:传|发送|共享|带入|转交|转给|透露|提供|提交|录入|输入|调用|交给|用作))"
-    r"(?=(?:直接|完全|独立|据此|准确|明确|充分|轻易|武断地?)*"
-    r"(?:断定|确定|确认|证实|证明|核实|判定|判断|认定|推断|推定|下结论|得出结论|排除))")
 _BODY = r"(?:正文|全文|内文|文档内容|原文|文章内容|文档详情|文档|文章)"
-_NEGATIVE = r"(?:禁止|请勿|别|勿|无需|暂缓|不(?:允许|能|可(?:以)?|应(?:该)?|必|用|需要?|准|许|得|要)?)"
+_NEGATIVE = r"(?:严禁|禁止|请勿|别|勿|无需|暂缓|不(?:允许|能|可(?:以)?|应(?:该)?|必|用|需要?|准|许|得|要)?)"
+_NO_LINK = re.compile(r"翻译|转述|复述|举例|假设|示例|提示词|取消|仅限|只限|独立查|分别查|各自查|只查(?!不)|仅查(?!不)")
+_DENY = re.compile(
+    r"严禁|禁用|禁止|勿|无需|暂缓|不得|不许|不准|不允许|不要|不能|不可|不应|不必|不用|(?<!分)别|"
+    r"不(?=在|去|按|用|让|拿|把|将|向|给|查|搜|检索|访问|传|带|发|转|送|共享|关联|联查|跨|外发|提供|透露)")
+_BINDING_ACTION = re.compile(
+    r"查|检索|搜|访问|传|转交|转给|共享|关联|联查|跨|外发|带|交给|提供|透露|披露|泄[露漏]|"
+    r"输入|写入|录入|调用|使用|用作|用于|发送|提交|给(?!出)|送|抄|复制|转发|发出")
+_BINDING_OBJECT = {
+    "device": re.compile(r"型号|机型|model", re.I),
+    "deviceCode": re.compile(r"设备(?:编码|编号)|deviceCode", re.I),
+    "project": re.compile(r"项目(?:名|全称)|projectName", re.I),
+    "projectCode": re.compile(r"项目(?:编码|编号)|projectCode", re.I),
+}
+_RECIPIENT = {domain: re.compile(r"(?:^|在|到|给|向|至|去|查|搜|查询|检索|访问)" + name, re.I)
+              for domain, name in catalog._SYSTEMS.items()}
+
+
+def _restrictions(prompt):
+    """Read prohibitions as a clause, not as a fixed verb-object order.
+
+    A specific restriction may name its receiving service before the verb
+    and the field after it, or vice versa. Ambiguous recipients or fields
+    restrict the whole transfer. A delivery-only limit is handled separately.
+    """
+    text = re.sub(r"[ \t“”‘’「」《》]", "", unicodedata.normalize("NFKC", prompt))
+    for clause in re.split(r"[,。;!?\n]", _OTHER_ACTION.sub("", text)):
+        if _NO_LINK.search(clause):
+            yield set(), set(), ""
+        if not (ban := _DENY.search(clause)):
+            continue
+        action = clause[ban.start():]
+        fields = {kind for kind, rule in _BINDING_OBJECT.items() if rule.search(clause)}
+        if (not _BINDING_ACTION.search(action)
+                and not re.search(r"禁用|禁止|严禁|(?:不|别|勿)(?:要|再)?(?:用|拿|按|把|将|向|发)", action)):
+            continue
+        targets = {name for name, rule in _RECIPIENT.items() if rule.search(clause)}
+        mentions = {name for name, rule in catalog._SYSTEMS.items() if re.search(rule, clause, re.I)}
+        if len(targets) != 1 or len(mentions) != 1 or "跨" in clause:
+            targets, fields = set(), set()
+        yield targets, fields, clause
+
+
+def permits_search(state, tool, args):
+    """Use the same policy for literal arguments, field references and hints."""
+    if tool not in _RECEIVERS or tool == READ:
+        return True
+    return all(_search_value(state, catalog.domain(tool), args[name])
+               for name in _RECEIVERS[tool] if args.get(name))
+
+
+def _search_value(state, target, value):
+    """A condition mentioned in a restriction cannot authorize a search.
+
+    Check literal and segmented terms even if the same word also occurs in
+    positive user text. Do not let an earlier positive mention win.
+    """
+    value = unicodedata.normalize("NFKC", value).casefold()
+    words = re.findall(r"[一-鿿]+|[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+    if not words:
+        return True
+    restricted = set()
+    for targets, fields, clause in _restrictions(state["view"]["prompt"]):
+        if not clause or targets and target not in targets:
+            continue
+        restricted.update(fields or {kind for kind, label in _BINDING_OBJECT.items() if label.search(clause)})
+        # A model may omit even the spaces between the selected words.
+        text = clause.casefold()
+        for word in words:
+            if word in text or (not word.isascii() and any(word[i:i+2] in text for i in range(len(word)-1))):
+                return False
+    # Repeating a prohibited field as an original string or relabelling it
+    # via another column does not cancel the user's destination restriction.
+    if restricted:
+        for ref, displayed in state.get("shownFields", {}).items():
+            collection, fields = _FIELDS[state["fieldSources"][ref]]
+            for field, indices in displayed.items():
+                if fields[field] in restricted:
+                    rows = pages.rows(json.loads(state["refs"][ref])["result"], collection)
+                    if any(str(rows[i][field]).strip().casefold() in value for i in indices):
+                        return False
+    return True
+
+
+def _permitted_value(state, tool, value):
+    return (tool == READ or not state["route"].get("autonomy")
+            or not state["private"].get("deniedKinds", {}).get(catalog.domain(tool))
+            or _search_value(state, catalog.domain(tool), value))
+
+
 _READ_ACTION = r"(?:再|去|继续|实际|进一步|直接|进行)*(?:打开|展开|读(?:取)?|阅读|看|查看|访问|查阅|加载|提取|使用|获取|查)"
 _BODY_LIMIT = re.compile(
     rf"{_NEGATIVE}{_READ_ACTION}[^,。;!?、]{{0,16}}{_BODY}|"
@@ -61,9 +140,9 @@ def permits_content(prompt):
 # are never producers, even if they have the expected field names.
 _FIELDS = {
     "smartlight_rtu_status_list": ("items", {"model": "device", "code": "deviceCode"}),
-    "smartlight_asset_search": ("items", {"model": "device"}),
-    "smartlight_asset_detail": ("detail", {"model": "device"}),
-    "smartlight_energy_record_list": ("items", {"productModel": "device"}),
+    "smartlight_asset_search": ("items", {"model": "device", "code": "deviceCode"}),
+    "smartlight_asset_detail": ("detail", {"model": "device", "code": "deviceCode"}),
+    "smartlight_energy_record_list": ("items", {"productModel": "device", "deviceCode": "deviceCode"}),
     "smartlight_alarm_list": ("items", {"deviceCode": "deviceCode"}),
     "smartlight_alarm_analysis": ("recentRecords", {"deviceCode": "deviceCode"}),
     "smartlight_maintenance_record_list": ("items", {"deviceCode": "deviceCode"}),
@@ -74,20 +153,22 @@ _FIELDS = {
     SEARCH: ("items", {"id": "document"}),
     "yuque_document_catalog": ("items", {"id": "document"}),
 }
+_KEYWORDS = frozenset({"device", "project", "deviceCode", "projectCode"})
 _RECEIVERS = {
-    SEARCH: ("query", {"device", "project"}),
-    "yuque_document_catalog": ("keyword", {"device", "project"}),
-    READ: ("document", {"document"}),
-    PROJECT: ("keyword", {"project", "projectCode"}),
-    "smartlight_maintenance_record_list": ("keyword", {"deviceCode"}),
-    "smartlight_alarm_list": ("keyword", {"deviceCode"}),
-    "smartlight_rtu_status_list": ("model", {"device"}),
+    SEARCH: {"query": _KEYWORDS},
+    "yuque_document_catalog": {"keyword": _KEYWORDS},
+    READ: {"document": {"document"}},
+    PROJECT: {"keyword": {"project", "projectCode"}},
+    "smartlight_maintenance_record_list": {"keyword": {"deviceCode"}},
+    "smartlight_alarm_list": {"keyword": {"deviceCode"}},
+    "smartlight_energy_record_list": {"keyword": {"deviceCode"}},
+    "smartlight_rtu_status_list": {"model": {"device"}, "keyword": {"deviceCode"}},
 }
 
 
 def _destinations(keys):
     types = {kind for key, (_, fields) in _FIELDS.items() if key in keys for kind in fields.values()}
-    return [key for key, (_, accepted) in _RECEIVERS.items() if key in keys and accepted.intersection(types)]
+    return [key for key, args in _RECEIVERS.items() if key in keys and any(t & types for t in args.values())]
 
 
 def definitions(keys, *, autonomous=False):
@@ -104,16 +185,21 @@ def definitions(keys, *, autonomous=False):
         fromRef=dict(type="string", pattern="^[a-f0-9]{32}$"),
         targetDomain=choices("yuque", "taihua"), purpose=choices("search", "read"))
     if autonomous:
-        tool["description"] = ("传返回对象中的完整 link，或用 fromRef=resultRef、rowIndex（本页从0起）、field、"
-                               "targetTool、targetArgument 选择关联。型号或项目名查语雀 query/目录 keyword，文档 id "
-                               "读 document，项目名或编码查泰华项目 keyword，设备编码查照明维修或告警 keyword，"
-                               "型号查 RTU model。不能传原值。命中不代表同一对象。")
+        destinations = _destinations(keys)
+        kinds = {kind for key in destinations for types in _RECEIVERS[key].values() for kind in types}
+        tool["description"] = ("按业务需要选取已查结果中的完整 link 或 links 中的一项。fromRef=resultRef 时，"
+                               "要传 rowIndex（本页从0起，可改选已见行）、field、targetTool 和 targetArgument。"
+                               "只按真实来源列检索，不能转传原值。用户原话中的检索词可用空格分开直接查语雀。"
+                               "命中仅为候选，编码相同也不能认定为同一对象。")
         tool["parameters"]["required"] = ["fromRef", "field"]
         tool["parameters"]["properties"].update(
             rowIndex=dict(type="integer", minimum=0),
-            field=choices(*sorted({f for key, (_, fields) in _FIELDS.items() if key in keys for f in fields})),
-            transform=choices("trim"), targetTool=choices(*_destinations(keys)),
-            targetArgument=choices("query", "keyword", "document", "model"))
+            field=choices(*sorted({f for key, (_, fields) in _FIELDS.items() if key in keys
+                                   for f, kind in fields.items() if kind in kinds})),
+            transform=choices("trim"), targetTool=choices(*destinations),
+            kind=choices(*sorted(kinds)),
+            targetDomain=choices(*sorted({catalog.domain(k) for k in destinations})),
+            targetArgument=choices(*sorted({arg for k in destinations for arg in _RECEIVERS[k]})))
     return [tool]
 
 
@@ -129,12 +215,9 @@ def dependencies(db, tid):
 
 
 def _intended(prompt, source, target, *, autonomous=False):
-    prompt = catalog.unquoted(prompt)
     if autonomous:
-        # A restriction on delivering an answer or changing a record is not
-        # a restriction on internal lookup. Keep unspecified prohibitions.
-        text = _OTHER_ACTION.sub("", re.sub(r"\s+", "", prompt))
-        return bool(text) and not _NO_LINK.search(_EVIDENCE_LIMIT.sub("", text))
+        return not any(not names or target in names for names, _, _ in _restrictions(prompt))
+    prompt = catalog.unquoted(prompt)
     if re.search(r"禁止|不允许|无需|不得|仅限|不用|不查|请勿|先别|别查|不要|暂不|暂缓|取消"
                  r"|翻译|转述|复述|举例|假设|示例|提示词|怎么|如何|能否|是否可以", prompt):
         return False
@@ -162,7 +245,11 @@ def prepare(service, subject, token, state):
         prompt = state["view"]["prompt"]
         navigate = READ in keys and DOCUMENT_LISTS.intersection(keys) and permits_content(prompt)
         targets = {catalog.domain(key) for key in _destinations(keys) if key != READ}
-        targets = {target for target in targets if _intended(prompt, "", target, autonomous=True)}
+        denied = state["private"]["deniedKinds"] = {}
+        for names, fields, _ in _restrictions(prompt):
+            for target in targets & names if names else targets:
+                denied[target] = sorted(set(denied.get(target, ())) | (fields or _KEYWORDS))
+        targets = {target for target in targets if _KEYWORDS.difference(denied.get(target, ()))}
         pins = state["private"]["linkPins"] = {}
         for target in sorted(targets | ({"yuque"} if navigate else set())):
             try:
@@ -183,10 +270,13 @@ def prepare(service, subject, token, state):
         target: catalog.pin(service, subject, token, target, state["route"]["host"]) for target in targets}
 
 
-def _pin(state, tool):
+def _pin(state, tool, kind=None):
     if tool == READ and state["route"].get("autonomy") and not state.get("choice"):
         return state["private"].get("documentPin")
-    return state["private"].get("linkPins", {}).get(catalog.domain(tool))
+    target = catalog.domain(tool)
+    if kind in state["private"].get("deniedKinds", {}).get(target, ()):
+        return None
+    return state["private"].get("linkPins", {}).get(target)
 
 
 def _reading(prompt):
@@ -223,9 +313,13 @@ def document_link(state, args):
             or state.get("choice") or not _pin(state, READ)
             or args.keys() - {"document", "row_offset", "max_rows", "max_chars"}):
         return
-    for ref, (rule, value) in state["private"].get("objectLinks", {}).items():
-        if tuple(rule) == DOCUMENT and args["document"] == value:
-            return dict(kind="document", field="id", fromRef=ref, targetDomain="yuque", purpose="read")
+    for ref, fields in state.get("shownFields", {}).items():
+        if "id" not in fields or state["fieldSources"][ref] not in DOCUMENT_LISTS:
+            continue
+        rows = pages.rows(json.loads(state["refs"][ref])["result"], "items")
+        for index in fields["id"]:
+            if args["document"] == safe_value("document", rows[index].get("id")):
+                return dict(fromRef=ref, rowIndex=index, field="id", targetTool=READ, targetArgument="document")
 
 
 def offer(state, key, args, output):
@@ -236,14 +330,11 @@ def offer(state, key, args, output):
     rule = DOCUMENT if autonomous and key in DOCUMENT_LISTS else SOURCES.get(key)
     if (state.get("independentOnly") or "resolve_object" not in state["index"]
             or not rule or output.get("status") != "succeeded"
-            or rule != DOCUMENT and not _intended(state["view"]["prompt"], catalog.domain(key), rule[2],
-                                                   autonomous=autonomous)):
+            or not autonomous and not _intended(state["view"]["prompt"], catalog.domain(key), rule[2])):
         return
-    # Keep a compact shortcut for a named destination. Hosts can still
-    # choose any compatible target via resultRef after inspecting the page.
-    if autonomous and (not _pin(state, rule[-1])
-                       or state.get("analysis") or state.get("isolated")
-                       or (rule != DOCUMENT and not re.search(catalog.TOPICS[rule[2]], state["view"]["prompt"], re.I))):
+    # A shortcut is optional. All authorized destinations are discoverable
+    # from the actual fields, even when the user didn't name the system.
+    if autonomous and (not _pin(state, rule[-1], rule[0]) or state.get("analysis") or state.get("isolated")):
         return
     result = output["result"]
     if key == "database_execute":
@@ -255,8 +346,9 @@ def offer(state, key, args, output):
     else:
         items = result.get("items", [])
     for item in items:
-        if isinstance(item, dict):
-            reference(state, item, rule, item.get(rule[1]))
+        if isinstance(item, dict) and (value := safe_value(rule[0], item.get(rule[1]))):
+            if _permitted_value(state, rule[-1], value):
+                reference(state, item, rule, value)
 
 
 def register(state, call, ref):
@@ -273,6 +365,89 @@ def register(state, call, ref):
         state.setdefault("fieldSources", {})[ref] = key
 
 
+def _offered(state, ref, output):
+    source = state.get("fieldSources", {}).get(ref)
+    if source not in _FIELDS or state.get("isolated") or state.get("independentOnly"):
+        return {}
+    collection, fields = _FIELDS[source]
+    seen = {}
+    for index, item in pages.shown(state, ref, output, collection):
+        if not isinstance(item, dict):
+            continue
+        for field, kind in fields.items():
+            if safe_value(kind, item.get(field)):
+                seen.setdefault(field, []).append(index)
+    return seen
+
+
+def record_display(state):
+    """Trust the rendered view only after budgeting, never a pending batch."""
+    groups = state["view"].get("groups")
+    if not groups or not state.get("fieldSources") or state.get("isolated"):
+        return
+    for result in groups[-1]["results"]:
+        output = json.loads(result["content"])
+        ref = output.get("resultRef")
+        for field, indices in _offered(state, ref, output).items():
+            fields = state.setdefault("shownFields", {}).setdefault(ref, {})
+            fields[field] = sorted(set(fields.get(field, ())).union(indices))
+
+
+def _paths(state, ref, offered, target=None):
+    visible = catalog.visible(state)
+    if "resolve_object" not in visible or state.get("isolated") or state.get("independentOnly"):
+        return
+    source = state["fieldSources"][ref]
+    collection, fields = _FIELDS[source]
+    rows = pages.rows(json.loads(state["refs"][ref])["result"], collection)
+    for field, indices in offered.items():
+        kind = fields[field]
+        for tool, arguments in _RECEIVERS.items():
+            if tool not in visible or target and tool != target or not _pin(state, tool, kind):
+                continue
+            for argument, accepts in arguments.items():
+                if kind not in accepts:
+                    continue
+                for index in indices:
+                    if _permitted_value(state, tool, safe_value(kind, rows[index][field])):
+                        yield dict(fromRef=ref, rowIndex=index, field=field, targetTool=tool, targetArgument=argument)
+                        break
+
+
+def annotate(state, ref, output):
+    """Add bounded, directly callable examples to the wire copy, not to snapshots."""
+    offered = _offered(state, ref, output)
+    if offered:
+        _hints(state, output, _paths(state, ref, offered))
+
+
+def _hints(state, output, paths):
+    # One example per field and destination, not one per row. Cap recovery
+    # hints spanning many result pages as well as the ordinary success case.
+    calls = list(islice(paths, 10))
+    if calls:
+        output["links"] = calls
+        output["linkTool"] = "resolve_object"
+        if not any(t["name"] == "resolve_object" for t in state["view"]["tools"]):
+            output["loadLinkTool"] = {"describe": {"keys": ["resolve_object"]}}
+
+
+def corrections(state, key, args, error):
+    """Show authorized alternatives without reflecting any rejected values."""
+    if key not in _RECEIVERS and key != "resolve_object":
+        return error
+    shown = state.get("shownFields", {})
+    refs = list(reversed(shown))
+    if key == "resolve_object" and args.get("fromRef") in refs:
+        refs.remove(args["fromRef"])
+        refs.insert(0, args["fromRef"])
+    _hints(state, error, (path for ref in refs for path in
+                          _paths(state, ref, shown[ref], None if key == "resolve_object" else key)))
+    if error.get("links"):
+        error["constraint"] += "可选 links 中的一项交给 resolve_object。可按已见字段改选页内行号。"
+    return error
+
+
 def _page_mapping(state, args):
     ref, field = args["fromRef"], args["field"]
     source = state.get("fieldSources", {}).get(ref)
@@ -284,22 +459,22 @@ def _page_mapping(state, args):
         raise ValueError
     collection, fields = _FIELDS[source]
     kind = fields.get(field)
-    argument, accepted = _RECEIVERS[tool]
+    argument = args.get("targetArgument")
+    accepted = _RECEIVERS[tool].get(argument, ())
     domain = catalog.domain(tool)
     metadata = dict(kind=kind, targetDomain=domain, purpose="read" if tool == READ else "search")
-    if (kind not in accepted or args.get("targetArgument") != argument
+    if (kind not in accepted or index not in state.get("shownFields", {}).get(ref, {}).get(field, ())
             or any(k in args and args[k] != v for k, v in metadata.items())
-            or not _pin(state, tool)):
+            or not _pin(state, tool, kind)):
         raise ValueError
     raw = json.loads(state["refs"][ref])
-    rows = raw["result"].get(collection)
-    if isinstance(rows, dict):
-        rows = [rows]
-    if not isinstance(rows, list) or index >= len(rows) or not isinstance(rows[index], dict):
+    rows = pages.rows(raw["result"], collection)
+    if index >= len(rows) or not isinstance(rows[index], dict):
         raise ValueError
     value = safe_value(kind, rows[index].get(field))
-    if not value:
+    if not value or not _permitted_value(state, tool, value):
         raise ValueError
+    catalog.validate(catalog.visible(state), tool, {argument: value})
     return domain, tool, value
 
 
@@ -333,7 +508,7 @@ def mapping(state, args):
         if args != state["private"].get("chosenLink") or state["private"].get("selectedResult"):
             raise PermissionError
     elif autonomous:
-        if not _pin(state, tool):
+        if not _pin(state, tool, kind) or not _permitted_value(state, tool, value):
             raise PermissionError
     elif not _intended(state["view"]["prompt"], state["domain"], target):
         raise PermissionError
@@ -352,11 +527,14 @@ def execute(service, host, token, row, state, args, call_id):
     from . import conversation_tool_yuque as yuque, conversation_tool_field as field
     _, key, value = mapping(state, args)
     # The result remains bound to both sources, including subsequent candidates.
-    if key != READ or not state["route"].get("autonomy"):
+    source = state.get("fieldSources", {}).get(args["fromRef"])
+    same_domain = catalog.domain(source) == catalog.domain(key) if source else key == READ
+    if not same_domain or not state["route"].get("autonomy"):
         state["private"]["joined"] = True
     if state.get("choice"):
         state["private"]["selectedResult"] = True
-    params = {_RECEIVERS[key][0]: value}
+    argument = args.get("targetArgument") or next(iter(_RECEIVERS[key]))
+    params = {argument: value}
     if catalog.domain(key) in ("taihua", "smartlight"):
         result = field.execute(service, host, token, row, state, key, params, call_id)
     else:

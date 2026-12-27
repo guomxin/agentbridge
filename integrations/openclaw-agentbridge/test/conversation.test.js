@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -429,6 +430,22 @@ test("an uncertain upload or ACK stops the batch and cannot replay the document"
     assert.equal((await turn.dispatch()).queuedFinal,false);
     assert.equal(f.native.length,2);
     assert.deepEqual(await readdir(f.directory),[]);
+  }
+});
+
+test("Telegram emphasis preserves escaped content, original receipt and ambiguous literals", async () => {
+  for (const [answer, expected = answer] of [
+    ["**树**和**<i>&**。\n**3** 条", "<b>树</b>和<b>&lt;i&gt;&amp;</b>。\n<b>3</b> 条"],
+    ["**unfinished"], ["***literal***"], ["x **a * b**"], ["`**example**`"], ["\\**escaped**"],
+    ["**value**" + "a".repeat(3491)],
+  ]) {
+    const f = runtimeTelegram({open:{...SHARED,history:[],directReply:answer}});
+    await intake(f.plugin).dispatch();
+    assert.equal(f.native.length, 1);
+    assert.equal(f.native[0].text, expected);
+    assert.equal(f.calls.at(-1).action, "present");
+    assert.equal(f.calls.at(-1).data.complete, true);
+    assert.equal(f.calls.at(-1).data.answerHash, createHash("sha256").update(answer).digest("hex"));
   }
 });
 

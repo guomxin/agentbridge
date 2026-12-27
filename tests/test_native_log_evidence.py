@@ -116,3 +116,22 @@ def test_content_empty_read_has_valid_retry_and_followup(client):
     follow = client.open("改查2026-08-30的工作日志")
     assert "完成联调" in follow["skillSystem"]
     assert [(cap, args["start_date"]) for cap, args in client.reads] == [(CONTENT, "2026-08-29"), (CONTENT, "2026-08-30")]
+
+
+@pytest.mark.parametrize("question", ["再查今天的 OA 已办", "再看这周和上周的智慧照明告警", "再查下其他记录"])
+def test_recent_log_is_not_an_implicit_target_of_an_unresolved_request(client, monkeypatch, question):
+    from tests.test_conversation_skills import VERSION
+    from tests.support.native_tool_scenarios import mark_rendered
+
+    rule = dict(client.rule, database=True, oa=True, smartlight=True, autonomy=True)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([rule]))
+    bound = f"只使用技能 ID：log-review@{VERSION}，模式：review，来源：synthetic_logs，请求：" + B17
+    opened = client.open(bound)
+    assert _check(client, opened) and len(client.reads) == 1
+    _finish(client, opened, "当日完成联调。")
+    mark_rendered(client)
+    view = client.open(question)["toolSession"]
+    assert view["prompt"] == question
+    assert {"oa_workflow_done_list", "smartlight_alarm_list"} <= {t["name"] for t in view["tools"]}
+    assert len(client.reads) == 1
+    client.finish("已切换查询，尚未取数。")

@@ -32,6 +32,9 @@ _PROPOSAL = dict(type="object", additionalProperties=False, properties={
 
 def _tools(create, autonomous=False):
     changes = {"preview": _PROPOSAL} if create and autonomous else {}
+    choices = dict(changes, proposal=_PROPOSAL) if changes else {}
+    help_text = (" 可传 preview 仅比较，或按本人原话传 proposal。具名 Telegram 私聊提醒须从本轮 list 的"
+                 " endpointRefs 选择本人指定的全部宿主。已读同意只能来自本人。" if choices else "")
     return [
         _tool(LIST, "列出本人已设置的 OA 关注，非 OA 跟踪列表。续页保留状态筛选。",
               cursorRef=_REF, state=dict(type="string", enum=sorted(WATCH_STATES | {"all"})),
@@ -41,12 +44,12 @@ def _tools(create, autonomous=False):
                  "不会变更关注、发送或授权已读。" if changes else ""),
               ["watchRef"], watchRef=_REF, **changes),
         _tool(UPDATE, "仅按本人明确要求管理此前展示的关注。停止不会取消流程。"
-              + (_UPDATE_HELP if create else "当前只可暂停或停止。"),
+              + (_UPDATE_HELP if create else "当前只可暂停或停止。") + help_text,
               ["watchRef", "action", "expected_version"], watchRef=_REF,
               action=dict(type="string", enum=list(_ACTIONS) if create else ["pause", "stop"]),
-              expected_version=dict(type="integer", minimum=1)),
-        *([_tool(CREATE, "使用此前展示的 OA 历史行设置持续关注。由中央核对本人原话中的选项。" + _CREATE_HELP,
-                 ["rowRef"], rowRef=_REF)] if create else []),
+              expected_version=dict(type="integer", minimum=1), **choices),
+        *([_tool(CREATE, "使用此前展示的 OA 历史行设置持续关注。由中央核对本人原话中的选项。" + _CREATE_HELP + help_text,
+                 ["rowRef"], rowRef=_REF, **choices)] if create else []),
     ]
 
 
@@ -69,8 +72,10 @@ def validate(key, args):
     if key not in KEYS:
         raise PermissionError
     oa._validate(args, next(t["parameters"] for t in _tools(True, True) if t["name"] == key))
-    if "preview" in args:
-        preview = args["preview"]
+    if "preview" in args and "proposal" in args:
+        raise ValueError
+    if "preview" in args or "proposal" in args:
+        preview = args.get("preview", args.get("proposal"))
         if not preview or any(len(set(v)) != len(v) for v in preview.values() if isinstance(v, list)):
             raise ValueError
 
@@ -86,7 +91,7 @@ def preflight(service, subject, credential, row, state, key, args):
             key == CREATE or key == UPDATE and args["action"] not in ("pause", "stop"))):
         raise PermissionError
     _require(service, subject, credential, route)
-    if "preview" in args and not (route.get("autonomy") and route.get("watchCreate")):
+    if ("preview" in args or "proposal" in args) and not (route.get("autonomy") and route.get("watchCreate")):
         raise PermissionError
     if key == LIST:
         if "cursorRef" not in args:
@@ -108,7 +113,7 @@ def preflight(service, subject, credential, row, state, key, args):
     return source
 
 
-def _options(row, key, args, source, peers):
+def _options(row, key, args, source, peers, recipients=None):
     # Match complete clauses. Quoted examples, negations, conditional requests,
     # multiple targets and choices supplied by a model confer no authority.
     title = source["title"].strip()
@@ -146,6 +151,12 @@ def _options(row, key, args, source, peers):
             if row["channel"] != "telegram":
                 return None
             field, value = "endpoint_ids", [row["endpoint"]]
+        elif recipients and (named := re.fullmatch(
+                r"(?:仅|只)?(?:在)?([a-z]+(?:[、和与][a-z]+)*)(?:Telegram)?私聊(?:提醒|通知)", part, re.I)):
+            hosts = re.split("[、和与]", named[1].lower().removesuffix("telegram"))
+            if any(h not in recipients for h in hosts) or len(set(hosts)) != len(hosts):
+                return None
+            field, value = "endpoint_ids", [recipients[h] for h in hosts]
         elif re.fullmatch(r"(?:我)?(?:明确)?(?:同意|允许)关注(?:期间|检查时?)(?:可能)?(?:将|把)?(?:事项|流程)?(?:标为|标记为)已读", part):
             field, value = "allow_mark_read", True
         elif part == "撤销已读同意":
@@ -237,24 +248,83 @@ def _display_selection(row, state, key, args, source):
     return {**row, "prompt": (match[1] or "") + "关注《" + source["title"] + "》" + match[3]}
 
 
+def _command(row):
+    # Reorder only complete clauses; never mine a quoted example for a command.
+    text = row["prompt"].strip().rstrip("。！!")
+    parts = re.split(r"[,，;；](?![^《》]*》)", text)
+    heads = [i for i, part in enumerate(parts) if re.match(
+        r"^(?:请)?(?:帮我)?(?:暂停|停止|恢复|调整)?(?:关注(?:《|刚才|第|上面|上次)|《)", part.strip())]
+    if len(heads) == 1 and heads[0]:
+        parts.insert(0, parts.pop(heads[0]))
+        return dict(row, prompt="，".join(p.strip() for p in parts))
+    return row
+
+
+def _candidate(service, row, state, proposal):
+    # A turn-local reference is necessary, but cannot select the recipient
+    # by itself. The user must separately identify a unique active host.
+    refs = state["private"].get("watchEndpoints", {})
+    requested = proposal.get("endpointRefs", [])
+    if len(requested) > 8 or set(requested) - set(refs.values()):
+        raise ValueError
+    if not requested:
+        return {}, []
+    available = _endpoints(service, row, state)
+    hosts = {}
+    for identity, ref in refs.items():
+        if ref in available and available[ref]["channel"] == "telegram":
+            hosts.setdefault(available[ref]["host"], []).append(identity)
+    by_ref = {refs[e]: e for ids in hosts.values() for e in ids}
+    if set(requested) - by_ref.keys():
+        raise ValueError
+    return {h: ids[0] for h, ids in hosts.items() if len(ids) == 1}, [by_ref[r] for r in requested]
+
+
+def _verify_target(watches, subject, source):
+    target = watches.resolve_reference(subject, source["target_ref"])
+    if (target["collection"] != source["collection"] or target["source"]["title"] != source["title"]
+            or target["source"]["affair_id"] != source["affair_id"]):
+        raise PermissionError
+
+
 def _manage(service, row, state, key, args, source):
     subject, watches = row["subject"], service.business_watch
     peers = _resume(state)["rows" if key == CREATE else "watches"].values()
+    proposal = args.get("proposal", {})
+    recipients, ids = _candidate(service, row, state, proposal)
+    if "preview" in args:
+        candidate = args["preview"]
+        if key == CREATE:
+            _candidate(service, row, state, candidate)
+            _verify_target(watches, subject, source)
+            preview = dict(proposed=candidate, changed=False, sent=False, requiresConfirmation=True,
+                           markReadConsent=False)
+        else:
+            current = watches.get(subject, source["watch_id"])["watch"]
+            if current["version"] != source["version"]:
+                return {"status": "stale"}
+            preview = _preview(service, row, state, current, candidate)
+        return dict(status="succeeded", result=dict(preview=preview))
+    if state["route"].get("autonomy"):
+        row = _command(row)
     selected = _display_selection(row, state, key, args, source)
-    options = _options(selected, key, args, source, peers)
-    if options is None:
+    options = _options(selected, key, args, source, peers, recipients)
+    expected = dict(proposal)
+    if "endpointRefs" in expected:
+        del expected["endpointRefs"]
+        expected["endpoint_ids"] = ids
+    if options is None or any(
+            k not in options or (set(v) != set(options[k]) if isinstance(v, list) else v != options[k])
+            for k, v in expected.items()):
         return {"status": "confirmation_required", "nextStep": _CREATE_HELP if key == CREATE else _UPDATE_HELP}
     if state["private"].get("watchChanged"):
         return {"status": "already_processed"}
     if options.get("endpoint_ids"):
-        if not any(e["client_type"] == "telegram" and e["endpoint_id"] == row["endpoint"]
-                   for e in watches.options(subject)["endpoints"]):
+        if set(options["endpoint_ids"]) - {e["endpoint_id"] for e in watches.options(subject)["endpoints"]
+                                          if e["client_type"] == "telegram"}:
             raise PermissionError
     if key == CREATE:
-        target = watches.resolve_reference(subject, source["target_ref"])
-        if (target["collection"] != source["collection"] or target["source"]["title"] != source["title"]
-                or target["source"]["affair_id"] != source["affair_id"]):
-            raise PermissionError
+        _verify_target(watches, subject, source)
         options.update(target_ref=source["target_ref"], idempotency_key=digest(["native-watch", subject, row["id"]]))
         state["private"]["watchChanged"] = True
         outcome = watches.create(subject, options)
@@ -273,17 +343,29 @@ def _manage(service, row, state, key, args, source):
 
 
 def _endpoints(service, row, state):
-    """Expose opaque, turn-local choices. Never feed them to create/update."""
+    """Expose opaque, turn-local choices only. Never return downstream identifiers."""
     from uuid import uuid4
+    from .oa_daily_digest import check_digest_telegram_endpoint
     subject = row["subject"]
     owned = {e["endpoint_id"]: e for e in service.tasks.list_endpoints(
         user_subject=subject, active_only=True, limit=500)}
     refs = state["private"].setdefault("watchEndpoints", {})
+    stamps = state["private"].setdefault("watchEndpointProofs", {})
     options = {}
     for endpoint in service.business_watch.options(subject)["endpoints"]:
         identity = endpoint["endpoint_id"]
         if identity not in owned:
             continue
+        if endpoint["client_type"] == "telegram":
+            try:
+                with service.tasks._connect() as db:
+                    db.execute("BEGIN")
+                    checked = check_digest_telegram_endpoint(db, subject, identity)
+            except (ValueError, PermissionError):
+                continue
+            if stamps.get(identity) != checked["_binding_hash"]:
+                stamps[identity] = checked["_binding_hash"]
+                refs[identity] = uuid4().hex
         ref = refs.setdefault(identity, uuid4().hex)
         options[ref] = dict(endpointRef=ref, channel=endpoint["client_type"],
                             host=owned[identity]["agent_host"], current=identity == row["endpoint"])

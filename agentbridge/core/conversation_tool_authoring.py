@@ -44,7 +44,7 @@ _TOOLS = {
               "可传 contains、excludes 核对用词。不会保存草稿、登记试用、提交评测或送审。",
               ["proposal", "profile", "prompt"], proposal=_PROPOSAL, profile=_ID, prompt=_PROMPT,
               contains=_WORDS, excludes=_WORDS),
-        _tool(SAMPLE, "按本人要求在原入口隔离试用指定修订。只用合成问题，不调用业务工具。",
+        _tool(SAMPLE, "按本人要求在原入口隔离试用指定修订。只用合成问题。若本人同时要求试用与评测，可分步执行，始终绑定同一修订。",
               [*_DRAFT, "profile", "prompt"], **_DRAFT, profile=_ID, prompt=_PROMPT),
         _tool(EVALUATE, "按本人要求发起草稿独立评测。output 题须有 contains 或 excludes，trigger 须有 expected_trigger。",
               [*_DRAFT, "cases"], **_DRAFT, cases=dict(type="array", minItems=1, maxItems=12, items=_CASE),
@@ -233,6 +233,32 @@ def _authorize_change(authoring, owner, prompt, key, args):
         raise ValueError
 
 
+def _trials(prompt):
+    """Two independent, explicitly named trials on one existing draft.
+
+    Follow an ordered request literally. Without ordering, the host may
+    choose which runs first. Never include save, review or publication.
+    """
+    trial = "(?:" + _ACTION[SAMPLE] + "|" + _ACTION[EVALUATE] + ")"
+    prefix = r"(?:请|帮我|为我|先|现在|开始|独立|分别|同时|\s)*"
+    title = r'(?:我的)?助手草稿\s*(?:“[^“”\n]+”|「[^「」\n]+」|《[^《》\n]+》|"[^"\n]+"|' + drafts._UUID + ")"
+    target = title + r"(?:的)?(?:" + _REVISION.pattern + ")?"
+    match = re.fullmatch(prefix + "(?P<head>" + trial + ")(?P<left>" + target + ")?"
+                         r"\s*(?P<link>然后|再|接着|和|及|与|、|并且|并)\s*(?P<tail>" + trial + ")"
+                         "(?P<right>" + target + r")?[。！!\s]*", prompt.strip())
+    if not match or bool(match["left"]) == bool(match["right"]):
+        return None
+    keys = [SAMPLE if re.fullmatch(_ACTION[SAMPLE], match[k]) else EVALUATE for k in ("head", "tail")]
+    if keys[0] == keys[1]:
+        return None
+    ordered = "先" in prompt[:match.start("head")] or match["link"] in {"然后", "再", "接着"}
+    return match["head"] + (match["left"] or match["right"]), keys, ordered
+
+
+def explicit_trials(prompt):
+    return bool(_trials(prompt) and _REVISION.search(unquoted(prompt)))
+
+
 def _sequence(prompt):
     """Only extend one explicit command with isolated trial/evaluation of THAT revision.
 
@@ -252,25 +278,26 @@ def _sequence(prompt):
         if not matched or matched[0] in actions or EVALUATE in actions:
             return None
         actions.append(matched[0])
-    return parts[0], actions
+    return parts[0], actions, True
 
 
 def _authorize_step(authoring, owner, state, key, args):
     private = state["private"]
     prompt = state["view"]["prompt"]
-    sequence = _sequence(prompt) if state["route"].get("autonomy") else None
+    sequence = (_trials(prompt) or _sequence(prompt)) if state["route"].get("autonomy") else None
     if not sequence:
         if private.get("draftCommand"):
             raise PermissionError
         _authorize_change(authoring, owner, prompt, key, args)
         return
-    first, keys = sequence
+    first, keys, ordered = sequence
     completed = private.get("completedDraftActions", [])
-    if (completed != keys[:len(completed)] or len(completed) >= len(keys) or keys[len(completed)] != key
+    if (key not in keys or key in completed or not set(completed) <= set(keys)
+            or ordered and completed + [key] != keys[:len(completed) + 1]
             or private.get("draftCommand") != (completed[-1] if completed else None)):
         raise PermissionError
     if not completed:
-        _authorize_change(authoring, owner, first, key, args)
+        _authorize_change(authoring, owner, first, keys[0], args)
         return
     if private.get("draftTarget") != [args.get("draft_id"), args.get("expected_revision")]:
         raise ValueError

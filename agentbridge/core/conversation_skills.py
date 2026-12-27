@@ -521,17 +521,20 @@ def resolve(
             try:
                 worklog = conversation_worklog.parse(question, today=today)
             except conversation_worklog.WorkLogRequestError:
-                worklog = bool(re.search("填写|填报|填成|提交|准备|申请|草稿", question))
+                # An incomplete parse supplies neither a task nor an authorization.
+                worklog = None
             context = claim.row.get("context") or {}
             followup = log_followups.interpret(normalized)
-            # A tentative continuation such as "再查" cannot establish a log
-            # binding when a fresh request names a different business system.
-            if (followup and followup.action == "unresolved" and not context.get("selected")
-                    and not comments(normalized) and "日志" not in normalized):
-                from . import conversation_tool_catalog as tools
-                if any(re.search(pattern, tools.unquoted(question), re.I)
-                       for system, pattern in tools.TOPICS.items() if system != "database"):
-                    followup = None
+            # Tentative language cannot establish the object of a continuation.
+            # Preserve explicit citations, scope conflicts and source-only edits.
+            if followup and followup.action == "unresolved" and not context.get("selected"):
+                # A tentative match is not a reference, even if an unrelated
+                # log happens to be the last item in the conversation.
+                followup = None
+            elif followup and followup.action in {"unresolved", "read", "date", "switch"}:
+                with service.skills._connect() as db:
+                    db.execute("BEGIN")
+                    followup = log_followups._source(db, service, claim)
             if (not worklog and not conversation_pending.intent(question)
                     and not followup
                     and not (getattr(claim, "intent", None) and claim.intent.target)

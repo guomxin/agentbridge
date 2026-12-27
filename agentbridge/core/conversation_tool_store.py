@@ -254,13 +254,17 @@ def permitted(db, service, cur, options, proofs):
         if record["owner_hash"] != catalog.digest([subject, identity, cur["conversation"], cur["epoch"], cur["endpoint"]]):
             return False
         # The sealed run is disposable. Read-side proofs survive completion and feature rollback.
-        if not options.get("toolStamp") or options["toolStamp"] != catalog.digest(service.skill_catalog_stamps(subject)):
+        if not options.get("toolStamp"):
             return False
         conversation_tasks._authorize(service, subject, identity, set())
         if cur["state"] == "answered" and (
             record["phase"] != "answered" or options.get("toolEvidence") != evidence(db, record, cur["answer"])
         ):
             return False
+        stamps = service.skill_catalog_stamps(subject)
+        if options["toolStamp"] != catalog.digest(stamps):
+            from .conversation_tool_revalidation import renew
+            return bool(renew(db, service, cur, record, options, stamps))
         from .conversation_tool_links import dependencies
         for name, key, stamp in dependencies(db, tid):
             if (catalog.domain(key) != (scope_domain(name) if multi else name)

@@ -41,8 +41,11 @@ def _call(page=1):
 
 def _pause(lab, endpoint, *, present=True):
     op, opened = lab.start(endpoint, PAUSE)
-    assert {t["name"] for t in opened["toolSession"]["tools"]}.isdisjoint(
-        {"resolve_object", "smartlight_session_login", "yuque_document_search", "smartlight_report_export"})
+    names = {t["name"] for t in opened["toolSession"]["tools"]}
+    assert names.isdisjoint(
+        {"resolve_object", "smartlight_session_login", "yuque_document_read", "smartlight_report_export"})
+    if not any(rule.get("autonomy") for rule in json.loads(os.environ[catalog.ROUTES])):
+        assert "yuque_document_search" not in names
     req = dict(**_checked(op, opened), batchId=uuid4().hex, calls=[_call()])
     result = op("toolStep", **req)
     assert result["mode"] == "direct"

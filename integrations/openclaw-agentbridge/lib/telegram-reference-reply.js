@@ -16,6 +16,20 @@ const positive = value => /^[1-9][0-9]*$/.test(String(value)) && Number.isSafeIn
 const peer = value => String(value ?? '').replace(/^telegram:/, '');
 const handled = Object.freeze({ handled: true, reason: 'agentbridge.read-only-reference' });
 
+// The native route accepts Telegram HTML. Generate only balanced, line-local
+// emphasis from escaped text. Keep literal code, ambiguous delimiters and
+// incomplete spans intact. The receipt continues to bind the original answer.
+function telegramText(escaped) {
+  if (/[`\\]|\*{3}/.test(escaped)) return escaped;
+  const lines = escaped.split('\n').map(line => {
+    const parts = line.split('**');
+    if (parts.length % 2 === 0 || parts.some((v, i) => i % 2 && (!v.trim() || v.includes('*')))) return line;
+    return parts.map((value, i) => i % 2 ? '<b>' + value + '</b>' : value).join('');
+  });
+  const formatted = lines.join('\n');
+  return formatted.length <= 3500 ? formatted : escaped;
+}
+
 // A model message(send) call is not a reply capability: it may carry an arbitrary
 // target and body. This public reply_dispatch handler owns only a received
 // private Telegram message and sends its checked public summary or skill denial. The SDK
@@ -195,7 +209,8 @@ export class TelegramReferenceReply {
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
       if (!adapter?.sendPayload || !current() || !active()) return false;
       const escaped = answer.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-      const text = escaped.length <= 3500 ? escaped : '回复较长，请在网页端的原共享会话中查看完整内容。';
+      const complete = escaped.length <= 3500;
+      const text = complete ? telegramText(escaped) : '回复较长，请在网页端的原共享会话中查看完整内容。';
       let receipt;
       const capture = result => {
         const id = checkedReceipt(result, source.route);
@@ -216,7 +231,7 @@ export class TelegramReferenceReply {
           try { await onRejected(); } catch { /* A lost diagnostic stays unknown. */ }
         }
       }
-      if (receipt && text === escaped && current() && active() && onConfirmed) {
+      if (receipt && complete && current() && active() && onConfirmed) {
         // The send is final. Reconcile only the exact confirmed presentation
         // after a transport failure, while both original bindings still hold.
         for (let attempt = 0; attempt < 2 && current() && active(); attempt++) {

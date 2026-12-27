@@ -136,6 +136,10 @@ def save(db, service, row, state, answer):
                                 for ref, key in snapshots.items()])
         if len(catalog.encode(extra)) <= LIMIT:
             value = extra
+            from .conversation_tool_revalidation import capture
+            proof = capture(db, service, row, state, value, answer)
+            if proof and len(catalog.encode(dict(value, revalidation=proof))) <= LIMIT:
+                value["revalidation"] = proof
         elif not resume or not hints:
             return
     if len(catalog.encode(value)) <= LIMIT:
@@ -174,7 +178,7 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
             return
     if not state["route"].get("links"):
         return
-    value = prior.load(db, service, row, original, audience, historical=historical)
+    value = prior.load(db, service, row, original, audience, historical=historical, snapshots_only=True)
     if not value or not value.get("snapshots"):
         return
     refs, summary = {}, []
@@ -243,6 +247,8 @@ def restore(db, service, row, state, *, audience=None):
 
 
 def _restore_handles(db, service, row, state, original, value, domain):
+    if "grant" in value and value["grant"] != service.user_grants.get(row["subject"])["revision"]:
+        return  # A renewed projection never revives old watch, file or workflow handles.
     route = state["route"]
     data = value["resume"].get(domain, {})
     saved = {k: v for k, v in data.items() if _permitted(route, domain, k) and v}
