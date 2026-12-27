@@ -1,0 +1,293 @@
+"""An explicit selection can authorize one native read without uploading a file to the model.
+
+Offers and consumption reuse the media ledger. Replacing a page, changing a
+destination, withdrawing access or selecting a different offer breaks the chain.
+"""
+import json
+import re
+import secrets
+import time
+
+from . import conversation_media as files, conversation_media_consent as consent
+from . import conversation_media_xlsx as xlsx
+from . import conversation_tool_catalog as catalog, conversation_tool_field as field
+from . import conversation_tool_store as receipts
+from .conversation_controls import enabled
+from .conversation_quality import direct
+
+DETAIL = "smartlight_asset_detail"
+ALARMS = "smartlight_alarm_list"
+REQUEST = re.compile(
+    rf"(?:请|请帮我|帮我)?(?:按|用|根据|提取|识别){files.LOCATION}(?:上|里|中)?的?"
+    r"(?:设备|终端|RTU)(?:编号|编码|ID|代码)(?:,?再|,?去|,?到|,?并|,)?"
+    r"(?:查询?|查一下|查看)(?:智慧)?照明(?:系统)?(?:的)?(?:设备|终端|RTU)?"
+    r"(?P<task>详情|告警|报警)", re.I)
+CONFIRM = re.compile(r"确认查询照明([a-fA-F0-9]{8})")
+RESERVED = re.compile(
+    r"(?:附件|图片|截图|图中|图上|照片|(?:文档|文件|PDF|表格|Excel)(?:里|中|上|的)|"
+    r"(?:按|根据|用)(?:文件|PDF|表格|Excel)).{0,35}(?:RTU|设备编号|设备编码|智慧照明|告警)"
+    r"|(?:照明|RTU|设备编号|设备编码|告警).{0,35}(?:附件|图片|截图|图中|图上|照片|上传的表格)",
+    re.I | re.S)
+LABEL = re.compile(r"(?:RTU|设备|终端)[ \t_-]*(?P<field>编号|编码|代码|id|code)", re.I)
+VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", re.ASCII)
+DENIED = "本次照明查询未获有效确认。请在原会话重新选择文件、页码和查询目的。"
+UNCLEAR = "没有识别出唯一、清晰且用途相符的设备编号。请对照原页核实编号或编码，本次未查询。"
+
+
+def _enabled(row):
+    return all(enabled(name, row=row) for name in ("files", "extraction", "derived-read", "page-model"))
+
+
+def reserved(claim, question):
+    if "确认查询照明" in question or REQUEST.fullmatch(question):
+        return True
+    # Descriptive text must not take over legacy routing on other accounts.
+    route = claim.row.get("tool_route") or {}
+    return (all(route.get(name) for name in ("files", "links", "smartlight"))
+            and RESERVED.search(question))
+
+
+def _route(claim):
+    row = claim.row
+    route = row.get("tool_route") or {}
+    if (not _enabled(row) or not row["context_protocol"] or claim.choice or claim.preference
+            or not all(route.get(name) for name in ("files", "links", "smartlight"))
+            or route != catalog.select(row, row["tool_host"], *row["tool_request"])):
+        raise files.Refused("当前入口未开放附件联查，未发送材料或执行查询。")
+    return route
+
+
+def _spreadsheet(item, page, row):
+    if item["mime"] != xlsx.MIME:
+        return False
+    if (page != 1 or item["pages"] != 1 or row["channel"] != "web"
+            or item["channel"] != "web" or item["endpoint"] != row["endpoint"] or item["host"] != row["host"]):
+        raise files.Refused("表格字段仅可在上传时的工作台入口核对，未查询。")
+    return True
+
+
+def _checked_sheet(proof, sha):
+    return (proof.get("method") == "xlsx" and proof.get("coverage") == "single-sheet-field"
+            and proof.get("version") == files.VERSION and proof.get("parser") == xlsx.VERSION
+            and proof.get("sourceSha256") == sha and proof.get("pages") == proof.get("sheet") == 1
+            and proof.get("cell") in ("A2", "B1") and proof.get("labelCell") == "A1")
+
+
+def select(db, claim, question):
+    if match := CONFIRM.fullmatch(question):
+        _route(claim)
+        return {"lookupConfirm": match[1].upper()}
+    if match := REQUEST.fullmatch(question):
+        _route(claim)
+        item, page = files._choice(db, claim.row, match)
+        kind = DETAIL if match["task"] == "详情" else ALARMS
+        operation = "lookup" if _spreadsheet(item, page, claim.row) else "text"
+        return {"job": (operation, dict(item), page, files._read(db, item)), "lookupKind": kind}
+    if reserved(claim, question):
+        return direct("需要单独指定一页、设备字段和用途。可说“按第 1 个文件第 1 页的设备编号查询智慧照明 RTU 详情”"
+                      "或“按第 1 个文件第 1 页的设备编码查询智慧照明告警”。本次未查询。",
+                      "clarify", "media_lookup_required", purpose="attachment")
+
+
+def candidate(item, page, result, kind):
+    # Reuse the complete-page screening, OCR region validation and sandbox
+    # version checks. Never copy OCR text into any stored proof or model input.
+    sheet = result["method"] == "xlsx"
+    if (item["mime"] == xlsx.MIME) != sheet:
+        raise files.Refused(UNCLEAR)
+    if sheet:
+        if (item["pages"] != 1 or page != 1
+                or not _checked_sheet(result, item["sha"]) or not files.exact.screened_text(result["text"])
+                or len(result["text"].splitlines()) != 1):
+            raise files.Refused(UNCLEAR)
+    else:
+        files._text_decision(item, page, result)
+    if result["method"] == "ocr" and (
+            result["confidence"] < files.exact.MIN_CONFIDENCE or any(r["review"] for r in result["regions"])):
+        raise files.Refused(UNCLEAR)
+    rows = [(n, line.strip()) for n, line in enumerate(result["text"].splitlines(), 1) if LABEL.search(line)]
+    if len(rows) != 1:
+        raise files.Refused(UNCLEAR)
+    line_no, line = rows[0]
+    label = LABEL.match(line)
+    if not label:
+        raise files.Refused(UNCLEAR)
+    # Do not silently use device codes as internal IDs, or vice versa.
+    title = label["field"].lower()
+    value = re.fullmatch(r"(?:[ \t]*[:：=][ \t]*|[ \t]+)([^ \t]+)", line[label.end():])
+    if (not value or not VALUE.fullmatch(value[1]) or not re.search("[0-9]", value[1])
+            or kind == DETAIL and title not in ("编号", "id")
+            or kind == ALARMS and title not in ("编号", "编码", "代码", "code")
+            or result["method"] == "ocr" and files.exact._CONFUSABLE.search(value[1])):
+        raise files.Refused(UNCLEAR)
+    proof = dict(method=result["method"], line=line_no, version=files.VERSION, coverage=result["coverage"])
+    if sheet:
+        proof.update({k: result[k] for k in ("parser", "sourceSha256", "pages", "sheet", "cell", "labelCell")})
+    return {"lookupCandidate": (item, page, kind, value[1], proof)}
+
+
+def _args(kind, value):
+    if kind == DETAIL:
+        return {"asset_type": "rtu", "asset_id": value}
+    if kind == ALARMS:
+        return {"keyword": value, "page": 1, "size": 20, "sort_by": "occurred_at"}
+    raise files.Refused(DENIED)
+
+
+def _binding(service, claim, item, page, kind, value, proof):
+    row = claim.row
+    route = _route(claim)
+    if _spreadsheet(item, page, row) and not _checked_sheet(proof, item["sha"]):
+        raise files.Refused(DENIED)
+    subject, token = row["subject"], row["tool_token"]
+    args = _args(kind, value)
+    try:
+        catalog.verify(service, subject, row["tool_host"], token)
+        field.validate(kind, args)
+        field._require(service, subject, kind, args)
+        stamp = catalog.pin(service, subject, token, "smartlight", row["host"])
+    except (PermissionError, KeyError, ValueError):
+        raise files.Refused("当前账号未获准查询该设备，未发送材料。") from None
+    destination = catalog.digest([subject, token, row["conversation"], row["epoch"], row["endpoint"], row["cursor_revision"],
+                                  route, item["id"], item["sha"], page, kind, args, proof, stamp])
+    return destination, stamp
+
+
+def authorize(db, service, claim, decision):
+    row = claim.row
+    if "lookupCandidate" in decision:
+        item, page, kind, value, proof = decision["lookupCandidate"]
+        dest, _ = _binding(service, claim, item, page, kind, value, proof)
+        expires = min(time.time() + consent.TTL, item["expires"])
+        if expires - time.time() < 30:
+            raise files.Refused.source_unavailable()
+        selector = secrets.token_hex(4).upper()
+        scope = "RTU 内部编号查询设备详情" if kind == DETAIL else "设备编码检索首 20 条 RTU 告警，只保留编码一致的记录"
+        origin = "PDF 文字层" if proof["method"] == "pdf" else "本地图片识别"
+        location = (f"第 1 张工作表 {proof['labelCell']} 和 {proof['cell']}" if proof["method"] == "xlsx" else
+                    f"第 {page} 页，{origin}第 {proof['line']} 行")
+        route = row["tool_route"]
+        reply = (
+            f"第 {item['slot']} 个文件{location}。\n候选编号为 {value}\n"
+            f"请核对原件。确认后仅按此{scope}。编号和查询结果会交给本入口的 "
+            f"{route['host']} · {route['model']} 回答，不发送原件或整页文字。"
+            f"\n尚未查询。若同意，请在 5 分钟内在此入口发送“确认查询照明 {selector}”，仅限一次。"
+        )
+        return direct(reply, "continue", "media_lookup_offer", purpose="attachment",
+                      proposal=(row["id"], selector, dest, kind, expires),
+                      evidence=(item, page, "lookup-offer", proof))
+
+    selector = decision["lookupConfirm"]
+    offers = db.execute(
+        """SELECT c.*,t.ticket,t.answer,d.reply_hash,u.source_sha,u.ref,u.page,u.proof
+        FROM conversation_media_consents c JOIN conversation_turns t ON c.turn=t.id
+        JOIN conversation_decisions d ON d.turn=c.turn JOIN conversation_media_uses u ON u.turn=c.turn
+        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.endpoint=? AND t.state='answered'
+        AND t.ticket<? AND c.selector=? AND c.expires>? AND c.consumed IS NULL AND u.purpose='lookup-offer'""",
+        (row["subject"], row["conversation"], row["epoch"], row["endpoint"], row["ticket"], selector, time.time())
+    ).fetchall()
+    if len(offers) != 1:
+        raise files.Refused(DENIED)
+    offer = offers[0]
+    if (not files.intake.source(db, row, offer["ticket"])
+            or not files.intake.presentation.origin(db, offer["turn"], as_of=row["created"])
+            or row["context"]["selected"] not in (None, offer["ticket"])
+            or files._hash(offer["answer"].encode()) != offer["reply_hash"]
+            or f"确认查询照明 {selector}" not in offer["answer"]):
+        raise files.Refused(DENIED)
+    item = files._source(db, row, ref=offer["ref"])
+    files._read(db, item)  # Verify the stored bytes before spending the one-time selection.
+    proof = json.loads(offer["proof"])
+    page, kind = offer["page"], offer["purpose"]
+    candidates = re.findall(r"^候选编号为 (\S+)$", offer["answer"], re.M)
+    if (len(candidates) != 1 or not VALUE.fullmatch(candidates[0]) or proof["version"] != files.VERSION
+            or item["sha"] != offer["source_sha"] or not 1 <= page <= item["pages"]):
+        raise files.Refused(DENIED)
+    value = candidates[0]
+    dest, stamp = _binding(service, claim, item, page, kind, value, proof)
+    if not db.execute("""UPDATE conversation_media_consents SET consumed=? WHERE turn=? AND selector=?
+                         AND destination=? AND purpose=? AND expires>? AND consumed IS NULL""",
+                      (row["id"], offer["turn"], selector, dest, kind, time.time())).rowcount:
+        raise files.Refused(DENIED)
+    return {"evidence": (item, page, "lookup", proof),
+            "lookupApproved": dict(key=kind, args=_args(kind, value), pin=stamp, expires=offer["expires"])}
+
+
+def valid(db, row, use):
+    if not _enabled(row) or not use["page"]:
+        return False
+    try:
+        proof = json.loads(use["proof"])
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(proof, dict) or proof.get("version") != files.VERSION:
+        return False
+    if proof.get("method") == "xlsx" and not _checked_sheet(proof, use["source_sha"]):
+        return False
+    if use["purpose"] == "lookup-offer":
+        return True
+    receipt = db.execute("""SELECT c.expires FROM conversation_media_consents c
+        JOIN conversation_media_uses u ON u.turn=c.turn JOIN conversation_turns t ON t.id=c.turn
+        JOIN conversation_decisions d ON d.turn=c.turn
+        WHERE c.consumed=? AND u.purpose='lookup-offer' AND u.ref=? AND u.source_sha=? AND u.page=?
+        AND u.proof=? AND t.endpoint=? AND t.subject=? AND t.conversation=? AND t.epoch=?
+        AND t.state='answered' AND t.ticket<? AND d.reply_hash IS NOT NULL""",
+        (row["id"], use["ref"], use["source_sha"], use["page"], use["proof"], row["endpoint"],
+         row["subject"], row["conversation"], row["epoch"], row["ticket"])).fetchone()
+    return bool(receipt and (row["state"] == "answered" or receipt["expires"] > time.time()))
+
+
+def start(db, service, claim, approved):
+    from . import conversation_tools
+    row = claim.row
+    row["media_lookup"] = approved
+    db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.historySources',json('{}')) "
+               "WHERE turn=?", (row["id"],))
+    reply = conversation_tools.start(db, service, claim, [], "")
+    receipts.bind(db, service, row, row["tool_token"], row["host"], receipts.run(db, row["id"]), "smartlight")
+    if receipts.run(db, row["id"])["session_pin"] != "smartlight:" + approved["pin"]:
+        raise PermissionError
+    return reply
+
+
+def restrict(state, approved):
+    key, args = approved["key"], approved["args"]
+    if key not in state["index"] or state["domain"] or state["view"]["history"]:
+        raise PermissionError
+    state["domain"] = "smartlight"
+    state["private"]["mediaLookup"] = approved
+    state["private"]["resumeExpiry"] = approved["expires"]
+    if key == DETAIL:
+        state["private"]["smartlight"] = {"rtu": {args["asset_id"]: True}}
+    scope = "RTU 设备详情" if key == DETAIL else "仅首 20 条关键词候选中编码完全匹配的 RTU 告警"
+    state["view"]["system"] += (f"\n用户核准按所选附件中已核对的一个字段查询智慧照明{scope}。"
+                                f"本轮只调用一次 {key}，参数为 {catalog.encode(args).decode()}。"
+                                "只依据工具返回回答，标明范围。候选中未找到匹配不能证明系统没有记录。")
+
+
+def visible(state):
+    lookup = state["private"]["mediaLookup"]
+    if lookup.get("used") or state["view"]["groups"]:
+        return {"read_result": state["index"]["read_result"]}
+    return {key: state["index"][key] for key in (lookup["key"], "read_result")}
+
+
+def check(state, calls):
+    lookup = state["private"]["mediaLookup"]
+    if len(calls) != 1:
+        raise PermissionError
+    call = calls[0]
+    if lookup.get("used") or state["view"]["groups"]:
+        if call["key"] != "read_result":
+            raise PermissionError
+    elif call["key"] != lookup["key"] or call["args"] != lookup["args"]:
+        raise PermissionError
+
+
+def project(lookup, result):
+    if lookup["key"] == DETAIL:
+        return result
+    expected = lookup["args"]["keyword"]
+    matches = [row for row in result["items"] if str(row.get("deviceCode")) == expected]
+    return dict(items=matches, candidatesChecked=len(result["items"]), page=1, size=20,
+                match="deviceCode", complete=False)

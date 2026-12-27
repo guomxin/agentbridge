@@ -49,7 +49,8 @@ def test_links_choose_actual_target_and_revoke_both_histories(conversation, monk
     assert doc["content"] == "预留 67 厘米" and wire.call_count == 3
     _finish(op, view, doc["content"])
     follow, later = start(ENDS[(ENDS.index(endpoint) + 1) % len(ENDS)], "继续核对刚才的设备型号")
-    assert "67" in str(later["toolSession"]["history"]) and not later["toolSession"]["tools"]
+    assert "67" in str(later["toolSession"]["history"])
+    assert [t["name"] for t in later["toolSession"]["tools"]] == ["read_result"]
     _finish(follow, later, "安装高度为 67 厘米")
     assert len(visible()) == 4
     grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"yuque.content.read"})

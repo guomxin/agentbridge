@@ -438,10 +438,22 @@ if __name__ == "__main__":
     response = os.dup(1)
     os.dup2(2, 1)
     try:
+        mode, format_name, number = sys.argv[1:4]
+        sheet = None
+        if format_name == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+            # -I -S excludes the application. Load only our fixed sibling
+            # before locking down the filesystem, never an input-supplied path.
+            from runpy import run_path
+            sheet = run_path(str(Path(__file__).with_name("conversation_media_xlsx.py")))["process"]
         _sandbox()
         raw = sys.stdin.buffer.read(MAX_BYTES + 1)
-        mode, format_name, number = sys.argv[1:4]
-        payload = _probe() if mode == "probe" else _process(raw, format_name, int(number), mode)
+        if sheet:
+            try:
+                payload = sheet(raw, int(number), mode)
+            except Exception:
+                raise Refuse("sheet") from None
+        else:
+            payload = _probe() if mode == "probe" else _process(raw, format_name, int(number), mode)
         payload["version"] = VERSION
     except Refuse as exc:
         payload = {"error": str(exc)}

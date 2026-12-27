@@ -72,7 +72,7 @@ def _register(service, name):
     return host, token
 
 
-def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE):
+def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE, *, files=None):
     dispatch, duplicate = service.workspace._create_host_dispatch_in_connection(
         db, account_id=account["account_id"], user_subject=OWNER, agent_host=route["hostType"],
         instance_id=route["instanceId"], host_binding_ref=route["key"], origin_endpoint_id=route["id"],
@@ -84,7 +84,7 @@ def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE):
         """UPDATE agent_host_dispatches SET state='dispatching', accepted_run_id=?, request_sent_at=datetime('now')
            WHERE dispatch_id=?""", (key, dispatch["dispatch_id"]))
     view = base._signed_web_view(db, service, OWNER, cid)
-    turns.enqueue_web(db, OWNER, cid, dispatch, message, context=view)
+    turns.enqueue_web(db, OWNER, cid, dispatch, message, context=view, files=files)
 
 
 @pytest.fixture(params=HOSTS)

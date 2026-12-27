@@ -12,6 +12,7 @@ import re
 import sqlite3
 from typing import Any
 
+from agentbridge.core import conversation_media_xlsx as xlsx
 from agentbridge.core.task_plans import task_plan_response
 from agentbridge.core.task_projections import workspace_batch_projection
 from agentbridge.core.task_state_rules import ACTIVE_TASK_STATUSES
@@ -82,7 +83,7 @@ def _may_have_reached_host(error: GatewayRequestError) -> bool:
         "GATEWAY_TIMEOUT",
     }
 
-def _validated_chat_attachments(values: list[dict] | None, *, shared=False) -> list[dict]:
+def _validated_chat_attachments(values: list[dict] | None, *, shared=False, sheet=False) -> list[dict]:
     if values is None:
         return []
     if not isinstance(values, list) or len(values) > MAX_CHAT_ATTACHMENTS:
@@ -96,7 +97,15 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False) -> l
         signature = _CHAT_IMAGE_TYPES.get(mime_type)
         if shared and mime_type=="application/pdf":
             signature=(b"%PDF-",".pdf")
-        if shared and mime_type not in {"image/png","image/jpeg","application/pdf"}:
+        if shared and sheet and mime_type == xlsx.MIME:
+            if (len(values) != 1 or not isinstance(value.get("fileName"), str)
+                    or not value["fileName"].lower().endswith(".xlsx") or len(value["fileName"]) > 120
+                    or "/" in value["fileName"] or "\\" in value["fileName"]
+                    or not isinstance(value.get("content"), str)
+                    or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3)):
+                raise ValueError("请单独上传一份不超过 256 KiB 的 .xlsx 文件。")
+            signature = (xlsx.SIGNATURE, ".xlsx")
+        elif shared and mime_type not in {"image/png","image/jpeg","application/pdf"}:
             raise ValueError("共享附件只支持 PNG、JPEG 或 PDF。")
         if signature is None:
             raise ValueError("chat attachment type is unsupported")
@@ -107,7 +116,7 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False) -> l
             body = base64.b64decode(content, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError("chat attachment content is invalid") from exc
-        if not body or len(body) > MAX_CHAT_ATTACHMENT_BYTES:
+        if not body or len(body) > (xlsx.MAX_BYTES if mime_type == xlsx.MIME else MAX_CHAT_ATTACHMENT_BYTES):
             raise ValueError("chat attachment exceeds the per-image size limit")
         if mime_type == "image/webp":
             magic_matches = (
@@ -128,7 +137,7 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False) -> l
             supplied_name = f"image-{index + 1}{signature[1]}"
         normalized.append(
             {
-                "type": "document" if mime_type=="application/pdf" else "image",
+                "type": "document" if mime_type in ("application/pdf", xlsx.MIME) else "image",
                 "mimeType": mime_type,
                 "fileName": supplied_name[:120],
                 "content": content,

@@ -597,6 +597,11 @@ def route(
                 still_active,
                 day=target[0],
             )
+        from . import conversation_tool_progress
+        if (decision["status"] == "ordinary" and not claim.choice and not claim.preference
+                and conversation_tool_progress.pending(service, claim, question)):
+            # An explicit analysis continuation has no authority over tasks.
+            return None
         switch = pending.previous_item(service, claim, question)
         follow = switch or followups.parse(question)
         if follow and follow.contextual:

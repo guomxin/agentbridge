@@ -123,6 +123,8 @@ def save(db, service, row, state):
     for i, entry in enumerate(state["private"].get("delivery", {}).values()):
         fid = uuid4().hex
         value = dict(entry, host=state["binding"], channel=row["channel"])
+        if entry["kind"] == "database" and state["private"].get("reportOrigins"):
+            value["reportOrigins"] = state["private"]["reportOrigins"]
         blob = store.seal(service, f"file/{tid}/{fid}", value)
         db.execute("INSERT INTO conversation_tool_files VALUES(?,?,?,?,?,'ready',NULL)",
                    (fid, tid, i, blob, entry["expires"]))
@@ -165,6 +167,10 @@ def _materialize(db, service, row, file, host):
     if not record or not any(catalog.digest(r) == record["route_hash"]
                              for r in catalog.approved(row["subject"], host)):
         raise PermissionError
+    if value.get("reportOrigins"):
+        from . import conversation_tool_resume
+        if not conversation_tool_resume.origins_current(db, service, row, value["reportOrigins"]):
+            raise PermissionError
     raw = _load(service, row["subject"], value, db)
     body = raw["body"]
     if (sha256(body).hexdigest() != value["digest"] or raw["filename"] != value["filename"]

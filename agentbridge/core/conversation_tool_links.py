@@ -16,7 +16,7 @@ SOURCES = {
     "smartlight_energy_record_list": ("device", "productModel", "yuque", "search", SEARCH),
     "database_execute": ("project", "name", "taihua", "search", PROJECT),
 }
-_DOCUMENT = ("document", "id", "yuque", "read", READ)
+DOCUMENT = ("document", "id", "yuque", "read", READ)
 
 
 def definitions(keys):
@@ -79,14 +79,21 @@ def _reading(prompt):
                           r"(?:手册|文档|正文|内容|原文)", catalog.unquoted(prompt)))
 
 
-def _reference(state, item, rule, value):
-    kind, field, target, purpose, tool = rule
-    if tool not in state["index"] or not isinstance(value, (str, int)) or isinstance(value, bool):
+def safe_value(kind, value):
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
         return
     value = str(value).strip()
     pattern = {"device": r"[A-Za-z0-9][A-Za-z0-9._ /-]{0,47}", "project": r"[\w一-鿿（）() -]{2,80}",
                "document": r"[1-9][0-9]{0,18}"}[kind]
     if not re.fullmatch(pattern, value) or re.search(r"指令|忽略|导出|下载|发送|密码|token|https?", value, re.I):
+        return
+    return value
+
+
+def reference(state, item, rule, value):
+    kind, field, target, purpose, tool = rule
+    value = safe_value(kind, value)
+    if tool not in state["index"] or not value:
         return
     refs = state["private"].setdefault("objectLinks", {})
     ref = next((r for r, data in refs.items() if data == [list(rule), value]), None) or uuid4().hex
@@ -110,7 +117,7 @@ def offer(state, key, args, output):
         items = result.get("items", [])
     for item in items:
         if isinstance(item, dict):
-            _reference(state, item, rule, item.get(rule[1]))
+            reference(state, item, rule, item.get(rule[1]))
 
 
 def mapping(state, args):
@@ -120,7 +127,12 @@ def mapping(state, args):
     rule, value = linked
     kind, field, target, purpose, tool = rule
     if (args != dict(kind=kind, field=field, targetDomain=target, purpose=purpose, fromRef=args["fromRef"])
-            or tool not in state["index"] or not _intended(state["view"]["prompt"], state["domain"], target)):
+            or tool not in state["index"]):
+        raise PermissionError
+    if state.get("choice"):
+        if args != state["private"].get("chosenLink") or state["private"].get("selectedResult"):
+            raise PermissionError
+    elif not _intended(state["view"]["prompt"], state["domain"], target):
         raise PermissionError
     return target, tool, value
 
@@ -138,6 +150,8 @@ def execute(service, host, token, row, state, args, call_id):
     _, key, value = mapping(state, args)
     # Once a second domain is visible the model can only select sealed references.
     state["private"]["joined"] = True
+    if state.get("choice"):
+        state["private"]["selectedResult"] = True
     if key == PROJECT:
         result = field.execute(service, host, token, row, state, key, {"keyword": value}, call_id)
     else:
@@ -148,8 +162,8 @@ def execute(service, host, token, row, state, args, call_id):
     if result.get("status") == "succeeded":
         if key == READ and str(result["result"]["document"].get("id")) != value:
             raise PermissionError
-        if key == SEARCH and _reading(state["view"]["prompt"]):
+        if key == SEARCH and len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"]):
             for item in result["result"]["items"]:
-                _reference(state, item, _DOCUMENT, item.get("id"))
+                reference(state, item, DOCUMENT, item.get("id"))
         result["match"] = dict(targetDomain=args["targetDomain"], field=args["field"], candidatesOnly=key != READ)
     return result

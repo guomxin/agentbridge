@@ -64,7 +64,8 @@ def conversation(tmp_path, monkeypatch):
 
     numbers = count(50)
 
-    def start(eid, prompt):
+    def start(eid, prompt, *, attachment=None, direct=False):
+        from agentbridge.core import conversation_media as media
         route = routes[eid]
         host, token = identities[route["hostType"]]
         endpoint = route["key"]
@@ -78,18 +79,41 @@ def conversation(tmp_path, monkeypatch):
             return turns.host_call(service.workspace, OWNER, token, host, action, {**scope, **kwargs}, service=service)
 
         if private:
-            received = op("receive", kind="text", headProtocol=1, inputHash=_hash(prompt),
+            kind = dict(kind="media", count=1) if attachment else dict(kind="text")
+            received = op("receive", **kind, headProtocol=1, inputHash=_hash(prompt),
                           receivedAt=int(time.time()) + 2)
             assert received["mode"] == "shared"
+            if attachment:
+                item, = media.prepare([attachment])
+                assert op("mediaPart", **attachment, ordinal=0, part=0, parts=1, size=len(item["body"]),
+                          sha256=media._hash(item["body"]))["allowed"]
         else:
             with store_transaction(service.workspace) as db:
-                _enqueue_web(db, service, route, cid, account, request, message=prompt)
+                files = media.prepare([attachment]) if attachment else None
+                _enqueue_web(db, service, route, cid, account, request, message=prompt, files=files)
         opened = op("open", message=prompt, hasExtras=False, skillProtocol=1,
                     contextProtocol=1, proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)
         assert opened["mode"] == "shared" and opened["history"] == []
+        if direct:
+            assert "toolSession" not in opened
+            answer = opened["directReply"]
+            assert op("finish", turnId=opened["turnId"], snapshotId=opened["snapshotId"], answer=answer)["allowed"]
+            if private:
+                assert op("present", answerHash=_hash(answer), messageIds=[next(numbers)], complete=True,
+                          presentationVersion=2, partCount=1)["allowed"]
+            else:
+                from agentbridge.core import conversation_context
+                with store_transaction(service.workspace) as db:
+                    view = base._signed_web_view(db, service, OWNER, cid)
+                    conversation_context.presented(db, OWNER, routes, dict(context=view,
+                        expectedRevision=conv.cursor(db, OWNER)["revision"]))
+            return answer
         view = opened["toolSession"]
         assert view["prompt"] == prompt and view["groups"] == []
         return op, opened
+
+    # Telegram messages in both directions use the same ordered sequence.
+    start.next_message = numbers.__next__
 
     def visible():
         with service.workspace._connect() as db:

@@ -1,0 +1,101 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createComposer } from "../agentbridge/workspace/static/workspace_forms.mjs";
+import { createWorkspaceRequests } from "../agentbridge/workspace/static/workspace_request.mjs";
+import { createLifecycle } from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
+import { sharedFiles, XLSX } from "../agentbridge/workspace/static/workspace_shared_files.mjs";
+import { createDocument, descendants } from "./workspace_dom_fixture.mjs";
+
+const upload = {name:"设备.xlsx", type:XLSX, size:56, content:btoa("PK\x03\x04sample-zip")};
+const entry = {id:"p", instanceId:"pi1", channel:"web", activeId:"a", xlsxLookup:true};
+function fixture() {
+  const document = createDocument(), names = new Map(), scope = createLifecycle().scope();
+  const $ = key => {
+    if (!names.has(key)) names.set(key, document.createElement("div"));
+    return names.get(key);
+  };
+  $("#chat-form").elements = {message:$("#chat-form textarea[name='message']")};
+  $("#chat-form").elements.message.value = "";
+  const state = {conversation:{activeId:"a", revision:3, endpoints:[{...entry}], context:{window:"signed"}, messages:[]},
+    hostChoices:{default_instance_id:"pi1"}, composerAttachments:[], activeStreams:new Map()};
+  const sends = [], errors = [], posts = [];
+  class Reader {
+    events = {};
+    addEventListener(name, handler) { this.events[name] = handler; }
+    readAsDataURL(file) { this.result = "data:" + file.type + ";base64," + file.content; this.events.load(); }
+  }
+  const args = {document, $, state, getScope:()=>scope, FileReader:Reader, crypto:{randomUUID:()=>"abc"},
+    executeChatMessage:(...items)=>sends.push(items), toast:message=>errors.push(message),
+    api:async (path,{body})=>posts.push(body), refresh:()=>{}, confirm:()=>true};
+  return {...args, sends, errors, posts, composer:createComposer(args)};
+}
+
+test("only the current approved Web member sees and can pick a workbook", async () => {
+  for (const change of [{xlsxLookup:false}, {instanceId:"other"}, {channel:"telegram"}, {activeId:"b"}]) {
+    const {composer, state, $} = fixture();
+    Object.assign(state.conversation.endpoints[0], change);
+    composer.renderComposerTrial();
+    assert.equal($("#image-input").accept, "image/jpeg,image/png,application/pdf");
+    await composer.addComposerFiles([upload]);
+    assert.equal(state.composerAttachments.length, 0);
+  }
+  const {composer, state, $} = fixture();
+  composer.renderComposerTrial();
+  assert.ok($("#image-input").accept.includes(".xlsx"));
+  await composer.addComposerFiles([{...upload,type:""}]);
+  const [item] = state.composerAttachments;
+  assert.equal(item.mimeType, XLSX);
+  assert.equal(item.dataUrl, undefined);
+  const chip = $("#composer-attachments");
+  assert.match(chip.textContent, /设备\.xlsx.*A1.*A2/);
+  assert.ok(!descendants(chip).some(node => node.tag === "img"));
+});
+
+test("rejects bad signatures, mixed files, oversized sheets and host switches", async () => {
+  const {composer, state, $, sends, errors} = fixture();
+  for (const files of [[upload,upload], [{...upload,name:"file.xlsm"}], [{...upload,size:262145}],
+                       [{...upload,content:btoa("%PDF-invalid")}]] ) {
+    await composer.addComposerFiles(files);
+    assert.equal(state.composerAttachments.length, 0);
+  }
+  await composer.addComposerFiles([upload]);
+  state.hostChoices.default_instance_id = "other";
+  await composer.sendChat({currentTarget:$("#chat-form"), preventDefault(){}});
+  assert.equal(sends.length, 0);
+  assert.match(errors.at(-1), /入口/);
+});
+
+test("one workbook is posted only as the shared document payload", async () => {
+  const {composer, state, $, sends, document} = fixture();
+  await composer.addComposerFiles([upload]);
+  await composer.sendChat({currentTarget:$("#chat-form"), preventDefault(){}});
+  assert.equal(sends[0][0], "上传共享附件");
+  const requests = createWorkspaceRequests({document,fetch:async (path, options) => {
+    assert.equal(path, "/api/chat/send-stream");
+    return JSON.parse(options.body);
+  }});
+  const result = await requests.fetchChatStreamResponse({message:sends[0][0], attachments:sends[0][2],
+    hostSelection:{conversation:{id:state.conversation.activeId}}, activeStream:{controller:new AbortController()}});
+  assert.deepEqual(result.attachments, [{type:"document",fileName:upload.name,content:upload.content,mimeType:XLSX}]);
+});
+
+test("sheet actions request one explicit lookup, never a preview, ordinary extraction or model upload", async () => {
+  const f = fixture();
+  const message = {role:"user", seq:3, instanceId:"pi1", sharedFiles:[{mime:XLSX,id:"doc1",number:2,
+    name:"设备.xlsx",pages:1,bytes:121,expires:Date.now()/1000 + 600}]};
+  f.state.conversation.messages = [message];
+  const node = f.document.createElement("article");
+  sharedFiles({...f, message, node});
+  const buttons = descendants(node).filter(n => n.tag === "button");
+  assert.deepEqual(buttons.map(button => button.textContent), ["核对编号查详情","核对编码查告警","移除"]);
+  await buttons[0].events.click();
+  await buttons[1].events.click();
+  assert.deepEqual(f.sends.map(args => args[0]), ["按第 2 个文件第 1 页的设备编号查询智慧照明 RTU 详情",
+    "按第 2 个文件第 1 页的设备编码查询智慧照明告警"]);
+  assert.ok(f.sends.every(args => !args[2].length && args.at(-1).reply === 2 && args.at(-1).skipMemory));
+  f.state.hostChoices.default_instance_id = "other";
+  await buttons[0].events.click();
+  assert.equal(f.sends.length, 2);
+  await buttons[2].events.click();
+  assert.deepEqual(f.posts,[{action:"mediaDelete",id:"doc1",conversationId:"a",expectedRevision:3,page:1}]);
+});

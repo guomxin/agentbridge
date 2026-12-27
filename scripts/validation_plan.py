@@ -39,6 +39,7 @@ WORKSPACE_NODE = (
     "tests/test_workspace_progress.mjs",
     "tests/test_workspace_query_groups.mjs",
     "tests/test_workspace_request.mjs",
+    "tests/test_workspace_xlsx.mjs",
     "tests/test_workspace_lifecycle.mjs",
     "tests/test_workspace_forms.mjs",
     "tests/test_workspace_skill_report.mjs",

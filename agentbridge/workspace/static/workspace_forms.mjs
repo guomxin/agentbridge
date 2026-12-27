@@ -3,6 +3,7 @@ import { isCancellation, cancellationError } from "./workspace_lifecycle.mjs";
 import { skillTrialTitle, skillTrialBinding } from "./workspace_skill_trial.mjs";
 import { isCurrentOwnOaPendingQuery } from "./workspace_quick_query.mjs";
 import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
+import { XLSX, sheetEntry } from "./workspace_shared_files.mjs";
 
 const MAX_COMPOSER_IMAGES = 4;
 const MAX_COMPOSER_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -99,6 +100,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     attach.title = shared ? "添加共享附件，仅保存到本会话" : "添加图片";
     attach.setAttribute("aria-label", shared ? "添加共享附件" : "添加图片");
     picker.accept = shared ? "image/jpeg,image/png,application/pdf" : "image/jpeg,image/png,image/webp";
+    if (sheetEntry(state)) {
+      picker.accept += ",.xlsx," + XLSX;
+      attach.title += "。Excel 限 256 KiB，仅一张表。A1 填设备编号或设备编码，A2 或 B1 填文本值。";
+    }
     attach.disabled = picker.disabled = Boolean(trial || input.disabled);
     if (shared) attach.setAttribute("aria-disabled", String(attach.disabled));
     if (!trial) return;
@@ -139,9 +144,14 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     input.value = "";
     input.focus();
   }
+  function acceptsFile(item) {
+    return item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"
+      || sheetEntry(state) && normalizedImageType(item) === XLSX;
+  }
+
   async function handleComposerPaste(event) {
     const files = [...(event.clipboardData?.items || [])]
-      .filter((item) => item.kind === "file" && (item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"))
+      .filter((item) => item.kind === "file" && acceptsFile(item))
       .map((item) => item.getAsFile())
       .filter(Boolean);
     if (files.length === 0) return;
@@ -151,7 +161,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
 
   function handleComposerDragOver(event) {
     if (![...(event.dataTransfer?.items || [])].some(
-      (item) => item.kind === "file" && (item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"),
+      (item) => item.kind === "file" && acceptsFile(item),
     )) {
       return;
     }
@@ -168,7 +178,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   async function handleComposerDrop(event) {
     event.currentTarget.classList.remove("drag-active");
     const files = [...(event.dataTransfer?.files || [])].filter((file) =>
-      file.type.startsWith("image/") || state.conversation?.activeId && file.type === "application/pdf",
+      acceptsFile(file),
     );
     if (files.length === 0) return;
     event.preventDefault();
@@ -193,6 +203,13 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       return;
     }
     const files = [...(fileList || [])];
+    const sheetHost = sheetEntry(state);
+    if ((sheetHost && files.some(file => normalizedImageType(file) === XLSX) ||
+         state.composerAttachments.some(item => item.mimeType === XLSX)) &&
+         files.length + state.composerAttachments.length !== 1) {
+      toast("请单独添加一份 Excel 表格。", true, "image-limit");
+      return;
+    }
     if (files.length > available) {
       toast(shared ? "一次最多添加 4 份附件。" : "一次最多添加 4 张图片。", true, "image-limit");
     }
@@ -202,7 +219,12 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     );
     for (const file of files.slice(0, available)) {
       const mimeType = normalizedImageType(file);
-      if (shared ? !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
+      const sheet = sheetHost && mimeType === XLSX;
+      if (sheet && (!/\.xlsx$/i.test(file.name) || file.name.length > 120 || file.size > 256 * 1024)) {
+        toast("请添加一份不超过 256 KiB 的 .xlsx 文件。", true, "image-size");
+        continue;
+      }
+      if (shared ? !sheet && !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
         toast(shared ? "共享附件只支持 PNG、JPEG 和 PDF。" : "仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
         continue;
       }
@@ -219,6 +241,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         if (shared !== state.conversation?.activeId) return;
         scope.assertCurrent();
         if (generation !== attachmentGeneration || state.composerSkillTrial) return;
+        if (sheet && (sheetHost !== sheetEntry(state) || state.composerAttachments.length) ||
+            state.composerAttachments.some(item => item.mimeType === XLSX)) return;
         // Parallel paste/drop events share the same attachment budget.
         const bytes = state.composerAttachments.reduce((total, item) => total + item.size, 0);
         if (state.composerAttachments.length >= MAX_COMPOSER_IMAGES ||
@@ -243,6 +267,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     if (/\.jpe?g$/.test(name)) return "image/jpeg";
     if (/\.png$/.test(name)) return "image/png";
     if (/\.pdf$/.test(name)) return "application/pdf";
+    if (/\.xlsx$/.test(name)) return XLSX;
     if (/\.webp$/.test(name)) return "image/webp";
     return "";
   }
@@ -272,6 +297,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
           if (header.startsWith("\x89PNG\r\n\x1a\n")) actualType = "image/png";
           else if (header.startsWith("\xff\xd8\xff")) actualType = "image/jpeg";
           else if (shared && header.startsWith("%PDF-")) actualType = "application/pdf";
+          else if (shared && sheetEntry(state) && header.startsWith("PK\x03\x04")) actualType = XLSX;
           else if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") actualType = "image/webp";
         } catch { /* Invalid base64 is rejected like an unsupported signature. */ }
         if (!actualType || (shared && actualType !== mimeType)) {
@@ -286,7 +312,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
           fileName: String(file.name || "pasted-image").slice(0, 120),
           mimeType: actualType,
           content,
-          dataUrl: `data:${actualType};base64,${content}`,
+          ...(actualType === XLSX ? {sheetHost:sheetEntry(state)} : {dataUrl:"data:" + actualType + ";base64," + content}),
           size: file.size,
         });
       });
@@ -305,7 +331,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       if (shared) {
         preview.className += " shared-file-chip";
         image.textContent = attachment.fileName;
-        image.title = "仅保存到本会话，需另选页码才能提取或发给模型";
+        image.title = attachment.mimeType === XLSX ? "仅支持核对设备字段，原件不会发给模型"
+          : "仅保存到本会话，需另选页码才能提取或发给模型";
       } else {
         image.src = attachment.dataUrl;
         image.alt = attachment.fileName;
@@ -332,6 +359,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       const note = document.createElement("span");
       note.className = "shared-file-note";
       note.textContent = "仅保存 24 小时。不会自动发送给模型或 Bot。";
+      if (state.composerAttachments.some(item => item.mimeType === XLSX))
+        note.textContent = "仅保存 24 小时。A1 填设备编号或设备编码，A2 或 B1 填文本值。确认后才查询智慧照明。";
       container.append(note);
     }
   }
@@ -371,6 +400,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       (attachments.length > 0 ? state.conversation?.activeId ? "上传共享附件" : "请处理附加图片中的内容。" : "");
     if (!message) return;
     const shared = Boolean(state.conversation?.activeId);
+    if (attachments.some(item => item.mimeType === XLSX && (!sheetEntry(state) || sheetEntry(state) !== item.sheetHost))) {
+      toast("请返回选择表格的网页入口，或移除后重新选择。", true);
+      return;
+    }
     if (attachments.some(item => (item.sharedConversation || null) !== (state.conversation?.activeId || null))) {
       toast("附件所属会话已改变，请移除后重新选择。", true);
       return;

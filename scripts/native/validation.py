@@ -25,6 +25,9 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_read_schemas.py', 'tests/test_native_links.py', 'tests/test_central_storage.py',
     'tests/test_native_delivery.py', 'tests/test_native_reports.py',
     'tests/test_native_files.py', 'tests/test_native_watches.py',
+    'tests/test_native_choices.py', 'tests/test_native_progress.py',
+    'tests/test_native_media_lookup.py', 'tests/test_native_cross_files.py',
+    'tests/test_native_smartlight_expiry.py',
 )
 NANOBOT_TOOL_TESTS = (
     'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
@@ -56,6 +59,31 @@ SHARED_FILE_TESTS = (
 )
 
 NATIVE_TESTS = {
+    'agentbridge/core/conversation_compaction.py': (
+        'tests/test_conversation_compaction.py', 'tests/test_native_choices.py', 'tests/test_native_progress.py',
+    ),
+    'agentbridge/core/conversation_tasks.py': ('tests/test_conversation_tasks.py', 'tests/test_native_progress.py'),
+    'agentbridge/core/conversation_tool_background.py': ('tests/test_native_background.py', 'tests/test_native_progress.py'),
+    'agentbridge/core/conversation_tool_choices.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_continuation.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_media_xlsx.py': ('tests/test_native_xlsx.py', 'tests/test_native_media_lookup.py'),
+    'agentbridge/workspace/dispatch_pipeline.py': (
+        'tests/test_native_xlsx.py', 'tests/test_workspace_host_dispatch_routing.py',
+        'tests/test_workspace_attachment_text_delivery.py', 'tests/test_workspace_preparation_dispatch.py',
+    ),
+    'agentbridge/workspace/formatting.py': (
+        'tests/test_native_xlsx.py', 'tests/test_workspace.py', 'tests/test_workspace_attachment_text_delivery.py',
+    ),
+    'agentbridge/core/conversation_tool_progress.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_trusted.py': (
+        'tests/test_native_trusted.py', 'tests/test_conversation_tasks.py',
+    ),
+    'agentbridge/core/conversation_media_lookup.py': (
+        'tests/test_native_media_lookup.py', 'tests/test_conversation_media.py', 'tests/test_conversation_media_quality.py',
+    ),
+    'agentbridge/core/conversation_media.py': (
+        'tests/test_native_media_lookup.py', 'tests/test_conversation_media.py', 'tests/test_conversation_media_quality.py',
+    ),
     'agentbridge/core/conversation_tool_delivery.py': (*SHARED_TOOL_TESTS, *SHARED_FILE_TESTS),
     'agentbridge/core/conversation_tool_resume.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_links.py': SHARED_TOOL_TESTS,

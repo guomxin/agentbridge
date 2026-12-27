@@ -1,5 +1,13 @@
 // Only the authenticated page preview endpoint can supply pixels. Never render
 // an uploaded PDF, URL, filename or OCR output as HTML.
+export const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+export function sheetEntry(state) {
+  const conversation = state.conversation;
+  return conversation?.activeId && conversation.endpoints?.find(entry =>
+    entry.channel === "web" && entry.activeId === conversation.activeId && entry.xlsxLookup === true &&
+    entry.instanceId === state.hostChoices?.default_instance_id)?.instanceId;
+}
+
 export function sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage}) {
   const source = state.conversation;
   const used = message.role === "assistant" && message.contextUsage?.media;
@@ -72,7 +80,8 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     const label = "第 " + file.number + " 个文件";
     const actions = document.createElement("div");
     const page = used ? null : document.createElement("select");
-    const selectedPage = () => used ? file.page : Number(page.value);
+    const sheet = file.mime === XLSX;
+    const selectedPage = () => used ? file.page : sheet ? 1 : Number(page.value);
     const preview = document.createElement("div");
     let serial=0;
     const hide = () => { serial++; preview.replaceChildren(); };
@@ -101,9 +110,13 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     }
     async function command(kind) {
       if (!current(file) || !state.conversation.context) return toast("原文件或会话已变化，请刷新。",true);
+      if (sheet && (!sheetEntry(state) || sheetEntry(state) !== message.instanceId))
+        return toast("请返回上传表格的网页入口。",true);
       if (busy()) return;
       const selection = label+"第 "+selectedPage()+" 页";
       const question = {
+        detail:"按"+selection+"的设备编号查询智慧照明 RTU 详情",
+        alarms:"按"+selection+"的设备编码查询智慧照明告警",
         numbers:"核对"+selection+"的数字", literal:"核对"+selection+"的原文", local:"提取"+selection,
         text:"把"+selection+"的文字发给模型", image:"把"+selection+"发给模型"
       }[kind];
@@ -125,6 +138,18 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     const meta = document.createElement("span");
     const expiry = new Date(file.expires*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
     meta.textContent = file.pages + " 页 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
+    if (sheet) {
+      meta.textContent = "1 张工作表 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
+      const note = document.createElement("small");
+      note.textContent = "仅在上传入口核对设备字段。确认后才会查询智慧照明，不会发送原件。";
+      if (sheetEntry(state) && sheetEntry(state) === message.instanceId) {
+        actions.append(button("核对编号查详情",()=>command("detail")),button("核对编码查告警",()=>command("alarms")));
+      }
+      actions.append(button("移除",()=>manage("mediaDelete")));
+      box.append(heading,meta,actions,note);
+      node.append(box);
+      continue;
+    }
     if (file.album) {
       meta.textContent += " · 相册 " + file.album.slice(0,4) + " · 原消息 " + file.order + " 的第 " + file.part + " 件";
       if (file.albumReceived) meta.textContent += " · 按已收原序第 " + file.receivedPosition + " 件（已收 " + file.albumReceived + " 件，总数未知）";

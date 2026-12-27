@@ -217,6 +217,13 @@ def audience(service, token, tools, route, message):
     # topic also starts a fresh business scope, without discarding ordinary chat.
     keys = {t["name"] for t in tools}
     result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=topic(message))
+    if route.get("links"):
+        from . import conversation_tool_choices as choices
+        if choices.selection(message):
+            # The explicit destination is not a new conversation topic. Only
+            # a verified previous list can supply an argument on this path.
+            result["topic"] = None
+            result["choice"] = True
     if "agentbridge_operation_list" in keys:
         result["operations"] = pin(service, route["subject"], token, "operations", route["host"])
     return result
@@ -234,6 +241,11 @@ def pin(service, subject, token, scope, host):
 
 
 def preflight(service, token, row, state, calls):
+    from . import conversation_tool_progress
+    conversation_tool_progress.preflight(state, calls)
+    if state.get("private", {}).get("mediaLookup"):
+        from . import conversation_media_lookup
+        conversation_media_lookup.check(state, calls)
     # Cross-system reads are isolated resolve_object calls. Ordinary tools
     # cannot pass document text or arbitrary query results to another system.
     names = {domain(c["key"]) for c in calls} - {"platform"}
@@ -251,6 +263,8 @@ def preflight(service, token, row, state, calls):
             if len(calls) != 1:
                 raise ValueError
             links.mapping(state, args)
+            if state.get("choice"):
+                return state["choice"]["scope"]
         if name in ("platform", "yuque"):
             continue
         adapter = _adapter_for_key(key)
@@ -328,8 +342,18 @@ def validate(tools, key, args):
 
 
 def visible(state):
+    if state.get("private", {}).get("mediaLookup"):
+        from . import conversation_media_lookup
+        return conversation_media_lookup.visible(state)
+    if state.get("analysisTools") is not None:
+        return {k: t for k, t in state["index"].items() if k in state["analysisTools"]}
     if state.get("indexSummaryOnly"):
-        return {}
+        # Shared native sessions require a nonempty initial tool set. No
+        # result references from an earlier generation are valid here.
+        return {"read_result": state["index"]["read_result"]}
+    if state.get("choice"):
+        allowed = {"read_result"} if state["private"].get("selectedResult") else {"resolve_object"}
+        return {k: t for k, t in state["index"].items() if k in allowed}
     if state.get("private", {}).get("joined"):
         return {k: t for k, t in state["index"].items() if k in {"resolve_object", "read_result"}}
     return {k: t for k, t in state["index"].items()

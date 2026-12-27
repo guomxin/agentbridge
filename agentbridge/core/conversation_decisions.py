@@ -409,7 +409,20 @@ def _prepare(db, service, claim, decision):
     payload = {}
     reference = None
     if decision:
+        if "lookupCandidate" in decision or "lookupConfirm" in decision:
+            from . import conversation_media_lookup
+            try:
+                decision = conversation_media_lookup.authorize(db, service, claim, decision)
+            except media.Refused as exc:
+                decision = exc.decision("attachment")
         media.apply(db,claim,decision)
+        if "lookupApproved" in decision:
+            # Attachment lookups never enter ambient history, memory, skills or
+            # ordinary generation. Only the central, one-use field may leave.
+            quality.record(db, claim, decision, {}, None, None)
+            if not permitted(db, service, row):
+                raise PermissionError
+            return conversation_media_lookup.start(db, service, claim, decision["lookupApproved"])
     # A text-only assistant supplies instructions, not its own source.
     # Resolve the exact quote/version in the same transaction as its dependencies.
     writing = (decision.get("skill") if decision.get("instructions")

@@ -704,9 +704,13 @@ def _initial(system, items):
 
 
 def assemble(db, service, claim, decision, reference, system, permitted, cache, *, items=()):
+    from . import conversation_tool_progress
+
     row = claim.row
     limit = min(INPUT_BYTES, row.get("input_budget", INPUT_BYTES))
     stripped = (decision.get("clearHistory", False) or only_current(claim.message)
+                or (row.get("tool_history") or {}).get("choice")
+                or (row.get("tool_history") and conversation_tool_progress.resuming(db, row, claim.message))
                 or bool(getattr(claim, "intent", None) and claim.intent.forbid_edit))
     automatic = not stripped and reference is None and not decision
     opts = row.get("context", {}).get("options", {})

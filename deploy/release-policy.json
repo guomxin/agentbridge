@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": ["b8c9787fa6d2"],
+  "compatibleFrom": ["cdb5546b1850"],
   "dataCompatibility": "no-migration",
-  "reason": "Handle expired read sessions and clarify Telegram attachment delivery through the existing native reply protocol. The four database schemas are unchanged."
+  "reason": "Bind cross-host selections, attachment lookups and read-only progress to existing conversation evidence. Reuse the existing encrypted resume and consent records without a database migration."
 }

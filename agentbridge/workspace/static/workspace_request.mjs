@@ -1,6 +1,7 @@
 import { cancellationError, abortableDelay } from "./workspace_lifecycle.mjs";
 import { skillChoiceBinding } from "./workspace_skill_choice.mjs";
 import { skillTrialBinding } from "./workspace_skill_trial.mjs";
+import { XLSX } from "./workspace_shared_files.mjs";
 
 const hostViews = new Set([
   "/api/today", "/api/daily-comparison",
@@ -139,7 +140,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
         ...(skillTrial ? {skillTrial: skillTrialBinding(skillTrial)} : {}),
         ...(skillChoice ? {skillChoice: skillChoiceBinding(skillChoice)} : {}),
         attachments: attachments.map((item) => ({
-          type: item.mimeType === "application/pdf" ? "document" : "image",
+          type: item.mimeType === "application/pdf" || item.mimeType === XLSX ? "document" : "image",
           mimeType: item.mimeType,
           fileName: item.fileName,
           content: item.content,

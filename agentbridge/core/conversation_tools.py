@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from . import conversation_tool_catalog as catalog, conversation_tool_store as receipts
 from . import conversations as conv
 from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
+from . import conversation_tool_choices as choices, conversation_tool_progress as progress
 from .conversation_compaction import INPUT_BYTES
 from .store_transactions import store_transaction
 
@@ -98,14 +99,20 @@ def start(db, service, claim, history, notes):
     state = dict(view=view, binding={k: row["tool_host"][k] for k in catalog.MAPPING.values()}, budget=budget, refs={}, index={t["name"]: t for t in tools},
                  route={k: v for k, v in route.items() if k in catalog.SWITCHES or k == "host"},
                  private={}, domain=next(iter(domains), None))
-    if receipts.joined(db, tid):
+    if row.get("media_lookup"):
+        from . import conversation_media_lookup
+        conversation_media_lookup.restrict(state, row["media_lookup"])
+    elif choices.restore(db, service, row, state, token) or progress.start(db, service, row, state, audience):
+        pass  # A constrained continuation replaces general tool discovery.
+    elif receipts.joined(db, tid):
         state["private"]["joined"] = True
         state["indexSummaryOnly"] = True
     else:
         resume.restore(db, service, row, state)
         links.prepare(service, subject, token, state)
     view["tools"] = list(catalog.visible(state).values())
-    if any(t["name"] == "yuque_document_read" for t in tools):
+    if (not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
+            and any(t["name"] == "yuque_document_read" for t in tools)):
         docs = receipts.sources(db, service, tid, min(budget // 8, budget - len(catalog.encode(view)) - 256))
         if docs:
             view["system"] += "\n此前核验过的语雀来源（仅供定位，需要最新内容时重新读取）" + catalog.encode(docs).decode()
@@ -129,7 +136,7 @@ def start(db, service, claim, history, notes):
     return _reply(tid, snapshot, view, "shared")
 
 
-def _active(service, row, record, host, token):
+def _active(db, service, row, record, host, token):
     if not record["sealed"]:
         raise PermissionError
     route = next((r for r in catalog.approved(row["subject"], host)
@@ -141,6 +148,9 @@ def _active(service, row, record, host, token):
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     state = receipts.unseal(service, record)
+    resume.validate(db, service, row, state)
+    progress.validate(db, service, row, state)
+    choices.validate(db, service, row, state, token)
     if state["private"].get("resumeExpiry", float("inf")) <= time.time():
         raise PermissionError
     if (catalog.digest(state["view"]) != record["payload_hash"]
@@ -173,7 +183,7 @@ def operate(db, service, row, host, token, record, action, data):
         conv.stop_turns(db, "id=?", (tid,))
         return {"allowed": True, "mode": "stop"}
     try:
-        state = _active(service, row, record, host, token)
+        state = _active(db, service, row, record, host, token)
     except Exception:
         conv.stop_turns(db, "id=?", (tid,))
         return DENIED
@@ -217,13 +227,22 @@ def operate(db, service, row, host, token, record, action, data):
             phase == "direct" and action == "finish" and data.get("answer") == state["direct"]):
         return DENIED
     if action == "finish" and isinstance(data.get("answer"), str):
+        if (state["private"].get("mediaLookup") or state["private"].get("chosenLink")
+                or state["private"].get("analysisRead")) and (
+                phase != "direct" and not state["view"]["groups"]):
+            return DENIED
         if state.get("route", {}).get("database") and catalog.statement(data["answer"]):
             return DENIED
         if "[[AGENTBRIDGE_PROPOSE:" in data["answer"]:
             return DENIED
         if not catalog.public_mirror_text(data["answer"], maximum=40000):
             return DENIED
-        resume.save(db, service, row, state, data["answer"])
+        if state["private"].get("choices"):
+            choices.save(db, service, row, state, data["answer"])
+        elif state.get("analysis"):
+            progress.save(db, service, row, state, data["answer"])
+        else:
+            resume.save(db, service, row, state, data["answer"])
         delivery.save(db, service, row, state)
         proof = receipts.evidence(db, record, data["answer"])
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
@@ -276,7 +295,7 @@ def _live(db, service, host, token, claim):
     if (routes.get(row["endpoint"], {}).get("credential") != token
             or not _current(db, row, routes, service=service)):
         raise PermissionError
-    state = _active(service, row, record, host, token)
+    state = _active(db, service, row, record, host, token)
     # A domain is reserved for the entire group. Even a leading profile or
     # discovery call must see the same scope as the next model request.
     scope = receipts.scope_of(record["session_pin"])
@@ -314,8 +333,10 @@ def resolve(store, service, host, token, claim):
                 state["private"] = deepcopy(private)
             expiry = None
             try:
-                output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
-                                         uuid4().hex, check_current)
+                output = progress.reuse(state, call)
+                if output is None:
+                    output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
+                                             uuid4().hex, check_current)
                 links.offer(state, call["key"], call["args"], output)
                 private = state["private"]
                 if call["key"].endswith("_session_login"):
@@ -367,7 +388,8 @@ def _advance(db, service, state, claim, outputs):
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
         text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
-        text = delivery.telegram_reply(state, outputs)
+        text = (delivery.telegram_reply(state, outputs) or choices.render(state, claim.calls, outputs)
+                or progress.pause(db, state, claim, outputs))
     if text:
         state["direct"] = text
         snapshot = conv.digest(claim.snapshot, step, text)
@@ -383,7 +405,8 @@ def _advance(db, service, state, claim, outputs):
           SELECT 1 FROM conversation_tool_calls p WHERE p.turn=c.turn AND p.step=c.step-1
           AND p.input_hash=c.input_hash AND p.result_hash=c.result_hash))""", (tid, step)).fetchone()[0]
     visible = catalog.visible(state)
-    view["tools"] = [t for t in view["tools"] if t["name"] in visible]
+    view["tools"] = (list(visible.values()) if state.get("choice") else
+                     [t for t in view["tools"] if t["name"] in visible])
     previous = {t["name"] for t in view["tools"]}
     requested = {key for c in claim.calls if c["key"] == "describe" for key in c["args"]["keys"]}
     if requested - previous:
@@ -391,7 +414,8 @@ def _advance(db, service, state, claim, outputs):
         view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION]
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
-        if call["key"] == "yuque_document_read" and output.get("status") == "succeeded":
+        if (call["key"] == "yuque_document_read" or call["key"] == "resolve_object"
+                and call["args"]["purpose"] == "read") and output.get("status") == "succeeded":
             receipts.remember(db, service, tid, step, i, output["result"])
         raw = catalog.encode(output).decode()
         if len(raw) > 4096 and call["key"] != "read_result":

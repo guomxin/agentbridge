@@ -304,6 +304,10 @@ def _bind(state, capability, args, result):
 def execute(service, host, credential, row, state, key, args, call_id):
     validate(key, args)
     validate_source(state, key, args)
+    lookup = state.get("private", {}).get("mediaLookup")
+    if lookup:
+        from . import conversation_media_lookup
+        conversation_media_lookup.check(state, [{"key": key, "args": args}])
     subject, domain = row["subject"], key.split("_")[0]
     canonical = _ALIASES.get(key, key)
 
@@ -315,6 +319,10 @@ def execute(service, host, credential, row, state, key, args, call_id):
         return binding
 
     before = authority()
+    if lookup:
+        if lookup["pin"] != before.stamp():
+            raise PermissionError
+        lookup["used"] = True
     login = {"status": "login_required", "nextStep": "登录照明" if domain == "smartlight" else "登录泰华"}
     if key.endswith("_session_login"):
         return login
@@ -344,6 +352,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
         return {"status": "unavailable"}
     if status == "succeeded":
         result = project(_READS[canonical], response["result"])
+        if lookup:
+            result = conversation_media_lookup.project(lookup, result)
         _bind(state, _READS[canonical], args, result)
         return {"status": "succeeded", "result": result}
     code = (response.get("error") or {}).get("code")

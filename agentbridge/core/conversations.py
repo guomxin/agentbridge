@@ -560,10 +560,13 @@ def view(db, subject, routes, *, service=None, before=None):
 
 
 def _participant(db, subject, route, status, approved):
+    from .conversation_media import sheet_allowed
+
     eid = route["id"]
     cid = status["active"]
     member = bool(cid and eid in members(db, cid))
     return dict(activeId=cid if member else None, approved=eid in approved,
+                **({"xlsxLookup": True} if member and sheet_allowed(db, subject, route) else {}),
                 paused=route["channel"] == "telegram" and heads.paused(db, subject, eid))
 
 

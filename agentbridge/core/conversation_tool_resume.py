@@ -78,9 +78,30 @@ def save(db, service, row, state, answer):
         return
     tid = row["id"]
     value = dict(resume=resume, hints=hints, expires=expires, answer=catalog.digest(answer))
+    if "database" in resume and not private.get("localReport"):
+        # A report can be generated and then collected on two different
+        # endpoints. Preserve the original route as well as the last one.
+        value["reportOrigins"] = {**private.get("reportOrigins", {}), tid: {
+            "grant": service.user_grants.get(row["subject"])["revision"], "binding": state["binding"]}}
     if len(catalog.encode(value)) <= LIMIT:
         db.execute("INSERT OR REPLACE INTO conversation_tool_resume VALUES(?,?,?)",
                    (tid, expires, store.seal(service, "resume/" + tid, value)))
+
+
+def origins_current(db, service, row, origins):
+    from . import conversation_tool_continuation as continuation
+    for tid, data in origins.items():
+        source = db.execute("""SELECT * FROM conversation_turns WHERE id=? AND subject=? AND conversation=?
+            AND epoch=? AND ticket<? AND state='answered'""",
+            (tid, row["subject"], row["conversation"], row["epoch"], row["ticket"])).fetchone()
+        if not source or not continuation._authorized(db, service, row, source, data, switch="reports"):
+            return False
+    return True
+
+
+def validate(db, service, row, state):
+    if not origins_current(db, service, row, state["private"].get("reportOrigins", {})):
+        raise PermissionError
 
 
 def restore(db, service, row, state):
@@ -103,7 +124,8 @@ def restore(db, service, row, state):
     if not record:
         return
     value = store.unseal(service, dict(turn="resume/" + original["id"], sealed=record["sealed"]))
-    if value["expires"] <= now or value["answer"] != catalog.digest(original["answer"]):
+    if (value["expires"] <= now or value["expires"] != record["expires"]
+            or value["answer"] != catalog.digest(original["answer"]) or "resume" not in value):
         return
     data = value["resume"].get(domain, {})
     saved = {k: v for k, v in data.items() if _permitted(route, domain, k) and v}
@@ -114,5 +136,21 @@ def restore(db, service, row, state):
     suffix = label + catalog.encode({domain: hints}).decode()
     if len(suffix.encode()) > min(16384, state["budget"] // 4):
         return
+    if domain == "database":
+        origins = value.get("reportOrigins")
+        if original["endpoint"] != row["endpoint"]:
+            from . import conversation_context as context
+            if (not origins or context.previous_ticket(row) != original["ticket"]
+                    or not context.source(db, row, original["ticket"])
+                    or not presentation.delivered(db, row, original)):
+                return
+        if origins:
+            if original["id"] not in origins or not origins_current(db, service, row, origins):
+                return
+            state["private"]["reportOrigins"] = origins
+        else:
+            # Prior releases sealed no route information. Keep same-endpoint
+            # retrieval, but never promote an old handle to a transferable one.
+            state["private"]["localReport"] = True
     state["private"].update(resume={domain: saved}, hints={domain: hints}, resumeExpiry=value["expires"])
     state["view"]["system"] += suffix

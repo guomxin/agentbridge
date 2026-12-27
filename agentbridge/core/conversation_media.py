@@ -8,6 +8,7 @@ and labels do not become ordinary history, skills, summaries or memory.
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from . import conversation_context as intake
 from . import conversation_media_exact as exact
+from . import conversation_media_xlsx as xlsx
 from . import conversations as conv
 from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
@@ -40,7 +42,9 @@ JOBS = threading.BoundedSemaphore(2)
 DEADLINE = 22
 PART = 192 * 1024
 UNAVAILABLE = "无法核验原附件或授权已失效。请回到原会话，查看附件清单后重新选择。"
+SHEET_ONLY = "表格仅支持核对设备编号后查询智慧照明，不支持预览、提取文字或发送给模型。"
 ERRORS = {
+    "sheet": "仅支持单张工作表的 .xlsx，最多 256 KiB。A1 填设备编号或设备编码，A2 或 B1 填文本值。请移除其他数据、公式和链接。",
     "type": "共享附件只支持 PNG、JPEG 或 PDF。",
     "size": "每个文件最多 6 MiB，每次最多 4 份共 12 MiB。",
     "invalid": "文件损坏或实际格式与声明不一致，未读取。",
@@ -133,6 +137,8 @@ def sweep(db, now=None):
 
 
 def _run(body, mime, page, op):
+    if mime == xlsx.MIME and (page != 1 or op not in ("inspect", "lookup") or len(body) > xlsx.MAX_BYTES):
+        raise Refused(SHEET_ONLY)
     if (
         not 0 < DEADLINE <= 30
         or not 0 < len(body) <= MAX_BYTES
@@ -175,8 +181,8 @@ def _run(body, mime, page, op):
         JOBS.release()
 
 
-def _name(value, mime):
-    if not isinstance(value, str) or mime not in FORMATS:
+def _name(value, mime, *, web=False):
+    if not isinstance(value, str) or mime not in FORMATS and not (web and mime == xlsx.MIME):
         raise Refused(ERRORS["type"])
     name = unicodedata.normalize("NFC", value.strip())
     if (
@@ -190,6 +196,10 @@ def _name(value, mime):
     ):
         raise Refused("文件名不适合共享，请使用不含敏感信息的简短名称。")
     suffix = Path(name).suffix.lower()
+    if mime == xlsx.MIME:
+        if suffix != ".xlsx":
+            raise Refused(ERRORS["sheet"])
+        return name
     if (
         suffix
         and suffix
@@ -212,8 +222,19 @@ def prepare(attachments):
             or len(value["content"]) > MAX_BYTES * 2
         ):
             raise Refused(ERRORS["size"])
-        name = _name(value.get("fileName"), value.get("mimeType"))
-        entry = _prepared_attachment(value, i, allow_documents=True)
+        name = _name(value.get("fileName"), value.get("mimeType"), web=True)
+        if value["mimeType"] == xlsx.MIME:
+            if len(attachments) != 1 or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3):
+                raise Refused(ERRORS["sheet"])
+            try:
+                raw = base64.b64decode(value["content"], validate=True)
+            except ValueError:
+                raise Refused(ERRORS["sheet"]) from None
+            if not raw.startswith(xlsx.SIGNATURE) or len(raw) > xlsx.MAX_BYTES:
+                raise Refused(ERRORS["sheet"])
+            entry = dict(ordinal=i, content_type=xlsx.MIME, body=raw, content_hash=_hash(raw))
+        else:
+            entry = _prepared_attachment(value, i, allow_documents=True)
         body = entry["body"]
         if len(body) > MAX_BYTES or sum(len(f["body"]) for f in prepared) + len(body) > MAX_TOTAL:
             raise Refused(ERRORS["size"])
@@ -284,11 +305,38 @@ def _reserve(db, row, ordinal, mime, body, name):
     db.execute("INSERT INTO conversation_media_bytes VALUES(?,?)", (ref, body))
 
 
+def sheet_allowed(db, subject, route):
+    """Only an active Web binding with an approved native lookup route."""
+    from . import conversation_heads as heads, conversation_tool_catalog as catalog, conversation_media_lookup as lookup
+    from .endpoint_instances import instance_key
+
+    if (not os.environ.get(catalog.ROUTES) or not route or route.get("channel") != "web"
+            or not route.get("credential") or not heads.enabled(db, subject)
+            or not lookup._enabled({"channel": "web", "host": route["hostType"]})):
+        return False
+    host = route["hostType"]
+    approved = []
+    for instance, version in db.execute(
+        """SELECT host_instance_id,host_version FROM agent_host_registrations
+        WHERE user_subject=? AND agent_host=? AND token_id=?
+        AND accepted_level='L3' AND compatibility_status='approved'""",
+        (subject, host, route["credential"]),
+    ):
+        if instance_key(host, instance) == (host, route["instanceId"]):
+            binding = dict(agentHost=host, hostInstanceId=instance, hostVersion=version)
+            approved.extend(r for r in catalog.approved(subject, binding) if r["channel"] == "web")
+    return len(approved) == 1 and all(approved[0].get(k) for k in ("smartlight", "files", "links"))
+
+
 def web_upload(db, turn, route, files):
     if not files:
         return
     sweep(db)
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+    if any(item["content_type"] == xlsx.MIME for item in files):
+        if (len(files) != 1 or row["channel"] != "web" or row["endpoint"] != route["id"]
+                or not sheet_allowed(db, row["subject"], route)):
+            raise Refused(ERRORS["type"])
     db.execute(
         "INSERT INTO conversation_media_origins VALUES(?,?,NULL,NULL,?,?,?)",
         (
@@ -403,7 +451,7 @@ def telegram_part(db, row, data, route):
     return True
 
 
-def _source(db, row, *, slot=None, ref=None, pending=False):
+def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
     source = db.execute(
         """SELECT r.*,t.ticket,t.endpoint,t.state AS turn_state,t.host,t.channel,
         o.generation,o.album,o.platform_message FROM conversation_media_refs r
@@ -425,6 +473,10 @@ def _source(db, row, *, slot=None, ref=None, pending=False):
     ).fetchone()
     if not source:
         raise Refused.source_unavailable()
+    if source["mime"] == xlsx.MIME and not removing:
+        route = conv.endpoints(db, row["subject"]).get(source["endpoint"])
+        if source["channel"] != "web" or not sheet_allowed(db, row["subject"], route):
+            raise Refused.source_unavailable()
     return source
 
 
@@ -444,6 +496,10 @@ def valid(db, row, cache=None):
         cache = {}
     try:
         for use in db.execute("SELECT * FROM conversation_media_uses WHERE turn=?", (row["id"],)):
+            if use["purpose"] in ("lookup-offer", "lookup"):
+                from . import conversation_media_lookup
+                if not conversation_media_lookup.valid(db, row, use):
+                    return False
             if use["purpose"] in ("model", "proposal"):
                 if not enabled("page-model", row=row):
                     return False
@@ -454,6 +510,11 @@ def valid(db, row, cache=None):
             if use["purpose"] == "local" and not enabled("extraction"):
                 return False
             item = _source(db, row, ref=use["ref"])
+            if item["mime"] == xlsx.MIME and (
+                use["purpose"] not in ("list", "lookup-offer", "lookup")
+                or row["channel"] != "web" or row["endpoint"] != item["endpoint"]
+            ):
+                return False
             if item["sha"] != use["source_sha"] or not 0 <= use["page"] <= item["pages"]:
                 return False
             key = ("file-verified", item["id"], item["sha"], item["size"])
@@ -514,6 +575,8 @@ def _link(db, row, item, page, purpose, proof):
 
 
 def _label(item):
+    if item["mime"] == xlsx.MIME:
+        return f"第 {item['slot']} 个文件（Excel，仅核对单张工作表的设备字段）"
     return f"第 {item['slot']} 个文件" + (
         "（图片）" if item["mime"] != "application/pdf" else f"（PDF，共 {item['pages']} 页）"
     )
@@ -578,12 +641,18 @@ def _commit_upload(db, row, files, ready):
 def _catalog(db, row):
     result = []
     for item in db.execute(
-        """SELECT r.id FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
+        """SELECT r.id,r.mime,t.endpoint FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
               WHERE r.subject=? AND r.conversation=? AND r.epoch=? AND r.expires>?
               AND r.state='ready' AND t.state='answered' AND t.ticket<? ORDER BY r.slot DESC LIMIT 21""",
         (row["subject"], row["conversation"], row["epoch"], time.time(), row["ticket"]),
     ):
-        result.append(_source(db, row, ref=item["id"]))
+        if item["mime"] == xlsx.MIME and item["endpoint"] != row["endpoint"]:
+            continue
+        try:
+            result.append(_source(db, row, ref=item["id"]))
+        except Refused:
+            if item["mime"] != xlsx.MIME:
+                raise
     return result
 
 
@@ -607,6 +676,8 @@ def _list(db, row):
             _link(db, row, item, 0, "list", {})
             order = f"原消息 {item['platform_message']} · " if item["album"] else ""
             lines.append(order + _label(item) + " · " + item["name"])
+    if any(item["mime"] == xlsx.MIME for item in items):
+        return "\n".join(lines) + "\n" + SHEET_ONLY
     return "\n".join(lines) + "\n请指定编号和页码，例如“提取第 2 个文件第 3 页”或“核对第 2 个文件第 3 页的数字”。不会自动发给模型。"
 
 
@@ -772,9 +843,14 @@ def _select(db, claim, question):
         from . import conversation_media_consent
 
         return conversation_media_consent.confirm(db, claim, match[1].upper())
+    from . import conversation_media_lookup
+    if requested := conversation_media_lookup.select(db, claim, question):
+        return requested
     request = quoted or EXACT.fullmatch(question)
     if match := request or PICK.fullmatch(question):
         item, page = _quoted_page(db, row) if quoted else _choice(db, row, match)
+        if item["mime"] == xlsx.MIME:
+            raise Refused(SHEET_ONLY)
         if not request and (
             match["op"] in ("分析", "总结", "解读", "让模型查看", "让模型分析", "把", "将")
             or "模型" in (match["how"] or "")
@@ -795,6 +871,8 @@ def _select(db, claim, question):
 
 
 def resolve(store, claim):
+    from . import conversation_media_lookup
+
     row = claim.row
     question = _compact_question(claim.message)
     with store._connect() as db:
@@ -809,6 +887,7 @@ def resolve(store, claim):
             or QUOTED_PAGE.fullmatch(question)
             or EXACT.fullmatch(question)
             or PICK.fullmatch(question)
+            or conversation_media_lookup.reserved(claim, question)
             or RESERVED.search(question)
         ):
             return None
@@ -841,9 +920,13 @@ def resolve(store, claim):
         lines = [_label(f) for f, _ in files]
         if origin["album"]:
             lines.append(_album_note(received + len(files)) + "可查看附件清单核对原消息顺序。")
-        lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
         location = f"第 {files[0][0]['slot']} 个文件第 1 页"
-        lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
+        if files[0][0]["mime"] == xlsx.MIME:
+            lines.append("仅本会话原网页入口可用，保留 24 小时。" + SHEET_ONLY)
+            lines.append(f"可说“按{location}的设备编号查询智慧照明 RTU 详情”或“按{location}的设备编码查询智慧照明告警”。")
+        else:
+            lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
+            lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
         return direct(
             "已收到\n" + "\n".join(lines),
             "continue", "media_received", purpose="attachment", upload=(files, True),
@@ -859,6 +942,8 @@ def resolve(store, claim):
         return result
     operation, item, page, raw = result.pop("job")
     extracted = _run(raw, item["mime"], page, operation)
+    if "lookupKind" in result:
+        return conversation_media_lookup.candidate(item, page, extracted, result["lookupKind"])
     if result.get("consent"):
         from . import conversation_media_consent
 
@@ -953,7 +1038,7 @@ def _access(db, subject, routes, body):
     ).fetchone()
     if not owner:
         conv.changed()
-    item = _source(db, owner, ref=body["id"])
+    item = _source(db, owner, ref=body["id"], removing=body["action"] == "mediaDelete")
     if type(body["page"]) is not int or not 1 <= body["page"] <= item["pages"]:
         raise Refused(ERRORS["page"], outcome="decline", reason="media_page_invalid")
     return item
@@ -972,6 +1057,8 @@ def preview(store, account, body):
             ).fetchone():
                 conv.changed()
             item = _access(db, subject, conv.endpoints(db, subject), body)
+            if item["mime"] == xlsx.MIME:
+                raise Refused(SHEET_ONLY)
             return dict(item), _read(db, item)
 
     item, raw = read()

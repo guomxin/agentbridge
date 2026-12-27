@@ -14,6 +14,8 @@ from typing import Any, Iterator
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from agentbridge.core import conversation_media_xlsx as xlsx
+
 from agentbridge.core.commit_notifications import current_version, wait_for_change
 from agentbridge.core.tasks import WORKSPACE_RESPONSE_MAX_CHARACTERS
 from agentbridge.workspace.formatting import (
@@ -109,7 +111,20 @@ class WorkspaceDispatchMixin:
             self._gateway()
         message = str(message or "").strip()
         shared = bool(isinstance(conversation,dict) and (conversation.get("id") or "create" in conversation))
-        normalized_attachments = _validated_chat_attachments(attachments, shared=shared)
+        sheet = False
+        if (shared and conversation.get("id") and instance_id and isinstance(attachments, list)
+                and len(attachments) == 1 and isinstance(attachments[0], dict)
+                and attachments[0].get("mimeType") == xlsx.MIME):
+            from agentbridge.core import conversation_heads, conversation_media, conversations
+
+            subject = account["user_subject"]
+            with self.store._connect() as db:
+                db.execute("BEGIN")
+                if conversation_heads.enabled(db, subject):
+                    routes = conversations.endpoints(db, subject)
+                    sheet = any(r["instanceId"] == instance_id and conversation_media.sheet_allowed(db, subject, r)
+                                for r in routes.values())
+        normalized_attachments = _validated_chat_attachments(attachments, shared=shared, sheet=sheet)
         skill_trial = normalize_skill_trial(skill_trial)
         skill_choice = normalize_choice(skill_choice)
         if skill_choice and (skill_trial or continuation_task_id):
