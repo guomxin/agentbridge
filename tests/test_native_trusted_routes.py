@@ -351,3 +351,13 @@ def test_pending_and_lost_result_never_repeat_the_original(lab, start, monkeypat
     else:
         assert finish(lab, op, data)[1]
     assert calls == ["oa.meeting.create.prepare"]
+
+
+def test_model_can_decline_preparation_and_clarify_without_task(lab, start):
+    start.route(autonomy=True)
+    op, opened = start("帮我新建一个 OA 会议")
+    assert {t["name"] for t in opened["toolSession"]["tools"]} == {"oa_meeting_create_prepare", "clarify_action"}
+    call = dict(key="clarify_action", args={"reason": "time"}, nativeId=uuid4().hex, callId=uuid4().hex)
+    data = dict(**_checked(op, opened), calls=[call], batchId=uuid4().hex)
+    answer, task = finish(lab, op, data)
+    assert not task and "起止时间" in answer and "未执行" in answer

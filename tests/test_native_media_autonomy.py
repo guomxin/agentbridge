@@ -1,0 +1,45 @@
+"""One consent for bounded, independently selectable reads of a single confirmed device code."""
+import json
+import os
+
+import pytest
+
+from agentbridge.core import conversation_media_lookup as lookup, conversation_tool_catalog as catalog
+from tests.support.shared_media_samples import attachment, pdf
+from tests import test_native_media_lookup as media
+
+conversation, lab = media.conversation, media.lab
+
+
+@pytest.mark.parametrize("endpoint,first", [
+    ("pi-telegram", lookup.REPAIRS), ("nanobot-web", lookup.ALARMS), ("openclaw-web", lookup.REPAIRS)])
+def test_confirmed_code_supports_either_read_order(lab, monkeypatch, endpoint, first):
+    _, start, _, wire, _ = lab
+    rules = [dict(r, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    prompt = "根据第 1 个文件第 2 页的设备编码，核对智慧照明告警和维修记录"
+    confirm = media._offer(lab, endpoint, attachment(pdf("RTU CODE: OTHER", "RTU CODE: RT-63")), prompt)
+    args = {lookup.ALARMS: dict(keyword="RT-63", page=1, size=20, sort_by="occurred_at"),
+            lookup.REPAIRS: dict(keyword="RT-63", last_days=30, page=1, size=20)}
+
+    def invoke(**call):
+        key = call["capability_name"].replace(".", "_")
+        assert call["arguments"] == args[key]
+        if key == lookup.ALARMS:
+            return dict(status="succeeded", result=dict(items=[dict(id="1", deviceCode="RT-63")]))
+        return dict(status="succeeded", result=dict(items=[
+            dict(recordId="1", deviceCode="RT-63", deviceType="rtu"),
+            dict(recordId="2", deviceCode="RT-631", deviceType="rtu", road="private-marker"),
+            dict(recordId="3", deviceCode="RT-63", deviceType="lamppost", road="private-marker")]))
+    wire.side_effect = invoke
+    op, opened = start(endpoint, confirm)
+    assert {t["name"] for t in opened["toolSession"]["tools"]} == {*args, "read_result"}
+    second, = set(args) - {first}
+    for key in (first, second):
+        opened, value = media._step(op, opened, key, args[key])
+        assert len(value["items"]) == 1 and value["items"][0]["deviceCode"] == "RT-63"
+        assert key not in {t["name"] for t in opened["toolSession"]["tools"]}
+    assert {t["name"] for t in opened["toolSession"]["tools"]} == {"read_result"}
+    media._finish(op, opened, "在首 20 条候选中各找到一条匹配的告警与维修记录。")
+    assert wire.call_count == 2
+    assert lookup.DENIED in start(endpoint, confirm, direct=True)

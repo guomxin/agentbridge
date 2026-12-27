@@ -1,6 +1,7 @@
 """OpenClaw personal review, capture settings and feedback. No access grants or publishing."""
 import re
 
+from .conversation_tool_catalog import extended_authoring
 from .chat_mirror import public_mirror_text
 from .conversation_tasks import _authorize
 from .conversation_tool_catalog import _tool
@@ -112,7 +113,7 @@ def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     route, private = state["route"], state["private"]
     if (not subject or subject != row["subject"] or route.get("authoring") is not True
-            or route.get("host") != "openclaw" or state["binding"]["agentHost"] != "openclaw"
+            or not extended_authoring(route, state["binding"])
             or route.get("channel") != row["channel"]):
         raise PermissionError
     _authorize(service, subject, credential, set())
@@ -161,7 +162,7 @@ def _read(service, owner, key, private):
 def execute(service, host, credential, row, state, key, args, call_id, *, check_current):
     owner = row["subject"]
     preflight(service, owner, credential, row, state, key, args)
-    if host["agentHost"] != "openclaw":
+    if not extended_authoring(state["route"], host):
         raise PermissionError
     try:
         if key not in SINGLE_ONLY:

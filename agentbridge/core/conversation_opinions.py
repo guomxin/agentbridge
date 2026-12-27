@@ -5,6 +5,7 @@ a digest of the revision it edited, never the review, opinion or a card URL.
 """
 
 import json
+import re
 from dataclasses import dataclass
 
 from . import business_draft_confirmation as confirmation
@@ -113,6 +114,75 @@ def _editor(db, source, task):
         review = confirmation.latest(db, draft)
         _require(review and review["fingerprint"] == source["form_schema"]["_agentbridge_review_fingerprint"])
     return draft
+
+
+def context_request(row, question):
+    """Allow a read of the one referenced card. This grants no right to edit it."""
+    from .conversation_tool_catalog import unquoted
+    question = unquoted(question)
+    route = row.get("tool_route") or {}
+    return bool(route.get("autonomy") and route.get("oa")
+                and re.search(r"核对卡|(?:审批|办理|申请)材料", question)
+                and re.search(r"材料|原单|明细|金额|疑点|意见", question)
+                and not re.search(r"翻译|是什么意思|(?:不(?:要|必|用|需|允许)?|禁止|别|勿)"
+                                  r"(?:再|去|向模型)?(?:读取|读|看|查|发|使用|参考|分析|核对|提供)", question))
+
+
+def _inspect(db, service, row, token):
+    """Recheck the original, delivered single-task receipt and its exact live revision."""
+    from . import conversation_context as context, conversation_followups as followups
+    from . import conversation_tasks as tasks
+
+    prior = followups.last_reference(db, row)
+    _require(prior and prior["kind"] == "single" and prior["linked_task"])
+    receipt = context.source(db, row, prior["ticket"])
+    _require(receipt and receipt["task_id"] == prior["task_id"])
+    task = db.execute(tasks._JOIN + """
+        WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?""",
+        (prior["task_id"], row["subject"], row["conversation"], row["epoch"])).fetchone()
+    _require(task and task["kind"] == "single" and task["status"] == "waiting_user")
+    _validate(db, service, None, task)
+    card = lifecycle._card(db, task)
+    _require(card and not card[1])
+    app = BusinessDraftService(service)
+    source, interaction, tid, _ = app._source(db, card[0]["submission_id"], None, _internal=True)
+    _require(tid == task["task_id"] and interaction["interaction_id"] == task["current_interaction_id"]
+             and source["state"] == "pending" and source["user_subject"] == row["subject"]
+             and confirmation.eligible(source))
+    profile, scopes, plan = lifecycle._authority(service, task, source)
+    _require(not plan and enabled("opinion", kind=profile.review_kind))
+    lifecycle._verify(db, service, task, source, profile, token, scopes, None)
+    app._authority(db, source, interaction, tid)
+    _editor(db, source, task)  # Reject a refreshed review on the same submission.
+    stamp = digest(row["id"], receipt["id"], tid, task["current_interaction_id"],
+                   source["schema_hash"], context._task_version(db, tid))
+    return stamp, profile, source["form_schema"]["review"]
+
+
+def inspect(db, service, row, token):
+    try:
+        stamp, profile, review = _inspect(db, service, row, token)
+        result = facts.projection(profile, review)
+    except (BusinessDraftError, PermissionError, FieldSubmissionIntegrityError,
+            FieldSubmissionStateError, CapabilityRejected, ValueError):
+        # A missing card is a local gap. Do not disclose why it was inaccessible.
+        raise ValueError from None
+    db.execute("""UPDATE conversation_turn_contexts SET
+               options=json_set(options,'$.approvalObservation',?),
+               usage=json_set(COALESCE(usage,'{}'),'$.approvalRead',json('true'))
+               WHERE turn=?""", (stamp, row["id"]))
+    return result
+
+
+def valid_observation(db, service, row, expected):
+    try:
+        ctx = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
+        scope = dict(seen=dict(json.loads(ctx["sources"])), selected=ctx["selected"], selection=ctx["selection"])
+        token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
+        stamp, _, _ = _inspect(db, service, dict(row, context=scope), token)
+        return bool(expected and expected == stamp and enabled("derived-read"))
+    except Exception:
+        return False
 
 
 def _can_edit(db, row, task, source, action, draft):

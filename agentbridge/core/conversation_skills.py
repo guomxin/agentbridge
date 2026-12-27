@@ -178,6 +178,22 @@ def allows_proposals(message, choice, preference):
     )
 
 
+def native_choice(claim):
+    """Let the host decide on ordinary turns, including read-and-write-up requests."""
+    if not claim or not (claim.row.get("tool_route") or {}).get("autonomy"):
+        return False
+    if claim.choice or claim.preference or not allows_proposals(claim.message, None, None):
+        return False
+    text = skill_turn._normalize(claim.message)
+    # Restrict to supplied evidence when the person asked for a local edit.
+    # A document or an example embedded in the question grants no permission.
+    return not re.search(
+        r"(?:只|仅)(?:需|要|做|想)?(?:润色|校对|改写|改格式|整理原文)"
+        r"|(?:只|仅)(?:允许|能)?(?:根据|用|按|参考|使用|基于|依据|凭|看|限于?)"
+        r"(?:我|本人)?(?:提供|给出|指定|引用|上传)?的?(?:这份|这个|上述|已有|现有|所引|当前|本次)?"
+        r"(?:原文|原稿|引用|材料|附件|文稿|这份表|表格|聊天记录|历史记录|资料)", text)
+
+
 def catalog_for_selector(service, subject, message):
     """Parse the same assigned name for the early intent check and final routing."""
     text = unicodedata.normalize("NFKC", message.strip())
@@ -384,6 +400,31 @@ def _load(service, subject, host, item, profile, source, read_path):
         )
 
 
+def method_reference(service, subject, agent, turn, sid):
+    """Read published text guidance as data. No special tools or delegated execution."""
+    from . import conversation_tool_catalog as tools
+
+    service.user_grants.require_tool(subject, tools.DETAIL, dict(skill_id=sid))
+    entries = shared_catalog(service, subject)["items"]
+    item = next((i for i in entries if i["id"] == sid), None)
+    if not item:
+        raise ValueError
+    eligible = [p for p, mode in item["profiles"].items() if mode.get("available")
+                and mode["conversation_mode"] == "text" and not mode.get("sources")]
+    if len(eligible) != 1 or item["settings"]["source_id"]:
+        raise ValueError
+    profile, = eligible
+    binding, bundle = _load(service, subject, dict(agentHost=agent), item, profile, "", None)
+    content = public_mirror_text(bundle["content"], maximum=48000)
+    if not content or _mode(service, binding["snapshot"], profile) != "text":
+        raise ValueError
+    proof = dict(binding_id=binding["binding_id"], turn_id=turn, version=item["version"],
+                 profile=profile, content_hash=item["content_hash"], source_id="", assigned_source="")
+    return proof, dict(id=sid, version=item["version"], profile=profile,
+                       scope="只参考已分配的文字方法及必读资料，不启动助手，不改变本轮权限。",
+                       content=content)
+
+
 def resolve(
     service,
     subject,
@@ -465,6 +506,22 @@ def resolve(
             if original:
                 return notice("请取消本轮禁用后，单独发送原任务指令。", "decline", "skill_disabled")
             return {}
+        if decision["status"] == "ordinary" and not original and native_choice(claim):
+            from . import conversation_pending, conversation_worklog
+
+            # A typed task, an explicitly selected log summary, or an actual
+            # OA-to-worklog request must continue on its existing coordinator.
+            # An unsupported phrase in a compound read is not an OA draft.
+            try:
+                worklog = conversation_worklog.parse(question, today=today)
+            except conversation_worklog.WorkLogRequestError:
+                worklog = bool(re.search("填写|填报|填成|提交|准备|申请|草稿", question))
+            context = claim.row.get("context") or {}
+            if (not worklog and not conversation_pending.intent(question)
+                    and not log_followups.interpret(normalized)
+                    and not (getattr(claim, "intent", None) and claim.intent.target)
+                    and not context.get("options", {}).get("digestSelection")):
+                return {}
         # A saved preference controls automatic selection of a new skill.
         # An explicit reference must resolve against the original binding.
         follow = (

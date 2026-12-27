@@ -487,7 +487,8 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
         if "endpoint" in row.keys():
             endpoints.add(row["endpoint"])
         for eid in endpoints:
-            approval = conv.approved_tool_route(db, row["subject"], routes.get(eid), "files")
+            selected = row["tool_route"] if "tool_route" in row.keys() and eid == row["endpoint"] else None
+            approval = conv.approved_tool_route(db, row["subject"], routes.get(eid), "files", selected=selected)
             if not approval or ("tool_route" in row.keys() and eid == row["endpoint"]
                                 and row["tool_route"] != approval):
                 raise Refused.source_unavailable()
@@ -530,7 +531,8 @@ def valid(db, row, cache=None):
             item = _source(db, row, ref=use["ref"])
             if item["mime"] in EXTENDED and use["purpose"] == "model":
                 route = conv.endpoints(db, row["subject"]).get(row["endpoint"])
-                approved = conv.approved_tool_route(db, row["subject"], route, "files")
+                approved = conv.approved_tool_route(db, row["subject"], route, "files",
+                                                    model=json.loads(use["proof"])["sent"]["model"])
                 if not approved or json.loads(use["proof"])["sent"]["model"] != approved["model"]:
                     return False
             if item["mime"] == xlsx.MIME and (

@@ -36,7 +36,7 @@ def _authorized(db, service, row, parent, data, *, switch="links"):
     record = store.run(db, parent["id"])
     host = data["binding"]
     if not origin or not record or not any(
-            rule.get(switch) and catalog.digest(rule) == record["route_hash"]
+            rule.get(switch) and catalog.matches_prior_route(rule, record["route_hash"])
             for rule in catalog.approved(row["subject"], host)):
         return False
     catalog.verify(service, row["subject"], host, origin["credential"])
@@ -65,19 +65,24 @@ def load(db, service, row, parent, audience):
     return value
 
 
-def inherit(db, row, parent, value):
-    """Carry the precise dependencies even when no prior text is sent."""
+def proof(db, parent, value):
     from .conversation_tool_links import dependencies
     tid = parent["id"]
     pins = []
     for source, pin in store.protected(db, tid):
         pins.append((store.scope_of(pin), pin.split(":", 1)[-1]))
         pins.extend((domain, stamp) for domain, _, stamp in dependencies(db, source))
+    return dict(parent=tid, pins=pins, binding=value["binding"], grant=value["grant"])
+
+
+def inherit(db, row, parent, value):
+    """Carry the precise dependencies even when no prior text is sent."""
+    tid = parent["id"]
     compact.inherit(db, row["id"], parent, exact=True)
     db.execute("""UPDATE conversation_turn_contexts SET
         options=json_set(options,'$.historySources',json_object(?,?)) WHERE turn=?""",
         (tid, compact._hash(parent), row["id"]))
-    return dict(parent=tid, pins=pins, binding=value["binding"], grant=value["grant"])
+    return proof(db, parent, value)
 
 
 def validate(db, service, row, data):

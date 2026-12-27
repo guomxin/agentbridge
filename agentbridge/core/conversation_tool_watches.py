@@ -197,10 +197,31 @@ def _event(item):
     return dict(result, diff=changes)
 
 
+def _display_selection(row, state, key, args, source):
+    """Resolve only the original user's visible number, never a proposed index."""
+    if not state["route"].get("autonomy"):
+        return row
+    from .conversation_oa_selection import ordinal
+
+    kind, field = ("rows", "rowRef") if key == CREATE else ("watches", "watchRef")
+    hints = state["private"].get("hints", {}).get("oa", {}).get(kind, {})
+    ref = args[field]
+    hint = hints.get(ref, {})
+    position = hint.get("displayPosition")
+    if not position or hint.get("title") != source["title"] or not re.fullmatch(r"[^《》\r\n]+", source["title"]):
+        return row
+    match = re.fullmatch(r"(?:请|帮我|请帮我)?(暂停|停止|恢复|调整)?关注(?:刚才|上面|上次)?(?:的)?第"
+                         r"([1-9]\d{0,2}|[一二三四五六七八九十百两]+)[项个条份](.*)", row["prompt"].strip())
+    if not match or ordinal(match[2].replace("两", "二")) != position:
+        return row
+    return {**row, "prompt": (match[1] or "") + "关注《" + source["title"] + "》" + match[3]}
+
+
 def _manage(service, row, state, key, args, source):
     subject, watches = row["subject"], service.business_watch
     peers = _resume(state)["rows" if key == CREATE else "watches"].values()
-    options = _options(row, key, args, source, peers)
+    selected = _display_selection(row, state, key, args, source)
+    options = _options(selected, key, args, source, peers)
     if options is None:
         return {"status": "confirmation_required", "nextStep": _CREATE_HELP if key == CREATE else _UPDATE_HELP}
     if state["private"].get("watchChanged"):

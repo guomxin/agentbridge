@@ -332,7 +332,7 @@ def execute(service, host, credential, row, state, key, args, call_id):
     if lookup:
         if lookup["pin"] != before.stamp():
             raise PermissionError
-        lookup["used"] = True
+        conversation_media_lookup.consume(lookup, key)
     login = {"status": "login_required", "nextStep": "登录照明" if domain == "smartlight" else "登录泰华"}
     if key.endswith("_session_login"):
         return login

@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import re
 
+from .conversation_tool_catalog import extended_authoring
 from .chat_mirror import public_mirror_text
 from .conversation_tool_catalog import _tool, digest, unquoted
 from .skill_contracts import SkillAuthoringData
@@ -233,8 +234,8 @@ def preflight(service, subject, credential, row, state, key, args):
     from . import conversation_tool_authoring as author
 
     validate(key, args)
-    if (row["subject"] != subject or state["route"].get("host") != "openclaw"
-            or state["route"].get("authoring") is not True or state["binding"]["agentHost"] != "openclaw"
+    if (row["subject"] != subject or not extended_authoring(state["route"], state["binding"])
+            or state["route"].get("authoring") is not True
             or state["route"]["channel"] != row["channel"]):
         raise PermissionError
     if key == PENDING:

@@ -84,7 +84,7 @@ def definitions(service, subject, credential, route):
         return []
     _authorize(service, subject, credential, set())
     tools = dict(_TOOLS)
-    if route["host"] == "openclaw":
+    if route["host"] == "openclaw" or route.get("autonomy") is True:
         for adapter in _EXTENSIONS:
             tools.update(adapter.TOOLS)
     return [spec for key, spec in tools.items()
@@ -216,24 +216,70 @@ def _authorize_change(authoring, owner, prompt, key, args):
         raise ValueError
 
 
+def _sequence(prompt):
+    """Only extend one explicit command with isolated trial/evaluation of THAT revision.
+
+    Never infer a save, submission, publication or background action from material.
+    """
+    parts = re.split(r"(?:[，,、]\s*|然后|接着|并且|并|再)(?:然后|接着|再|并)?\s*", prompt.strip())
+    if len(parts) < 2 or len(parts) > 3 or re.search(_NEGATIVE, unquoted(prompt)):
+        return None
+    first = unquoted(parts[0])
+    initial = [k for k in (SAVE, SAMPLE) if re.search(_ACTION[k], first)]
+    if len(initial) != 1:
+        return None
+    actions = initial[:]
+    for part in parts[1:]:
+        matched = [k for k in (SAMPLE, EVALUATE)
+                   if re.fullmatch("(?:" + _ACTION[k] + r")(?:一下|一例|一次|这版|该版本|这个助手)?[。！! ]*", part)]
+        if not matched or matched[0] in actions or EVALUATE in actions:
+            return None
+        actions.append(matched[0])
+    return parts[0], actions
+
+
+def _authorize_step(authoring, owner, state, key, args):
+    private = state["private"]
+    prompt = state["view"]["prompt"]
+    sequence = _sequence(prompt) if state["route"].get("autonomy") else None
+    if not sequence:
+        if private.get("draftCommand"):
+            raise PermissionError
+        _authorize_change(authoring, owner, prompt, key, args)
+        return
+    first, keys = sequence
+    completed = private.get("completedDraftActions", [])
+    if (completed != keys[:len(completed)] or len(completed) >= len(keys) or keys[len(completed)] != key
+            or private.get("draftCommand") != (completed[-1] if completed else None)):
+        raise PermissionError
+    if not completed:
+        _authorize_change(authoring, owner, first, key, args)
+        return
+    if private.get("draftTarget") != [args.get("draft_id"), args.get("expected_revision")]:
+        raise ValueError
+    current = authoring.get(owner, args["draft_id"])
+    if current["state"] == "archived" or current["revision"] != args["expected_revision"]:
+        raise ValueError
+
+
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     if (row["subject"] != subject or state["route"].get("authoring") is not True
             or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
-            or not topic(state["view"]["prompt"]) and state.get("domain") != "authoring"):
+            or not state["route"].get("autonomy") and not topic(state["view"]["prompt"]) and state.get("domain") != "authoring"):
         raise PermissionError
     if key in SINGLE_ONLY:
-        if state["route"].get("authoringManage") is not True or state["private"].get("draftCommand"):
+        if state["route"].get("authoringManage") is not True or (key in _BY_KEY and state["private"].get("draftCommand")):
             raise PermissionError
     if key in _BY_KEY:
-        if state["route"]["host"] != "openclaw":
+        if state["route"]["host"] != "openclaw" and not state["route"].get("autonomy"):
             raise PermissionError
         _binding(service, subject, credential, state["binding"], row)
         return _BY_KEY[key].preflight(service, subject, credential, row, state, key, args)
     if key in resources.KEYS:
         resources.preflight(service, subject, state, key, args)
     if key in SINGLE_ONLY:
-        _authorize_change(service.skill_authoring, subject, state["view"]["prompt"], key, args)
+        _authorize_step(service.skill_authoring, subject, state, key, args)
         if key == SAVE and "draft_id" in args and state["private"].get("editing") != [
                 args["draft_id"], args["expected_revision"]]:
             raise ValueError
@@ -379,7 +425,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         else:
             check_current()
             state["private"]["draftCommand"] = key
-            data = {**args, "request_key": "unified:draft:" + digest([owner, row["id"]])}
+            identity = [owner, row["id"]]
+            if state["route"].get("autonomy"):
+                identity.append(key)
+            data = {**args, "request_key": "unified:draft:" + digest(identity)}
             if key == SAMPLE:
                 result = _sample(service, owner, data, binding, check_current)
             elif key == SAVE:
@@ -390,6 +439,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 result = _job(authoring.dispatch(owner, "evaluate", data, telegram_origin=binding["telegram_origin"]))
             else:
                 result = authoring.dispatch(owner, "submit", data)
+            if state["route"].get("autonomy") and key in (SAVE, SAMPLE, EVALUATE):
+                state["private"].setdefault("completedDraftActions", []).append(key)
+                state["private"]["draftTarget"] = ([result["draft_id"], result["revision"]] if key == SAVE
+                                                   else [args["draft_id"], args["expected_revision"]])
         _safe(result)
         return {"status": "succeeded", "result": result}
     except KeyError:

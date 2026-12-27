@@ -198,6 +198,17 @@ def _check_single_permitted(db, service, cur, cache):
 
     if not tool_store.permitted(db, service, cur, options, prov_rows):
         return False, ()
+    if "methodBindings" in options:
+        methods = options["methodBindings"]
+        if not (enabled("derived-read") and isinstance(methods, list) and methods and all(
+                isinstance(item, dict) and item.get("turn_id") == cur["id"]
+                and skills.revalidate(service, cur["subject"], item, db=db) for item in methods)):
+            return False, ()
+    if usage.get("approvalRead") or "approvalObservation" in options:
+        from . import conversation_opinions
+        if not usage.get("approvalRead") or not conversation_opinions.valid_observation(
+                db, service, cur, options.get("approvalObservation")):
+            return False, ()
     if dec_row and dec_row["system_hash"] == digest(compaction.GUARD + log_followups.REWRITE_GUARD):
         if not enabled("derived-read") or not any(r["kind"] == "log-summary" for r in refs):
             return False, ()
@@ -516,27 +527,36 @@ def _prepare(db, service, claim, decision):
             raise ValueError("Inconsistent skill binding")
     history = []
     cache = memory.scope(row)
+    autonomous = bool(route.get("autonomy"))
+    consult = bool(not decision and skills.native_choice(claim))
+    local_reference = False
     has_skill = (bool(system) and "media" not in payload) or bool(proof and (proof.get("weekly") or proof.get("empty_read")))
     if not reply and "media" not in payload:
         items = []
-        if (not row.get("draft_action") and (writing or (not decision and reference is None))
+        if (not row.get("draft_action") and (writing or (not decision and reference is None) or consult)
                 and not compaction.only_current(claim.message)):
             items = memory.projection(db, claim, cache, writing=writing)
         if row.get("context",{}).get("options",{}).get("newDocument"):
             decision = {**decision, "newDocument": True}
         # A trusted edit binding is charged and hashed like other system text,
         # without inventing a skill assignment or a new authority dependency.
-        instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""), claim.message)
+        instructions = conversation_document_output.instructions(
+            db, row, reference, payload.get("skillSystem", ""), claim.message, consult=consult)
         # A validated, fenced package is data. Its examples cannot select or
         # suppress a tool. This turn is restricted to the import function below.
         command = claim.message.splitlines()[0] if row.get("draft_action") == "import" else claim.message
-        if (row.get("tool_route") and not decision and reference is None and not instructions
-                and not row.get("context", {}).get("options", {}).get("proposalCount")
-                and skills.allows_proposals(command, claim.choice, claim.preference)):
+        local_reference = bool(autonomous and reference is not None and not decision and not consult)
+        plain = (not autonomous and not decision and reference is None and not instructions)
+        if (route and not row.get("context", {}).get("options", {}).get("proposalCount")
+                and (consult or local_reference or (plain or row.get("draft_action"))
+                     and skills.allows_proposals(command, claim.choice, claim.preference))):
             # The receiving credential must independently allow every supplied domain.
-            route = row["tool_route"]
             allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
             row["tool_history"] = tool_catalog.audience(service, row["tool_token"], allowed, route, claim.message)
+            if reference is not None:
+                if not tool_store.can_receive(db, reference["id"], row["tool_history"]):
+                    raise PermissionError("Reference unavailable on this endpoint")
+                row["tool_context_source"] = True
         batch = compaction.assemble(db, service, claim, decision, reference,
                                     instructions, permitted, cache, items=items)
         if batch is None and items:
@@ -608,13 +628,15 @@ def _prepare(db, service, claim, decision):
     opts = row.get("context", {}).get("options") or {}
     already_proposed = int(opts.get("proposalCount") or 0) >= 1
     context_system = payload.get("skillSystem", "")
-    if (row.get("tool_history") and not already_proposed and not decision and reference is None
+    ordinary = (not decision and reference is None
+                and (not context_system or context_system.startswith(compaction.GUARD))
+                and decision_event.get("intent") == decision_event.get("outcome") == "ordinary")
+    if (row.get("tool_history") and not already_proposed and not local_reference
             and "directReply" not in payload and "media" not in payload
-            and (not context_system or context_system.startswith(compaction.GUARD))
-            and decision_event.get("intent") == decision_event.get("outcome") == "ordinary"):
+            and (consult or ordinary)):
         from . import conversation_tools
         return conversation_tools.start(db, service, claim, history, context_system.removeprefix(compaction.GUARD))
-    if tool_store.inherited(db, tid):
+    if tool_store.inherited(db, tid) and not (local_reference and row.get("tool_history")):
         raise PermissionError("Unnegotiated native evidence")
     streamable = bool(
         row["channel"] == "web"
@@ -719,6 +741,8 @@ def resolve_claim(store, service, host, token, claim):
         catalog, payload = skills.catalog_for_selector(service, row["subject"], claim.message)
         if catalog is not None:
             claim = replace(claim, skill_catalog=catalog, intent=intents.parse(payload) if payload is not None else claim.intent)
+        if skills.native_choice(claim) and catalog is None:
+            claim = replace(claim, intent=intents.parse(claim.message, allow_document_reads=True))
         routing = claim.intent or intents.parse(claim.message)
         if notice := routing.stop(claim):
             with store_transaction(store) as db:

@@ -100,7 +100,8 @@ def render(state, calls, outputs):
         return
     if (not linked and kind != "document" and links._intended(prompt, catalog.domain(key), "yuque")):
         return
-    if not explicit and not (linked and kind == "document" and len(items) > 1 and links._reading(prompt)):
+    if not explicit and (state["route"].get("autonomy")
+                         or not (linked and kind == "document" and len(items) > 1 and links._reading(prompt))):
         return
     if not items:
         return f"本次检索已完成，未找到候选{names[kind]}。"

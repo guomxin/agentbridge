@@ -48,6 +48,7 @@ _STOP = set("的是在和与请问什么怎么多少上次我们我的之前这�
 
 
 _THIS_TURN = re.compile(
+    r"(?:只|仅仅?)(?:本轮|本条(?:消息)?|当前消息)(?=[,。:;!?]|$)|"
     r"(?:(?:只|仅仅?)(?:用|看|按|参考|使用|根据|基于|依据|限于|限|凭)|(?<![上极期])限于?)(?:我(?:在)?)?"
     r"(?:(?:提供|给出|写|发)的)?(?:本轮|这次|本次|本条(?:消息)?|这条(?:消息)?|本消息|这一条(?:消息)?|当前(?:这条|本条)?消息|以下|如下|下[面列])"
     r"(?:(?:中|里|内)?的?)?(?:(?:我)?(?:提供|给出|写|发)的)?(?:这|以下|如下)?(?:两句(?:话)?|2句(?:话)?)?|"
@@ -484,10 +485,12 @@ class _Focus:
             position = end
         return not prompt[position:].strip("，、；,; \n")
 
-    def defaults(self, items):
+    def defaults(self, items, *, bound=False):
         if not self.project:
             return items
-        same = not self.projects or self.projects == {self.project}
+        # A native reader receives only settings of the actual project binding.
+        # A guessed project name from free text cannot change this binding.
+        same = bound or not self.projects or self.projects == {self.project}
         return [
             m
             for m in items
@@ -700,7 +703,8 @@ class Assembly:
 def _initial(system, items):
     if not items:
         return system
-    return (system or GUARD) + "\n" + conversation_memory.notes(items, writing=bool(system))
+    writing = bool(system) and not any(m["scope"] == "project" for m in items)
+    return (system or GUARD) + "\n" + conversation_memory.notes(items, writing=writing)
 
 
 def assemble(db, service, claim, decision, reference, system, permitted, cache, *, items=()):
@@ -724,9 +728,15 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
             automatic = False
             items = [m for m in items if m["scope"] != "project"]
     focus = _Focus(claim.message, project)
+    bound = bool((row.get("tool_history") or {}).get("autonomy"))
 
     def readable(item):
         from . import conversation_tool_store
+        # A card projection is bound to one original reply and model. A later
+        # turn can select the original card again, never its paraphrased values.
+        if db.execute("""SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+                         AND json_type(options,'$.approvalObservation') IS NOT NULL""", (item["id"],)).fetchone():
+            return False
         if not conversation_tool_store.can_receive(db, item["id"], row.get("tool_history")):
             return False
         if not permitted(db, service, item, cache):
@@ -734,7 +744,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         # On an ambiguous continuation, carry only the most recent readable
         # business domain. Do not concatenate independent private materials.
         audience = row.get("tool_history")
-        if audience and not audience.get("topic"):
+        if audience and not audience.get("autonomy") and not audience.get("topic"):
             for _, stamp in conversation_tool_store.protected(db, item["id"]):
                 audience["topic"] = conversation_tool_store.scope_domain(conversation_tool_store.scope_of(stamp))
                 break
@@ -796,7 +806,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
                     else facts.incomplete_watermark(db, row)
                 )
                 focus.load(db, row, pid, readable, incomplete)
-            incoming = _recent(db, row, opts, focus, readable, focus.defaults(items))
+            incoming = _recent(db, row, opts, focus, readable, focus.defaults(items, bound=bound))
 
     def size(r):
         return cost(r["prompt"]) + cost(r["answer"]) + 96
@@ -842,7 +852,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
             used -= size(recent.pop())
             compact = True
     if project:
-        items = focus.defaults(items)
+        items = focus.defaults(items, bound=bound)
         initial = _initial(system, items)
     if excerpt:
         initial = (initial or GUARD) + "\n" + excerpt

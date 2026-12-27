@@ -19,6 +19,7 @@ from .task_plans import ACTIVE_PLAN_STATES, TaskPlanNotFound
 
 _PREFIX = "agentbridge_task_plan_"
 CATALOG, GET, CANCEL, PREPARE = KEYS = tuple(_PREFIX + k for k in ("catalog", "get", "cancel", "prepare"))
+PREVIEW = _PREFIX + "preview"
 SINGLE_ONLY = {CANCEL, PREPARE}
 
 
@@ -81,6 +82,11 @@ _TOOLS[CATALOG]["parameters"]["properties"]["name"] = dict(type="string", maxLen
 _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 
+_TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
+    "仅在本地编译候选计划，检查来源、节点、依赖与日期，返回可执行性和缺项。不会启动、查业务或建卡。"
+    "先从目录取得 expected_revision。正式启动和已读同意另行核对。"}
+
+
 def _identity(service, subject, credential, scopes=()):
     identity = service._task_plan_authority_resolver(credential, set(scopes))
     if (not identity or identity["user_subject"] != subject or identity["token_id"] != credential
@@ -94,6 +100,8 @@ def definitions(service, subject, credential, route):
         return []
     identity = _identity(service, subject, credential)
     result = [_TOOLS[CATALOG], _TOOLS[GET]]
+    if route.get("autonomy") and route.get("oa") and "oa:read" in identity["scopes"]:
+        result.append(_TOOLS[PREVIEW])
     if route.get("planManage") is True:
         result.append(_TOOLS[CANCEL])
         if route.get("oa") is True and "oa:read" in identity["scopes"]:
@@ -143,7 +151,7 @@ def validate(key, args):
             raise ValueError
     if key in (GET, CANCEL) and not re.fullmatch("[a-zA-Z0-9_-]{16,128}", args["plan_id"]):
         raise ValueError
-    if key == PREPARE:
+    if key in (PREPARE, PREVIEW):
         if not isinstance(args["steps"], list) or not 2 <= len(args["steps"]) <= 12:
             raise ValueError
         _STEPS.validate_python(args["steps"], strict=True)
@@ -262,16 +270,51 @@ def _proposal(service, owner, credential, row, state, args):
     return compiled, _identity(service, owner, credential, scopes)
 
 
+def _preview(service, owner, credential, row, state, args):
+    """The real compiler, with no task, lease, downstream lookup or implicit execution."""
+    if not state["route"].get("autonomy") or not state["route"].get("oa"):
+        raise PermissionError
+    catalog = _catalog(service, owner, credential, state["route"])
+    if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
+        return {"compiled": False, "reason": "catalog_changed", "started": False}
+    steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
+    for step in steps:
+        capability = step["kind"] == "capability"
+        entries = catalog["capabilities" if capability else "transforms"]
+        name = step.get("capabilityName" if capability else "transformName")
+        if not any(e["name"] == name for e in entries):
+            return {"compiled": False, "reason": "unsupported_step", "step": step["stepKey"], "started": False}
+        if capability:
+            service.user_grants.require_capability(owner, name, step.get("arguments", {}))
+    proposal = dict(schemaVersion=args.get("schema_version", _VERSION), goal=args["goal"], steps=steps)
+    context = None
+    if "constraints" in args:
+        proposal["constraints"] = args["constraints"]
+        accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
+        proposal, context = compile_temporal_constraints(proposal, accepted_at=accepted)
+    try:
+        scopes = service.task_plan_required_scopes(proposal)
+    except ValueError as err:
+        return {"compiled": False, "reason": getattr(err, "code", "invalid_plan"), "started": False}
+    _identity(service, owner, credential, scopes)
+    return {"compiled": True, "started": False, "steps": [
+        {"step": s["stepKey"], "dependsOn": s.get("dependsOn", [])} for s in steps],
+        "dateRange": context["absoluteRange"] if context else None,
+        "requiresReadConsent": any(s.get("capabilityName") == _HISTORY for s in steps)}
+
+
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     prompt = state["view"]["prompt"]
     if (row["subject"] != subject or state["route"].get("plans") is not True
             or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
-            or not topic(prompt) and state.get("domain") != "plans"):
+            or not state["route"].get("autonomy") and not topic(prompt) and state.get("domain") != "plans"):
         raise PermissionError
     _identity(service, subject, credential)
     if key in SINGLE_ONLY and (state["route"].get("planManage") is not True or state["private"].get("planCommand")):
         raise PermissionError
+    if key == PREVIEW:
+        return _preview(service, subject, credential, row, state, args)
     if key == PREPARE:
         return _proposal(service, subject, credential, row, state, args)
     if key == CANCEL:
@@ -361,6 +404,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         raise PermissionError
     validated = preflight(service, owner, credential, row, state, key, args)
     private = state["private"]
+    if key == PREVIEW:
+        return dict(status="succeeded", result=validated)
     if key == CATALOG:
         catalog = _catalog(service, owner, credential, state["route"])
         result = discover_planning_catalog(catalog, **args)

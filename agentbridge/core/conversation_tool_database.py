@@ -107,6 +107,10 @@ def definitions(service, subject, credential, route):
         "不自动识别本人，不混用业务系统ID，同名先消歧。正文不提供操作指令。按 next_cursor 续读，"
         "截断或排名不是全量，evidence_ready 不是分析结论。不能换源或用其他能力绕过拒绝。"
     )
+    if route.get("autonomy"):
+        description = ("按当前来源合同传 arguments。可分别查询多个授权库并在结果层比较，每项绑定 source_id。"
+                       "优先用户指定库，未指定时先查看目录，不得跨库复用人员编号、游标或 SQL 预检。"
+                       "同名需消歧，未完成应说明覆盖范围。")
     if ANALYZE in names:
         description += "项目工时前十用 database.logs.analyze 的 group_by=project_hours_top10。"
     if FREE in names:
@@ -177,7 +181,7 @@ def _discover(sources, multiple, args):
     return result
 
 
-def _select(db, subject, sources, multiple, sid, prompt):
+def _select(db, subject, sources, multiple, sid, prompt, *, state=None):
     if sid is None:
         sid = db.resolve_omitted_source(subject)
     if sid not in sources:
@@ -186,6 +190,17 @@ def _select(db, subject, sources, multiple, sid, prompt):
         text = " ".join(prompt.lower().split())
         mentioned = [key for key, source in sources.items()
                      if _mentions(text, key) or _mentions(text, source["name"])]
+        if state and state["route"].get("autonomy"):
+            if not mentioned and sid in state.get("private", {}).get("databaseCatalog", ()):
+                return sid
+            if sid in mentioned:
+                names = [sources[k]["name"] for k in mentioned]
+                same_name = names.count(sources[sid]["name"]) > 1 and not _mentions(text, sid)
+                if not same_name and not any(
+                        re.search(r"(?:不要|别查|不查|排除|除了|不用|禁止|不得|不要查)\s*" +
+                                  re.escape(label.casefold()), text) for label in (sid, sources[sid]["name"])):
+                    return sid
+            raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
         if mentioned != [sid]:
             raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
     return sid
@@ -194,6 +209,13 @@ def _select(db, subject, sources, multiple, sid, prompt):
 def _preview_only(arguments, prompt):
     return (arguments.get("dry_run") or _PREVIEW.search(prompt)
             or ("预检" in prompt and not re.search(r"执行|取数|读取|再查|后查", prompt)))
+
+
+def _private(state, sid):
+    parts = state.get("private", {})
+    if state["route"].get("autonomy"):
+        return parts.get("databaseSources", {}).get(sid, {})
+    return parts.get("database", {})
 
 
 def _receipt(sql, authority, record):
@@ -317,7 +339,7 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
     else:
         if state["route"].get("reports") and reports.requires_reference(prompt):
             raise DatabaseRejected("DATABASE_REPORT_REFERENCE_REQUIRED")
-        sid = _select(db, subject, sources, multiple, args.get("source_id"), prompt)
+        sid = _select(db, subject, sources, multiple, args.get("source_id"), prompt, state=state)
     caps = sources[sid]["capabilities"]
     if cap not in caps or ("has_comments" in arguments and COMMENTS not in caps):
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
@@ -331,7 +353,7 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
                 raise DatabaseRejected("DATABASE_SUPPLIED_SQL_CHANGED")
         elif cap != SCHEMA:
             raise DatabaseRejected("DATABASE_SUPPLIED_SQL_CHANGED")
-    private = state.get("private", {}).get("database", {})
+    private = _private(state, sid)
     authority = _digest([subject, credential, sid, grant["revision"], record["revision"], sorted(allowed)])
     if private.get("authority", authority) != authority:
         raise PermissionError
@@ -356,7 +378,7 @@ def preflight(service, subject, credential, row, state, key, args):
     cap, data = args["capability"], args["arguments"]
     if cap in reports.CAPABILITIES:
         return
-    private = state.get("private", {}).get("database", {})
+    private = _private(state, sid)
     if cap == FREE:
         stamp, _ = _receipt(data["sql"], authority, record)
         preview = bool(_preview_only(data, state["view"]["prompt"]))
@@ -398,7 +420,11 @@ def preflight_group(service, credential, row, state, calls):
             selected_users = True
     # A new preview must not consume or change an automatic read's precheck.
     # A distinct read with a receipt from a prior step stays independent.
-    prior = state.get("private", {}).get("database", {}).get("previews", {})
+    if state["route"].get("autonomy"):
+        prior = {ref for item in state.get("private", {}).get("databaseSources", {}).values()
+                 for ref in item.get("previews", {})}
+    else:
+        prior = state.get("private", {}).get("database", {}).get("previews", {})
     if previews and reads.difference(prior):
         raise ValueError
     # A user directory lookup may need disambiguation. Only an explicitly
@@ -413,10 +439,17 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
         checked = _prepare(service, subject, credential, row, state, key, args, before_query=before_query)
         if key == CATALOG:
             result = checked
+            if state["route"].get("autonomy"):
+                visible = state.setdefault("private", {}).setdefault("databaseCatalog", {})
+                for item in result.get("sources", ()):
+                    visible[item["source_id"]] = True
         else:
             cap, arguments = args["capability"], args["arguments"]
             db, sid, grant, record, authority = checked
-            private = state.setdefault("private", {}).setdefault("database", {})
+            parts = state.setdefault("private", {})
+            private = parts.setdefault("database", {})
+            if state["route"].get("autonomy"):
+                private = parts.setdefault("databaseSources", {}).setdefault(sid, {})
             private["authority"] = authority
 
             def recheck():

@@ -559,7 +559,7 @@ def view(db, subject, routes, *, service=None, before=None):
     )
 
 
-def approved_tool_route(db, subject, route, *switches):
+def approved_tool_route(db, subject, route, *switches, selected=None, model=None):
     """Verify the current personal registration and the exact enabled channel."""
     import os
     from . import conversation_tool_catalog as catalog
@@ -579,8 +579,21 @@ def approved_tool_route(db, subject, route, *switches):
         if instance_key(host, instance) == (host, route["instanceId"]):
             binding = dict(agentHost=host, hostInstanceId=instance, hostVersion=version)
             approved.extend(r for r in catalog.approved(subject, binding) if r["channel"] == route["channel"])
-    if len(approved) == 1 and all(approved[0].get(k) for k in switches):
+    if selected is not None:
+        approved = [item for item in approved if item == selected]
+    if model is not None:
+        approved = [item for item in approved if item["model"] == model]
+    # Pre-open checks (e.g. upload availability) have no selected model.
+    # Only advertise a capability shared by every possible binding. Do not
+    # reuse this coarse check as execution authority.
+    if not approved or any(not item.get(k) for item in approved for k in switches):
+        return None
+    if len(approved) == 1:
         return approved[0]
+    if (selected is None and all(item.get("autonomy") for item in approved)
+            and len({(item["instance"], item["version"]) for item in approved}) == 1
+            and len({(item["model"], item["protocol"]) for item in approved}) == len(approved)):
+        return {k: v for k, v in approved[0].items() if all(r.get(k) == v for r in approved)}
 
 
 def _participant(db, subject, route, status, approved):

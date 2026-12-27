@@ -82,6 +82,8 @@ def _csv_summary(report):
 
 def telegram_reply(state, outputs):
     """Only standalone, verified file requests can complete with a pre-send notice."""
+    if state.get("route", {}).get("autonomy"):
+        return None
     private = state["private"]
     files = private.get("delivery", {})
     if (not private.get("telegramFiles") or len(files) != 1 or len(outputs) != 1
@@ -169,7 +171,7 @@ def _materialize(db, service, row, file, host):
     # _current() checks the accepted owner, membership, source grants and evidence first.
     value = _entry(service, row, file)
     record = store.run(db, row["id"])
-    if not record or not any(catalog.digest(r) == record["route_hash"]
+    if not record or not any(catalog.matches_prior_route(r, record["route_hash"])
                              for r in catalog.approved(row["subject"], host)):
         raise PermissionError
     if value.get("reportOrigins"):

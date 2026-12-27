@@ -132,7 +132,7 @@ class Intent:
             return direct("文稿编辑已暂停，请核对原文。", "decline", "document_paused")
 
 
-def parse(message):
+def parse(message, *, allow_document_reads=False):
     from .conversation_compaction import only_current
     raw = document_text(message)
     text = re.sub(r"[^\S\n]+", "", raw)
@@ -198,7 +198,10 @@ def parse(message):
         if re.search("解释|说明|什么|为何|为什么|意思|分析|介绍|词义", text):
             deny = True
     groups = set(actions)
-    conflict = len(groups) > 1 or creates > 1
+    # Reading evidence and producing a revision are compatible. Keep all
+    # object, version, memory mutation and explicit task conflicts below.
+    combined = allow_document_reads and groups == {"read", "document"}
+    conflict = (len(groups) > 1 and not combined) or creates > 1
     if groups == {"memory", "fact"} and not re.search(r"同时|然后|并且|另[外再]", text):
         conflict = False
     if targets and (_SUBMIT.search(text) or len(set(targets)) > 1):

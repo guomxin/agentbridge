@@ -1,4 +1,4 @@
-"""An explicit selection can authorize one native read without uploading a file to the model.
+"""Authorize a bounded set of device reads without uploading a file to the model.
 
 Offers and consumption reuse the media ledger. Replacing a page, changing a
 destination, withdrawing access or selecting a different offer breaks the chain.
@@ -17,11 +17,19 @@ from .conversation_quality import direct
 
 DETAIL = "smartlight_asset_detail"
 ALARMS = "smartlight_alarm_list"
+REPAIRS = "smartlight_maintenance_record_list"
+COMPARE = "alarm_and_repairs"
 REQUEST = re.compile(
     rf"(?:请|请帮我|帮我)?(?:按|用|根据|提取|识别){files.LOCATION}(?:上|里|中)?的?"
     r"(?:设备|终端|RTU)(?:编号|编码|ID|代码)(?:,?再|,?去|,?到|,?并|,)?"
     r"(?:查询?|查一下|查看)(?:智慧)?照明(?:系统)?(?:的)?(?:设备|终端|RTU)?"
     r"(?P<task>详情|告警|报警)", re.I)
+COMPOUND = re.compile(
+    rf"(?:请|请帮我|帮我)?(?:按|用|根据|提取|识别|对照|核对){files.LOCATION}(?:上|里|中)?的?"
+    r"(?:设备|终端|RTU)(?:编号|编码|代码)(?:,?再|,?去|,?到|,?并|,)?"
+    r"(?:查询?|查一下|查看|查下|比对|核对|对照)(?:(?:智慧)?照明(?:系统)?)?的?(?:设备|终端|RTU)?"
+    r"(?P<task>(?:(?:告警|报警)(?:与|及|和|、))?维修(?:情况|记录)?"
+    r"|维修(?:情况|记录)?(?:与|及|和|、)(?:告警|报警)|告警|报警)", re.I)
 CONFIRM = re.compile(r"确认查询照明([a-fA-F0-9]{8})")
 RESERVED = re.compile(
     r"(?:附件|图片|截图|图中|图上|照片|(?:文档|文件|PDF|表格|Excel)(?:里|中|上|的)|"
@@ -39,12 +47,19 @@ def _enabled(row):
 
 
 def reserved(claim, question):
-    if "确认查询照明" in question or REQUEST.fullmatch(question):
+    if "确认查询照明" in question or _request(claim, question):
         return True
     # Descriptive text must not take over legacy routing on other accounts.
     route = claim.row.get("tool_route") or {}
     return (all(route.get(name) for name in ("files", "links", "smartlight"))
             and RESERVED.search(question))
+
+
+def _request(claim, question):
+    if match := REQUEST.fullmatch(question):
+        return match
+    if (claim.row.get("tool_route") or {}).get("autonomy"):
+        return COMPOUND.fullmatch(question)
 
 
 def _route(claim):
@@ -77,12 +92,14 @@ def select(db, claim, question):
     if match := CONFIRM.fullmatch(question):
         _route(claim)
         return {"lookupConfirm": match[1].upper()}
-    if match := REQUEST.fullmatch(question):
+    if match := _request(claim, question):
         _route(claim)
         item, page = files._choice(db, claim.row, match)
         if item["mime"] in files.TEXT_TYPES:
             raise files.Refused(files.TEXT_ONLY)
         kind = DETAIL if match["task"] == "详情" else ALARMS
+        if "维修" in match["task"]:
+            kind = COMPARE if re.search("告警|报警", match["task"]) else REPAIRS
         operation = "lookup" if _spreadsheet(item, page, claim.row) else "text"
         return {"job": (operation, dict(item), page, files._read(db, item)), "lookupKind": kind}
     if reserved(claim, question):
@@ -119,7 +136,7 @@ def candidate(item, page, result, kind):
     value = re.fullmatch(r"(?:[ \t]*[:：=][ \t]*|[ \t]+)([^ \t]+)", line[label.end():])
     if (not value or not VALUE.fullmatch(value[1]) or not re.search("[0-9]", value[1])
             or kind == DETAIL and title not in ("编号", "id")
-            or kind == ALARMS and title not in ("编号", "编码", "代码", "code")
+            or kind in (ALARMS, COMPARE, REPAIRS) and title not in ("编号", "编码", "代码", "code")
             or result["method"] == "ocr" and files.exact._CONFUSABLE.search(value[1])):
         raise files.Refused(UNCLEAR)
     proof = dict(method=result["method"], line=line_no, version=files.VERSION, coverage=result["coverage"])
@@ -133,7 +150,15 @@ def _args(kind, value):
         return {"asset_type": "rtu", "asset_id": value}
     if kind == ALARMS:
         return {"keyword": value, "page": 1, "size": 20, "sort_by": "occurred_at"}
+    if kind == REPAIRS:
+        return {"keyword": value, "last_days": 30, "page": 1, "size": 20}
+    if kind == COMPARE:
+        return {k: _args(k, value) for k in (ALARMS, REPAIRS)}
     raise files.Refused(DENIED)
+
+
+def _approved(kind, args):
+    return args if kind == COMPARE else {kind: args}
 
 
 def _binding(service, claim, item, page, kind, value, proof):
@@ -145,8 +170,9 @@ def _binding(service, claim, item, page, kind, value, proof):
     args = _args(kind, value)
     try:
         catalog.verify(service, subject, row["tool_host"], token)
-        field.validate(kind, args)
-        field._require(service, subject, kind, args)
+        for tool, conditions in _approved(kind, args).items():
+            field.validate(tool, conditions)
+            field._require(service, subject, tool, conditions)
         stamp = catalog.pin(service, subject, token, "smartlight", row["host"])
     except (PermissionError, KeyError, ValueError):
         raise files.Refused("当前账号未获准查询该设备，未发送材料。") from None
@@ -164,7 +190,12 @@ def authorize(db, service, claim, decision):
         if expires - time.time() < 30:
             raise files.Refused.source_unavailable()
         selector = secrets.token_hex(4).upper()
-        scope = "RTU 内部编号查询设备详情" if kind == DETAIL else "设备编码检索首 20 条 RTU 告警，只保留编码一致的记录"
+        scope = {
+            DETAIL: "RTU 内部编号查询设备详情",
+            ALARMS: "设备编码检索首 20 条 RTU 告警，只保留编码一致的记录",
+            REPAIRS: "设备编码检索近 30 天首 20 条维修记录，只保留编码一致的 RTU 记录",
+            COMPARE: "设备编码查询告警和近 30 天维修记录，各限首 20 条候选且最多各查一次，只保留编码一致的 RTU 记录",
+        }[kind]
         origin = "PDF 文字层" if proof["method"] == "pdf" else "本地图片识别"
         location = (f"第 1 张工作表 {proof['labelCell']} 和 {proof['cell']}" if proof["method"] == "xlsx" else
                     f"第 {page} 页，{origin}第 {proof['line']} 行")
@@ -254,13 +285,21 @@ def start(db, service, claim, approved):
 
 def restrict(state, approved):
     key, args = approved["key"], approved["args"]
-    if key not in state["index"] or state["domain"] or state["view"]["history"]:
+    calls = _approved(key, args)
+    if not set(calls) <= state["index"].keys() or state["domain"] or state["view"]["history"]:
         raise PermissionError
     state["domain"] = "smartlight"
     state["private"]["mediaLookup"] = approved
     state["private"]["resumeExpiry"] = approved["expires"]
     if key == DETAIL:
         state["private"]["smartlight"] = {"rtu": {args["asset_id"]: True}}
+    if key in (COMPARE, REPAIRS):
+        state["view"]["system"] += (
+            "\n用户已核准查询所选附件中一个设备编码的智慧照明记录。"
+            "可自主选择以下查询及顺序，每项最多一次，每轮调用一项。"
+            f"参数须原样使用 {catalog.encode(calls).decode()}。"
+            "仅返回首20条候选中编码一致的RTU记录。维修仅近30天。没有匹配不代表系统没有记录。")
+        return
     scope = "RTU 设备详情" if key == DETAIL else "仅首 20 条关键词候选中编码完全匹配的 RTU 告警"
     state["view"]["system"] += (f"\n用户核准按所选附件中已核对的一个字段查询智慧照明{scope}。"
                                 f"本轮只调用一次 {key}，参数为 {catalog.encode(args).decode()}。"
@@ -269,9 +308,9 @@ def restrict(state, approved):
 
 def visible(state):
     lookup = state["private"]["mediaLookup"]
-    if lookup.get("used") or state["view"]["groups"]:
-        return {"read_result": state["index"]["read_result"]}
-    return {key: state["index"][key] for key in (lookup["key"], "read_result")}
+    keys = _approved(lookup["key"], lookup["args"])
+    available = [] if lookup.get("used") else [k for k in keys if k not in lookup.get("consumed", [])]
+    return {key: state["index"][key] for key in (*available, "read_result")}
 
 
 def check(state, calls):
@@ -279,17 +318,26 @@ def check(state, calls):
     if len(calls) != 1:
         raise PermissionError
     call = calls[0]
-    if lookup.get("used") or state["view"]["groups"]:
-        if call["key"] != "read_result":
-            raise PermissionError
-    elif call["key"] != lookup["key"] or call["args"] != lookup["args"]:
+    if call["key"] == "read_result" and state["view"]["groups"]:
+        return
+    approved = _approved(lookup["key"], lookup["args"])
+    if (lookup.get("used") or call["key"] in lookup.get("consumed", [])
+            or call["key"] not in approved or call["args"] != approved[call["key"]]):
         raise PermissionError
+
+
+def consume(lookup, key):
+    keys = lookup.setdefault("consumed", [])
+    keys.append(key)
+    lookup["used"] = len(keys) == len(_approved(lookup["key"], lookup["args"]))
 
 
 def project(lookup, result):
     if lookup["key"] == DETAIL:
         return result
-    expected = lookup["args"]["keyword"]
-    matches = [row for row in result["items"] if str(row.get("deviceCode")) == expected]
+    key = lookup["consumed"][-1] if lookup.get("consumed") else lookup["key"]
+    expected = _approved(lookup["key"], lookup["args"])[key]["keyword"]
+    matches = [row for row in result["items"] if str(row.get("deviceCode")) == expected
+               and (key != REPAIRS or row.get("deviceType") == "rtu")]
     return dict(items=matches, candidatesChecked=len(result["items"]), page=1, size=20,
                 match="deviceCode", complete=False)

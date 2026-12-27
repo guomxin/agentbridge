@@ -1,9 +1,12 @@
 """Short-lived, purpose-specific handles. Only presented ancestors can supply a selection."""
+import json
 import re
 import time
+from uuid import uuid4
 
 from . import conversation_presentation as presentation
 from . import conversation_tool_catalog as catalog, conversation_tool_store as store
+from .conversation_controls import enabled
 
 LIFETIME = 900
 LIMIT = 256 * 1024
@@ -29,6 +32,27 @@ def _shown_title(answer, title):
     # A prefix in 《流程甲补充》 does not show the distinct title 流程甲.
     return bool(re.search(r"(?:^|[\s《“「、，。：:*|])" + re.escape(title)
                           + r"(?=$|[\s》”」、，。；：:*|])", answer))
+
+
+def _positions(private, answer):
+    """Link an ordinal only to one complete, consecutively numbered displayed list."""
+    hints = private.get("hints", {}).get("oa", {})
+    cells = [item for kind in ("rows", "watches") for item in hints.get(kind, {}).values()]
+    for item in cells:
+        item.pop("displayPosition", None)
+    if not cells:
+        return
+    numbers = re.findall(r"^\s*(?:\*\*)?([1-9]\d{0,2})[、.．)）]\s*(.+)$", answer, re.M)
+    if not numbers or [int(n) for n, _ in numbers] != list(range(1, len(numbers) + 1)):
+        return
+    matched = []
+    for index, line in numbers:
+        options = [c for c in cells if _shown_title(line, c.get("title"))]
+        if len(options) != 1 or options[0] in matched:
+            return
+        matched.append(options[0])
+    for index, item in enumerate(matched, 1):
+        item["displayPosition"] = index
 
 
 def _selected(private, route, answer):
@@ -69,20 +93,40 @@ def _selected(private, route, answer):
 def save(db, service, row, state, answer):
     private = state["private"]
     _selected(private, state["route"], answer)
+    if state["route"].get("autonomy"):
+        _positions(private, answer)
     resume, hints = private.get("resume"), private.get("hints")
-    if not resume or not hints or private.get("joined"):
+    if private.get("joined"):
+        return
+    snapshots = state.get("snapshotKeys")
+    from .conversation_compaction import only_current
+    if (not state["route"].get("links") or not enabled("derived-read") or not enabled("presentation-use")
+            or private.get("objectLinks") or private.get("contextSource")
+            or snapshots and (only_current(state["view"]["prompt"])
+                              or re.search(r"不保存|不记录|不记忆", state["view"]["prompt"]))):
+        snapshots = None
+    if not snapshots and (not resume or not hints):
         return
     now = time.time()
     expires = min(private.get("resumeExpiry", now + LIFETIME), now + LIFETIME)
     if expires <= now:
         return
     tid = row["id"]
-    value = dict(resume=resume, hints=hints, expires=expires, answer=catalog.digest(answer))
-    if "database" in resume and not private.get("localReport"):
+    value = dict(resume=resume or {}, hints=hints or {}, expires=expires, answer=catalog.digest(answer))
+    if "database" in value["resume"] and not private.get("localReport"):
         # A report can be generated and then collected on two different
         # endpoints. Preserve the original route as well as the last one.
         value["reportOrigins"] = {**private.get("reportOrigins", {}), tid: {
             "grant": service.user_grants.get(row["subject"])["revision"], "binding": state["binding"]}}
+    if snapshots:
+        # Keep only the same bounded projections as an explicit checkpoint.
+        # Never evict a live OA/report handle to make room for ordinary reads.
+        extra = dict(value, binding=state["binding"], grant=service.user_grants.get(row["subject"])["revision"],
+                     snapshots=[[key, state["refs"][ref]] for ref, key in snapshots.items()])
+        if len(catalog.encode(extra)) <= LIMIT:
+            value = extra
+        elif not resume or not hints:
+            return
     if len(catalog.encode(value)) <= LIMIT:
         db.execute("INSERT OR REPLACE INTO conversation_tool_resume VALUES(?,?,?)",
                    (tid, expires, store.seal(service, "resume/" + tid, value)))
@@ -100,15 +144,46 @@ def origins_current(db, service, row, origins):
 
 
 def validate(db, service, row, state):
+    if parent := state["private"].get("snapshotProof"):
+        from . import conversation_tool_continuation as prior
+        prior.validate(db, service, row, parent)
     if not origins_current(db, service, row, state["private"].get("reportOrigins", {})):
         raise PermissionError
 
 
-def restore(db, service, row, state):
+def _snapshots(db, service, row, state, original, audience):
+    from . import conversation_tool_continuation as prior, conversation_tool_progress as progress
+    previous = prior.previous(db, row)
+    if not previous or previous["id"] != original["id"]:
+        return
+    value = prior.load(db, service, row, original, audience)
+    if not value or not value.get("snapshots"):
+        return
+    refs, summary = {}, []
+    for key, raw in value["snapshots"]:
+        if key not in progress._READS or key not in state["index"]:
+            return
+        ref = uuid4().hex
+        result = json.loads(raw)["result"]
+        refs[ref] = raw
+        summary.append(dict(source=key, resultRef=ref, **{k: result[k] for k in ("page", "size")
+                                                          if type(result.get(k)) is int}))
+    suffix = "\n上一轮已查结果，只代表当时的范围。需要复核时可用 read_result 或 analyze_results。" + catalog.encode(summary).decode()
+    if len(suffix.encode()) > min(16384, state["budget"] // 4):
+        return
+    proof = prior.proof(db, original, value)
+    prior.validate(db, service, row, proof)
+    state["private"].update(snapshotProof=proof, resumeExpiry=value["expires"])
+    state["view"]["system"] += suffix
+    state["refs"].update(refs)
+
+
+def restore(db, service, row, state, *, audience=None):
     now = time.time()
     db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (now,))
     route, domain = state["route"], state["domain"]
-    if domain not in {"oa", "database"}:
+    active = route.get("autonomy") and audience
+    if domain not in {"oa", "database"} and not active:
         return
     # Never fall back to a different result when the selected one is missing
     # or expired. Dependencies already incorporate exact reply selection.
@@ -127,6 +202,17 @@ def restore(db, service, row, state):
     if (value["expires"] <= now or value["expires"] != record["expires"]
             or value["answer"] != catalog.digest(original["answer"]) or "resume" not in value):
         return
+    if active:
+        if value.get("snapshots") and route.get("links"):
+            _snapshots(db, service, row, state, original, audience)
+        for source in sorted(set(value["resume"]) & set(state.get("domains", ()))):
+            _restore_handles(db, service, row, state, original, value, source)
+    else:
+        _restore_handles(db, service, row, state, original, value, domain)
+
+
+def _restore_handles(db, service, row, state, original, value, domain):
+    route = state["route"]
     data = value["resume"].get(domain, {})
     saved = {k: v for k, v in data.items() if _permitted(route, domain, k) and v}
     hints = {k: v for k, v in value["hints"].get(domain, {}).items() if k in saved}
@@ -152,5 +238,7 @@ def restore(db, service, row, state):
             # Prior releases sealed no route information. Keep same-endpoint
             # retrieval, but never promote an old handle to a transferable one.
             state["private"]["localReport"] = True
-    state["private"].update(resume={domain: saved}, hints={domain: hints}, resumeExpiry=value["expires"])
+    state["private"].setdefault("resume", {})[domain] = saved
+    state["private"].setdefault("hints", {})[domain] = hints
+    state["private"]["resumeExpiry"] = value["expires"]
     state["view"]["system"] += suffix

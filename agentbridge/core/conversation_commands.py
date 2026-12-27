@@ -59,7 +59,7 @@ def resolve(store, service, host, token, claim, still_active):
     with store._connect() as db:
         db.execute("BEGIN")
         current = conv.endpoints(db, subject).get(row["endpoint"])
-        if conv.approved_tool_route(db, subject, current, "navigation") != route:
+        if conv.approved_tool_route(db, subject, current, "navigation", selected=route) != route:
             return deny() if text in SLASH else None
         if reply:
             prior = context.source(db, row, ctx["selected"])

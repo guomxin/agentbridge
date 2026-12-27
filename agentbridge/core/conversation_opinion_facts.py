@@ -66,7 +66,7 @@ def _amount(value):
     return Decimal(value.removesuffix("元"))
 
 
-def verify_totals(review, value):
+def verify_totals(review, value, *, observation=None):
     total = _amount(value)
     unit = value.endswith("元")
     details = {}
@@ -123,9 +123,34 @@ def verify_totals(review, value):
         if details and structured != details:
             raise Conflict("费用明细与原表不一致")
         details = structured
+    if observation is not None:
+        observation.update(unit="元" if unit else "未注明", total=str(total))
+        if details and set(details) == set(range(1, len(details) + 1)):
+            subtotal = sum(details.values())
+            observation.update(amounts=[str(details[n]) for n in sorted(details)],
+                               subtotal=str(subtotal), totalMinusSubtotal=str(total - subtotal))
     if details and (set(details) != set(range(1, len(details) + 1)) or sum(details.values()) != total):
         raise Conflict("应付合计与明细不一致")
     return unit, len(details)
+
+
+def projection(profile, review):
+    """Only typed facts from the original review. No editor fields or free text."""
+    kind = text._validate(profile, review)
+    result = dict(summary=text.summary(profile, review), basis="原核对卡材料快照，未读取附件正文或刷新原单。",
+                  scope="只在本次回复中分析或拟建议，未回填、授权或提交。")
+    try:
+        if kind in _EXPENSE:
+            result["expense"] = {}
+            verify_totals(review, text._anchor(kind, review), observation=result["expense"])
+        basis = evidence(profile, review, dict(style="short", reminder="normal",
+                                              keepTime=False, layout="paragraph"))
+        result["facts"] = [{k: f[k] for k in ("label", "value", "unit", "rule")}
+                           for f in basis["facts"]]
+        result["missing"] = basis["missing"]
+    except Conflict as exc:
+        result["conflict"] = str(exc)
+    return result
 
 
 def _refs(review, labels):

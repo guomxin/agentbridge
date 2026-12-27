@@ -29,6 +29,7 @@ def digest(value):
 SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations",
             "reports", "files", "watches", "watchCreate", "links", "navigation",
             "trustedPrepare", "trustedCards", "authoring", "authoringManage", "plans", "planManage"}
+ROUTE_OPTIONS = SWITCHES | {"autonomy"}
 ASSISTANT_DOMAINS = ("authoring", "plans")
 LABELS = {"yuque": "语雀公共知识库", "database": "数据库", "oa": "OA", "smartlight": "智慧照明",
           "taihua": "泰华", "operations": "本人操作", "authoring": "助手创作", "plans": "任务计划"}
@@ -127,6 +128,11 @@ def _adapter_for_key(key):
 
 
 def legacy_request(message, route):
+    if route.get("autonomy"):
+        # Existing deployments without the named service still have their legacy path.
+        names = [name for name, pattern in TOPICS.items() if re.search(pattern, message, re.I)]
+        if all(route.get(name) for name in names):
+            return False
     if route.get(topic(message)):
         return False
     if (route.get("links") and route.get("database") and route.get("taihua")
@@ -138,18 +144,64 @@ def legacy_request(message, route):
                 and not re.search(r"语雀|yuque", message, re.I))
 
 
+def _compatibility(config, subject):
+    """Resolve the vetted deployment matrix for the authenticated principal only.
+
+    V1 arrays retain exact subject-bound routes. V2 requires an explicit rollout
+    scope (omitting the allowlist must never accidentally enable all accounts).
+    Per-call grants, registration, epoch and channel membership still apply.
+    """
+    if isinstance(config, list):
+        return config
+    if (not isinstance(config, dict) or set(config) != {"version", "subjects", "routes"}
+            or type(config["version"]) is not int or config["version"] != 2
+            or not isinstance(config["routes"], list) or not isinstance(subject, str) or not subject.strip()):
+        return []
+    scope = config["subjects"]
+    if scope != "registered":
+        if (not isinstance(scope, list) or not all(isinstance(s, str) and s.strip() == s and s for s in scope)
+                or len(set(scope)) != len(scope) or subject not in scope):
+            return []
+    rows, seen = [], set()
+    for rule in config["routes"]:
+        if (not isinstance(rule, dict) or "subject" in rule
+                or not all(isinstance(rule.get(k), str) for k in FIELDS - {"subject"})):
+            return []
+        selector = tuple(rule[k] for k in sorted(FIELDS - {"subject"}))
+        if selector in seen:
+            return []
+        seen.add(selector)
+        rows.append({"subject": subject, "autonomy": True, **rule})
+    return rows
+
+
+def extended_authoring(route, binding):
+    # A verified v2 binding can serve the same Central authoring contracts
+    # over all three native adapters. Legacy exposure remains unchanged.
+    host = route.get("host")
+    return (host == binding.get("agentHost") and host in {"openclaw", "nanobot", "pi"}
+            and (host == "openclaw" or route.get("autonomy") is True))
+
+
+def matches_prior_route(route, stored_hash):
+    """Read historical proofs only. Never use compatibility hashes to run a step."""
+    if digest(route) == stored_hash:
+        return True
+    return (route.get("autonomy") is True
+            and digest({k: v for k, v in route.items() if k != "autonomy"}) == stored_hash)
+
+
 def approved(subject, host):
     try:
         routes = json.loads(os.environ.get(ROUTES, "[]"))
     except (ValueError, RecursionError):
         return []
-    if not isinstance(routes, list):
-        return []
+    routes = _compatibility(routes, subject)
     matches = []
     for item in routes:
-        if (not isinstance(item, dict) or set(item) - SWITCHES != FIELDS
+        if (not isinstance(item, dict) or set(item) - ROUTE_OPTIONS != FIELDS
                 or any(not isinstance(item[k], str) or not item[k].strip() for k in FIELDS)
-                or any(type(item.get(k, False)) is not bool for k in SWITCHES)
+                or any(type(item.get(k, False)) is not bool for k in ROUTE_OPTIONS)
                 or item.get("authoringManage") and not item.get("authoring")
                 or item.get("planManage") and not item.get("plans")
                 or item.get("freeSql") and not item.get("database") or item["mode"] != "nativeStep"
@@ -221,7 +273,11 @@ def definitions(service, subject, token, route):
                 tools.append(tool)
     if route.get("links"):
         from . import conversation_tool_links as links
-        tools.extend(links.definitions({t["name"] for t in tools}))
+        tools.extend(links.definitions({t["name"] for t in tools}, autonomous=route.get("autonomy", False)))
+    if route.get("autonomy"):
+        from . import conversation_tool_analysis, conversation_tool_context
+        tools.extend(conversation_tool_analysis.definitions())
+        tools.extend(conversation_tool_context.definitions())
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
@@ -232,6 +288,8 @@ def audience(service, token, tools, route, message):
     # topic also starts a fresh business scope, without discarding ordinary chat.
     keys = {t["name"] for t in tools}
     result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=topic(message))
+    if route.get("autonomy"):
+        result["autonomy"] = True
     if route.get("links"):
         from . import conversation_tool_choices as choices
         if choices.selection(message):
@@ -264,7 +322,8 @@ def preflight(service, token, row, state, calls):
     # Cross-system reads are isolated resolve_object calls. Ordinary tools
     # cannot pass document text or arbitrary query results to another system.
     names = {domain(c["key"]) for c in calls} - {"platform"}
-    if len(names) > 1 or state.get("domain") and names - {state["domain"]}:
+    if len(names) > 1 or (not state["route"].get("autonomy")
+                          and state.get("domain") and names - {state["domain"]}):
         raise ValueError
     for call in calls:
         key, args = call["key"], call["args"]
@@ -331,6 +390,12 @@ def validate(tools, key, args):
         from . import conversation_tool_yuque
         conversation_tool_yuque.validate(key, args)
         return
+    if key == "analyze_results":
+        from . import conversation_tool_analysis
+        return conversation_tool_analysis.validate(key, args)
+    if key in ("search_context", "read_context"):
+        from . import conversation_tool_context
+        return conversation_tool_context.validate(key, args)
     if domain(key) != "platform":
         _adapter_for_key(key).validate(key, args)
         return
@@ -377,7 +442,7 @@ def visible(state):
         spec = _tool(key, "查询未统计的页，每页只查一次。", ["page", "size"],
                      page=dict(type="integer", enum=remaining), size=dict(type="integer", enum=[analysis["size"]]))
         return {key: spec} if remaining and key in state["index"] else {}
-    if analysis.get("mode") == "resume" and analysis.get("readKeys"):
+    if analysis.get("mode") == "resume" and analysis.get("readKeys") and not analysis.get("expand"):
         return {"read_result": checkpoint_reader(analysis["readKeys"], paging=bool(analysis.get("read")))}
     if state.get("analysisTools") is not None:
         return {k: t for k, t in state["index"].items() if k in state["analysisTools"]}
@@ -388,6 +453,8 @@ def visible(state):
     if state.get("choice"):
         allowed = {"read_result"} if state["private"].get("selectedResult") else {"resolve_object"}
         return {k: t for k, t in state["index"].items() if k in allowed}
+    if state["route"].get("autonomy"):
+        return state["index"]
     if state.get("private", {}).get("joined"):
         return {k: t for k, t in state["index"].items() if k in {"resolve_object", "read_result"}}
     return {k: t for k, t in state["index"].items()
@@ -398,6 +465,18 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     subject = row["subject"]
     tools = visible(state)
     validate(tools, key, args)
+    if key == "analyze_results":
+        from . import conversation_tool_analysis
+        output = conversation_tool_analysis.execute(state, args)
+        if args.get("rightRef"):
+            output["result"]["match"] = dict(
+                candidatesOnly=True,
+                constraint="连接仅比较列值。局部编号或名称相同不能证明是同一人员或对象，跨库需另核映射。")
+        return output
+    if key in ("search_context", "read_context"):
+        from . import conversation_tool_context
+        state["private"]["contextSource"] = True
+        return conversation_tool_context.execute(service, row, state, key, args, token=token)
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
         return conversation_tool_yuque.execute(service, host, token, row, key, args, call_id)
@@ -457,7 +536,7 @@ def page(state, ref, offset, size=4096, fields=None):
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         rows = None
     analysis = state.get("analysis") or {}
-    if analysis.get("mode") == "resume" and analysis.get("readKeys"):
+    if analysis.get("mode") == "resume" and analysis.get("readKeys") and not analysis.get("expand"):
         if ref not in analysis["readKeys"] or fields is not None or offset >= len(value):
             raise ValueError
         end = min(len(value), offset + size)
@@ -482,6 +561,9 @@ def page(state, ref, offset, size=4096, fields=None):
     if offset >= len(value):
         raise ValueError
     end = min(len(value), offset + size)
-    return dict(resultRef=ref, availableFields=sorted(available), fields=fields,
-                offset=offset, text=value[offset:end], length=len(value),
-                nextOffset=end if end < len(value) else None)
+    result = dict(resultRef=ref, availableFields=sorted(available), fields=fields,
+                  offset=offset, text=value[offset:end], length=len(value),
+                  nextOffset=end if end < len(value) else None)
+    if rows is not None and state.get("route", {}).get("autonomy"):
+        result["returnedItemCount"] = len(rows)
+    return result

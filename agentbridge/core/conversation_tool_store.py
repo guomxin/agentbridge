@@ -4,6 +4,7 @@ import json
 from . import conversation_tool_catalog as catalog, conversation_tasks
 
 MARK = "native-tools-v1"
+MULTI = "native-tools-v2"  # new storage proof, independent of the host wire protocol
 
 
 def initialize(db):
@@ -81,19 +82,38 @@ def joined(db, tid):
                          ON l.turn=p.source WHERE p.turn=? LIMIT 1""", (tid,)).fetchone() is not None
 
 
+def domains(db, tid):
+    from .conversation_tool_links import dependencies
+    result = set()
+    for source, stamp in protected(db, tid):
+        result.add(scope_domain(scope_of(stamp)))
+        result.update(scope_domain(name) for name, _, _ in dependencies(db, source))
+    return result
+
+
 def can_receive(db, tid, audience):
     if not audience:
         return not inherited(db, tid)
     try:
         from .conversation_tool_links import dependencies
+        if not audience.get("autonomy") and db.execute("""SELECT 1 FROM conversation_provenance p
+                JOIN conversation_turn_contexts c ON c.turn=p.source WHERE p.turn=?
+                AND json_extract(c.options,'$.toolReceiptVersion')=2""", (tid,)).fetchone():
+            return False
         for source, stamp in protected(db, tid):
             linked = dependencies(db, source)
-            if linked and (audience.get("topic") or "resolve_object" not in audience["keys"]
-                           or any(key not in audience["keys"] for _, key, _ in linked)):
-                return False
+            if audience.get("autonomy"):
+                for extra, key, pin in linked:
+                    if (key not in audience["keys"] or extra == "freeSql" and not audience.get("freeSql")
+                            or extra == "operations" and audience.get("operations") != pin):
+                        return False
+            else:
+                if linked and (audience.get("topic") or "resolve_object" not in audience["keys"]
+                               or any(key not in audience["keys"] for _, key, _ in linked)):
+                    return False
             scope = scope_of(stamp)
             name = scope_domain(scope)
-            if (audience.get("topic") not in (None, name)
+            if (not audience.get("autonomy") and audience.get("topic") not in (None, name)
                     or scope == "freeSql" and not audience.get("freeSql")
                     or name == "operations" and audience.get("operations") != stamp.split(":", 1)[-1]):
                 return False
@@ -115,6 +135,18 @@ def bind(db, service, row, token, host, record, scope):
                    (scope + ":" + value, row["id"]))
 
 
+def bind_read(db, service, row, token, host, scope, key):
+    """Keep the original primary pin. Additional reads use the existing versioned link ledger."""
+    record = run(db, row["id"])
+    primary = scope_of(record["session_pin"])
+    if not primary or scope_domain(primary) == scope_domain(scope):
+        return bind(db, service, row, token, host, record, scope)
+    if catalog.domain(key) != scope_domain(scope):
+        raise PermissionError
+    stamp = catalog.pin(service, row["subject"], token, scope, host)
+    db.execute("INSERT OR IGNORE INTO conversation_tool_links VALUES(?,?,?,?)", (row["id"], scope, key, stamp))
+
+
 def release_plain(db, tid):
     # A successful tool-free answer with no native inputs retains the same
     # history and indexing behavior as ordinary shared chat on older clients.
@@ -124,7 +156,7 @@ def release_plain(db, tid):
     db.execute("DELETE FROM conversation_tool_runs WHERE turn=?", (tid,))
     db.execute("UPDATE conversation_decisions SET proof=NULL WHERE turn=?", (tid,))
     db.execute("""UPDATE conversation_turn_contexts SET options=json_remove(
-                  options,'$.toolProtocol','$.toolStamp','$.toolEvidence') WHERE turn=?""", (tid,))
+                  options,'$.toolProtocol','$.toolStamp','$.toolEvidence','$.toolReceiptVersion') WHERE turn=?""", (tid,))
 
 
 def seal(service, tid, state):
@@ -198,7 +230,8 @@ def permitted(db, service, cur, options, proofs):
             or record["phase"] == "stopped"):
         return False
     try:
-        if json.loads(proofs[tid]) != {"type": MARK, "turn_id": tid, "revision": record["revision"]}:
+        multi = options.get("toolReceiptVersion") == 2
+        if json.loads(proofs[tid]) != {"type": MULTI if multi else MARK, "turn_id": tid, "revision": record["revision"]}:
             return False
         # Check the inverse of the exact-dependency check in conversation_decisions.
         # A dropped provenance edge must not turn a restatement into unrestricted
@@ -230,9 +263,12 @@ def permitted(db, service, cur, options, proofs):
             return False
         from .conversation_tool_links import dependencies
         for name, key, stamp in dependencies(db, tid):
-            if (catalog.domain(key) != name
+            if (catalog.domain(key) != (scope_domain(name) if multi else name)
                     or catalog.pin(service, subject, identity, name, route["hostType"]) != stamp):
                 return False
+            if name == "oa":
+                from .conversation_tool_oa import _scope
+                conversation_tasks._authorize(service, subject, identity, {_scope(key)})
         if record["session_pin"] is not None:
             scope = scope_of(record["session_pin"])
             expected = catalog.pin(service, subject, identity, scope, route["hostType"])

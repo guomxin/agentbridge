@@ -19,19 +19,27 @@ SOURCES = {
 DOCUMENT = ("document", "id", "yuque", "read", READ)
 
 
-def definitions(keys):
+def definitions(keys, *, autonomous=False):
     if not any(k in keys and item[-1] in keys for k, item in SOURCES.items()):
         return []
     def choices(*names):
         return dict(type="string", enum=list(names))
-    return [catalog._tool(
+    tool = catalog._tool(
         "resolve_object", "只在用户明确要求联查时使用。照抄本轮 link 字段进行关联。"
         "用设备型号或泰华项目名检索语雀，用项目目录名称检索泰华。用语雀候选的 link 读正文。"
         "检索结果只代表候选，不能据此认定同一对象。每次单独调用。",
         ["kind", "field", "fromRef", "targetDomain", "purpose"],
         kind=choices("device", "project", "document"), field=choices("name", "model", "productModel", "id"),
         fromRef=dict(type="string", pattern="^[a-f0-9]{32}$"),
-        targetDomain=choices("yuque", "taihua"), purpose=choices("search", "read"))]
+        targetDomain=choices("yuque", "taihua"), purpose=choices("search", "read"))
+    if autonomous:
+        tool["description"] = ("按返回对象中的 link 关联已准入字段，直接把 link 作为参数，不能传原值。"
+                               "可按每个候选的 link 读取正文，比较适用范围。命中不代表同一对象。")
+        tool["parameters"]["required"] = ["fromRef", "field"]
+        tool["parameters"]["properties"].update(
+            transform=choices("trim"), targetTool=choices(*(k for k in (SEARCH, PROJECT, READ) if k in keys)),
+            targetArgument=choices("query", "keyword", "document"))
+    return [tool]
 
 
 def initialize(db):
@@ -45,8 +53,17 @@ def dependencies(db, tid):
         "SELECT domain,tool,stamp FROM conversation_tool_links WHERE turn=? ORDER BY domain,tool", (tid,))]
 
 
-def _intended(prompt, source, target):
+def _intended(prompt, source, target, *, autonomous=False):
     prompt = catalog.unquoted(prompt)
+    if autonomous:
+        # No verb order or proximity requirement. Merely mentioning two systems
+        # does not license transmission: check field, destination and exclusions.
+        if re.search(r"禁止|不允许|无需|不得|仅限|不用|不查|请勿|先别|别查|不要|暂不|暂缓|取消|"
+                     r"翻译|转述|复述|举例|假设|示例|提示词|不传|不外发|不联查|不跨|只限|独立查询|分别查|各自查", prompt):
+            return False
+        field = "型号" if source == "smartlight" else "项目名|项目全称"
+        return bool(re.search(field, prompt) and re.search(catalog.TOPICS[target], prompt, re.I)
+                    and re.search("查|核对|找|搜|检索|比较|比对|对照|关联|手册|文档", prompt))
     if re.search(r"禁止|不允许|无需|不得|仅限|不用|不查|请勿|先别|别查|不要|暂不|暂缓|取消"
                  r"|翻译|转述|复述|举例|假设|示例|提示词|怎么|如何|能否|是否可以", prompt):
         return False
@@ -69,7 +86,8 @@ def prepare(service, subject, token, state):
     if "resolve_object" not in keys:
         return
     targets = {target for key, (_, _, target, _, tool) in SOURCES.items()
-               if key in keys and tool in keys and _intended(state["view"]["prompt"], catalog.domain(key), target)}
+               if key in keys and tool in keys and _intended(state["view"]["prompt"], catalog.domain(key), target,
+                                                            autonomous=state["route"].get("autonomy"))}
     state["private"]["linkPins"] = {
         target: catalog.pin(service, subject, token, target, state["route"]["host"]) for target in targets}
 
@@ -103,7 +121,8 @@ def reference(state, item, rule, value):
 
 def offer(state, key, args, output):
     if ("resolve_object" not in state["index"] or key not in SOURCES or output.get("status") != "succeeded"
-            or not _intended(state["view"]["prompt"], catalog.domain(key), SOURCES[key][2])):
+            or not _intended(state["view"]["prompt"], catalog.domain(key), SOURCES[key][2],
+                             autonomous=state["route"].get("autonomy"))):
         return
     rule = SOURCES[key]
     result = output["result"]
@@ -122,15 +141,31 @@ def offer(state, key, args, output):
 
 def mapping(state, args):
     linked = state["private"].get("objectLinks", {}).get(args["fromRef"])
+    if not linked and state["route"].get("autonomy"):
+        raise ValueError
     if not linked or not state.get("domain"):
         raise PermissionError
     rule, value = linked
     kind, field, target, purpose, tool = rule
-    if (args != dict(kind=kind, field=field, targetDomain=target, purpose=purpose, fromRef=args["fromRef"])
-            or tool not in state["index"]):
+    expected = dict(kind=kind, field=field, targetDomain=target, purpose=purpose, fromRef=args["fromRef"])
+    autonomous = state["route"].get("autonomy")
+    if autonomous:
+        # A model may echo the link and also specify the typed destination.
+        # Accept either complete representation, checking *all* supplied fields.
+        typed = dict(fromRef=args["fromRef"], field=field, transform="trim", targetTool=tool,
+                     targetArgument={PROJECT: "keyword", SEARCH: "query", READ: "document"}[tool])
+        if (not (expected.keys() <= args.keys() or typed.keys() <= args.keys())
+                or not args.items() <= (expected | typed).items()):
+            raise ValueError
+    elif args != expected:
+        raise PermissionError
+    if tool not in state["index"]:
         raise PermissionError
     if state.get("choice"):
         if args != state["private"].get("chosenLink") or state["private"].get("selectedResult"):
+            raise PermissionError
+    elif autonomous:
+        if target not in state["private"].get("linkPins", {}):
             raise PermissionError
     elif not _intended(state["view"]["prompt"], state["domain"], target):
         raise PermissionError
@@ -148,7 +183,7 @@ def bind(db, service, token, row, host, state, args):
 def execute(service, host, token, row, state, args, call_id):
     from . import conversation_tool_yuque as yuque, conversation_tool_field as field
     _, key, value = mapping(state, args)
-    # Once a second domain is visible the model can only select sealed references.
+    # The result remains bound to both sources, including subsequent candidates.
     state["private"]["joined"] = True
     if state.get("choice"):
         state["private"]["selectedResult"] = True
@@ -158,12 +193,13 @@ def execute(service, host, token, row, state, args, call_id):
         params = {"query": value} if key == SEARCH else {"document": value}
         result = yuque.execute(service, host, token, row, key, params, call_id)
     if result.get("status") == "login_required":
-        return {"status": "unavailable", "targetDomain": args["targetDomain"]}
+        return {"status": "unavailable", "targetDomain": catalog.domain(key)}
     if result.get("status") == "succeeded":
         if key == READ and str(result["result"]["document"].get("id")) != value:
             raise PermissionError
-        if key == SEARCH and len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"]):
+        if key == SEARCH and (state["route"].get("autonomy") or
+                              len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"])):
             for item in result["result"]["items"]:
                 reference(state, item, DOCUMENT, item.get("id"))
-        result["match"] = dict(targetDomain=args["targetDomain"], field=args["field"], candidatesOnly=key != READ)
+        result["match"] = dict(targetDomain=catalog.domain(key), field=args["field"], candidatesOnly=key != READ)
     return result

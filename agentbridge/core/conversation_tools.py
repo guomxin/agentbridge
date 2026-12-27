@@ -13,6 +13,8 @@ from . import conversation_tool_catalog as catalog, conversation_tool_store as r
 from . import conversations as conv
 from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
 from . import conversation_tool_choices as choices, conversation_tool_progress as progress
+from . import conversation_tool_scope as reads
+from .conversation_quality import tool_decision
 from .conversation_compaction import INPUT_BYTES
 from .store_transactions import store_transaction
 
@@ -30,6 +32,8 @@ class Claim:
     step: int
     calls: list
     snapshot: str
+    errors: dict | None = None
+    concurrent: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,12 +66,14 @@ def _reply(tid, snapshot, view, mode):
     return dict(mode=mode, turnId=tid, snapshotId=snapshot, history=[], streamable=False, toolSession=view)
 
 
-def _fit(view, budget):
+def _fit(view, budget, *, reference=False):
     while len(catalog.encode(view)) > budget:
-        if view["history"]:
+        if len(view["history"]) > int(reference):
             view["history"].pop(0)
         elif len(view["groups"]) > 1:
             view["groups"].pop(0)
+        elif reference and any(item["name"] not in catalog.NAVIGATION for item in view["tools"]):
+            view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
         else:
             raise ValueError("native turn exceeds model input budget")
 
@@ -87,18 +93,29 @@ def start(db, service, claim, history, notes):
     accepted = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai"))
     view["system"] += f"\n相对日期按本轮受理时间 {accepted.isoformat(timespec='seconds')}（北京时间）计算。"
     tid = row["id"]
-    domains = {receipts.scope_domain(receipts.scope_of(pin)) for _, pin in receipts.protected(db, tid)}
+    autonomy = route.get("autonomy", False)
+    domains = (receipts.domains(db, tid) if autonomy else
+               {receipts.scope_domain(receipts.scope_of(pin)) for _, pin in receipts.protected(db, tid)})
     if route.get("database"):
         view["system"] += "\n数据库结果应说明查询来源、筛选条件、分页和覆盖范围。禁止在回复中复述原始 SQL。"
         if catalog.statement(claim.message):
             domains.add("database")
             db.execute("UPDATE conversation_turns SET prompt=? WHERE id=?", ("[本轮用户提供的 SQL 已隐藏]", tid))
-    if len(domains) > 1:
+    if len(domains) > 1 and not autonomy:
         raise PermissionError
     budget = min(INPUT_BYTES, row["input_budget"])
     state = dict(view=view, binding={k: row["tool_host"][k] for k in catalog.MAPPING.values()}, budget=budget, refs={}, index={t["name"]: t for t in tools},
-                 route={k: v for k, v in route.items() if k in catalog.SWITCHES or k in ("host", "channel")},
-                 private={}, domain=next(iter(domains), None))
+                 route={k: v for k, v in route.items() if k in catalog.ROUTE_OPTIONS or k in ("host", "channel")},
+                 private={}, domain=next(iter(sorted(domains)), None))
+    if autonomy:
+        state.update(domains=sorted(domains), reference=bool(row.get("tool_context_source")))
+        # Prior database receipts establish authority, not shared source identity.
+        if "database" in domains:
+            state["private"]["databaseHistory"] = True
+        if state["reference"]:
+            state["private"]["contextSource"] = True
+        view["system"] += ("\n可独立查询多个授权系统，再对照结果。跨系统传值须引用获准的 link，"
+                           "不能转发材料原文。resultRef 是已查结果的本轮引用，可用于复查和本地分析。")
     if row.get("draft_action"):
         from . import conversation_tool_authoring as authoring, conversation_tool_drafts as drafts
         if domains - {"authoring"}:
@@ -116,11 +133,11 @@ def start(db, service, claim, history, notes):
         conversation_media_lookup.restrict(state, row["media_lookup"])
     elif choices.restore(db, service, row, state, token) or progress.start(db, service, row, state, audience):
         pass  # A constrained continuation replaces general tool discovery.
-    elif receipts.joined(db, tid):
+    elif not autonomy and receipts.joined(db, tid):
         state["private"]["joined"] = True
         state["indexSummaryOnly"] = True
     else:
-        resume.restore(db, service, row, state)
+        resume.restore(db, service, row, state, audience=audience)
         links.prepare(service, subject, token, state)
     view["tools"] = list(catalog.visible(state).values())
     if (not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
@@ -130,7 +147,7 @@ def start(db, service, claim, history, notes):
             view["system"] += "\n此前核验过的语雀来源（仅供定位，需要最新内容时重新读取）" + catalog.encode(docs).decode()
     if len(catalog.encode({**view, "history": []})) + 1024 > budget:
         view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
-    _fit(view, budget)
+    _fit(view, budget, reference=state.get("reference", False))
     payload = catalog.digest(view)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
     owner = catalog.digest([subject, token, row["conversation"], row["epoch"], row["endpoint"]])
@@ -138,7 +155,10 @@ def start(db, service, claim, history, notes):
                (tid, catalog.digest(route), owner, revision, payload, sha256(view["system"].encode()).hexdigest(),
                 receipts.seal(service, tid, state)))
     # Pre-protocol readers already fail closed on unknown provenance receipts.
-    proof = {"type": receipts.MARK, "turn_id": tid, "revision": revision}
+    proof = {"type": receipts.MULTI if autonomy else receipts.MARK, "turn_id": tid, "revision": revision}
+    if autonomy:
+        db.execute("""UPDATE conversation_turn_contexts SET
+            options=json_set(options,'$.toolReceiptVersion',2) WHERE turn=?""", (tid,))
     db.execute("""INSERT INTO conversation_decisions(turn,proof) VALUES(?,?)
                   ON CONFLICT(turn) DO UPDATE SET proof=excluded.proof""", (tid, json.dumps(proof)))
     db.execute("INSERT INTO conversation_provenance VALUES(?,?)", (tid, tid))
@@ -160,6 +180,8 @@ def _active(db, service, row, record, host, token):
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     state = receipts.unseal(service, record)
+    if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):
+        raise PermissionError
     resume.validate(db, service, row, state)
     progress.validate(db, service, row, state)
     choices.validate(db, service, row, state, token)
@@ -258,6 +280,8 @@ def operate(db, service, row, host, token, record, action, data):
         else:
             resume.save(db, service, row, state, data["answer"])
         delivery.save(db, service, row, state)
+        if phase != "direct":
+            tool_decision(db, tid, state["view"], answer="model")
         proof = receipts.evidence(db, record, data["answer"])
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
                    WHERE turn=?""", (proof, tid))
@@ -267,6 +291,7 @@ def operate(db, service, row, host, token, record, action, data):
         return DENIED
     tools = {t["name"]: t for t in state["view"]["tools"]}
     step = record["step"]
+    errors, concurrent = {}, False
     db.execute("SAVEPOINT native_group")
     try:
         db.execute("INSERT INTO conversation_tool_steps VALUES(?,?,?,?,?,'pending')",
@@ -275,26 +300,32 @@ def operate(db, service, row, host, token, record, action, data):
             if (not isinstance(c, dict) or set(c) != {"nativeId", "callId", "key", "args"}
                     or not all(_valid_id(c[k]) for k in ("nativeId", "callId", "key"))):
                 raise ValueError
-            if c["key"] not in tools:
+            if c["key"] not in tools or not isinstance(c["args"], dict):
                 raise ValueError
-            catalog.validate(catalog.visible(state), c["key"], c["args"])
-            if c["key"] == "read_result":
-                catalog.page(state, c["args"]["resultRef"], c["args"].get("offset", 0), fields=c["args"].get("fields"))
+            if not reads.enabled(state):
+                catalog.validate(catalog.visible(state), c["key"], c["args"])
+                if c["key"] == "read_result":
+                    catalog.page(state, c["args"]["resultRef"], c["args"].get("offset", 0), fields=c["args"].get("fields"))
             db.execute("INSERT INTO conversation_tool_calls VALUES(?,?,?,?,?,?,?,'pending',NULL)",
                        (tid, step, i, catalog.digest(c["callId"]), catalog.digest(c["nativeId"]),
                         catalog.digest([c["key"], c["args"]]), c["key"]))
-        scope = catalog.preflight(service, token, row, state, calls)
-        if calls[0]["key"] == "resolve_object":
-            links.bind(db, service, token, row, host["agentHost"], state, calls[0]["args"])
-        if scope:
-            receipts.bind(db, service, row, token, host["agentHost"], record, scope)
+        if reads.enabled(state):
+            errors, concurrent = reads.reserve(db, service, token, row, host["agentHost"], state, calls)
+            state["dependencyHash"] = reads.stamp(db, tid)
+            db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?", (receipts.seal(service, tid, state), tid))
+        else:
+            scope = catalog.preflight(service, token, row, state, calls)
+            if calls[0]["key"] == "resolve_object":
+                links.bind(db, service, token, row, host["agentHost"], state, calls[0]["args"])
+            if scope:
+                receipts.bind(db, service, row, token, host["agentHost"], record, scope)
         db.execute("UPDATE conversation_tool_runs SET phase='pending' WHERE turn=?", (tid,))
     except (TypeError, ValueError, PermissionError, sqlite3.IntegrityError):
         db.execute("ROLLBACK TO native_group")
         return DENIED
     finally:
         db.execute("RELEASE native_group")
-    return Claim(tid, step, calls, row["snapshot"])
+    return Claim(tid, step, calls, row["snapshot"], errors, concurrent)
 
 
 def _live(db, service, host, token, claim):
@@ -334,7 +365,46 @@ def resolve(store, service, host, token, claim):
         with store_transaction(store) as db:
             _live(db, service, host, token, claim)
 
+    def execute(i, call, row, state):
+        if claim.errors and i in claim.errors:
+            return claim.errors[i]
+        output = reads.reuse(state, call) if reads.enabled(state) else progress.reuse(state, call)
+        if output is None:
+            output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
+                                     uuid4().hex, check_current)
+        links.offer(state, call["key"], call["args"], output)
+        return output
+
+    def worker(i):
+        with store_transaction(store) as db:
+            row, state = _live(db, service, host, token, claim)
+            changed = db.execute("""UPDATE conversation_tool_calls SET state='running'
+                WHERE turn=? AND step=? AND ordinal=? AND state='pending'""", (tid, step, i))
+            if changed.rowcount != 1:
+                raise PermissionError
+        try:
+            output = execute(i, claim.calls[i], row, state)
+        except ValueError:
+            output = {"status": "invalid_arguments"}
+        with store_transaction(store) as db:
+            _live(db, service, host, token, claim)
+            db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
+                  WHERE turn=? AND step=? AND ordinal=?""", (catalog.digest(output), tid, step, i))
+        return output, state["private"]
+
     try:
+        if claim.concurrent:
+            from concurrent.futures import ThreadPoolExecutor
+            from copy import deepcopy
+            with ThreadPoolExecutor(max_workers=min(4, len(claim.calls))) as pool:
+                completed = list(pool.map(worker, range(len(claim.calls))))
+            with store_transaction(store) as db:
+                _, state = _live(db, service, host, token, claim)
+                base = deepcopy(state["private"])
+                for output, changes in completed:
+                    reads.transfer(base, changes, state["private"])
+                    outputs.append(output)
+                return _advance(db, service, state, claim, outputs)
         for i, call in enumerate(claim.calls):
             with store_transaction(store) as db:
                 row, state = _live(db, service, host, token, claim)
@@ -347,11 +417,7 @@ def resolve(store, service, host, token, claim):
                 state["private"] = deepcopy(private)
             expiry = None
             try:
-                output = progress.reuse(state, call)
-                if output is None:
-                    output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
-                                             uuid4().hex, check_current)
-                links.offer(state, call["key"], call["args"], output)
+                output = execute(i, call, row, state)
                 private = state["private"]
                 if call["key"].endswith("_session_login"):
                     # A model request alone never authorizes opening a login challenge.
@@ -374,9 +440,20 @@ def resolve(store, service, host, token, claim):
                         (expiry.current, tid, expiry.previous, tid, step))
                     if changed.rowcount != 1:
                         raise PermissionError
+                if expiry and reads.enabled(state):
+                    pending = receipts.unseal(service, receipts.run(db, tid))
+                    pending["dependencyHash"] = reads.stamp(db, tid)
+                    db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?",
+                               (receipts.seal(service, tid, pending), tid))
                 _, current = _live(db, service, host, token, claim)
                 if catalog.free_sql_listing(call["key"], output):
-                    receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
+                    if reads.enabled(state):
+                        receipts.bind_read(db, service, row, token, host["agentHost"], "freeSql", call["key"])
+                        current["dependencyHash"] = reads.stamp(db, tid)
+                        db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?",
+                                   (receipts.seal(service, tid, current), tid))
+                    else:
+                        receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
                 db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
                       WHERE turn=? AND step=? AND ordinal=?""", (catalog.digest(output), tid, step, i))
                 if expiry:
@@ -397,13 +474,18 @@ def _advance(db, service, state, claim, outputs):
     tid, step = claim.turn, claim.step
     view = state["view"]
     needs_login = next((o for o in outputs if o.get("status") == "login_required"), None)
-    if needs_login:
+    autonomous = reads.enabled(state)
+    if autonomous:
+        state["domains"] = sorted(receipts.domains(db, tid))
+    if needs_login and (not autonomous or needs_login.get("reply")):
         from .conversation_login import SYSTEMS
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
         text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
         text = (delivery.telegram_reply(state, outputs) or choices.render(state, claim.calls, outputs)
                 or progress.pause(db, state, claim, outputs))
+    tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),
+                  parallel=claim.concurrent, answer="central" if text else None)
     if text:
         state["direct"] = text
         snapshot = conv.digest(claim.snapshot, step, text)
@@ -422,24 +504,42 @@ def _advance(db, service, state, claim, outputs):
     view["tools"] = (list(visible.values()) if state.get("choice") else
                      [t for t in view["tools"] if t["name"] in visible])
     previous = {t["name"] for t in view["tools"]}
-    requested = {key for c in claim.calls if c["key"] == "describe" for key in c["args"]["keys"]}
+    requested = {key for i, c in enumerate(claim.calls) if c["key"] == "describe"
+                 and i not in (claim.errors or {}) for key in c["args"]["keys"]}
     if requested - previous:
         repeated = False
         view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION]
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
         if (call["key"] == "yuque_document_read" or call["key"] == "resolve_object"
-                and call["args"]["purpose"] == "read") and output.get("status") == "succeeded":
+                and (call["args"].get("purpose") == "read" or call["args"].get("targetTool") == links.READ)
+                ) and output.get("status") == "succeeded":
             receipts.remember(db, service, tid, step, i, output["result"])
+        ref = reads.remember(state, call, output) if autonomous else None
         raw = catalog.encode(output).decode()
         if len(raw) > 4096 and call["key"] != "read_result":
-            ref = uuid4().hex
+            ref = ref or uuid4().hex
             state["refs"][ref] = raw
             output = catalog.page(state, ref, 0)
+        elif ref:
+            output = dict(output, resultRef=ref)
+        if ref and autonomous:
+            result = outputs[i].get("result") or {}
+            if isinstance(result, dict):
+                rows = result.get("rows", result.get("items"))
+                if isinstance(rows, list):
+                    output["returnedItemCount"] = len(rows)
         group["calls"].append({k: v for k, v in call.items() if k != "callId"})
         group["results"].append(dict(nativeId=call["nativeId"], content=catalog.encode(output).decode()))
     view["groups"].append(group)
     view["step"] += 1
+    if autonomous:
+        reads.isolate(state, claim.calls, outputs)
+    if repeated and autonomous:
+        repeated = False
+        if not state.get("warned"):
+            state["warned"] = True
+            view["system"] += "\n相同条件的只读结果已取得，请改用其他证据、调整条件或结束。"
     if repeated:
         view["tools"] = []
         view["system"] += "\n本轮重复取得相同结果，已停止继续调用。请说明已核对的范围和未完成的部分。"
@@ -460,7 +560,7 @@ def _fit_group(view, state, outputs):
     group = view["groups"][-1]
     while True:
         try:
-            _fit(view, budget)
+            _fit(view, budget, reference=state.get("reference", False))
             return
         except ValueError:
             sizes = [len(catalog.encode(r["content"])) for r in group["results"]]
@@ -472,7 +572,7 @@ def _fit_group(view, state, outputs):
             if not ref:
                 ref = uuid4().hex
                 state["refs"][ref] = catalog.encode(outputs[index]).decode()
-            text = current["text"] if "resultRef" in current else state["refs"][ref]
+            text = current.get("text", state["refs"][ref])
             smaller = catalog.page(state, ref, offset, max(1, len(text) // 2), fields=current.get("fields"))
             value = catalog.encode(smaller).decode()
             if len(catalog.encode(value)) >= sizes[index]:

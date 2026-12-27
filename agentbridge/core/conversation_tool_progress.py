@@ -25,6 +25,7 @@ _READS = {
     "taihua_project_search", "yuque_public_books_list", "yuque_document_search", "yuque_document_catalog",
 }
 _RESUME = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[。！!]?")
+_MORE = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[，。,:：；;\s]+\S")
 _START = re.compile(r"^(?:请)?(分阶段分析|连续只读分析)[，。,:：；;\n]")
 _PAUSE = re.compile(r"[，。；,;\n](?:查完|查询|取得结果|第一组查完)后?暂停(?:分析)?(?:[，。！,;；\n!]|$)")
 _NO_REUSE = re.compile(r"翻译|复述|示例|举例|假设|不要|请勿|不允许|不查|不保存|不暂停|不记录|禁止|刷新|重查|重新查")
@@ -50,7 +51,8 @@ def resuming(db, row, question):
     reached the queue. A consumed or stale checkpoint still fences such a
     request from falling through to ordinary execution.
     """
-    if not continuation(question) or not row.get("tool_route"):
+    route = row.get("tool_route")
+    if not route or not (continuation(question) or route.get("autonomy") and _MORE.match(question.strip())):
         return False
     last = prior.previous(db, row)
     if not last:
@@ -65,7 +67,7 @@ def resuming(db, row, question):
 
 def pending(service, claim, question):
     """Only a staged read may disambiguate an otherwise invalid task command."""
-    if not (continuation(question) and (claim.row.get("tool_route") or {}).get("links")):
+    if not (claim.row.get("tool_route") or {}).get("links"):
         return False
     with service.workspace._connect() as db:
         return resuming(db, claim.row, question)
@@ -93,7 +95,7 @@ def start(db, service, row, state, audience):
     # A count-only request has a finite, explicit scope. Keep the original tool
     # and call IDs, but avoid spending the host context on hundreds of device rows.
     count = _COUNT.fullmatch(message.strip())
-    if (count and route.get("smartlight") and _RTU in state["index"]
+    if (count and not route.get("autonomy") and route.get("smartlight") and _RTU in state["index"]
             and state["domain"] in (None, "smartlight") and not store.joined(db, row["id"])):
         pages, size = map(ordinal, count.groups())
         state["analysis"] = dict(mode="count", pages=pages, size=size, counts={},
@@ -107,6 +109,8 @@ def start(db, service, row, state, audience):
     if not match or not _START.match(message.strip()) or _NO_REUSE.search(text):
         return False
     staged = match[1] == "分阶段分析"
+    if route.get("autonomy") and not staged:
+        return False  # general read receipts provide cross-tool reuse without a forced analysis workflow
     if staged and (not _PAUSE.search(text) or not enabled("derived-read") or not enabled("presentation-use")):
         return False
     domain = catalog.topic(text)
@@ -143,7 +147,7 @@ def valid_answer(state, answer):
 
 def preflight(state, calls):
     analysis = state.get("analysis")
-    if not analysis:
+    if not analysis or analysis.get("expand"):
         return
     if analysis["mode"] == "count":
         seen = set(analysis["counts"])
@@ -180,6 +184,12 @@ def pause(db, state, claim, outputs):
     if analysis and analysis["mode"] == "count":
         return _count(state, claim, outputs)
     if analysis and analysis.get("readKeys"):
+        if analysis.get("expand"):
+            if any(c["key"] in {"read_result", "analyze_results"} and c["args"].get("resultRef") in analysis["readKeys"]
+                   and o.get("status", "succeeded") == "succeeded"
+                   for c, o in zip(claim.calls, outputs, strict=True)):
+                analysis["read"] = True
+            return
         if not outputs or any(page.get("resultRef") not in analysis["readKeys"] for page in outputs):
             raise PermissionError
         analysis["read"] = True
@@ -300,6 +310,8 @@ def _claim(db, service, row, state, audience, original):
         refs[ref] = catalog.encode(result["output"]).decode()
         keys[ref] = result["key"]
     view = state["view"]
+    expand = (not value["summary"] and state["route"].get("autonomy")
+              and _MORE.match(view["prompt"].strip()) and not _NO_REUSE.search(view["prompt"]))
     if value["summary"]:
         reader = state["index"]["read_result"]
         system = view["system"] + "\n上次分析已结束。仅归纳本人已看到的上一条回答，不得重查或补充事实。"
@@ -315,6 +327,10 @@ def _claim(db, service, row, state, audience, original):
                   "若问实际返回条数，使用读取结果的 returnedItemCount，它已统计完整列表，无需续读或用总量、每页大小推算。"
                   "仅需更多明细且 nextOffset 非空时，才用它作为 offset 续读。\n"
                   "下列每个来源对应一行调用参数。首次读取直接复制该行 JSON，不添加其他字段。\n" + examples)
+        if expand:
+            system = (view["system"] + "\n继续上一轮分析。先用 read_result 或 analyze_results 复核已保存结果，"
+                      "按用户要求补查缺项并比较，不重复原查询。原查询时间 " + _local(original["created"]) +
+                      "。以下为当时已查来源与本轮有效引用。\n" + examples)
     history = [dict(prompt=original["prompt"], answer=original["answer"])]
     if len(catalog.encode({**view, "tools": [reader], "history": history,
                            "system": system})) + 1024 > state["budget"]:
@@ -332,6 +348,10 @@ def _claim(db, service, row, state, audience, original):
     if not value["summary"]:
         analysis.update(readKeys=keys, pauseHash=catalog.digest(original["answer"].strip()))
     state.update(analysis=analysis, refs=refs)
+    if expand:
+        analysis["expand"] = True
+        state.pop("analysisTools", None)
+        state["domains"] = sorted(store.domains(db, row["id"]))
     state["private"].update(resumeExpiry=value["expires"], analysisRead=not value["summary"])
     validate(db, service, row, state)
     view.update(history=history, system=system)

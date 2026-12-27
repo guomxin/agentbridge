@@ -67,6 +67,8 @@ def _text(db, service, row, ticket, *, weekly_draft=False):
     if (
         not turn
         or turn["task_id"]
+        or db.execute("""SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+                         AND json_type(options,'$.approvalObservation') IS NOT NULL""", (turn["id"],)).fetchone()
         or conversation_media.restricted(db, turn["id"])
         or not permitted(db, service, turn, memory.scope(row))
         or output.blocked(db, turn)
@@ -196,11 +198,22 @@ def plan(db, service, claim, *, writer=False):
         return None, None
     selected = ctx["selected"]
     create, edit = bool(_CREATE.search(text)), bool(CHANGE.search(text))
+    if (row.get("tool_route") or {}).get("autonomy") and not writer:
+        # A revision can refer to the latest draft by its structure or purpose.
+        # Reuse the same title, presentation, lineage and optimistic head checks.
+        edit |= bool(
+            re.search(r"周报|报告|文稿|通知|简报|原文|上版|这版|上一版", text)
+            and re.search(r"更新|补齐|续写|续上|沿用|修订|增补|接着写", text)
+            and not re.search(r"(?:不|别|勿|不要|禁止)(?:再)?(?:更新|补齐|续写|修订|增补)", text)
+        )
     if selected:
         quoted = intake.source(db, row, selected)
         if not quoted:
             return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
         if quoted["task_id"]:
+            from . import conversation_opinions, conversation_skills
+            if conversation_skills.native_choice(claim) and conversation_opinions.context_request(row, text):
+                return None, None
             if ctx["selection"] == "reply":
                 return direct("这是业务回执。请在原任务查看材料，或单独发送相应的续办指令。", "decline", "task_receipt", purpose="document"), None
             return None, None
@@ -235,6 +248,7 @@ def plan(db, service, claim, *, writer=False):
     if (
         not selected
         and not re.search("稿|通知|邮件|一版|版本|原文|正文|报告", text)
+        and not ((row.get("tool_route") or {}).get("autonomy") and "周报" in text)
         and re.search("项目|交付日|统计周期|例会日|估算单位", text)
     ):
         edit = False

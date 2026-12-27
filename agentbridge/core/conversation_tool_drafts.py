@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 import re
 import time
 
+from .conversation_tool_catalog import extended_authoring
 from .conversation_tool_catalog import _tool, digest, encode
 from .skill_contracts import SkillProposal
 from .skill_quality import import_standard
@@ -194,8 +195,7 @@ def _check(service, subject, row, state, key, args):
     prompt = state["view"]["prompt"]
     if (row["subject"] != subject or row["prompt"] != prompt or private.get("draftCommand")
             or route.get("authoring") is not True or route.get("authoringManage") is not True
-            or route.get("channel") != row["channel"] or route.get("host") != "openclaw"
-            or state["binding"]["agentHost"] != "openclaw"
+            or route.get("channel") != row["channel"] or not extended_authoring(route, state["binding"])
             or key in _EXPORTS and route.get("files") is not True):
         raise PermissionError
     authoring = service.skill_authoring

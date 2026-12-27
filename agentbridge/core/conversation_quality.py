@@ -104,6 +104,7 @@ def record(db, claim, decision, payload, proof, reference):
         raise ValueError("Material exceeds the current-turn scope")
     event = dict(
         strategy=POLICY,
+        authority="central_direct" if "directReply" in payload else "no_tools",
         isVersion=bool(single("SELECT 1 FROM conversation_documents WHERE turn=?")),
         actions=list(routing.actions) if routing else [],
         onlyCurrent=bool(routing and routing.limited),
@@ -138,6 +139,19 @@ def record(db, claim, decision, payload, proof, reference):
         (json.dumps(event), tid),
     )
     return event
+
+
+def tool_decision(db, turn, view, calls=(), *, blocked=0, parallel=False, answer=None, trusted=False):
+    """Record the effective menu at decision time, never model IDs, argument values or output."""
+    names = {t["name"] for t in view["tools"]}
+    authority = "forced_tool" if trusted and len(names) == 1 else "model_choice" if names else "no_tools"
+    event = dict(step=view["step"], authority=authority, offered=len(names), proposed=len(calls),
+                 chosen=[c["key"] if c["key"] in names else "unavailable" for c in calls[:16]],
+                 blocked=blocked, parallel=parallel, answer=answer)
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(
+        json_set(options,'$.decision.authority',?),'$.toolChoices',json_array(),
+        '$.toolChoices[#]',json(?)) WHERE turn=? AND coalesce(json_array_length(options,'$.toolChoices'),0)<64""",
+        (authority, json.dumps(event), turn))
 
 
 def events(db, subject, *, after=0, limit=1000, as_of=None):

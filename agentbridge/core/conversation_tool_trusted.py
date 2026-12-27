@@ -1,6 +1,6 @@
 """Task-bound proposals, isolated from ordinary tool discovery and responses.
 
-Only the exact intake and one target-bound schema leave Central for the model.
+Only the exact intake, a target-bound schema and a non-executing clarification option leave Central.
 An accepted proposal ends in a central decision,
 never a tool result, a presentation URL, a resume call or a business submission.
 """
@@ -311,6 +311,7 @@ def execute(service, host, token, claim, calls):
 class Execution(NamedTuple):
     claim: decisions.Claim
     calls: list
+    offered: list
 
 
 def dispatch(store, service, host, token, claim):
@@ -332,6 +333,23 @@ _SYSTEM = ("仅可为本人本次明确请求调用给定函数一次。原样�
            "不可补充参数、选择其他对象、授权、提交或报告结果。中央将直接回复本人。")
 
 
+_CLARIFY = "clarify_action"
+_QUESTIONS = {
+    "target": "请指明想处理的事项或清单中的具体对象。",
+    "time": "请补充所需日期和起止时间。",
+    "scope": "请说明本次是只查资料、拟方案，还是需要准备核对卡。",
+    "conflict": "请求中有相互冲突的条件，请说明希望保留哪些条件。",
+}
+_ANSWER = catalog._tool(_CLARIFY, "缺少必要信息或意图不清时只追问，不进行任何办理。",
+                        ["reason"], reason={"type": "string", "enum": list(_QUESTIONS)})
+_CHOICE = ("根据本人本轮要求决定是否准备。目标、范围、时间不明确时可选 clarify_action 追问。"
+           "仅在需要实际准备或操作原卡时传入对应的 selectionRef。不得授权、提交或报告未经核实的结果。")
+
+
+def _revision(route, tool):
+    return catalog.digest([route, tool, _ANSWER, _CHOICE] if route.get("autonomy") else [route, tool])
+
+
 def _save(db, tid, state):
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.trustedNative',json(?))
                WHERE turn=?""", (json.dumps(state, ensure_ascii=False), tid))
@@ -346,15 +364,16 @@ def _start(store, service, host, token, claim):
         if not tool:
             return
         tid = row["id"]
-        revision = catalog.digest([route, tool])
+        revision = _revision(route, tool)
+        system = _CHOICE if route.get("autonomy") else _SYSTEM
         # All three hosts verify the exact intake. Never append card state or prior messages.
-        view = dict(version=1, step=1, catalogRevision=revision, system=_SYSTEM,
-                    prompt=claim.message, history=[], tools=[tool], groups=[])
+        view = dict(version=1, step=1, catalogRevision=revision, system=system,
+                    prompt=claim.message, history=[], tools=[tool, _ANSWER] if route.get("autonomy") else [tool], groups=[])
         native._fit(view, min(native.INPUT_BYTES, row["input_budget"]))
         payload = catalog.digest(view)
         snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
         state = dict(route=catalog.digest(route), revision=revision, step=1, phase="ready",
-                     system_hash=decisions.digest(_SYSTEM), payload_hash=payload,
+                     system_hash=decisions.digest(system), payload_hash=payload,
                      generation=conv.endpoints(db, row["subject"])[row["endpoint"]]["generation"],
                      intake=_intake(row, row["context"]))
         _save(db, tid, state)
@@ -383,7 +402,7 @@ def _restore(db, service, host, token, row, route, state):
     claim = decisions.Claim(dict(row, context=ctx, tool_route=route, tool_request=request),
                             row["run"], row["prompt"], None, None, decisions.intents.parse(row["prompt"]))
     tool = offer(db, service, host, token, claim)
-    _require(tool and catalog.digest([route, tool]) == state["revision"])
+    _require(tool and _revision(route, tool) == state["revision"])
     return claim, tool
 
 
@@ -471,7 +490,11 @@ def _operate(db, service, row, host, token, action, data, state):
         db.execute("UPDATE conversation_turns SET snapshot=NULL WHERE id=?", (tid,))
         claim, tool = _restore(db, service, host, token, row, route, state)
         ref, = tool["parameters"]["properties"]["selectionRef"]["enum"]
-        _require(c["key"] == tool["name"] and c["args"] == {"selectionRef": ref})
+        if route.get("autonomy") and c["key"] == _CLARIFY:
+            _require(isinstance(c["args"], dict) and set(c["args"]) == {"reason"}
+                     and isinstance(c["args"]["reason"], str) and c["args"]["reason"] in _QUESTIONS)
+        else:
+            _require(c["key"] == tool["name"] and c["args"] == {"selectionRef": ref})
         db.execute("INSERT INTO conversation_tool_steps VALUES(?,1,?,?,?,'pending')",
                    (tid, catalog.digest(data["batchId"]), catalog.digest(data), row["snapshot"]))
         db.execute("INSERT INTO conversation_tool_calls VALUES(?,1,0,?,?,?,?,'running',NULL)",
@@ -482,7 +505,8 @@ def _operate(db, service, row, host, token, action, data, state):
         return native.DENIED
     finally:
         db.execute("RELEASE trusted_proposal")
-    return Execution(claim, [dict(key=c["key"], args=c["args"])])
+    return Execution(claim, [dict(key=c["key"], args=c["args"])],
+                     [tool, _ANSWER] if route.get("autonomy") else [tool])
 
 
 def resolve(store, service, host, token, result):
@@ -491,11 +515,18 @@ def resolve(store, service, host, token, result):
     tid = claim.row["id"]
     state = claim.row["context"]["options"]["trustedNative"]
     try:
-        decision = execute(service, host, token, claim, result.calls)
+        if result.calls[0]["key"] == _CLARIFY:
+            from .conversation_quality import direct
+            question = _QUESTIONS[result.calls[0]["args"]["reason"]]
+            decision = direct(question + "本次未执行任何操作。", "clarify", "task_scope")
+        else:
+            decision = execute(service, host, token, claim, result.calls)
         with store_transaction(store) as db:
             tasks._active(db, claim)
             _current(service, db, host, token, claim.row, state)
             opened = decisions._prepare(db, service, claim, decision)
+            native.tool_decision(db, tid, dict(step=1, tools=result.offered), result.calls,
+                                 answer="central", trusted=True)
             text = opened["directReply"]
             state.update(phase="direct", step=2, direct=text)
             _save(db, tid, state)
