@@ -60,6 +60,8 @@ def test_export_delivers_only_to_owner_at_original_revision(client, monkeypatch,
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, files=True)]))
     key = drafts.EXPORT_STANDARD if standard else drafts.EXPORT
     client.open("请导出" + ("标准" if standard else "") + TITLE)
+    opened, = client.call((authoring.GET, {"draft_id": item["draft_id"]}))
+    assert set(opened["result"]) == {"draft_id", "revision", "state", "name"}
     inspect(client, target)
     response, = client.call((key, target))
     assert response["result"]["delivery"] == "pending"

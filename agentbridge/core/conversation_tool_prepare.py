@@ -1,9 +1,10 @@
 """Closed prepare-only surface. The adapter, never the model, owns form fields and targets."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import re
 import secrets
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 from . import conversation_task_import as original
 from . import conversation_tasks as tasks
@@ -28,6 +29,8 @@ oa.weekly_report.acknowledgement.prepare oa.work_handover.approval.prepare
 BATCH = "oa.workflow.pending.batch.prepare"
 MISSED = "oa.missed_punch.approval.batch.prepare"
 LOG = "taihua.work_log.create.prepare"
+MEETING = "oa.meeting.create.prepare"
+ROOM = "oa.meeting_room.application.prepare"
 # These match complete, affirmative, prepare-only requests. Unspecified form values stay empty.
 _FORMS = {
     "oa.business_trip.prepare": r"(?:准备|创建|新建|起草|保存)(?:一个|一份)?(?:OA)?出差(?:申请)?草稿",
@@ -35,8 +38,8 @@ _FORMS = {
     "oa.leave.prepare": r"(?:准备|创建|新建|起草|保存)(?:一个|一份)?(?:OA)?请假(?:申请)?草稿",
     "oa.leave.submit.prepare": r"准备(?:OA)?请假(?:申请)?正式提交(?:的)?核对卡",
     "oa.missed_punch.prepare": r"(?:准备|创建|新建|起草|保存)(?:一个|一份)?(?:OA)?补签(?:申请)?草稿",
-    "oa.meeting.create.prepare": r"(?:准备|创建|新建|安排|发起)(?:一个|一次)?(?:OA)会议",
-    "oa.meeting_room.application.prepare": r"(?:准备|新建|创建)(?:一份|一个)?(?:OA)?会议室申请|申请(?:一间)?OA会议室",
+    MEETING: r"(?:准备|创建|新建|安排|发起)(?:一个|一次)?OA会议",
+    ROOM: r"(?:准备|新建|创建)(?:一份|一个)?(?:OA)?会议室申请",
 }
 _TARGETS = {
     "oa.meeting_room.application.cancel.prepare": ("取消会议室申请", "application_id"),
@@ -53,36 +56,103 @@ KEYS = {cap: ("smartlight_rtu_alarm_dispose_prepare" if cap == "smartlight.alarm
 
 class Form(NamedTuple):
     capability: str
-    identity: str
+    identity: str = ""
     target: str = ""
     schedule: tuple = ()
+    room: str = ""
 
 
-def parse(message):
+_RELATIVE = {"前天": -2, "昨天": -1, "今天": 0, "明天": 1, "后天": 2}
+_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_HOURS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二")
+_TIME = r"(?:上午|下午)?(?:[0-9]{1,2}[:：][0-9]{2}|(?:[0-9]{1,2}|[一二两三四五六七八九十]{1,2})点半?)"
+_SLOT = re.compile(rf"({_DATE}|今天|明天|后天)(?:({_TIME})[至到–-]({_DATE})?({_TIME})|上午|下午)?")
+_RESERVE = r"(?:申请|预订|预定|预约|订)"
+_NUMERAL = r"[一二三四五六七八九]"
+_BOOK = re.compile(_RESERVE + r"(?:一间|一个)?(?:OA)?"
+                   rf"((?:[0-9]{{1,4}}|{_NUMERAL}|{_NUMERAL}?十{_NUMERAL}?)号)?会议室", re.I)
+
+
+def _day(value, created):
+    if value in _RELATIVE:
+        return datetime.fromtimestamp(created, ZoneInfo("Asia/Shanghai")).date() + timedelta(days=_RELATIVE[value])
+    return date.fromisoformat(value)
+
+
+def _clock(value, period):
+    if value.startswith(("上午", "下午")):
+        period, value = value[:2], value[2:]
+    if "点" in value:
+        hour, half = value.replace("两", "二").split("点")
+        hour = int(hour) if hour.isdigit() else _HOURS.index(hour)
+        minute = 30 if half else 0
+        _require(period or hour > 12)  # Do not guess AM/PM for e.g. “两点”.
+    else:
+        hour, minute = map(int, value.replace("：", ":").split(":"))
+    if period:
+        _require(1 <= hour <= 12 or (period == "下午" and hour > 12))
+        if period == "下午" and hour < 12:
+            hour += 12
+    return time(hour, minute)
+
+
+def _meeting(text, created):
+    # The adapter checks a preference against live availability. A preference
+    # never becomes a target ID or replaces the user's selection on the card.
+    slot = _SLOT.search(text)
+    title = text
+    if slot:
+        before, after = text[:slot.start()], text[slot.end():]
+        if after:
+            if not re.fullmatch(_RESERVE, before):
+                return
+            title = before + after.removeprefix("的")
+        else:
+            title = before[:-1] if before.endswith(("，", ",")) else before
+    room = ""
+    if book := _BOOK.fullmatch(title):
+        name = ROOM
+        if book[1]:
+            room = book[1] + "会议室"
+    elif slot and re.fullmatch(_FORMS[MEETING], title, re.I):
+        name = MEETING
+    elif slot and re.fullmatch(_FORMS[ROOM], title, re.I):
+        name = ROOM
+    else:
+        return
+    if not slot or not slot[2]:
+        return Form(name, room=room)
+    day, start, end_day, end = slot.groups()
+    period = start[:2] if not end_day and start.startswith(("上午", "下午")) else ""
+    a = datetime.combine(_day(day, created), _clock(start, ""))
+    b = datetime.combine(_day(end_day or day, created), _clock(end, period))
+    _require(timedelta() < b - a <= timedelta(days=7))
+    return Form(name, schedule=(a.isoformat(" ", "minutes"), b.isoformat(" ", "minutes")), room=room)
+
+
+def parse(message, *, created):
     text = re.sub(r"[ \t　]", "", message.strip()).rstrip("。！!")
     text = re.sub(r"^(?:请)?(?:为我|帮我|给我)?", "", text)
     text = re.sub(r"[,，](?:只准备|不提交|不要提交|先不提交)$", "", text)
-    if log := re.fullmatch(r"(?:准备|新建|创建)(?:一篇|一份)?泰华(\d{4}-\d{2}-\d{2})?(?:的)?工作日志(?:填写卡)?", text):
-        schedule = (datetime.strptime(log[1], "%Y-%m-%d").date().isoformat(),) if log[1] else ()
-        return LOG, "", schedule
-    if dates := re.fullmatch(r"(.*?)[，,]?(\d{4}-\d{2}-\d{2})(\d{2}:\d{2})[至到-](\d{4}-\d{2}-\d{2})?(\d{2}:\d{2})", text):
-        title, day, start, end_day, end = dates.groups()
-        for name in ("oa.meeting.create.prepare", "oa.meeting_room.application.prepare"):
-            if re.fullmatch(_FORMS[name], title, re.I):
-                schedule = (day + " " + start, (end_day or day) + " " + end)
-                a, b = (datetime.strptime(value, "%Y-%m-%d %H:%M") for value in schedule)
-                _require(timedelta() < b - a <= timedelta(days=7))
-                return name, "", schedule
+    if log := re.fullmatch(rf"(?:准备|新建|创建)(?:一篇|一份)?泰华({_DATE}|今天|昨天|前天)?(?:的)?工作日志(?:填写卡)?", text):
+        return Form(LOG, schedule=(_day(log[1], created).isoformat(),) if log[1] else ())
+    if "会议" in text:
+        # Whitespace may separate a date from its time, never two digits of a room or clock.
+        separated = re.sub(rf"({_DATE})[ \t　]+(?=[0-9])", r"\1T", message)
+        if re.search(r"[0-9一二三四五六七八九十][ \t　]+[0-9一二三四五六七八九十]", separated):
+            return
+        if booking := _meeting(text, created):
+            return booking
     for name, pattern in _FORMS.items():
         if re.fullmatch(pattern, text, re.I):
-            return name, "", ()
+            return Form(name)
     # Removing separators inside an object id could silently select a different target.
     if re.search(r"(?:编号|#).*?[a-zA-Z0-9_-][ \t　]+[a-zA-Z0-9_-]", message):
         return
     for name, (label, _) in _TARGETS.items():
         match = re.fullmatch(r"准备" + label + r"(?:编号|#)(-?[0-9A-Za-z][0-9A-Za-z_-]{0,63})(?:的)?核对卡", text, re.I)
         if match:
-            return name, match[1], ()
+            return Form(name, target=match[1])
 
 
 def commit_for(capability):
@@ -102,7 +172,7 @@ def check(service, subject, token, capability):
 
 
 def bind(db, service, token, row, parsed):
-    name, target, schedule = parsed
+    name = parsed.capability
     _require(name in FORMS and not row["context"]["selected"])
     subject, domain = row["subject"], name.split(".", 1)[0]
     check(service, subject, token, name)
@@ -110,7 +180,7 @@ def bind(db, service, token, row, parsed):
         service.user_grants.require_tool(subject, "oa_template_list")
         tasks._authorize(service, subject, token, service.planning_required_scopes("oa.template.list"))
     identity = original._identity(db, subject, row["id"], domain)
-    return Form(name, identity, target, schedule)
+    return parsed._replace(identity=identity)
 
 
 def _template(service, subject, token, capability, details):
@@ -167,13 +237,15 @@ def start(service, host, token, claim, binding, verify):
             return quality.direct("请按「新建泰华 年-月-日 工作日志」指定日期。工时、项目和正文留给本人在安全卡片中填写。本次未提交。",
                                   "clarify", "log_date_required")
         args = {"log_date": binding.schedule[0]}
-    if name in ("oa.meeting.create.prepare", "oa.meeting_room.application.prepare"):
+    if name in (MEETING, ROOM):
         if not binding.schedule:
-            title = "新建 OA 会议" if name == "oa.meeting.create.prepare" else "准备 OA 会议室申请"
+            title = "新建 OA 会议" if name == MEETING else "预订" + (binding.room or "会议室")
             return quality.direct("请补充起止时间，按「" + title + "，年-月-日 时:分 至 时:分」发送。"
                                   "核实空闲情况后，可在安全卡片中选择会议室并补充资料。本次未建卡、未提交。",
                                   "clarify", "meeting_time_required")
         args = dict(zip(("start_time", "end_time"), binding.schedule))
+        if binding.room:
+            args["room"] = binding.room
     details = dict(user_subject=subject, host_type=host["agentHost"], host_instance_id=host["hostInstanceId"],
                    host_run_id=claim.run, origin_endpoint_id=row["endpoint"])
     try:
@@ -183,7 +255,7 @@ def start(service, host, token, claim, binding, verify):
                               "decline", "task_unavailable")
     with store_transaction(service.tasks) as db:
         verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message)) == binding)
+        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
         # Reserve a single central target across hosts before any downstream work.
         # An unknown outcome is never a retry signal. Never attach a foreign or private task.
         if name == LOG and (conflict := work_log_guard.conflict(db, subject, binding.schedule[0])):
@@ -207,16 +279,19 @@ def start(service, host, token, claim, binding, verify):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message)) == binding)
+        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
     response = service.invoke(**details, task_id=tid, capability_name=name, arguments=args,
                               request_id=row["id"], idempotency_key="shared-prepare:" + row["id"])
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         verify(db, service, host, token, claim)
-        _require(bind(db, service, token, row, parse(claim.message)) == binding)
+        _require(bind(db, service, token, row, parse(claim.message, created=row["created"])) == binding)
         task = tasks.describe(db, service, row)
     if (response.get("status") != "requires_user_action" or task["status"] != "waiting_user"
             or task.get("card", {}).get("action") != "open"):
         return tasks._reply(service, claim, tid, "未能核实安全卡状态，请在工作台查看原任务，勿重复办理。",
                             outcome="lookup", reason="task_unavailable")
-    return tasks._reply(service, claim, tid, "已准备" + original.label(name) + "核对卡，尚未提交。")
+    text = "已准备" + original.label(name) + "核对卡，尚未提交。"
+    if binding.room:
+        text += "请在卡片中核实「" + binding.room + "」是否空闲并亲自选择。"
+    return tasks._reply(service, claim, tid, text)

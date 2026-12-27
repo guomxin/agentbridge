@@ -37,7 +37,26 @@ def test_reference_uses_exact_current_load_and_combination_is_read_only(client):
     assert value["content"] and "binding_id" not in value
     checked, = client.call((methods.COMPOSITION, {"steps": [part]}))
     assert checked["result"]["available"] and not checked["result"]["started"]
+    step, = checked["result"]["steps"]
+    assert {k: step[k] for k in part} == part
+    assert step["dependencies"] == dict(available=True, missing=[], needs_source=False, source_count=0)
     assert not client.rows("SELECT 1 FROM task_plans")
+
+
+def test_discovery_reports_assigned_selection_and_mode_without_private_settings(client):
+    query = "周报整理助手" + " 合成周报" * 110
+    reply, = client.call((methods.DISCOVER, dict(query=query, limit=1)))
+    entry, = reply["result"]["items"]
+    assert entry["name"] == "周报整理助手"
+    mode, = entry["profiles"]
+    current = client.service.skills.available_item(OWNER, entry["skill_id"], mode["profile"])["manifest"]
+    assert entry["description"] == current["description"] and entry["selection"] == current["selection"]
+    assert mode["required"] == ["SKILL.md"] and mode["conversation_mode"] == "text"
+    assert mode["dependencies"]["available"]
+    assert not set(entry) & {"settings", "content_hash", "source_id"}
+    assert not set(mode["dependencies"]) & {"sources", "read_paths"}
+    with pytest.raises(ValueError):
+        methods.validate(methods.DISCOVER, dict(query="示" * 2001))
 
 
 @pytest.mark.parametrize("change", ["path", "binding", "hidden", "new_turn", "forged", "revoked"])

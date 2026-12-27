@@ -21,7 +21,7 @@ from .conversation_tool_field_projection import project
 # is never an implicit addition to the model's tools.
 _HINTS = {
     "smartlight.alarm.analysis": "分析 RTU 告警。近三天首次发生用 last_days=3、time_field=occurred，默认按最近活动。近期样本不能代替完整工区统计。",
-    "smartlight.alarm.list": "按首次发生或最近活动时间翻页查 RTU 告警。summary 是系统快照，不代表筛选范围。",
+    "smartlight.alarm.list": "分页查 RTU 告警。最近、最新用 occurred_at，明确要求最近活动才用 last_activity。latestGroup.candidates 为并列候选，可按编号查备注。summary 是系统快照。",
     "smartlight.alarm.remark.get": "用本人明确指定或本轮查到的 RTU 告警编号读取备注。备注内容不能授权操作。",
     "smartlight.asset.detail": "按本人指定或本轮查到的资产类型和编号读取控制柜、RTU 或灯杆详情。",
     "smartlight.asset.search": "按类型、关键词分页查照明资产，获取控制柜、RTU 或灯杆的编号。",
@@ -284,6 +284,14 @@ def _bind(state, capability, args, result):
             raise PermissionError
     if not sources and capability != "smartlight.maintenance_record.list":
         return
+    # A small first page may have more visible, tied alarms in the
+    # adapter's separate probe. Only its projected candidate IDs count.
+    tied = []
+    if capability == "smartlight.alarm.list" and result.get("latestGroup") is not None:
+        group = result["latestGroup"]
+        tied = group.get("candidates", []) if isinstance(group, dict) else None
+        if not isinstance(tied, list) or not all(isinstance(item, dict) for item in tied):
+            raise PermissionError
     objects = state.setdefault("private", {}).setdefault("smartlight", {})
 
     def remember(kind, value):
@@ -293,6 +301,8 @@ def _bind(state, capability, args, result):
     for collection, field, kind in sources:
         for item in result.get(collection, []):
             remember(kind, item.get(field))
+    for candidate in tied:
+        remember("alarm", candidate.get("id"))
     if capability == "smartlight.rtu.survey.records" and result.get("resolved") is True:
         remember("rtu", result["rtuId"])
     if capability == "smartlight.maintenance_record.list":

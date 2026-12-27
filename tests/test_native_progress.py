@@ -375,8 +375,9 @@ COUNT = "查智慧照明 RTU 状态列表前 3 页，每页 3 条，只统计实
 
 @pytest.mark.parametrize("endpoint", ENDS)
 @pytest.mark.parametrize("split", [False, True])
-def test_single_question_counts_only_completed_pages(lab, endpoint, split):
-    op, view = lab.start(endpoint, COUNT)
+@pytest.mark.parametrize("prompt", [COUNT, "请帮我查一下智慧照明 RTU 状态列表的前三页，每页三条，只统计实际返回的条数。"])
+def test_single_question_counts_only_completed_pages(lab, endpoint, split, prompt):
+    op, view = lab.start(endpoint, prompt)
     spec, = view["toolSession"]["tools"]
     assert spec["name"] == READ and spec["parameters"]["required"] == ["page", "size"]
     if split:
@@ -395,7 +396,7 @@ def test_single_question_counts_only_completed_pages(lab, endpoint, split):
     assert op("finish", **proof, answer=result["directReply"])["allowed"]
     assert op("deliver", answerHash=_hash(result["directReply"]))["allowed"]
     assert lab.calls == [(endpoint, p) for p in (1, 3, 2)]
-    assert lab.visible() == [COUNT, result["directReply"]]
+    assert lab.visible() == [prompt, result["directReply"]]
 
 
 @pytest.mark.parametrize("fault", ["scope", "repeat", "size", "filter", "partial", "revoked"])
@@ -414,3 +415,24 @@ def test_counts_do_not_widen_or_guess(lab, fault):
                                       "size": {"size": 2}, "filter": {"keyword": "other"}}[fault])
         assert not op("toolStep", **proof, batchId=uuid4().hex, calls=calls).get("allowed")
     assert lab.calls == [(ENDS[0], 1)]
+
+
+@pytest.mark.parametrize("pages,size", [("十", "五十"), ("九", "二十四"), ("三", "十"), ("1", "十一")])
+def test_count_bounds_accept_chinese_numerals(lab, pages, size):
+    from agentbridge.core.conversation_oa_selection import ordinal
+    _, view = lab.start(ENDS[0], f"请查询智慧照明 RTU 状态列表前{pages}页，每页{size}条，仅汇总返回条数。")
+    tool, = view["toolSession"]["tools"]
+    fields = tool["parameters"]["properties"]
+    assert fields["page"]["enum"] == list(range(1, ordinal(pages) + 1))
+    assert fields["size"]["enum"] == [ordinal(size)]
+
+
+@pytest.mark.parametrize("text", [
+    COUNT.replace("3 页", "十一页"), COUNT.replace("3 条", "五十一条"),
+    COUNT.replace("3 条", "二三条"), COUNT + "并列出告警设备", "不要" + COUNT,
+    COUNT.replace("状态列表", "离线状态列表"), "请翻译“" + COUNT + "”",
+])
+def test_no_count_shortcut_for_other_scopes(lab, text):
+    _, view = lab.start(ENDS[0], text, capture_open=True)
+    assert len(view.get("toolSession", {}).get("tools", [])) != 1
+    assert not lab.calls

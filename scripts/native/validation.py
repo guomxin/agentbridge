@@ -29,6 +29,7 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_media_lookup.py', 'tests/test_native_cross_files.py',
     'tests/test_native_smartlight_expiry.py', 'tests/test_native_parity.py',
     'tests/test_native_private_inputs.py', 'tests/test_native_trusted_routes.py',
+    'tests/test_native_trusted_schedule.py',
     'tests/test_native_authoring.py', 'tests/test_native_authoring_routes.py', 'tests/test_native_plans.py',
     'tests/test_native_skill_resources.py', 'tests/test_native_preferences.py',
     'tests/test_native_drafts.py', 'tests/test_native_evaluations.py',

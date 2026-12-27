@@ -32,7 +32,7 @@ _REPORTS = {
     "alarm_analysis": ("smartlight_alarm_analysis", "告警|报警"),
     "lamp_alarm_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
     "leakage_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
-    "asset_inventory": ("smartlight_asset_search", "资产|设施|灯杆|控制柜|RTU"),
+    "asset_inventory": ("smartlight_asset_search", "资产|设施|灯杆|控制柜|RTU|清单|台账"),
     "inspection_progress": ("smartlight_inspection_task_detail", "巡检"),
     "energy_records": ("smartlight_energy_record_list", "能耗|用电"),
     "energy_analysis": ("smartlight_energy_analysis", "能耗|用电"),
@@ -269,7 +269,7 @@ def _report_intent(prompt, args):
         return False
     if kind == "asset_inventory":
         labels = {"cabinet": "控制柜|配电柜", "rtu": "rtu|终端", "lamppost": "灯杆|灯柱"}
-        if not re.search(labels[args["asset_type"]], prompt):
+        if {kind for kind, label in labels.items() if re.search(label, prompt)} != {args["asset_type"]}:
             return False
     for name in ("keyword", "group", "overhaul_user", "clockin_user", "alarm_type"):
         if name in args and _text(args[name]) not in prompt:

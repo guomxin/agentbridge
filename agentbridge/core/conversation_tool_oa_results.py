@@ -43,6 +43,22 @@ def _common(raw):
     return public
 
 
+def _link_visible_parents(rows, items, *, groups):
+    # OA may return only parent IDs, with no path. Never create a reference
+    # for a parent outside this result or in a different kind of directory.
+    field, ref, parent = (("group_id", "groupRef", "parentGroupRef") if groups else
+                          ("department_id", "departmentRef", "parentDepartmentRef"))
+    visible = {}
+    for row, entry in zip(rows, items, strict=True):
+        key = (entry.get("group_type"), row[field])
+        visible[key] = entry[ref] if key not in visible else None
+    for row, entry in zip(rows, items, strict=True):
+        parent_id = row.get("parent_" + field)
+        target = visible.get((entry.get("group_type"), parent_id))
+        if parent_id and target and target != entry[ref]:
+            entry[parent] = target
+
+
 def _directory(state, key, args, data, raw):
     public = _common(raw)
     for field in ("group_id", "group_type", "department_id"):
@@ -87,6 +103,8 @@ def _directory(state, key, args, data, raw):
         else:
             entry = member(row)
         items.append(entry)
+    if key in {"oa_addressbook_group_list", "oa_addressbook_organization_tree"}:
+        _link_visible_parents(raw["items"], items, groups=key == "oa_addressbook_group_list")
     return {**public, "items": items}
 
 
@@ -97,14 +115,16 @@ def _meeting(key, raw):
     if key == "oa_meeting_room_availability_list":
         public.update(_project(raw, "availability_evaluated"))
         public["summary"] = _project(raw.get("summary", {}), "room_count available_count occupied_count")
-        public["room_match"] = _project(raw.get("room_match", {}), "status kind count")
+        public["room_match"] = _project(raw.get("room_match", {}), "status kind count strategy candidate_count")
         public["rooms"] = [
-            {**_project(room, "room_name capacity requires_approval approval_requirement_label available"),
-             "busy_intervals": [_project(slot, "start_time end_time") for slot in room.get("busy_intervals", [])]}
+            {**_project(room, "room_name capacity requires_approval approval_requirement_code approval_requirement_label available"),
+             "busy_intervals": [_project(slot, "start_time end_time status_code status_label booked_by_name booked_by_department")
+                                for slot in room.get("busy_intervals", [])]}
             for room in raw["rooms"]]
     else:
         public["items"] = [_project(row, "room_name room_capacity administrator_names meeting_name description "
-            "applied_at start_time end_time audit_status audit_status_label usage_status_label") for row in raw["items"]]
+            "applied_at start_time end_time audit_status audit_status_code audit_status_label usage_status_code usage_status_label")
+            for row in raw["items"]]
     return public
 
 

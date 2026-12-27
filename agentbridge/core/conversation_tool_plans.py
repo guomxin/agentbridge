@@ -5,8 +5,9 @@ import re
 from pydantic import TypeAdapter
 
 from .chat_mirror import public_mirror_text
+from .conversation_oa_selection import ordinal
 from .conversation_tool_catalog import _tool, digest, unquoted
-from .conversation_tool_oa import _consented, pin as oa_pin
+from .conversation_tool_oa import _CONSENT, _consented, pin as oa_pin
 from .conversation_worklog import _authority as plan_authority
 from .oa_query_temporal import normalize_oa_query_temporal
 from .planning_catalog import discover_planning_catalog, filter_planning_examples
@@ -23,7 +24,7 @@ SINGLE_ONLY = {CANCEL, PREPARE}
 
 def topic(message):
     return bool(re.search(r"任务计划|持久计划|编排(?:计划|动作|能力)|计划(?:编号|目录|状态|进度|详情)"
-                          r"|(?:取消|停止|终止)计划\s*[a-z0-9_-]{16,}|plan[_ -]?id", message, re.I))
+                          r"|计划[\s:：]*[a-z0-9_-]{16,128}(?![a-z0-9_-])|plan[_ -]?id", message, re.I))
 
 
 # History needs separate read consent. Legacy draft accepts one exact source only.
@@ -32,10 +33,24 @@ _HISTORY, _REPORT = "oa.workflow.history.query", "oa_history_report.v1"
 _LEGACY = "work_items_to_log_draft.v1"
 _SOURCES = {"oa.workflow.sent.list": "已发", "oa.workflow.done.list": "已办", _HISTORY: "历史"}
 _TRANSFORMS = {"merge_work_items.v1", "work_items_to_log_draft.v2", _LEGACY, _REPORT}
-_PERIODS = {"今天": "current_day", "昨天": "previous_day", "前天": "day_before_yesterday",
-            "上周": "previous_calendar_week", "本周": "current_calendar_week",
+_PERIODS = {"今天": "current_day", "今日": "current_day", "昨天": "previous_day", "昨日": "previous_day",
+            "前天": "day_before_yesterday", "上周": "previous_calendar_week", "上星期": "previous_calendar_week",
+            "本周": "current_calendar_week", "这周": "current_calendar_week",
             "上月": "previous_calendar_month", "上个月": "previous_calendar_month",
             "本月": "current_calendar_month", "这个月": "current_calendar_month"}
+_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_DATE_BASIS = re.compile(r"(处理|办理|发起|发出)(?:时间|日期)")
+_RANGE = re.compile(
+    r"(?P<period>" + "|".join(_PERIODS) + r")|(?:最近|近|过去)\s*(?P<days>[0-9一二三四五六七八九十百两]+)\s*天"
+    rf"|(?P<start>{_DATE})(?:\s*(?:至|到|~|～|—|-)\s*(?P<end>{_DATE}))?"
+)
+# Only the supported operation and source words may surround a date. A leftover
+# weekday, qualifier or filter could otherwise widen the range of a mark-read query.
+_PLAN_WORDS = re.compile(
+    r"请|帮我|为我|现在|直接|我要|我想|创建|生成|新建|启动|执行|运行|任务计划|持久计划|编排计划|只读计划|"
+    r"只读|一个|一次|一份|本人|我的|全部|所有|查询|查看|统计|汇总|整理|合并|预览|转换为|形成|"
+    r"OA|致远|系统|已办|已发|历史|事项|申请|流程|记录|列表|报告|工作日志|草稿|"
+    r"根据|按照|依据|基于|使用|以及|然后|[按的在将把并和与及为用以]|[\s,，。!！、:：；;]+", re.I)
 _ID = dict(type="string", minLength=16, maxLength=128)
 _V1 = "agentbridge.task-plan.proposal.v1"
 _VERSION = "agentbridge.task-plan.proposal.v2"
@@ -54,7 +69,9 @@ _TOOLS = {t["name"]: t for t in (
     _tool(GET, "按本人提供的 plan_id 或本轮启动回执核查计划和逐步状态。", ["plan_id"], plan_id=_ID),
     _tool(CANCEL, "只按本人明确指令取消指定计划。仅阻止后续步骤，不能撤回已发生的业务。",
           ["plan_id"], plan_id=_ID),
-    _tool(PREPARE, "根据本人明确指定的 OA 已办或已发，启动只读计划。默认 v2 要求 constraints.temporal 和完整合同。历史报告须明确同意标为已读。"
+    _tool(PREPARE, "根据本人明确指定的 OA 已办或已发，启动只读计划。默认 v2 要求 constraints.temporal 和完整合同。"
+          "最近 N 天用 rolling_days 和 days，按受理日含当天。历史报告须明确同意标为已读。"
+          "已办默认按处理日期，已发按发起日期。已办历史仅本人明确指定时可按发起日期。"
           "v1 仅允许单来源显式日期和 /items 绑定，不传 constraints。禁止业务写入。", ["goal", "steps", "expected_revision"],
           goal=dict(type="string", minLength=1, maxLength=500), expected_revision=_REV,
           steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12}, schema_version=dict(type="string", enum=[_V1, _VERSION]),
@@ -137,6 +154,29 @@ def validate(key, args):
             raise ValueError
 
 
+def _requested_range(prompt, accepted):
+    consent = _CONSENT.fullmatch(prompt.strip())
+    request = consent["request"] if consent else prompt
+    request = _DATE_BASIS.sub(" ", request)
+    matches = list(_RANGE.finditer(request))
+    if len(matches) != 1:
+        raise ValueError
+    match, = matches
+    prefix, suffix = request[:match.start()], request[match.end():]
+    if match["end"]:
+        prefix = prefix.rstrip().removesuffix("从")
+    if _PLAN_WORDS.sub("", prefix) or _PLAN_WORDS.sub("", suffix):
+        raise ValueError
+    if match["period"]:
+        temporal = {"kind": _PERIODS[match["period"]]}
+    elif length := match["days"]:
+        days = int(length) if length.isascii() else ordinal(length.replace("两", "二"))
+        temporal = {"kind": "rolling_days", "days": days}
+    else:
+        temporal = {"kind": "absolute_range", "start": match["start"], "end": match["end"] or match["start"]}
+    return normalize_oa_query_temporal(temporal, accepted_at=accepted)["absoluteRange"]
+
+
 def _proposal(service, owner, credential, row, state, args):
     prompt = unquoted(state["view"]["prompt"]).strip()
     if (not re.match(r"^(?:请|帮我|为我|现在|直接|我要|我想|\s)*(?:创建并|生成并|新建并)?(?:启动|执行|运行)", prompt)
@@ -149,6 +189,11 @@ def _proposal(service, owner, credential, row, state, args):
     steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
     seen = state["private"].get("contracts", {})
     selected = set()
+    bases = _DATE_BASIS.findall(prompt)
+    if len(bases) > 1:
+        raise ValueError
+    requested_basis = ("processed_at" if bases[0] in ("处理", "办理") else "initiated_at") if bases else None
+    step_bases = {}
     version = args.get("schema_version", _VERSION)
     history = any(s.get("capabilityName") == _HISTORY for s in steps)
     if version == _V1 or history:
@@ -186,6 +231,10 @@ def _proposal(service, owner, credential, row, state, args):
             if selection in selected or step.get("bindings") or set(fields) - allowed:
                 raise ValueError
             selected.add(selection)
+            default_basis = "processed_at" if selection == "oa.workflow.done.list" else "initiated_at"
+            if requested_basis and requested_basis != default_basis and not history:
+                raise ValueError
+            step_bases[step["stepKey"]] = requested_basis or default_basis
             if "limit" in fields and (type(fields["limit"]) is not int or not 1 <= fields["limit"] <= 1000):
                 raise ValueError
             service.user_grants.require_capability(owner, name, fields)
@@ -195,24 +244,20 @@ def _proposal(service, owner, credential, row, state, args):
         raise ValueError
     proposal = dict(schemaVersion=version, goal=args["goal"], steps=steps)
     accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    periods = [v for k, v in _PERIODS.items() if k in prompt]
-    dates = re.findall(r"\d{4}-\d\d-\d\d", prompt)
-    if len(periods) > 1 or periods and dates or not periods and len(dates) not in (1, 2):
-        raise ValueError
-    wanted = (normalize_oa_query_temporal({"kind": periods[0]}, accepted_at=accepted)["absoluteRange"]
-              if periods else {"start": dates[0], "end": dates[-1]})
+    wanted = _requested_range(state["view"]["prompt"], accepted)
     if version == _V1:
         fields = steps[0].get("arguments", {})
         if (fields.get("start_date"), fields.get("end_date")) != (wanted["start"], wanted["end"]):
             raise ValueError
-        normalize_oa_query_temporal({"kind": "absolute_range", **wanted}, accepted_at=accepted)
         return proposal, _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
     proposal["constraints"] = args["constraints"]
     compiled, context = compile_temporal_constraints(proposal, accepted_at=accepted)
-    if not context or context["absoluteRange"] != wanted:
+    if not context or context["absoluteRange"] != wanted or context["stepDateBasis"] != step_bases:
         raise ValueError
     # Preserve the accepted dates when a turn crosses local midnight before task creation.
     compiled["constraints"] = {"temporal": {"kind": "absolute_range", **wanted}}
+    if context["constraint"].get("date_basis"):
+        compiled["constraints"]["temporal"]["date_basis"] = context["constraint"]["date_basis"]
     scopes = service.task_plan_required_scopes(compiled)
     return compiled, _identity(service, owner, credential, scopes)
 
@@ -290,7 +335,12 @@ def _status(plan):
     # Result projections, prompts, operation/interaction ids and raw downstream errors stay private.
     result = {key: plan[key] for key in ("planId", "revision", "state", "stepCounts", "createdAt", "updatedAt",
                                         "finishedAt", "effectOutcome", "terminalReason")}
-    result["steps"] = [{k: step[k] for k in ("ordinal", "kind", "capabilityName", "transformName",
+    result["currentStepKey"] = plan.get("currentStepKey")
+    temporal = plan.get("temporalContext")
+    if temporal:
+        result["temporalContext"] = {k: temporal[k] for k in ("timeZone", "absoluteRange", "stepDateBasis")
+                                     if k in temporal}
+    result["steps"] = [{k: step[k] for k in ("stepKey", "ordinal", "kind", "capabilityName", "transformName",
                                              "systemId", "effect", "state", "errorCode")} for step in plan["steps"]]
     projection = plan.get("resultProjection") or {}
     if projection.get("kind") == "oa_history_report":

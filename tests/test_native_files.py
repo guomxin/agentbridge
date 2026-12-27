@@ -108,6 +108,9 @@ def test_file_schemas_closed_and_bounded(key, args):
 @pytest.mark.parametrize("prompt,tool", [
     ("只查最近三天的照明告警，不要导出", (REPORT, ALARM)),
     ("导出最近五天的照明告警", (REPORT, ALARM)),
+    ("请导出照明配电柜清单", (REPORT, dict(report_type="asset_inventory", asset_type="rtu"))),
+    ("请导出照明配电柜与灯杆清单", (REPORT, dict(report_type="asset_inventory", asset_type="lamppost"))),
+    ("请导出照明终端告警", (REPORT, dict(report_type="asset_inventory", asset_type="rtu"))),
     ("导出单灯告警", (REPORT, dict(report_type="alarm_analysis"))),
     ("导出支路漏电报告", (REPORT, dict(report_type="leakage_analysis"))),
     ("导出通讯录里姓名包含李的人员", (ADDRESS, PERSON)),
@@ -129,6 +132,10 @@ def test_unclear_or_changed_export_target_never_executes(client, prompt, tool):
     (ADDRESS, dict(PERSON, limit=500), "请导出 OA 通讯录中姓名包含王的人员"),
     (REPORT, ALARM, "请导出最近三天的照明告警"),
     (REPORT, dict(report_type="asset_inventory", asset_type="rtu"), "请导出照明 RTU 资产清单"),
+    (REPORT, dict(report_type="asset_inventory", asset_type="cabinet"), "请导出智慧照明配电柜清单为 CSV"),
+    (REPORT, dict(report_type="asset_inventory", asset_type="lamppost"), "请导出智慧照明灯柱清单为 CSV"),
+    (REPORT, dict(report_type="asset_inventory", asset_type="rtu"), "请导出智慧照明终端清单为 CSV"),
+    (REPORT, dict(report_type="maintenance_records"), "请导出智慧照明检修记录为 CSV"),
 ])
 def test_export_uses_real_bounded_csv_and_never_repeats(client, key, args, prompt):
     client.open(prompt)
@@ -285,3 +292,15 @@ def test_mismatched_report_filters_are_never_staged(client, key, asked, actual, 
             patch("agentbridge.core.conversation_tool_delivery.stage") as stage:
         _deny(client, (key, asked))
         stage.assert_not_called()
+
+
+@pytest.mark.parametrize("prompt,expected", [
+    ("从 OA 通讯录导出 CSV", "oa"), ("将照明检修记录导出为 csv", "smartlight"),
+    ("领取上次生成的 CSV", "database"), ("把数据库查询结果导出 CSV", "database"),
+    ("查 OA 和日志库并导出 CSV", None), ("查 OA 通讯录和照明告警，导出 CSV", None),
+])
+def test_csv_is_a_format_not_a_second_source(prompt, expected):
+    assert catalog.topic(prompt) == expected
+    if expected == "oa":
+        assert catalog.legacy_request(prompt, {"database": True})
+        assert not catalog.legacy_request(prompt, {"oa": True})

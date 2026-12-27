@@ -22,14 +22,14 @@ TELEGRAM = "OA 通讯录已导出 1 行。本次导出已截断，仅包含部�
 PROMPT = "请导出 OA 通讯录中姓名包含王的人员"
 
 
-def prepare(service, start, monkeypatch, endpoint):
+def prepare(service, start, monkeypatch, endpoint, prompt=PROMPT):
     rules = [dict(r, oa=True, files=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
     session = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
     fake = SimpleNamespace(service=service, sessions={"oa": service.sessions.activate(
         session["session_id"], observed_principal_ref=OWNER)})
     monkeypatch.setattr(service, "invoke", lambda **kw: _report(fake, **kw))
-    op, view = start(endpoint, PROMPT)
+    op, view = start(endpoint, prompt)
     if endpoint.endswith("-web"):
         reply, output = _step(op, view, ADDRESS, PERSON)
         assert output["delivery"] == "pending"
@@ -60,11 +60,12 @@ def _check_file(file):
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
-def test_prepared_and_received_are_distinct(conversation, monkeypatch, endpoint):
+@pytest.mark.parametrize("prompt", [PROMPT, PROMPT + "为 CSV"])
+def test_prepared_and_received_are_distinct(conversation, monkeypatch, endpoint, prompt):
     service, start, visible = conversation
-    op = prepare(service, start, monkeypatch, endpoint)
+    op = prepare(service, start, monkeypatch, endpoint, prompt)
     answer = ANSWER if endpoint.endswith("-web") else TELEGRAM
-    assert visible() == [PROMPT, answer]
+    assert visible() == [prompt, answer]
     proof = {"answerHash": _hash(answer)}
     with store_transaction(service.workspace) as db:
         routes = conv.endpoints(db, OWNER)

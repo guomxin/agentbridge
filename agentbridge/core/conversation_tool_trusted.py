@@ -69,7 +69,7 @@ def _check(db, service, host, token, claim):
     _require(record and record["prompt"] == claim.message
              and record["input_hash"] == decisions.digest(claim.message.strip())
              and all(record[k] == row[k] for k in ("subject", "conversation", "epoch", "endpoint",
-                                                   "host", "instance", "channel", "ticket"))
+                                                   "host", "instance", "channel", "ticket", "created"))
              and record["selected"] == ctx["selected"] and record["selection"] == ctx["selection"]
              and ctx["selection"] in (None, "reply", "switch")
              and dict(json.loads(record["sources"])) == ctx["seen"]
@@ -233,7 +233,7 @@ def _resolve(db, service, host, token, claim):
     task = source = None
     if selected := pending.selection(claim.message):
         key, binding = _pending(db, service, token, claim, selected)
-    elif route and (parsed := prepare.parse(claim.message)):
+    elif route and (parsed := prepare.parse(claim.message, created=row["created"])):
         focus.guard(db, row)
         binding = prepare.bind(db, service, token, row, parsed)
         key = prepare.KEYS[binding.capability]

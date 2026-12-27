@@ -32,7 +32,7 @@ SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "opera
 ASSISTANT_DOMAINS = ("authoring", "plans")
 LABELS = {"yuque": "语雀公共知识库", "database": "数据库", "oa": "OA", "smartlight": "智慧照明",
           "taihua": "泰华", "operations": "本人操作", "authoring": "助手创作", "plans": "任务计划"}
-TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号|CSV",
+TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号",
           "oa": r"待办|审批|致远|已办|已发|关注|证照|营业执照|会议室|通讯录|私人联系人|(?<![a-z])oa(?![a-z])",
           "smartlight": r"照明|路灯|灯杆|告警|单灯|巡检(?:日志|任务)|能耗|维修记录|控制柜|电测记录|smartlight|RTU",
           "taihua": r"泰华|taihua",
@@ -73,9 +73,9 @@ def topic(message):
         r"\s*(?:系统\s*)?(?:的\s*)?(?=" + TOPICS["operations"] + ")",
         "", message, flags=re.I)
     matches = [name for name, pattern in TOPICS.items() if re.search(pattern, message, re.I)]
-    # These measures also occur in Taihua and OA. Use them as a database
-    # hint only when the user has not already named a business system.
-    if not matches and re.search("工时|填报", message):
+    # CSV is also an output format of OA and Smartlight. It must not turn an
+    # explicitly named source into a mixed request or drop its bound history.
+    if not matches and re.search("工时|填报|CSV", message, re.I):
         return "database"
     return matches[0] if len(matches) == 1 else None
 
@@ -468,14 +468,15 @@ def page(state, ref, offset, size=4096, fields=None):
         if rows is not None:
             result.update(returnedItemCount=len(rows))
         return result
-    available = set(body)
-    if rows:
-        available.update(k for row in rows for k in row)
+    row_fields = {k for row in rows or [] for k in row}
+    available = set(body) | row_fields
     if fields:
         if set(fields) - available:
             raise ValueError
         selected = {k: v for k, v in body.items() if k in fields}
-        if rows and set(fields) - body.keys():
+        # A selected name can occur both in metadata and in every record.
+        # Preserve both locations, projecting only requested record fields.
+        if row_fields.intersection(fields) and (collection not in fields or set(fields) - body.keys()):
             selected[collection] = [{k: v for k, v in row.items() if k in fields} for row in rows]
         value = encode(selected).decode()
     if offset >= len(value):

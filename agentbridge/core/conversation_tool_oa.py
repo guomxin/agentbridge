@@ -44,7 +44,7 @@ _HINTS = {
     "oa.addressbook.private_contact.get": "按私人目录的 contactRef 核验本人私人联系人。",
     "oa.addressbook.private_contact.search": "仅查本人私人联系人。可用私人组的 groupRef。",
     "oa.document.certificate.search": "按 name、names 或 documents 查询 OA 证照候选。保留歧义和未匹配项，不下载文件。",
-    "oa.meeting_room.availability.list": "查会议室容量及空闲情况。指定起止时间 YYYY-MM-DD HH:MM，仅查空闲时用 only_available。",
+    "oa.meeting_room.availability.list": "查会议室容量、空闲和占用时段内可见的预订人及部门。指定起止时间 YYYY-MM-DD HH:MM，仅查空闲时用 only_available。别名匹配多个候选时请本人选择。",
     "oa.meeting_room.my_applications.list": "按申请日期、使用日期或审核状态查本人会议室申请。",
     "oa.template.list": "查可用 OA 表单模板，只返回本人有创建权限的模板。",
     "oa.workflow.pending.list": "查本人待办列表和来源引用。",

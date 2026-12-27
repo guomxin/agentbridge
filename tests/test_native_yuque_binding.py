@@ -105,6 +105,38 @@ def test_document_and_catalog_projection_retains_location_and_paging_without_pri
     assert result["structure"]["sheets"][0] == {"name": "A", "rowOffset": 10, "hasMore": True}
 
 
+def test_b08_structured_doc_keeps_layout_and_omits_locations_and_clipped_ocr(binding):
+    service, _, call = binding
+    raw = dict(document={"id": "7"}, content="图片文字：预留 39 厘米", truncated=True, structure={
+        "kind": "document", "linkCount": 1,
+        "tables": [{"index": 1, "rowCount": 2, "columnCount": 3, "raw": "PRIVATE"}],
+        "images": [{"index": 1, "width": 320, "height": 200, "ocrText": "预留 39 厘米", "url": "PRIVATE"},
+                   {"index": 2, "ocrText": "PRIVATE"}],
+        "attachments": [{"index": 1, "name": "安装图.pdf", "format": "pdf", "size": 32768,
+                         "downloadSupported": True, "downloadUrl": "PRIVATE"}],
+        "links": [{"label": "参考资料", "url": "PRIVATE"}],
+    })
+    with patch.object(service, "invoke", return_value=dict(status="succeeded", result=raw)):
+        structure = call(READ, {"document": "7"})["result"]["structure"]
+    assert structure["kind"] == "document" and structure["linkCount"] == 1
+    assert structure["tables"] == [{"index": 1, "rowCount": 2, "columnCount": 3}]
+    assert structure["images"] == [{"index": 1, "width": 320, "height": 200, "ocrText": "预留 39 厘米"}, {"index": 2}]
+    assert structure["attachments"] == [{"index": 1, "name": "安装图.pdf", "format": "pdf", "size": 32768,
+                                          "downloadSupported": False}]
+    assert structure["links"] == [{"label": "参考资料"}]
+    assert "PRIVATE" not in json.dumps(structure)
+
+
+def test_b08_sheet_columns_retain_coverage_but_not_sensitive_values(binding):
+    service, _, call = binding
+    sheet = dict(name="表格", columns=["设备", "Cookie: PRIVATE", {"url": "PRIVATE"}],
+                 columnCount=3, returnedColumns=2, columnsTruncated=True, redactedCells=1, rowOffset=4, hasMore=True)
+    raw = dict(document={"id": "8"}, content="续表", structure={"kind": "sheet", "sheets": [sheet]})
+    with patch.object(service, "invoke", return_value=dict(status="succeeded", result=raw)):
+        structure = call(READ, {"document": "8", "row_offset": 4})["result"]["structure"]
+    assert structure["sheets"] == [dict(sheet, columns=["设备", "[已隐藏]"])]
+
+
 def test_login_and_failures_expose_no_trusted_channel_or_error_details(binding):
     service, _, call = binding
     with patch.object(service, "start_login") as start, patch.object(

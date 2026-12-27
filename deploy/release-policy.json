@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": ["bf20e1f49df9"],
+  "compatibleFrom": "ancestor",
   "dataCompatibility": "no-migration",
-  "reason": "Check the configured OpenClaw archive before staging hosts. The confirmed Central predecessor already contains the shared tool changes. No database or runtime schema changes."
+  "reason": "Central tool routing, input binding and result projection fixes reuse the existing schemas and host protocols. No data migration."
 }

@@ -192,7 +192,7 @@ _SHAPES = {
     "taihua.work_log.team.list": _fields(
         "count total page size viewMode", items=_LOG,
         filters=_fields("keyword logDate startDate endDate", member=_fields("name department"),
-                        department=_fields("name"), watchGroup=_fields("name")),
+                        department=_fields("name path"), watchGroup=_fields("name")),
     ),
 }
 

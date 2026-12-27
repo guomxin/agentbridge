@@ -14,6 +14,7 @@ from . import conversation_compaction as compact, conversation_tool_continuation
 from . import conversation_tool_catalog as catalog, conversation_tool_resume as resume
 from . import conversation_tool_store as store
 from .conversation_controls import enabled
+from .conversation_oa_selection import ordinal
 
 
 # No login, file, watch, media, unbounded text, free SQL or joined result may
@@ -28,8 +29,10 @@ _START = re.compile(r"^(?:请)?(分阶段分析|连续只读分析)[，。,:：�
 _PAUSE = re.compile(r"[，。；,;\n](?:查完|查询|取得结果|第一组查完)后?暂停(?:分析)?(?:[，。！,;；\n!]|$)")
 _NO_REUSE = re.compile(r"翻译|复述|示例|举例|假设|不要|请勿|不允许|不查|不保存|不暂停|不记录|禁止|刷新|重查|重新查")
 _COUNT = re.compile(
-    r"(?:请)?(?:连续只读分析[，。,:：；;\n]\s*)?(?:请)?查(?:询)?智慧照明\s*RTU\s*状态列表的?前\s*([1-9]|10)\s*页"
-    r"[，,。]\s*每页\s*([1-9]|[1-4][0-9]|50)\s*条[，,。]\s*只(?:统计|汇总)(?:实际)?返回(?:的)?条数[。！!]?",
+    r"(?:请)?(?:连续只读分析[，。,:：；;\n]\s*)?(?:请)?(?:帮我)?查(?:询|一下)?智慧照明\s*RTU\s*状态列表的?前\s*"
+    r"([1-9]|10|[一二三四五六七八九十])\s*页[，,。]\s*每页\s*"
+    r"([1-9]|[1-4][0-9]|50|[一二三四五六七八九]|[二三四]?十[一二三四五六七八九]?|五十)\s*条"
+    r"[，,。]\s*(?:只|仅)(?:统计|汇总)(?:实际)?返回的?条数[。！!]?",
     re.IGNORECASE,
 )
 _RTU = "smartlight_rtu_status_list"
@@ -92,7 +95,7 @@ def start(db, service, row, state, audience):
     count = _COUNT.fullmatch(message.strip())
     if (count and route.get("smartlight") and _RTU in state["index"]
             and state["domain"] in (None, "smartlight") and not store.joined(db, row["id"])):
-        pages, size = map(int, count.groups())
+        pages, size = map(ordinal, count.groups())
         state["analysis"] = dict(mode="count", pages=pages, size=size, counts={},
                                  grant=service.user_grants.get(row["subject"])["revision"])
         state["private"]["analysisRead"] = True

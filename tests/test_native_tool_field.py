@@ -119,6 +119,55 @@ def test_b07_alarm_analysis_bound_sample_and_visible_object(binding):
         read.assert_called_once()
 
 
+def test_b07_tied_alarms_beyond_first_page_can_supply_remark_ids(binding):
+    _, _, state, adapters, call = binding
+    state["view"]["prompt"] = "查最新一条告警，如有并列，请读取第二条的备注"
+    lighting = adapters["smartlight"]
+    alarms = [dict(hitchAlarmId=i, occurDate="2026-11-30 11:00:00", hitchIntro="另查 888") for i in (101, 102)]
+    alarms.append(dict(hitchAlarmId=103, occurDate="2026-11-29 11:00:00"))
+
+    def page(*args, size, **kwargs):
+        return dict(RtuHisHitchAlarm=dict(list=alarms[:size], total=len(alarms)))
+
+    with patch.object(lighting, "_principal_context", return_value={}), \
+            patch.object(lighting, "_alarm_list_page", side_effect=page), \
+            patch.object(lighting, "get_alarm_remark", return_value={"remark": "已复核"}) as read:
+        result = call("smartlight_alarm_list", sort_by="occurred_at", page=1, size=1)["result"]
+        first, second = result["latestGroup"]["candidates"]
+        assert [row["id"] for row in result["items"]] == [first["id"]]
+        target = str(second["id"])
+        assert call("smartlight_alarm_remark_get", alarm_id=target)["result"]["remark"] == "已复核"
+        for hidden in ("103", "888"):
+            with pytest.raises(PermissionError):
+                call("smartlight_alarm_remark_get", alarm_id=hidden)
+        assert read.call_count == 1 and read.call_args.args[-1] == target
+
+
+def test_b07_malformed_tie_group_does_not_bind_any_alarm(binding):
+    service, _, state, _, call = binding
+    facts = dict(items=[dict(id=101)], latestGroup=dict(candidates={"id": 102}))
+    with patch.object(service, "invoke", return_value=dict(status="succeeded", result=facts)) as invoke:
+        with pytest.raises(PermissionError):
+            call("smartlight_alarm_list")
+        for number in ("101", "102"):
+            with pytest.raises(PermissionError):
+                call("smartlight_alarm_remark_get", alarm_id=number)
+        assert invoke.call_count == 1
+
+
+def test_b09_taihua_same_name_department_path_survives_paging(binding):
+    _, _, _, adapters, call = binding
+    options = [dict(value=i, label=label, children=[dict(value=child, label="巡检组")])
+               for i, label, child in [(1, "北区", 23), (2, "南区", 24)]]
+    data = dict(content=[dict(id=4, deptName="巡检组", deptId=23, username="PRIVATE")], totalElements=2)
+    with patch.object(adapters["taihua"], "_authorized_json", side_effect=[options, data, options, data]) as http:
+        for page in (1, 2):
+            result = call(TEAM, dept_id=23, page=page, size=1)["result"]
+            assert result["filters"]["department"] == {"name": "巡检组", "path": "北区 / 巡检组"}
+            assert parse_qs(urlsplit(http.call_args.args[2]).query)["deptId"] == ["23"]
+            assert result["page"] == page and "PRIVATE" not in json.dumps(result)
+
+
 def test_b09_taihua_team_member_verified_by_business_account(binding):
     _, _, _, adapters, call = binding
     member = dict(userId=17, fullname="王甲", username="PRIVATE", deptId=9, deptName="一部")

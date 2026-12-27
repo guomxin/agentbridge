@@ -53,7 +53,8 @@ def test_owner_read_only_and_inspect(client, monkeypatch):
     client.finish("本人草稿未评测。")
 
 
-def test_sample_uses_bound_completion_only(client, monkeypatch):
+@pytest.mark.parametrize("suffix", ["", "第 1 修订", "修订号 1", "第一版"])
+def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
     mine = seed(client)
     calls = []
 
@@ -64,12 +65,63 @@ def test_sample_uses_bound_completion_only(client, monkeypatch):
         return {"text": "合计三。", "execution": "tool_free_completion"}
 
     monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", complete)
-    client.open("请试用助手草稿“汇总演练”")
+    client.open("请试用助手草稿“汇总演练”" + suffix)
     result, = client.call((drafts.SAMPLE, dict(**mine, profile="use", prompt="合成数字一和二")))
     assert result["result"]["output"] == "合计三。"
     assert calls == ["合成数字一和二"]
     assert not client.rows("SELECT * FROM operations")
     client.finish("合计三。")
+
+
+@pytest.mark.parametrize("suffix", ["第 2 修订", "第 2 版", "第二版", "修订号 2", "第 1 修订和第 2 修订",
+                                    "并修订", "并修订1处说明"])
+def test_sample_never_substitutes_a_different_revision_or_edits(client, suffix):
+    mine = seed(client)
+    with pytest.raises(ValueError):
+        drafts._authorize_change(client.service.skill_authoring, OWNER, "请试用助手草稿“汇总演练”" + suffix,
+                                 drafts.SAMPLE, mine)
+    assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
+
+
+def test_inspect_reports_per_case_results_and_reuses_only_inputs_after_edit(client, monkeypatch):
+    mine = seed(client)
+    args = {"draft_id": mine["draft_id"]}
+    author = client.service.skill_authoring
+    bench = author.workbench
+    case = dict(profile="use", prompt="合成样本", contains=["要求未满足"])
+
+    def complete(*_):
+        return {"text": "私有模型原文", "execution": "tool_free_completion"}
+
+    monkeypatch.setattr(bench, "_bound_completion", complete)
+    client.open("请评测助手草稿“汇总演练”")
+    queued, = client.call((drafts.EVALUATE, dict(**mine, cases=[case])))
+    client.finish("已排队。")
+    assert bench.run_once(None, bound_completion=complete)
+    jid = queued["result"]["job_id"]
+    client.open("查看我的助手草稿和评测报告")
+    job, = client.call((drafts.JOBS, {"job_id": jid}))
+    assert job["result"]["progress_stats"]["completed"] == job["result"]["progress_stats"]["total"] == 2
+    inspected, = client.call((drafts.INSPECT, args))
+    result = inspected["result"]
+    assert result["expected_report_job_id"] == jid
+    assert result["evaluation"]["rows"] == job["result"]["evaluation"]["rows"]
+    candidate, = [r for r in result["evaluation"]["rows"] if r["variant"] == "candidate"]
+    assert candidate["checks"] == [dict(rule="contains", value="要求未满足", passed=False)]
+    assert not result["evaluation"]["passed"]
+    for forbidden in ("私有模型原文", "model_route", "model_origin", "token_id", "owner_subject", "usage_calls"):
+        assert forbidden not in repr([job, result])
+    client.finish("该题未通过。")
+    author.save(OWNER, **mine, proposal=dict(PROPOSAL, instructions="修订后步骤"), request_key="fixture:revision2")
+    client.open("查看助手草稿修订和上次评测题目")
+    revised, = client.call((drafts.INSPECT, args))
+    value = revised["result"]
+    assert value["revision"] == 2 and value["expected_report_job_id"] is None and not value["evaluation"]
+    previous = value["previous_report"]
+    assert previous["revision"] == 1 and previous["cases"][0]["prompt"] == case["prompt"]
+    assert not set(previous) & {"passed", "rows", "scores"}
+    assert any("修订后步骤" in change.get("diff", "") for change in value["diff"])
+    assert not client.rows("SELECT * FROM operations")
 
 
 def test_evaluate_with_original_origin(client, monkeypatch):
@@ -114,11 +166,19 @@ def test_reject_unsafe_data(extra):
 
 def test_update_requires_loaded_current_revision_and_preserves_reference(client):
     authoring = client.service.skill_authoring
-    original = dict(PROPOSAL, references={"references/scope.md": "原始范围"})
+    original = dict(PROPOSAL, references={"references/scope.md": "原始范围"},
+                    required_resources={"use": ["references/scope.md"]}, standard_metadata={"license": "MIT"},
+                    profiles={"use": {"description": "示例模式"}})
     receipt = authoring.save(OWNER, proposal=original, request_key="seed:editor")
     mine = dict(draft_id=receipt["draft_id"], expected_revision=1)
     client.open("请修改助手草稿“汇总演练”")
-    client.call((drafts.GET, {"draft_id": mine["draft_id"]}))
+    opened, = client.call((drafts.GET, {"draft_id": mine["draft_id"]}))
+    value = opened["result"]
+    assert value["profile_details"]["use"]["description"] == "示例模式"
+    assert value["profiles"] == ["use"] and value["revisions"][0]["revision"] == 1
+    for key in ("references", "required_resources", "standard_metadata"):
+        assert value[key] == original[key]
+    assert not set(value) & {"owner_subject", "provenance", "requests"}
     edited = dict(PROPOSAL, instructions="汇总步骤修改，仍需核对。")
     reply, = client.call((drafts.SAVE, dict(**mine, proposal=edited)))
     assert reply["result"]["revision"] == 2

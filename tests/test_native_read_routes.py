@@ -369,3 +369,23 @@ def test_independent_previews_survive_same_group_and_reverse_execution(client, m
         assert results[0]["rows"][0]["total"] == sum(r["total"] for r in results[1]["rows"]) == 14.5
         assert fixture.queries == list(reversed(fixture.previews))
         client.finish("登记工时合计 14.5。")
+
+
+def test_wide_result_selects_row_fields_even_when_metadata_uses_same_name(client, monkeypatch):
+    """L03. Selecting only source_id must not silently drop the queried column."""
+    sql = ("SELECT d.name AS source_id, a.user_id AS employee, b.hours AS hours, c.hours AS other_hours "
+           "FROM analysis.departments AS d CROSS JOIN analysis.work_logs AS a "
+           "CROSS JOIN analysis.work_logs AS b CROSS JOIN analysis.work_logs AS c ORDER BY d.id")
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = lambda cursor, row: {c[0]: v for c, v in zip(cursor.description, row, strict=True)}
+        fixture = _ReadOnlyFixture(connection)
+        monkeypatch.setattr("agentbridge.database.sources.connect",
+                            lambda db, cfg: fixture.connect(db, dict(cfg, source_id=SID)))
+        client.open("在合成日志库用自由 SQL 查看来源列 source_id")
+        page, = client.call((EXECUTE, dict(_sql(sql), source_id=base.SOURCE)))
+        assert page["nextOffset"] and "source_id" in page["availableFields"]
+        selected, = client.call(("read_result", dict(resultRef=page["resultRef"], fields=["source_id"])))
+        body = json.loads(selected["text"])
+        assert body["source_id"] == base.SOURCE
+        assert body["rows"] == [{"source_id": label} for label in ("运维", "研发") for _ in range(64)]
+        assert len(fixture.queries) == len(fixture.previews) == 1

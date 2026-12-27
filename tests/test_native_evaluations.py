@@ -124,6 +124,25 @@ def test_generation_requires_user_material_and_bound_executor(client, monkeypatc
     assert not client.rows("SELECT * FROM skill_jobs")
 
 
+def test_completed_generation_identifies_new_draft_without_exposing_input_or_candidate(client, monkeypatch):
+    from tests.test_native_authoring import PROPOSAL
+
+    jid = generate(client, monkeypatch)
+    bench = client.service.skill_authoring.workbench
+    body = json.dumps({"kind": "method", "summary": "示例", "proposal": PROPOSAL})
+    assert bench.run_once(None, bound_completion=lambda *_: {"text": body, "execution": "tool_free_completion"})
+    client.open("查看助手后台任务 " + jid)
+    receipt = job(client, jid)
+    assert receipt["draft_id"] is None and receipt["saved"] and not receipt["has_candidate"]
+    assert receipt["progress_stats"]["model_calls"] == 1
+    generated = receipt["generated"]
+    assert generated["revision"] == 1
+    current = client.service.skill_authoring.get(OWNER, generated["draft_id"])
+    assert current["skill_id"] == generated["skill_id"]
+    assert not set(receipt) & {"model_route", "model_origin", "candidate", "material"}
+    assert MATERIAL not in repr(receipt) and PROPOSAL["instructions"] not in repr(receipt)
+
+
 def test_generation_is_pinned_and_queued_job_cancel_is_idempotent(client, monkeypatch):
     jid = generate(client, monkeypatch)
     row, = client.rows("SELECT * FROM skill_jobs")

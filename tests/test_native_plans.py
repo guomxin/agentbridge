@@ -34,8 +34,8 @@ def _open(c, prompt):
         c.call(("describe", {"keys": list(plans.KEYS)}))
 
 
-def _args(c, *, legacy=False, history=False, consent=True):
-    prompt = "请启动任务计划，汇总 " + DAY + " 的 OA 已办"
+def _args(c, *, legacy=False, history=False, consent=True, period=DAY, temporal=None, basis=""):
+    prompt = "请启动任务计划，" + basis + "汇总 " + period + " 的 OA 已办"
     if history:
         prompt += "历史报告" + ("，我同意本次查询将事项标为已读" if consent else "")
     _open(c, prompt)
@@ -46,6 +46,8 @@ def _args(c, *, legacy=False, history=False, consent=True):
     assert {entry["name"] for entry in result["entries"]} == {*plans._SOURCES, *plans._TRANSFORMS}
     revision = result["catalogRevision"]
     proposal = proposal_for(dict(profile="preview", collections=["done"], log_date=DAY))
+    if temporal is not None:
+        proposal["constraints"]["temporal"] = temporal
     if legacy:
         proposal.pop("constraints")
         proposal.update(schemaVersion=plans._V1, steps=[
@@ -114,6 +116,84 @@ def test_plan_get_is_owner_scoped(client):
     _open(client, "查看任务计划 " + pid)
     unknown, = client.call((plans.GET, {"plan_id": pid}))
     assert unknown == {"status": "not_found"}
+
+
+def test_rolling_days_are_anchored_and_visible_without_private_projection(client, monkeypatch):
+    monkeypatch.setattr(client.service.task_plan_runtime, "start",
+                        lambda plan_id, *, user_subject: client.service.get_task_plan(
+                            user_subject=user_subject, plan_id=plan_id))
+    args = _args(client, period="最近 3 天", temporal=dict(kind="rolling_days", days=3))
+    started, = client.call((plans.PREPARE, args))
+    plan = started["result"]["plan"]
+    assert plan["state"] == "validated" and [s["stepKey"] for s in plan["steps"]] == ["done", "merge", "draft"]
+    original = client.service.get_task_plan(user_subject=OWNER, plan_id=plan["planId"])["plan"]
+    assert plan["temporalContext"]["absoluteRange"] == original["temporalContext"]["absoluteRange"]
+    assert plan["temporalContext"]["stepDateBasis"] == {"done": "processed_at"}
+    assert not set(plan) & {"taskId", "goal", "resultProjection", "riskSummary"}
+    client.finish("只读计划尚未执行。")
+    mark_rendered(client)
+    _open(client, "查一下计划 " + plan["planId"] + " 的进度")
+    found, = client.call((plans.GET, dict(plan_id=plan["planId"])))
+    assert found == started and not client.rows("SELECT * FROM operations")
+
+
+def test_rolling_range_normalized_at_acceptance_not_execution():
+    for phrase in ("最近三天", "过去 3 天", "近3天"):
+        assert plans._requested_range(phrase, "2026-08-31T16:00:00+00:00") == {
+            "start": "2026-08-30", "end": "2026-09-01"}
+    assert plans._requested_range("请启动任务计划，从 2026-08-30 至 2026-09-01 汇总 OA 已办",
+                                  "2026-08-31T16:00:00+00:00") == {
+        "start": "2026-08-30", "end": "2026-09-01"}
+
+
+@pytest.mark.parametrize("period", ["上星期三", "这周一", "上周末", "上周三到周五", "上周的最后一天",
+                                    "上月下旬", "昨天上午", "最近三天中的一天", "近三天的第二天",
+                                    "2026-08-28 和 2026-08-30", "昨天（仅上午）", "上周“只要周三”"])
+def test_incomplete_dates_never_expand_to_an_entire_calendar_period(period):
+    with pytest.raises(ValueError):
+        plans._requested_range(f"请启动{period}的OA已办任务计划", "2026-08-31T16:00:00+00:00")
+
+
+@pytest.mark.parametrize("period,kind,basis,model_basis", [
+    ("上星期三", "previous_calendar_week", "", None),
+    ("最近三天中的一天", "rolling_days", "", None),
+    ("昨天", "previous_day", "按处理日期", "initiated_at"),
+    ("昨天", "previous_day", "按发起时间", "processed_at"),
+    ("昨天", "previous_day", "按处理日期和发起日期", "processed_at"),
+    ("昨天", "previous_day", "", "initiated_at"),
+])
+def test_history_consent_cannot_widen_dates_or_substitute_a_date_basis(client, period, kind, basis, model_basis):
+    temporal = {"kind": kind}
+    if kind == "rolling_days":
+        temporal["days"] = 3
+    if model_basis:
+        temporal["date_basis"] = model_basis
+    args = _args(client, history=True, period=period, basis=basis, temporal=temporal)
+    client.check()
+    assert not client.op("toolStep", **client.batch((plans.PREPARE, args))).get("allowed")
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+@pytest.mark.parametrize("label,basis", [("按发起日期", "initiated_at"), ("按处理日期", "processed_at")])
+def test_history_keeps_requested_date_basis_through_both_compilations(client, monkeypatch, label, basis):
+    monkeypatch.setattr(client.service.task_plan_runtime, "start",
+                        lambda plan_id, *, user_subject: client.service.get_task_plan(
+                            user_subject=user_subject, plan_id=plan_id))
+    args = _args(client, history=True, period="昨天", basis=label,
+                 temporal={"kind": "previous_day", "date_basis": basis})
+    started, = client.call((plans.PREPARE, args))
+    plan = started["result"]["plan"]
+    assert plan["state"] == "validated"
+    assert plan["temporalContext"]["stepDateBasis"] == {"query": basis}
+    assert not client.rows("SELECT * FROM operations")
+
+
+@pytest.mark.parametrize("period", ["最近3天", "最近三天和上周", "昨天和最近两天", "过去3天以前", "近7天和近3天"])
+def test_rolling_plan_blocks_mismatched_or_ambiguous_period_before_admission(client, period):
+    args = _args(client, period=period, temporal=dict(kind="rolling_days", days=7))
+    client.check()
+    assert not client.op("toolStep", **client.batch((plans.PREPARE, args))).get("allowed")
+    assert not client.rows("SELECT * FROM task_plans")
 
 
 @pytest.mark.parametrize("unsafe", [{"idempotency_key":"forged"}, {"task_id":"foreign"},

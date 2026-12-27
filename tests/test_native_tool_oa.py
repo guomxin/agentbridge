@@ -118,6 +118,49 @@ def test_a06_templates_are_filtered_by_draft_access(lab):
         assert call("oa_template_list")["result"] == dict(count=1, total=1, items=[dict(title="假期")])
 
 
+def test_b02_tree_links_only_visible_parents_without_exposing_locators(lab):
+    call, _, _ = _new(lab)
+    departments = [
+        dict(name="巡检组", department_id="secret-1", parent_department_id="secret-4", path=[]),
+        dict(name="巡检组", department_id="secret-2", parent_department_id="secret-3", path=[]),
+        dict(name="南区", department_id="secret-3", parent_department_id="secret-root"),
+        dict(name="北区", department_id="secret-4", parent_department_id="secret-root"),
+    ]
+    groups = [
+        dict(name="一组", group_type="system", group_id="secret-a", parent_group_id="secret-b"),
+        dict(name="二组", group_type="private", group_id="secret-b"),
+        dict(name="三组", group_type="private", group_id="secret-c", parent_group_id="secret-b"),
+    ]
+    with patch.object(lab[0], "invoke", side_effect=[_ok(items=departments), _ok(items=[]), _ok(items=groups)]) as invoke:
+        tree = call("oa_addressbook_organization_tree")["result"]["items"]
+        assert tree[0]["parentDepartmentRef"] == tree[3]["departmentRef"]
+        assert tree[1]["parentDepartmentRef"] == tree[2]["departmentRef"]
+        assert all("parentDepartmentRef" not in item for item in tree[2:])
+        call("oa_addressbook_department_members", departmentRef=tree[0]["parentDepartmentRef"])
+        assert invoke.call_args.kwargs["arguments"] == {"department_id": "secret-4"}
+        items = call(GROUPS)["result"]["items"]
+        assert "parentGroupRef" not in items[0]
+        assert items[2]["parentGroupRef"] == items[1]["groupRef"]
+        assert "secret" not in json.dumps([tree, items])
+
+
+def test_b04_meeting_alias_and_visible_booking_owner_without_private_details(lab):
+    call, _, _ = _new(lab)
+    interval = dict(start_time="2026-12-28 15:00", end_time="2026-12-28 16:00")
+    slot = dict(**interval, status_label="已预订", booked_by_name="合成甲", booked_by_department="北区")
+    match = dict(status="multiple", candidate_count=2, strategy="numeric_alias")
+    room = dict(room_id="secret", room_name="4层3#会议室", available=False, requires_approval=False,
+                approval_requirement_code="2", busy_intervals=[
+                    dict(slot, meeting_name="secret", per_id="secret", mobile_phone="secret")])
+    with patch.object(lab[0], "invoke", return_value=_ok(
+            room_match=match, rooms=[room, dict(room_name="5层3#会议室", available=True)])):
+        result = call(MEETING, room_name="三号会议室", **interval)["result"]
+    assert result["room_match"] == match
+    assert result["rooms"][0]["busy_intervals"] == [slot]
+    assert result["rooms"][0]["approval_requirement_code"] == "2"
+    assert not result["rooms"][0]["requires_approval"] and "secret" not in json.dumps(result)
+
+
 def test_b01_frozen_month_read_consent_and_detail_source(lab):
     service = lab[0]
     call, row, state = _new(lab)
