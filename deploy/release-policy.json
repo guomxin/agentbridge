@@ -1,6 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": "ancestor",
-  "dataCompatibility": "no-migration",
-  "reason": "Unified conversation skill controls, source references for private drafts, and usage feedback reuse existing tables and optional JSON fields. No schema migration or host protocol change."
+  "compatibleFrom": [
+    "a93135521e2e"
+  ],
+  "dataCompatibility": "reviewed-schema-transition",
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "a7c07fb4e80316b5f083df80cca544bc888208e3034ba7a8565921bf4f1a2da5",
+      "afterSha256": "a2803aa00be8976e6763698d7f1e8bd193584837c1339a50f2e0040ea2a3c6a4"
+    }
+  },
+  "reason": "Native shared conversation tools add seven central tables for runs, steps, calls, sources, links, short-lived references and file delivery, with receipt uniqueness and terminal-state cleanup. Preserve existing tables, protected ledgers and all auxiliary database schemas. Older readers cannot validate native provenance. No automatic rollback after schema change."
 }
