@@ -53,7 +53,7 @@ def test_owner_read_only_and_inspect(client, monkeypatch):
     client.finish("本人草稿未评测。")
 
 
-@pytest.mark.parametrize("suffix", ["", "第 1 修订", "修订号 1", "第一版"])
+@pytest.mark.parametrize("suffix", ["", "第 1 修订", "修订号 1", "第一版", "第1版"])
 def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
     mine = seed(client)
     calls = []
@@ -66,11 +66,29 @@ def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
 
     monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", complete)
     client.open("请试用助手草稿“汇总演练”" + suffix)
+    if suffix:
+        session = client.reply["toolSession"]
+        assert not session["history"]
+        assert {t["name"] for t in session["tools"]} == {drafts.LIST, drafts.GET, drafts.SAMPLE, "read_result"}
     result, = client.call((drafts.SAMPLE, dict(**mine, profile="use", prompt="合成数字一和二")))
     assert result["result"]["output"] == "合计三。"
     assert calls == ["合成数字一和二"]
     assert not client.rows("SELECT * FROM operations")
     client.finish("合计三。")
+
+
+@pytest.mark.parametrize("prompt", ["请试用助手草稿“汇总演练”第一版并送审", "不要试用助手草稿“汇总演练”第一版",
+                                   "请修改文稿第一版", "查看材料“请试用助手草稿「汇总演练」第一版”"])
+def test_document_bypass_requires_one_literal_trial(prompt):
+    assert not drafts.explicit_sample(prompt)
+
+
+def test_numbered_trial_still_requires_management(client, monkeypatch):
+    mine = seed(client)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, authoringManage=False)]))
+    reply = client.open("请试用助手草稿“汇总演练”第一版")
+    assert drafts.SAMPLE not in {t["name"] for t in reply.get("toolSession", {}).get("tools", [])}
+    assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
 
 
 @pytest.mark.parametrize("suffix", ["第 2 修订", "第 2 版", "第二版", "修订号 2", "第 1 修订和第 2 修订",

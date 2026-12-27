@@ -64,6 +64,14 @@ _NUMBER = r"([0-9一二三四五六七八九十百]+)"
 _REVISION = re.compile(r"第\s*" + _NUMBER + r"\s*(?:次?修订|版)|(?:修订号|版本)\s*" + _NUMBER)
 
 
+def explicit_sample(prompt):
+    """A literal, revision-specific trial is not a request to edit a numbered document."""
+    return bool(re.fullmatch(
+        r"(?:请)?(?:帮我|为我|给我)?(?:试用|试跑|测试)(?:我的)?助手草稿\s*(?:" + drafts._UUID +
+        r'|“[^“”\n]{1,120}”|「[^「」\n]{1,120}」|"[^"\n]{1,120}")\s*(?:的)?(?:' +
+        _REVISION.pattern + r")[。！!]?", prompt.strip()))
+
+
 def topic(message):
     return bool(re.search(r"助手.{0,12}(?:草稿|试用|评测|送审|创作|组合|检索|参考资料|可选资料|待测题|回归|生成|申请|共享|接收人|设置|偏好|沉淀|提炼|反馈|指标|评价)"
                           r"|(?:创作|新建|创建|保存|试用|评测|送审|检索|查找|组合|生成|归档|恢复|撤回|导出|导入|采纳|反馈).{0,12}助手"

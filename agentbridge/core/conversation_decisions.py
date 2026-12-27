@@ -430,12 +430,16 @@ def _prepare(db, service, claim, decision):
     route = row.get("tool_route") or {}
     draft_action = None
     if (not decision and not claim.choice and not claim.preference
-            and route.get("host") == "openclaw" and route.get("authoring") and route.get("authoringManage")
+            and route.get("host") in ("openclaw", "nanobot", "pi")
+            and route.get("authoring") and route.get("authoringManage")
             and not row["context"].get("selected") and not row["context"].get("selection")
             and not tool_catalog.statement(claim.message)):
-        from . import conversation_tool_drafts
-        draft_action = conversation_tool_drafts.explicit(claim.message)
-        if draft_action in ("import", "restore"):
+        from . import conversation_tool_authoring, conversation_tool_drafts
+        if conversation_tool_authoring.explicit_sample(claim.message):
+            draft_action = "sample"
+        elif route["host"] == "openclaw":
+            draft_action = conversation_tool_drafts.explicit(claim.message)
+        if draft_action in ("import", "restore", "sample"):
             row["draft_action"] = draft_action
     if (not decision or writing) and not row.get("draft_action"):
         notice, reference = conversation_documents.plan(
