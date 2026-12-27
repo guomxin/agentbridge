@@ -31,7 +31,7 @@ import { createHostPerformance, observeHostSync } from "./performance.js";
 import { createTaskCommandRunner } from "./task-commands.js";
 import { canonicalTelegramAccount, sameTelegramAccount } from "./telegram-identity.js";
 
-export const PLUGIN_VERSION = "0.4.158";
+export const PLUGIN_VERSION = "0.4.159";
 
 // Only fixed host guidance enters system context. Catalogs, trial material and
 // task history keep their existing data context and do not gain authority.
@@ -698,6 +698,13 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
           sessionKey,
           linkCode: action.slice(5),
         });
+      }
+      if (conversations?.isolated(sessionKey) && channelFromPrivateSessionKey(sessionKey) === "telegram") {
+        // A native command callback alone has no confirmed inbound message
+        // receipt. Never recover a local card or expose a private queue here.
+        return { text: action === "pending"
+          ? "请发 /pending 或「找回原卡」，在统一会话核验并选择原任务。"
+          : "请发 /status 查看当前私聊状态，或发 /pending 查找原任务。" };
       }
       if (action === "pending") {
         const interactions = [];

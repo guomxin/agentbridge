@@ -22,7 +22,19 @@ from .write_catalog import _TRUSTED_WRITE_DEFINITIONS, resolve_write_function
 
 
 def _card(db, task):
-    # Only these shared commands allow explicit restoration or cancellation.
+    if task["kind"] == "controlled":
+        # Only untouched, centrally prepared form inputs are eligible. Imported,
+        # edited, expired, dispatched or authorized work stays on its original path.
+        card = unsubmitted_input(db, task)
+        if (card and not card[1] and not card[0]["edited"] and not card[0]["batch_id"] and not card[0]["plan_id"]
+                and db.execute("""SELECT 1 FROM agent_tasks t
+                     JOIN conversation_task_turns l ON l.task_id=t.task_id
+                     JOIN conversation_tool_calls c ON c.turn=l.turn AND c.state IN ('running','done')
+                     WHERE t.task_id=? AND t.user_subject=? AND t.host_task_key='shared-prepare:' || l.turn
+                     AND json_extract(t.summary_json,'$.sharedPreparation') IS NOT NULL""",
+                     (task["task_id"], task["subject"])).fetchone()):
+            return card
+        return None
     if task["kind"] in ("single", "batch", "fill"):
         return unsubmitted_input(db, task)
     return None
@@ -91,6 +103,9 @@ def _authority(service, task, source):
         for step in plan["steps"]:
             if step.get("capability_name"):
                 scopes.update(service.planning_required_scopes(step["capability_name"]))
+    elif task["kind"] == "controlled":
+        _require(not plan and task["request_hash"] == profile.prepare == source["capability_name"])
+        scopes.update(service.planning_required_scopes(profile.prepare))
     else:
         _require(not plan)
         command = service.tasks.get_task(tid, user_subject=subject)["summary"]["command"]
@@ -139,7 +154,13 @@ def _verify(db, service, task, source, profile, token, scopes, plan):
             capability_version=spec.version,
         )
     _require(source["capability_version"] == service.registry.get(source["capability_name"]).version)
-    if task["kind"] != "fill":
+    if task["kind"] == "controlled":
+        from . import conversation_tool_prepare
+        _require(task["request_hash"] == profile.prepare == source["capability_name"])
+        _require(profile.prepare in conversation_tool_prepare.FORMS)
+        for credential in {token, original}:
+            conversation_tool_prepare.check(service, subject, credential, profile.prepare)
+    elif task["kind"] != "fill":
         task_row = service.tasks._select_owned_task(db, tid, subject)
         command = json.loads(task_row["summary_json"])["command"]
         selected = command["selectedItems"][0]
@@ -278,6 +299,8 @@ def handle(service, subject, token, claim, task, action, still_active, *, hours=
 
 def _handle(service, subject, token, claim, task, action, still_active, hours):
     _require(subject == task["subject"] == claim.row["subject"])
+    if task["kind"] == "controlled" and action != "取消":
+        return None
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         current = _card(db, task)

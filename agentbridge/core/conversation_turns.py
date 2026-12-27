@@ -405,6 +405,12 @@ def _receive(db, subject, routes, route, data, service=None):
     kind = data.get("kind")
     if not modern and (unified or kind == "command" or not status["active"]):
         return dict(mode="stop", reason="请先更新机器人连接，再在统一会话中发送。")
+    denied = None
+    if kind == "text":
+        from . import conversation_commands
+        if (conversation_commands.reserved(data.get("inputHash"))
+                and not conv.approved_tool_route(db, subject, route, "navigation")):
+            denied = "当前私聊未开放此命令。请在工作台查看原任务。"
     stamp = data.get("receivedAt")
     signature = conv.digest(kind, data.get("inputHash"), data.get("command"), stamp)
     if kind=="media":
@@ -413,6 +419,12 @@ def _receive(db, subject, routes, route, data, service=None):
                 or (data.get("album") is not None and not re.fullmatch(r"[0-9a-f]{64}",str(data["album"])))):
             return STOP
         signature=conv.digest(signature,data["count"],data.get("album"))
+        if "extendedMedia" in data:
+            if data["extendedMedia"] is not True:
+                return STOP
+            if not decisions.media.enabled("files") or not conv.approved_tool_route(db, subject, route, "files"):
+                denied = "当前入口不支持这种共享附件，请改用 PNG、JPEG 或 PDF。"
+            signature = conv.digest(signature, "extendedMedia")
     if "replyTo" in data:
         if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63:
             return STOP
@@ -420,7 +432,7 @@ def _receive(db, subject, routes, route, data, service=None):
     pinned = (key, subject, eid, route["generation"], signature)
     prior = db.execute("SELECT * FROM conversation_intakes WHERE request_key=?", (key,)).fetchone()
     if prior:
-        if tuple(prior)[:-1] != pinned or prior["mode"] != "shared":
+        if denied or tuple(prior)[:-1] != pinned or prior["mode"] != "shared":
             return STOP
         return dict(mode=prior["mode"])
     message_id = int(key.rsplit(":", 1)[-1])
@@ -441,6 +453,10 @@ def _receive(db, subject, routes, route, data, service=None):
         or unified and not heads.accept_message(db,subject,route,message_id,stamp)
     ):
         result = STOP
+    elif denied:
+        # Preserve rejected receipts and history exclusions as well. A later
+        # grant must not turn a previously declined update into a new action.
+        result = dict(mode="stop", reason=denied)
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
     elif kind == "text" and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
@@ -613,7 +629,11 @@ def _operate(db, row, action, data, service, host=None, token=None):
             return STOP
     if action == "open":
         return _open(db, row, data, run, service)
-    from . import conversation_tools, conversation_tool_store
+    from . import conversation_tools, conversation_tool_store, conversation_tool_trusted
+    if row["state"] == "running":
+        result = conversation_tool_trusted.operate(db, service, row, host, token, action, data)
+        if result is not None:
+            return result
     native = conversation_tool_store.run(db, row["id"])
     if native and row["state"] == "running":
         result = conversation_tools.operate(db, service, row, host, token, native, action, data)
@@ -778,7 +798,9 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         with store_transaction(store) as db:
             conv.stop_turns(db, "id=?", (stop_turn_id,))
         return STOP
-    from . import conversation_tools
+    from . import conversation_tools, conversation_tool_trusted
+    if isinstance(result, conversation_tool_trusted.Execution):
+        return conversation_tool_trusted.resolve(store, service, host, token, result)
     if isinstance(result, conversation_tools.Claim):
         return conversation_tools.resolve(store, service, host, token, result)
     if isinstance(result, decisions.Claim):

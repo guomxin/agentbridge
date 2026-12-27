@@ -1,0 +1,184 @@
+"""Durable central plans driven by synthetic OA fixtures, without business writes."""
+from copy import deepcopy
+import json
+from uuid import uuid4
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_plans as plans
+from agentbridge.core.conversation_worklog import proposal_for
+from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
+from tests.support.skill_three_host_scenarios import DAY, DONE
+from tests.test_native_tool_protocol import Host
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    with workspace(tmp_path) as lab:
+        c = Host(lab, monkeypatch)
+        session = c.service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
+        c.service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+        c.service.session_states.save(session["session_id"], {"cookies": []})
+        c.rule.update(oa=True, plans=True, planManage=True)
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([c.rule]))
+        yield c
+
+
+def _open(c, prompt):
+    c.open(prompt)
+    if plans.CATALOG not in [t["name"] for t in c.reply["toolSession"]["tools"]]:
+        c.call(("describe", {"keys": list(plans.KEYS)}))
+
+
+def _args(c, *, legacy=False, history=False, consent=True):
+    prompt = "请启动任务计划，汇总 " + DAY + " 的 OA 已办"
+    if history:
+        prompt += "历史报告" + ("，我同意本次查询将事项标为已读" if consent else "")
+    _open(c, prompt)
+    summary, = c.call((plans.CATALOG, {}))
+    if "text" in summary:
+        summary = json.loads(summary["text"])
+    result = summary["result"]
+    assert {entry["name"] for entry in result["entries"]} == {*plans._SOURCES, *plans._TRANSFORMS}
+    revision = result["catalogRevision"]
+    proposal = proposal_for(dict(profile="preview", collections=["done"], log_date=DAY))
+    if legacy:
+        proposal.pop("constraints")
+        proposal.update(schemaVersion=plans._V1, steps=[
+            dict(kind="capability", stepKey="done", capabilityName="oa.workflow.done.list",
+                 arguments={"start_date": DAY, "end_date": DAY}),
+            dict(kind="transform", stepKey="draft", transformName=plans._LEGACY, dependsOn=["done"],
+                 bindings={"items": dict(step="done", pointer="/items")})])
+    if history:
+        proposal["steps"] = [
+            dict(kind="capability", stepKey="query", capabilityName=plans._HISTORY,
+                 arguments={"collection": "done", "temporal": proposal["constraints"]["temporal"]}),
+            dict(kind="transform", stepKey="report", transformName=plans._REPORT, dependsOn=["query"],
+                 bindings={"report": dict(mode="single", step="query", pointer="")})]
+    for step in proposal["steps"]:
+        name = step.get("capabilityName") or step["transformName"]
+        args = dict(view="detail", kind=step["kind"], name=name, expected_revision=revision)
+        sections = ["all"] if step["kind"] == "capability" else ["input", "output", "planning"]
+        c.call(*[(plans.CATALOG, dict(args, section=section)) for section in sections])
+    proposal["expected_revision"] = revision
+    proposal["schema_version"] = proposal.pop("schemaVersion")
+    return proposal
+
+
+def test_approved_plan_executes_real_transform_and_replay_never_restarts(client):
+    args = _args(client)
+    client.check()
+    batch = client.batch((plans.PREPARE, args))
+    client.reply = client.op("toolStep", **batch)
+    assert client.reply["mode"] == "continue"
+    assert client.op("toolStep", **batch) == client.reply
+    result = json.loads(client.reply["toolSession"]["groups"][-1]["results"][0]["content"])
+    plan = result["result"]["plan"]
+    assert plan["state"] == "succeeded" and plan["effectOutcome"] == "preview_ready"
+    assert [step["state"] for step in plan["steps"]] == ["succeeded"] * 3
+    assert DONE not in json.dumps(plan, ensure_ascii=False) and "resultProjection" not in plan
+    same, = client.call((plans.GET, {"plan_id": plan["planId"]}))
+    assert same == result
+    assert len(client.rows("SELECT * FROM task_plans")) == 1
+    assert not client.rows("SELECT * FROM operations WHERE capability_name LIKE '%.prepare'")
+    client.finish("任务计划已生成只读预览。")
+
+
+def test_catalog_hides_ungranted_sources_and_management(client, monkeypatch):
+    grant_permissions(client.service.user_grants, OWNER, [])
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, planManage=False)]))
+    opened = client.open("查看可编排动作和计划目录")
+    assert not set(t["name"] for t in opened["toolSession"]["tools"]) & plans.SINGLE_ONLY
+    summary, = client.call((plans.CATALOG, {}))
+    assert summary["result"]["entries"] == []
+
+
+def test_plan_rejects_hidden_commit_and_unseen_source(client):
+    args = _args(client)
+    for name in ["oa.workflow.sent.list", "oa.workflow.history.query", "taihua.work_log.create.prepare",
+                 "taihua.work_log.create.commit", "oa.addressbook.export", "oa.workflow.detail.get"]:
+        changed = deepcopy(args)
+        changed["steps"][0]["capabilityName"] = name
+        client.check()
+        denied = client.op("toolStep", **client.batch((plans.PREPARE, changed)))
+        assert denied.get("allowed") is False
+        assert not client.rows("SELECT * FROM task_plans")
+
+
+def test_plan_get_is_owner_scoped(client):
+    pid = str(uuid4())
+    _open(client, "查看任务计划 " + pid)
+    unknown, = client.call((plans.GET, {"plan_id": pid}))
+    assert unknown == {"status": "not_found"}
+
+
+@pytest.mark.parametrize("unsafe", [{"idempotency_key":"forged"}, {"task_id":"foreign"},
+                                    {"schema_version":"agentbridge.task-plan.proposal.v1"}])
+def test_plan_envelope_cannot_override_origin_or_version(unsafe):
+    proposal = proposal_for(dict(profile="preview", collections=["done"], log_date=DAY))
+    proposal.pop("schemaVersion")
+    with pytest.raises(ValueError):
+        plans.validate(plans.PREPARE, dict(**proposal, **unsafe, expected_revision="sha256:" + "a"*64))
+
+
+def _pending(client, monkeypatch):
+    def held(plan_id, *, user_subject):
+        assert user_subject == OWNER
+        return client.service.get_task_plan(user_subject=user_subject, plan_id=plan_id)
+
+    monkeypatch.setattr(client.service.task_plan_runtime, "start", held)
+    args = _args(client)
+    result, = client.call((plans.PREPARE, args))
+    plan = result["result"]["plan"]
+    assert plan["state"] == "validated"
+    client.finish("只读计划尚未执行。")
+    mark_rendered(client)
+    return plan["planId"]
+
+
+def test_cancel_explicit_personal_plan(client, monkeypatch):
+    pid = _pending(client, monkeypatch)
+    _open(client, "请取消任务计划 " + pid)
+    result, = client.call((plans.CANCEL, dict(plan_id=pid)))
+    assert result["result"]["plan"]["state"] == "canceled"
+    assert not client.rows("SELECT * FROM operations")
+
+
+@pytest.mark.parametrize("prompt", ["如何取消任务计划 ", "别取消任务计划 ", "查询任务计划 ", "取消其他任务计划 "])
+def test_cancel_requires_single_explicit_target(client, monkeypatch, prompt):
+    pid = _pending(client, monkeypatch)
+    _open(client, prompt + pid)
+    client.check()
+    denied = client.op("toolStep", **client.batch((plans.CANCEL, {"plan_id": pid})))
+    assert denied.get("allowed") is False
+    assert client.service.get_task_plan(user_subject=OWNER, plan_id=pid)["plan"]["state"] == "validated"
+
+
+def test_permission_revoked_between_catalog_and_launch(client):
+    args = _args(client)
+    grant_permissions(client.service.user_grants, OWNER, [])
+    assert not client.op("check", **dict(client.proof(), attempt=client.attempt + 1)).get("allowed")
+    assert not client.rows("SELECT * FROM task_plans")
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_original_read_only_terminal(client, history):
+    args = _args(client, history=history, legacy=not history)
+    result, = client.call((plans.PREPARE, args))
+    plan = result["result"]["plan"]
+    assert plan["state"] == "succeeded", plan
+    assert plan["steps"][-1]["transformName"] == (plans._REPORT if history else plans._LEGACY)
+    assert all(s["effect"] == "read" for s in plan["steps"])
+    if history:
+        assert plan["report"]["delivery_complete"] is False and "cursor" not in json.dumps(plan)
+    assert not client.rows("SELECT * FROM operations WHERE capability_name LIKE '%.prepare'")
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_history_consent_and_v1_source_pointer_required(client, history):
+    args = _args(client, history=history, legacy=not history, consent=False)
+    if not history:
+        args["steps"][1]["bindings"]["items"]["pointer"] = ""
+    client.check()
+    denied = client.op("toolStep", **client.batch((plans.PREPARE, args)))
+    assert denied.get("allowed") is False and not client.rows("SELECT * FROM task_plans")

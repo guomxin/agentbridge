@@ -27,9 +27,11 @@ def digest(value):
 
 
 SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations",
-            "reports", "files", "watches", "watchCreate", "links"}
+            "reports", "files", "watches", "watchCreate", "links", "navigation",
+            "trustedPrepare", "trustedCards", "authoring", "authoringManage", "plans", "planManage"}
+ASSISTANT_DOMAINS = ("authoring", "plans")
 LABELS = {"yuque": "语雀公共知识库", "database": "数据库", "oa": "OA", "smartlight": "智慧照明",
-          "taihua": "泰华", "operations": "本人操作"}
+          "taihua": "泰华", "operations": "本人操作", "authoring": "助手创作", "plans": "任务计划"}
 TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号|CSV",
           "oa": r"待办|审批|致远|已办|已发|关注|证照|营业执照|会议室|通讯录|私人联系人|(?<![a-z])oa(?![a-z])",
           "smartlight": r"照明|路灯|灯杆|告警|单灯|巡检(?:日志|任务)|能耗|维修记录|控制柜|电测记录|smartlight|RTU",
@@ -61,6 +63,9 @@ def statement(text):
 def topic(message):
     if statement(message):
         return "database"
+    for name in ASSISTANT_DOMAINS:
+        if _adapter(name).topic(message):
+            return name
     # A system qualifying "my operation history" is a receipt filter. Leave
     # separate business requests in the text so mixed requests stay ambiguous.
     message = re.sub(
@@ -81,6 +86,10 @@ WATCH_KEYS = {"agentbridge_business_watch_" + action for action in ("create", "g
 
 
 def domain(key):
+    if key.startswith("agentbridge_skill_authoring_"):
+        return "authoring"
+    if key.startswith("agentbridge_task_plan_"):
+        return "plans"
     if key in WATCH_KEYS:
         return "oa"
     if key.startswith("agentbridge_operation_"):
@@ -98,6 +107,10 @@ def _adapter(name):
         from . import conversation_tool_field as adapter
     elif name == "operations":
         from . import conversation_tool_operations as adapter
+    elif name == "authoring":
+        from . import conversation_tool_authoring as adapter
+    elif name == "plans":
+        from . import conversation_tool_plans as adapter
     else:
         raise PermissionError
     return adapter
@@ -137,6 +150,8 @@ def approved(subject, host):
         if (not isinstance(item, dict) or set(item) - SWITCHES != FIELDS
                 or any(not isinstance(item[k], str) or not item[k].strip() for k in FIELDS)
                 or any(type(item.get(k, False)) is not bool for k in SWITCHES)
+                or item.get("authoringManage") and not item.get("authoring")
+                or item.get("planManage") and not item.get("plans")
                 or item.get("freeSql") and not item.get("database") or item["mode"] != "nativeStep"
                 or item["protocol"] not in ("chat", "responses") or item["channel"] not in ("web", "telegram")
                 or item["host"] not in ("nanobot", "pi", "openclaw")):
@@ -191,7 +206,7 @@ def definitions(service, subject, token, route):
     if route.get("yuque"):
         from . import conversation_tool_yuque
         tools.extend(conversation_tool_yuque.definitions(service, subject, token))
-    for name in ("database", "oa", "smartlight", "operations"):
+    for name in ("database", "oa", "smartlight", "operations", *ASSISTANT_DOMAINS):
         if route.get(name) or name == "smartlight" and route.get("taihua"):
             for tool in _adapter(name).definitions(service, subject, token, route):
                 if not route.get(domain(tool["name"])):
@@ -270,7 +285,7 @@ def preflight(service, token, row, state, calls):
         adapter = _adapter_for_key(key)
         if len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ()):
             raise ValueError
-        if name == "oa" or key in FILE_KEYS:
+        if name == "oa" or name in ASSISTANT_DOMAINS or key in FILE_KEYS:
             adapter.preflight(service, row["subject"], token, row, state, key, args)
         elif name in ("smartlight", "taihua"):
             adapter.validate_source(state, key, args)
@@ -356,6 +371,12 @@ def visible(state):
         from . import conversation_media_lookup
         return conversation_media_lookup.visible(state)
     analysis = state.get("analysis") or {}
+    if analysis.get("mode") == "count":
+        key = "smartlight_rtu_status_list"
+        remaining = [p for p in range(1, analysis["pages"] + 1) if str(p) not in analysis["counts"]]
+        spec = _tool(key, "查询未统计的页，每页只查一次。", ["page", "size"],
+                     page=dict(type="integer", enum=remaining), size=dict(type="integer", enum=[analysis["size"]]))
+        return {key: spec} if remaining and key in state["index"] else {}
     if analysis.get("mode") == "resume" and analysis.get("readKeys"):
         return {"read_result": checkpoint_reader(analysis["readKeys"], paging=bool(analysis.get("read")))}
     if state.get("analysisTools") is not None:
@@ -383,6 +404,9 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     if domain(key) == "database":
         return _adapter("database").execute(service, host, token, row, state, key, args, call_id,
                                             before_query=check_current)
+    if domain(key) in ASSISTANT_DOMAINS:
+        return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id,
+                                             check_current=check_current)
     if domain(key) != "platform":
         return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id)
     if key == "resolve_object":

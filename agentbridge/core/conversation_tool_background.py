@@ -20,6 +20,7 @@ from . import conversation_tool_field as field_reads
 from . import conversation_tool_store as store, conversation_tools as tools
 from . import conversation_turns as turns, conversations as conv
 from .conversation_controls import enabled
+from .conversation_tool_progress import settled_page
 from .store_transactions import store_transaction
 
 _READ = "smartlight_rtu_status_list"
@@ -92,17 +93,6 @@ def _put(db, service, row, job):
     _require(changed.rowcount == 1)
 
 
-def _settled(output, page, size):
-    _require(output.get("status") == "succeeded")
-    result = output["result"]
-    items = result.get("items")
-    _require(type(result.get("page")) is int and result["page"] == page
-             and type(result.get("size")) is int and result["size"] == size
-             and isinstance(items, list) and len(items) <= size
-             and all(isinstance(item, dict) for item in items))
-    return dict(page=page, count=len(items), digest=catalog.digest(output))
-
-
 def _checkpoint(db, row, state, job):
     """Reconcile the whole settled group against the original ordered plan."""
     calls = db.execute("SELECT * FROM conversation_tool_calls WHERE turn=? ORDER BY ordinal", (row["id"],)).fetchall()
@@ -112,7 +102,7 @@ def _checkpoint(db, row, state, job):
         key = catalog.digest([_READ, dict(page=page, size=job["size"])])
         _require(call["step"] == 1 and call["ordinal"] == page - 1 and call["name"] == _READ
                  and call["state"] == "done" and call["input_hash"] == key and key in known)
-        result = _settled(json.loads(state["refs"][known[key]]), page, job["size"])
+        result = settled_page(json.loads(state["refs"][known[key]]), page, job["size"])
         _require(result["digest"] == call["result_hash"])
         job["results"].append(result)
 
@@ -317,7 +307,7 @@ class Background:
                     current.update(phase="stopped", reason="login" if output.get("status") == "login_required"
                                    else "unavailable")
                 else:
-                    current["results"].append(_settled(output, page, size))
+                    current["results"].append(settled_page(output, page, size))
                     current.update(phase="ready" if page == current["pages"] else "claimed")
             return current["phase"]
         except Exception:

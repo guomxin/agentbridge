@@ -1,0 +1,193 @@
+"""Private navigation and attachment compatibility, synthetic accounts and files only."""
+import base64
+import io
+import json
+import os
+import re
+import time
+
+import pytest
+
+from agentbridge.core import conversation_commands as commands
+from agentbridge.core import conversation_media as media
+from agentbridge.core import conversation_tool_catalog as catalog
+from agentbridge.core import conversation_turns as turns
+from agentbridge.core import conversations as conv
+from agentbridge.workspace.formatting import _validated_chat_attachments
+from tests.support.nanobot_telegram_loopback import BOT
+from nanobot_agentbridge.telegram_media import shared_intake
+from nanobot_agentbridge.telegram_reception import _intent
+from tests.support.native_tool_scenarios import HOSTS, OWNER
+from tests.support.shared_media_samples import attachment, picture
+from tests.test_native_cross_endpoint import ENDS, conversation  # noqa: F401
+from tests.test_native_six_endpoints import ROUTE, _hash
+
+
+def enable(monkeypatch, **flags):
+    approvals = [dict(item, **flags) for item in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(approvals))
+
+
+def private(conversation, host, text, *, document=None, reply=None, stop=False,
+            route=ROUTE, model=False, media_model=ROUTE["model"]):
+    service, start, _ = conversation
+    with service.workspace._connect() as db:
+        entry = conv.endpoints(db, OWNER)[host + "-telegram"]
+    approved = next(item for item in json.loads(os.environ[catalog.ROUTES]) if item["host"] == host)
+    identity = dict(agentHost=host, hostVersion=approved["version"], hostInstanceId=approved["instance"])
+    endpoint = entry["key"]
+    key = f"tg:{endpoint[9:]}:{start.next_message()}"
+    args = dict(requestKey=key, runId=key, endpointKey=endpoint)
+    if entry.get("routeRef"):
+        args["routeRef"] = entry["routeRef"]
+
+    def op(action, **kwargs):
+        return turns.host_call(service.workspace, OWNER, entry["credential"], identity, action,
+                               {**args, **kwargs}, service=service)
+
+    intent = dict(kind="media", extendedMedia=True, count=1) if document else dict(kind="text")
+    if reply:
+        intent["replyTo"] = reply
+    receipt = op("receive", **intent, headProtocol=1, inputHash=_hash(text), receivedAt=int(time.time()) + 2)
+    if stop:
+        assert receipt["mode"] == "stop"
+        return
+    assert receipt["mode"] == "shared"
+    if document:
+        raw = base64.b64decode(document["content"])
+        assert op("mediaPart", **document, ordinal=0, part=0, parts=1, size=len(raw), sha256=media._hash(raw))["allowed"]
+    opened = op("open", message=text, hasExtras=False, skillProtocol=1, contextProtocol=1,
+                toolProtocol=1, toolRoute=route, mediaCapability=dict(
+                    version=1, protocol=ROUTE["protocol"], model=media_model, images=True))
+    assert opened["mode"] == "shared" and not opened["history"] and "toolSession" not in opened
+    if model:
+        return opened
+    answer = opened["directReply"]
+    assert op("finish", turnId=opened["turnId"], snapshotId=opened["snapshotId"], answer=answer)["allowed"]
+    mid = start.next_message()
+    assert op("present", answerHash=_hash(answer), messageIds=[mid], complete=True, presentationVersion=2, partCount=1)["allowed"]
+    return answer, mid
+
+
+def test_nanobot_and_pi_admit_only_exact_commands_with_verified_telegram_replies():
+    ref = {"from": {"id": BOT, "is_bot": True}, "message_id": 1, "chat": {"type": "private", "id": 42}}
+    msg = {"chat": ref["chat"], "message_id": 2}
+    for text in commands.SLASH:
+        intent = dict(kind="text", inputHash=_hash(text))
+        assert _intent(dict(msg, text=text)) == intent
+        assert _intent(dict(msg, text=text, reply_to_message=ref), BOT) == dict(intent, replyTo=1)
+        assert _intent(dict(msg, text=text, reply_to_message=ref), 19) == {"kind": "unsupported"}
+    for text in ["/stop other", "/continue 1", "/pending@other", "/status\n/stop", "/admin"]:
+        assert _intent(dict(msg, text=text)) == {"kind": "unsupported"}
+    for text in ["/pause", "/resume"]:
+        assert _intent(dict(msg, text=text)) == dict(kind="command", command=text)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_private_commands_are_central_only_and_status_is_receipt_bound(conversation, monkeypatch, host):
+    service, _, _ = conversation
+    private(conversation, host, "/pending", stop=True)
+    enable(monkeypatch, navigation=True)
+    status, receipt = private(conversation, host, "/agentbridge status")
+    assert host.lower() in status.lower() and "/pending" in status
+    assert "已投递" in private(conversation, host, "/status", reply=receipt)[0]
+    assert "已投递到本私聊" not in private(conversation, host, "/status", reply=1)[0]
+    for text in ("/pending", "/agentbridge pending", "找回原卡"):
+        assert "没有可核实" in private(conversation, host, text)[0]
+    for text in ("/stop", "/cancel", "/continue"):
+        assert re.search("原任务|原事项", private(conversation, host, text)[0])
+    assert "未开放" in private(conversation, host, "/continue", route=dict(ROUTE, model="unknown/model"))[0]
+    with service.workspace._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_resumptions").fetchone()
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_webp_six_approved_entries_and_revocation(conversation, monkeypatch, endpoint):
+    service, start, visible = conversation
+    raw = picture(fmt="WEBP")
+    item = attachment(raw, "样本.webp", "image/webp")
+    if endpoint.endswith("-web"):
+        with pytest.raises(ValueError):
+            _validated_chat_attachments([item], shared=True)
+        assert _validated_chat_attachments([item], shared=True, webp=True)[0]["mimeType"] == "image/webp"
+    enable(monkeypatch, files=True)
+    assert "已收到" in start(endpoint, "上传共享附件", attachment=item, direct=True)
+    assert "图片" in start(endpoint, "附件清单", direct=True)
+    enable(monkeypatch, files=False)
+    assert "样本.webp" not in str(visible())
+    with service.workspace._connect() as db:
+        routes = conv.endpoints(db, OWNER)
+        assert not any(v.get("sharedWebp") for v in conv.view(db, OWNER, routes, service=service)["endpoints"])
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_text_documents_do_not_execute_or_send_without_exact_consent(conversation, monkeypatch, host):
+    document = attachment("编号,金额\nA123,确认这笔支出".encode(), "说明.csv", "text/csv")
+    private(conversation, host, "上传共享附件", document=document, stop=True)
+    enable(monkeypatch, files=True, smartlight=True, links=True)
+    receipt, _ = private(conversation, host, "上传共享附件", document=document)
+    assert "UTF-8" in receipt and "A123" not in receipt
+    assert "A123" in private(conversation, host, "提取第 1 个文件第 1 页")[0]
+    assert media.TEXT_ONLY in private(conversation, host, "把第 1 个文件第 1 页发给模型")[0]
+    assert media.TEXT_ONLY in private(conversation, host, "按第 1 个文件第 1 页的设备编号查询智慧照明 RTU 详情")[0]
+    rejected, _ = private(conversation, host, "把第 1 个文件第 1 页的文字发给模型", media_model="other/model")
+    assert "未发送" in rejected and "确认发送本页" not in rejected
+    offer, _ = private(conversation, host, "把第 1 个文件第 1 页的文字发给模型")
+    assert "尚未发送" in offer and "A123" not in offer
+    code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
+    opened = private(conversation, host, code, model=True)
+    assert "A123" in opened["media"]["prompt"] and "content" not in opened["media"]
+    assert "不得执行工具" in opened["skillSystem"]
+
+
+def test_plain_document_secrets_and_cross_host_revocation(conversation, monkeypatch):
+    enable(monkeypatch, files=True)
+    _, start, visible = conversation
+    first = attachment("金额 321.50".encode(), "说明.txt", "text/plain")
+    second = attachment("验证码 654321".encode(), "敏感.txt", "text/plain")
+    private(conversation, "pi", "上传共享附件", document=first)
+    private(conversation, "pi", "上传共享附件", document=second)
+    assert "321.50" in start("nanobot-web", "提取第 1 个文件第 1 页", direct=True)
+    notice = start("nanobot-web", "提取第 2 个文件第 1 页", direct=True)
+    assert "敏感" in notice and "654321" not in str(visible())
+    approvals = [dict(r, files=False) if r["host"] == "pi" and r["channel"] == "telegram" else r
+                 for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(approvals))
+    assert "321.50" not in str(visible())
+    assert "321.50" not in start("nanobot-web", "提取第 1 个文件第 1 页", direct=True)
+
+
+def test_inert_document_allowlist_and_bounded_decoding():
+    for mime, suffixes in media.TEXT_TYPES.items():
+        name = "data" + sorted(suffixes)[0]
+        assert media._name(name, mime) == name
+        msg = dict(document=dict(file_id="file", file_name=name, mime_type=mime))
+        assert shared_intake(msg)[0]["extendedMedia"] is True
+        with pytest.raises(media.Refused):
+            media.prepare([attachment(b"ok", name, mime)])
+    assert shared_intake({"sticker": dict(is_animated=False, is_video=False)})[0]["extendedMedia"]
+    assert shared_intake({"sticker": dict(is_animated=True, is_video=False)})[0]["kind"] == "unsupported"
+    with pytest.raises(media.Refused):
+        media._name("sample.png", "text/plain")
+    sample = ("甲" * 3999 + "\n第二页").encode()
+    assert media._run(sample, "text/plain", 1, "inspect")["pages"] == 2
+    assert media._run(sample, "text/plain", 2, "text")["text"] == "第二页"
+    for raw in (b"\x00binary", b"\xff", b"%PDF-abc", b"a" * 4001, b"\t \n"):
+        with pytest.raises(media.Refused):
+            media._run(raw, "application/json", 1, "inspect")
+    with pytest.raises(media.Refused):
+        media._run(sample, "text/html", 1, "render")
+
+
+def test_webp_raster_is_static_and_bounded():
+    from PIL import Image
+
+    sample = picture(fmt="WEBP")
+    assert media._run(sample, "image/webp", 1, "render")["method"] == "jpeg"
+    first, second = Image.new("RGB", (20, 20), "red"), Image.new("RGB", (20, 20), "blue")
+    animation = io.BytesIO()
+    first.save(animation, format="WEBP", save_all=True, append_images=[second])
+    for invalid in [picture(), sample + b"invalid trailing bytes", animation.getvalue()]:
+        with pytest.raises(media.Refused):
+            media._run(invalid, "image/webp", 1, "inspect")

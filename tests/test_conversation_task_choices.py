@@ -52,7 +52,7 @@ def chats(lab, shared_oa):
 
     ids = count(100, 2)
 
-    def send(text, alias="one", *, reply=None, present=True, after_receive=None):
+    def send(text, alias="one", *, reply=None, present=True, after_receive=None, **protocol):
         n = next(ids)
         route = routes[chats[alias]]
         key = "tg:" + route["key"][9:] + f":{n}"
@@ -70,7 +70,7 @@ def chats(lab, shared_oa):
                     receivedAt=int(time.time()) + 2, **reply_to)["mode"] == "shared"
         if after_receive:
             after_receive()
-        result = call("open", message=text, skillProtocol=1, hasExtras=False)
+        result = call("open", message=text, skillProtocol=1, hasExtras=False, **protocol)
         assert result["mode"] == "shared" and not result["history"] and "skillSystem" not in result
         answer = result["directReply"]
         assert call("finish", answer=answer, **result)["allowed"]
@@ -508,3 +508,31 @@ def test_empty_menu_does_not_require_a_reselection_before_the_first_card(lab, ch
     displayed(lab)
     card = chats("办理第一条", "two")
     assert card.task and current(lab.service, card.task)[1]["canCancel"]
+
+
+@pytest.mark.parametrize("command", ["/stop", "/cancel"])
+def test_private_navigation_uses_verified_menu_and_keeps_cancel_pending(lab, chats, editor, command, monkeypatch):
+    import json
+    from agentbridge.core import conversation_tool_catalog as catalog
+    from tests.test_native_six_endpoints import ROUTE
+
+    _, task, _ = editor
+    host = lab.host
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(
+        ROUTE, navigation=True, channel="telegram", subject=OWNER, host=host["agentHost"],
+        instance=host["hostInstanceId"], version=host["hostVersion"])]))
+    with store_transaction(lab.service.tasks) as db:
+        routes = conv.endpoints(db, OWNER)
+        heads.activate(db, OWNER, routes)
+    protocol = dict(toolProtocol=1, contextProtocol=1, toolRoute=ROUTE)
+    displayed(lab)
+    menu = chats("/pending", **protocol)
+    assert len(codes(menu)) == 1
+    choice = chats("1", reply=menu.mid, **protocol)
+    assert choice.task == task["task_id"] and "未执行操作" in choice.text
+    shown = chats("/continue", reply=choice.mid, **protocol)
+    assert shown.task == task["task_id"] and "已提交" not in shown.text
+    requested = chats(command, reply=shown.mid, **protocol)
+    assert requested.task == task["task_id"] and "尚未取消" in requested.text
+    assert current(lab.service, task["task_id"])[1]["status"] == "waiting_user"
+    assert not lab.oa.writes

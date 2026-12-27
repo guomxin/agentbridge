@@ -26,7 +26,7 @@ MAX_EDGE = 1600
 MAX_RENDER = 1_048_576
 MAX_CHARS = 4000
 MAX_REGIONS = 250
-FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "application/pdf": "PDF"}
+FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "application/pdf": "PDF"}
 VERSION = "local-page/3:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
 
 
@@ -176,6 +176,8 @@ def _picture(raw, mime):
         and not raw.endswith(b"\xff\xd9")
         or expected == "PNG"
         and not raw.endswith(b"IEND\xaeB\x60\x82")
+        or expected == "WEBP"
+        and (raw[:4] != b"RIFF" or raw[8:12] != b"WEBP" or int.from_bytes(raw[4:8], "little") != len(raw) - 8)
     ):
         raise Refuse("invalid")
 
@@ -346,7 +348,7 @@ def _text(value, method, lines, size):
         raise Refuse("unclear")
     return {
         "method": method,
-        "coverage": "text-layer" if method == "pdf" else "ocr-regions",
+        "coverage": {"pdf": "text-layer", "ocr": "ocr-regions", "utf8": "utf8-lines"}[method],
         "text": value,
         "regions": lines,
         "size": size,
@@ -354,11 +356,47 @@ def _text(value, method, lines, size):
     }
 
 
-def _process(raw, mime, page, operation):
-    if mime not in FORMATS or operation not in {"inspect", "text", "render"}:
+def _plain(raw, page, operation):
+    # All document types arrive here as inert UTF-8. Never parse markup,
+    # resolve references, open spreadsheets or evaluate document expressions.
+    if operation not in ("inspect", "text"):
         raise Refuse("type")
+    value = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    if (not value.strip() or value.startswith("%PDF-")
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]", value)):
+        raise Refuse("invalid")
+    # Never split a field, number or credential across page boundaries.
+    pages = []
+    lines = []
+    length = size = 0
+    for line in io.StringIO(value):
+        count = len(line.encode())
+        if len(line) > MAX_CHARS or count > 12000:
+            raise Refuse("text_length")
+        if length + len(line) > MAX_CHARS or size + count > 12000:
+            pages.append("".join(lines))
+            if len(pages) >= MAX_PAGES:
+                raise Refuse("text_length")
+            lines, length, size = [], 0, 0
+        lines.append(line)
+        length += len(line)
+        size += count
+    pages.append("".join(lines))
+    if not 1 <= page <= len(pages):
+        raise Refuse("page")
+    result = {"pages": len(pages)}
+    if operation == "text":
+        result.update(_text(pages[page - 1], "utf8", [], None))
+    return result
+
+
+def _process(raw, mime, page, operation):
     if not raw or len(raw) > MAX_BYTES:
         raise Refuse("size")
+    if mime == "text/plain":
+        return _plain(raw, page, operation)
+    if mime not in FORMATS or operation not in {"inspect", "text", "render"}:
+        raise Refuse("type")
     count = 1
     if mime == "application/pdf":
         import pypdfium2 as pdf

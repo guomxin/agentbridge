@@ -8,7 +8,6 @@ and labels do not become ordinary history, skills, summaries or memory.
 import base64
 import hashlib
 import json
-import os
 import re
 import secrets
 import subprocess
@@ -32,7 +31,13 @@ from .conversation_media_worker import (
     VERSION,
 )
 from .conversation_quality import SelectionError, direct
-from .timeline_attachments import _prepared_attachment
+from .timeline_attachments import RECEIVED_DOCUMENT_TYPES, _prepared_attachment
+
+TEXT_TYPES = {key: {suffix} for key, suffix in RECEIVED_DOCUMENT_TYPES.items() if key != "application/pdf"}
+for _mime, _extra in (("text/html", ".htm"), ("text/yaml", ".yml"), ("application/yaml", ".yml")):
+    TEXT_TYPES[_mime].add(_extra)
+EXTENDED = {*TEXT_TYPES, "image/webp"}
+TEXT_ONLY = "文本文件只可按页提取、核对或确认后概括文字，不支持图片预览和业务查询。"
 
 TTL = 24 * 3600
 LIMIT = 4
@@ -45,7 +50,8 @@ UNAVAILABLE = "无法核验原附件或授权已失效。请回到原会话，�
 SHEET_ONLY = "表格仅支持核对设备编号后查询智慧照明，不支持预览、提取文字或发送给模型。"
 ERRORS = {
     "sheet": "仅支持单张工作表的 .xlsx，最多 256 KiB。A1 填设备编号或设备编码，A2 或 B1 填文本值。请移除其他数据、公式和链接。",
-    "type": "共享附件只支持 PNG、JPEG 或 PDF。",
+    "type": "当前入口不支持这种共享附件，请改用 PNG、JPEG 或 PDF。",
+    "text_length": "请拆分文本后上传。最多 60 页，按完整行分页，每页最多 4000 字符、12000 字节。",
     "size": "每个文件最多 6 MiB，每次最多 4 份共 12 MiB。",
     "invalid": "文件损坏或实际格式与声明不一致，未读取。",
     "encrypted": "不能读取加密 PDF，请勿发送密码。",
@@ -137,6 +143,10 @@ def sweep(db, now=None):
 
 
 def _run(body, mime, page, op):
+    if mime in TEXT_TYPES:
+        if op not in ("inspect", "text"):
+            raise Refused(TEXT_ONLY)
+        mime = "text/plain"
     if mime == xlsx.MIME and (page != 1 or op not in ("inspect", "lookup") or len(body) > xlsx.MAX_BYTES):
         raise Refused(SHEET_ONLY)
     if (
@@ -182,7 +192,8 @@ def _run(body, mime, page, op):
 
 
 def _name(value, mime, *, web=False):
-    if not isinstance(value, str) or mime not in FORMATS and not (web and mime == xlsx.MIME):
+    if (not isinstance(value, str) or not isinstance(mime, str)
+            or mime not in FORMATS and not (web and mime == xlsx.MIME) and not (not web and mime in TEXT_TYPES)):
         raise Refused(ERRORS["type"])
     name = unicodedata.normalize("NFC", value.strip())
     if (
@@ -200,11 +211,9 @@ def _name(value, mime, *, web=False):
         if suffix != ".xlsx":
             raise Refused(ERRORS["sheet"])
         return name
-    if (
-        suffix
-        and suffix
-        not in {"image/png": {".png"}, "image/jpeg": {".jpg", ".jpeg"}, "application/pdf": {".pdf"}}[mime]
-    ):
+    expected = {"image/png": {".png"}, "image/jpeg": {".jpg", ".jpeg"},
+                "image/webp": {".webp"}, "application/pdf": {".pdf"}, **TEXT_TYPES}
+    if suffix and suffix not in expected[mime]:
         raise Refused(ERRORS["invalid"])
     return name
 
@@ -307,25 +316,16 @@ def _reserve(db, row, ordinal, mime, body, name):
 
 def sheet_allowed(db, subject, route):
     """Only an active Web binding with an approved native lookup route."""
-    from . import conversation_heads as heads, conversation_tool_catalog as catalog, conversation_media_lookup as lookup
-    from .endpoint_instances import instance_key
+    from . import conversation_media_lookup as lookup
 
-    if (not os.environ.get(catalog.ROUTES) or not route or route.get("channel") != "web"
-            or not route.get("credential") or not heads.enabled(db, subject)
-            or not lookup._enabled({"channel": "web", "host": route["hostType"]})):
-        return False
-    host = route["hostType"]
-    approved = []
-    for instance, version in db.execute(
-        """SELECT host_instance_id,host_version FROM agent_host_registrations
-        WHERE user_subject=? AND agent_host=? AND token_id=?
-        AND accepted_level='L3' AND compatibility_status='approved'""",
-        (subject, host, route["credential"]),
-    ):
-        if instance_key(host, instance) == (host, route["instanceId"]):
-            binding = dict(agentHost=host, hostInstanceId=instance, hostVersion=version)
-            approved.extend(r for r in catalog.approved(subject, binding) if r["channel"] == "web")
-    return len(approved) == 1 and all(approved[0].get(k) for k in ("smartlight", "files", "links"))
+    return bool(route and route["channel"] == "web"
+                and conv.approved_tool_route(db, subject, route, "smartlight", "files", "links")
+                and lookup._enabled({"channel": "web", "host": route["hostType"]}))
+
+
+def webp_allowed(db, subject, route):
+    return bool(route and route["channel"] == "web" and enabled("files")
+                and conv.approved_tool_route(db, subject, route, "files"))
 
 
 def web_upload(db, turn, route, files):
@@ -333,6 +333,11 @@ def web_upload(db, turn, route, files):
         return
     sweep(db)
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+    if any(item["content_type"] in EXTENDED for item in files):
+        if (row["channel"] != "web" or row["endpoint"] != route["id"]
+                or any(item["content_type"] in TEXT_TYPES for item in files)
+                or not webp_allowed(db, row["subject"], route)):
+            raise Refused(ERRORS["type"])
     if any(item["content_type"] == xlsx.MIME for item in files):
         if (len(files) != 1 or row["channel"] != "web" or row["endpoint"] != route["id"]
                 or not sheet_allowed(db, row["subject"], route)):
@@ -405,6 +410,9 @@ def telegram_part(db, row, data, route):
     ):
         return False
     name = _name(data.get("fileName"), mime)
+    if mime in EXTENDED and (row["endpoint"] != route["id"]
+                            or not conv.approved_tool_route(db, row["subject"], route, "files")):
+        return False
     part = base64.b64decode(encoded, validate=True)
     if len(part) != min(PART, size - number * PART):
         return False
@@ -473,6 +481,16 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False):
     ).fetchone()
     if not source:
         raise Refused.source_unavailable()
+    if source["mime"] in EXTENDED and not removing:
+        routes = conv.endpoints(db, row["subject"])
+        endpoints = {source["endpoint"]}
+        if "endpoint" in row.keys():
+            endpoints.add(row["endpoint"])
+        for eid in endpoints:
+            approval = conv.approved_tool_route(db, row["subject"], routes.get(eid), "files")
+            if not approval or ("tool_route" in row.keys() and eid == row["endpoint"]
+                                and row["tool_route"] != approval):
+                raise Refused.source_unavailable()
     if source["mime"] == xlsx.MIME and not removing:
         route = conv.endpoints(db, row["subject"]).get(source["endpoint"])
         if source["channel"] != "web" or not sheet_allowed(db, row["subject"], route):
@@ -510,6 +528,11 @@ def valid(db, row, cache=None):
             if use["purpose"] == "local" and not enabled("extraction"):
                 return False
             item = _source(db, row, ref=use["ref"])
+            if item["mime"] in EXTENDED and use["purpose"] == "model":
+                route = conv.endpoints(db, row["subject"]).get(row["endpoint"])
+                approved = conv.approved_tool_route(db, row["subject"], route, "files")
+                if not approved or json.loads(use["proof"])["sent"]["model"] != approved["model"]:
+                    return False
             if item["mime"] == xlsx.MIME and (
                 use["purpose"] not in ("list", "lookup-offer", "lookup")
                 or row["channel"] != "web" or row["endpoint"] != item["endpoint"]
@@ -575,6 +598,8 @@ def _link(db, row, item, page, purpose, proof):
 
 
 def _label(item):
+    if item["mime"] in TEXT_TYPES:
+        return f"第 {item['slot']} 个文件（UTF-8 文本，按行分为 {item['pages']} 页）"
     if item["mime"] == xlsx.MIME:
         return f"第 {item['slot']} 个文件（Excel，仅核对单张工作表的设备字段）"
     return f"第 {item['slot']} 个文件" + (
@@ -651,7 +676,7 @@ def _catalog(db, row):
         try:
             result.append(_source(db, row, ref=item["id"]))
         except Refused:
-            if item["mime"] != xlsx.MIME:
+            if item["mime"] != xlsx.MIME and item["mime"] not in EXTENDED:
                 raise
     return result
 
@@ -813,6 +838,8 @@ def _text_decision(item, page, result, request=None):
         label = f"本地图片识别，仅含识别区域，可能遗漏内容。最低置信度 {display}，请对照原件核对"
         if request is None and (review or score < 0.75):
             raise Refused(ERRORS["unclear"], outcome="decline", reason="media_uncertain")
+    elif result["method"] == "utf8" and item["mime"] in TEXT_TYPES:
+        label = "UTF-8 纯文本，按完整行分页，未解析文档格式"
     elif result["method"] == "pdf":
         label = "仅 PDF 文字层，未识别插图。图中字段可能遗漏或与文字冲突，请核对原页"
     else:
@@ -926,6 +953,8 @@ def resolve(store, claim):
             lines.append(f"可说“按{location}的设备编号查询智慧照明 RTU 详情”或“按{location}的设备编码查询智慧照明告警”。")
         else:
             lines.append("仅本会话可用，保留 24 小时。尚未提取文字或发送给模型。")
+            if any(item["mime"] in TEXT_TYPES for item, _ in files):
+                lines.append(TEXT_ONLY)
             lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
         return direct(
             "已收到\n" + "\n".join(lines),

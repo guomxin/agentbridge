@@ -3,7 +3,7 @@ import { isCancellation, cancellationError } from "./workspace_lifecycle.mjs";
 import { skillTrialTitle, skillTrialBinding } from "./workspace_skill_trial.mjs";
 import { isCurrentOwnOaPendingQuery } from "./workspace_quick_query.mjs";
 import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
-import { XLSX, sheetEntry } from "./workspace_shared_files.mjs";
+import { XLSX, sheetEntry, webpEntry } from "./workspace_shared_files.mjs";
 
 const MAX_COMPOSER_IMAGES = 4;
 const MAX_COMPOSER_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -100,6 +100,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     attach.title = shared ? "添加共享附件，仅保存到本会话" : "添加图片";
     attach.setAttribute("aria-label", shared ? "添加共享附件" : "添加图片");
     picker.accept = shared ? "image/jpeg,image/png,application/pdf" : "image/jpeg,image/png,image/webp";
+    if (shared && webpEntry(state)) picker.accept += ",image/webp";
     if (sheetEntry(state)) {
       picker.accept += ",.xlsx," + XLSX;
       attach.title += "。Excel 限 256 KiB，仅一张表。A1 填设备编号或设备编码，A2 或 B1 填文本值。";
@@ -224,8 +225,9 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         toast("请添加一份不超过 256 KiB 的 .xlsx 文件。", true, "image-size");
         continue;
       }
-      if (shared ? !sheet && !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
-        toast(shared ? "共享附件只支持 PNG、JPEG 和 PDF。" : "仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
+      const webpHost = mimeType === "image/webp" && webpEntry(state);
+      if (shared ? !sheet && !webpHost && !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
+        toast(shared ? "当前入口不支持这种共享附件。" : "仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
         continue;
       }
       if (!file.size || file.size > MAX_COMPOSER_IMAGE_BYTES) {
@@ -241,6 +243,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         if (shared !== state.conversation?.activeId) return;
         scope.assertCurrent();
         if (generation !== attachmentGeneration || state.composerSkillTrial) return;
+        if (shared && webpHost && webpHost !== webpEntry(state)) return;
         if (sheet && (sheetHost !== sheetEntry(state) || state.composerAttachments.length) ||
             state.composerAttachments.some(item => item.mimeType === XLSX)) return;
         // Parallel paste/drop events share the same attachment budget.
@@ -400,6 +403,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       (attachments.length > 0 ? state.conversation?.activeId ? "上传共享附件" : "请处理附加图片中的内容。" : "");
     if (!message) return;
     const shared = Boolean(state.conversation?.activeId);
+    if (shared && !webpEntry(state) && attachments.some(item => item.mimeType === "image/webp")) {
+      toast("当前入口不支持共享 WebP 图片，请返回原入口或移除后重新选择。", true);
+      return;
+    }
     if (attachments.some(item => item.mimeType === XLSX && (!sheetEntry(state) || sheetEntry(state) !== item.sheetHost))) {
       toast("请返回选择表格的网页入口，或移除后重新选择。", true);
       return;

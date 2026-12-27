@@ -1,12 +1,14 @@
 // Only the authenticated page preview endpoint can supply pixels. Never render
 // an uploaded PDF, URL, filename or OCR output as HTML.
 export const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-export function sheetEntry(state) {
+function enabledEntry(state, feature) {
   const conversation = state.conversation;
   return conversation?.activeId && conversation.endpoints?.find(entry =>
-    entry.channel === "web" && entry.activeId === conversation.activeId && entry.xlsxLookup === true &&
+    entry.channel === "web" && entry.activeId === conversation.activeId && entry[feature] === true &&
     entry.instanceId === state.hostChoices?.default_instance_id)?.instanceId;
 }
+export const sheetEntry = state => enabledEntry(state, "xlsxLookup");
+export const webpEntry = state => enabledEntry(state, "sharedWebp");
 
 export function sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage}) {
   const source = state.conversation;
@@ -125,9 +127,10 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     }
     if (used) {
       const note=document.createElement("small");
-      const scope={"text-layer":"仅 PDF 文字层，未核对插图","ocr-regions":"仅本地识别区域","rendered-page":"整页静态渲染图"}[file.coverage];
+      const scope={"utf8-lines":"UTF-8 纯文本，按行分页","text-layer":"仅 PDF 文字层，未核对插图","ocr-regions":"仅本地识别区域","rendered-page":"整页静态渲染图"}[file.coverage];
       note.textContent=label+" · 第 "+file.page+" 页"+(scope ? " · "+scope : "")+(file.model ? " · 模型概括可能省略数字" : "");
-      actions.append(note,button("回查原页",()=>manage("mediaPreview")));
+      actions.append(note);
+      if (file.coverage !== "utf8-lines") actions.append(button("回查原页",()=>manage("mediaPreview")));
       if (file.model) actions.append(button("核对数字",()=>command("numbers")),button("核对原文",()=>command("literal")));
       box.append(actions,preview);
       node.append(box);
@@ -162,13 +165,15 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
       page.append(option);
     }
     page.value="1";
-    actions.append(page,button("预览",()=>manage("mediaPreview")),button("提取文字",()=>command("local")),
-      button("核对数字",()=>command("numbers")),
-      button("概括页图",()=>command("image")),button("概括文字",()=>command("text")),
-      button("移除",()=>manage("mediaDelete")));
+    const textOnly = /^(?:text\/|application\/(?:xml|json|yaml)$)/.test(file.mime);
+    actions.append(page);
+    if (!textOnly) actions.append(button("预览",()=>manage("mediaPreview")));
+    actions.append(button("提取文字",()=>command("local")),button("核对数字",()=>command("numbers")));
+    if (!textOnly) actions.append(button("概括页图",()=>command("image")));
+    actions.append(button("概括文字",()=>command("text")),button("移除",()=>manage("mediaDelete")));
     const note=document.createElement("small");
     function hint() {
-      note.textContent="预览、提取和核对仅在中央处理。可说“提取"+label+"第 "+page.value+" 页的字段「金额」”。模型概括需另行确认。";
+      note.textContent=(textOnly ? "UTF-8 纯文本按完整行分页。" : "预览、提取和核对仅在中央处理。") + "可说“提取"+label+"第 "+page.value+" 页的字段「金额」”。模型概括需另行确认。";
     }
     hint();
     page.addEventListener("change",() => {hide();hint();});

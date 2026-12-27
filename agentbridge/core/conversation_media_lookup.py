@@ -80,6 +80,8 @@ def select(db, claim, question):
     if match := REQUEST.fullmatch(question):
         _route(claim)
         item, page = files._choice(db, claim.row, match)
+        if item["mime"] in files.TEXT_TYPES:
+            raise files.Refused(files.TEXT_ONLY)
         kind = DETAIL if match["task"] == "详情" else ALARMS
         operation = "lookup" if _spreadsheet(item, page, claim.row) else "text"
         return {"job": (operation, dict(item), page, files._read(db, item)), "lookupKind": kind}

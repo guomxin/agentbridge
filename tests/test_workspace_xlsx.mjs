@@ -99,3 +99,34 @@ test("sheet actions request one explicit lookup, never a preview, ordinary extra
   await buttons[2].events.click();
   assert.deepEqual(f.posts,[{action:"mediaDelete",id:"doc1",conversationId:"a",expectedRevision:3,page:1}]);
 });
+
+test("WebP is restricted to the current approved Web route and cannot follow a host switch", async () => {
+  const webp = {name:"样本.webp", type:"image/webp", size:36, content:btoa("RIFF\x18\x00\x00\x00WEBPVP8 ")};
+  const {composer, state, $, sends, errors} = fixture();
+  const route = state.conversation.endpoints[0];
+  await composer.addComposerFiles([webp]);
+  assert.equal(state.composerAttachments.length, 0);
+  route.sharedWebp = true;
+  composer.renderComposerTrial();
+  assert.ok($("#image-input").accept.includes("image/webp"));
+  await composer.addComposerFiles([webp]);
+  assert.equal(state.composerAttachments[0].mimeType, "image/webp");
+  state.hostChoices.default_instance_id = "other";
+  await composer.sendChat({currentTarget:$("#chat-form"), preventDefault(){}});
+  assert.equal(sends.length, 0);
+  assert.match(errors.at(-1), /WebP/);
+});
+
+test("Telegram text files offer local extraction and explicit text consent only", async () => {
+  const f = fixture();
+  const message = {role:"user", seq:3, sharedFiles:[{mime:"text/html",id:"receipt",number:3,
+    name:"样本.html",pages:2,bytes:321,expires:Date.now()/1000 + 600}]};
+  f.state.conversation.messages = [message];
+  const node = f.document.createElement("article");
+  sharedFiles({...f, message, node});
+  const buttons = descendants(node).filter(n => n.tag === "button");
+  assert.deepEqual(buttons.map(button => button.textContent), ["提取文字","核对数字","概括文字","移除"]);
+  await buttons[2].events.click();
+  assert.equal(f.sends[0][0], "把第 3 个文件第 1 页的文字发给模型");
+  assert.deepEqual(f.posts, []);
+});

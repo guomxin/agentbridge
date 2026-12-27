@@ -132,6 +132,14 @@ class SkillJobExecutor:
         # One bounded retry for transport-valid but malformed text. Regenerate
         # from the original material; never promote model output to instructions.
         calls = json.loads(job['progress_json'])
+        def invalid_output(reason):
+            # Only a completed response rejected here can authorize a later
+            # explicit retry. A provider error string is never a receipt.
+            if job.get('request_key', '').startswith('unified:generation:'):
+                calls[-1]['invalid_output_attempt'] = job['attempts']
+                self._dependencies.active(job, calls)
+            return ValueError(reason)
+
         for attempt in range(2):
             self._dependencies.active(job)
             started = time.monotonic()
@@ -147,10 +155,10 @@ class SkillJobExecutor:
                 value = json.loads(raw)
                 break
             except ValueError as exc:
-                if attempt: raise ValueError('生成结果不是有效 JSON，请重试') from exc
+                if attempt: raise invalid_output('生成结果不是有效 JSON，请重试') from exc
                 system += '\n上次输出未通过 JSON 解析。请重新生成完整 JSON，属性名和字符串使用双引号，字符串内换行必须转义。'
         if not isinstance(value, dict) or value.get('kind') not in {'method', 'preference', 'fact', 'none'}:
-            raise ValueError('生成分类无效')
+            raise invalid_output('生成分类无效')
         summary = str(value.get('summary', ''))[:1000]
         stats = progress_stats('generation', payload, calls, uncertain=job['attempts'] > 1)
         if value['kind'] != 'method':
@@ -159,7 +167,7 @@ class SkillJobExecutor:
         try:
             proposal = SkillProposal.model_validate(value.get('proposal')).model_dump(exclude_none=True)
         except ValidationError as exc:
-            raise ValueError('模型生成的方法字段不完整，请补充需求后重试') from exc
+            raise invalid_output('模型生成的方法字段不完整，请补充需求后重试') from exc
         matches = self._dependencies.similar(job['owner_subject'], proposal['name'] + proposal['description'], exclude=payload['draft_id'])
         if payload['automatic'] and matches:
             # Validate before keeping a candidate, including privacy and dependency checks.

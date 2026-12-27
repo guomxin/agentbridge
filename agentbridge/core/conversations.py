@@ -559,13 +559,38 @@ def view(db, subject, routes, *, service=None, before=None):
     )
 
 
+def approved_tool_route(db, subject, route, *switches):
+    """Verify the current personal registration and the exact enabled channel."""
+    import os
+    from . import conversation_tool_catalog as catalog
+    from .endpoint_instances import instance_key
+
+    if (not os.environ.get(catalog.ROUTES) or not route or not route.get("credential")
+            or not route.get("hostType") or not route.get("instanceId") or not heads.enabled(db, subject)):
+        return None
+    host = route["hostType"]
+    approved = []
+    for instance, version in db.execute(
+        """SELECT host_instance_id,host_version FROM agent_host_registrations
+        WHERE user_subject=? AND agent_host=? AND token_id=?
+        AND accepted_level='L3' AND compatibility_status='approved'""",
+        (subject, host, route["credential"]),
+    ):
+        if instance_key(host, instance) == (host, route["instanceId"]):
+            binding = dict(agentHost=host, hostInstanceId=instance, hostVersion=version)
+            approved.extend(r for r in catalog.approved(subject, binding) if r["channel"] == route["channel"])
+    if len(approved) == 1 and all(approved[0].get(k) for k in switches):
+        return approved[0]
+
+
 def _participant(db, subject, route, status, approved):
-    from .conversation_media import sheet_allowed
+    from .conversation_media import sheet_allowed, webp_allowed
 
     eid = route["id"]
     cid = status["active"]
     member = bool(cid and eid in members(db, cid))
     return dict(activeId=cid if member else None, approved=eid in approved,
+                **({"sharedWebp": True} if member and webp_allowed(db, subject, route) else {}),
                 **({"xlsxLookup": True} if member and sheet_allowed(db, subject, route) else {}),
                 paused=route["channel"] == "telegram" and heads.paused(db, subject, eid))
 

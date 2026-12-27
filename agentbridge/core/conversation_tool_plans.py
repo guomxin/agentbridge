@@ -1,0 +1,338 @@
+"""Shared entry to the central planning compiler and the owning user's durable plans."""
+from datetime import datetime, timezone
+import re
+
+from pydantic import TypeAdapter
+
+from .chat_mirror import public_mirror_text
+from .conversation_tool_catalog import _tool, digest, unquoted
+from .conversation_tool_oa import _consented, pin as oa_pin
+from .conversation_worklog import _authority as plan_authority
+from .oa_query_temporal import normalize_oa_query_temporal
+from .planning_catalog import discover_planning_catalog, filter_planning_examples
+from .planning_policy import compile_temporal_constraints
+from .store_transactions import store_transaction
+from .task_plan_validation import TaskPlanConstraintsInput, TaskPlanStepInput, serialize_task_plan_steps
+from .task_plans import ACTIVE_PLAN_STATES, TaskPlanNotFound
+
+
+_PREFIX = "agentbridge_task_plan_"
+CATALOG, GET, CANCEL, PREPARE = KEYS = tuple(_PREFIX + k for k in ("catalog", "get", "cancel", "prepare"))
+SINGLE_ONLY = {CANCEL, PREPARE}
+
+
+def topic(message):
+    return bool(re.search(r"任务计划|持久计划|编排(?:计划|动作|能力)|计划(?:编号|目录|状态|进度|详情)"
+                          r"|(?:取消|停止|终止)计划\s*[a-z0-9_-]{16,}|plan[_ -]?id", message, re.I))
+
+
+# History needs separate read consent. Legacy draft accepts one exact source only.
+# A registry insertion, a read-labelled export or a write scope cannot enlarge this set.
+_HISTORY, _REPORT = "oa.workflow.history.query", "oa_history_report.v1"
+_LEGACY = "work_items_to_log_draft.v1"
+_SOURCES = {"oa.workflow.sent.list": "已发", "oa.workflow.done.list": "已办", _HISTORY: "历史"}
+_TRANSFORMS = {"merge_work_items.v1", "work_items_to_log_draft.v2", _LEGACY, _REPORT}
+_PERIODS = {"今天": "current_day", "昨天": "previous_day", "前天": "day_before_yesterday",
+            "上周": "previous_calendar_week", "本周": "current_calendar_week",
+            "上月": "previous_calendar_month", "上个月": "previous_calendar_month",
+            "本月": "current_calendar_month", "这个月": "current_calendar_month"}
+_ID = dict(type="string", minLength=16, maxLength=128)
+_V1 = "agentbridge.task-plan.proposal.v1"
+_VERSION = "agentbridge.task-plan.proposal.v2"
+_REV = dict(type="string", pattern=r"^sha256:[0-9a-f]{64}$")
+_STEPS = TypeAdapter(list[TaskPlanStepInput])
+_STEP_SCHEMA = _STEPS.json_schema()
+_CONSTRAINTS = TaskPlanConstraintsInput.model_json_schema()
+_DEFS = {**_STEP_SCHEMA.pop("$defs"), **_CONSTRAINTS.pop("$defs")}
+_TOOLS = {t["name"]: t for t in (
+    _tool(CATALOG, "查看本人可编排的只读来源和转换。摘要按 nextCursor 翻页。启动前逐项查 detail，"
+          "大合同按 input、output、planning 分节读取，沿用 catalogRevision。",
+          view=dict(type="string", enum=["summary", "detail"]),
+          kind=dict(type="string", enum=["capability", "transform"]),
+          section=dict(type="string", enum=["all", "input", "output", "planning"]),
+          system=dict(type="string", maxLength=64), cursor=dict(type="string", maxLength=2048), expected_revision=_REV),
+    _tool(GET, "按本人提供的 plan_id 或本轮启动回执核查计划和逐步状态。", ["plan_id"], plan_id=_ID),
+    _tool(CANCEL, "只按本人明确指令取消指定计划。仅阻止后续步骤，不能撤回已发生的业务。",
+          ["plan_id"], plan_id=_ID),
+    _tool(PREPARE, "根据本人明确指定的 OA 已办或已发，启动只读计划。默认 v2 要求 constraints.temporal 和完整合同。历史报告须明确同意标为已读。"
+          "v1 仅允许单来源显式日期和 /items 绑定，不传 constraints。禁止业务写入。", ["goal", "steps", "expected_revision"],
+          goal=dict(type="string", minLength=1, maxLength=500), expected_revision=_REV,
+          steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12}, schema_version=dict(type="string", enum=[_V1, _VERSION]),
+          constraints=_CONSTRAINTS),
+)}
+_TOOLS[CATALOG]["parameters"]["properties"]["name"] = dict(type="string", maxLength=160)
+_TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
+
+
+def _identity(service, subject, credential, scopes=()):
+    identity = service._task_plan_authority_resolver(credential, set(scopes))
+    if (not identity or identity["user_subject"] != subject or identity["token_id"] != credential
+            or set(scopes) - set(identity["scopes"])):
+        raise PermissionError
+    return identity
+
+
+def definitions(service, subject, credential, route):
+    if route.get("plans") is not True:
+        return []
+    identity = _identity(service, subject, credential)
+    result = [_TOOLS[CATALOG], _TOOLS[GET]]
+    if route.get("planManage") is True:
+        result.append(_TOOLS[CANCEL])
+        if route.get("oa") is True and "oa:read" in identity["scopes"]:
+            result.append(_TOOLS[PREPARE])
+    return result
+
+
+def pin(service, subject, credential, route):
+    identity = _identity(service, subject, credential)
+    grant = service.user_grants.get(subject) or {}
+    return digest([subject, "plans", grant.get("revision"), sorted(identity["scopes"]),
+                   oa_pin(service, subject, credential, {"oa": True})])
+
+
+def _catalog(service, subject, credential, route):
+    identity = _identity(service, subject, credential)
+    catalog = service.planning_catalog(user_subject=subject, granted_scopes=identity["scopes"])
+    catalog["capabilities"] = [c for c in catalog["capabilities"]
+                               if route.get("oa") is True and c["name"] in _SOURCES
+                               and c["effect"] == "read" and not c["mayRequireTrustedInteraction"]]
+    catalog["transforms"] = [t for t in catalog["transforms"]
+                             if catalog["capabilities"] and t["name"] in _TRANSFORMS
+                             and t["deterministic"] and not t["networkAccess"]]
+    for transform in catalog["transforms"]:
+        if transform["name"] == _REPORT:
+            transform["allowedSourceCapabilities"] = [_HISTORY]
+            transform["description"] += "需本人另行同意将事项标为已读。"
+    filter_planning_examples(catalog)
+    return catalog
+
+
+def validate(key, args):
+    if key not in _TOOLS:
+        raise PermissionError
+    spec = _TOOLS[key]["parameters"]
+    if (not isinstance(args, dict) or set(args) - spec["properties"].keys()
+            or not set(spec["required"]).issubset(args)):
+        raise ValueError
+    for field, value in args.items():
+        if field in ("steps", "constraints"):
+            continue
+        rule = spec["properties"][field]
+        if (not isinstance(value, str) or public_mirror_text(value) != value
+                or len(value) > rule.get("maxLength", 256) or len(value) < rule.get("minLength", 1)
+                or "enum" in rule and value not in rule["enum"]
+                or "pattern" in rule and not re.fullmatch(rule["pattern"], value)):
+            raise ValueError
+    if key in (GET, CANCEL) and not re.fullmatch("[a-zA-Z0-9_-]{16,128}", args["plan_id"]):
+        raise ValueError
+    if key == PREPARE:
+        if not isinstance(args["steps"], list) or not 2 <= len(args["steps"]) <= 12:
+            raise ValueError
+        _STEPS.validate_python(args["steps"], strict=True)
+        if args.get("schema_version") == _V1:
+            if "constraints" in args:
+                raise ValueError
+        elif not TaskPlanConstraintsInput.model_validate(args.get("constraints"), strict=True).temporal:
+            raise ValueError
+
+
+def _proposal(service, owner, credential, row, state, args):
+    prompt = unquoted(state["view"]["prompt"]).strip()
+    if (not re.match(r"^(?:请|帮我|为我|现在|直接|我要|我想|\s)*(?:创建并|生成并|新建并)?(?:启动|执行|运行)", prompt)
+            or re.search(r"不|别|未|禁止|取消|撤回|如果|假设|如何|是否|[?？]|吗", prompt)):
+        raise ValueError
+    catalog = _catalog(service, owner, credential, state["route"])
+    revision = args["expected_revision"]
+    if discover_planning_catalog(catalog)["catalogRevision"] != revision:
+        raise ValueError
+    steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
+    seen = state["private"].get("contracts", {})
+    selected = set()
+    version = args.get("schema_version", _VERSION)
+    history = any(s.get("capabilityName") == _HISTORY for s in steps)
+    if version == _V1 or history:
+        source, terminal = steps
+        expected = {"step": source["stepKey"], "pointer": "/items"}
+        if history:
+            expected = {**expected, "mode": "single", "pointer": ""}
+        if (history and version != _VERSION or source["kind"] != "capability"
+                or terminal.get("transformName") != (_REPORT if history else _LEGACY)
+                or terminal.get("dependsOn") != [source["stepKey"]]
+                or terminal.get("bindings") != {("report" if history else "items"): expected}):
+            raise ValueError
+    elif any(s.get("transformName") in (_REPORT, _LEGACY) for s in steps):
+        raise ValueError
+    for step in steps:
+        kind = step["kind"]
+        name = step.get("capabilityName") or step["transformName"]
+        if (not any(entry["name"] == name for entry in catalog["capabilities" if kind == "capability" else "transforms"])
+                or set(seen.get(revision, {}).get(name, [])) != {"input", "output", "planning"}):
+            raise ValueError
+        fields = step.get("arguments", {})
+        if "confirmedSelection" in fields or "confirmedSelection" in step.get("bindings", {}):
+            raise PermissionError
+        if kind == "capability":
+            allowed = {"limit"}
+            selection = name
+            if history:
+                allowed.update({"collection", "temporal"})
+                if (fields.get("collection") not in ("done", "sent") or "历史" not in prompt
+                        or not _consented(state["view"]["prompt"], state, fields)):
+                    raise ValueError
+                selection = "oa.workflow." + fields["collection"] + ".list"
+            elif version == _V1:
+                allowed.update({"start_date", "end_date"})
+            if selection in selected or step.get("bindings") or set(fields) - allowed:
+                raise ValueError
+            selected.add(selection)
+            if "limit" in fields and (type(fields["limit"]) is not int or not 1 <= fields["limit"] <= 1000):
+                raise ValueError
+            service.user_grants.require_capability(owner, name, fields)
+        elif fields:
+            raise ValueError
+    if not selected or selected != {name for name, label in _SOURCES.items() if name != _HISTORY and label in prompt}:
+        raise ValueError
+    proposal = dict(schemaVersion=version, goal=args["goal"], steps=steps)
+    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
+    periods = [v for k, v in _PERIODS.items() if k in prompt]
+    dates = re.findall(r"\d{4}-\d\d-\d\d", prompt)
+    if len(periods) > 1 or periods and dates or not periods and len(dates) not in (1, 2):
+        raise ValueError
+    wanted = (normalize_oa_query_temporal({"kind": periods[0]}, accepted_at=accepted)["absoluteRange"]
+              if periods else {"start": dates[0], "end": dates[-1]})
+    if version == _V1:
+        fields = steps[0].get("arguments", {})
+        if (fields.get("start_date"), fields.get("end_date")) != (wanted["start"], wanted["end"]):
+            raise ValueError
+        normalize_oa_query_temporal({"kind": "absolute_range", **wanted}, accepted_at=accepted)
+        return proposal, _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
+    proposal["constraints"] = args["constraints"]
+    compiled, context = compile_temporal_constraints(proposal, accepted_at=accepted)
+    if not context or context["absoluteRange"] != wanted:
+        raise ValueError
+    # Preserve the accepted dates when a turn crosses local midnight before task creation.
+    compiled["constraints"] = {"temporal": {"kind": "absolute_range", **wanted}}
+    scopes = service.task_plan_required_scopes(compiled)
+    return compiled, _identity(service, owner, credential, scopes)
+
+
+def preflight(service, subject, credential, row, state, key, args):
+    validate(key, args)
+    prompt = state["view"]["prompt"]
+    if (row["subject"] != subject or state["route"].get("plans") is not True
+            or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
+            or not topic(prompt) and state.get("domain") != "plans"):
+        raise PermissionError
+    _identity(service, subject, credential)
+    if key in SINGLE_ONLY and (state["route"].get("planManage") is not True or state["private"].get("planCommand")):
+        raise PermissionError
+    if key == PREPARE:
+        return _proposal(service, subject, credential, row, state, args)
+    if key == CANCEL:
+        if not re.fullmatch(r"(?:请|帮我|为我|现在|\s)*(?:取消|停止|终止)\s*(?:我的|这个|该)?(?:任务|持久)?计划"
+                            r"(?:编号)?[\s:：]*" + re.escape(args["plan_id"]) + r"[。！!\s]*", prompt):
+            raise ValueError
+    if key == GET and args["plan_id"] != state["private"].get("planId"):
+        if not re.search(r"(?<![a-zA-Z0-9_-])" + re.escape(args["plan_id"]) + r"(?![a-zA-Z0-9_-])", prompt):
+            raise ValueError
+
+
+def _start(service, host, row, proposal, identity, check_current):
+    subject = row["subject"]
+    key = "shared-plan:" + row["id"]
+    check_current()
+    with store_transaction(service.tasks) as db:
+        endpoint = db.execute("""SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=?
+            AND user_subject=? AND state='active' AND agent_host=? AND client_type=?""",
+            (row["endpoint"], subject, host["agentHost"], row["channel"])).fetchone()
+        if not endpoint:
+            raise PermissionError
+        task, reused = service.tasks.ensure_task(
+            user_subject=subject, agent_host=host["agentHost"], host_task_key=key, origin_endpoint_id=row["endpoint"],
+            active_conversation_ref=endpoint[0], title="本人 OA 事项只读汇总", connection=db)
+        if reused:
+            raise PermissionError  # A lost reply must not advance or retry the previous plan.
+        tid = task["task_id"]
+        lease = service.host_contract.acquire_coordinator_lease(
+            task_id=tid, user_subject=subject, host_instance_id=host["hostInstanceId"],
+            agent_host=host["agentHost"], lease_seconds=600, connection=db)
+    try:
+        identity = plan_authority(service, subject, task, identity["token_id"], lease["version"], proposal)
+        check_current()
+        result = service.prepare_task_plan(
+            user_subject=subject, task_id=tid, proposal=proposal, granted_scopes=identity["scopes"],
+            authority_identity=identity, coordinator_lease_version=lease["version"], idempotency_key=key)
+        return result["plan"]["planId"]
+    except Exception:
+        with store_transaction(service.tasks) as db:
+            if db.execute("""SELECT 1 FROM agent_tasks WHERE task_id=? AND user_subject=? AND status='active'
+                        AND NOT EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=?)
+                        AND NOT EXISTS (SELECT 1 FROM task_operations WHERE task_id=?)
+                        AND NOT EXISTS (SELECT 1 FROM task_interactions WHERE task_id=?)""",
+                        (tid, subject, tid, tid, tid)).fetchone():
+                service.tasks.fail_task(task_id=tid, user_subject=subject, error_code="SHARED_PLAN_NOT_CREATED",
+                                        message="未能启动只读计划。", connection=db)
+        raise
+
+
+def _get(service, owner, credential, pid):
+    plan = service.get_task_plan(user_subject=owner, plan_id=pid)["plan"]
+    if plan["planId"] != pid:
+        raise PermissionError
+    for step in plan["steps"]:
+        if step.get("capabilityName"):
+            _identity(service, owner, credential, service.planning_required_scopes(step["capabilityName"]))
+    return plan
+
+
+def _status(plan):
+    # Result projections, prompts, operation/interaction ids and raw downstream errors stay private.
+    result = {key: plan[key] for key in ("planId", "revision", "state", "stepCounts", "createdAt", "updatedAt",
+                                        "finishedAt", "effectOutcome", "terminalReason")}
+    result["steps"] = [{k: step[k] for k in ("ordinal", "kind", "capabilityName", "transformName",
+                                             "systemId", "effect", "state", "errorCode")} for step in plan["steps"]]
+    projection = plan.get("resultProjection") or {}
+    if projection.get("kind") == "oa_history_report":
+        report = projection.get("result") or {}
+        result["report"] = {k: report.get(k) for k in ("state", "collection", "source_complete", "total")}
+        result["report"]["delivery_complete"] = False
+    if (plan["state"] == "succeeded" and plan["effectOutcome"] == "preview_ready"
+            and projection.get("kind") == "private_draft" and projection.get("visibility") == "user_private"):
+        public = projection.get("result") or {}
+        result["preview"] = {k: public[k] for k in ("included_count", "source_count") if type(public.get(k)) is int}
+        result["preview"]["nextStep"] = "仅在工作台原任务核对草稿正文，未提交。"
+    return result
+
+
+def execute(service, host, credential, row, state, key, args, call_id, *, check_current):
+    owner = row["subject"]
+    if state["binding"] != {k: host[k] for k in state["binding"]}:
+        raise PermissionError
+    validated = preflight(service, owner, credential, row, state, key, args)
+    private = state["private"]
+    if key == CATALOG:
+        catalog = _catalog(service, owner, credential, state["route"])
+        result = discover_planning_catalog(catalog, **args)
+        if "contract" in result:
+            seen = private.setdefault("contracts", {}).setdefault(result["catalogRevision"], {})
+            seen[result["name"]] = sorted(set(seen.get(result["name"], [])) | set(result["completeSections"]))
+        return {"status": "succeeded", "result": result}
+    try:
+        if key == PREPARE:
+            if (service.sessions.find(user_subject=owner, system_id="oa") or {}).get("state") != "active":
+                return {"status": "login_required", "nextStep": "登录 OA"}
+            private["planCommand"] = key
+            pid = _start(service, host, row, *validated, check_current)
+            private["planId"] = pid
+        else:
+            pid = args["plan_id"]
+        plan = _get(service, owner, credential, pid)
+        if key == CANCEL and plan["state"] in ACTIVE_PLAN_STATES:
+            check_current()
+            private["planCommand"] = key
+            service.cancel_task_plan(user_subject=owner, plan_id=pid)
+            plan = _get(service, owner, credential, pid)
+        return {"status": "succeeded", "result": {"plan": _status(plan)}}
+    except TaskPlanNotFound:
+        return {"status": "not_found"}

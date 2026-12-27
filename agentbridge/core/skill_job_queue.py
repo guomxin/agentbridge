@@ -124,7 +124,7 @@ class SkillJobQueue:
                 (owner,),
             )]}
 
-    def cancel(self, owner, job_id):
+    def cancel(self, owner, job_id, *, check_job=None):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute(
@@ -133,6 +133,8 @@ class SkillJobQueue:
             ).fetchone()
             if not row:
                 raise KeyError('后台任务不存在或不可访问')
+            if check_job is not None:
+                check_job(db, row)
             if row['state'] in {'queued', 'running'}:
                 db.execute(
                     "UPDATE skill_jobs SET state='canceled',claim_token=NULL,updated_at=? WHERE job_id=?",
@@ -141,7 +143,18 @@ class SkillJobQueue:
                 self._event(db, owner, 'job.canceled', job_id, {})
         return self.jobs(owner, job_id)
 
-    def retry(self, owner, job_id, *, validate_target=None):
+    @staticmethod
+    def rejected_generation(row):
+        progress = json.loads(row['progress_json'])
+        return bool(row['kind'] == 'generation' and row['state'] == 'failed'
+                    and row['result_json'] is None and not row['claim_token']
+                    and row['error'] and row['error'] != '原生成结果待核实，不能重试'
+                    and 0 < row['attempts'] < 3 and isinstance(progress, list) and progress
+                    and isinstance(progress[-1], dict) and progress[-1].get('kind') == 'generation_call'
+                    and type(progress[-1].get('invalid_output_attempt')) is int
+                    and progress[-1]['invalid_output_attempt'] == row['attempts'])
+
+    def retry(self, owner, job_id, *, validate_target=None, check_job=None):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute(
@@ -150,6 +163,10 @@ class SkillJobQueue:
             ).fetchone()
             if not row:
                 raise KeyError('后台任务不存在或不可访问')
+            if check_job is not None:
+                check_job(db, row)
+            if row['request_key'].startswith('unified:generation:') and not self.rejected_generation(row):
+                raise ValueError('原生成结果未证实失败，不能重试')
             if row['state'] != 'failed' or row['attempts'] >= 3:
                 raise ValueError('仅可重试失败任务，最多尝试三次')
             payload = json.loads(row['payload_json'])
@@ -198,6 +215,13 @@ class SkillJobQueue:
     def claim(self):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            # A shared generation may already have reached its original model.
+            # An expired lease is not proof of failure and cannot be replayed.
+            db.execute(
+                "UPDATE skill_jobs SET state='failed',error='原生成结果待核实，不能重试',claim_token=NULL "
+                "WHERE kind='generation' AND request_key GLOB 'unified:generation:*' "
+                "AND state='running' AND lease_until<?", (self._timestamp(),),
+            )
             db.execute(
                 "UPDATE skill_jobs SET state='failed',error='工作进程中断，已达重试上限',claim_token=NULL "
                 "WHERE state='running' AND lease_until<? AND attempts>=3",

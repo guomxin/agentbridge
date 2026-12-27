@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { conversationCall, digest } from "./conversation-turn.js";
-import { readTelegramMedia } from "./telegram-media-projection.js";
+import { readTelegramMedia, supportedTelegramMedia } from "./telegram-media-projection.js";
 
 // Consume only the SDK's matched private reception and its local inbound files.
 // Do not run the legacy media publisher, fetch links or stage a native prompt.
@@ -14,7 +14,8 @@ export function sharedUpload(event, input, id) {
       || !Array.isArray(paths) || paths.length>4 || !Array.isArray(actual)
       || actual.length !== paths.length || paths.some((p,i)=>typeof p!=="string" || p!==actual[i])) return;
   const files=paths.map((localPath,i)=>({localPath,mimeType:types[i]??meta.mediaType}));
-  if (files.some(f=>!["application/pdf","image/png","image/jpeg"].includes(f.mimeType))) return;
+  if (files.some(f=>!supportedTelegramMedia(f.mimeType))) return;
+  const extended = files.some(f=>!["application/pdf","image/png","image/jpeg"].includes(f.mimeType));
   // Only a human caption reproduced on both trusted surfaces is eligible.
   const raw=String(input.BodyForCommands || input.RawBody || "").trim();
   const caption=raw && raw===event.content?.trim() && !raw.startsWith("/") && !raw.includes("<media:")
@@ -22,7 +23,7 @@ export function sharedUpload(event, input, id) {
   const message="上传共享附件"+caption;
   const group=meta.mediaGroupId || input.MediaGroupId;
   const album=group || files.length>1 ? digest("album:"+(group||id)) : undefined;
-  return {message,files,intent:{kind:"media",inputHash:digest(message),count:files.length,...(album?{album}:{})}};
+  return {message,files,intent:{kind:"media",inputHash:digest(message),count:files.length,...(album?{album}:{}),...(extended?{extendedMedia:true}:{})}};
 }
 
 export async function appendUpload(api,client,scope,files) {

@@ -83,7 +83,7 @@ def _may_have_reached_host(error: GatewayRequestError) -> bool:
         "GATEWAY_TIMEOUT",
     }
 
-def _validated_chat_attachments(values: list[dict] | None, *, shared=False, sheet=False) -> list[dict]:
+def _validated_chat_attachments(values: list[dict] | None, *, shared=False, sheet=False, webp=False) -> list[dict]:
     if values is None:
         return []
     if not isinstance(values, list) or len(values) > MAX_CHAT_ATTACHMENTS:
@@ -105,7 +105,8 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
                     or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3)):
                 raise ValueError("请单独上传一份不超过 256 KiB 的 .xlsx 文件。")
             signature = (xlsx.SIGNATURE, ".xlsx")
-        elif shared and mime_type not in {"image/png","image/jpeg","application/pdf"}:
+        elif shared and mime_type not in {"image/png","image/jpeg","application/pdf"} and not (
+                webp and mime_type == "image/webp"):
             raise ValueError("共享附件只支持 PNG、JPEG 或 PDF。")
         if signature is None:
             raise ValueError("chat attachment type is unsupported")

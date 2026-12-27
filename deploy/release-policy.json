@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": ["100ee362b50b"],
+  "compatibleFrom": ["20502e99832f"],
   "dataCompatibility": "no-migration",
-  "reason": "Narrow the initial read of a staged result to verified references and validate pagination within the current turn. The four database schemas and stored checkpoint format are unchanged."
+  "reason": "Shared tool and private message adapters use existing turn receipts, task, skill and plan storage. No change to any of the four database schemas. The new routes require explicit approval."
 }

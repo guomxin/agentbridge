@@ -27,6 +27,12 @@ _RESUME = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上�
 _START = re.compile(r"^(?:请)?(分阶段分析|连续只读分析)[，。,:：；;\n]")
 _PAUSE = re.compile(r"[，。；,;\n](?:查完|查询|取得结果|第一组查完)后?暂停(?:分析)?(?:[，。！,;；\n!]|$)")
 _NO_REUSE = re.compile(r"翻译|复述|示例|举例|假设|不要|请勿|不允许|不查|不保存|不暂停|不记录|禁止|刷新|重查|重新查")
+_COUNT = re.compile(
+    r"(?:请)?(?:连续只读分析[，。,:：；;\n]\s*)?(?:请)?查(?:询)?智慧照明\s*RTU\s*状态列表的?前\s*([1-9]|10)\s*页"
+    r"[，,。]\s*每页\s*([1-9]|[1-4][0-9]|50)\s*条[，,。]\s*只(?:统计|汇总)(?:实际)?返回(?:的)?条数[。！!]?",
+    re.IGNORECASE,
+)
+_RTU = "smartlight_rtu_status_list"
 _UNAVAILABLE = "上次只读分析未完整展示、已失效或已被接续。本轮未重查，请重新指定范围。"
 
 
@@ -81,6 +87,18 @@ def start(db, service, row, state, audience):
         return True
     if not route.get("links"):
         return False
+    # A count-only request has a finite, explicit scope. Keep the original tool
+    # and call IDs, but avoid spending the host context on hundreds of device rows.
+    count = _COUNT.fullmatch(message.strip())
+    if (count and route.get("smartlight") and _RTU in state["index"]
+            and state["domain"] in (None, "smartlight") and not store.joined(db, row["id"])):
+        pages, size = map(int, count.groups())
+        state["analysis"] = dict(mode="count", pages=pages, size=size, counts={},
+                                 grant=service.user_grants.get(row["subject"])["revision"])
+        state["private"]["analysisRead"] = True
+        view["system"] += (f"\n仅统计各页实际返回条数。请一次发出第 1 至 {pages} 页的调用，"
+                           f"每页只调用一次，size 固定为 {size}。中央会核对并汇总，勿自行估算总数。")
+        return True
     text = catalog.unquoted(message).strip()
     match = _START.match(text)
     if not match or not _START.match(message.strip()) or _NO_REUSE.search(text):
@@ -110,6 +128,8 @@ def _key(call):
 
 def valid_answer(state, answer):
     analysis = state.get("analysis") or {}
+    if analysis.get("mode") == "count":
+        return answer == state.get("direct")
     if analysis.get("mode") != "resume" or not analysis.get("readKeys"):
         return True
     text = answer.strip()
@@ -121,6 +141,15 @@ def valid_answer(state, answer):
 def preflight(state, calls):
     analysis = state.get("analysis")
     if not analysis:
+        return
+    if analysis["mode"] == "count":
+        seen = set(analysis["counts"])
+        for call in calls:
+            args = call["args"]
+            if (call["key"] != _RTU or set(args) != {"page", "size"} or args["size"] != analysis["size"]
+                    or not 1 <= args["page"] <= analysis["pages"] or str(args["page"]) in seen):
+                raise PermissionError
+            seen.add(str(args["page"]))
         return
     seen = set()
     for call in calls:
@@ -145,6 +174,8 @@ def reuse(state, call):
 
 def pause(db, state, claim, outputs):
     analysis = state.get("analysis")
+    if analysis and analysis["mode"] == "count":
+        return _count(state, claim, outputs)
     if analysis and analysis.get("readKeys"):
         if not outputs or any(page.get("resultRef") not in analysis["readKeys"] for page in outputs):
             raise PermissionError
@@ -171,6 +202,33 @@ def pause(db, state, claim, outputs):
     label = catalog.LABELS[state["domain"]]
     return (f"已完成{label}的 {len(data)} 项只读查询，按要求暂停，尚未归纳。"
             f"请在北京时间 {_local(expires)} 前在本会话发送“继续分析”，可换宿主。")
+
+
+def settled_page(output, page, size):
+    """Check the returned window before recording any foreground or background total."""
+    result = output.get("result") or {}
+    items = result.get("items")
+    if (output.get("status") != "succeeded" or type(result.get("page")) is not int
+            or result["page"] != page or type(result.get("size")) is not int or result["size"] != size
+            or not isinstance(items, list) or len(items) > size or not all(isinstance(i, dict) for i in items)):
+        raise PermissionError
+    return dict(page=page, count=len(items), digest=catalog.digest(output))
+
+
+def _count(state, claim, outputs):
+    analysis = state["analysis"]
+    counts, pages, size = analysis["counts"], analysis["pages"], analysis["size"]
+    for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
+        if output.get("status") != "succeeded":
+            return "本次分页查询未完整成功，未计算合计。"
+        page = call["args"]["page"]
+        count = settled_page(output, page, size)["count"]
+        counts[str(page)] = count
+        # The receipt hashes the original result. Only this projection enters the next model call.
+        outputs[i] = dict(status="succeeded", result=dict(page=page, size=size, count=count))
+    if len(counts) == pages:
+        return f"智慧照明 RTU 状态列表前 {pages} 页，每页请求 {size} 条，实际合计返回 {sum(counts.values())} 条。"
+    state["view"]["tools"] = list(catalog.visible(state).values())
 
 
 def _remember(db, claim, state, reads):

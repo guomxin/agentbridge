@@ -64,7 +64,7 @@ def conversation(tmp_path, monkeypatch):
 
     numbers = count(50)
 
-    def start(eid, prompt, *, attachment=None, direct=False):
+    def start(eid, prompt, *, attachment=None, direct=False, capture_open=False):
         from agentbridge.core import conversation_media as media
         route = routes[eid]
         host, token = identities[route["hostType"]]
@@ -94,6 +94,8 @@ def conversation(tmp_path, monkeypatch):
         opened = op("open", message=prompt, hasExtras=False, skillProtocol=1,
                     contextProtocol=1, proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)
         assert opened["mode"] == "shared" and opened["history"] == []
+        if capture_open:
+            return op, opened
         if direct:
             assert "toolSession" not in opened
             answer = opened["directReply"]

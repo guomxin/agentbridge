@@ -15,6 +15,8 @@ const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const bodyKeys=item=>Array.from({length:item.bodyCount||0},(_,index)=>`${item.bodyPrefix}:${index}`);
 const PERMANENT_MEDIA_REJECTION=/(?:Original message predates the current authorization|Original received source cannot be replaced|Original media receipt identity or content changed|Invalid original media identity|Unsupported original media metadata|Original message exceeds total media budget|Original image signature does not match|Original PDF signature does not match|Original text file must be UTF-8|Invalid original text document|Received time is in the future|Original platform second does not prove the current grant)/i;
 
+export const supportedTelegramMedia = mime => TYPES.has(mime);
+
 function toolErrorText(result){
   if(!result || result.isError!==true)return '';
   if(typeof result.error==='string')return result.error;

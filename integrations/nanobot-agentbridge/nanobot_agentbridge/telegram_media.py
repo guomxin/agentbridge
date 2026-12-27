@@ -182,10 +182,10 @@ def shared_intake(msg):
         _,mime=_select(msg)
     except MediaError:
         return {"kind":"unsupported"},None
-    if mime not in ("image/png","image/jpeg","application/pdf"):
-        return {"kind":"unsupported"},None
     text="上传共享附件"+("\n"+caption.strip() if caption.strip() else "")
     intent={"kind":"media","count":1,"inputHash":hashlib.sha256(text.encode()).hexdigest()}
+    if mime not in ("image/png","image/jpeg","application/pdf"):
+        intent["extendedMedia"] = True
     if "media_group_id" in msg:
         album=msg["media_group_id"]
         if not isinstance(album,str) or not re.fullmatch(r"[0-9]{1,64}",album):
@@ -205,7 +205,8 @@ def _shared(pilot,msg,chat,message,binding,digest):
         if time.time()>=msg["date"]+86400 or pilot._binding(chat)[1]!=digest:
             raise MediaError(UNREADABLE)
         data=download(pilot.api,item)
-        name=item.get("file_name") or "photo.jpg"
+        suffix = (FORMATS.get(mime) or DOCUMENT_FORMATS[mime])[0]
+        name=item.get("file_name") or "photo"+suffix
         if not isinstance(name,str) or not 0<len(name.strip())<=120:
             raise MediaError(UNREADABLE)
         part=192*1024

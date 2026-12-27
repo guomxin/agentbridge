@@ -27,7 +27,11 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_files.py', 'tests/test_native_watches.py',
     'tests/test_native_choices.py', 'tests/test_native_progress.py',
     'tests/test_native_media_lookup.py', 'tests/test_native_cross_files.py',
-    'tests/test_native_smartlight_expiry.py',
+    'tests/test_native_smartlight_expiry.py', 'tests/test_native_parity.py',
+    'tests/test_native_private_inputs.py', 'tests/test_native_trusted_routes.py',
+    'tests/test_native_authoring.py', 'tests/test_native_authoring_routes.py', 'tests/test_native_plans.py',
+    'tests/test_native_skill_resources.py', 'tests/test_native_preferences.py',
+    'tests/test_native_drafts.py', 'tests/test_native_evaluations.py',
 )
 NANOBOT_TOOL_TESTS = (
     'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
@@ -75,8 +79,26 @@ NATIVE_TESTS = {
         'tests/test_native_xlsx.py', 'tests/test_workspace.py', 'tests/test_workspace_attachment_text_delivery.py',
     ),
     'agentbridge/core/conversation_tool_progress.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_commands.py': (
+        'tests/test_native_private_inputs.py', 'tests/test_conversation_task_choices.py',
+    ),
+    'agentbridge/core/conversation_tool_authoring.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_plans.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_drafts.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_preferences.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_evaluations.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_skill_resources.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/skill_job_executor.py': ('tests/test_skill_job_executor.py', 'tests/test_native_evaluations.py'),
+    'agentbridge/core/skill_job_queue.py': ('tests/test_skill_job_queue.py', 'tests/test_native_evaluations.py'),
+    'agentbridge/core/skill_workbench.py': (
+        'tests/test_skill_workbench.py', 'tests/test_native_evaluations.py', 'tests/test_skill_authoring.py',
+    ),
+    'agentbridge/core/conversation_tool_prepare.py': (
+        'tests/test_native_trusted_routes.py', 'tests/test_native_parity.py', 'tests/test_native_trusted.py',
+    ),
     'agentbridge/core/conversation_tool_trusted.py': (
-        'tests/test_native_trusted.py', 'tests/test_conversation_tasks.py',
+        'tests/test_native_trusted.py', 'tests/test_native_trusted_routes.py',
+        'tests/test_native_parity.py', 'tests/test_conversation_tasks.py',
     ),
     'agentbridge/core/conversation_media_lookup.py': (
         'tests/test_native_media_lookup.py', 'tests/test_conversation_media.py', 'tests/test_conversation_media_quality.py',

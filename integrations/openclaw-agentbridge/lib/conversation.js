@@ -14,6 +14,7 @@ const ENGINE = "agentbridge-interactions";
 const WEB = /^agent:[^:]+:agentbridge-workspace:direct:/iu;
 const TG = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/iu;
 const COMMAND = /^\/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)$/u;
+const NAVIGATION = /^\/(?:pending|continue|stop|cancel|status|start|agentbridge(?: pending| status)?)$/u;
 const MARKER = "[AgentBridge 已隔离的共享文字]";
 const peer = value => String(value ?? "").replace(/^telegram:/u, "");
 const text = value => typeof value === "string" ? value :
@@ -234,7 +235,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         plainMessage(receivedMessage,source.context) && plainDispatch(input,id,raw)) &&
         receivedMessage.content?.trim() === message && message && message.length <= 20000;
       const intent = upload ? upload.intent : plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
-        plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
+        plain && (!message.startsWith("/") || NAVIGATION.test(message)) ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
         {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
       if (runtimeModel || native && telegramReferenceReply?.sharedSender) {

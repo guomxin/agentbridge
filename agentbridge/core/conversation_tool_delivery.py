@@ -21,6 +21,9 @@ def initialize(db):
 
 
 def _load(service, subject, entry, db=None):
+    if entry["kind"] == "authoring":
+        from . import conversation_tool_drafts
+        return conversation_tool_drafts.payload(service, subject, entry)
     if entry["kind"] == "database":
         from agentbridge.database.independent import IndependentDatabase
         from agentbridge.database.reports import Reports
@@ -107,6 +110,8 @@ def telegram_reply(state, outputs):
         except (KeyError, TypeError, ValueError):
             # An old receipt may lack comparison data. Do not infer equality.
             return None
+    elif file["kind"] == "authoring":
+        summary = "已生成本人助手草稿包。"
     elif "rowCount" in result:
         label = "智慧照明报表" if file["kind"] == "smartlight" else "OA 通讯录"
         summary = f"{label}已导出 {result['rowCount']} 行。"

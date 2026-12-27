@@ -427,7 +427,17 @@ def _prepare(db, service, claim, decision):
     # Resolve the exact quote/version in the same transaction as its dependencies.
     writing = (decision.get("skill") if decision.get("instructions")
                and not decision.get("clearHistory") and not decision["skill"].get("source_id") else None)
-    if not decision or writing:
+    route = row.get("tool_route") or {}
+    draft_action = None
+    if (not decision and not claim.choice and not claim.preference
+            and route.get("host") == "openclaw" and route.get("authoring") and route.get("authoringManage")
+            and not row["context"].get("selected") and not row["context"].get("selection")
+            and not tool_catalog.statement(claim.message)):
+        from . import conversation_tool_drafts
+        draft_action = conversation_tool_drafts.explicit(claim.message)
+        if draft_action in ("import", "restore"):
+            row["draft_action"] = draft_action
+    if (not decision or writing) and not row.get("draft_action"):
         notice, reference = conversation_documents.plan(
             db, service, claim, writer=bool(writing and writing["profile"] == "use")
         )
@@ -505,16 +515,20 @@ def _prepare(db, service, claim, decision):
     has_skill = (bool(system) and "media" not in payload) or bool(proof and (proof.get("weekly") or proof.get("empty_read")))
     if not reply and "media" not in payload:
         items = []
-        if (writing or (not decision and reference is None)) and not compaction.only_current(claim.message):
+        if (not row.get("draft_action") and (writing or (not decision and reference is None))
+                and not compaction.only_current(claim.message)):
             items = memory.projection(db, claim, cache, writing=writing)
         if row.get("context",{}).get("options",{}).get("newDocument"):
             decision = {**decision, "newDocument": True}
         # A trusted edit binding is charged and hashed like other system text,
         # without inventing a skill assignment or a new authority dependency.
         instructions = conversation_document_output.instructions(db, row, reference, payload.get("skillSystem", ""), claim.message)
+        # A validated, fenced package is data. Its examples cannot select or
+        # suppress a tool. This turn is restricted to the import function below.
+        command = claim.message.splitlines()[0] if row.get("draft_action") == "import" else claim.message
         if (row.get("tool_route") and not decision and reference is None and not instructions
                 and not row.get("context", {}).get("options", {}).get("proposalCount")
-                and skills.allows_proposals(claim.message, claim.choice, claim.preference)):
+                and skills.allows_proposals(command, claim.choice, claim.preference)):
             # The receiving credential must independently allow every supplied domain.
             route = row["tool_route"]
             allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
@@ -671,7 +685,8 @@ def resolve_claim(store, service, host, token, claim):
     try:
         row = claim.row
         row["tool_route"] = tool_catalog.select(row, host, *row.get("tool_request", (None, None)))
-        if row["tool_route"] and tool_catalog.legacy_request(claim.message, row["tool_route"]):
+        trusted_route = row["tool_route"]
+        if trusted_route and tool_catalog.legacy_request(claim.message, trusted_route):
             row["tool_route"] = None
         if row["tool_route"]:
             row["tool_host"], row["tool_token"] = host, token
@@ -743,6 +758,14 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim):
                     return _prepare(db,service,claim,selection)
             return STOP
+        if row["channel"] == "telegram":
+            from . import conversation_commands
+            command = conversation_commands.resolve(store, service, host, token, claim, still_active)
+            if command is not None:
+                with store_transaction(store) as db:
+                    if _live(db, claim):
+                        return _prepare(db, service, claim, command)
+                return STOP
         if claim.message.strip().rstrip("。.！!") == skills.directory.RESET:
             with store_transaction(store) as db:
                 if _live(db, claim) and skills._authorized(service, row["subject"], token, host):
@@ -762,6 +785,14 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db,claim):
                     return _prepare(db,service,claim,result)
             return STOP
+        if trusted_route and (trusted_route.get("trustedPrepare") or trusted_route.get("trustedCards")):
+            from . import conversation_tool_trusted as trusted
+            # Let the approved prepare-only adapter inspect the original route.
+            # A non-match must leave the legacy action / skill decision untouched.
+            request = replace(claim, row=dict(row, tool_route=trusted_route))
+            result = trusted.dispatch(store, service, host, token, request)
+            if result is not None:
+                return result
         selection = skills.resolve(
             service,
             row["subject"],

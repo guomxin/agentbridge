@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from agentbridge.core import conversation_tool_catalog as catalog
+from agentbridge.core import conversation_tool_authoring as authoring, conversation_tool_catalog as catalog
 from tests.support.native_tool_scenarios import OWNER, QUESTIONS, workspace
 from tests.test_native_tool_protocol import Host
 
@@ -44,7 +44,8 @@ def view(tmp_path, monkeypatch):
                     tool["name"] for tool in tools}
         # The same grants must not silently lose any tools on a different host.
         for host in ("pi", "nanobot"):
-            assert tools == catalog.definitions(bridge.service, OWNER, bridge.token, {**route, "host": host})
+            common = [t for t in tools if t["name"] not in authoring.OPENCLAW_KEYS]
+            assert common == catalog.definitions(bridge.service, OWNER, bridge.token, {**route, "host": host})
         yield session
 
 
@@ -54,7 +55,9 @@ def test_full_catalog_matches_documented_batches_and_excludes_private_calls(view
     assert [row[1].strip() for row in rows] == [f"T{i:03d}" for i in range(1, 121)]
     aliases = {"smartlight_leakage_analysis", "smartlight_leakage_summary"}
     expected = {row[3].strip(" `") for row in rows
-                if row[-3].strip() in {"2", "3", "4", "5", "6"}}
+                if row[-3].strip() in {"2", "3", "4", "5", "6", "9"}}
+    expected.remove("agentbridge_skill_authoring")
+    expected.update(authoring.KEYS, authoring.OPENCLAW_KEYS)
     index = {tool["name"]: tool for tool in view["tools"]}
     assert set(index) == (expected - aliases) | {"discover", "describe", "read_result", "resolve_object"}
 

@@ -167,7 +167,9 @@ def _intent(msg, bot=None):
     if any(key in msg for key in MEDIA_FIELDS):
         return shared_intake(msg)[0]
     text=(msg.get("text") or "").strip()
-    if "reply_to_message" in msg and not text.startswith("/") and public_mirror_text(text, maximum=20000):
+    from agentbridge.core.conversation_commands import SLASH
+    ordinary = not text.startswith("/") or text in SLASH
+    if "reply_to_message" in msg and ordinary and public_mirror_text(text, maximum=20000):
         ref = msg["reply_to_message"]
         if (isinstance(ref, dict) and type(ref.get("message_id")) is int and 0 < ref["message_id"] < msg["message_id"]
                 and isinstance(ref.get("from"), dict) and ref["from"].get("id") == bot and ref["from"].get("is_bot") is True
@@ -179,7 +181,7 @@ def _intent(msg, bot=None):
     if "reply_to_message" not in msg and public_mirror_text(text, maximum=20000):
         if re.fullmatch(r"/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
             return {"kind":"command","command":text}
-        if not text.startswith("/"):
+        if ordinary:
             return {"kind":"text","inputHash":hashlib.sha256(text.encode()).hexdigest()}
     return {"kind":"unsupported"}
 

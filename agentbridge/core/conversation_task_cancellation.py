@@ -30,7 +30,7 @@ def issue(db, row, task, source):
     db.execute("""INSERT INTO conversation_task_cancellations VALUES(?,?,?,?,?,?,?,?,?,'pending')""",
         (row["id"], row["subject"], row["conversation"], row["epoch"], tid, task["current_interaction_id"],
          version, _generation(routes, row, task), expires))
-    name = {"single": "OA 单项", "batch": "OA 批量", "fill": "日志填报"}[task["kind"]]
+    name = {"single": "OA 单项", "batch": "OA 批量", "fill": "日志填报", "controlled": "未提交核对卡"}[task["kind"]]
     return (f"待确认取消{name}，版本 {version[:8]}。请在工作台本会话中确认，最长 5 分钟且不超过原卡有效期。"
             "确认后原核对卡失效，取消不可撤销。当前尚未取消，不会提交业务。")
 

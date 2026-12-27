@@ -8246,3 +8246,17 @@ test("Telegram rewrites only the original target and exact run when delivery put
   assert.equal(send().payload.text,"合成草稿");
   coordinator.stopAll();
 });
+
+test("native private command callbacks without message receipts never disclose the host queue", async () => {
+  const model = "agentbridge-shared/synthetic";
+  const harness = fakeApi({autoPoll:false, conversationRuntimeModel:model});
+  harness.api.config.agents = {defaults:{model}};
+  const coordinator = registerAgentBridgeInteractions(harness.api, {identityRouter:{enabled:true}});
+  coordinator.pendingForSession = assert.fail;
+  coordinator.statusForSession = assert.fail;
+  for (const args of ["pending","status"]) {
+    const result = await harness.command.handler({sessionKey:"agent:main:telegram:direct:501", channel:"telegram", args});
+    assert.ok(result.text.includes(args === "pending" ? "/pending" : "/status"));
+    assert.equal(result.presentation, undefined);
+  }
+});

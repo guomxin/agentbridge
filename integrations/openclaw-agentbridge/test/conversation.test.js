@@ -358,6 +358,19 @@ for (const controlled of [false,true]) {
   });
 }
 
+test("a verified JSON draft package stays on the original private route", async t => {
+  const body = Buffer.from(JSON.stringify({name:"合成助手"}));
+  const draft = {...documents[0], filename:"业务助手.json", contentType:"application/json",
+    sha256:digest(body), contentBase64:body.toString("base64")};
+  const f = await documentFixture(t, {claim:file => file === documents[0] ? {allowed:true,file:draft} : {allowed:false}});
+  await intake(f.plugin).dispatch();
+  assert.deepEqual(f.reads,[body]);
+  assert.equal(f.saved[0].type,"application/json");
+  assert.equal(f.native[1].replyToId,"123");
+  assert.equal(f.calls.filter(c => c.action === "fileAck").length,1);
+  assert.deepEqual(await readdir(f.directory),[]);
+});
+
 test("invalid or revoked file claims never reach staging or Telegram", async t => {
   for (const claim of [
     () => ({allowed:false}),
@@ -722,4 +735,38 @@ test('a different Web run or non-user trigger cannot consume a pending Gateway r
     { sessionKey: WEB, sessionId: 'sid', trigger: 'user' }, assert.fail);
   assert.equal(reply.reply.text, MARKER);
   assert.equal(f.calls.at(-1).data.answer, "approved");
+});
+
+test("private navigation asks Central to validate the real command and quoted receipt, never the local queue", async () => {
+  for (const message of ["/pending", "/agentbridge pending", "/continue", "/stop", "/cancel", "/status", "/agentbridge status"]) {
+    const f = fixture({complete:assert.fail, receive:{mode:"stop", reason:"handled"}});
+    const turn = intake(f.plugin, message);
+    turn.event.ctx.ReplyToId = "44";
+    await turn.dispatch();
+    assert.equal(turn.resumed(), 0);
+    assert.equal(f.calls[0].data.kind, "text");
+    assert.equal(f.calls[0].data.inputHash, digest(message));
+    assert.equal(f.calls[0].data.replyTo, 44);
+    assert.equal(f.calls.length, 1);
+  }
+  for (const message of ["/pending other", "/continue 1", "/stop@foreign", "/admin"]) {
+    const f = fixture({complete:assert.fail, receive:{mode:"stop"}});
+    await intake(f.plugin, message).dispatch();
+    assert.equal(f.calls[0].data.kind, "unsupported");
+  }
+});
+
+test("shared text and WebP files require explicit extended-media admission before reading bytes", async () => {
+  const {sharedUpload} = await import("../lib/conversation-media.js");
+  const mediaPath = "/synthetic/opaque";
+  for (const mediaType of ["text/plain","application/json","text/html","image/webp","text/csv"]) {
+    const event = {metadata:{mediaPath,mediaType}};
+    const upload = sharedUpload(event, {MediaPath:mediaPath}, 10);
+    assert.equal(upload.intent.extendedMedia, true);
+    assert.equal(upload.intent.kind, "media");
+    assert.equal(sharedUpload(event,{MediaPath:mediaPath,ReplyToId:1},10), undefined);
+    assert.equal(sharedUpload(event,{MediaPath:mediaPath+"-changed"},10), undefined);
+  }
+  const event = {metadata:{mediaPath,mediaType:"application/octet-stream"}};
+  assert.equal(sharedUpload(event,{MediaPath:mediaPath},10), undefined);
 });

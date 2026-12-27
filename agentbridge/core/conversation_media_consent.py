@@ -61,10 +61,16 @@ def _target(row, as_text):
 
 def propose(db, claim, item, page, as_text):
     row = claim.row
+    if not as_text and item["mime"] in files.TEXT_TYPES:
+        raise files.Refused(files.TEXT_ONLY)
     dest = _target(row, as_text)
+    if item["mime"] in files.EXTENDED and row["media_capability"]["model"] != row["tool_route"]["model"]:
+        raise files.Refused(DENIED)
     code = secrets.token_hex(4).upper()
     purpose = "text" if as_text else "image"
     label = "文字提取结果（仅文字层或识别区域，可能遗漏图中字段）" if as_text else "一张整页渲染的静态图"
+    if item["mime"] in files.TEXT_TYPES:
+        label = "UTF-8 纯文本（按完整行分页）"
     model = row["media_capability"]["model"]
     host = {"openclaw": "OpenClaw", "nanobot": "NanoBot", "pi": "Pi"}[row["host"]]
     channel = "网页" if row["channel"] == "web" else "Telegram"
@@ -115,6 +121,8 @@ def confirm(db, claim, code):
     ):
         raise files.Refused(DENIED, reason="media_consent")
     item = files._source(db, row, ref=offer["ref"])
+    if item["mime"] in files.EXTENDED and row["media_capability"]["model"] != row["tool_route"]["model"]:
+        raise files.Refused(DENIED)
     if item["sha"] != offer["source_sha"] or not 1 <= offer["page"] <= item["pages"]:
         raise files.Refused.source_unavailable()
     return {
@@ -133,7 +141,8 @@ def material(claim, item, page, extracted, result):
         files._text_decision(item, page, extracted)
         text = extracted["text"]
         raw = text.encode()
-        scope = "仅 PDF 文字层，未读取插图" if extracted["method"] == "pdf" else "仅本地识别区域"
+        scope = {"pdf": "仅 PDF 文字层，未读取插图", "ocr": "仅本地识别区域",
+                 "utf8": "仅本页 UTF-8 纯文本"}[extracted["method"]]
         transfer["prompt"] += f"\n以下为本地提取结果（{scope}），可能遗漏或有误\n" + text
     else:
         raw = base64.b64decode(extracted["content"], validate=True)

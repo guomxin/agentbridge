@@ -264,7 +264,8 @@ class SkillWorkbench:
             return skill_turn_sources.material(db, self.authoring.service, owner, ref)
 
     def _generate(self, owner, *, material, request_key, draft_id=None, expected_revision=None,
-                  scope='manual', automatic=False, task_ids=None, source_dispatch=None, conversation=None, selection=None):
+                  scope='manual', automatic=False, task_ids=None, source_dispatch=None, conversation=None, selection=None,
+                  telegram_origin=None):
         from agentbridge.core.skill_authoring import text
         shared = (conversation or {}).get("source") == "unified"
         if not shared:
@@ -292,7 +293,7 @@ class SkillWorkbench:
                     'automatic': automatic, 'provenance': source,
                     **({'conversation': conversation} if conversation else {})}
         return self._enqueue(owner, 'generation', prepare, request_key, source_dispatch=source_dispatch,
-                             selection=selection)
+                             selection=selection, telegram_origin=telegram_origin)
 
     def evaluate(self, owner, *, draft_id, expected_revision, cases, request_key, repeats=1):
         return self._evaluate(owner, draft_id=draft_id, expected_revision=expected_revision, cases=cases,
@@ -446,7 +447,7 @@ class SkillWorkbench:
                 'publication_evidence': publication_evidence(draft['bundle'], draft['revision'], draft['tested_profiles'], report),
                 'similar': self.similar(owner, draft['bundle']['manifest']['name'] + draft['bundle']['manifest']['description'], exclude=draft_id)}
 
-    def set_regression(self, owner, *, draft_id, expected_revision, job_id):
+    def set_regression(self, owner, *, draft_id, expected_revision, job_id, check_current=None):
         from agentbridge.core.skill_authoring import text, revision
         text(draft_id, "草稿标识", 128)
         revision(expected_revision)
@@ -454,6 +455,8 @@ class SkillWorkbench:
         with closing(self.store.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             self.authoring._owned(db, owner, draft_id, expected_revision)
+            if check_current:
+                check_current(db)
             if job_id is None:
                 db.execute('DELETE FROM skill_regressions WHERE draft_id=? AND owner_subject=?', (draft_id, owner))
             else:

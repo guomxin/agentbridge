@@ -5,7 +5,7 @@ import { checkedReceipt, singleAttemptConfig } from "./workspace-query-delivery.
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const TYPES = new Map([[".pdf","application/pdf"], [".jpg","image/jpeg"], [".jpeg","image/jpeg"],
-  [".png","image/png"], [".webp","image/webp"], [".csv","text/csv"]]);
+  [".png","image/png"], [".webp","image/webp"], [".csv","text/csv"], [".json","application/json"]]);
 
 function checkedFile(file) {
   const contentType = file?.contentType === "text/csv; charset=utf-8" ? "text/csv" : file?.contentType;

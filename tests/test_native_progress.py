@@ -368,3 +368,49 @@ def test_discovery_before_pause_never_becomes_a_result(lab):
     assert all(row["source"] == READ and row["returnedItemCount"] == 1 for row in results)
     _finish(other, advanced, "每页返回 1 条。")
     assert lab.calls == [("openclaw-web", 1), ("openclaw-web", 2)]
+
+
+COUNT = "查智慧照明 RTU 状态列表前 3 页，每页 3 条，只统计实际返回条数。"
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+@pytest.mark.parametrize("split", [False, True])
+def test_single_question_counts_only_completed_pages(lab, endpoint, split):
+    op, view = lab.start(endpoint, COUNT)
+    spec, = view["toolSession"]["tools"]
+    assert spec["name"] == READ and spec["parameters"]["required"] == ["page", "size"]
+    if split:
+        view, first = _step(op, view, READ, {"page": 1, "size": 3})
+        assert first == {"page": 1, "size": 3, "count": 1}
+        assert "X-174" not in str(view)
+        tool, = view["toolSession"]["tools"]
+        assert tool["parameters"]["properties"]["page"]["enum"] == [2, 3]
+    order = [3, 2] if split else [1, 3, 2]
+    req = dict(**_checked(op, view), batchId=uuid4().hex, calls=[_call(n) for n in order])
+    result = op("toolStep", **req)
+    assert result["mode"] == "direct" and "合计返回 3 条" in result["directReply"]
+    assert result == op("toolStatus", **req) == op("toolStep", **req)
+    proof = {k: v for k, v in req.items() if k not in ("batchId", "calls")}
+    proof["snapshotId"] = result["snapshotId"]
+    assert op("finish", **proof, answer=result["directReply"])["allowed"]
+    assert op("deliver", answerHash=_hash(result["directReply"]))["allowed"]
+    assert lab.calls == [(endpoint, p) for p in (1, 3, 2)]
+    assert lab.visible() == [COUNT, result["directReply"]]
+
+
+@pytest.mark.parametrize("fault", ["scope", "repeat", "size", "filter", "partial", "revoked"])
+def test_counts_do_not_widen_or_guess(lab, fault):
+    op, view = lab.start(ENDS[0], COUNT)
+    view, _ = _step(op, view, READ, {"page": 1, "size": 3})
+    proof = _checked(op, view)
+    calls = [_call(2), _call(3)]
+    if fault == "partial":
+        assert not op("finish", **proof, answer="合计返回 1 条")["allowed"]
+    else:
+        if fault == "revoked":
+            grant_permissions(lab.service.user_grants, OWNER, [])
+        else:
+            calls[-1]["args"].update({"scope": {"page": 4}, "repeat": {"page": 1},
+                                      "size": {"size": 2}, "filter": {"keyword": "other"}}[fault])
+        assert not op("toolStep", **proof, batchId=uuid4().hex, calls=calls).get("allowed")
+    assert lab.calls == [(ENDS[0], 1)]
