@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": ["e9ef9a555cb0"],
+  "compatibleFrom": ["b8c9787fa6d2"],
   "dataCompatibility": "no-migration",
-  "reason": "Native tool registration rechecks no longer refresh last_seen_at inside a conversation transaction. The outer host request still refreshes it. All four schemas and the host protocol are unchanged."
+  "reason": "Handle expired read sessions and clarify Telegram attachment delivery through the existing native reply protocol. The four database schemas are unchanged."
 }

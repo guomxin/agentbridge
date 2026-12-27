@@ -5,6 +5,7 @@ from datetime import date
 from hashlib import sha256
 import json
 import re
+from typing import NamedTuple
 
 from agentbridge.adapters.smartlight import (
     _normalize_inspection_state_filter,
@@ -117,16 +118,43 @@ def definitions(service, subject, credential, route):
     return tools
 
 
-def pin(service, subject, credential, route):
-    """Bind an enabled domain to its owner, current grant and downstream account."""
-    domain, = [d for d in _LABELS if route.get(d) is True]
+class _Binding(NamedTuple):
+    # Keep the established wire order for receipts from previous deployments.
+    subject: str
+    domain: str
+    revision: int
+    session: str | None
+    state: str | None
+    expected: str | None
+    principal: str | None
+    generation: int | None
+
+    def stamp(self):
+        return sha256(json.dumps(self, separators=(",", ":")).encode()).hexdigest()
+
+
+def _binding(service, subject, credential, domain):
     _authorize(service, subject, credential, {domain + ":read"})
     service.user_grants.require_tool(subject, domain + "_session_status", {})
     session = service.sessions.find(user_subject=subject, system_id=domain) or {}
-    identity = [subject, domain, service.user_grants.get(subject)["revision"],
-                session.get("session_id"), session.get("state"), session.get("expected_principal_ref"),
-                session.get("downstream_principal_ref"), session.get("authority_generation")]
-    return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    return _Binding(subject, domain, service.user_grants.get(subject)["revision"],
+                    session.get("session_id"), session.get("state"), session.get("expected_principal_ref"),
+                    session.get("downstream_principal_ref"), session.get("authority_generation"))
+
+
+def pin(service, subject, credential, route):
+    """Bind an enabled domain to its owner, current grant and downstream account."""
+    domain, = [d for d in _LABELS if route.get(d) is True]
+    return _binding(service, subject, credential, domain).stamp()
+
+
+class ReadExpired(PermissionError):
+    """Only a terminal login notice may cross this transition."""
+
+    def __init__(self, before, after):
+        super().__init__()
+        self.previous = before.domain + ":" + before.stamp()
+        self.current = after.domain + ":" + after.stamp()
 
 
 def validate(key, args):
@@ -280,11 +308,11 @@ def execute(service, host, credential, row, state, key, args, call_id):
     canonical = _ALIASES.get(key, key)
 
     def authority():
-        stamp = pin(service, subject, credential, {domain: True})
+        binding = _binding(service, subject, credential, domain)
         _require(service, subject, key, args)
         if canonical != key:
             _require(service, subject, canonical, args)
-        return stamp
+        return binding
 
     before = authority()
     login = {"status": "login_required", "nextStep": "登录照明" if domain == "smartlight" else "登录泰华"}
@@ -298,9 +326,16 @@ def execute(service, host, credential, row, state, key, args, call_id):
             host_type=host["agentHost"], host_instance_id=host["hostInstanceId"],
             host_run_id=row["run"], origin_endpoint_id=row["endpoint"],
         )
-    if authority() != before:
-        raise PermissionError
+    after = authority()
     status = response.get("status")
+    if after != before:
+        expired = (status == "expired" if key.endswith("_session_status") else
+                   status == "requires_user_action" and (response.get("error") or {}).get("code") == "LOGIN_REQUIRED")
+        if (domain == "smartlight" and expired and before.state == "active" and before.session
+                and before.expected and before.expected == before.principal and type(before.generation) is int
+                and after == before._replace(state="expired", generation=before.generation + 1)):
+            raise ReadExpired(before, after)
+        raise PermissionError
     if key.endswith("_session_status"):
         if status == "active":
             return {"status": "active"}

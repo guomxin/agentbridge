@@ -299,6 +299,43 @@ def _decision(results):
                  args=dict(source_id=SID, capability=action, arguments=arguments))]
 
 
+def _finish_telegram_csv(op, proof, reply):
+    from tests.test_native_cross_endpoint import _hash
+
+    assert reply["mode"] == "direct" and "toolSession" not in reply
+    text = reply["directReply"]
+    assert SID in text and "返回 2 行" in text and "导出 2 行" in text
+    assert "两次结果一致" in text and "单独发送" in text and "实际收到的附件" in text
+    assert not any(k in text for k in ("待领取", "pending", "已送达", "尚未确认", "reportRef", "report_id", SQL))
+    proof = {**proof, "snapshotId": reply["snapshotId"]}
+    assert not op("finish", **proof, answer="已发送")["allowed"]
+    assert op("finish", **proof, answer=text)["allowed"]
+    assert op("deliver", answerHash=_hash(text))["fileCount"] == 1
+
+
+@pytest.mark.parametrize("host", ["openclaw", "pi", "nanobot"])
+def test_telegram_csv_uses_sealed_report_not_predicted_delivery(conversation, monkeypatch, host):
+    from tests.test_native_cross_endpoint import _checked
+
+    service, start, _ = conversation
+    rules = json.loads(os.environ[catalog.ROUTES])
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([{**r, "database": True, "reports": True} for r in rules]))
+    configured_source(service.home, SID, name="合成日志库")
+    IndependentDatabase(service.home).grants.set(OWNER, [STATS, EXPORT], source_id=SID)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        fixture = _Logs(conn)
+        monkeypatch.setattr("agentbridge.database.sources.connect", fixture.connect)
+        op, reply = start(host + "-telegram", "查合成日志库 2026 年 8 月 30 日项目工时前十，导出 CSV 然后立即领取")
+        for _ in range(3):
+            proof = _checked(op, reply)
+            call, = _decision([r["content"] for group in reply["toolSession"]["groups"] for r in group["results"]])
+            batch = dict(**proof, batchId=uuid4().hex, calls=[dict(call, callId=uuid4().hex)])
+            reply = op("toolStep", **batch)
+        assert op("toolStatus", **batch) == reply
+        _finish_telegram_csv(op, proof, reply)
+        assert len(fixture.queries) == 2
+
+
 @pytest.mark.parametrize("endpoint", ["pi-web", "pi-telegram", "nanobot-web", "nanobot-telegram"])
 def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpoint, tmp_path, monkeypatch):
     """Exercise the actual SDK serializers. Only model replies and downstream rows are synthetic."""
@@ -357,5 +394,8 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
                 break
             call, = choice
             reply = op("toolStep", **proof, batchId=uuid4().hex, calls=[dict(call, callId=uuid4().hex)])
+            if i == 2 and endpoint.endswith("-telegram"):
+                _finish_telegram_csv(op, proof, reply)
+                break
             assert reply["mode"] == "continue"
         assert len(fixture.queries) == 2 and fixture.queries[0] == fixture.queries[1]

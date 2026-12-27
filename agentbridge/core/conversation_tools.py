@@ -289,6 +289,8 @@ def _live(db, service, host, token, claim):
 
 def resolve(store, service, host, token, claim):
     """Persist the whole reservation first. Never retry an ambiguous downstream call."""
+    from .conversation_tool_field import ReadExpired
+
     tid, step = claim.turn, claim.step
     outputs = []
     private = None
@@ -310,6 +312,7 @@ def resolve(store, service, host, token, claim):
             if private is not None:
                 from copy import deepcopy
                 state["private"] = deepcopy(private)
+            expiry = None
             try:
                 output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
                                          uuid4().hex, check_current)
@@ -318,14 +321,31 @@ def resolve(store, service, host, token, claim):
                 if call["key"].endswith("_session_login"):
                     # A model request alone never authorizes opening a login challenge.
                     output["reply"] = _login(service, host, token, row, claim, catalog.domain(call["key"]))
+            except ReadExpired as exc:
+                if len(claim.calls) != 1 or catalog.domain(call["key"]) != "smartlight":
+                    raise
+                expiry = exc
+                output = {"status": "login_required", "nextStep": "登录照明"}
             except ValueError:
                 output = {"status": "invalid_arguments"}
             with store_transaction(store) as db:
-                _live(db, service, host, token, claim)
+                if expiry:
+                    # Only the first isolated read can become a fixed notice. A prior
+                    # business result must never acquire the new generation's pin.
+                    changed = db.execute("""UPDATE conversation_tool_runs SET session_pin=?
+                        WHERE turn=? AND session_pin=? AND NOT EXISTS (
+                          SELECT 1 FROM conversation_tool_calls WHERE turn=? AND step<?
+                          AND name NOT IN ('discover','describe'))""",
+                        (expiry.current, tid, expiry.previous, tid, step))
+                    if changed.rowcount != 1:
+                        raise PermissionError
+                _, current = _live(db, service, host, token, claim)
                 if catalog.free_sql_listing(call["key"], output):
                     receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
                 db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
                       WHERE turn=? AND step=? AND ordinal=?""", (catalog.digest(output), tid, step, i))
+                if expiry:
+                    return _advance(db, service, current, claim, [output])
             outputs.append(output)
         with store_transaction(store) as db:
             _, state = _live(db, service, host, token, claim)
@@ -346,6 +366,9 @@ def _advance(db, service, state, claim, outputs):
         from .conversation_login import SYSTEMS
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
         text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
+    else:
+        text = delivery.telegram_reply(state, outputs)
+    if text:
         state["direct"] = text
         snapshot = conv.digest(claim.snapshot, step, text)
         db.execute("UPDATE conversation_decisions SET reply_hash=? WHERE turn=?",
