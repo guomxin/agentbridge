@@ -47,6 +47,28 @@ def plugin_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, commit
 
 
+def test_fixed_archive_requires_one_matching_runtime_even_for_same_version(tmp_path, plugin_repo, monkeypatch):
+    repo, commit = plugin_repo
+    monkeypatch.setattr(openclaw_plugin, 'ROOT', repo)
+    archive = openclaw_plugin.stage_archive(commit, tmp_path / 'archives')['path']
+    other = tmp_path / 'other'
+    other.mkdir()
+    (other / 'openclaw.plugin.json').write_text('{"id":"other"}')
+    paths = [str(other)]
+    config = {'plugins': {'load': {'paths': paths}}}
+    with pytest.raises(ValueError, match='Fixed OpenClaw'):
+        openclaw_plugin.verify_fixed_archive(config)
+    paths.append(archive)
+    openclaw_plugin.verify_fixed_archive(config)
+    paths.append(archive)
+    with pytest.raises(ValueError, match='Fixed OpenClaw'):
+        openclaw_plugin.verify_fixed_archive(config)
+    paths.pop()
+    (repo / openclaw_plugin.PACKAGE_DIR / 'lib/helper.js').write_text('changed')
+    with pytest.raises(ValueError, match='Fixed OpenClaw'):
+        openclaw_plugin.verify_fixed_archive(config)
+
+
 def test_stage_switch_needs_update_and_prune(tmp_path: Path, plugin_repo: tuple[Path, str]):
     repo, commit1 = plugin_repo
     plugin_dir = tmp_path / 'plugin-runtime'

@@ -251,6 +251,9 @@ def test_prepare_lists_all_missing_hosts_and_direct_apply_stops_before_staging(f
     f.pin('openclaw')
     f.pin('nanobot')
     assert pub.prepare()['status'] == 'prepared'
+    # Passing both isolated observations cannot make the missing live archive safe.
+    with pytest.raises(ValueError, match='Fixed OpenClaw'):
+        pub.execute()
     Path(f.refs['nanobot']['path']).write_text('{}')
     result = pub.execute()
     assert result['status'] == 'blocked' and not result['productionActions']

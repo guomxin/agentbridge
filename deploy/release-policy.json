@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": ["20502e99832f"],
+  "compatibleFrom": ["bf20e1f49df9"],
   "dataCompatibility": "no-migration",
-  "reason": "Shared tool and private message adapters use existing turn receipts, task, skill and plan storage. No change to any of the four database schemas. The new routes require explicit approval."
+  "reason": "Check the configured OpenClaw archive before staging hosts. The confirmed Central predecessor already contains the shared tool changes. No database or runtime schema changes."
 }

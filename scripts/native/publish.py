@@ -550,6 +550,11 @@ class Publisher(ReleaseTarget):
             if checked_plan['blockers']:
                 return {**checked_plan, 'status': 'blocked', 'artifact': artifact, 'validation': validation_mode,
                         'checkout': str(ROOT), 'python': sys.executable}
+            # Managed current links switch after deployment. A fixed archive must
+            # match now, before staging either pilot or replacing Central.
+            if 'openclaw' in checked_plan['hostScope']['enabled'] and not reviewed_host.get('pluginRuntimeDir'):
+                import openclaw_plugin
+                openclaw_plugin.verify_fixed_archive(read(reviewed_host['configPath']))
         pilot = getattr(self, 'nanobot', None)
         pi = getattr(self, 'pi', None)
         import publish_progress

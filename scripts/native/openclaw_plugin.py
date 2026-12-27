@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import uuid
 
-from common import ROOT, external, save, timestamp
+from common import ROOT, external, read, save, timestamp
 
 PACKAGE_DIR = 'integrations/openclaw-agentbridge'
 ROOT_FILES = ('index.js', 'package.json', 'openclaw.plugin.json', 'README.md')
@@ -63,6 +63,22 @@ def plugin_content_digest(directory) -> str:
 
 def current_path(plugin_dir) -> Path:
     return external(plugin_dir) / 'current'
+
+
+def verify_fixed_archive(host_config) -> None:
+    """The isolated candidate may pass even if Gateway still points at an old archive."""
+    paths = host_config.get('plugins', {}).get('load', {}).get('paths')
+    matches = []
+    if isinstance(paths, list):
+        for entry in paths:
+            if not isinstance(entry, str) or not Path(entry).is_absolute():
+                continue
+            base = Path(entry)
+            manifest = base / 'openclaw.plugin.json'
+            if manifest.is_file() and read(manifest).get('id') == 'agentbridge-interactions':
+                matches.append(base)
+    if len(matches) != 1 or plugin_content_digest(matches[0]) != plugin_content_digest(ROOT / PACKAGE_DIR):
+        raise ValueError('Fixed OpenClaw plugin archive does not match candidate. Review Gateway maintenance before deployment')
 
 
 def validate_host_config(plugin_dir, host_config) -> Path:
