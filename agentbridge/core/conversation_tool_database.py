@@ -1,4 +1,4 @@
-"""Read-only database operations for a centrally authorized native turn."""
+"""Database reads and explicitly requested CSV files for a centrally authorized turn."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -17,6 +17,7 @@ from agentbridge.database.independent import (
 )
 from agentbridge.database.sources import Sources, source_id
 from .conversation_tasks import _authorize
+from . import conversation_tool_reports as reports
 from .skill_ranking import _mentions
 
 CATALOG = "database_capabilities"
@@ -42,7 +43,12 @@ def _digest(value):
 def _allowed(route):
     if route.get("database") is not True:
         return set()
-    return READS if route.get("freeSql") is True and find_spec("pglast") else READS - {FREE}
+    reads = READS if route.get("freeSql") is True and find_spec("pglast") else READS - {FREE}
+    return reads | reports.CAPABILITIES if route.get("reports") is True else reads
+
+
+def free_sql_report(state, args):
+    return reports.original(state, args).get("query_capability") == FREE
 
 
 def _require(service, subject, credential, key, args):
@@ -75,6 +81,7 @@ def _sources(db, subject, allowed):
     sources = {}
     for source in catalog["sources"]:
         caps = {c["name"]: c for c in source["capabilities"] if c["name"] in allowed}
+        reports.filter_catalog(caps)
         if caps:
             sources[source["source_id"]] = {**source, "capabilities": caps}
     # A source excluded by rollout must not make another source implicitly selectable.
@@ -104,6 +111,8 @@ def definitions(service, subject, credential, route):
         description += "项目工时前十用 database.logs.analyze 的 group_by=project_hours_top10。"
     if FREE in names:
         description += "自由只读 SQL 可按获准结构编写，中央先预检再读取。仅预检请传 dry_run=true，执行须原样传同一 SQL。"
+    if reports.EXPORT in names:
+        description += reports.GUIDE
     return [
         dict(name=CATALOG, description="首次用空参数 {} 列出本人获准的数据库。不要将库名填为 source_id，不传空字符串。用 next_after_source_id 续页，传返回的 source_id 与 capability 查看单项参数。",
              parameters=dict(type="object", properties={**fields, "after_source_id": _SOURCE},
@@ -124,13 +133,13 @@ def validate(key, args):
         if name in args:
             source_id(args[name])
     cap = args.get("capability")
-    if "capability" in args and (not isinstance(cap, str) or cap not in READS):
+    if "capability" in args and (not isinstance(cap, str) or cap not in READS | reports.CAPABILITIES):
         raise ValueError
     if key == CATALOG:
         if ("source_id" in args and "after_source_id" in args) or (cap and "source_id" not in args):
             raise ValueError
     elif (not cap or type(args.get("arguments")) is not dict
-          or not Draft202012Validator(INPUT_SCHEMAS[cap]).is_valid(args["arguments"])):
+          or not Draft202012Validator(reports.SCHEMAS.get(cap) or INPUT_SCHEMAS[cap]).is_valid(args["arguments"])):
         raise ValueError
 
 
@@ -295,16 +304,30 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
 
     prompt = state["view"]["prompt"]
     cap, arguments = args["capability"], args["arguments"]
-    sid = _select(db, subject, sources, multiple, args.get("source_id"), prompt)
+    if cap in reports.CAPABILITIES:
+        original = reports.require_original(state, row, args)
+        sid = original["source_id"]
+        if (args.get("source_id", sid) != sid or sid not in sources
+                or original["query_capability"] not in sources[sid]["capabilities"]):
+            raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
+        if multiple:
+            text = " ".join(prompt.lower().split())
+            if any(k != sid and (_mentions(text, k) or _mentions(text, s["name"])) for k, s in sources.items()):
+                raise DatabaseRejected("DATABASE_SOURCE_SELECTION_REQUIRED")
+    else:
+        if state["route"].get("reports") and reports.requires_reference(prompt):
+            raise DatabaseRejected("DATABASE_REPORT_REFERENCE_REQUIRED")
+        sid = _select(db, subject, sources, multiple, args.get("source_id"), prompt)
     caps = sources[sid]["capabilities"]
     if cap not in caps or ("has_comments" in arguments and COMMENTS not in caps):
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
-    grant, record = db.snapshot(subject, cap, sid)
+    grant, record = db.snapshot(subject, reports.EXPORT if cap in reports.CAPABILITIES else cap, sid)
     from .conversation_tool_catalog import statement
     supplied = statement(prompt)
     if supplied:
-        if cap == FREE:
-            if arguments["sql"].strip().removesuffix(";").rstrip() != supplied.removesuffix(";").rstrip():
+        if cap in reports.CAPABILITIES or cap == FREE:
+            sql = arguments["sql"] if cap == FREE else reports.original_sql(state, original)
+            if sql.strip().removesuffix(";").rstrip() != supplied.removesuffix(";").rstrip():
                 raise DatabaseRejected("DATABASE_SUPPLIED_SQL_CHANGED")
         elif cap != SCHEMA:
             raise DatabaseRejected("DATABASE_SUPPLIED_SQL_CHANGED")
@@ -312,7 +335,7 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
     authority = _digest([subject, credential, sid, grant["revision"], record["revision"], sorted(allowed)])
     if private.get("authority", authority) != authority:
         raise PermissionError
-    if cap not in (SCHEMA, DIRECTORY):
+    if cap not in (SCHEMA, DIRECTORY) and cap not in reports.CAPABILITIES:
         owners = set(_OWNER.findall(prompt))
         chosen = {str(x) for x in arguments.get("user_ids", ())}
         if arguments.get("user_id") is not None:
@@ -331,6 +354,8 @@ def preflight(service, subject, credential, row, state, key, args):
         return
     _, sid, grant, record, authority = checked
     cap, data = args["capability"], args["arguments"]
+    if cap in reports.CAPABILITIES:
+        return
     private = state.get("private", {}).get("database", {})
     if cap == FREE:
         stamp, _ = _receipt(data["sql"], authority, record)
@@ -356,6 +381,8 @@ def preflight_group(service, credential, row, state, calls):
     directory_users = selected_users = False
     for call in calls:
         key, args = call["key"], call["args"]
+        if key == EXECUTE and args.get("capability") in reports.CAPABILITIES:
+            raise ValueError("Report actions must run alone")
         receipt = preflight(service, row["subject"], credential, row, state, key, args)
         if key != EXECUTE:
             continue
@@ -394,7 +421,12 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
 
             def recheck():
                 _require(service, subject, credential, key, args)
-                db.unchanged(subject, cap, sid, grant, record)
+                db.unchanged(subject, reports.EXPORT if cap in reports.CAPABILITIES else cap, sid, grant, record)
+
+            if cap in reports.CAPABILITIES:
+                if _preview_only({}, prompt):
+                    raise DatabaseRejected("DATABASE_REPORT_INTENT_REQUIRED")
+                return reports.execute(service, row, state, db, args, grant, record, recheck)
 
             raw = _query(db, subject, sid, cap, arguments, private, prompt, recheck, record)
             recheck()
@@ -405,6 +437,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
                 if raw["has_more"] or len(people) > 1:
                     private["ambiguous"] = sorted({str(x["id"]) for x in people} | set(private.get("ambiguous", ())))
             result = _project(raw, cap, arguments, private)
+            if state["route"].get("reports") and reports.EXPORT in grant["capabilities"]:
+                reports.remember(state, row, grant, arguments, raw, result)
     except DatabaseRejected as exc:
         if str(exc) == "DATABASE_AUTHORIZATION_CHANGED":
             raise PermissionError from None
@@ -414,6 +448,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
             return {"status": "rejected", "code": str(exc), "message": "请原样使用用户给定的单条 SQL，无法确认时先澄清。"}
         if str(exc) == "DATABASE_PERSON_SELECTION_REQUIRED":
             return {"status": "rejected", "code": str(exc), "message": "数据库不映射本人，同名须消歧，请确认人员编号。"}
+        if str(exc) in reports.MESSAGES:
+            return {"status": "rejected", "code": str(exc), "message": reports.MESSAGES[str(exc)]}
         if not re.fullmatch(r"(?:INVALID_)?DATABASE_[A-Z_]+", str(exc)):
             return {"status": "unavailable"}
         return _clean(rejection_result(exc))

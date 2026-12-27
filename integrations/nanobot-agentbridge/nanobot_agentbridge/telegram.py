@@ -221,6 +221,10 @@ class TelegramPilot:
             CREATE INDEX IF NOT EXISTS messages_waiting ON messages(bot,state);
             CREATE TABLE IF NOT EXISTS telegram_conversation_messages(
                 bot INTEGER,chat INTEGER,message INTEGER,PRIMARY KEY(bot,chat,message));
+            CREATE TABLE IF NOT EXISTS telegram_shared_files(
+                bot INTEGER,chat INTEGER,file_hash TEXT NOT NULL,state TEXT NOT NULL,receipt INTEGER,
+                PRIMARY KEY(bot,chat,file_hash),UNIQUE(bot,chat,receipt));
+            UPDATE telegram_shared_files SET state='delivery_unknown' WHERE state='sending';
             CREATE TABLE IF NOT EXISTS telegram_inbound_sources(
                 bot INTEGER,chat INTEGER,message INTEGER,binding_json TEXT NOT NULL,pairing TEXT NOT NULL,
                 received_at TEXT NOT NULL,PRIMARY KEY(bot,chat,message));
@@ -917,7 +921,10 @@ class TelegramPilot:
             if shared and (final or not index):
                 # The first confirmed part is diagnostic only. Only the final
                 # receipt with all part identities may establish visibility.
-                self._shared_receipt(binding, key, content_digest, len(parts), index + 1)
+                presented = self._shared_receipt(binding, key, content_digest, len(parts), index + 1)
+                if final and presented and result.get("fileCount"):
+                    from .telegram_files import deliver_shared_files
+                    deliver_shared_files(self, chat, message, binding, digest, content_digest, result["fileCount"])
 
     def _shared_receipt(self, binding, key, digest, count, confirmed):
         _, chat, message = key
@@ -932,11 +939,12 @@ class TelegramPilot:
         if confirmed < count:
             report["deliveryState"] = "partial" if confirmed else "failed"
         try:
-            self.gateway._request("telegram-received-source", {
+            result = self.gateway._request("telegram-received-source", {
                 "binding": binding, "messageId": message, "conversation": report,
             })
+            return result.get("allowed") is True
         except (TelegramUnavailable, GatewayRequestError):
-            pass  # A lost acknowledgement must never cause a second send.
+            return False  # A lost acknowledgement must never cause a second send.
 
     def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
         self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)

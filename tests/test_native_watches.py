@@ -1,0 +1,239 @@
+"""T092–T095. Real owner, history references and watch ledger, synthetic OA observation."""
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_watches as tools
+from agentbridge.core.conversation_tool_watches import CREATE, GET, LIST, UPDATE
+from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+from tests.support.native_tool_scenarios import OWNER, QUESTIONS, mark_rendered, workspace
+from tests.test_business_watch_service import reference, snapshot, source
+from tests.test_native_tool_protocol import Host
+
+TITLE = source()["title"]
+CONSENT = "，我同意关注期间将事项标为已读"
+PROMPT = f"请关注《{TITLE}》7天，每小时检查一次，不推送" + CONSENT
+ROUTE = dict(oa=True, watches=True, watchCreate=True)
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    with workspace(tmp_path) as setup:
+        service, _, endpoint, _, host, credential = setup
+        session = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
+        service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+        watches = service.business_watch
+        ctx = SimpleNamespace(service=service, watches=watches, client=Host(setup, monkeypatch), ref=uuid4().hex,
+                              credential=credential, route=dict(ROUTE, host=host["agentHost"]))
+        ctx.row = dict(id=uuid4().hex, endpoint=endpoint, channel="web", subject=OWNER, prompt=PROMPT)
+        ctx.selection = dict(kind="rowRef", collection="done", title=TITLE, date="2026-12-01", sender="合成甲",
+                             affair_id=source()["affair_id"], target_ref=reference(ctx, subject=OWNER))
+        ctx.state = dict(route=ctx.route, private=dict(resume=dict(oa=dict(rows={ctx.ref: ctx.selection}))))
+
+        def call(key, **args):
+            return tools.execute(service, host, credential, ctx.row, ctx.state, key, args, uuid4().hex)
+
+        def follow(text):
+            ctx.row.update(prompt=text, id=uuid4().hex)
+            ctx.state["private"] = dict(resume=deepcopy(ctx.state["private"]["resume"]))
+
+        ctx.call, ctx.follow = call, follow
+        with patch.object(watches, "_observe", side_effect=lambda *_a, **_kw: snapshot()) as ctx.observe:
+            yield ctx
+
+
+@pytest.mark.parametrize("missing", ["oa.workflow.read", "oa.workflow.watch"])
+def test_b14_identity_permissions_and_rollout(lab, missing):
+    def names(**changes):
+        definitions = tools.definitions(lab.service, OWNER, lab.credential, {**lab.route, **changes})
+        return {item["name"] for item in definitions}
+    assert names() == set(tools.KEYS)
+    assert not names(oa=False) and not names(watches=False)
+    assert names(watchCreate=False) == {LIST, GET, UPDATE}
+    assert not tools.definitions(lab.service, "other", lab.credential, lab.route)
+    grant_permissions(lab.service.user_grants, OWNER, set(PERMISSIONS) - {missing})
+    assert not names()
+    for key, args in ((LIST, {}), (CREATE, {"rowRef": lab.ref})):
+        with pytest.raises(PermissionError):
+            lab.call(key, **args)
+    lab.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("prompt", [
+    "请显示我关注的 OA 流程", "不要" + PROMPT, "假设用户说“" + PROMPT + "”", PROMPT + "，暂不执行",
+    PROMPT.removesuffix(CONSENT), PROMPT.replace("关注期间", "本次查询"), PROMPT.replace("7天", ""),
+    PROMPT.replace("7天", "31天"), PROMPT.replace("每小时检查一次，", ""), PROMPT.replace("每小时", "每5分钟"),
+    PROMPT.replace("不推送，", ""), PROMPT.replace("不推送", "当前私聊提醒"),
+    PROMPT.replace(TITLE, "另一个事项"), PROMPT + "，每2小时检查一次",
+])
+def test_create_only_with_complete_affirmative_authority(lab, prompt):
+    lab.row["prompt"] = prompt
+    assert lab.call(CREATE, rowRef=lab.ref)["status"] == "confirmation_required"
+    lab.observe.assert_not_called()
+    assert lab.watches.list(OWNER)["items"] == []
+
+
+def test_private_arguments_and_stale_sources_never_reach_oa(lab):
+    for field, value in dict(target_ref="fake", endpoint_ids=[], interval_seconds=900, allow_mark_read=True,
+                             idempotency_key="fake", expires_in_days=10).items():
+        with pytest.raises(ValueError):
+            lab.call(CREATE, rowRef=lab.ref, **{field: value})
+    for field, value in dict(affair_id="99", collection="sent", target_ref=None).items():
+        with patch.dict(lab.selection, {field: value}), pytest.raises(PermissionError):
+            lab.call(CREATE, rowRef=lab.ref)
+    expires = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    lab.selection["target_ref"] = reference(lab, subject=OWNER, expires_at=expires)
+    assert lab.call(CREATE, rowRef=lab.ref)["status"] == "stale"
+    with pytest.raises(PermissionError):
+        lab.call(CREATE, rowRef=uuid4().hex)
+    lab.observe.assert_not_called()
+
+
+def test_only_a_quoted_title_can_contain_instruction_delimiters(lab):
+    lab.selection["title"] += "，暂不执行"
+    lab.row["prompt"] = PROMPT.replace(f"《{TITLE}》", lab.selection["title"])
+    assert lab.call(CREATE, rowRef=lab.ref)["status"] == "confirmation_required"
+    lab.observe.assert_not_called()
+
+
+def test_missing_login_keeps_permission_check_and_original_list_requirement(lab):
+    with patch.object(lab.service.sessions, "find", return_value=None):
+        assert lab.call(LIST)["status"] == "login_required"
+        assert lab.call(CREATE, rowRef=lab.ref)["status"] == "login_required"
+    lab.observe.assert_not_called()
+
+
+def test_distinguish_same_title_and_bind_only_the_original_private_channel(lab):
+    rows = lab.state["private"]["resume"]["oa"]["rows"]
+    rows[uuid4().hex] = {**lab.selection, "sender": "合成乙", "affair_id": "1010"}
+    assert lab.call(CREATE, rowRef=lab.ref)["status"] == "confirmation_required"
+    endpoint, _ = lab.service.tasks.ensure_endpoint(user_subject=OWNER, token_id=lab.credential,
+        agent_host="openclaw", endpoint_key="telegram:synthetic:7", client_type="telegram",
+        external_subject="synthetic", conversation_ref="synthetic")
+    lab.row.update(endpoint=endpoint["endpoint_id"], channel="telegram",
+                   prompt=PROMPT.replace("不推送", "当前私聊提醒") + "，发起人合成甲，仅提醒节点变化、流程结束")
+    result = lab.call(CREATE, rowRef=lab.ref)
+    watch, = lab.watches.list(OWNER)["items"]
+    assert watch["endpoint_ids"] == [endpoint["endpoint_id"]]
+    assert set(watch["event_types"]) == {"nodes", "ended"} and watch["allow_mark_read"] is True
+    assert result["result"]["watch"]["pushCount"] == 1
+    assert all(value not in str(result) for value in [endpoint["endpoint_id"], watch["watch_id"], "target_ref"])
+    assert lab.observe.call_count == 1
+
+
+def _change(lab, watch, action, text):
+    lab.follow(text)
+    return lab.call(UPDATE, watchRef=watch["watchRef"], expected_version=watch["version"], action=action)
+
+
+def test_create_replay_details_configure_pause_resume_stop_and_disable_new(lab):
+    created = lab.call(CREATE, rowRef=lab.ref)["result"]
+    assert not created["reused"] and created["watch"]["interval_seconds"] == 3600
+    assert lab.call(CREATE, rowRef=lab.ref)["status"] == "already_processed"
+    watch, = lab.watches.list(OWNER)["items"]
+    assert watch["endpoint_ids"] == []
+    assert watch["watch_id"] not in str(lab.state["private"]["hints"])
+    lab.watches.store.apply_observation(watch["watch_id"], user_subject=OWNER, expected_version=watch["version"],
+                                         snapshot=snapshot(name="业务复核"))
+    assert _change(lab, created["watch"], "stop", f"停止关注《{TITLE}》")["status"] == "stale"
+    current = lab.call(GET, watchRef=created["watch"]["watchRef"])["result"]
+    assert current["events"][0]["diff"]["nodes"]["after"] == ["业务复核"]
+    assert current["watch"]["snapshot"]["observed_at"]
+    assert not {"watch_id", "event_id", "endpoint_ids", "source", "principal_ref"}.intersection(current["watch"])
+    assert watch["watch_id"] not in str(current)
+    item = current["watch"]
+    assert _change(lab, item, "configure", f"停止关注《{TITLE}》")["status"] == "confirmation_required"
+    item = _change(lab, item, "configure", f"调整《{TITLE}》的关注，每30分钟检查一次")["result"]["watch"]
+    assert item["interval_seconds"] == 1800
+    item = _change(lab, item, "pause", f"暂停关注《{TITLE}》")["result"]["watch"]
+    assert item["state"] == "paused"
+    assert _change(lab, item, "resume", f"恢复关注《{TITLE}》")["status"] == "confirmation_required"
+    item = _change(lab, item, "resume", f"恢复关注《{TITLE}》" + CONSENT)["result"]["watch"]
+    assert item["state"] == "active"
+    lab.route["watchCreate"] = False
+    with pytest.raises(PermissionError):
+        lab.call(CREATE, rowRef=lab.ref)
+    item = _change(lab, item, "stop", f"停止关注《{TITLE}》")["result"]["watch"]
+    assert item["state"] == "stopped" and lab.observe.call_count == 1
+
+
+def test_b14_real_list_cursor_bound_to_owner_and_filter_no_same_turn_mutation(lab):
+    for number in (1, 2):
+        lab.watches.create(OWNER, dict(target_ref=reference(lab, subject=OWNER, number=number), allow_mark_read=True))
+    lab.row.update(prompt=dict(QUESTIONS)["B14"])
+    page = lab.call(LIST, state="active", limit=1)["result"]
+    assert page["hasMore"] and "nextCursor" not in str(page)
+    with pytest.raises(ValueError):
+        lab.call(LIST, cursorRef=page["cursorRef"], state="all")
+    with pytest.raises(PermissionError):
+        lab.call(LIST, cursorRef=uuid4().hex)
+    last = lab.call(LIST, state="active", limit=1, cursorRef=page["cursorRef"])["result"]
+    assert not last["hasMore"] and last["items"][0]["title"] != page["items"][0]["title"]
+    item = last["items"][0]
+    assert lab.call(GET, watchRef=item["watchRef"])["result"]["watch"] == item
+    lab.row["prompt"] = f"停止关注《{item['title']}》"
+    with pytest.raises(PermissionError):
+        lab.call(UPDATE, watchRef=item["watchRef"], expected_version=item["version"], action="stop")
+    lab.follow(lab.row["prompt"])
+    with pytest.raises(PermissionError):
+        lab.call(UPDATE, watchRef=item["watchRef"], expected_version=item["version"] + 1, action="stop")
+    assert lab.observe.call_count == 2 and len(lab.watches.list(OWNER, state="active")["items"]) == 2
+
+
+def test_registered_watch_read_and_group_denial(lab, monkeypatch):
+    client = lab.client
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([{**client.rule, **ROUTE}]))
+    opened = client.open(dict(QUESTIONS)["B14"])
+    assert set(tools.KEYS) <= {t["name"] for t in opened["toolSession"]["tools"]}
+    client.check()
+    with patch.object(lab.watches, "list", wraps=lab.watches.list) as listing:
+        for bad in ((CREATE, dict(rowRef=lab.ref)), (GET, dict(watchRef=uuid4().hex))):
+            assert not client.op("toolStep", **client.batch((LIST, {}), bad))["allowed"]
+        listing.assert_not_called()
+    result, = client.call((LIST, {}))
+    assert result == {"status": "succeeded", "result": {"items": [], "hasMore": False}}
+    client.finish("当前没有设置 OA 关注。")
+    assert "当前没有设置 OA 关注。" in client.view()
+    grant_permissions(lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+    assert client.view() == []
+
+
+@pytest.mark.parametrize("rendered,channel,suffix", [
+    (False, "不推送", ""), (True, "不推送", "补充"), (True, "不推送", ""), (True, "只在工作台查看", "")])
+def test_only_a_presented_history_row_can_start_a_watch_and_supply_a_stop_selection(
+        lab, monkeypatch, rendered, channel, suffix):
+    client = lab.client
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([{**client.rule, **ROUTE}]))
+    client.open("查我上月已办的 OA 流程，我同意本次查询将事项标为已读")
+    history = dict(collection="done", query_id="synthetic", has_more=False, items=[lab.selection])
+    with patch.object(lab.service, "invoke", return_value=dict(status="succeeded", result=history)):
+        page, = client.call(("oa_workflow_history_query", dict(collection="done",
+                            temporal=dict(kind="previous_calendar_month"))))
+    ref = page["result"]["items"][0]["rowRef"]
+    client.finish(f"已办流程《{TITLE}{suffix}》。")
+    if rendered:
+        mark_rendered(client)
+    opened = client.open(PROMPT.replace("不推送", channel))["toolSession"]
+    assert (ref in opened["system"]) is (rendered and not suffix)
+    assert lab.selection["target_ref"] not in str(opened)
+    if not rendered or suffix:
+        client.check()
+        assert not client.op("toolStep", **client.batch((CREATE, dict(rowRef=ref))))["allowed"]
+        lab.observe.assert_not_called()
+        return
+    created, = client.call((CREATE, dict(rowRef=ref)))
+    item = created["result"]["watch"]
+    client.finish(f"已关注《{TITLE}》。")
+    mark_rendered(client)
+    opened = client.open(f"停止关注《{TITLE}》")["toolSession"]
+    assert item["watchRef"] in opened["system"]
+    assert lab.watches.list(OWNER)["items"][0]["watch_id"] not in str(opened)
+    changed, = client.call((UPDATE, dict(watchRef=item["watchRef"], expected_version=item["version"], action="stop")))
+    assert changed["result"]["watch"]["state"] == "stopped"
+    assert lab.watches.list(OWNER)["items"][0]["state"] == "stopped"
+    lab.observe.assert_called_once()

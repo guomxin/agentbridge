@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { TelegramReferenceReply } from "../lib/telegram-reference-reply.js";
 import { registerConversations } from "../lib/conversation.js";
 import { OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "../lib/host-contract.js";
@@ -27,6 +30,7 @@ function fixture(options = {}) {
     }
     assert.equal(name, "agentbridge_host_conversation");
     calls.push(args);
+    if (options.delivery && ["deliver","fileClaim","fileAck"].includes(args.action)) return options.delivery(args,entry,api.config);
     if (args.action === "present" && options.present) return options.present(entry);
     if (args.action === "open") return options.open ?? SHARED;
     if (args.action === "propose" && options.propose) return options.propose(args.data);
@@ -58,12 +62,14 @@ function fixture(options = {}) {
   const coordinator = {
     sessionRoutes:new Map([[TG,{channel:"telegram",to:"501",accountId:"default"}]]),
     withNativeDirectDelivery:async (_,send)=>send(),
+    saveMediaBufferImpl:options.save,
   };
   const telegramReferenceReply = new TelegramReferenceReply({api,router,coordinator,reference,
     sharedState:state,store:null,loadSessionSdk:async()=>({
       resolveStorePath:()=>"store",getSessionEntry:()=>entry,resolveSendPolicy:()=>entry.policy || "allow",
     })});
-  if (runtimeModel) api.runtime.channel = {outbound:{loadAdapter:async()=>{
+  if (options.delivery) api.runtime ||= {};
+  if (runtimeModel || options.delivery) api.runtime.channel = {outbound:{loadAdapter:async()=>{
     options.beforeSend?.(entry);
     return {async sendPayload(payload) {
       native.push(payload);
@@ -278,6 +284,139 @@ test("Telegram switches and delivery controls stay on the central protocol", asy
 function runtimeTelegram(options = {}) {
   return fixture({complete:assert.fail,open:{...SHARED,history:[],directReply:"<pending>&"},...options});
 }
+
+const documents = ["csv", "pdf"].map((type,index) => {
+  const body = index ? "%PDF-fixture" : "field\nsynthetic-data";
+  return {id:"opaque-"+index,filename:"合成."+type,sha256:digest(body),
+    contentBase64:Buffer.from(body).toString("base64"),contentType:index ? "application/pdf" : "text/csv; charset=utf-8"};
+});
+
+async function documentFixture(t, overrides={}, controlled=false) {
+  const directory = await mkdtemp(path.join(tmpdir(),"shared-documents-"));
+  t.after(() => rm(directory,{recursive:true,force:true}));
+  const saved = [], reads = [];
+  let claims = 0;
+  const options = {
+    profile:{...PROFILE,toolProtocol:1},
+    delivery({action},entry,config) {
+      if (action === "deliver") return {allowed:true,fileCount:2};
+      if (action === "fileClaim") {
+        const file = documents[claims++];
+        return overrides.claim ? overrides.claim(file,entry,config) : {allowed:true,file};
+      }
+      return overrides.ack ? overrides.ack(entry) : {allowed:true};
+    },
+    async save(body,type,subdir,limit,name) {
+      const file = path.join(directory,name);
+      saved.push({type,subdir,limit,name});
+      await writeFile(file,body);
+      return {path:file,size:body.length};
+    },
+    async send(payload) {
+      if (!payload.forceDocument) return {messageId:"456",chatId:"501"};
+      reads.push(await payload.mediaReadFile(payload.payload.mediaUrl));
+      await assert.rejects(payload.mediaReadFile(path.join(directory,"elsewhere")));
+      if (overrides.upload) return overrides.upload(payload);
+      return {messageId:String(456+reads.length),chatId:"501",accountId:"default",channel:"telegram"};
+    },
+  };
+  return {...(controlled ? fixture(options) : runtimeTelegram({...options, ...overrides.runtime})),directory,saved,reads};
+}
+
+for (const controlled of [false,true]) {
+  test("shared documents are sent sequentially and ACKed on the original private route, controlled="+controlled, async t => {
+    const f = await documentFixture(t,{},controlled);
+    const update = intake(f.plugin);
+    await update.dispatch();
+    const answer = controlled ? "allowed" : "<pending>&";
+    if (controlled) {
+      const ctx = f.context(TG), messages = await f.assemble(ctx);
+      f.hooks.before_agent_run({messages,prompt:MESSAGE},ctx);
+      const ticket = f.tickets.get("sid");
+      assert.ok(await ticket.check(1));
+      assert.ok(await ticket.finish(answer));
+      f.plugin.end(ctx);
+      for (let i=0;i<2;i++) assert.deepEqual(await f.plugin.delivery({kind:"final",payload:{text:answer}},TG),{cancel:true});
+    }
+    assert.deepEqual(update.sent,[]);
+    assert.deepEqual(f.calls.slice(-6).map(c=>c.action),["deliver","present","fileClaim","fileAck","fileClaim","fileAck"]);
+    const {runId,endpointKey,requestKey,routeRef} = f.calls.at(-6).data;
+    const scope = {runId,endpointKey,requestKey,routeRef,answerHash:digest(answer)};
+    assert.equal(f.native.length,3);
+    for (const [i,file] of documents.entries()) {
+      assert.deepEqual(f.calls.at(-4+i*2).data,scope);
+      assert.deepEqual(f.calls.at(-3+i*2).data,{...scope,fileId:file.id,sha256:file.sha256,messageId:457+i});
+      assert.ok(!JSON.stringify(f.calls).includes(file.contentBase64));
+      assert.deepEqual(f.reads[i],Buffer.from(file.contentBase64,"base64"));
+      const payload = f.native[i+1];
+      assert.deepEqual([payload.to,payload.accountId,payload.replyToId,payload.forceDocument],["501","default","123",true]);
+      assert.equal(payload.cfg.channels.telegram.retry.attempts,1);
+      assert.deepEqual(payload.mediaLocalRoots,[f.directory]);
+    }
+    assert.deepEqual(f.saved.map(s=>s.type),["text/csv","application/pdf"]);
+    assert.deepEqual(await readdir(f.directory),[]);
+  });
+}
+
+test("invalid or revoked file claims never reach staging or Telegram", async t => {
+  for (const claim of [
+    () => ({allowed:false}),
+    (file,entry) => { entry.sessionId = "replaced"; return {allowed:true,file}; },
+    (file,entry) => { entry.policy = "deny"; return {allowed:true,file}; },
+    (file,entry,config) => { config.channels.telegram.botToken = "102:replacement"; return {allowed:true,file}; },
+    ...[{sha256:"0".repeat(64)},{filename:"../outside.csv"},{contentType:"text/html"},{contentType:"image/png"},
+      {contentBase64:documents[0].contentBase64+"\n"}].map(change => file => ({allowed:true,file:{...file,...change}})),
+  ]) {
+    const f = await documentFixture(t,{claim});
+    await intake(f.plugin).dispatch();
+    assert.equal(f.calls.at(-1).action,"fileClaim");
+    assert.equal(f.saved.length,0);
+    assert.equal(f.native.length,1);
+  }
+});
+
+test("file transfer needs a text receipt, not a complete text presentation", async t => {
+  const missing = await documentFixture(t,{runtime:{send:() => ({})}});
+  await intake(missing.plugin).dispatch();
+  assert.equal(missing.calls.at(-1).action,"deliver");
+  assert.equal(missing.native.length,1);
+  const brief = await documentFixture(t,{runtime:{open:{...SHARED,history:[],directReply:"长".repeat(3501)}}});
+  await intake(brief.plugin).dispatch();
+  assert.deepEqual(brief.calls.slice(-5).map(c=>c.action),["deliver","fileClaim","fileAck","fileClaim","fileAck"]);
+  assert.equal(brief.native.length,3);
+});
+
+test("a confirmed file callback survives a later error without repeating an upload", async t => {
+  const f = await documentFixture(t,{
+    upload(payload) {
+      payload.onDeliveryResult({messageId:457,chatId:501});
+      throw Error("post-send error");
+    },
+    claim:() => ({allowed:true,file:documents[0]}),
+  });
+  await intake(f.plugin).dispatch();
+  assert.deepEqual(f.calls.slice(-3).map(c=>c.action),["fileClaim","fileAck","fileClaim"]);
+  assert.equal(f.calls.at(-2).data.messageId,457);
+  assert.equal(f.native.length,2);
+  assert.deepEqual(await readdir(f.directory),[]);
+});
+
+test("an uncertain upload or ACK stops the batch and cannot replay the document", async t => {
+  for (const changes of [
+    {upload:() => {throw Error("connection lost");}}, {upload:() => ({})},
+    {upload:() => ({messageId:456,chatId:501})}, {upload:() => ({messageId:457,chatId:502})},
+    {upload:() => ({messageId:457,chatId:501,accountId:"other"})},
+    {upload:payload => { payload.onDeliveryResult({messageId:457,chatId:501}); return {messageId:458,chatId:501}; }},
+    {ack:() => ({allowed:false})}, {ack:() => {throw Error("connection lost");}},
+  ]) {
+    const f = await documentFixture(t,changes), turn = intake(f.plugin);
+    assert.equal((await turn.dispatch()).queuedFinal,true);
+    assert.equal(f.calls.at(-1).action,changes.ack ? "fileAck" : "fileClaim");
+    assert.equal((await turn.dispatch()).queuedFinal,false);
+    assert.equal(f.native.length,2);
+    assert.deepEqual(await readdir(f.directory),[]);
+  }
+});
 
 test("runtime Telegram uses one receipt-bound private reply in automatic and explicit modes", async () => {
   for (const explicit of [true,false]) for (const reject of [null, "deliver"]) {

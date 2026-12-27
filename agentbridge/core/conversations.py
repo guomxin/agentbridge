@@ -495,11 +495,14 @@ def view(db, subject, routes, *, service=None, before=None):
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 attachments=decisions.media.describe(db,turn)
+                from . import conversation_tool_delivery
+                prepared = conversation_tool_delivery.buttons(db, service, turn)
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
                         dict(
                             role=role,
+                            **(prepared if idx else {}),
                             **({"cancelConfirmation":cancel} if idx and cancel else {}),
                             **({"contextUsage":usage} if usage and idx else {}),
                             **({"sharedFiles":attachments} if attachments and not idx else {}),
@@ -740,6 +743,9 @@ def _workspace(store,account,body,*,service=None):
         if isinstance(body, dict) and body.get("action") == "taskCancel":
             from . import conversation_task_cancellation
             return conversation_task_cancellation.decide(db,subject,routes,body,service)
+        if isinstance(body, dict) and body.get("action") in ("toolFile", "toolFileAck") and unified and service:
+            from . import conversation_tool_delivery
+            return conversation_tool_delivery.workspace(db, service, subject, routes, body)
         if isinstance(body,dict) and body.get("action")=="mediaDelete":
             return conversation_media.delete(db,subject,routes,body)
         if isinstance(body,dict) and body.get("action")=="memory":

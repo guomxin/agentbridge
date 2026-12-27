@@ -54,9 +54,9 @@ def test_full_catalog_matches_documented_batches_and_excludes_private_calls(view
     assert [row[1].strip() for row in rows] == [f"T{i:03d}" for i in range(1, 121)]
     aliases = {"smartlight_leakage_analysis", "smartlight_leakage_summary"}
     expected = {row[3].strip(" `") for row in rows
-                if row[-3].strip() in {"2", "3", "4", "5"} or row[1].strip() in {"T097", "T098"}}
+                if row[-3].strip() in {"2", "3", "4", "5", "6"}}
     index = {tool["name"]: tool for tool in view["tools"]}
-    assert set(index) == (expected - aliases) | {"discover", "describe", "read_result"}
+    assert set(index) == (expected - aliases) | {"discover", "describe", "read_result", "resolve_object"}
 
     section = document.split("## 内部调用隔离清单", 1)[1].split("## 防止漏接或越权", 1)[0]
     internal = set(re.findall(r"`([a-z_0-9]+)`", section))

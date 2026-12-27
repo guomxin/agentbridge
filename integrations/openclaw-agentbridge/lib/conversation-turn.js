@@ -211,11 +211,16 @@ export async function openConversation({client, scope, message, active, mediaCap
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
       return {mode:"shared", message, history:reply.history, ...(projection.native ? {nativeReply} : projection), check, propose, finish, stop,
-        async deliver(answer) {
+        async deliver(answer, onFiles) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
           const result = await call("deliver", {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1}, 1500);
           if (result?.presentationVersion != null && (result.presentationVersion !== 2 || result.partCount !== 1)) return false;
-          return active() && result?.allowed === true;
+          if (!active() || result?.allowed !== true) return false;
+          if ("fileCount" in result) {
+            if (!Number.isSafeInteger(result.fileCount) || result.fileCount < 1 || !onFiles) return false;
+            onFiles(result.fileCount);
+          }
+          return true;
         }};
     }
   } catch {

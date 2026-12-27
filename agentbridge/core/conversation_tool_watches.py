@@ -1,0 +1,267 @@
+"""Owned OA watches. The user's original words authorize changes, never tool arguments."""
+import re
+
+from . import conversation_tool_oa as oa
+from .business_watches import BusinessWatchError, WATCH_STATES
+from .conversation_tasks import _authorize
+from .conversation_tool_catalog import _tool, digest
+from .conversation_tool_oa_results import _issue, _project, _strings, _workflow_row, resolve
+
+CREATE = "agentbridge_business_watch_create"
+GET = "agentbridge_business_watch_get"
+LIST = "agentbridge_business_watch_list"
+UPDATE = "agentbridge_business_watch_update"
+KEYS = (CREATE, GET, LIST, UPDATE)
+SINGLE_ONLY = {CREATE, UPDATE}
+_ACTIONS = {"pause": "暂停", "stop": "停止", "resume": "恢复", "configure": "调整"}
+_EVENTS = {"节点变化": "nodes", "处理人变化": "handlers", "流程结束": "ended"}
+_REF = dict(type="string", minLength=32, maxLength=32)
+_CREATE_HELP = ("请按已展示的唯一完整标题确认，例如“关注《流程标题》7天，每小时检查一次，"
+                "不推送，我同意关注期间将事项标为已读”。也可指定在当前私聊提醒。")
+_UPDATE_HELP = ("请用完整标题指明操作，例如“停止关注《流程标题》”或“调整《流程标题》的关注，"
+                "每30分钟检查一次”。恢复时请确认关注期间的已读同意。")
+
+
+def _tools(create):
+    return [
+        _tool(LIST, "列出本人已设置的 OA 关注，非 OA 跟踪列表。续页保留状态筛选。",
+              cursorRef=_REF, state=dict(type="string", enum=sorted(WATCH_STATES | {"all"})),
+              limit=dict(type="integer", minimum=1, maximum=100)),
+        _tool(GET, "用关注列表的 watchRef 查看本人关注的末次核验、观察时间及变化，非实时查询。",
+              ["watchRef"], watchRef=_REF),
+        _tool(UPDATE, "仅按本人明确要求管理此前展示的关注。停止不会取消流程。"
+              + (_UPDATE_HELP if create else "当前只可暂停或停止。"),
+              ["watchRef", "action", "expected_version"], watchRef=_REF,
+              action=dict(type="string", enum=list(_ACTIONS) if create else ["pause", "stop"]),
+              expected_version=dict(type="integer", minimum=1)),
+        *([_tool(CREATE, "使用此前展示的 OA 历史行设置持续关注。由中央核对本人原话中的选项。" + _CREATE_HELP,
+                 ["rowRef"], rowRef=_REF)] if create else []),
+    ]
+
+
+def _require(service, subject, credential, route):
+    if route.get("oa") is not True or route.get("watches") is not True:
+        raise PermissionError
+    _authorize(service, subject, credential, {"oa:read"})
+    service.business_watch.require_permission(subject)
+
+
+def definitions(service, subject, credential, route):
+    try:
+        _require(service, subject, credential, route)
+    except (KeyError, PermissionError):
+        return []
+    return _tools(route.get("watchCreate") is True)
+
+
+def validate(key, args):
+    if key not in KEYS:
+        raise PermissionError
+    oa._validate(args, next(t["parameters"] for t in _tools(True) if t["name"] == key))
+
+
+def _resume(state):
+    return state["private"].get("resume", {}).get("oa", {})
+
+
+def preflight(service, subject, credential, row, state, key, args):
+    validate(key, args)
+    route = state["route"]
+    if row["subject"] != subject or (route.get("watchCreate") is not True and (
+            key == CREATE or key == UPDATE and args["action"] not in ("pause", "stop"))):
+        raise PermissionError
+    _require(service, subject, credential, route)
+    if key == LIST:
+        if "cursorRef" not in args:
+            return None
+        page = resolve(state, args["cursorRef"], "watchCursor")
+        if page["filter"] != args.get("state", "all"):
+            raise ValueError
+        return page["cursor"]
+    if key == CREATE:
+        item = _resume(state).get("rows", {}).get(args["rowRef"])
+        if not item or item["kind"] != "rowRef" or not item.get("target_ref") or item["collection"] not in ("sent", "done"):
+            raise PermissionError
+        return item
+    watches = _resume(state).get("watches", {})
+    source = watches.get(args["watchRef"])
+    if not source or key == UPDATE and (args["watchRef"] not in state["private"].get("watchInput", watches)
+                                        or source["version"] != args["expected_version"]):
+        raise PermissionError
+    return source
+
+
+def _options(row, key, args, source, peers):
+    # Match complete clauses. Quoted examples, negations, conditional requests,
+    # multiple targets and choices supplied by a model confer no authority.
+    title = source["title"].strip()
+    if not title or any(c in title for c in "《》\n\r"):
+        return None
+    # A clause separator inside an unquoted title could swallow an instruction
+    # such as “，暂不执行”. Only accept that title inside explicit delimiters.
+    escaped = re.escape(title)
+    name = rf"《{escaped}》" if re.search(r"[,，;；。！!？?]", title) else rf"(?:《{escaped}》|{escaped})"
+    action = args.get("action")
+    verb = _ACTIONS.get(action, "")
+    target = rf"(?:{verb}关注{name}|{verb}{name}的关注)" if action else rf"关注{name}"
+    match = re.fullmatch(rf"(?:请)?(?:帮我)?{target}(.*?)[。！!]?", row["prompt"].strip())
+    if not match:
+        return None
+    clauses = re.split("[,，;；]", match[1].strip().lstrip("，,").strip()) if match[1].strip() else []
+    options, identity = {}, {}
+    for clause in clauses:
+        part = re.sub(r"[ \t]", "", clause)
+        if period := re.fullmatch(r"(?:持续|关注|期限|改为)?([1-9][0-9]?)天", part):
+            field, value = "expires_in_days", int(period[1])
+            if value > 30:
+                return None
+        elif interval := re.fullmatch(r"(?:改为)?每([1-9][0-9]{0,4})?(分钟|小时|秒)(?:检查|查询)?(?:一次|1次)?", part):
+            field = "interval_seconds"
+            value = int(interval[1] or 1) * {"分钟": 60, "小时": 3600, "秒": 1}[interval[2]]
+            if not 900 <= value <= 86400:
+                return None
+        elif re.fullmatch(r"(?:仅|只)?(?:在)?(?:工作台查看|工作台提醒|工作台通知|不推送)", part):
+            field, value = "endpoint_ids", []
+        elif re.fullmatch(r"(?:仅|只)?(?:在)?当前(?:Telegram)?私聊(?:提醒|通知)", part, re.I):
+            if row["channel"] != "telegram":
+                return None
+            field, value = "endpoint_ids", [row["endpoint"]]
+        elif re.fullmatch(r"(?:我)?(?:明确)?(?:同意|允许)关注(?:期间|检查时?)(?:可能)?(?:将|把)?(?:事项|流程)?(?:标为|标记为)已读", part):
+            field, value = "allow_mark_read", True
+        elif part == "撤销已读同意":
+            field, value = "allow_mark_read", False
+        elif events := re.fullmatch(r"(?:仅|只)?提醒(.+)", part):
+            names = events[1].split("、")
+            if not set(names) <= _EVENTS.keys() or len(set(names)) != len(names):
+                return None
+            field, value = "event_types", [_EVENTS[n] for n in names]
+        elif key == CREATE and (selector := re.fullmatch(r"(日期|发起人)(.+)", part)):
+            field = "date" if selector[1] == "日期" else "sender"
+            if field in identity:
+                return None
+            identity[field] = selector[2]
+            continue
+        else:
+            return None
+        if field in options:
+            return None
+        options[field] = value
+    matches = [item for item in peers if item["title"].strip() == title
+               and all(re.sub(r"[ \t]", "", str(item.get(k) or "")) == v for k, v in identity.items())]
+    if matches != [source]:
+        return None
+    if key == CREATE:
+        if not options.get("allow_mark_read") or not {"interval_seconds", "expires_in_days", "endpoint_ids"} <= options.keys():
+            return None
+    elif action == "resume" and not options.get("allow_mark_read"):
+        return None
+    elif action == "configure" and not options or action in ("pause", "stop") and options:
+        return None
+    return options
+
+
+def _watch(state, watch):
+    resume = state["private"].setdefault("resume", {}).setdefault("oa", {}).setdefault("watches", {})
+    hints = state["private"].setdefault("hints", {}).setdefault("oa", {}).setdefault("watches", {})
+    source = {k: watch[k] for k in ("watch_id", "version", "title")}
+    # Replace older versions, never promote a newly observed version to a user selection.
+    for ref, old in list(resume.items()):
+        if old["watch_id"] == watch["watch_id"] and old != source:
+            del resume[ref]
+            hints.pop(ref, None)
+    ref = next((k for k, v in resume.items() if v == source), None)
+    if not ref:
+        ref = _issue(state, "watchRef", **source)
+        resume[ref] = source
+    hints[ref] = _project(watch, "title version state")
+    public = _project(watch, "title state version created_at updated_at expires_at interval_seconds allow_mark_read "
+                      "last_checked_at next_check_at last_verified_at last_source_observed_at last_check_status "
+                      "background_paused change_seq pause_reason consecutive_failures")
+    public.update(watchRef=ref, **_strings(watch, "event_types"), pushCount=len(watch.get("endpoint_ids", [])))
+    if watch.get("snapshot"):
+        public["snapshot"] = _workflow_row(watch["snapshot"])
+    return public
+
+
+def _event(item):
+    result = {**_project(item, "sequence event_type observed_at created_at"), **_strings(item, "change_types")}
+    changes = {}
+    for rule, pair in item["diff"].items():
+        if rule == "ended":
+            changes[rule] = _project(pair, "before after")
+        elif rule == "nodes":
+            changes[rule] = _strings(pair, "before after")
+        elif rule == "handlers":
+            changes[rule] = {side: _workflow_row(dict(current_nodes=data["nodes"], current_handlers=data["current_handlers"]))
+                             for side, data in pair.items() if side in ("before", "after")}
+    return dict(result, diff=changes)
+
+
+def _manage(service, row, state, key, args, source):
+    subject, watches = row["subject"], service.business_watch
+    peers = _resume(state)["rows" if key == CREATE else "watches"].values()
+    options = _options(row, key, args, source, peers)
+    if options is None:
+        return {"status": "confirmation_required", "nextStep": _CREATE_HELP if key == CREATE else _UPDATE_HELP}
+    if state["private"].get("watchChanged"):
+        return {"status": "already_processed"}
+    if options.get("endpoint_ids"):
+        if not any(e["client_type"] == "telegram" and e["endpoint_id"] == row["endpoint"]
+                   for e in watches.options(subject)["endpoints"]):
+            raise PermissionError
+    if key == CREATE:
+        target = watches.resolve_reference(subject, source["target_ref"])
+        if (target["collection"] != source["collection"] or target["source"]["title"] != source["title"]
+                or target["source"]["affair_id"] != source["affair_id"]):
+            raise PermissionError
+        options.update(target_ref=source["target_ref"], idempotency_key=digest(["native-watch", subject, row["id"]]))
+        state["private"]["watchChanged"] = True
+        outcome = watches.create(subject, options)
+    else:
+        current = watches.get(subject, source["watch_id"])["watch"]
+        if any(current[k] != source[k] for k in ("watch_id", "title", "version")):
+            return {"status": "stale", "nextStep": "关注已变化，请重新查看并确认。"}
+        options.update(action=args["action"], expected_version=source["version"])
+        state["private"]["watchChanged"] = True
+        outcome = watches.update(subject, source["watch_id"], options)
+    saved = outcome["watch"]
+    verified = watches.get(subject, saved["watch_id"])["watch"]
+    if any(saved[k] != verified[k] for k in ("watch_id", "version", "state")):
+        raise RuntimeError("watch changed during verification")
+    return {"status": "succeeded", "result": dict(watch=_watch(state, verified), reused=bool(outcome.get("reused")))}
+
+
+def execute(service, host, credential, row, state, key, args, call_id):
+    subject, route = row["subject"], state["route"]
+    if route["host"] != host["agentHost"]:
+        raise PermissionError
+    before = oa.pin(service, subject, credential, route)
+    source = preflight(service, subject, credential, row, state, key, args)
+    state["private"].setdefault("watchInput", list(_resume(state).get("watches", {})))
+    watches = service.business_watch
+    try:
+        if key == LIST:
+            page = watches.list(subject, cursor=source, limit=args.get("limit", 32), state=args.get("state"))
+            public = {"items": [_watch(state, item) for item in page["items"]], "hasMore": page["hasMore"]}
+            if page["hasMore"]:
+                public["cursorRef"] = _issue(state, "watchCursor", cursor=page["nextCursor"],
+                                             filter=args.get("state", "all"))
+            result = {"status": "succeeded", "result": public}
+        elif key == GET:
+            detail = watches.get(subject, source["watch_id"])
+            result = {"status": "succeeded", "result": dict(watch=_watch(state, detail["watch"]),
+                      events=[_event(item) for item in detail["events"]])}
+        else:
+            result = _manage(service, row, state, key, args, source)
+    except BusinessWatchError as exc:
+        if exc.code == "WATCH_SESSION_UNAVAILABLE":
+            return {"status": "login_required", "nextStep": "登录 OA"}
+        if exc.code in ("WATCH_REFERENCE_EXPIRED", "WATCH_REFERENCE_INVALID", "BUSINESS_WATCH_VERSION_CONFLICT"):
+            return {"status": "stale", "nextStep": "请重新查看流程或关注列表后再确认。"}
+        if key in SINGLE_ONLY and state["private"].get("watchChanged"):
+            raise
+        return {"status": "unavailable"}
+    _require(service, subject, credential, route)
+    if before != oa.pin(service, subject, credential, route):
+        raise PermissionError
+    return result

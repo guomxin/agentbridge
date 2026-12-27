@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -378,9 +378,16 @@ class DocumentDownloadStore:
         download_id: str,
         *,
         user_subject: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> dict:
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        # Delivery already owns the Central writer. Reuse that transaction
+        # instead of waiting for our own lock on a second connection.
+        owned = connection is None
+        if not owned and not connection.in_transaction:
+            raise ValueError("delivery requires a transaction")
+        with (self._connect() if owned else nullcontext(connection)) as connection:
+            if owned:
+                connection.execute("BEGIN IMMEDIATE")
             row = self._expire_if_needed(connection, self._select(connection, download_id))
             self._verify_integrity(row)
             if user_subject is not None and not hmac.compare_digest(

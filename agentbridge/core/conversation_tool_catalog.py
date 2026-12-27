@@ -26,22 +26,27 @@ def digest(value):
     return sha256(encode(value)).hexdigest()
 
 
-SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations"}
+SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations",
+            "reports", "files", "watches", "watchCreate", "links"}
 LABELS = {"yuque": "语雀公共知识库", "database": "数据库", "oa": "OA", "smartlight": "智慧照明",
           "taihua": "泰华", "operations": "本人操作"}
-TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号",
-          "oa": r"待办|审批|致远|已办|已发|证照|营业执照|会议室|通讯录|私人联系人|(?<![a-z])oa(?![a-z])",
+TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员编号|CSV",
+          "oa": r"待办|审批|致远|已办|已发|关注|证照|营业执照|会议室|通讯录|私人联系人|(?<![a-z])oa(?![a-z])",
           "smartlight": r"照明|路灯|灯杆|告警|单灯|巡检(?:日志|任务)|能耗|维修记录|控制柜|电测记录|smartlight|RTU",
           "taihua": r"泰华|taihua",
           "operations": r"操作(?:记录|历史|状态|编号)|operation[_ -]?id"}
 
 
-# A user's statement stays in the sealed request for this turn only. Never
-# retain an arbitrary query literal in the shared prompt, answer or receipts.
+# SQL may only be retained in sealed execution and short-lived export state.
+# Keep raw statements out of the shared prompt, answer and public receipts.
 _STATEMENT = re.compile(
     r"(?<![A-Za-z0-9_])(?:select(?=\s|/\*|\()|with\s+(?:recursive\s+)?[\w\"]+\s+as\s*\("
     r"|delete\s+from\b|insert\s+into\b|update\s+[^\s]+\s+set\b|drop\s+table\b)", re.I)
 _FENCED = re.compile(r"```(?:postgresql|postgres|sql)\b\s*(.*?)```", re.S | re.I)
+
+
+def unquoted(prompt):
+    return re.sub(r'```.*?```|`[^`]*`|“[^”]*”|‘[^’]*’|「[^」]*」|《[^》]*》|"[^"]*"|\'[^\']*\'', "", prompt, flags=re.S)
 
 
 def statement(text):
@@ -70,7 +75,14 @@ def topic(message):
     return matches[0] if len(matches) == 1 else None
 
 
+FILE_KEYS = {"oa_addressbook_export", "smartlight_report_export",
+             "oa_certificate_prepare_download", "oa_certificate_prepare_downloads"}
+WATCH_KEYS = {"agentbridge_business_watch_" + action for action in ("create", "get", "list", "update")}
+
+
 def domain(key):
+    if key in WATCH_KEYS:
+        return "oa"
     if key.startswith("agentbridge_operation_"):
         return "operations"
     prefix = key.partition("_")[0]
@@ -91,8 +103,22 @@ def _adapter(name):
     return adapter
 
 
+def _adapter_for_key(key):
+    if key in WATCH_KEYS:
+        from . import conversation_tool_watches as adapter
+        return adapter
+    if key in FILE_KEYS:
+        from . import conversation_tool_files as adapter
+        return adapter
+    return _adapter(domain(key))
+
+
 def legacy_request(message, route):
     if route.get(topic(message)):
+        return False
+    if (route.get("links") and route.get("database") and route.get("taihua")
+            and re.search(TOPICS["database"], message, re.I) and re.search(TOPICS["taihua"], message, re.I)
+            and "项目" in message and not re.search(TOPICS["oa"], message, re.I)):
         return False
     # Preserve pending / work-log and materials-only lanes during staged rollout.
     return bool(re.search(r"待办|审批|泰华|日志|致远|(?<![a-z])oa(?![a-z])", message, re.I)
@@ -168,6 +194,16 @@ def definitions(service, subject, token, route):
                 if not route.get(domain(tool["name"])):
                     raise PermissionError
                 tools.append(tool)
+    for switch, keys in (("files", FILE_KEYS), ("watches", WATCH_KEYS)):
+        if route.get(switch) and any(route.get(domain(k)) for k in keys):
+            adapter = _adapter_for_key(next(iter(keys)))
+            for tool in adapter.definitions(service, subject, token, route):
+                if tool["name"] not in keys or not route.get(domain(tool["name"])):
+                    raise PermissionError
+                tools.append(tool)
+    if route.get("links"):
+        from . import conversation_tool_links as links
+        tools.extend(links.definitions({t["name"] for t in tools}))
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
@@ -195,8 +231,8 @@ def pin(service, subject, token, scope, host):
 
 
 def preflight(service, token, row, state, calls):
-    # Until the cross-system object handoff is available, a document or a
-    # query result must not become arguments to a different downstream system.
+    # Cross-system reads are isolated resolve_object calls. Ordinary tools
+    # cannot pass document text or arbitrary query results to another system.
     names = {domain(c["key"]) for c in calls} - {"platform"}
     if len(names) > 1 or state.get("domain") and names - {state["domain"]}:
         raise ValueError
@@ -207,12 +243,17 @@ def preflight(service, token, row, state, calls):
             raise ValueError
         if key == "describe" and names and any(domain(k) not in names | {"platform"} for k in args["keys"]):
             raise ValueError
+        if key == "resolve_object":
+            from . import conversation_tool_links as links
+            if len(calls) != 1:
+                raise ValueError
+            links.mapping(state, args)
         if name in ("platform", "yuque"):
             continue
-        adapter = _adapter(name)
+        adapter = _adapter_for_key(key)
         if len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ()):
             raise ValueError
-        if name == "oa":
+        if name == "oa" or key in FILE_KEYS:
             adapter.preflight(service, row["subject"], token, row, state, key, args)
         elif name in ("smartlight", "taihua"):
             adapter.validate_source(state, key, args)
@@ -225,7 +266,9 @@ def preflight(service, token, row, state, calls):
             _adapter(name).preflight_group(state, members)
     if names:
         name = names.pop()
-        if name == "database" and any(c["args"].get("capability") == "database.free.read" for c in calls):
+        if name == "database" and any(c["args"].get("capability") == "database.free.read"
+                or c["args"].get("capability") in {"database.report.export", "database.report.download"}
+                and _adapter(name).free_sql_report(state, c["args"]) for c in calls):
             return "freeSql"
         if not all(c["key"].endswith("_session_login") for c in calls):
             return name
@@ -257,7 +300,7 @@ def validate(tools, key, args):
         conversation_tool_yuque.validate(key, args)
         return
     if domain(key) != "platform":
-        _adapter(domain(key)).validate(key, args)
+        _adapter_for_key(key).validate(key, args)
         return
     spec = tools[key]["parameters"]
     if set(args) - spec["properties"].keys() or not set(spec["required"]) <= args.keys():
@@ -282,6 +325,10 @@ def validate(tools, key, args):
 
 
 def visible(state):
+    if state.get("indexSummaryOnly"):
+        return {}
+    if state.get("private", {}).get("joined"):
+        return {k: t for k, t in state["index"].items() if k in {"resolve_object", "read_result"}}
     return {k: t for k, t in state["index"].items()
             if not state.get("domain") or domain(k) in ("platform", state["domain"])}
 
@@ -297,7 +344,10 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
         return _adapter("database").execute(service, host, token, row, state, key, args, call_id,
                                             before_query=check_current)
     if domain(key) != "platform":
-        return _adapter(domain(key)).execute(service, host, token, row, state, key, args, call_id)
+        return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id)
+    if key == "resolve_object":
+        from . import conversation_tool_links as links
+        return links.execute(service, host, token, row, state, args, call_id)
     if key == "discover":
         keyword = args.get("keywords", "").casefold()
         return {"items": [dict(name=k, description=t["description"], domain=domain(k))

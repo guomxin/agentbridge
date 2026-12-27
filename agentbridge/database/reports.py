@@ -29,6 +29,34 @@ def _csv_cell(value):
     return text
 
 
+def result_digest(capability, result):
+    """Compare business rows, excluding ephemeral evidence IDs and transport metadata."""
+    from agentbridge.database.evidence import text_revision
+
+    digest = hashlib.sha256()
+
+    def add(value):
+        digest.update(json.dumps(value, default=str, sort_keys=True, separators=(',', ':')).encode())
+        digest.update(b'\n')
+
+    evidence = capability in ('database.logs.query', 'database.comments.analyze')
+    if not evidence:
+        add(result['columns'])
+    for row in result['rows']:
+        if not evidence:
+            add(row)
+            continue
+        # Compact evidence may contain only the text revision, not the body.
+        fields = ('id', 'log_date', 'type_code', 'user_id', 'username', 'fullname', 'current_department',
+                  'project_id', 'project', 'hours', 'status', 'updated_at', 'work_log_id', 'created_at',
+                  'commenter_id', 'commenter_username', 'commenter')
+        add([row.get(key) for key in fields])
+        add(row.get('source_revision_hash') or text_revision(row.get('content')))
+        if capability == 'database.comments.analyze':
+            add(row.get('log_revision_hash') or text_revision(row.get('log_content')))
+    return digest.hexdigest()
+
+
 class Reports:
     def __init__(self, runtime, *, check_query=None):
         self.runtime=runtime
@@ -199,7 +227,8 @@ class Reports:
                 'query_capability':cap,'grant':grant,'export_grant':export_grant,'expires_at':expires,
                 'filename':f'{sid}-{now:%Y%m%d-%H%M%S}.csv','content_type':'text/csv; charset=utf-8',
                 'content_base64':base64.b64encode(data).decode(),'byte_size':len(data),'row_count':len(result['rows']),
-                'sha256':hashlib.sha256(data).hexdigest(),'queried_at':result['queried_at']}
+                'sha256':hashlib.sha256(data).hexdigest(),'queried_at':result['queried_at'],
+                'result_digest':result_digest(cap, result)}
             self.payloads.save(rid,payload)
             with sqlite_connection(self.path, timeout=30, row_factory=None) as c:
                 c.execute("UPDATE reports SET status='ready' WHERE id=?",(rid,))
@@ -236,6 +265,12 @@ class Reports:
     def _public(self,value):
         return {**{k:value[k] for k in ('report_id','source_id','filename','expires_at','byte_size','row_count','sha256','queried_at')},
                 'reportExpiresAt':value['expires_at'],'download_capability':'database.report.download','authentication_required':True,'note':'报告留存期限见 reportExpiresAt；下载入口期限见 downloadExpiresAt。入口过期而报告仍留存时，以原 report_id 调用 database.report.download 续取，无需重新查询。'}
+
+    def compare(self, owner, sid, rid, expected_digest):
+        """Compare a retained export to the original read without issuing a download."""
+        with report_lease(self._lease_path(rid), blocking=True):
+            saved = self._load(owner, sid, rid).get('result_digest')
+            return saved == expected_digest if saved else None
 
     def download(self,owner,sid,args):
         if not isinstance(args,dict) or set(args)!={'report_id'}: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')

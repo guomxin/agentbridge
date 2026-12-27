@@ -80,9 +80,10 @@ def _directory(state, key, args, data, raw):
                 if group != data.get("group_type", group) or group not in {"private", "personal", "system", "project"}:
                     raise PermissionError
                 entry.update(group_type=group, groupRef=_issue(state, "groupRef",
-                    group_id=row["group_id"], group_type=group))
+                    group_id=row["group_id"], group_type=group, name=entry.get("name")))
             else:
-                entry["departmentRef"] = _issue(state, "departmentRef", department_id=row["department_id"])
+                entry["departmentRef"] = _issue(state, "departmentRef", department_id=row["department_id"],
+                                                name=entry.get("name"))
         else:
             entry = member(row)
         items.append(entry)
@@ -116,8 +117,8 @@ def _certificates(state, raw):
     items = []
     for row in raw["items"]:
         entry = _project(row, "title filename document_type display_size match_kind requested_name requested_version query")
-        if row.get("download_id"):
-            entry["candidateRef"] = _issue(state, "candidateRef", download_id=row["download_id"])
+        if row.get("download_id") and row.get("query") not in (raw.get("ambiguous_queries") or []):
+            entry["candidateRef"] = _issue(state, "candidateRef", download_id=row["download_id"], **entry)
         items.append(entry)
     return {**public, "items": items}
 

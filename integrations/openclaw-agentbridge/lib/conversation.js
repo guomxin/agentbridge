@@ -93,6 +93,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   const {routes, tickets, received, sharedRuns} = sharedState.conversations ||= {
     routes:new Map(), tickets:new Map(), received:new Map(), sharedRuns:new Set(),
   };
+  const documentSenders = new WeakMap();
   router.conversationMeta = binding => conversationMeta(api.config,binding);
   if (!runtimeModel) {
     registerConversationProvider(api, {providerId:PROVIDER, modelId, tickets});
@@ -147,6 +148,33 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     return true;
   }
 
+  async function approved(route, answer) {
+    let count = 0;
+    if (!await route.deliver(answer, n => { count = n; }).catch(() => false) || !active(route)) return false;
+    route.approvedDigest = digest(answer.trim());
+    route.fileCount = count;
+    return true;
+  }
+
+  function sendShared(route, text, send) {
+    const current = () => routes.get(route.key) === route && (route.mode === "stop" || active(route));
+    const confirmed = route.mode === "shared" && route.approvedDigest === digest(text.trim());
+    const scope = {...route.scope, answerHash:digest(text.trim())};
+    const present = data => confirmed && conversationCall(route.client, "present", {
+      ...scope, ...data, presentationVersion:2, partCount:1,
+    }, 1800);
+    // Only the private sender can obtain the file bytes. No file handle or
+    // contents are attached to the model's request or the outgoing text.
+    const files = confirmed && route.fileCount ? {
+      count: route.fileCount,
+      claim: () => conversationCall(route.client, "fileClaim", scope, 45000),
+      ack: data => conversationCall(route.client, "fileAck", {...scope, ...data}),
+    } : null;
+    return send?.(text, current,
+      messageId => present({messageIds:[messageId], complete:true}),
+      () => present({messageIds:[], complete:false, deliveryState:"failed"}), files);
+  }
+
   async function telegram(event, context, legacy) {
     const input = event.ctx || {}, key = event.sessionKey || input.SessionKey;
     const sender = TG.exec(key)?.[1];
@@ -161,19 +189,8 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const route = routes.get(key);
       try {
         if (runtimeModel) {
-          sent = await senderForTurn?.(text, () => routes.get(key) === route &&
-            (route.mode === "stop" || active(route)), messageId => {
-              if (route.mode !== "shared" || route.approvedDigest !== digest(text.trim())) return;
-              return conversationCall(route.client, "present", {
-                ...route.scope, answerHash:digest(text.trim()), messageIds:[messageId], complete:true, presentationVersion:2, partCount:1
-              }, 1800);
-            }, () => {
-              if (route.mode !== "shared" || route.approvedDigest !== digest(text.trim())) return;
-              return conversationCall(route.client, "present", {
-                ...route.scope, answerHash:digest(text.trim()), messageIds:[], complete:false,
-                deliveryState:"failed", presentationVersion:2, partCount:1
-              }, 1800);
-            });
+          route.ownDelivery = true;
+          sent = await sendShared(route, text, senderForTurn);
         } else {
           sent = event.sendPolicy === "allow" && !event.suppressUserDelivery &&
             context.dispatcher.sendFinalReply({text,replyToId:id});
@@ -220,7 +237,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         plain && !message.startsWith("/") ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
         {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
-      if (runtimeModel) {
+      if (runtimeModel || native && telegramReferenceReply?.sharedSender) {
         senderForTurn = await telegramReferenceReply.sharedSender(event, context,
           {sessionKey:key,sourceId:id,routeRef,endpointKey});
       }
@@ -232,7 +249,10 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
         toolRoute:toolRoute(native),
         scope:{...scope,runId:randomUUID()}});
-      if (!runtimeModel) return undefined;
+      if (!runtimeModel) {
+        if (senderForTurn) documentSenders.set(route, senderForTurn);
+        return undefined;
+      }
       // Own delivery in this inbound dispatch. A short-circuited native
       // before_agent_reply can otherwise finish with no queued Telegram reply.
       route.runId = event.runId;
@@ -271,8 +291,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     }
     if (runtimeModel) {
       const answer = await runtimeReply(api, runtimeModel, route, () => active(route), loadRuntimeSdk);
-      const allowed = active(route) && (!TG.test(key) || await route.deliver(answer).catch(() => false));
-      if (allowed && TG.test(key)) route.approvedDigest = digest(answer.trim());
+      const allowed = active(route) && (!TG.test(key) || await approved(route, answer));
       // Gateway persists short-circuit replies as "gateway-injected" without
       // before_message_write. Workspace gets the answer from gateway_result
       // after Central checks the accepted run and current viewer again.
@@ -359,9 +378,20 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     if (event.kind !== "final") return {cancel:true};
     const answer = event.payload?.text;
     if (!route?.sourceId) return {cancel:true};
+    if (route.ownDelivery) return {cancel:true};
     const reply = text => ({payload:{text,replyToId:route.sourceId}});
     if (route.mode === "stop" && route.reason === answer) return reply(answer);
-    if (route.mode === "shared" && await route.deliver(answer).catch(() => false)) return reply(answer);
+    if (route.mode === "shared" && await approved(route, answer)) {
+      if (route.ownDelivery) return {cancel:true};
+      const sender = documentSenders.get(route);
+      documentSenders.delete(route);
+      if (!route.fileCount) return reply(answer);
+      // The normal dispatcher provides no verified file receipt. Take over
+      // this reply once and suppress any automatic second send.
+      route.ownDelivery = true;
+      if (sender) await sendShared(route, answer, sender).catch(() => {});
+      return {cancel:true};
+    }
     await route?.stop?.();
     return reply(UNAVAILABLE);
   }

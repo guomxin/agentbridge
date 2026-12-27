@@ -77,3 +77,14 @@ def _workspace(path, grants):
             base.conv.point(db, OWNER, "web", cid)
             base.heads.activate(db, OWNER, routes)
         yield service, cid, eid, key, host, token
+
+
+def mark_rendered(client):
+    """Record the synthetic web page's complete rendering before the next request."""
+    import time
+    with base.store_transaction(client.store) as db:
+        cursor = db.execute("""INSERT INTO conversation_renderings
+            SELECT t.id, CAST(t.cursor_revision AS TEXT), 'fixture', t.ticket, 0, t.id, c.version, ?
+            FROM conversation_turns t JOIN conversation_turn_contexts c ON t.id=c.turn
+            WHERE t.id=? AND t.state='answered' AND t.channel='web'""", (time.time(), client.reply["turnId"]))
+        assert cursor.rowcount == 1

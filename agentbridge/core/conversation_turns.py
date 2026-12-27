@@ -580,6 +580,9 @@ def _operate(db, row, action, data, service, host=None, token=None):
         if data.get("complete") is False and "deliveryState" in data:
             return dict(allowed=False, recorded=context_store.presentation.observe_incomplete(db, row, data))
         return dict(allowed=context_store.receipt(db, row, data))
+    if action in ("fileClaim", "fileAck"):
+        from . import conversation_tool_delivery
+        return conversation_tool_delivery.telegram(db, service, row, host, action, data)
     if action == "deliver":
         if row["run"] == run and (
             row["state"] == "stopped"
@@ -588,9 +591,12 @@ def _operate(db, row, action, data, service, host=None, token=None):
             return dict(allowed=False, stopped=True)
         allowed = (row["state"] == "answered" and row["run"] == run
                    and _hash(row["answer"]) == data.get("answerHash"))
-        if allowed and "presentationVersion" in data:
-            return context_store.presentation.negotiate(row, data)
-        return dict(allowed=allowed)
+        result = (context_store.presentation.negotiate(row, data)
+                  if allowed and "presentationVersion" in data else dict(allowed=allowed))
+        if result.get("allowed") and row["channel"] == "telegram":
+            from . import conversation_tool_delivery
+            result.update(conversation_tool_delivery.count(db, row))
+        return result
     if row["deadline"] <= time.time():
         if row["state"] == "running" and decisions.tool_store.run(db, row["id"]):
             conv.stop_turns(db, "id=?", (row["id"],))

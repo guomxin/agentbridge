@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from . import conversation_tool_catalog as catalog, conversation_tool_store as receipts
 from . import conversations as conv
+from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
 from .conversation_compaction import INPUT_BYTES
 from .store_transactions import store_transaction
 
@@ -94,16 +95,22 @@ def start(db, service, claim, history, notes):
     if len(domains) > 1:
         raise PermissionError
     budget = min(INPUT_BYTES, row["input_budget"])
-    state = dict(view=view, budget=budget, refs={}, index={t["name"]: t for t in tools},
+    state = dict(view=view, binding={k: row["tool_host"][k] for k in catalog.MAPPING.values()}, budget=budget, refs={}, index={t["name"]: t for t in tools},
                  route={k: v for k, v in route.items() if k in catalog.SWITCHES or k == "host"},
                  private={}, domain=next(iter(domains), None))
+    if receipts.joined(db, tid):
+        state["private"]["joined"] = True
+        state["indexSummaryOnly"] = True
+    else:
+        resume.restore(db, service, row, state)
+        links.prepare(service, subject, token, state)
     view["tools"] = list(catalog.visible(state).values())
     if any(t["name"] == "yuque_document_read" for t in tools):
         docs = receipts.sources(db, service, tid, min(budget // 8, budget - len(catalog.encode(view)) - 256))
         if docs:
             view["system"] += "\n此前核验过的语雀来源（仅供定位，需要最新内容时重新读取）" + catalog.encode(docs).decode()
     if len(catalog.encode({**view, "history": []})) + 1024 > budget:
-        view["tools"] = [t for t in tools if t["name"] in catalog.NAVIGATION]
+        view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
     _fit(view, budget)
     payload = catalog.digest(view)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
@@ -134,6 +141,8 @@ def _active(service, row, record, host, token):
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     state = receipts.unseal(service, record)
+    if state["private"].get("resumeExpiry", float("inf")) <= time.time():
+        raise PermissionError
     if (catalog.digest(state["view"]) != record["payload_hash"]
             or {t["name"]: t for t in tools} != state["index"]):
         raise PermissionError
@@ -212,6 +221,10 @@ def operate(db, service, row, host, token, record, action, data):
             return DENIED
         if "[[AGENTBRIDGE_PROPOSE:" in data["answer"]:
             return DENIED
+        if not catalog.public_mirror_text(data["answer"], maximum=40000):
+            return DENIED
+        resume.save(db, service, row, state, data["answer"])
+        delivery.save(db, service, row, state)
         proof = receipts.evidence(db, record, data["answer"])
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
                    WHERE turn=?""", (proof, tid))
@@ -238,6 +251,8 @@ def operate(db, service, row, host, token, record, action, data):
                        (tid, step, i, catalog.digest(c["callId"]), catalog.digest(c["nativeId"]),
                         catalog.digest([c["key"], c["args"]]), c["key"]))
         scope = catalog.preflight(service, token, row, state, calls)
+        if calls[0]["key"] == "resolve_object":
+            links.bind(db, service, token, row, host["agentHost"], state, calls[0]["args"])
         if scope:
             receipts.bind(db, service, row, token, host["agentHost"], record, scope)
         db.execute("UPDATE conversation_tool_runs SET phase='pending' WHERE turn=?", (tid,))
@@ -298,6 +313,7 @@ def resolve(store, service, host, token, claim):
             try:
                 output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
                                          uuid4().hex, check_current)
+                links.offer(state, call["key"], call["args"], output)
                 private = state["private"]
                 if call["key"].endswith("_session_login"):
                     # A model request alone never authorizes opening a login challenge.

@@ -22,6 +22,11 @@ _HEX = re.compile(r"[a-fA-F0-9]{8}")
 def document_text(message):
     """Normalize an explicit address once for both conflict and version checks."""
     raw = unicodedata.normalize("NFKC", message)
+    # In a watch command this clause chooses a delivery channel. Treating
+    # 查看 as a document action misreads 《流程标题》7天 as document id 7.
+    # The business adapter still receives and checks the unmodified request.
+    if re.match(r"^\s*(?:请)?(?:帮我)?(?:调整|恢复)?关注《[^《》\n]+》", raw):
+        raw = re.sub(r"([,;])\s*(?:只|仅)?(?:在)?工作台查看\s*(?=[,;。!]|$)", r"\1不推送", raw)
 
     def number(match):
         try:

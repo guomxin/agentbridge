@@ -202,7 +202,9 @@ class NanoBotGatewayClient:
             )
             response = connection.getresponse()
             # A private file read carries one task artifact (32 MiB maximum) as base64.
-            limit = 45 * 1024 * 1024 if action == "telegram-artifact-file" else 2_097_152
+            claim = (action == "telegram-received-source" and isinstance(payload.get("conversation"), dict)
+                     and payload["conversation"].get("kind") == "fileClaim")
+            limit = 45 * 1024 * 1024 if action == "telegram-artifact-file" or claim else 2_097_152
             if action in {"telegram-workspace-media","telegram-workspace-media-v2"}:
                 limit = 9 * 1024 * 1024
             data = response.read(limit + 1)

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { compactCompletedEntries, openProjectionLocalStore } from './timeline-storage.js';
 import { checkedReceipt, sendFailure, singleAttemptConfig } from './workspace-query-delivery.js';
+import { sendSharedFiles } from './telegram-shared-files.js';
 import { canonicalTelegramAccount, sameTelegramAccount, telegramBotRouteRef } from './telegram-identity.js';
 import { hostContextMeta, HOST_CONTEXT_META_KEY } from './host-contract.js';
 import { directDmDeliveryInstruction, finalReadText, messageToolAttempted, readDeliveryInstruction, unavailableRead } from './telegram-skill-reply.js';
@@ -183,10 +184,12 @@ export class TelegramReferenceReply {
     const storePath = sdk.resolveStorePath(this.api.config.session?.store, { agentId });
     const entry = sdk.getSessionEntry({ sessionKey, agentId, storePath, readConsistency: 'latest' });
     const pinned = { sessionKey, sessionId: entry?.sessionId ?? null };
-    const current = () => !context.abortSignal?.aborted && this.current(source) && this.canSend(sdk, pinned);
+    const current = () => !context.abortSignal?.aborted && this.current(source) && this.canSend(sdk, pinned) &&
+      telegramBotRouteRef(this.api.runtime?.config?.current?.() || this.api.config,
+        source.route.accountId, source.route.to) === source.botRouteRef;
     if (!current()) return null;
     let used = false;
-    return async (answer, active, onConfirmed, onRejected) => {
+    return async (answer, active, onConfirmed, onRejected, files) => {
       if (used || !answer || !current() || !active()) return false;
       used = true;
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
@@ -225,6 +228,12 @@ export class TelegramReferenceReply {
             if (attempt === 1) this.api.logger.warn("AgentBridge shared presentation unconfirmed");
           }
         }
+      }
+      if (receipt && files) {
+        try {
+          await sendSharedFiles({files, source, sourceId, textReceipt:receipt, current:() => current() && active(),
+            adapter, coordinator:this.coordinator, api:this.api});
+        } catch { /* A file claim or send failure cannot reopen the text delivery. */ }
       }
       return Boolean(receipt);
     };

@@ -27,6 +27,45 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     btn.addEventListener("click",fn);
     return btn;
   };
+  // Only the authenticated conversation endpoint can redeem a prepared file.
+  // The answer, message history and DOM never contain a downstream URL.
+  for (const file of message.toolFiles || []) {
+    const download = button("下载 " + file.name, async () => {
+      if (busy() || download.disabled) return;
+      const scope = getScope();
+      const live = () => scope.current() && !state.conversationBlocked &&
+        state.conversation?.activeId === source.activeId && state.conversation.revision === source.revision &&
+        state.conversation.messages.some(m => m.seq === message.seq &&
+          m.toolFiles?.some(f => f.id === file.id && f.name === file.name && f.bytes === file.bytes));
+      if (!live()) return toast("文件所在会话已变化，请刷新。",true);
+      download.disabled = true;
+      try {
+        const body = {action:"toolFile",id:file.id,conversationId:source.activeId,expectedRevision:source.revision};
+        const result = await api("/api/conversations",{scope,method:"POST",csrf:true,timeoutMs:30000,body});
+        if (!live()) return;
+        if (result.id !== file.id || result.filename !== file.name)
+          throw new Error("File identity mismatch");
+        const bytes = Uint8Array.from(atob(result.contentBase64), ch => ch.charCodeAt(0));
+        const digest = await crypto.subtle.digest("SHA-256",bytes);
+        const hex = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2,"0")).join("");
+        if (hex !== result.sha256 || bytes.length !== file.bytes) throw new Error("Invalid download");
+        if (!live()) return;
+        const url = URL.createObjectURL(new Blob([bytes],{type:"application/octet-stream"}));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = file.name;
+        try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url),30000); }
+        const receipt = await api("/api/conversations",{scope,method:"POST",csrf:true,timeoutMs:10000,
+          body:{...body,action:"toolFileAck",sha256:hex}}).catch(() => null);
+        if (live() && !receipt?.received) toast("下载已发起，未确认回执。请先检查浏览器下载记录。",true);
+      } catch {
+        if (scope.current()) toast("文件已失效或无法核验，请刷新后检查原记录。",true);
+      } finally {
+        download.disabled = false;
+      }
+    });
+    node.append(download);
+  }
   for (const file of used?.id ? [used] : message.sharedFiles || []) {
     const box = document.createElement("section");
     box.className = "shared-file";

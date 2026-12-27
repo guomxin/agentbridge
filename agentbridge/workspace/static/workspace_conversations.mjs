@@ -530,9 +530,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const linked = taskOf(message);
       const task = linked?.card && linkedTask(state.conversation, linked.taskId) !== linked ? null : linked;
       const media = message.role === "assistant" && message.contextUsage?.media;
-      const hasFiles = message.sharedFiles?.length || media?.id;
+      const hasFiles = message.sharedFiles?.length || message.toolFiles?.length || media?.id;
       // Task status can change on a different client without a new message.
-      const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id)]) : "";
+      const fileKey = hasFiles ? "files:" + JSON.stringify([state.conversation.revision, media?.id, media?.page, message.sharedFiles?.map(f=>f.id), message.toolFiles?.map(f=>f.id)]) : "";
       const cancelKey = message.cancelConfirmation ? "cancel-" + state.conversation.revision : "";
       const origins = (message.businessOrigins || []).map(origin => {
         const item = state.conversation.conversations.find(c => c.id === origin.id && c.available);

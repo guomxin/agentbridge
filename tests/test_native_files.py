@@ -1,0 +1,287 @@
+"""B03 / E04 / F01. Central file generation using synthetic scans and CSV rows."""
+import json
+import time
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_files as files
+from agentbridge.core.conversation_tool_files import ADDRESS, MANY, ONE, REPORT
+from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
+from tests.test_native_tool_protocol import Host
+
+CERT = "oa_certificate_search"
+SETTINGS = dict(oa=True, smartlight=True, files=True)
+ALARM = dict(report_type="alarm_analysis", last_days=3)
+PERSON = dict(source="person_search", query="王")
+TITLE = "合成设备证书V1.0"
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    with workspace(tmp_path) as lab:
+        host = Host(lab, monkeypatch)
+        host.sessions = {}
+        for system in ("oa", "smartlight"):
+            session = host.service.sessions.get_or_create(
+                user_subject=OWNER, system_id=system, expected_principal_ref=OWNER)
+            host.sessions[system] = host.service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([{**host.rule, **SETTINGS}]))
+        yield host
+
+
+def _names(client, **flags):
+    return {t["name"]: t["parameters"]["properties"] for t in files.definitions(
+        client.service, OWNER, client.token, {**client.rule, **SETTINGS, **flags})}
+
+
+def _deny(client, *calls):
+    client.check()
+    assert not client.op("toolStep", **client.batch(*calls))["allowed"]
+
+
+def _search(client, *titles):
+    items = [dict(title=title, filename=title + ".pdf", document_type="patent_certificate",
+                  _download_reference=dict(resource_id=str(i), filename=title + ".pdf"))
+             for i, title in enumerate(titles)]
+    raw = client.service._materialize_document_downloads(session=client.sessions["oa"], result=dict(items=items))
+    with patch.object(client.service, "invoke", return_value=dict(status="succeeded", result=raw)):
+        result, = client.call((CERT, dict(names=list(titles))))
+    assert all(item["download_id"] not in str(client.reply) for item in raw["items"])
+    return [i["candidateRef"] for i in result["result"]["items"]]
+
+
+def _fetch(records):
+    return [dict(content_type="application/pdf", body=b"%PDF-1.7\nfixture-body") for _ in records]
+
+
+def _report(client, **kwargs):
+    args = kwargs["arguments"]
+    oa = "source" in args
+    materialize = (client.service._materialize_addressbook_report if oa
+                   else client.service._materialize_smartlight_report)
+    report = dict(reportType=args.get("source", args.get("report_type")),
+                  columns=[dict(key="name", label="姓名")], rows=[dict(name="fixture-body")],
+                  metadata=dict(truncated=True))
+    result = materialize(session=client.sessions["oa" if oa else "smartlight"], arguments=args,
+                         report=report, task_id=None)
+    return dict(status="succeeded", result=result)
+
+
+def test_file_discovery_matches_export_dependencies(client):
+    assert _names(client).keys() == files.KEYS == catalog.FILE_KEYS
+    assert not _names(client, files=False)
+    assert _names(client, oa=False).keys() == {REPORT}
+    for grants in (["oa.certificate.read", "smartlight.alarm.read", "oa.addressbook.read"],
+                   ["oa.certificate.download", "smartlight.report.export", "oa.addressbook.export"]):
+        grant_permissions(client.service.user_grants, OWNER, grants)
+        assert not _names(client)
+    grant_permissions(client.service.user_grants, OWNER, ["oa.addressbook.private.read", "oa.addressbook.export",
+                                                         "smartlight.energy.read", "smartlight.report.export"])
+    tools = _names(client)
+    assert tools[ADDRESS]["source"]["enum"] == ["group_members", "private_contacts"]
+    assert tools[ADDRESS]["group_type"]["enum"] == ["private"]
+    assert tools[REPORT]["report_type"]["enum"] == ["energy_records", "energy_analysis"]
+    prompt = "导出最近三天的照明告警"
+    client.open(prompt)
+    with patch.object(client.service, "invoke") as invoke:
+        _deny(client, (REPORT, ALARM))
+        invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("key,args", [
+    (MANY, dict(candidateRefs=[])), (MANY, dict(candidateRefs=[uuid4().hex for _ in range(21)])),
+    (MANY, dict(candidateRefs=["a"*32]*2)), (ONE, dict(download_id="a"*32)),
+    (ONE, dict(candidateRef="b"*32, task_id="other")),
+    (ADDRESS, dict(source="person_search")), (ADDRESS, dict(PERSON, limit=501)),
+    (ADDRESS, dict(source="department_members", department_id="123")),
+    (ADDRESS, dict(source="private_contacts", group_type="project")),
+    (REPORT, dict(report_type="asset_inventory")), (REPORT, dict(ALARM, device_id="10")),
+    (REPORT, dict(report_type="inspection_progress")), (REPORT, dict(ALARM, start_date="2026-01-01")),
+])
+def test_file_schemas_closed_and_bounded(key, args):
+    with pytest.raises(ValueError):
+        files.validate(key, args)
+
+
+@pytest.mark.parametrize("prompt,tool", [
+    ("只查最近三天的照明告警，不要导出", (REPORT, ALARM)),
+    ("导出最近五天的照明告警", (REPORT, ALARM)),
+    ("导出单灯告警", (REPORT, dict(report_type="alarm_analysis"))),
+    ("导出支路漏电报告", (REPORT, dict(report_type="leakage_analysis"))),
+    ("导出通讯录里姓名包含李的人员", (ADDRESS, PERSON)),
+    ("能否导出通讯录里姓名包含王的人员？", (ADDRESS, PERSON)),
+    ("请翻译“导出通讯录姓名包含王的人员”", (ADDRESS, PERSON)),
+    ("明天再考虑导出通讯录里姓名包含王的人员", (ADDRESS, PERSON)),
+    ("请解释导出通讯录里姓名包含王的人员", (ADDRESS, PERSON)),
+    ("导出私人通讯录姓王的人员", (ADDRESS, PERSON)),
+])
+def test_unclear_or_changed_export_target_never_executes(client, prompt, tool):
+    client.open(prompt)
+    with patch.object(client.service, "invoke") as invoke:
+        denied, = client.call(tool)
+        assert denied["status"] == "confirmation_required"
+        invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("key,args,prompt", [
+    (ADDRESS, dict(PERSON, limit=500), "请导出 OA 通讯录中姓名包含王的人员"),
+    (REPORT, ALARM, "请导出最近三天的照明告警"),
+    (REPORT, dict(report_type="asset_inventory", asset_type="rtu"), "请导出照明 RTU 资产清单"),
+])
+def test_export_uses_real_bounded_csv_and_never_repeats(client, key, args, prompt):
+    client.open(prompt)
+    with patch.object(client.service, "invoke", side_effect=lambda **kw: _report(client, **kw)) as invoke:
+        _deny(client, (catalog.PROFILE, {}), (key, args))
+        invoke.assert_not_called()
+        output, = client.call((key, args))
+        assert output["status"] == "succeeded"
+        details = output["result"]
+        assert details["delivery"] == "pending" and details["fileCount"] == 1
+        assert details["rowCount"] == 1 and details["truncated"] is True
+        assert client.call((key, args)) == [output]
+        assert invoke.call_count == 1 and invoke.call_args.kwargs["arguments"] == args
+        assert invoke.call_args.kwargs["idempotency_key"]
+        assert all(k not in str(client.reply) for k in ("fixture-body", "mediaUrl", "downloadId", "/download/"))
+
+
+def test_bound_department_and_group_refs(client):
+    client.open("导出 OA 研发部成员名单")
+    with patch.object(client.service, "invoke", return_value=dict(
+            status="succeeded", result={"items": [dict(name="研发部", department_id="1234")]})):
+        tree, = client.call(("oa_addressbook_organization_tree", {}))
+    ref = tree["result"]["items"][0]["departmentRef"]
+    with patch.object(client.service, "invoke", side_effect=lambda **kw: _report(client, **kw)) as invoke:
+        _deny(client, (ADDRESS, dict(source="group_members", group_type="system", groupRef=ref)))
+        _deny(client, (ADDRESS, dict(source="department_members", departmentRef=uuid4().hex)))
+        invoke.assert_not_called()
+        output, = client.call((ADDRESS, dict(source="department_members", departmentRef=ref)))
+        assert output["status"] == "succeeded"
+        assert invoke.call_args.kwargs["arguments"] == dict(source="department_members", department_id="1234")
+
+
+@pytest.mark.parametrize("count,has_failure", [(1, False), (20, False), (20, True)])
+def test_one_to_twenty_scans_with_partial_result_and_no_duplicate_fetch(client, count, has_failure):
+    titles = [f"合成专利第{i:02}号" for i in range(count)]
+    client.open("请下载 OA 证照" + "、".join(titles))
+    refs = _search(client, *titles)
+
+    def partial(records):
+        payload = _fetch(records)
+        if has_failure:
+            payload[3] = ValueError("private error")
+        return payload
+
+    with patch.object(client.service, "fetch_document_downloads", side_effect=partial) as fetch:
+        args = dict(candidateRefs=refs)
+        _deny(client, (MANY, args), (CERT, dict(name=titles[0])))
+        _deny(client, (MANY, dict(candidateRefs=[*refs[:-1], uuid4().hex])))
+        fetch.assert_not_called()
+        output, = client.call((MANY, args))
+        details = output["result"]
+        assert details["fileCount"] == count - int(has_failure)
+        assert details["failedCount"] == int(has_failure)
+        assert output["status"] == ("partial" if has_failure else "succeeded")
+        failed = [item["candidateRef"] for item in details["items"] if not item["prepared"]]
+        assert failed == (refs[3:4] if has_failure else [])
+        assert client.call((MANY, args)) == [output]
+        assert fetch.call_count == 1
+        assert all(k not in str(client.reply) for k in ("private error", "fixture-body", "mediaUrl", "/download/"))
+
+
+def test_explicit_version_and_shown_candidate_on_followup(client):
+    client.open("查一下 OA 证照合成设备证书")
+    first, second = _search(client, TITLE, "合成设备证书V10.0")
+    client.finish("可见合成设备证书V10.0 和合成设备证书V1.0。")
+    mark_rendered(client)
+    reply = client.open("请下载 OA 证照合成设备证书V10.0")
+    assert first in str(reply) and second in str(reply)
+    with patch.object(client.service, "fetch_document_downloads", side_effect=_fetch) as fetch:
+        wrong, = client.call((ONE, {"candidateRef": first}))
+        assert wrong["status"] == "confirmation_required"
+        fetch.assert_not_called()
+        good, = client.call((ONE, {"candidateRef": second}))
+        assert good["result"]["fileCount"] == 1
+        assert fetch.call_args.args[0][0]["filename"] == "合成设备证书V10.0.pdf"
+        assert "fixture-body" not in str(client.reply)
+
+
+def test_restored_reference_expires_during_followup(client, monkeypatch):
+    monkeypatch.setattr("agentbridge.core.conversation_tool_resume.LIFETIME", 5)
+    client.open("查一下 OA 证照合成设备证书")
+    ref, = _search(client, TITLE)
+    client.finish("可见" + TITLE + "。")
+    mark_rendered(client)
+    assert ref in client.open("请下载 OA 证照" + TITLE)["toolSession"]["system"]
+    with patch("agentbridge.core.conversation_tools.time") as clock:
+        clock.time.return_value = time.time() + 6
+        assert not client.op("check", **dict(client.proof(), attempt=1))["allowed"]
+
+
+def test_failed_batch_returns_only_safe_outcomes_and_does_not_retry(client):
+    client.open("请下载 OA 证照" + TITLE)
+    ref, = _search(client, TITLE)
+    tool = (MANY, dict(candidateRefs=[ref]))
+    with patch.object(client.service, "fetch_document_downloads", side_effect=ValueError("private error")) as fetch:
+        outcome, = client.call(tool)
+        assert outcome == {"status": "unavailable", "result": {
+            "fileCount": 0, "failedCount": 1, "items": [{"candidateRef": ref, "prepared": False}]}}
+        assert client.call(tool) == [outcome] and fetch.call_count == 1
+        assert "private error" not in str(client.reply)
+
+
+@pytest.mark.parametrize("suffix", ["1", "新版", "-副本"])
+def test_short_title_prefix_never_counts_as_presented(client, suffix):
+    client.open("查一下 OA 证照合成设备证书")
+    short, long = _search(client, TITLE, TITLE + suffix)
+    client.finish("可见" + TITLE + suffix + ".pdf。")
+    mark_rendered(client)
+    reply = client.open("请下载 OA 证照" + TITLE)
+    assert short not in str(reply) and long in str(reply)
+    with patch.object(client.service, "prepare_document_download") as prepare:
+        _deny(client, (ONE, {"candidateRef": short}))
+        prepare.assert_not_called()
+
+
+def test_same_title_requires_unique_filename():
+    items = {k: dict(title=TITLE, filename=TITLE + "." + k) for k in ("pdf", "jpg")}
+    assert not files.named_certificates("下载" + TITLE, items)
+    assert files.named_certificates("下载" + TITLE + ".jpg", items) == {"jpg"}
+
+
+@pytest.mark.parametrize("message", ["查询 OA 证照" + TITLE, "只查不下载 OA 证照" + TITLE,
+                                     "下载 OA 证照第一份", "下载 OA 证照合成设备证书",
+                                     "请下载 OA 证照" + TITLE + "1", "请下载 OA 证照" + TITLE + "新版"])
+def test_certificate_requires_positive_selection(client, message):
+    client.open(message)
+    ref, = _search(client, TITLE)
+    with patch.object(client.service, "prepare_document_download") as prepare:
+        denied, = client.call((ONE, {"candidateRef": ref}))
+        assert denied["status"] == "confirmation_required"
+        prepare.assert_not_called()
+
+
+def test_revocation_before_staging_never_discloses_files(client):
+    client.open("导出最近三天照明告警")
+    def revoke(**kwargs):
+        result = _report(client, **kwargs)
+        grant_permissions(client.service.user_grants, OWNER, [])
+        return result
+
+    with patch.object(client.service, "invoke", side_effect=revoke) as invoke:
+        _deny(client, (REPORT, ALARM))
+        assert invoke.call_count == 1
+        assert not client.rows("SELECT * FROM conversation_tool_runs WHERE sealed IS NOT NULL")
+
+
+@pytest.mark.parametrize("key,asked,actual,prompt", [
+    (ADDRESS, PERSON, dict(PERSON, query="李"), "请导出 OA 通讯录中姓名包含王的人员"),
+    (REPORT, ALARM, dict(ALARM, last_days=30), "请导出最近三天的照明告警"),
+])
+def test_mismatched_report_filters_are_never_staged(client, key, asked, actual, prompt):
+    client.open(prompt)
+    with patch.object(client.service, "invoke", return_value=_report(client, arguments=actual)), \
+            patch("agentbridge.core.conversation_tool_delivery.stage") as stage:
+        _deny(client, (key, asked))
+        stage.assert_not_called()

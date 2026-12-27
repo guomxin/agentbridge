@@ -22,7 +22,9 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
     'tests/test_native_tool_yuque.py', 'tests/test_native_read_routes.py',
     'tests/test_native_read_groups.py', 'tests/test_native_database_history.py',
-    'tests/test_native_read_schemas.py',
+    'tests/test_native_read_schemas.py', 'tests/test_native_links.py',
+    'tests/test_native_delivery.py', 'tests/test_native_reports.py',
+    'tests/test_native_files.py', 'tests/test_native_watches.py',
 )
 NANOBOT_TOOL_TESTS = (
     'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
@@ -47,7 +49,29 @@ LOG_REVIEW_TESTS = (
     'tests/test_conversation_log_followups.py', 'tests/test_conversation_log_contract.py',
 )
 
+SHARED_FILE_TESTS = (
+    'tests/test_native_nanopi_files.py', 'tests/test_native_delivery.py',
+    'tests/test_nanobot_telegram.py', 'tests/test_nanobot_telegram_presentation.py',
+    'tests/test_nanobot_telegram_artifacts.py', 'tests/test_telegram_reception_epoch.py',
+)
+
 NATIVE_TESTS = {
+    'agentbridge/core/conversation_tool_delivery.py': (*SHARED_TOOL_TESTS, *SHARED_FILE_TESTS),
+    'agentbridge/core/conversation_tool_resume.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_links.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_files.py': ('tests/test_native_files.py', 'tests/test_native_delivery.py'),
+    'agentbridge/core/conversation_tool_watches.py': (
+        'tests/test_native_watches.py', 'tests/test_business_watches.py', 'tests/test_business_watch_service.py',
+    ),
+    'agentbridge/core/conversation_tool_reports.py': (*DATABASE_READ_TESTS, 'tests/test_native_reports.py'),
+    'agentbridge/database/reports.py': (
+        'tests/test_database_report_skill_access.py', 'tests/test_native_reports.py', 'tests/test_database_closure.py',
+    ),
+    'agentbridge/core/document_downloads.py': ('tests/test_document_downloads.py', 'tests/test_native_delivery.py'),
+    'agentbridge/workspace/nanobot_gateway.py': SHARED_FILE_TESTS,
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/telegram.py': SHARED_FILE_TESTS,
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/telegram_reception.py': SHARED_FILE_TESTS,
+    'integrations/nanobot-agentbridge/nanobot_agentbridge/telegram_files.py': SHARED_FILE_TESTS,
     'agentbridge/database/content.py': DATABASE_READ_TESTS,
     'agentbridge/database/independent.py': DATABASE_READ_TESTS,
     'agentbridge/core/conversation_tool_database.py': DATABASE_READ_TESTS,

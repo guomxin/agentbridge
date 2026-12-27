@@ -7,6 +7,9 @@ MARK = "native-tools-v1"
 
 
 def initialize(db):
+    from . import conversation_tool_resume, conversation_tool_links, conversation_tool_delivery
+    for extra in (conversation_tool_resume, conversation_tool_links, conversation_tool_delivery):
+        extra.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_tool_runs(
           turn TEXT PRIMARY KEY, route_hash TEXT NOT NULL, owner_hash TEXT NOT NULL,
@@ -37,7 +40,8 @@ def initialize(db):
 
 
 def erase(db, cid):
-    for table in ("conversation_tool_sources", "conversation_tool_steps", "conversation_tool_calls", "conversation_tool_runs"):
+    for table in ("conversation_tool_resume", "conversation_tool_links", "conversation_tool_files",
+                  "conversation_tool_sources", "conversation_tool_steps", "conversation_tool_calls", "conversation_tool_runs"):
         db.execute(f"DELETE FROM {table} WHERE turn IN (SELECT id FROM conversation_turns WHERE conversation=?)", (cid,))
 
 
@@ -72,11 +76,21 @@ def protected(db, tid):
         WHERE p.turn=? AND t.session_pin IS NOT NULL""", (tid,))
 
 
+def joined(db, tid):
+    return db.execute("""SELECT 1 FROM conversation_provenance p JOIN conversation_tool_links l
+                         ON l.turn=p.source WHERE p.turn=? LIMIT 1""", (tid,)).fetchone() is not None
+
+
 def can_receive(db, tid, audience):
     if not audience:
         return not inherited(db, tid)
     try:
+        from .conversation_tool_links import dependencies
         for source, stamp in protected(db, tid):
+            linked = dependencies(db, source)
+            if linked and (audience.get("topic") or "resolve_object" not in audience["keys"]
+                           or any(key not in audience["keys"] for _, key, _ in linked)):
+                return False
             scope = scope_of(stamp)
             name = scope_domain(scope)
             if (audience.get("topic") not in (None, name)
@@ -163,6 +177,14 @@ def evidence(db, record, answer):
         raise PermissionError
     documents = [tuple(r) for r in db.execute(
         "SELECT step,ordinal,hex(sealed) FROM conversation_tool_sources WHERE turn=? ORDER BY step,ordinal", (tid,))]
+    from .conversation_tool_links import dependencies
+    extra = dependencies(db, tid)
+    if extra:
+        documents.append(("linked", extra))
+    files = [tuple(r) for r in db.execute(
+        "SELECT id,hex(sealed) FROM conversation_tool_files WHERE turn=? ORDER BY ordinal", (tid,))]
+    if files:
+        documents.append(("files", files))
     return catalog.digest([tid, record["owner_hash"], record["revision"], record["session_pin"],
                            steps, calls, documents, answer])
 
@@ -206,6 +228,11 @@ def permitted(db, service, cur, options, proofs):
             record["phase"] != "answered" or options.get("toolEvidence") != evidence(db, record, cur["answer"])
         ):
             return False
+        from .conversation_tool_links import dependencies
+        for name, key, stamp in dependencies(db, tid):
+            if (catalog.domain(key) != name
+                    or catalog.pin(service, subject, identity, name, route["hostType"]) != stamp):
+                return False
         if record["session_pin"] is not None:
             scope = scope_of(record["session_pin"])
             expected = catalog.pin(service, subject, identity, scope, route["hostType"])

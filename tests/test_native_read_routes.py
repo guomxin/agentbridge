@@ -20,7 +20,7 @@ from tests.test_native_tool_protocol import Host, ROUTE
 
 PROMPT = dict(QUESTIONS)
 SID = "synthetic_logs"
-ALL = dict.fromkeys(catalog.SWITCHES, True)
+ALL = dict.fromkeys(("database", "freeSql", "oa", "yuque", "taihua", "smartlight", "operations"), True)
 PROJECT = "taihua_project_search"
 PROGRESS = "oa_observation_progress"
 

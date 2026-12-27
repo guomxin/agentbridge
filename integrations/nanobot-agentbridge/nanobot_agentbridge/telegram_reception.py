@@ -72,7 +72,15 @@ async def receive(host,record,body):
                 raise web.HTTPForbidden()
             key="tg:"+record["endpoint_key"][9:]+":"+str(body["messageId"])
             data={**intent, "endpointKey":record["endpoint_key"], "requestKey":key}
-            delivering=intent.get("kind") in ("deliver", "present", "mediaPart")
+            file_action = intent.get("kind") in ("fileClaim", "fileAck")
+            delivering=file_action or intent.get("kind") in ("deliver", "present", "mediaPart")
+            if file_action:
+                fields = {"kind", "runId", "answerHash"}
+                if intent["kind"] == "fileAck":
+                    fields.update(("fileId", "sha256", "messageId"))
+                if set(intent) != fields or not record["endpoint_key"].startswith("telegram:"):
+                    raise web.HTTPForbidden()
+                del data["kind"]
             if not delivering:
                 data["headProtocol"]=1
                 stamp=received_time(body.get("receivedAt"))
@@ -88,6 +96,15 @@ async def receive(host,record,body):
                 status = {"allowed":decision.get("allowed") is True, "stopped":decision.get("stopped") is True}
                 if intent["kind"] == "deliver" and status["allowed"] and "presentationVersion" in decision:
                     status.update(presentationVersion=decision["presentationVersion"], partCount=decision.get("partCount"))
+                if intent["kind"] == "deliver" and status["allowed"] and type(decision.get("fileCount")) is int:
+                    if decision["fileCount"] > 0:
+                        status["fileCount"] = decision["fileCount"]
+                if intent["kind"] == "fileClaim" and status["allowed"]:
+                    file = decision.get("file")
+                    fields = ("id", "filename", "contentType", "contentBase64", "sha256")
+                    if not isinstance(file, dict) or not all(isinstance(file.get(k), str) for k in fields):
+                        return {"allowed": False}
+                    status["file"] = {k: file[k] for k in fields}
                 return status
             if decision.get("mode") == "legacy":
                 decision={"mode":"stop","reason":"会话版本已变化，请更新服务后再试。本次未办理。"}
