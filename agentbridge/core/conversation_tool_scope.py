@@ -54,6 +54,15 @@ def _scalar(name, value, schema, domain, prompt):
         return True
     if not value or re.search(r"(?<![a-zA-Z0-9_])" + re.escape(str(value)) + r"(?![a-zA-Z0-9_])", prompt):
         return True
+    if domain == "yuque" and name in {"query", "keyword"} and isinstance(value, str):
+        # Tokenizing an original phrase between Han characters does not
+        # introduce words. Preserve identifiers and all other boundaries.
+        boundary = r"(?<=[一-鿿])[ \t]+(?=[一-鿿])"
+        joined = re.sub(boundary, "", value)
+        if (joined != value or re.search(boundary, prompt)) and re.search(
+                r"(?<![a-zA-Z0-9_])" + re.escape(joined) + r"(?![a-zA-Z0-9_])",
+                re.sub(boundary, "", prompt)):
+            return True
     if domain == "oa" and name.endswith("Ref"):
         return True  # OA independently resolves the exact opaque locator
     if domain == "smartlight":
@@ -63,7 +72,8 @@ def _scalar(name, value, schema, domain, prompt):
     if not isinstance(value, str):
         return False
     try:
-        if name.endswith(("_date", "_date_exclusive")) or name in ("start", "end", "log_date"):
+        if (name.endswith(("_date", "_date_exclusive")) or name in ("start", "end", "log_date")
+                or domain == "yuque" and name in ("updated_after", "updated_before")):
             return date.fromisoformat(value).isoformat() == value
         if name.endswith("_time"):
             return (len(value) in (16, 19) and

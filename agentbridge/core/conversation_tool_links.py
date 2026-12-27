@@ -241,7 +241,8 @@ def _page_mapping(state, args):
     ref, field = args["fromRef"], args["field"]
     source = state.get("fieldSources", {}).get(ref)
     tool, index = args.get("targetTool"), args["rowIndex"]
-    if (set(args) - {"fromRef", "field", "rowIndex", "targetTool", "targetArgument", "transform"}
+    if (set(args) - {"fromRef", "field", "rowIndex", "targetTool", "targetArgument", "transform",
+                     "kind", "targetDomain", "purpose"}
             or source not in _FIELDS or tool not in _RECEIVERS or tool not in catalog.visible(state)
             or args.get("transform", "trim") != "trim" or type(index) is not int or index < 0):
         raise ValueError
@@ -249,7 +250,9 @@ def _page_mapping(state, args):
     kind = fields.get(field)
     argument, accepted = _RECEIVERS[tool]
     domain = catalog.domain(tool)
+    metadata = dict(kind=kind, targetDomain=domain, purpose="read" if tool == READ else "search")
     if (kind not in accepted or args.get("targetArgument") != argument
+            or any(k in args and args[k] != v for k, v in metadata.items())
             or domain not in state["private"].get("linkPins", {})):
         raise ValueError
     raw = json.loads(state["refs"][ref])

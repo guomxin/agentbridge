@@ -340,3 +340,31 @@ def test_reviewed_platform_metadata_complete_and_separate_from_side_effects():
     assert {spec["name"] for spec in catalog._BASE} <= scope._PLATFORM_READS
     assert not (catalog.FILE_KEYS | catalog.WATCH_KEYS | oa.SINGLE_ONLY | set(proposal.KEYS)) & scope._PLATFORM_READS
     assert "inspect_material" not in scope._PLATFORM_READS
+
+
+def test_user_phrase_tokenization_and_verified_page_metadata(shared, monkeypatch):
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        key, args = kw["capability_name"], kw["arguments"]
+        if key == "taihua.project.search":
+            result = dict(items=[dict(name="巡检", code="A01")])
+        elif key == "yuque.document.search":
+            observed.append(args)
+            result = dict(items=[])
+        else:
+            result = _result(key)
+        return dict(status="succeeded", result=result)
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start("pi-web", "查北区项目交付风险，结合 OA、泰华、语雀。")
+    view, (_, projects) = _group(op, view, (OA, {}), ("taihua_project_search", dict(keyword="北区")))
+    args = dict(fromRef=projects["resultRef"], rowIndex=0, field="name", kind="project", purpose="search",
+                targetDomain="yuque", targetTool=SEARCH, targetArgument="query", transform="trim")
+    _, (valid, wrong, segmented, altered) = _group(
+        op, view, (LINK, args), (LINK, dict(args, purpose="read")),
+        (SEARCH, dict(query="北区 项目 交付 风险")), (SEARCH, dict(query="北区 其他 风险")))
+    assert valid["status"] == segmented["status"] == "succeeded"
+    assert wrong["status"] == "invalid_arguments" and altered["status"] == "source_condition_required"
+    assert observed == [dict(query="巡检"), dict(query="北区 项目 交付 风险")]
