@@ -50,7 +50,7 @@ async function fixture(data = active) {
   const scope = createLifecycle().scope();
   const state = {account:{}, hostChanging:null, hostChoices:{default_instance_id:"pi1"}, composerAttachments:[],
     localMessages:new Map(), liveMessages:new Map(), activeStreams:new Map()};
-  const f = {document, $, input, scope, state, panel, data, posts:[], reloads:[], warnings:[], approvals:[],
+  const f = {document, $, input, scope, state, panel, data, reads:0, posts:[], reloads:[], warnings:[], approvals:[],
     views:[], details:[], sends:[]};
   const ui = createConversations({document, $, state, getScope:() => scope, scrollChat(){},
     switchView:view => f.views.push(view), loadTaskDetail:id => f.details.push(id),
@@ -69,7 +69,7 @@ async function fixture(data = active) {
         f.posts.push(options.body);
         if (f.postError) throw f.postError;
         if (f.respond) return f.respond(options.body);
-      }
+      } else f.reads++;
       return f.data;
     },
     reload:switching => f.reloads.push(switching),
@@ -1612,20 +1612,37 @@ test("a local selection uses the confirmed view without reloading the workspace 
   } finally {f.scope.dispose();}
 });
 
-test("switching a unified page host keeps the same workspace and composer",async()=>{
+test("switching a unified page host updates the empty card in place after one cursor check",async()=>{
   const f=await fixture(unified("a",7));
   try {
     const source=readFileSync(new URL("../agentbridge/workspace/static/workspace.js",import.meta.url),"utf8");
     const code=source.slice(source.indexOf("async function changeDefaultHost("),source.indexOf("async function reloadHostWorkspace("));
     const select=f.$("#workspace-host");
+    const chat=f.$("#chat-messages");
+    f.state.activeView="chat";
+    f.state.hostChoices.items=[{instance_id:"pi1",display_name:"Pi"},{instance_id:"nano1",display_name:"NanoBot"}];
+    f.ui.render();
+    assert.match(chat.textContent,/当前宿主：Pi · 已接入本人 Telegram 入口/);
+    const before=f.reads;
     select.value="nano1";
     f.input.value="核对后再发送";
+    select.focus();
     const bindings={state:f.state,$:f.$,sessionScope:f.scope,conversations:f.ui,loadGatewayStatus(){},
-      showHostChoices:choices=>{f.state.hostChoices=choices;select.value=choices.default_instance_id;f.ui.sync();}};
+      showHostChoices:choices=>{
+        const card=chat.children[0];
+        f.state.hostChoices=choices;
+        select.value=choices.default_instance_id;
+        f.ui.sync();
+        assert.equal(chat.children[0],card);
+      }};
     const change=new Function(...Object.keys(bindings),code+"\nreturn changeDefaultHost;")(...Object.values(bindings));
     await change();
     assert.equal(f.state.pageHost,"nano1");
     assert.equal(f.state.hostChoices.default_instance_id,"nano1");
+    assert.match(chat.textContent,/当前宿主：NanoBot · 已接入本人 Telegram 入口/);
+    assert.doesNotMatch(chat.textContent,/当前宿主：Pi/);
+    assert.equal(f.reads,before+1);
+    assert.equal(f.document.activeElement,f.input);
     assert.equal(f.input.value,"核对后再发送");
     assert.equal(f.state.conversation.activeId,"a");
     assert.deepEqual(f.reloads,[]);

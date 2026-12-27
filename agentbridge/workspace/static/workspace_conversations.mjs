@@ -105,12 +105,14 @@ export function createConversations({document, $, state, api, getScope, reload, 
   const directory=createDirectory({document,$,state,api,getScope,turn,toast,applySelection,switchView,restoreComposer,resetComposer,request,sync,change,refresh,confirm});
   const nodes = new Map();
   const feedback = new Map();
+  let emptySummary = null;
   function releaseNode(key) {
     feedback.get(key)?.();
     feedback.delete(key);
     nodes.delete(key);
   }
   function clearNodes() {
+    emptySummary = null;
     for (const key of nodes.keys()) releaseNode(key);
   }
   let inputs = [];
@@ -184,6 +186,17 @@ export function createConversations({document, $, state, api, getScope, reload, 
     $("#chat-title").title = "";
   }
 
+  // Host choices can settle after the conversation has already rendered.
+  // Keep this label in sync with the confirmed selection, without rebuilding the timeline.
+  function syncEmptySummary(active) {
+    if (!emptySummary) return;
+    const choices = state.hostChoices;
+    const host = choices?.items?.find(item => item.instance_id === choices.default_instance_id)?.display_name;
+    const hasTg = state.conversation.endpoints?.some(e => e.channel === "telegram" && active?.endpointIds?.includes(e.id));
+    const text = [host && "当前宿主：" + host, hasTg ? "已接入本人 Telegram 入口" : "仅当前网页入口可见"].filter(Boolean).join(" · ");
+    if (emptySummary.textContent !== text) emptySummary.textContent = text;
+  }
+
   function sync() {
     openHeadChannel();
     const active = selected();
@@ -212,6 +225,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     if (state.conversationBlocked) return;
     if (state.conversation?.capabilities?.unified) {
+      syncEmptySummary(active);
       const access=state.conversation.access;
       const isWarn=access==="choose" || access==="unavailable" || active?.available===false || (active && !member);
       const warning=access==="choose" ? "升级前各端的话题不同。请选择一个会话，或新建对话，之后各端会自动跟随。" :
@@ -597,6 +611,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     rows.push(...state.localMessages.values());
     for (const live of state.liveMessages.values()) rows.push(live.item);
+    emptySummary = null;
     if (!rows.length) {
       if (state.conversation?.capabilities?.unified) {
         const empty = document.createElement("section");
@@ -606,12 +621,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
         mark.setAttribute("aria-hidden", "true");
         const lead = document.createElement("strong");
         lead.textContent = "发送文字或添加附件，开始对话。";
-        const sub = document.createElement("p");
-        const activeHost = state.hostChoices?.items?.find(i => i.instance_id === state.hostChoices?.default_instance_id)?.display_name;
-        const conv = selected();
-        const hasTg = (state.conversation.endpoints || []).some(e => e.channel === "telegram" && conv?.endpointIds?.includes(e.id));
-        sub.textContent = [activeHost && "当前宿主：" + activeHost, hasTg ? "已接入本人 Telegram 入口" : "仅当前网页入口可见"].filter(Boolean).join(" · ");
-        empty.append(mark, lead, sub);
+        emptySummary = document.createElement("p");
+        syncEmptySummary(selected());
+        empty.append(mark, lead, emptySummary);
         rows.push(empty);
       } else {
         rows.push(messageElement({role:"system", text:"发送文字或添加附件，开始对话。"}));
