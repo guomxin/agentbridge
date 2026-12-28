@@ -271,7 +271,8 @@ class Host:
                     central.session, central.meta, level=central.level, version=version,
                     endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
                     extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
-                    media_capability=capability, on_delta=emit_shared_delta, **native_options,
+                    media_capability=capability, on_delta=emit_shared_delta,
+                    report_timeout=not record["endpoint_key"].startswith("telegram:"), **native_options,
                 )
                 if answer is not None:
                     self.ledger.exclude_from_history(run)

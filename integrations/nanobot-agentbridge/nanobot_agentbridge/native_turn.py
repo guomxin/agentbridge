@@ -12,6 +12,27 @@ from uuid import uuid4
 from .shared_conversation import INPUT_BYTES, NATIVE_PROTOCOL, _call, _history, _text
 
 
+class StopTurn(Exception):
+    """Central explicitly stopped the native turn with a user-facing public reason."""
+
+
+def _is_transport_error(exc):
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__
+    module = type(exc).__module__ or ""
+    if module.startswith("httpx") and name.endswith(("Timeout", "TimeoutException", "TransportError", "NetworkError", "ProtocolError", "Error")):
+        return True
+    if module.startswith("anyio") and name in {"EndOfStream", "BrokenResourceError", "ClosedResourceError"}:
+        return True
+    if name == "McpError":
+        err = getattr(exc, "error", None)
+        code = getattr(err, "code", None)
+        if code in (-32001, -32000) or "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
+            return True
+    return False
+
+
 def _require(ok):
     if not ok:
         raise ValueError("Invalid shared native tool protocol")
@@ -125,11 +146,18 @@ async def native_turn(session, meta, scope, reply, message, generate):
         # A lost receipt permits status reconciliation only. Never issue a new group.
         try:
             reply = await _call(session, meta, "toolStep", request)
-        except (TimeoutError, ConnectionError):
+        except Exception as exc:
+            if not _is_transport_error(exc):
+                raise
             reply = await _call(session, meta, "toolStatus", request)
         while reply.get("mode") == "waiting":
             await asyncio.sleep(0.25)
             reply = await _call(session, meta, "toolStatus", request)
+        if reply.get("mode") == "stop":
+            reason = reply.get("reason")
+            if _text(reason, 512):
+                raise StopTurn(reason)
+            _require(False)
         new_snapshot = reply.get("snapshotId")
         _require(reply.get("turnId") == scope["turnId"] and _text(new_snapshot, 256)
                  and new_snapshot != scope["snapshotId"])

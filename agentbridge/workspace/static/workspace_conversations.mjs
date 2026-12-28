@@ -20,10 +20,25 @@ export function conversationSelection(conversation, context = conversation?.cont
 
 // Codes are references from the authorized conversation projection. Never infer
 // a task from Markdown, a copied number, or the current host's private history.
-function taskOf(message) {
-  const task = message.role === "assistant" && message.task;
+function validTaskRef(task) {
   return task && typeof task.taskId === "string" && task.taskId &&
     typeof task.code === "string" && /^[A-F0-9]{8}$/i.test(task.code) ? task : null;
+}
+
+function taskOf(message) {
+  return message.role === "assistant" ? validTaskRef(message.task) : null;
+}
+
+function tasksOf(message) {
+  if (message.role !== "assistant") return [];
+  const found = [];
+  const primary = validTaskRef(message.task);
+  if (primary) found.push(primary);
+  for (const item of message.items || []) {
+    const nested = validTaskRef(item?.task);
+    if (nested) found.push(nested);
+  }
+  return found;
 }
 
 export function publicCommand(text) {
@@ -35,8 +50,11 @@ const resumable = status => ["active", "running", "waiting_user"].includes(statu
 
 export function linkedTask(conversation, taskId) {
   if (!conversation?.activeId) return null;
-  const row = conversation.messages?.findLast(message => taskOf(message)?.taskId === taskId);
-  return row ? taskOf(row) : null;
+  for (let i = (conversation.messages?.length || 0) - 1; i >= 0; i--) {
+    const match = tasksOf(conversation.messages[i]).find(t => t.taskId === taskId);
+    if (match) return match;
+  }
+  return null;
 }
 
 export function canContinueSharedTask(conversation, task) {
@@ -152,7 +170,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     state.liveMessages.delete(error.runId || key);
     render();
     const input = $("#chat-form textarea[name='message']");
-    if (!input.value && publicCommand(message) === message) input.value = message;
+    if (!input.value && publicCommand(message) === message && error?.details?.hadToolActivity !== true) {
+      input.value = message;
+    }
     if (error.code === "INVALID_REQUEST") reason = "请核对助手版本、模式和数据源，并检查消息长度及敏感信息。";
     if (!reason || error instanceof TypeError || error.code === "WORKSPACE_STREAM_INCOMPLETE") {
       reason = "未能确认发送结果，请先刷新对话核对。系统不会自动重发。";
@@ -376,8 +396,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (await switchView(chatAction ? "chat" : "tasks") === false || !scope.current() || !allowed()) return;
       // Leave any unsent draft and its one-turn skill selection in the composer.
       if (chatAction && state.conversation.context) {
-        const sourceMessage = state.conversation.messages.findLast(m => taskOf(m)?.taskId === taskId);
-        const context = {...state.conversation.context, focus:sourceMessage.seq / 2};
+        const sourceMessage = state.conversation.messages.findLast(m => tasksOf(m).some(t => t.taskId === taskId));
+        const context = sourceMessage ? {...state.conversation.context, focus:sourceMessage.seq / 2} : state.conversation.context;
         await executeChatMessage(action + " " + task.code, undefined, [], undefined, undefined, undefined,
           undefined, undefined, context);
       } else if (chatAction) await executeChatMessage(action + " " + task.code);
@@ -534,7 +554,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         state.conversation.activeId === activeId && state.conversation.revision === expectedRevision &&
         (historyPage ? $("#conversation-history").open && $("#history-page").contains(group) : chat.contains(group));
       const control = {current, async fields() {
-        const context = historyPage ? historyPage.context : await turn.prepare(state.conversation.context);
+        const context = historyPage ? (historyPage.context || await historyPage.ready) : await turn.prepare(state.conversation.context);
         if (!context || !current() || Date.now() >= item.expires * 1000) throw new Error("Stale item");
         return {conversationId:activeId, expectedRevision, ticket, actionId, position, revision, proof, context};
       }};
@@ -576,6 +596,16 @@ export function createConversations({document, $, state, api, getScope, reload, 
         } else if (kind === "card" && task?.canCancel) {
           choices.push(button("取消原任务", () => decide("confirm")));
         }
+      }
+      if (validTaskRef(task)) {
+        if (resumable(task.status) && card?.action === "submit")
+          button("提交已授权事项", b => taskAction(task.taskId, b, "继续原任务", task), true);
+        else if (resumable(task.status) && card?.action === "continue")
+          button("继续原任务", b => taskAction(task.taskId, b, "继续原任务", task));
+        if (task.status === "expired" && task.canRestore === true)
+          button("恢复原任务", b => taskAction(task.taskId, b, "恢复原任务", task));
+        if (kind !== "login")
+          button("查看详情", b => taskAction(task.taskId, b, "打开原任务", task));
       }
       if (!expired && item.toolFiles?.length)
         sharedFiles({node:group, message:item, document, state, api, getScope, toast, control});

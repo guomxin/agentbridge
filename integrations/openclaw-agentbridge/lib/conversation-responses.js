@@ -61,7 +61,8 @@ export async function readResponses(response, model, allowed, usage) {
       check(Number.isSafeInteger(index) && index >= 0 && !row && id(item.id) && !ids.has(item.id)
         && ['message', 'reasoning', 'function_call'].includes(item.type));
       if (item.type === 'function_call') {
-        check(id(item.call_id) && !item.namespace && allowed.has(item.name) && item.arguments === '');
+        check(id(item.call_id) && !item.namespace && allowed.has(item.name)
+          && (item.arguments === undefined || item.arguments === ''));
       }
       ids.add(item.id);
       rows.set(index, { item, raw: '' });
@@ -70,7 +71,7 @@ export async function readResponses(response, model, allowed, usage) {
         && (!item.status || item.status === 'completed'));
       if (item.type === 'function_call') {
         check(!item.namespace && row.item.call_id === item.call_id && row.item.name === item.name
-          && row.argumentsDone && row.raw === item.arguments);
+          && text(item.arguments) && (row.argumentsDone ? row.raw === item.arguments : !row.raw));
       }
       row.done = item;
     } else if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {

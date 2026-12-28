@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {createConversations, conversationSelection, publicCommand} from "../agentbridge/workspace/static/workspace_conversations.mjs";
+import {createConversations, conversationSelection, linkedTask, publicCommand} from "../agentbridge/workspace/static/workspace_conversations.mjs";
 import {createComposer} from "../agentbridge/workspace/static/workspace_forms.mjs";
 import {createLifecycle} from "../agentbridge/workspace/static/workspace_lifecycle.mjs";
 import {createWorkspaceRequests} from "../agentbridge/workspace/static/workspace_request.mjs";
@@ -1841,4 +1841,48 @@ test("the model answer and each independently rendered action keep their own pos
   assert.deepEqual([post[0].ticket,post[0].actionId,post[0].position,post[0].revision,post[0].proof],refs[5]);
   assert.equal(post[0].context.viewId,"presented");
   assert.deepEqual(f.sends,[]);
+});
+
+test("native action items render submit/continue/restore/detail buttons, link item tasks, and respect hadToolActivity on failSend", async () => {
+  const items = [
+    {
+      actionId: "a-submit", kind: "card", proof: "p1", position: 0, revision: 1, expires: Date.now() / 1000 + 120,
+      state: "waiting", title: "提交单", summary: "金额：100",
+      task: { taskId: "task-submit", title: "报销单", code: "AB000001", status: "waiting_user",
+        canContinue: true, card: { action: "submit", label: "请确认提交" } },
+    },
+    {
+      actionId: "a-restore", kind: "card", proof: "p2", position: 1000, revision: 1, expires: Date.now() / 1000 + 120,
+      state: "waiting", title: "恢复单", summary: "可恢复",
+      task: { taskId: "task-restore", title: "中断任务", code: "CD000002", status: "expired",
+        canRestore: true, card: { action: "open", label: "核对" } },
+    },
+  ];
+  const refs = items.map(a => [1, a.actionId, a.position, a.revision, a.proof]);
+  const message = { ...active.messages[1], items };
+  const context = { viewProtocol: 2, window: 0, taskRevision: 1, viewId: "signed", seen: [[1, "v1"]], items: refs };
+  const f = await fixture({ ...active, messages: [message], context });
+  f.respond = body => body.action === "present"
+    ? { recorded: true, rendered: { ...context, viewId: "presented", page: body.render.page, sequence: body.render.sequence } }
+    : {};
+  f.ui.render();
+  assert.ok(taskButton(f, "提交已授权事项"), "expected submit button on card item");
+  assert.ok(taskButton(f, "恢复原任务"), "expected restore button on restorable item");
+  assert.ok(taskButton(f, "查看详情"), "expected detail button on non-login item");
+  await taskButton(f, "查看详情").events.click();
+  assert.deepEqual(f.details, ["task-submit"]);
+  f.approvals.push(true, true);
+  await taskButton(f, "提交已授权事项").events.click();
+  await taskButton(f, "恢复原任务").events.click();
+  assert.deepEqual(f.sends.map(s => s[0]), ["继续原任务 AB000001", "恢复原任务 CD000002"]);
+  assert.equal(f.sends[0][8].focus, 1);
+  assert.equal(linkedTask(f.state.conversation, "task-submit")?.taskId, "task-submit");
+  assert.equal(linkedTask(f.state.conversation, "task-restore")?.taskId, "task-restore");
+
+  // failSend should not restore composer draft if backend already ran tools (hadToolActivity).
+  f.input.value = "";
+  f.ui.failSend("k1", "不要自动回填", { details: { hadToolActivity: true } }, "失败");
+  assert.equal(f.input.value, "");
+  f.ui.failSend("k2", "需要自动回填", { details: {} }, "失败");
+  assert.equal(f.input.value, "需要自动回填");
 });

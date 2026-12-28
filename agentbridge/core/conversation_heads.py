@@ -186,8 +186,14 @@ def selection(db, subject, routes):
             "SELECT endpoint FROM conversation_delivery_pauses WHERE subject=? AND paused=1 ORDER BY endpoint",
             (subject,),
         ) if eid in routes and routes[eid]["channel"] == "telegram"]
+        actions_state = [tuple(row) for row in db.execute(
+            """SELECT a.action_id, a.state, a.revision FROM conversation_actions a
+               JOIN conversation_turns t ON t.id=a.turn
+               WHERE t.conversation=? AND t.epoch=? ORDER BY a.action_id""",
+            scope,
+        )]
         from .conversation_decisions import preference
-        result["activity"] = conv.digest(turns, versions, tuple(revisions or (0, 0)), pauses, preference(db, cid))
+        result["activity"] = conv.digest(turns, versions, tuple(revisions or (0, 0)), pauses, preference(db, cid), actions_state)
     return result
 
 

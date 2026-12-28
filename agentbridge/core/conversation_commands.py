@@ -73,7 +73,29 @@ def resolve(store, service, host, token, claim, still_active):
                     return
             if prior and text in ("继续", "继续办理") and not prior["task_id"]:
                 return
-            if not prior or (action not in ("pick", "status", "about") and not prior["task_id"]):
+            if not prior:
+                return direct("无法核实原事项。请回复本私聊的任务消息，或发 /pending 重新选择。",
+                              "reselect", "task_unavailable", purpose="task")
+            if action not in ("pick", "status", "about") and not prior["task_id"]:
+                from . import conversation_actions as actions
+                waiting_items = [a for a in actions.rows(db, prior["id"])
+                                 if a["state"] == "waiting" and a["kind"] in ("card", "login", "confirm", "cancellation")]
+                if waiting_items:
+                    lines = []
+                    for idx, a in enumerate(waiting_items[:5], 1):
+                        info = actions.describe(service, a)
+                        label = info.get("title") or a["kind"]
+                        if a["task_id"]:
+                            try:
+                                tdesc = tasks.describe(db, service, prior, task_id=a["task_id"])
+                                label = f"{tdesc['title']}（编号 {tdesc['code']}）"
+                            except PermissionError:
+                                pass
+                        lines.append(f"{idx}. {label}")
+                    hint = ("请在工作台原会话取消或核对以上事项。" if action == "cancel"
+                            else "请在安全卡片或工作台原会话中核对并继续以上事项。")
+                    return direct("原消息包含以下待处理事项：\n" + "\n".join(lines) + "\n" + hint,
+                                  "continue", "task_status", purpose="task")
                 return direct("无法核实原事项。请回复本私聊的任务消息，或发 /pending 重新选择。",
                               "reselect", "task_unavailable", purpose="task")
             if action == "list":
@@ -99,5 +121,34 @@ def resolve(store, service, host, token, claim, still_active):
         # "查看" cannot resume a prepared submission. Cancellation only issues
         # a request for a separate trusted confirmation in the workspace.
         question = {"list": "选择事项", "show": "查看原任务", "cancel": "取消原任务"}[action]
-    return tasks.route(service, subject, token, host, claim, {"status": "ordinary"},
-                       {"items": []}, question, None, still_active) or deny()
+    result = tasks.route(service, subject, token, host, claim, {"status": "ordinary"},
+                         {"items": []}, question, None, still_active)
+    if action == "list" and (not result or "没有待处理" in result.get("reply", "") or result.get("reason") == "task_empty"):
+        import time as _time
+        from . import conversation_actions as actions
+        with store._connect() as db:
+            db.execute("BEGIN")
+            pending_rows = db.execute(
+                """SELECT a.*, t.id AS turn_id, t.subject, t.conversation, t.epoch FROM conversation_actions a
+                   JOIN conversation_turns t ON t.id=a.turn
+                   WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
+                     AND a.state='waiting' AND a.expires>? AND a.kind IN ('card','login','confirm','cancellation')
+                   ORDER BY a.created DESC LIMIT 5""",
+                (subject, row["conversation"], row["epoch"], _time.time()),
+            ).fetchall()
+            if pending_rows:
+                lines = []
+                for idx, a in enumerate(pending_rows, 1):
+                    info = actions.describe(service, a)
+                    label = info.get("title") or a["kind"]
+                    if a["task_id"]:
+                        try:
+                            tdesc = tasks.describe(db, service, dict(id=a["turn_id"], subject=a["subject"],
+                                                   conversation=a["conversation"], epoch=a["epoch"]), task_id=a["task_id"])
+                            label = f"{tdesc['title']}（编号 {tdesc['code']}）"
+                        except PermissionError:
+                            pass
+                    lines.append(f"{idx}. {label}")
+                return direct("本会话有以下待处理事项，请在安全卡片或工作台原会话继续：\n" + "\n".join(lines),
+                              "continue", "task_status", purpose="task")
+    return result or deny()

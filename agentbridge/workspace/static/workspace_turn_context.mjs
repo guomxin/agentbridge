@@ -378,34 +378,46 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       if (!source && result.earlier) page.append(button("继续向前查看", () => older(result.earlier)));
       const messages = source ? result.messages.filter(m => Math.ceil(m.seq/2) === source) : result.messages;
       if (!messages.length) page.append("此范围内没有可以查看的原文。");
-      const entries = [], displayPage = {};
-      for (const m of messages) {
-        const item=document.createElement("article");
-        const label=document.createElement("strong");
-        label.textContent = "序号 " + m.seq + " · " + (m.role==="user" ? "本人" : m.hostType);
-        const text=document.createElement("p");
-        text.textContent=m.text;
-        item.append(label,text);
-        if (m.items) appendItems(item, m, displayPage);
-        if (m.role==="assistant" && !m.readOnlyHistory) entries.push([item,m]);
-        page.append(item);
+      const entries = [];
+      let resolveReady;
+      const displayPage = {ready: new Promise(done => { resolveReady = done; })};
+      try {
+        for (const m of messages) {
+          const item=document.createElement("article");
+          const label=document.createElement("strong");
+          label.textContent = "序号 " + m.seq + " · " + (m.role==="user" ? "本人" : m.hostType);
+          const text=document.createElement("p");
+          text.textContent=m.text;
+          item.append(label,text);
+          if (m.items) appendItems(item, m, displayPage);
+          if (m.role==="assistant" && !m.readOnlyHistory) entries.push([item,m]);
+          page.append(item);
+        }
+        if (!history.open) history.showModal();
+        history.scrollTop=0;
+        const display = projection(result.context, messages);
+        if (!display.render) { resolveReady(null); return toast("请刷新工作台后再引用历史。",true); }
+        const ack = await api("/api/conversations", {method:"POST",scope,csrf:true,
+          body:{action:"present", expectedRevision:revision, context:result.context,...display}});
+        scope.assertCurrent();
+        if (!history.open || latest()?.activeId !== activeId || revision !== latest().revision) {
+          resolveReady(null);
+          return;
+        }
+        if (!ack?.recorded || ack.rendered?.page !== tab || ack.rendered.sequence !== display.render.sequence) {
+          resolveReady(null);
+          return toast("无法确认历史展示，请重新打开。", true);
+        }
+        displayPage.context = ack.rendered;
+        resolveReady(ack.rendered);
+        for (const [item,m] of entries) item.append(button("引用这条", () => {
+          history.close();
+          reply(m,ack.rendered);
+        }));
+      } catch (innerError) {
+        resolveReady(null);
+        throw innerError;
       }
-      if (!history.open) history.showModal();
-      history.scrollTop=0;
-      const display = projection(result.context, messages);
-      if (!display.render) return toast("请刷新工作台后再引用历史。",true);
-      const ack = await api("/api/conversations", {method:"POST",scope,csrf:true,
-        body:{action:"present", expectedRevision:revision, context:result.context,...display}});
-      scope.assertCurrent();
-      if (!history.open || latest()?.activeId !== activeId || revision !== latest().revision) return;
-      if (!ack?.recorded || ack.rendered?.page !== tab || ack.rendered.sequence !== display.render.sequence) {
-        return toast("无法确认历史展示，请重新打开。", true);
-      }
-      displayPage.context = ack.rendered;
-      for (const [item,m] of entries) item.append(button("引用这条", () => {
-        history.close();
-        reply(m,ack.rendered);
-      }));
     } catch {
       if (scope.current()) toast("原文已不可用，请刷新共享会话。",true);
     }

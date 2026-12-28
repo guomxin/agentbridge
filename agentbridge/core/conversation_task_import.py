@@ -45,10 +45,22 @@ def _identity(db, subject, tid, system):
 
 def check(db, service, task):
     """Revalidate the original principal and grant on every projection."""
+    from .task_state_rules import ACTIVE_TASK_STATUSES
     subject, tid, prepare = task["subject"], task["task_id"], task["request_hash"]
     tasks._require(prepare in _TRUSTED_WRITE_DEFINITIONS)
-    proof = _identity(db, subject, tid, prepare.split(".", 1)[0])
-    tasks._require(proof == task["content_hash"])
+    system = prepare.split(".", 1)[0]
+    status = task["status"] if "status" in task.keys() else None
+    if status and status not in ACTIVE_TASK_STATUSES:
+        # Terminal controlled cards remain readable after downstream session expiry/re-login
+        # as long as the user's downstream principal binding and capability grant still belong to them.
+        session = db.execute(
+            "SELECT * FROM sessions WHERE user_subject=? AND system_id=? ORDER BY updated_at DESC LIMIT 1",
+            (subject, system),
+        ).fetchone()
+        tasks._require(session and principal_binding(dict(session)))
+    else:
+        proof = _identity(db, subject, tid, system)
+        tasks._require(proof == task["content_hash"])
     service.user_grants.require_capability(subject, prepare)
     if prepare == "oa.workflow.pending.batch.prepare":
         # The batch registry default does not represent each selected row.

@@ -3,6 +3,13 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 
+export class StopReasonError extends Error {
+  constructor(reason) {
+    super(reason);
+    this.name = 'StopReasonError';
+  }
+}
+
 function requireValid(ok) {
   if (!ok) throw new Error('Invalid shared native conversation');
 }
@@ -207,11 +214,12 @@ export async function readNativeCompletion(response, allowed) {
 
 // This loop runs inside one approved provider call. It never hands a model
 // toolCall back to OpenClaw's general-purpose tool executor.
-export async function runNativeSession({ request, prompt, model, protocol, send, active, call, scope }) {
+export async function runNativeSession({ request, prompt, model, protocol, send, active, call, scope, touch }) {
   let attempt = 0;
   const live = () => requireValid(active());
   for (;;) {
     live();
+    touch?.();
     const { proof, allowed, body } = request;
     let sent = false, pending = false;
     const authorized = async () => {
@@ -221,6 +229,7 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
       const check = await call('check', { ...proof, attempt: ++attempt });
       requireValid(check?.allowed === true);
       live();
+      touch?.();
       pending = false;
       sent = true;
     };
@@ -243,9 +252,15 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
     while (reply?.mode === 'waiting') {
       await sleep(250);
       live();
+      touch?.();
       reply = await call('toolStatus', batch);
     }
     live();
+    touch?.();
+    if (reply?.mode === 'stop') {
+      if (text(reply.reason) && reply.reason.length <= 512) throw new StopReasonError(reply.reason);
+      requireValid(false);
+    }
     requireValid(reply?.turnId === scope.turnId && text(reply.snapshotId) && reply.snapshotId.length <= 256
       && reply.snapshotId !== scope.snapshotId && !('proposals' in reply || 'media' in reply || 'skillSystem' in reply));
     scope.snapshotId = reply.snapshotId;

@@ -319,7 +319,9 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   async function openReply(route) {
     const key = route.key;
     route.mode = "opening";
-    const result = await openConversation({...route, mediaCapability:capability(api,runtimeModel), active:() => active(route)});
+    const result = await openConversation({...route, mediaCapability:capability(api,runtimeModel),
+      active:() => active(route),
+      touch:() => { if (routes.get(key) === route) route.expires = Math.max(route.expires, Date.now() + 300_000); }});
     Object.assign(route,result);
     if (route.mode !== "shared") {
       api.logger.warn("AgentBridge conversation stopped at open");

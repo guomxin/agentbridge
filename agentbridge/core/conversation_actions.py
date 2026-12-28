@@ -5,6 +5,7 @@ import time
 from uuid import uuid4
 
 from . import conversation_tool_store as store, conversation_tool_catalog as catalog
+from .commit_notifications import mark_transaction_change
 from .store_transactions import store_transaction
 
 
@@ -550,6 +551,7 @@ def decide(workspace, service, subject, body):
         if body["decision"] == "reject":
             db.execute("""UPDATE conversation_actions SET state='rejected',sealed=NULL,revision=revision+1,updated=?
                          WHERE action_id=?""", (time.time(), aid))
+            mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
             return dict(state="rejected")
         try:
             row, state, token, key, args = _check(db, service, aid, waiting=True)
@@ -561,6 +563,7 @@ def decide(workspace, service, subject, body):
             note = store.seal(service, "action/" + aid, dict(failure="前置条件或授权已变化，请重新发起。"))
             db.execute("""UPDATE conversation_actions SET state='expired',sealed=?,revision=revision+1,updated=?
                          WHERE action_id=? AND state='waiting'""", (note, time.time(), aid))
+            mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
         if not stale:
             kind = args["action"] if key == "agentbridge_interaction_get" else key
             record_effect(db, subject, aid, [aid, action["revision"]], kind, action["request_hash"])
@@ -614,6 +617,7 @@ def decide(workspace, service, subject, body):
                     db.execute("RELEASE confirmed_result")
         db.execute("UPDATE conversation_effects SET state=?,updated=? WHERE action_id=? AND state='executing' AND operation_id IS NULL",
                    (outcome, time.time(), aid))
+        mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
         return dict(state=outcome, result=output)
 
 

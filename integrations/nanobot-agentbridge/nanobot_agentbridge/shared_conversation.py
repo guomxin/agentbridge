@@ -334,6 +334,9 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
         completed = True
         return answer
     except Exception as exc:
+        from .native_turn import StopTurn
+        if isinstance(exc, StopTurn):
+            return str(exc)
         # Workspace workers have a separate failure channel. A timeout must not
         # become a completed answer containing the generic stop notice.
         if report_timeout:

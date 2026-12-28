@@ -1,6 +1,6 @@
 import { runtimeNativeReply } from "./conversation-runtime.js";
 import { describePage } from "./conversation-page.js";
-import { readNativeCompletion } from "./conversation-native.js";
+import { readNativeCompletion, StopReasonError } from "./conversation-native.js";
 import { digest } from "./conversation-turn.js";
 
 // OpenClaw's embedded runner remains in charge of the run. Only the final
@@ -120,8 +120,9 @@ export async function runtimeReply(api, pinned, ticket, active, loadRuntimeSdk) 
     }
     requireValid(await ticket.finish(answer) === true && active());
     return answer;
-  } catch {
+  } catch (error) {
     await ticket.stop().catch(() => {});
+    if (error instanceof StopReasonError && validText(error.message, 512)) return error.message;
     return STOPPED;
   } finally {
     ticket.ended = true;
@@ -379,7 +380,8 @@ export function registerConversationProvider(api, {
             requireValid(isCurrent() && await ticket.finish(answer) === true);
             completed = true;
             return isCurrent() ? answer : STOPPED;
-          } catch {
+          } catch (error) {
+            if (error instanceof StopReasonError && validText(error.message, 512)) return error.message;
             // Never echo transport errors, credentials or uncommitted text.
             return STOPPED;
           } finally {

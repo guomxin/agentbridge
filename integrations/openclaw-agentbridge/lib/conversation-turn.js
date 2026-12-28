@@ -95,7 +95,7 @@ function validProposals(value) {
   return { version: value.version, toolName: value.toolName, promptHint: value.promptHint, actions };
 }
 
-export async function openConversation({client, scope, message, active, mediaCapability, toolRoute, trace, privateSender = true}) {
+export async function openConversation({client, scope, message, active, mediaCapability, toolRoute, trace, privateSender = true, touch}) {
   let projection = {};
   let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
@@ -200,7 +200,7 @@ export async function openConversation({client, scope, message, active, mediaCap
     delete projection.request;
     const result = await runNativeSession({
       request, prompt: message, protocol: toolRoute.protocol, model: model.slice(model.indexOf("/") + 1), send, call, scope,
-      active: () => active() && current() && !refused && !completed,
+      active: () => active() && current() && !refused && !completed, touch,
     });
     projection = { native: true, directReply: result.answer, receipt: result.receipt };
     return result.answer;

@@ -74,6 +74,22 @@ test('N08/H04: discard incomplete, ambiguous, repaired, mismatched or off-catalo
   for (const bad of altered) await assert.rejects(parse(bad));
 });
 
+test('Responses stream accepts omitted added arguments with direct output_item.done and still rejects prefilled added args', async () => {
+  const directFrames = [
+    { type: 'response.output_item.added', output_index: 0,
+      item: { type: 'function_call', name: 'search', id: 'fc_1', call_id: 'call_1', status: 'in_progress' } },
+    { type: 'response.output_item.done', output_index: 0, item: items[0] },
+    { type: 'response.completed', response: { model, id: 'resp', status: 'completed', output: [items[0]] } },
+  ];
+  const { calls } = await parse(directFrames);
+  assert.deepEqual(calls, [{ nativeId: 'call_1', key: 'search', args: { n: 1 } }]);
+  const prefilled = [
+    { ...directFrames[0], item: { ...directFrames[0].item, arguments: '{"n":1}' } },
+    ...directFrames.slice(1),
+  ];
+  await assert.rejects(parse(prefilled));
+});
+
 const baseUrl = 'https://chatgpt.com/backend-api/codex';
 const sdkFile = process.env.AGENTBRIDGE_TEST_OPENCLAW_SSRF_MODULE;
 const endpoint = baseUrl + '/responses';

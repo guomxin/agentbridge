@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { StopReasonError } from '../lib/conversation-native.js';
 import { registerConversationProvider } from '../lib/conversation-provider.js';
 
 const ID = 'agentbridge-shared';
@@ -242,4 +243,11 @@ test('directory and clarification turns return only a centrally committed reply 
     await collect(send(), allowed ? active.directReply : STOPPED);
     assert.deepEqual(calls.map(([name]) => name), allowed ? [] : ['stop']);
   }
+});
+
+test('native StopReasonError preserves central public stop reason instead of generic STOPPED', async () => {
+  const { active, send, calls } = setup();
+  active.nativeReply = async () => { throw new StopReasonError('会话已切换，请重新提问。'); };
+  await collect(send(), '会话已切换，请重新提问。');
+  assert.deepEqual(calls, [['stop']]);
 });
