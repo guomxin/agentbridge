@@ -1,9 +1,4 @@
-"""Task-bound proposals, isolated from ordinary tool discovery and responses.
-
-Only the exact intake, a target-bound schema and a non-executing clarification option leave Central.
-An accepted proposal ends in a central decision,
-never a tool result, a presentation URL, a resume call or a business submission.
-"""
+"""Verify and finish a pre-upgrade trustedNative exchange. No new turn enters here."""
 from datetime import datetime
 import json
 import time
@@ -283,55 +278,18 @@ def execute(service, host, token, claim, calls):
         return tasks._reply(service, claim, task["task_id"], notice,
                             reason="cancel_requested" if notice else "task_selected")
 
-    def active():
-        with service.tasks._connect() as db:
-            db.execute("BEGIN")
-            _check(db, service, host, token, claim)
-            return True
-
-    if row.get("tool_route"):
-        from .conversation_quality import direct
-        from .conversation_tool_proposal import PAGE_FORMS
-        # Old clients can still open or cancel a card. Their selectionRef is
-        # not an authorization for first-page reads, CAP4 or a persistent plan.
-        if not isinstance(binding, prepare.Form) or binding.capability in PAGE_FORMS:
-            return direct("此项需本人先确认页面读取或计划启动。请从统一会话工具入口重新提议，本次未建卡、未提交。",
-                          "decline", "task_unavailable")
-    if isinstance(binding, prepare.Form):
-        return prepare.start(service, host, token, claim, binding, _check)
-    if key == prepare.KEYS[prepare.LOG]:
-        request, item, day, _ = binding
-        return tasks._new_log(service, subject, host, token, claim, request, item,
-                              datetime.fromisoformat(day).date(), active)
-
-    def attach(db, tid, kind):
-        # This runs inside the existing preparation transaction. Roll back the
-        # queue before calling the trusted adapter if its frozen target drifted.
-        _check(db, service, host, token, claim)
-        code = db.execute("SELECT command FROM conversation_pending WHERE task=?", (tid,)).fetchone()
-        _, command = actions._load_command(db, subject, tid, code[0])
-        _require(kind == binding.kind and command["capabilityName"] == binding.capability
-                 and tuple(command["affairIds"]) == binding.affairs
-                 and command["sourceTaskId"] == binding.task and command["operationIdSource"] == binding.operation
-                 and command["sourceHash"] == binding.source_hash
-                 and pending._authority(service, db, subject) == binding.authority)
-        tasks._attach(db, service, host, claim, tid, kind)
-
-    result = pending.start(service, subject, host, claim, still_active=active, attach=attach)
-    return tasks._reply(service, claim, result["taskId"], result["reply"],
-                        outcome=result.get("outcome", "continue"), reason=result.get("reason", "pending_selected"))
+    from .conversation_quality import direct
+    from .conversation_tool_proposal import PAGE_FORMS
+    if not isinstance(binding, prepare.Form) or binding.capability in PAGE_FORMS:
+        return direct("此项需本人先确认页面读取或计划启动。请从统一会话工具入口重新提议，本次未建卡、未提交。",
+                      "decline", "task_unavailable")
+    return prepare.start(service, host, token, claim, binding, _check)
 
 
 class Execution(NamedTuple):
     claim: decisions.Claim
     calls: list
     offered: list
-
-
-def dispatch(store, service, host, token, claim):
-    route = claim.row.get("tool_route") or {}
-    if route.get("trustedPrepare") or route.get("trustedCards"):
-        return _start(store, service, host, token, claim)
 
 
 def operate(db, service, row, host, token, action, data):
@@ -341,10 +299,6 @@ def operate(db, service, row, host, token, action, data):
                         (row["id"],)).fetchone()
     if record and record[0]:
         return _operate(db, service, row, host, token, action, data, json.loads(record[0]))
-
-
-_SYSTEM = ("仅可为本人本次明确请求调用给定函数一次。原样使用唯一 selectionRef。"
-           "不可补充参数、选择其他对象、授权、提交或报告结果。中央将直接回复本人。")
 
 
 _CLARIFY = "clarify_action"
@@ -367,36 +321,6 @@ def _revision(route, tool):
 def _save(db, tid, state):
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.trustedNative',json(?))
                WHERE turn=?""", (json.dumps(state, ensure_ascii=False), tid))
-
-
-def _start(store, service, host, token, claim):
-    from . import conversation_tools as native
-    row = claim.row
-    route = row["tool_route"]
-    with store_transaction(store) as db:
-        tool = offer(db, service, host, token, claim)
-        if not tool:
-            return
-        tid = row["id"]
-        revision = _revision(route, tool)
-        system = _CHOICE if route.get("autonomy") else _SYSTEM
-        # All three hosts verify the exact intake. Never append card state or prior messages.
-        view = dict(version=1, step=1, catalogRevision=revision, system=system,
-                    prompt=claim.message, history=[], tools=[tool, _ANSWER] if route.get("autonomy") else [tool], groups=[])
-        native._fit(view, min(native.INPUT_BYTES, row["input_budget"]))
-        payload = catalog.digest(view)
-        snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
-        state = dict(route=catalog.digest(route), revision=revision, step=1, phase="ready",
-                     system_hash=decisions.digest(system), payload_hash=payload,
-                     generation=conv.endpoints(db, row["subject"])[row["endpoint"]]["generation"],
-                     intake=_intake(row, row["context"]))
-        _save(db, tid, state)
-        # A pre-upgrade reader must never accept an ordinary model answer
-        # while a trusted proposal is pending. _prepare replaces the fence.
-        db.execute("""INSERT INTO conversation_decisions(turn,reply_hash) VALUES(?,'trusted-pending')
-                    ON CONFLICT(turn) DO UPDATE SET reply_hash=excluded.reply_hash""", (tid,))
-        db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
-        return native._reply(tid, snapshot, view, "shared")
 
 
 def _intake(row, ctx):

@@ -101,6 +101,8 @@ def test_original_question_reaches_its_entry(conversation, monkeypatch, end, cas
     svc, start, _ = conversation
     routes = [{**route, **dict.fromkeys(catalog.SWITCHES, True)}
               for route in json.loads(os.environ[catalog.ROUTES])]
+    if case in ("B05", "B06"):
+        routes = [dict(route, autonomy=True) for route in routes]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
     with base.scenario(svc, OWNER, expanded=True) as lab:
         lab.select({})
@@ -116,7 +118,8 @@ def test_original_question_reaches_its_entry(conversation, monkeypatch, end, cas
         keys = {t["name"] for t in reply["toolSession"]["tools"]}
         needed = {NAMES[f"T{n:03d}"] for n in REQUIRED[case]}
         if case in ("B05", "B06"):
-            assert keys == needed
+            assert needed < keys and "oa_workflow_pending_list" in keys
+            assert "selectionRef" not in str(reply["toolSession"]["tools"])
         else:
             assert needed <= keys and keys.isdisjoint(trusted.REVIEWED)
         if case == "B01":

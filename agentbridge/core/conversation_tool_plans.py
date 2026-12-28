@@ -28,12 +28,7 @@ def topic(message):
                           r"|计划[\s:：]*[a-z0-9_-]{16,128}(?![a-z0-9_-])|plan[_ -]?id", message, re.I))
 
 
-# History needs separate read consent. Legacy draft accepts one exact source only.
-# A registry insertion, a read-labelled export or a write scope cannot enlarge this set.
-_HISTORY, _REPORT = "oa.workflow.history.query", "oa_history_report.v1"
-_LEGACY = "work_items_to_log_draft.v1"
-_SOURCES = {"oa.workflow.sent.list": "已发", "oa.workflow.done.list": "已办", _HISTORY: "历史"}
-_TRANSFORMS = {"merge_work_items.v1", "work_items_to_log_draft.v2", _LEGACY, _REPORT}
+_HISTORY = "oa.workflow.history.query"
 _ID = dict(type="string", minLength=16, maxLength=128)
 _V1 = "agentbridge.task-plan.proposal.v1"
 _VERSION = "agentbridge.task-plan.proposal.v2"
@@ -43,19 +38,18 @@ _STEP_SCHEMA = _STEPS.json_schema()
 _CONSTRAINTS = TaskPlanConstraintsInput.model_json_schema()
 _DEFS = {**_STEP_SCHEMA.pop("$defs"), **_CONSTRAINTS.pop("$defs")}
 _TOOLS = {t["name"]: t for t in (
-    _tool(CATALOG, "查看本人可编排的只读来源和转换。摘要按 nextCursor 翻页。启动前逐项查 detail，"
+    _tool(CATALOG, "查看本人可编排的只读来源和转换。摘要按 nextCursor 翻页。可按需查 detail，"
           "大合同按 input、output、planning 分节读取，沿用 catalogRevision。",
           view=dict(type="string", enum=["summary", "detail"]),
           kind=dict(type="string", enum=["capability", "transform"]),
           section=dict(type="string", enum=["all", "input", "output", "planning"]),
           system=dict(type="string", maxLength=64), cursor=dict(type="string", maxLength=2048), expected_revision=_REV),
-    _tool(GET, "按本人提供的 plan_id 或本轮启动回执核查计划和逐步状态。", ["plan_id"], plan_id=_ID),
+    _tool(GET, "按本人的 plan_id 或启动回执核查计划和逐步状态。", ["plan_id"], plan_id=_ID),
     _tool(CANCEL, "只按本人明确指令取消指定计划。仅阻止后续步骤，不能撤回已发生的业务。",
           ["plan_id"], plan_id=_ID),
-    _tool(PREPARE, "根据本人明确指定的 OA 已办或已发，启动只读计划。默认 v2 要求 constraints.temporal 和完整合同。"
-          "最近 N 天用 rolling_days 和 days，按受理日含当天。历史报告须明确同意标为已读。"
-          "已办默认按处理日期，已发按发起日期。已办历史仅本人明确指定时可按发起日期。"
-          "v1 仅允许单来源显式日期和 /items 绑定，不传 constraints。禁止业务写入。", ["goal", "steps", "expected_revision"],
+    _tool(PREPARE, "按目录合同、步骤依赖和时间范围提议持久计划，确认后才启动。"
+          "默认 v2 传 constraints.temporal，rolling_days 按受理日含当天。"
+          "v1 仅读显式日期。日志末步只能准备核对卡，禁止提交。", ["goal", "steps", "expected_revision"],
           goal=dict(type="string", minLength=1, maxLength=500), expected_revision=_REV,
           steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12}, schema_version=dict(type="string", enum=[_V1, _VERSION]),
           constraints=_CONSTRAINTS),
@@ -77,9 +71,7 @@ _SINGLE = deepcopy(_TOOLS[PREPARE])
 _TOOLS[PREPARE]["parameters"]["properties"].update(
     windows=_TOOLS[PREVIEW]["parameters"]["properties"]["windows"],
     previewRef=dict(type="string", pattern=r"^[a-f0-9]{64}$"))
-_TOOLS[PREPARE]["description"] += ("本人明确要求按多个时窗分别启动只读列表计划时，先 preview，"
-                                   "再原样传 windows、同一方案和 previewRef。禁止跨窗复用已读同意。"
-                                   "若目录允许且本人明确要求，可把单日日志填写卡作为末步，须按目录的完整依赖准备，不能提交。")
+_TOOLS[PREPARE]["description"] += "多个只读时窗先 preview，再原样传 windows、同一方案和 previewRef，逐窗展示范围。"
 
 
 def _identity(service, subject, credential, scopes=()):
@@ -116,16 +108,17 @@ def _catalog(service, subject, credential, route):
     catalog = service.planning_catalog(user_subject=subject, granted_scopes=identity["scopes"])
     terminal = log.permitted(service, subject, credential, route)
     catalog["capabilities"] = [c for c in catalog["capabilities"]
-                               if (route.get("oa") is True and c["name"] in _SOURCES
+                               if (route.get("oa") is True and c["system"] == "oa"
+                                   and c["planningRole"] == "business_source"
                                    and c["effect"] == "read" and not c["mayRequireTrustedInteraction"])
                                or (terminal and c["name"] == log.forms.LOG and c["mayRequireTrustedInteraction"]
                                    and c["planningRole"] == "write_sink")]
     catalog["transforms"] = [t for t in catalog["transforms"]
-                             if catalog["capabilities"] and t["name"] in _TRANSFORMS
-                             and t["deterministic"] and not t["networkAccess"]]
+                             if catalog["capabilities"] and t["deterministic"] and not t["networkAccess"]]
     for transform in catalog["transforms"]:
-        if transform["name"] == _REPORT:
-            transform["allowedSourceCapabilities"] = [_HISTORY]
+        if transform.get("readOnlyTerminal"):
+            transform["allowedSourceCapabilities"] = [c["name"] for c in catalog["capabilities"]
+                                                       if c["name"] in transform["allowedSourceCapabilities"]]
             transform["description"] += "需本人另行同意将事项标为已读。"
     filter_planning_examples(catalog)
     return catalog
@@ -168,158 +161,104 @@ def validate(key, args):
             raise ValueError
 
 
-def _proposal(service, owner, credential, row, state, args):
-    catalog = _catalog(service, owner, credential, state["route"])
-    revision = args["expected_revision"]
-    if discover_planning_catalog(catalog)["catalogRevision"] != revision:
-        raise ValueError
+def _window(row, args, constraints):
+    """Pin dates for display, approval and execution, including across midnight."""
     steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
-    seen = state["private"].get("contracts", {})
-    selected = set()
-    version = args.get("schema_version", _VERSION)
-    history = any(s.get("capabilityName") == _HISTORY for s in steps)
-    if version == _V1 or history:
-        source, terminal = steps
-        expected = {"step": source["stepKey"], "pointer": "/items"}
-        if history:
-            expected = {**expected, "mode": "single", "pointer": ""}
-        if (history and version != _VERSION or source["kind"] != "capability"
-                or terminal.get("transformName") != (_REPORT if history else _LEGACY)
-                or terminal.get("dependsOn") != [source["stepKey"]]
-                or terminal.get("bindings") != {("report" if history else "items"): expected}):
-            raise ValueError
-    elif any(s.get("transformName") in (_REPORT, _LEGACY) for s in steps):
-        raise ValueError
-    for step in steps:
-        kind = step["kind"]
-        name = step.get("capabilityName") or step["transformName"]
-        if (not any(entry["name"] == name for entry in catalog["capabilities" if kind == "capability" else "transforms"])
-                or set(seen.get(revision, {}).get(name, [])) != {"input", "output", "planning"}):
-            raise ValueError
-        fields = step.get("arguments", {})
-        if "confirmedSelection" in fields or "confirmedSelection" in step.get("bindings", {}):
-            raise PermissionError
-        if kind == "capability":
-            allowed = {"limit"}
-            selection = name
-            if history:
-                allowed.update({"collection", "temporal"})
-                if fields.get("collection") not in ("done", "sent"):
-                    raise ValueError
-                selection = "oa.workflow." + fields["collection"] + ".list"
-            elif version == _V1:
-                allowed.update({"start_date", "end_date"})
-            if selection in selected or step.get("bindings") or set(fields) - allowed:
-                raise ValueError
-            selected.add(selection)
-            if "limit" in fields and (type(fields["limit"]) is not int or not 1 <= fields["limit"] <= 1000):
-                raise ValueError
-            service.user_grants.require_capability(owner, name, fields)
-        elif fields:
-            raise ValueError
-    if not selected:
-        raise ValueError
-    proposal = dict(schemaVersion=version, goal=args["goal"], steps=steps)
+    base = dict(schemaVersion=args.get("schema_version", _VERSION), goal=args["goal"], steps=steps)
+    if constraints is None:
+        return base, {}
     accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    if version == _V1:
-        return proposal, _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
-    proposal["constraints"] = args["constraints"]
-    compiled, context = compile_temporal_constraints(proposal, accepted_at=accepted)
+    proposal, context = compile_temporal_constraints(dict(base, constraints=constraints), accepted_at=accepted)
     if not context:
         raise ValueError
-    # Preserve the accepted dates when a turn crosses local midnight before task creation.
-    compiled["constraints"] = {"temporal": {"kind": "absolute_range", **context["absoluteRange"]}}
+    dates = context["absoluteRange"]
+    temporal = dict(kind="absolute_range", **dates) if dates["start"] else dict(kind="all")
     if context["constraint"].get("date_basis"):
-        compiled["constraints"]["temporal"]["date_basis"] = context["constraint"]["date_basis"]
-    scopes = service.task_plan_required_scopes(compiled)
-    return compiled, _identity(service, owner, credential, scopes)
+        temporal["date_basis"] = context["constraint"]["date_basis"]
+    proposal["constraints"] = {"temporal": temporal}
+    return proposal, context
 
 
-def _preview(service, owner, credential, row, state, args):
-    """The real compiler, with no task, lease, downstream lookup or implicit execution."""
-    if not state["route"].get("autonomy") or not state["route"].get("oa"):
-        raise PermissionError
+def summary(row, args):
+    windows = []
+    for constraints in args.get("windows", [args.get("constraints")]):
+        proposal, context = _window(row, args, constraints)
+        windows.append(dict(范围=proposal.get("constraints", "按步骤中指定的日期"),
+                            日期口径=context.get("stepDateBasis", {})))
+    return dict(目标=args["goal"], 步骤=args["steps"], 窗口=windows)
+
+
+def _compile(service, owner, credential, row, state, key, args):
+    """Use the runner's compiler for both preview and authorization, before starting any window."""
+    preview = key == PREVIEW
     catalog = _catalog(service, owner, credential, state["route"])
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
-        return {"compiled": False, "reason": "catalog_changed", "started": False}
-    if "windows" not in args:
-        return _compile_window(service, owner, credential, row, catalog, args)
-    windows = []
-    for index, constraints in enumerate(args["windows"]):
-        try:
-            compiled = _compile_window(service, owner, credential, row, catalog, dict(args, constraints=constraints))
-        except ValueError as exc:
-            compiled = dict(compiled=False, started=False, reason=getattr(exc, "code", "invalid_plan"))
-        windows.append(dict(index=index, **compiled))
-    return dict(started=False, independent=True, compiled=all(w["compiled"] for w in windows), windows=windows)
-
-
-def _compile_window(service, owner, credential, row, catalog, args):
-    steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
-    for step in steps:
-        capability = step["kind"] == "capability"
-        entries = catalog["capabilities" if capability else "transforms"]
-        name = step.get("capabilityName" if capability else "transformName")
-        if not any(e["name"] == name for e in entries):
-            return {"compiled": False, "reason": "unsupported_step", "step": step["stepKey"], "started": False}
-        if capability:
-            service.user_grants.require_capability(owner, name, step.get("arguments", {}))
-    proposal = dict(schemaVersion=args.get("schema_version", _VERSION), goal=args["goal"], steps=steps)
-    context = None
-    if "constraints" in args:
-        proposal["constraints"] = args["constraints"]
-        accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-        proposal, context = compile_temporal_constraints(proposal, accepted_at=accepted)
-    try:
-        scopes = service.task_plan_required_scopes(proposal)
-    except ValueError as err:
-        return {"compiled": False, "reason": getattr(err, "code", "invalid_plan"), "started": False}
-    _identity(service, owner, credential, scopes)
-    return {"compiled": True, "started": False, "steps": [
-        {"step": s["stepKey"], "dependsOn": s.get("dependsOn", []),
-         "effect": ("prepare" if s.get("capabilityName") == log.forms.LOG else
-                    "read" if s["kind"] == "capability" else "transform")} for s in steps],
-        "dateRange": context["absoluteRange"] if context else None,
-        "dateBasis": context["stepDateBasis"] if context else {},
-        "requiresTrustedCard": log.requested(args),
-        "requiresReadConsent": any(s.get("capabilityName") == _HISTORY for s in steps)}
-
-
-def _windows(service, owner, credential, row, state, args):
-    """Recheck every window against original request and scope before admitting the first."""
-    proposal = dict(args)
-    ref = proposal.pop("previewRef")
-    if (not state["route"].get("autonomy") or ref not in state["private"].get("planPreviews", [state["private"].get("planPreview")])
-            or ref != digest([owner, row["id"], proposal])
-            or any(step.get("capabilityName") == _HISTORY for step in proposal["steps"])):
+        if preview:
+            return dict(started=False, compiled=False, reason="catalog_changed")
         raise ValueError
-    windows = proposal.pop("windows")
-    return [_proposal(service, owner, credential, row, state, dict(proposal, constraints=window))
-            for window in windows]
+    if "windows" in args:
+        if not state["route"].get("autonomy") or log.requested(args):
+            raise ValueError
+        if not preview:
+            request = dict(args)
+            ref = request.pop("previewRef")
+            if (ref not in state["private"].get("planPreviews", [state["private"].get("planPreview")])
+                    or ref != digest([owner, row["id"], request])):
+                raise ValueError
+    stages = []
+    for step in args["steps"]:
+        name = step.get("capabilityName") or step["transformName"]
+        entries = catalog["capabilities" if "capabilityName" in step else "transforms"]
+        if not any(e["name"] == name for e in entries):
+            if preview:
+                return dict(compiled=False, reason="unsupported_step", step=step["stepKey"], started=False)
+            raise ValueError
+        if "confirmedSelection" in step.get("arguments", {}) or "confirmedSelection" in step.get("bindings", {}):
+            raise PermissionError
+        effect = "prepare" if name == log.forms.LOG else "read" if "capabilityName" in step else "transform"
+        stages.append(dict(step=step["stepKey"], dependsOn=step.get("dependsOn", []), effect=effect))
+    results = []
+    for constraints in args.get("windows", [args.get("constraints")]):
+        try:
+            proposal, context = _window(row, args, constraints)
+            for step in proposal["steps"]:
+                if name := step.get("capabilityName"):
+                    service.user_grants.require_capability(owner, name, step.get("arguments", {}))
+            identity = _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
+            if log.requested(args):
+                request = log.request(proposal, context, state)
+                if not preview:
+                    return request
+        except ValueError as err:
+            if not preview:
+                raise
+            results.append(dict(compiled=False, started=False, reason=getattr(err, "code", "invalid_plan")))
+            continue
+        results.append(dict(compiled=True, started=False, steps=stages,
+                            dateRange=context.get("absoluteRange"), dateBasis=context.get("stepDateBasis", {}),
+                            requiresTrustedCard=log.requested(args),
+                            requiresReadConsent=any(s.get("capabilityName") == _HISTORY for s in args["steps"]))
+                       if preview else (proposal, identity))
+    if "windows" not in args:
+        return results[0]
+    if preview:
+        return dict(started=False, independent=True, compiled=all(w["compiled"] for w in results),
+                    windows=[dict(index=i, **w) for i, w in enumerate(results)])
+    return results
 
 
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
-    prompt = state["view"]["prompt"]
     if (row["subject"] != subject or state["route"].get("plans") is not True
-            or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
-            or not state["route"].get("autonomy") and not topic(prompt) and state.get("domain") != "plans"):
+            or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]):
         raise PermissionError
     _identity(service, subject, credential)
     if key in SINGLE_ONLY and state["route"].get("planManage") is not True:
         raise PermissionError
-    if key == PREVIEW:
-        return _preview(service, subject, credential, row, state, args)
-    if key == PREPARE:
-        if log.requested(args):
-            return log.validate(service, subject, credential, row, state, args,
-                                _catalog(service, subject, credential, state["route"]))
-        if "windows" in args:
-            return _windows(service, subject, credential, row, state, args)
-        return _proposal(service, subject, credential, row, state, args)
-    if key == GET and args["plan_id"] not in state["private"].get("planIds", ()) and args["plan_id"] != state["private"].get("planId"):
-        if not re.search(r"(?<![a-zA-Z0-9_-])" + re.escape(args["plan_id"]) + r"(?![a-zA-Z0-9_-])", prompt):
-            raise ValueError
+    if key in (PREVIEW, PREPARE):
+        if not state["route"].get("oa") or (key == PREVIEW or "windows" in args) and not state["route"].get("autonomy"):
+            raise PermissionError
+        return _compile(service, subject, credential, row, state, key, args)
 
 
 def _start(service, host, row, proposal, identity, check_current, action_id):
@@ -403,8 +342,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         raise PermissionError
     private = state["private"]
     if key == PREVIEW:
-        if ("windows" in args and validated["compiled"] and state["route"].get("planManage")
-                and not log.requested(args)):
+        if "windows" in args and validated["compiled"] and state["route"].get("planManage"):
             validated["previewRef"] = digest([owner, row["id"], args])
             previous = private.setdefault("planPreviews", [])
             if validated["previewRef"] not in previous:
@@ -414,9 +352,6 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if key == CATALOG:
         catalog = _catalog(service, owner, credential, state["route"])
         result = discover_planning_catalog(catalog, **args)
-        if "contract" in result:
-            seen = private.setdefault("contracts", {}).setdefault(result["catalogRevision"], {})
-            seen[result["name"]] = sorted(set(seen.get(result["name"], [])) | set(result["completeSections"]))
         return {"status": "succeeded", "result": result}
     try:
         if key == PREPARE:
@@ -426,15 +361,17 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 check_current()
                 return log.start(service, host, credential, row, state, validated)
             if "windows" in args:
-                ids = private["planIds"] = []
                 plans = []
                 for index, pair in enumerate(validated):
-                    pid = _start(service, host, row, *pair, check_current, state["actionId"] + f":{index}")
-                    ids.append(pid)
-                    plans.append(_status(_get(service, owner, credential, pid)))
+                    pid = None
+                    try:
+                        pid = _start(service, host, row, *pair, check_current, state["actionId"] + f":{index}")
+                        plans.append(_status(_get(service, owner, credential, pid)))
+                    except Exception:
+                        # No retries: an accepted window may have lost its response.
+                        return dict(status="unknown", result=dict(plans=plans, unknownWindow=index, planId=pid))
                 return dict(status="succeeded", result=dict(independent=True, plans=plans))
             pid = _start(service, host, row, *validated, check_current, state["actionId"])
-            private["planId"] = pid
         else:
             pid = args["plan_id"]
         plan = _get(service, owner, credential, pid)

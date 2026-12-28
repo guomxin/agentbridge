@@ -59,17 +59,6 @@ def _target(row, as_text):
     )
 
 
-def can_ask(claim):
-    """The only additional input is the accepted user's own turn, never chat history."""
-    row = claim.row
-    route = row.get("tool_route") or {}
-    target = row.get("media_capability") or {}
-    return bool(route.get("autonomy") and route.get("files") and target.get("model") == route.get("model")
-                and not claim.choice and not claim.preference and files.exact.screened_text(claim.message)
-                and not re.search(r"确认发送|确认查询|仅本地|只在本地|(?:不|禁止|别|勿).{0,8}(?:发|传|交给|模型)",
-                                  claim.message))
-
-
 def _bound_target(row, as_text, request, item, page):
     return conv.digest(_target(row, as_text), row["tool_route"], item["id"], item["sha"], page,
                        "text" if as_text else "image", files.VERSION, request)
@@ -81,7 +70,7 @@ def propose(claim, item, page, as_text, *, with_question=False):
         raise files.Refused(files.TEXT_ONLY)
     dest = _target(row, as_text)
     if with_question:
-        if not can_ask(claim) or not 1 <= page <= item["pages"]:
+        if not files.exact.screened_text(claim.message) or not 1 <= page <= item["pages"]:
             raise files.Refused(DENIED)
         dest = _bound_target(row, as_text, claim.message, item, page)
     if item["mime"] in files.EXTENDED and row["media_capability"]["model"] != row["tool_route"]["model"]:

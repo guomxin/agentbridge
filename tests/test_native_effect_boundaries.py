@@ -147,14 +147,10 @@ def test_read_only_wording_never_launches_a_plan(planner, monkeypatch, request_t
         args = _args(planner)
     planner.check()
     planner.reply = planner.op("toolStep", **planner.batch((plans.PREPARE, args)))
-    if planner.reply.get("mode") == "continue":
-        output = json.loads(planner.reply["toolSession"]["groups"][-1]["results"][0]["content"])
-        if output["status"] == "confirmation_required":
-            assert decide(planner, decision="reject")["state"] == "rejected"
-        else:
-            assert change in ("different", "forged") and output["status"] != "succeeded"
-    else:
-        assert change in ("different", "forged") and not planner.reply.get("allowed")
+    assert planner.reply["mode"] == "continue"
+    output = json.loads(planner.reply["toolSession"]["groups"][-1]["results"][0]["content"])
+    assert output["status"] == "confirmation_required"
+    assert decide(planner, decision="reject")["state"] == "rejected"
     assert not planner.rows("SELECT * FROM task_plans") and not planner.rows("SELECT * FROM operations")
 
 
@@ -329,3 +325,57 @@ def test_even_ordered_trial_requires_independent_authorization(editor, prompt, m
     assert pending["status"] == "confirmation_required"
     assert decide(editor, decision="reject")["state"] == "rejected"
     assert not editor.rows("SELECT * FROM skill_jobs")
+
+
+def test_window_failure_preserves_first_plan_and_never_replays(planner, monkeypatch):
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    args = _windows(planner, monkeypatch, "两个不同时段")
+    result, = planner.call((plans.PREPARE, args))
+    assert result["status"] == "confirmation_required"
+    planner.finish("请核对时间窗。")
+    (item, body), = present(planner.service, OWNER)
+    windows = json.loads(item["summary"])[0]["窗口"]
+    assert len(windows) == 2 and windows[0]["范围"] != windows[1]["范围"]
+    assert not planner.rows("SELECT 1 FROM task_plans")
+    start, attempts = plans._start, []
+
+    def interrupt(*a):
+        attempts.append(a[-1])
+        if len(attempts) == 2:
+            raise TimeoutError
+        return start(*a)
+
+    with patch.object(plans, "_start", side_effect=interrupt):
+        accepted = post(planner.service, OWNER, body, decision="confirm")
+        assert accepted["state"] == "unknown"
+        partial = accepted["result"]["result"]
+        assert partial["unknownWindow"] == 1 and len(partial["plans"]) == 1
+        with pytest.raises(WorkspaceConflictError):
+            post(planner.service, OWNER, body, decision="confirm")
+    assert len(attempts) == 2
+    pid = partial["plans"][0]["planId"]
+    planner.open("核对已有的计划进度")
+    result, = planner.call((plans.GET, {"plan_id": pid}))
+    assert result["result"]["plan"]["planId"] == pid
+    assert len(planner.rows("SELECT 1 FROM task_plans")) == 1
+
+
+def test_watch_model_changes_rules_and_recipients_then_stops(watcher, tmp_path, monkeypatch):
+    lab = watcher
+    _, proposal = _select(lab, tmp_path, monkeypatch)
+    create = dict(rowRef=lab.ref, proposal=proposal)
+    assert set(watches.summary(lab.state, create)["proposal"]["telegram"]) == {"openclaw", "nanobot"}
+    first = lab.authorized(watches.CREATE, **create)["result"]["watch"]
+    options = dict(interval_seconds=2700, event_types=["handlers"], expires_in_days=12, endpointRefs=[])
+    update = dict(watchRef=first["watchRef"], expected_version=first["version"], action="configure", proposal=options)
+    snapshot = watches.summary(lab.state, update)["proposal"]
+    assert snapshot["telegram"] == [] and snapshot["event_types"] == ["handlers"]
+    assert lab.call(watches.UPDATE, **update)["status"] == "confirmation_required"
+    current = lab.authorized(watches.UPDATE, **update)["result"]["watch"]
+    assert current["pushCount"] == 0 and current["interval_seconds"] == 2700
+    assert current["event_types"] == ["handlers"]
+    stop = dict(action="stop", watchRef=current["watchRef"], expected_version=current["version"])
+    with pytest.raises(ValueError):
+        lab.call(watches.UPDATE, **stop, proposal=options)
+    assert lab.authorized(watches.UPDATE, **stop)["result"]["watch"]["state"] == "stopped"

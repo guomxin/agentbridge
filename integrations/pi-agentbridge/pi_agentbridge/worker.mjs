@@ -79,6 +79,17 @@ function nativePayload(request, model, candidate, additionalTools) {
     return responses ? { type: "function", ...def, strict: null } : { type: "function", function: def };
   });
   const messages = snapshotMessages(request, responses);
+  if (request.native.materials) {
+    const parts = [{ type: responses ? "input_text" : "text", text: request.message }];
+    for (const { text, image } of request.native.materials) {
+      parts.push({ type: responses ? "input_text" : "text", text });
+      if (!image) continue;
+      if (!model.input?.includes("image") || !image.startsWith("/9j/")) invalid();
+      const url = "data:image/jpeg;base64," + image;
+      parts.push(responses ? { type:"input_image", image_url:url } : { type:"image_url", image_url:{url} });
+    }
+    messages.at(-1).content = parts;
+  }
   const seen = new Set();
   for (const { calls, results } of groups) {
     if (!Array.isArray(calls) || !calls.length || !Array.isArray(results) || calls.length !== results.length) invalid();

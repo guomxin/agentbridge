@@ -281,7 +281,8 @@ def permitted(db, service, cur, options, proofs):
         ):
             return False
         stamps = service.skill_catalog_stamps(subject)
-        if options["toolStamp"] != catalog.digest(stamps):
+        if (options["toolStamp"] != catalog.digest(stamps)
+                and options["toolStamp"] != catalog.digest(stamps["permissionVersion"])):
             from .conversation_tool_revalidation import renew
             return bool(renew(db, service, cur, record, options, stamps))
         from .conversation_tool_links import dependencies

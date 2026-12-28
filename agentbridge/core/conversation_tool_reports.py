@@ -15,21 +15,23 @@ DOWNLOAD = "database.report.download"
 FREE = "database.free.read"
 CAPABILITIES = {EXPORT, DOWNLOAD}
 GUIDE = (
-    "只有用户明确要导出时，单独调用 database.report.export，arguments 仅传已查结果的 queryRef。"
-    "这会按原条件重查，须说明两次时间和变化。领取 CSV 单独调用 database.report.download，"
+    "database.report.export 传 arguments.queryRef，mode 可选 reuse 仅复用现有文件或 refresh 按原条件重查生成。"
+    "禁回源仅能复用，领取现有 CSV 单独调用 database.report.download，"
     "arguments 仅传 reportRef。没有可定位的结果时先询问，不能构造引用或宣称送达。"
 )
 MESSAGES = {
     "DATABASE_REPORT_INTENT_REQUIRED": "仅在本人明确要求导出或领取 CSV 时操作。本次请求未执行。",
     "DATABASE_REPORT_REFERENCE_REQUIRED": "请明确本次要导出的查询结果或要领取的报告。",
+    "DATABASE_REPORT_NOT_FOUND": "没有可复用的有效 CSV，未重新查询。",
     "DATABASE_REPORT_UNAVAILABLE": "原查询引用或报告已失效。若要重新查询并导出，请明确说明。",
 }
 _KEYS = {EXPORT: ("queries", "queryRef"), DOWNLOAD: ("reports", "reportRef")}
 SCHEMAS = {cap: dict(type="object", required=[field], additionalProperties=False,
                      properties={field: dict(type="string", pattern="^[a-f0-9]{32}$", maxLength=32)})
            for cap, (_, field) in _KEYS.items()}
+SCHEMAS[EXPORT]["properties"]["mode"] = dict(type="string", enum=["reuse", "refresh"])
 _DESCRIPTIONS = {
-    EXPORT: "用已查结果的 queryRef 按原条件重查生成 CSV。须本人明确要求导出。仅生成，不代表送达。",
+    EXPORT: "按 queryRef 复用或重查生成 CSV，须本人确认。仅生成，不代表送达。",
     DOWNLOAD: "用当前会话提供的 reportRef 在当前已授权入口领取本人的 CSV。不会重查。",
 }
 
@@ -114,6 +116,12 @@ def require_original(state, row, args):
     return item
 
 
+def mode(state, args):
+    if state.get("limits", {}).get("noFetch"):
+        return "reuse"
+    return args["arguments"].get("mode", "auto")
+
+
 def execute(service, row, state, db, args, grant, record, recheck):
     cap = args["capability"]
     if not state.get("confirmed"):
@@ -134,7 +142,7 @@ def execute(service, row, state, db, args, grant, record, recheck):
 
     authorized()
     if cap == EXPORT:
-        output = _export(state, row, db, item, record, authorized)
+        output = _export(state, row, db, item, record, authorized, mode(state, args))
     else:
         from .conversation_tool_delivery import stage
         rid = item["report_id"]
@@ -152,15 +160,25 @@ def execute(service, row, state, db, args, grant, record, recheck):
     return dict(status="succeeded", result=output)
 
 
-def _export(state, row, db, item, record, authorized):
+def _export(state, row, db, item, record, authorized, policy):
     owner, sid, query = row["subject"], item["source_id"], item["query_capability"]
     original = item["public"]
     ref = original["queryRef"]
-    previous = next((r for r in _resume(state).get("reports", {}).values() if r["queryRef"] == ref), None)
     reports = Reports(db, check_query=authorized)
-    if previous:
-        reports.describe(owner, sid, previous["report_id"])
-        return previous["public"]
+    if policy != "refresh":
+        for previous in reversed(_resume(state).get("reports", {}).values()):
+            if (previous["queryRef"] != ref or previous["binding"] != item["binding"]
+                    or previous["expires"] <= time.time()):
+                continue
+            try:
+                reports.describe(owner, sid, previous["report_id"])
+            except DatabaseRejected as exc:
+                if str(exc) != "DATABASE_REPORT_UNAVAILABLE":
+                    raise
+                continue
+            return previous["public"]
+        if policy == "reuse":
+            raise DatabaseRejected("DATABASE_REPORT_NOT_FOUND")
     filters = item["arguments"]
     if query == FREE:
         normalized = validate_sql(filters["sql"], record["active"]["allowed_relations"])
@@ -171,7 +189,7 @@ def _export(state, row, db, item, record, authorized):
         if (not preview.get("dry_run") or preview["sql_sha256"] != item["sql_hash"]
                 or preview["source_id"] != sid or preview["source_revision"] != record["revision"]):
             raise PermissionError
-    request = dict(query_capability=query, query_arguments=filters, request_key="native-csv:" + ref)
+    request = dict(query_capability=query, query_arguments=filters, request_key="native-csv:" + (state.get("actionId", ref) if policy == "refresh" else ref))
     raw = db.execute(owner, EXPORT, request, sid)
     authorized()
     if raw["source_id"] != sid:

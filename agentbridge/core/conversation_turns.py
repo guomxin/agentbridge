@@ -438,7 +438,7 @@ def _receive(db, subject, routes, route, data, service=None):
     elif "turnLimits" in data or "bodyHash" in data:
         return STOP
     if kind=="media":
-        if (type(data.get("count")) is not int or not 1<=data["count"]<=decisions.media.LIMIT or "replyTo" in data
+        if (type(data.get("count")) is not int or not 1<=data["count"]<=decisions.media.LIMIT
                 or stamp is None or type(stamp) is not int or stamp+decisions.media.TTL<=time.time()
                 or (data.get("album") is not None and not re.fullmatch(r"[0-9a-f]{64}",str(data["album"])))):
             return STOP
@@ -449,8 +449,10 @@ def _receive(db, subject, routes, route, data, service=None):
             if not decisions.media.enabled("files") or not conv.approved_tool_route(db, subject, route, "files"):
                 denied = "当前入口不支持这种共享附件，请改用 PNG、JPEG 或 PDF。"
             signature = conv.digest(signature, "extendedMedia")
+    message_id = int(key.rsplit(":", 1)[-1])
     if "replyTo" in data:
-        if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63:
+        if type(data["replyTo"]) is not int or not 0 < data["replyTo"] < 2**63 or (
+                kind == "media" and data["replyTo"] >= message_id):
             return STOP
         signature = conv.digest(signature, data["replyTo"])
     pinned = (key, subject, eid, route["generation"], signature)
@@ -459,7 +461,6 @@ def _receive(db, subject, routes, route, data, service=None):
         if denied or tuple(prior)[:-1] != pinned or prior["mode"] != "shared":
             return STOP
         return dict(mode=prior["mode"])
-    message_id = int(key.rsplit(":", 1)[-1])
     # Telegram timestamps only have second precision. A same-second Web change
     # cannot be ordered against a delayed update. Commands on this same chat
     # provide an additional, trusted message sequence.
@@ -483,10 +484,14 @@ def _receive(db, subject, routes, route, data, service=None):
         result = dict(mode="stop", reason=denied)
     elif kind == "command" and isinstance(data.get("command"), str):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
-    elif kind == "text" and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
+    elif kind in ("text", "media") and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
         result = STOP
-    elif kind == "text" and "replyTo" in data and (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
-        _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data, business_reply=True)
+    elif kind == "media" and not decisions.media.enabled("files"):
+        result = dict(mode="stop", reason="共享附件已暂停。")
+    elif kind in ("text", "media") and "replyTo" in data and (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
+        turn = _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data, business_reply=True)
+        if kind == "media":
+            decisions.media.telegram_receive(db, turn, route, data)
         result = dict(mode="shared")
     elif conflict:
         result = dict(mode="stop",reason=conflict)
@@ -517,8 +522,6 @@ def _receive(db, subject, routes, route, data, service=None):
         result = STOP
     elif unified and not heads.access(db,status["active"],routes,eid):
         result = dict(mode="stop",reason="当前会话在此入口不可用，请发 /threads 选择可用会话。")
-    elif kind == "media" and not decisions.media.enabled("files"):
-        result = dict(mode="stop", reason="共享附件已暂停。")
     elif (
         kind in ("text","limitedText","media")
         and re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
@@ -603,14 +606,16 @@ def _open(db, row, data, run, service, host=None, token=None):
             conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
         if native and (limits or not (
-                decisions.media.restricted(db, row["id"]) or decisions.media.control(db, row, prompt)
-                or options.get("digestSelection")
+                decisions.media.confirmation(prompt)
                 or row["channel"] == "telegram" and conversation_commands.reserved(row["input_hash"]))):
             if row["state"] != "queued":
                 return STOP
             db.execute("SAVEPOINT autonomous_open")
             try:
-                return decisions.autonomous(db, service, row, run, prompt, host, token, route, budget, protocol)
+                if pending := decisions.media.pending(db, row):
+                    return pending
+                return decisions.autonomous(db, service, row, run, prompt, host, token, route, budget, protocol,
+                                            media_capability=data.get("mediaCapability"))
             except Exception as exc:
                 db.execute("ROLLBACK TO autonomous_open")
                 decisions._LOG.warning("Native open stopped on %s", type(exc).__name__)
@@ -626,7 +631,6 @@ def _open(db, row, data, run, service, host=None, token=None):
             input_budget=budget,
             context_protocol=protocol,
             media_capability=data.get("mediaCapability"),
-            proposal_protocol=proposal_protocol,
             tool_request=(data.get("toolProtocol"), data.get("toolRoute")),
         )
     history = [
@@ -698,13 +702,12 @@ def _operate(db, row, action, data, service, host=None, token=None):
     if action == "open":
         return _open(db, row, data, run, service, host, token)
     from . import conversation_tools, conversation_tool_store, conversation_tool_trusted
-    if row["state"] == "running":
-        result = conversation_tool_trusted.operate(db, service, row, host, token, action, data)
-        if result is not None:
-            return result
     native = conversation_tool_store.run(db, row["id"])
-    if native and row["state"] == "running":
-        result = conversation_tools.operate(db, service, row, host, token, native, action, data)
+    if row["state"] == "running":
+        if native:
+            result = conversation_tools.operate(db, service, row, host, token, native, action, data)
+        else:
+            result = conversation_tool_trusted.operate(db, service, row, host, token, action, data)
         if result is not None:
             return result
     if action == "stop" and row["state"] == "queued" and row["run"] == run:
@@ -722,7 +725,7 @@ def _operate(db, row, action, data, service, host=None, token=None):
     if row["state"] != "running":
         return dict(allowed=False)
     if action == "propose":
-        if service is None:
+        if native or service is None:
             return dict(allowed=False)
         from . import conversation_proposals
 
@@ -867,6 +870,17 @@ def host_call(store, subject, token, host, action, data, *, service=None):
             conv.stop_turns(db, "id=?", (stop_turn_id,))
         return STOP
     from . import conversation_tools, conversation_tool_trusted
+    if isinstance(result, decisions.media.Upload):
+        # Parsing runs outside the SQLite writer. Re-enter admission on the
+        # original authenticated endpoint after rechecking the exact bytes.
+        result.inspect()
+        with store_transaction(store) as db:
+            fresh = db.execute("SELECT * FROM conversation_turns WHERE id=?", (row["id"],)).fetchone()
+            if (not fresh or fresh["state"] != "queued" or
+                    not _current(db, fresh, conv.endpoints(db, subject), service=service)):
+                return STOP
+            result.apply(db, fresh)
+            return _operate(db, fresh, action, data, service, host, token)
     if isinstance(result, conversation_tool_trusted.Execution):
         return conversation_tool_trusted.resolve(store, service, host, token, result)
     if isinstance(result, conversation_tools.Claim):

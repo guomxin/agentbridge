@@ -5,11 +5,8 @@ from hashlib import sha256
 import re
 import time
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from . import conversation_tool_catalog as catalog, conversation_tool_store as store
-
-_TELEGRAM_NOTICE = "文件将在本条回复后单独发送到本私聊，请以实际收到的附件为准。"
 
 
 def initialize(db):
@@ -32,7 +29,8 @@ def _load(service, subject, entry, db=None):
 
 
 def stage(service, row, state, *, kind, payload, reference):
-    if state.get("limits", {}).keys() & {"noSend", "noFetch", "previewOnly"}:
+    limits = state.get("limits", {})
+    if limits.get("noSend") or limits.get("previewOnly") or limits.get("noFetch") and kind != "database":
         raise PermissionError
     if kind not in ("oa", "smartlight", "database") or not reference:
         raise PermissionError
@@ -70,74 +68,12 @@ def stage(service, row, state, *, kind, payload, reference):
             raise PermissionError
         files[key] = item
     message = "文件已备妥，须在原渠道核验领取。尚未确认送达。"
-    if row.get("channel") == "telegram" and not state.get("actionId"):
-        state["private"]["telegramFiles"] = True
-        message = _TELEGRAM_NOTICE
     return dict(fileCount=len(batch), delivery="pending", message=message)
-
-
-def _csv_summary(report):
-    def local(key):
-        stamp = datetime.fromisoformat(report[key]).astimezone(ZoneInfo("Asia/Shanghai"))
-        return f"{stamp:%Y-%m-%d %H:%M:%S}"
-
-    comparison = {"unchanged": "两次结果一致", "changed": "两次结果有变化，请以导出时的数据为准",
-                  "partial": "无法比较两次查询的完整结果"}[report["comparison"]]
-    return (f"数据源 {report['source_id']} 的 CSV 已备妥。以下时间均为北京时间。\n"
-            f"原查询 {local('original_queried_at')}，返回 {report['original_row_count']} 行。\n"
-            f"导出时按原条件重查 {local('queried_at')}，导出 {report['row_count']} 行。{comparison}。")
-
-
-def telegram_reply(state, outputs):
-    """Only standalone, verified file requests can complete with a pre-send notice."""
-    if state.get("route", {}).get("autonomy"):
-        return None
-    private = state["private"]
-    files = private.get("delivery", {})
-    if (not private.get("telegramFiles") or len(files) != 1 or len(outputs) != 1
-            or outputs[0].get("status") != "succeeded" or private.get("joined") or private.get("linkPins")):
-        return None
-    result = outputs[0].get("result")
-    if not isinstance(result, dict) or result.get("delivery") != "pending" or result.get("fileCount") != 1:
-        return None
-    # A file may be only one part of a request. Keep normal synthesis for
-    # batches, other requested answers and unfinished cross-system lookups.
-    prompt = re.sub(r"\s+", "", catalog.unquoted(state["view"]["prompt"]))
-    if re.search(r"分别|批量|另外|另请|顺便|多份|[两二三四五六七八九十2-9]份|联查|"
-                 r"(?:然后|接着|同时)(?!(?:立即|直接|马上)?(?:领取|取回|下载|交付|发送|导出))|"
-                 r"再查|再导出|说明|总结|分析|对比|比较|列出|告诉我|回答|[？?]", prompt):
-        return None
-    file, = files.values()
-    if file["expires"] <= time.time():
-        return None
-    if file["kind"] == "database":
-        reports = private.get("resume", {}).get("database", {}).get("reports", {})
-        matching = [r.get("public") for r in reports.values() if r.get("report_id") == file["ref"]]
-        if len(matching) != 1:
-            return None
-        try:
-            summary = _csv_summary(matching[0])
-        except (KeyError, TypeError, ValueError):
-            # An old receipt may lack comparison data. Do not infer equality.
-            return None
-    elif file["kind"] == "authoring":
-        summary = "已生成本人助手草稿包。"
-    elif "rowCount" in result:
-        label = "智慧照明报表" if file["kind"] == "smartlight" else "OA 通讯录"
-        summary = f"{label}已导出 {result['rowCount']} 行。"
-        if result.get("truncated"):
-            summary += "本次导出已截断，仅包含部分结果。"
-    else:
-        # Certificate names and failed selections matter for later follow-ups.
-        return None
-    return summary + "\n" + _TELEGRAM_NOTICE
 
 
 def save(db, service, row, state):
     from .conversation_context import can_send
     tid = row["id"]
-    if state["private"].get("delivery") and not can_send(db, tid, file=True):
-        raise PermissionError
     files = state["private"].get("delivery")
     if not files:
         return
@@ -148,6 +84,8 @@ def save(db, service, row, state):
             row["endpoint"], conv.turn_generation(db, tid, conv.endpoints(db, row["subject"])[row["endpoint"]]))
     start = db.execute("SELECT coalesce(max(ordinal),-1)+1 FROM conversation_tool_files WHERE turn=?", (tid,)).fetchone()[0]
     for i, entry in enumerate(files.values()):
+        if not can_send(db, tid, file=entry["kind"] != "database"):
+            raise PermissionError
         fid = uuid4().hex
         value = dict(entry, host=state["binding"], channel=row["channel"])
         if entry["kind"] == "database" and state["private"].get("reportOrigins"):
@@ -205,10 +143,9 @@ def count(db, row):
 
 def _materialize(db, service, row, file, host):
     from .conversation_context import can_send
-    if not can_send(db, row["id"], file=True):
-        raise PermissionError
-    # _current() checks the accepted owner, membership, source grants and evidence first.
     value = _entry(service, row, file)
+    if not can_send(db, row["id"], file=value["kind"] != "database"):
+        raise PermissionError
     record = store.run(db, row["id"])
     if not record or not any(catalog.matches_prior_route(r, record["route_hash"])
                              for r in catalog.approved(row["subject"], host)):

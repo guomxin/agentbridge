@@ -263,3 +263,15 @@ def test_pending_trigger_negative_case_is_data_not_negative_management_intent(cl
     negative = dict(prompt="展示图像", profile="use", kind="trigger_false", contains="", excludes="")
     result = confirm(client, (tools.SAVE, dict(**mine, expected_version=0, value=dict(cases=[negative], repeats="1"))))
     assert result["result"]["count"] == 1
+
+
+def test_multiple_drafts_pending_cases_keep_separate_proofs(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    first, second = seed(client), seed(client, request_key="fixture:other")
+    client.open("拟两套待测题，先保存第一套")
+    for target in (first, second):
+        assert pending(client, target)["expected_version"] == 0
+    result = confirm(client, (tools.SAVE, dict(**first, expected_version=0, value=VALUE)))
+    assert result["result"]["draft_id"] == first["draft_id"]
+    client.open("复核另一份")
+    assert pending(client, second)["expected_version"] == 0

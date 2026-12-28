@@ -25,6 +25,13 @@ def _messages(view):
         messages.extend([{"role": "user", "content": pair["prompt"]},
                          {"role": "assistant", "content": pair["answer"]}])
     messages.append({"role": "user", "content": view["prompt"]})
+    if "materials" in view:
+        parts = [dict(type="text", text=view["prompt"])]
+        for page in view["materials"]:
+            parts.append(dict(type="text", text=page["text"]))
+            if page["image"]:
+                parts.append(dict(type="image_url", image_url=dict(url="data:image/jpeg;base64," + page["image"])))
+        messages[-1]["content"] = parts
     for group in view["groups"]:
         native = [{"type": "function", "id": c["nativeId"], "function": {
             "name": c["key"], "arguments": json.dumps(c["args"], ensure_ascii=False, allow_nan=False)}}
@@ -46,7 +53,12 @@ def _check_responses(provider, model, messages, tools, choice):
     expected = []
     for item in messages[1:]:
         if item["role"] == "user":
-            expected.append({"role": "user", "content": [{"type": "input_text", "text": item["content"]}]})
+            parts = item["content"]
+            if isinstance(parts, str):
+                parts = [dict(type="text", text=parts)]
+            expected.append(dict(role="user", content=[
+                dict(type="input_text", text=part["text"]) if part["type"] == "text"
+                else dict(type="input_image", image_url=part["image_url"]["url"], detail="auto") for part in parts]))
         elif item["role"] == "tool":
             expected.append({"type": "function_call_output", "call_id": item["tool_call_id"],
                              "output": item["content"]})

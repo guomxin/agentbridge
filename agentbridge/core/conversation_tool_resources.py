@@ -129,8 +129,9 @@ def settle(db, service, row, state, token, call, output):
     version = db.execute("SELECT coalesce(max(version),0)+1 FROM conversation_result_versions WHERE result_id=?",
                          (result_id,)).fetchone()[0]
     pair = [result_id, version]
-    value = dict(output=resume.projection(output), binding=state["binding"],
-                 catalog=service.skill_catalog_stamps(row["subject"])["catalogVersion"])
+    # These are adapter results, not assistant instructions. The authenticated
+    # call, source permissions and generations below are the actual dependencies.
+    value = dict(output=resume.projection(output), binding=state["binding"])
     context = _context(row, pair, call_id, key, stamp, now, expires, sources)
     db.execute("INSERT INTO conversation_result_versions VALUES(?,?,?,?,0,?,?,?,?,?)",
                (*pair, tid, call_id, key, store.seal(service, context, value), stamp, now, expires))
@@ -150,7 +151,6 @@ def projections(db, service, parent):
         return
     token = conv.endpoints(db, subject)[parent["endpoint"]]["credential"]
     grant = service.user_grants.get(subject)
-    current = service.skill_catalog_stamps(subject)["catalogVersion"]
     snapshots, pins = [], {}
     for item in records:
         pair = [item["result_id"], item["version"]]
@@ -163,7 +163,7 @@ def projections(db, service, parent):
             value = store.unseal(service, dict(turn=context, sealed=item["sealed"]))
         except (SessionSecretError, ValueError, TypeError):
             return
-        if value["catalog"] != current:
+        if "catalog" in value and value["catalog"] != service.skill_catalog_stamps(subject)["catalogVersion"]:
             return
         for domain, permission, revision, digest, generation in sources:
             if (not grants.continuous(db, subject, grant, revision, digest, {permission})

@@ -34,19 +34,37 @@ function canonical(value, depth = 0) {
 }
 
 export function nativeRequest(session, prompt, model, protocol = 'chat') {
-  requireValid(shape(session, 'catalogRevision,groups,history,prompt,step,system,tools,version')
+  const mixed = record(session) && Object.hasOwn(session, "materials");
+  requireValid(shape(session, mixed ? 'catalogRevision,groups,history,materials,prompt,step,system,tools,version'
+                                    : 'catalogRevision,groups,history,prompt,step,system,tools,version')
     && session.version === 1 && Number.isSafeInteger(session.step) && session.step >= 1
     && text(session.catalogRevision) && text(session.system) && text(prompt) && prompt === session.prompt
     && Array.isArray(session.history) && session.history.length <= 20
     && Array.isArray(session.groups) && Array.isArray(session.tools));
   const encoded = canonical(session);
-  requireValid(Buffer.byteLength(encoded) <= 88000);
   const messages = [{ role: 'system', content: session.system }];
   for (const pair of session.history) {
     requireValid(shape(pair, 'answer,prompt') && text(pair.prompt) && text(pair.answer));
     messages.push({ role: 'user', content: pair.prompt }, { role: 'assistant', content: pair.answer });
   }
   messages.push({ role: 'user', content: prompt });
+  let images = 0;
+  if (mixed) {
+    requireValid(Array.isArray(session.materials) && session.materials.length > 0 && session.materials.length <= 8);
+    const kind = protocol === 'responses' ? 'input_text' : 'text';
+    const parts = [{type:kind, text:prompt}];
+    for (const page of session.materials) {
+      requireValid(shape(page, 'image,text') && text(page.text) && typeof page.image === 'string');
+      parts.push({type:kind, text:page.text});
+      if (!page.image) continue;
+      images += page.image.length;
+      requireValid(images <= 1400000 && page.image.startsWith('/9j/') && Buffer.from(page.image, 'base64').toString('base64') === page.image);
+      const url = 'data:image/jpeg;base64,' + page.image;
+      parts.push(protocol === 'responses' ? {type:'input_image', image_url:url} : {type:'image_url', image_url:{url}});
+    }
+    messages.at(-1).content = parts;
+  }
+  requireValid(Buffer.byteLength(encoded) - images <= 88000);
   const seen = new Set();
   for (const group of session.groups) {
     requireValid(shape(group, 'calls,results') && Array.isArray(group.calls) && group.calls.length

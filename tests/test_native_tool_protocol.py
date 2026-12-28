@@ -76,7 +76,7 @@ def client(tmp_path, monkeypatch):
 def test_unapproved_combinations_remain_legacy(client, monkeypatch, change):
     monkeypatch.setenv(catalog.ROUTES, json.dumps([{**client.rule, **change}]))
     opened = client.open()
-    assert "toolSession" not in opened and opened["proposals"]
+    assert "toolSession" not in opened and "proposals" not in opened
 
 
 def test_native_recheck_does_not_compete_for_the_turn_writer(client, monkeypatch):
@@ -240,7 +240,7 @@ def test_roll_back_old_client_and_clear(client, monkeypatch):
     client.finish("目录结论")
     monkeypatch.delenv(catalog.ROUTES)
     opened = client.open("新的普通问题", route=None)
-    assert "toolSession" not in opened and opened["history"] == [] and "proposals" in opened
+    assert "toolSession" not in opened and opened["history"] == [] and "proposals" not in opened
     assert "目录结论" in client.view()
     with store_transaction(client.store) as db:
         cur = conversations.cursor(db, OWNER)

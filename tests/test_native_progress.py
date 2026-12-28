@@ -18,8 +18,35 @@ CONTINUE = "继续刚才的分析"
 FOREGROUND = "连续只读分析。查智慧照明 RTU 状态列表的前三页，每页 3 条，给出统计。"
 
 
+def legacy_checkpoint(monkeypatch):
+    """Model already-issued slice-2 run states without restoring prompt routing."""
+    from agentbridge.core import conversation_tool_progress as progress
+
+    resume = progress.start
+    def seed(db, service, row, state, audience):
+        if resume(db, service, row, state, audience):
+            return True
+        mode = seed.mode
+        seed.mode = None
+        if not mode:
+            return False
+        grant = service.user_grants.get(row["subject"])["revision"]
+        state["private"]["analysisRead"] = True
+        if mode == "count":
+            state["analysis"] = dict(mode=mode, pages=3, size=3, counts={}, grant=grant)
+        else:
+            state["analysisTools"] = [READ, *sorted(catalog.NAVIGATION)]
+            state["analysis"] = dict(mode=mode, known={}, grant=grant)
+        return True
+
+    seed.mode = None
+    monkeypatch.setattr(progress, "start", seed)
+    return seed
+
+
 @pytest.fixture
 def lab(conversation, monkeypatch):
+    checkpoint = legacy_checkpoint(monkeypatch)
     service, start, visible = conversation
     rules = [dict(r, smartlight=True, links=True, taihua=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -32,7 +59,11 @@ def lab(conversation, monkeypatch):
         return dict(status="succeeded", result=dict(page=args["page"], size=args["size"],
                                                    items=[dict(id=43, model="X-174", private="private-marker")]))
     monkeypatch.setattr(service, "invoke", invoke)
-    return SimpleNamespace(service=service, start=start, visible=visible, calls=calls, rules=rules)
+    def issued(mode, *args):
+        checkpoint.mode = mode
+        return start(*args)
+
+    return SimpleNamespace(service=service, start=start, issued=issued, visible=visible, calls=calls, rules=rules)
 
 
 def _call(page=1):
@@ -40,7 +71,7 @@ def _call(page=1):
 
 
 def _pause(lab, endpoint, *, present=True):
-    op, opened = lab.start(endpoint, PAUSE)
+    op, opened = lab.issued("pause", endpoint, PAUSE)
     names = {t["name"] for t in opened["toolSession"]["tools"]}
     assert names.isdisjoint(
         {"resolve_object", "smartlight_session_login", "yuque_document_read", "smartlight_report_export"})
@@ -129,7 +160,7 @@ def test_no_unproven_continuation(lab, monkeypatch, fault):
 
 
 def test_foreground_reuses_only_identical_reads(lab):
-    op, view = lab.start(ENDS[0], FOREGROUND)
+    op, view = lab.issued("foreground", ENDS[0], FOREGROUND)
     for page in (1, 2, 1, 3):
         view, result = _step(op, view, READ, {"page": page, "size": 3})
         assert result["page"] == page
@@ -192,7 +223,7 @@ def test_inflight_handoff_cannot_be_replayed(lab, monkeypatch, fault):
 
 
 def test_unknown_group_and_duplicate_request_never_issue_checkpoint(lab, monkeypatch):
-    op, view = lab.start(ENDS[0], PAUSE)
+    op, view = lab.issued("pause", ENDS[0], PAUSE)
     proof = _checked(op, view)
     assert not op("toolStep", **proof, batchId=uuid4().hex, calls=[_call(), _call()])["allowed"]
     assert not lab.calls
@@ -215,13 +246,19 @@ def test_unknown_group_and_duplicate_request_never_issue_checkpoint(lab, monkeyp
         assert not db.execute("SELECT 1 FROM conversation_tool_resume").fetchone()
 
 
-@pytest.mark.parametrize("prompt", ["请翻译“" + PAUSE + "”", PAUSE.replace("暂停分析", "不要暂停分析"),
+@pytest.mark.parametrize("prompt", [PAUSE, FOREGROUND, "请翻译“" + PAUSE + "”", PAUSE.replace("暂停分析", "不要暂停分析"),
                                     FOREGROUND.replace("查智慧照明", "重新查智慧照明"), "查询智慧照明 RTU"])
 def test_no_implicit_checkpoint_or_cache(prompt):
     from agentbridge.core import conversation_tool_progress as progress
     state = dict(route=dict(links=True), view=dict(prompt=prompt))
     assert not progress.start(None, None, {}, state, {})
     assert "analysis" not in state
+
+
+@pytest.mark.parametrize("prompt", ["继续分析", "继续分析，补查昨天的数据"])
+def test_autonomous_followup_never_claims_the_old_checkpoint(prompt):
+    from agentbridge.core import conversation_tool_progress as progress
+    assert not progress.resuming(None, dict(tool_route=dict(autonomy=True, links=True)), prompt)
 
 
 def test_queued_second_request_cannot_consume_or_repeat_a_claim(lab):
@@ -262,7 +299,7 @@ def test_queued_second_request_cannot_consume_or_repeat_a_claim(lab):
 
 def test_no_checkpoint_for_oversized_group(lab, monkeypatch):
     monkeypatch.setattr("agentbridge.core.conversation_tool_resume.LIMIT", 2048)
-    op, view = lab.start(ENDS[0], PAUSE)
+    op, view = lab.issued("pause", ENDS[0], PAUSE)
     proof = _checked(op, view)
     stopped = op("toolStep", **proof, batchId=uuid4().hex, calls=[_call()])
     answer = stopped["directReply"]
@@ -348,7 +385,7 @@ def test_returned_count_uses_sealed_items_across_character_pages(lab, monkeypatc
 
 
 def test_discovery_before_pause_never_becomes_a_result(lab):
-    op, reply = lab.start("openclaw-web", PAUSE)
+    op, reply = lab.issued("pause", "openclaw-web", PAUSE)
     discover = dict(key="discover", args=dict(domain="smartlight"), nativeId=uuid4().hex, callId=uuid4().hex)
     first = op("toolStep", **_checked(op, reply), batchId=uuid4().hex, calls=[discover])
     assert first["mode"] == "continue" and not lab.calls
@@ -380,7 +417,7 @@ COUNT = "查智慧照明 RTU 状态列表前 3 页，每页 3 条，只统计实
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("prompt", [COUNT, "请帮我查一下智慧照明 RTU 状态列表的前三页，每页三条，只统计实际返回的条数。"])
 def test_single_question_counts_only_completed_pages(lab, endpoint, split, prompt):
-    op, view = lab.start(endpoint, prompt)
+    op, view = lab.issued("count", endpoint, prompt)
     spec, = view["toolSession"]["tools"]
     assert spec["name"] == READ and spec["parameters"]["required"] == ["page", "size"]
     if split:
@@ -404,7 +441,7 @@ def test_single_question_counts_only_completed_pages(lab, endpoint, split, promp
 
 @pytest.mark.parametrize("fault", ["scope", "repeat", "size", "filter", "partial", "revoked"])
 def test_counts_do_not_widen_or_guess(lab, fault):
-    op, view = lab.start(ENDS[0], COUNT)
+    op, view = lab.issued("count", ENDS[0], COUNT)
     view, _ = _step(op, view, READ, {"page": 1, "size": 3})
     proof = _checked(op, view)
     calls = [_call(2), _call(3)]
@@ -424,10 +461,11 @@ def test_counts_do_not_widen_or_guess(lab, fault):
 def test_count_bounds_accept_chinese_numerals(lab, pages, size):
     from agentbridge.core.conversation_oa_selection import ordinal
     _, view = lab.start(ENDS[0], f"请查询智慧照明 RTU 状态列表前{pages}页，每页{size}条，仅汇总返回条数。")
-    tool, = view["toolSession"]["tools"]
-    fields = tool["parameters"]["properties"]
-    assert fields["page"]["enum"] == list(range(1, ordinal(pages) + 1))
-    assert fields["size"]["enum"] == [ordinal(size)]
+    tools = {t["name"]: t for t in view["toolSession"]["tools"]}
+    assert len(tools) > 1
+    fields = tools[READ]["parameters"]["properties"]
+    assert "enum" not in fields["page"] and "enum" not in fields["size"]
+    assert ordinal(pages) <= 10 and ordinal(size) <= 50 and not lab.calls
 
 
 @pytest.mark.parametrize("text", [

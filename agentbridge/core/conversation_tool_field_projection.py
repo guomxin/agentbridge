@@ -94,7 +94,7 @@ _TASK = _fields(
 )
 _LOG = _fields(
     "id logDate typeCode hours content projectId projectName projectCode fullname department createdAt "
-    "updatedAt commentCount", attachments=_fields("name"),
+    "updatedAt commentCount userId", attachments=_fields("id name"),
 )
 _SHAPES = {
     "smartlight.system.overview": _fields(
@@ -190,9 +190,10 @@ _SHAPES = {
         coverage=_fields("complete basis snapshot note"), items=_LOG,
     ),
     "taihua.work_log.team.list": _fields(
-        "count total page size viewMode", items=_LOG,
-        filters=_fields("keyword logDate startDate endDate", member=_fields("name department"),
-                        department=_fields("name path"), watchGroup=_fields("name")),
+        "count total page size viewMode hasMore truncated returnedCount", items=_LOG,
+        coverage=_fields("complete basis snapshot note"),
+        filters=_fields("keyword logDate startDate endDate", member=_fields("id name department"),
+                        department=_fields("id name path"), watchGroup=_fields("id name")),
     ),
 }
 

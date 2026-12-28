@@ -365,10 +365,11 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
             AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources ms WHERE ms.turn=t.id
                 AND NOT EXISTS (SELECT 1 FROM json_each(?) m WHERE m.key=ms.item AND m.value=ms.revision))
             AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads sr WHERE sr.turn=t.id)
-            AND NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)
-            AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)"""
+            AND (? OR (NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)
+                       AND NOT EXISTS (SELECT 1 FROM conversation_documents v WHERE v.turn=t.id)))"""
         params.append(bool(native_route))
         params.append(json.dumps({m["id"]: m["revision"] for m in selected_memory}))
+        params.append(bool(native_route and native_route.get("autonomy")))
     if project_scope is not None:
         # Missing project keys on older turns do not attest an unbound project.
         filters += """ AND CASE WHEN json_valid(c.options) THEN
@@ -528,7 +529,7 @@ def view(db, subject, routes, *, service=None, before=None):
                             **({"canSaveDocument": True} if idx and not task and not document and not turn["reply_hash"]
                                and not decisions.media.restricted(db,turn["id"])
                                and not turn["declined_document"]
-                               and not (turn["attempt"] and conversation_document_output.no_draft(turn["answer"])) else {}),
+                               and not conversation_document_output.blocked(db, turn) else {}),
                             **({"oaRows":choices} if idx and choices else {}),
                             **({"businessOrigins": origins} if idx and origins else {}),
                             **({"task": task} if task else {}),

@@ -157,7 +157,8 @@ def test_create_replay_details_configure_pause_resume_stop_and_disable_new(lab):
     assert watch["watch_id"] not in str(current)
     item = current["watch"]
     lab.route["autonomy"] = True
-    assert _change(lab, item, "configure", f"停止关注《{TITLE}》", confirmed=False)["status"] == "confirmation_required"
+    assert _change(lab, item, "configure", f"停止关注《{TITLE}》", confirmed=False,
+                   proposal={"interval_seconds": 3600})["status"] == "confirmation_required"
     item = _change(lab, item, "configure", f"调整《{TITLE}》的关注，每30分钟检查一次",
                    proposal={"interval_seconds": 1800})["result"]["watch"]
     assert item["interval_seconds"] == 1800

@@ -137,9 +137,14 @@ def no_draft(answer):
                 and _SOURCE.search(lead[:128]))
 
 
+def native(db, tid):
+    return db.execute("""SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+        AND json_extract(options, '$.nativeDocument')=1""", (tid,)).fetchone()
+
+
 def blocked(db, turn):
     """A prior release could publish a refusal as a revision. Never use it as source."""
-    if not turn or not turn["attempt"] or not turn["answer"]:
+    if not turn or not turn["attempt"] or not turn["answer"] or native(db, turn["id"]):
         return False
     if "document" in turn.keys():
         return no_draft(turn["answer"])

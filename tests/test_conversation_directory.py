@@ -53,7 +53,7 @@ def test_names_and_scope(lab, shared_oa):
     row = invoke(lab, query="会议")["items"][0]
     assert row["title"] == "会议笔记"
     name = invoke(lab, "suggest", **row)["title"]
-    assert name == "OA 待办"
+    assert name.startswith("新对话 · ")
     invoke(lab, "rename", **{**row, "title": name}, auto=True)
     assert invoke(lab)["items"][0]["source"] == "auto"
     with lab.service.tasks._connect() as db:
@@ -88,7 +88,7 @@ def test_names_and_scope(lab, shared_oa):
 def test_title(bad, expected):
     with pytest.raises(ValueError, match=expected):
         directory.title(bad)
-    assert directory.topic("帮我解释一下量子力学", 0) == "量子力学"
+    assert directory.topic("帮我解释一下量子力学", 0) == directory.topic("待办和工作日志", 0)
     assert directory.topic("我的密码", 0).startswith("新对话")
 
 
@@ -130,7 +130,7 @@ def test_first_message_is_atomic_and_does_not_switch_private(gateway):
     assert store.accept_chat_request(**args)[1]
     current = conv.workspace(store, account)
     assert current["activeId"] != view["activeId"]
-    assert current["conversations"][0]["title"] == "量子力学"
+    assert current["conversations"][0]["title"].startswith("新对话 · ")
     assert next(e for e in current["endpoints"] if e["channel"] == "telegram")["activeId"] == view["activeId"]
     with store._connect() as db:
         assert db.execute("SELECT count(*) FROM conversation_turns").fetchone()[0] == 1

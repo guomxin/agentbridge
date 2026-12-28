@@ -270,6 +270,31 @@ def test_telegram_turn_is_visible_only_in_original_authorized_scope(client, comp
     assert [r["channel"] for r in list_turns(client.store, client.account)["items"]] == ["web"]
 
 
+def test_mixed_turn_id_formats_keep_exact_selection_and_original_order(client, completed_turn):
+    from uuid import UUID
+
+    app, _, _ = completed_turn
+    compact, = selection(client)["turn_ids"]
+    assert len(compact) == 32
+    legacy = str(uuid4())
+    with patch.object(conversation_turns, "uuid4", return_value=Mock(hex=legacy)):
+        assert end_turn(client, app, client.read(), "second", "怎样排顺序？", "按日期。") == legacy
+    authoring = client.service.skill_authoring
+    payload = selection(client)
+    assert payload["turn_ids"] == [legacy, compact]
+    for alias in (str(UUID(compact)), UUID(legacy).hex):
+        with pytest.raises(PermissionError):
+            generate(authoring, client.account, dict(payload, turn_ids=[alias]))
+    with pytest.raises(ValueError):
+        generate(authoring, client.account, dict(payload, turn_ids=[compact[:-1]]))
+    assert not authoring.workbench.jobs(OWNER)["items"]
+    generate(authoring, client.account, payload)
+    with client.store._connect() as db:
+        job, = db.execute("SELECT payload_json FROM skill_jobs").fetchone()
+    ids = [item["turn_id"] for item in json.loads(job)["conversation"]["turns"]]
+    assert ids == [compact, legacy]
+
+
 def test_turn_selection_rechecks_owner_page_head_and_epoch(client, completed_turn):
     from agentbridge.workspace.stores import WorkspaceConflictError
 

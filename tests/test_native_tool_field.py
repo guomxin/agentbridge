@@ -163,7 +163,7 @@ def test_b09_taihua_same_name_department_path_survives_paging(binding):
     with patch.object(adapters["taihua"], "_authorized_json", side_effect=[options, data, options, data]) as http:
         for page in (1, 2):
             result = call(TEAM, dept_id=23, page=page, size=1)["result"]
-            assert result["filters"]["department"] == {"name": "巡检组", "path": "北区 / 巡检组"}
+            assert result["filters"]["department"] == {"id": "23", "name": "巡检组", "path": "北区 / 巡检组"}
             assert parse_qs(urlsplit(http.call_args.args[2]).query)["deptId"] == ["23"]
             assert result["page"] == page and "PRIVATE" not in json.dumps(result)
 
@@ -172,7 +172,7 @@ def test_b09_taihua_team_member_verified_by_business_account(binding):
     _, _, _, adapters, call = binding
     member = dict(userId=17, fullname="王甲", username="PRIVATE", deptId=9, deptName="一部")
     log = dict(member, id=5, logDate="2026-11-08", hours=3.5, projectName="南区",
-               content="现场巡检\n密码: PRIVATE", attachments=[dict(id="PRIVATE", name="报告")])
+               content="现场巡检\n密码: PRIVATE", attachments=[dict(id="835", name="报告", url="PRIVATE")])
     with patch.object(adapters["taihua"], "_authorized_json", side_effect=[
         [member], {"content": [log], "totalElements": 7},
         [member], {"content": [dict(log, userId=18)], "totalElements": 1},
@@ -185,6 +185,8 @@ def test_b09_taihua_team_member_verified_by_business_account(binding):
         query = parse_qs(route.query)
         assert query["userId"] == ["17"] and query["deptId"] == ["9"] and query["viewMode"] == ["logDate"]
         assert result["filters"]["member"]["name"] == "王甲"
+        assert result["filters"]["member"]["id"] == result["items"][0]["userId"] == "17"
+        assert result["items"][0]["attachments"] == [dict(id="835", name="报告")]
         assert result["page"] == 2 and result["total"] == 7 and result["items"][0]["hours"] == 3.5
         assert "PRIVATE" not in json.dumps(result)
         assert call(TEAM, **params) == {"status": "unavailable"}

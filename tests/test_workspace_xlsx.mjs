@@ -143,3 +143,11 @@ test("multi-sheet lookup uses the selected worksheet number", async () => {
   await descendants(node).find(n => n.textContent === "核对编码查告警").events.click();
   assert.equal(f.sends[0][0], "按第 2 个文件第 2 页的设备编码查询智慧照明告警");
 });
+
+test("approved workspace keeps mixed workbook and PDF order", async () => {
+  const {composer,$,sends}=fixture();
+  const doc = {name:"混合.pdf",type:"application/pdf",size:77,content:btoa("%PDF-1.7")};
+  await composer.addComposerFiles([doc,upload]);
+  await composer.sendChat({currentTarget:$("#chat-form"),preventDefault(){}});
+  assert.deepEqual(sends[0][2].map(a=>a.fileName),[doc.name,upload.name]);
+});

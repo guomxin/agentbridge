@@ -155,6 +155,8 @@ async def _sdk_adapter(chat):
                     continue
                 raise AssertionError("Central timeout was lost at the SDK retry boundary")
             view = _view(step)
+            if step == 2:
+                view["materials"] = [{"text": "第 2 页", "image": "/9j/QQ=="}, {"text": "表格", "image": ""}]
             if step == 3:
                 view["tools"] = []
             answer = await native.native_completion(config, route, view, check)
@@ -163,6 +165,10 @@ async def _sdk_adapter(chat):
     assert not trace[-1].get("tools")
     req = trace[-3]
     assert req["tools"] and not req.get("store") and "previous_response_id" not in req
+    current = (req.get("messages") or req.get("input"))[3 if chat else 2]["content"]
+    assert [p.get("text") for p in current] == ["find", "第 2 页", None, "表格"]
+    image = current[2]["image_url"]
+    assert (image["url"] if chat else image) == "data:image/jpeg;base64,/9j/QQ=="
     if chat:
         assert [x["tool_call_id"] for x in req["messages"][-2:]] == ["call_0", "call_1"]
     else:

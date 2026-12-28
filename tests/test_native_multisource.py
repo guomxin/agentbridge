@@ -288,3 +288,18 @@ def test_colliding_ids_are_comparable_but_do_not_prove_identity():
                              None, None)["result"]
     assert result["match"] == {"operation": "join"} and result["counts"]["joinedRows"] == 1
     assert result["rows"][0]["owner"] == "a" and result["rows"][0]["right.owner"] == "b"
+
+
+def test_analysis_aliases_prevent_prefix_collisions_across_chunks():
+    from agentbridge.core import conversation_tool_analysis as analysis
+    state = dict(refs={k: json.dumps({"items": [v]}) for k, v in {
+        "a": {"id": 1, "right.id": 2}, "b": {"id": 2, "right.id": 3}, "c": {"id": 1}}.items()})
+    args = dict(resultRef="a", additionalRefs=["b"], rightRef="c", leftKey="id", rightKey="id",
+                leftAlias="原始", rightAlias="核对", join="left")
+    result = analysis.execute(state, args)["result"]
+    assert result["rows"] == [{"原始.id": 1, "原始.right.id": 2, "核对.id": 1},
+                              {"原始.id": 2, "原始.right.id": 3}]
+    assert result["counts"]["unmatchedLeft"] == 1
+    for bad in ("原始", "a.b", "", False):
+        with pytest.raises(ValueError):
+            analysis.execute(state, dict(args, rightAlias=bad))

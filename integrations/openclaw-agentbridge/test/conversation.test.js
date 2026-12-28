@@ -136,11 +136,12 @@ for (const failure of ["provider","run","missing_engine","mixed_history","prompt
   });
 }
 
-function intake(plugin, message=MESSAGE) {
+function intake(plugin, message=MESSAGE, metadata) {
   const ctx = {channelId:"telegram", sessionKey:TG, conversationId:"telegram:501", accountId:"default"};
   let resumed = 0;
   const sent=[];
   const received = {sessionKey:TG,senderId:"501",from:"telegram:501",messageId:"123",content:message,timestamp:1700000000000};
+  if (metadata) received.metadata = metadata;
   assert.ok(plugin.capture(received,ctx,()=>resumed++));
   const event = {sessionKey:TG,sendPolicy:"allow",ctx:{
     MessageSid:"123",SessionKey:TG,ChatType:"direct",AccountId:"default",From:"telegram:501",RawBody:message}};
@@ -896,5 +897,20 @@ test("private display binds escaped fragments, tails, and every receipt; no send
       assert.equal(p.partCount,2);
       if (p.complete) assert.deepEqual(p.messageIds,[456,457]);
     }
+  }
+});
+
+test("shared photo may reply to a verified message without importing its body", async () => {
+  for (const [extra,kind] of [[{}, "media"], [{ForwardedFrom:"someone"}, "unsupported"],
+      [{ReplyToIdFull:"111"},"unsupported"], [{ReplyToIsExternal:true},"unsupported"]]) {
+    const f = runtimeTelegram({receive:{mode:"stop"}});
+    const mediaPath = "/synthetic/reply.png";
+    const turn = intake(f.plugin, "核对附图", {mediaType:"image/png", mediaPath});
+    Object.assign(turn.event.ctx, {MediaPath:mediaPath, ReplyToId:"110", ReplyToBody:"/stop"}, extra);
+    await turn.dispatch();
+    const data = f.calls[0].data;
+    assert.equal(data.kind,kind);
+    assert.equal(data.replyTo,kind === "media" ? 110 : undefined);
+    assert.ok(!JSON.stringify(f.calls).includes("/stop"));
   }
 });

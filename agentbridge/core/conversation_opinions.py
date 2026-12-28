@@ -139,19 +139,30 @@ class _Card:
     draft: sqlite3.Row | None
 
 
-def _card_review(db, service, row, token):
-    """Recheck the original, delivered single-task receipt and its exact live revision."""
+def _card_review(db, service, row, token, tid=None):
+    """Recheck the delivered original and exact live revision, including sibling cards."""
     from . import conversation_followups as followups
     from . import conversation_tasks as tasks
 
-    prior = followups.last_reference(db, row)
-    _require(prior and prior["kind"] == "single" and prior["linked_task"])
-    receipt = context.source(db, row, prior["ticket"])
-    _require(receipt and receipt["task_id"] == prior["task_id"])
+    original = tid is None
+    if original:
+        prior = followups.last_reference(db, row)
+        _require(prior and prior["kind"] == "single" and prior["linked_task"])
+        tid, ticket = prior["task_id"], prior["ticket"]
+    else:
+        ticket, = db.execute("""SELECT max(t.ticket) FROM conversation_turns t WHERE t.ticket<?
+            AND t.conversation=? AND t.epoch=? AND t.subject=? AND t.id IN (
+                SELECT turn FROM conversation_task_turns WHERE task_id=? UNION ALL
+                SELECT a.turn FROM conversation_actions a JOIN conversation_item_receipts r
+                    ON r.action_id=a.action_id AND r.turn=a.turn AND r.revision=a.revision
+                WHERE a.kind='card' AND a.task_id=? AND r.state='presented' AND r.updated<=?)""",
+            (row["ticket"], row["conversation"], row["epoch"], row["subject"], tid, tid, row["created"])).fetchone()
+    receipt = context.source(db, row, ticket)
+    _require(receipt and (receipt["task_id"] == tid or not original and not receipt["task_id"]))
     task = db.execute(tasks._JOIN + """
         WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?""",
-        (prior["task_id"], row["subject"], row["conversation"], row["epoch"])).fetchone()
-    _require(task and task["kind"] == "single" and task["status"] == "waiting_user")
+        (tid, row["subject"], row["conversation"], row["epoch"])).fetchone()
+    _require(task and task["kind"] in ("single", "batch") and task["status"] == "waiting_user")
     _validate(db, service, None, task)
     card = lifecycle._card(db, task)
     _require(card and not card[1])
@@ -187,29 +198,41 @@ def _legacy_count(row):
 
 
 def _inspect(db, service, row, token, size):
-    if not size:
-        value = _card_review(db, service, row, token)
-        return value.stamp, [value]
-    ctx = row["context"]
-    _require(not ctx["selected"] and ctx["selection"] in (None, "switch"))
-    _require(1 <= size <= len(ctx["seen"]))
-    # Select before checking delivery, state and revision. A stale source
-    # invalidates this comparison instead of silently shifting the window.
-    tickets = db.execute("""SELECT max(t.ticket) AS ticket FROM conversation_turns t
-        JOIN conversation_task_turns l ON l.turn=t.id
-        JOIN conversation_business_tasks b ON b.task_id=l.task_id AND b.subject=t.subject
-          AND b.conversation=t.conversation AND b.epoch=t.epoch
-        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND b.kind='single'
-        GROUP BY b.task_id ORDER BY max(t.ticket) DESC LIMIT ?""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"], size)).fetchall()
-    _require(len(tickets) == size and all(t[0] in ctx["seen"] for t in tickets))
-    reviews = [_card_review(db, service, dict(row, context=dict(ctx, selected=t[0])), token)
-               for t in reversed(tickets)]
+    if str(size).startswith("tasks/"):
+        ids = size.split("/")[1:]
+    elif not int(size):
+        prior = context.source(db, row, context.previous_ticket(row))
+        ids = [] if not prior else [r[0] for r in db.execute("""SELECT task_id FROM conversation_actions
+            WHERE turn=? AND kind='card'""", (prior["id"],))]
+        _require(len(ids) <= 1)
+        card = _card_review(db, service, row, token, ids[0] if ids else None)
+        return card.stamp, [card]
+    else:
+        ctx = row["context"]
+        _require(not ctx["selected"] and ctx["selection"] in (None, "switch"))
+        # Freeze the latest N before checking receipt, state and revision.
+        # Never substitute an older card for an unpresented or expired one.
+        matches = db.execute("""SELECT b.task_id, max(t.ticket) AS ticket FROM conversation_turns t
+            LEFT JOIN conversation_task_turns l ON l.turn=t.id
+            LEFT JOIN conversation_actions a ON a.turn=t.id AND a.kind='card'
+            LEFT JOIN conversation_tool_calls c ON c.turn=a.turn AND c.call_id=a.call_id
+            JOIN conversation_business_tasks b ON b.task_id=coalesce(a.task_id,l.task_id) AND b.subject=t.subject
+              AND b.conversation=t.conversation AND b.epoch=t.epoch
+            WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND b.kind IN ('single','batch')
+            GROUP BY b.task_id ORDER BY ticket DESC,c.step DESC,c.ordinal DESC,a.item DESC LIMIT ?""",
+            (row["subject"], row["conversation"], row["epoch"], row["ticket"], int(size))).fetchall()
+        _require(len(matches) == int(size) and all(ticket in ctx["seen"] for _, ticket in matches))
+        ids = [tid for tid, _ in reversed(matches)]
+    reviews = [_card_review(db, service, row, token, tid) for tid in ids]
     return digest(*(v.stamp for v in reviews)), reviews
 
 
-def inspect(db, service, row, token, size):
+def inspect(db, service, row, token, size, handles=()):
+    from . import conversation_tool_catalog as catalog
     try:
+        if handles:
+            _require(all(catalog.digest(context._task_version(db, tid)) == version for tid, version, _ in handles))
+            size = "tasks/" + "/".join(tid for tid, _, _ in handles)
         stamp, reviews = _inspect(db, service, row, token, size)
         result = [facts.projection(card.profile, card.source["form_schema"]["review"]) for card in reviews]
     except _UNAVAILABLE:
@@ -233,7 +256,7 @@ def _observations(db, service, row, token, expected):
     scope = dict(seen=seen, selected=event["selected"], selection=event["selection"], options=options)
     observed = {}
     for size, stamp in expected.items():
-        current, cards = _inspect(db, service, dict(row, context=scope), token, int(size))
+        current, cards = _inspect(db, service, dict(row, context=scope), token, size)
         _require(current == stamp)
         observed[size] = cards
     return scope, observed
@@ -298,8 +321,9 @@ def adopt(db, service, row, token, task_id, opinion, proposal):
         if not match:
             continue
         ticket = match.receipt["ticket"]
-        versions[str(ticket)] = scope["seen"][ticket] = context._version(db, match.receipt, task_id)
-        stamps[size] = _inspect(db, service, dict(row, context=scope), token, int(size))[0]
+        if match.receipt["task_id"]:
+            versions[str(ticket)] = scope["seen"][ticket] = context._version(db, match.receipt, task_id)
+        stamps[size] = _inspect(db, service, dict(row, context=scope), token, size)[0]
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,
         '$.approvalRevisions',json(?),'$.approvalObservation',json(?)) WHERE turn=?""",
         (json.dumps(versions), json.dumps(stamps), row["id"]))

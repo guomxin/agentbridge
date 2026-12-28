@@ -117,7 +117,7 @@ def test_database_grant_editor_persists_and_auditor_cannot_edit(console):
                     page.locator('#modal [name="reason"]').fill("isolated fixture: all eight capabilities")
                     page.locator('#modal-submit').click()
                     expect(page.locator("#modal")).not_to_be_visible()
-                    expect(page.locator("#content")).to_contain_text("8 项；按源配置")
+                    expect(page.locator("#content")).to_contain_text("8 项 · 1 源；按源配置")
                     page.get_by_role("button", name="fixture-user用户操作").click()
                     page.locator('[data-database-grants="fixture-user"]').click()
                     page.locator("#modal-submit").click()
@@ -306,7 +306,9 @@ def test_console_views_interactions_and_layout(console):
 
         navigate("databases")
         page.get_by_role("button", name="taihua_primary taihua_primary数据源操作").click()
-        expect(page.locator("#row-action-menu .row-menu-item")).to_have_count(4)
+        expect(page.locator("#row-action-menu .row-menu-item")).to_have_text([
+            "配置数据源", "账号授权", "预检与对象", "版本历史", "运行与审计", "只读预检", "停用数据源",
+        ])
         page.locator('[data-source-edit="taihua_primary"]').click()
         expect(page.locator("#modal-title")).to_contain_text("taihua_primary")
         page.locator("#modal-cancel").click()

@@ -102,12 +102,23 @@ def checked_query(db, subject, task, operation):
         return None
 
 
+def task_source(db, subject, task_id):
+    # New approvals have one source per action. The owner-bound task retains the
+    # original command; a released/cleared action must not revive an old card.
+    return db.execute("""SELECT b.subject,b.task_id AS task,b.kind AS profile,b.request_hash AS authority,
+                    json_extract(t.summary_json,'$.command.commandKey') AS command
+                FROM conversation_business_tasks b JOIN conversation_actions a USING(task_id)
+                JOIN agent_tasks t ON t.task_id=b.task_id AND t.user_subject=b.subject
+                WHERE b.subject=? AND b.task_id=? AND b.kind IN ('single','batch') AND a.kind IN ('confirm','card')""",
+                (subject, task_id)).fetchone() or db.execute(
+        "SELECT * FROM conversation_pending WHERE subject=? AND task=?", (subject, task_id)
+    ).fetchone()
+
+
 def permitted(service, db, subject, task_id):
     """A read may stay visible after selection expiry, but never after an authority change."""
     try:
-        source = db.execute(
-            "SELECT * FROM conversation_pending WHERE subject=? AND task=?", (subject, task_id)
-        ).fetchone()
+        source = task_source(db, subject, task_id)
         if not source or source["authority"] != _authority(service, db, subject):
             return False
         return _check_source(service, db, source)
@@ -844,6 +855,10 @@ def _queue(service, db, subject, workspace, claim, kind, authority, *, refresh=N
         if existing:
             return existing, None, None
         raise PendingError(_EXISTING, outcome="decline", reason="pending_duplicate")
+    return queued_command(db, service, subject, receipt, kind, source)
+
+
+def queued_command(db, service, subject, receipt, kind, source):
     task_id = receipt["taskId"]
     _, command = actions._load_command(db, subject, task_id, receipt["commandKey"])
     binding = actions._binding(service, subject, task_id, command, db)

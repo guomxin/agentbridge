@@ -148,5 +148,7 @@ def test_two_read_only_questions_on_confirmed_entry(route, channel):
             item, = output["result"]["items"]
             assert item["draft_id"] == route.data["draft_id"] and "owner_subject" not in item
         else:
-            assert {entry["name"] for entry in output["result"]["entries"]} == {*plans._SOURCES, *plans._TRANSFORMS}
+            assert {entry["name"] for entry in output["result"]["entries"]} == {
+                "oa.workflow.done.list", "oa.workflow.sent.list", "oa.workflow.history.query", "merge_work_items.v1",
+                "work_items_to_log_draft.v1", "work_items_to_log_draft.v2", "oa_history_report.v1"}
     assert not route.calls

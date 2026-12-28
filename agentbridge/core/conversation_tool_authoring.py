@@ -11,7 +11,7 @@ from . import conversation_tool_preferences as preferences, conversation_tool_ev
 from . import conversation_tool_drafts as drafts, conversation_tool_skill_resources as resources
 from .chat_mirror import public_mirror_text
 from .conversation_tasks import _authorize
-from .conversation_tool_catalog import _tool, digest, unquoted
+from .conversation_tool_catalog import _tool, digest
 from .endpoint_instances import endpoint_instances
 from .skill_contracts import SkillAuthoringData, SkillProposal
 from .skill_quality import validate_cases
@@ -45,7 +45,7 @@ _TOOLS = {
               "可传 contains、excludes 核对用词。不会保存草稿、登记试用、提交评测或送审。",
               ["proposal", "profile", "prompt"], proposal=_PROPOSAL, profile=_ID, prompt=_PROMPT,
               contains=_WORDS, excludes=_WORDS),
-        _tool(SAMPLE, "按本人要求在原入口隔离试用指定修订。只用合成问题。若本人同时要求试用与评测，可分步执行，始终绑定同一修订。",
+        _tool(SAMPLE, "按本人要求在原入口隔离试用指定修订。只用合成问题。每项试用与评测分别确认，绑定指定修订。",
               [*_DRAFT, "profile", "prompt"], **_DRAFT, profile=_ID, prompt=_PROMPT),
         _tool(EVALUATE, "按本人要求发起草稿独立评测。output 题须有 contains 或 excludes，trigger 须有 expected_trigger。",
               [*_DRAFT, "cases"], **_DRAFT, cases=dict(type="array", minItems=1, maxItems=12, items=_CASE),
@@ -58,15 +58,20 @@ _TOOLS = {
 }
 _TOOLS[SAVE]["parameters"]["$defs"] = _TOOLS[PREVIEW]["parameters"]["$defs"] = _DEFS
 _TOOLS.update(resources.TOOLS)
+for _key in (GET, INSPECT, JOBS):
+    _TOOLS[_key]["parameters"]["properties"]["metadataOnly"] = dict(type="boolean")
+    _TOOLS[_key]["description"] += "仅核对版本、状态或准备导出时传 metadataOnly=true。"
+
 # Preserve the original non-autonomous contract, including the old descriptions
 # and $defs. Never mutate a shared schema while constructing a user's catalog.
 _LEGACY_TOOLS = {key: spec for key, spec in _TOOLS.items() if key != PREVIEW}
 _TOOLS = deepcopy(_TOOLS)
 for _key, _extras, _description in (
-    (LIST, dict(taskCode=choices.CODE), "可按本人明确给出的已完成任务短码查当前主题的 taskRef。"),
+    (LIST, dict(taskCode=choices.CODE, includeSources=dict(type="boolean")),
+     "可传 includeSources=true 列出本人已展示、已完成的来源任务及 taskRef，也可传一个 taskCode。"),
     (INSPECT, dict(proposal=_PROPOSAL, expected_revision=_DRAFT["expected_revision"]),
      "附 proposal 与 expected_revision 可对比改稿的实际差异，不保存。"),
-    (SAVE, dict(taskRef=choices.REF), "可用 list 的 taskRef 关联本人明确指定的来源。"),
+    (SAVE, dict(taskRef=choices.REF, taskRefs=choices.TASKS), "用 list 的 taskRefs 关联最多五个来源。确认后保存。"),
     (SUBMIT, dict(audienceRefs=choices.AUDIENCE),
      "本人另行明确共享给指定接收人时，传 recipients 返回的 audienceRefs。不会发布。"),
 ):
@@ -78,18 +83,6 @@ _EXTENSIONS = (drafts, preferences, evaluations)
 _BY_KEY = {key: adapter for adapter in _EXTENSIONS for key in adapter.KEYS}
 SINGLE_ONLY = SINGLE_ONLY.union(*(adapter.SINGLE_ONLY for adapter in _EXTENSIONS))
 OPENCLAW_KEYS = frozenset(_BY_KEY)
-_ACTION = {SAVE: r"保存|新建|创建|修改|更新|修订", SAMPLE: r"试用|试跑|测试",
-           EVALUATE: r"评测|评估", SUBMIT: r"送审|提请审核|提交审核|提交审批"}
-_NUMBER = r"([0-9一二三四五六七八九十百]+)"
-_REVISION = re.compile(r"第\s*" + _NUMBER + r"\s*(?:次?修订|版)|(?:修订号|版本)\s*" + _NUMBER)
-
-
-def explicit_sample(prompt):
-    """A literal, revision-specific trial is not a request to edit a numbered document."""
-    return bool(re.fullmatch(
-        r"(?:请)?(?:帮我|为我|给我)?(?:试用|试跑|测试)(?:我的)?助手草稿\s*(?:" + drafts._UUID +
-        r'|“[^“”\n]{1,120}”|「[^「」\n]{1,120}」|"[^"\n]{1,120}")\s*(?:的)?(?:' +
-        _REVISION.pattern + r")[。！!]?", prompt.strip()))
 
 
 def topic(message):
@@ -109,6 +102,7 @@ def definitions(service, subject, credential, route):
             tools.update(adapter.TOOLS)
         if not route.get("autonomy"):
             tools[preferences.FEEDBACK] = preferences.LEGACY_FEEDBACK
+            tools[evaluations.GENERATE] = evaluations.LEGACY_GENERATE
     return [spec for key, spec in tools.items()
             if (key not in SINGLE_ONLY or route.get("authoringManage") is True)
             and (key not in (drafts.EXPORT, drafts.EXPORT_STANDARD) or route.get("files") is True)]
@@ -156,11 +150,13 @@ def validate(key, args):
             raise ValueError
     else:
         from .conversation_tool_oa import _validate
-        extra = {"taskCode", "taskRef", "audienceRefs"} & args.keys()
+        extra = {"metadataOnly", "taskCode", "includeSources", "taskRef", "taskRefs", "audienceRefs"} & args.keys()
         for field in extra:
             _validate(args[field], schema["properties"][field])
         SkillAuthoringData.model_validate({k: v for k, v in args.items() if k not in extra})
-        if key == INSPECT and ("proposal" in args) != ("expected_revision" in args):
+        if ("taskCode" in args and "includeSources" in args or "taskRef" in args and "taskRefs" in args
+                or args.get("metadataOnly") and "proposal" in args
+                or key == INSPECT and ("proposal" in args) != ("expected_revision" in args)):
             raise ValueError
     for field in args:
         value = args[field]
@@ -210,39 +206,13 @@ def _binding(service, subject, credential, host, row):
         return snapshot(service.workspace, db, subject, telegram_origin=origin)
 
 
-def _trials(prompt):
-    """Two independent, explicitly named trials on one existing draft.
-
-    Follow an ordered request literally. Without ordering, the host may
-    choose which runs first. Never include save, review or publication.
-    """
-    trial = "(?:" + _ACTION[SAMPLE] + "|" + _ACTION[EVALUATE] + ")"
-    prefix = r"(?:请|帮我|为我|先|现在|开始|独立|分别|同时|\s)*"
-    title = r'(?:我的)?助手草稿\s*(?:“[^“”\n]+”|「[^「」\n]+」|《[^《》\n]+》|"[^"\n]+"|' + drafts._UUID + ")"
-    target = title + r"(?:的)?(?:" + _REVISION.pattern + ")?"
-    match = re.fullmatch(prefix + "(?P<head>" + trial + ")(?P<left>" + target + ")?"
-                         r"\s*(?P<link>然后|再|接着|和|及|与|、|并且|并)\s*(?P<tail>" + trial + ")"
-                         "(?P<right>" + target + r")?[。！!\s]*", prompt.strip())
-    if not match or bool(match["left"]) == bool(match["right"]):
-        return None
-    keys = [SAMPLE if re.fullmatch(_ACTION[SAMPLE], match[k]) else EVALUATE for k in ("head", "tail")]
-    if keys[0] == keys[1]:
-        return None
-    ordered = "先" in prompt[:match.start("head")] or match["link"] in {"然后", "再", "接着"}
-    return match["head"] + (match["left"] or match["right"]), keys, ordered
-
-
-def explicit_trials(prompt):
-    return bool(_trials(prompt) and _REVISION.search(unquoted(prompt)))
-
-
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     if (row["subject"] != subject or state["route"].get("authoring") is not True
             or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
             or not state["route"].get("autonomy") and not topic(state["view"]["prompt"]) and state.get("domain") != "authoring"):
         raise PermissionError
-    if not state["route"].get("autonomy") and ({"taskCode", "taskRef", "audienceRefs"} & args.keys()
+    if not state["route"].get("autonomy") and ({"taskCode", "includeSources", "taskRef", "taskRefs", "audienceRefs"} & args.keys()
                                                or key == INSPECT and "proposal" in args):
         raise PermissionError
     if key in SINGLE_ONLY:
@@ -263,7 +233,7 @@ def preflight(service, subject, credential, row, state, key, args):
             draft = service.skill_authoring.get(subject, args["draft_id"])
             if draft["state"] == "archived" or draft["revision"] != args["expected_revision"]:
                 raise ValueError
-        if key == SAVE and "taskRef" in args:
+        if key == SAVE and {"taskRef", "taskRefs"} & args.keys():
             choices.provenance(service, row, state, args)
         if key == SUBMIT:
             choices.audience(service, subject, state, args)
@@ -274,6 +244,24 @@ def preflight(service, subject, credential, row, state, key, args):
                 args["draft_id"], args["expected_revision"], args["expected_report_job_id"]]:
             raise ValueError
     return _binding(service, subject, credential, state["binding"], row)
+
+
+def summary(state, key, args):
+    """Resolve this proposal's private references for its signed confirmation."""
+    data, private = dict(args), state["private"]
+    if key == SUBMIT:
+        people = data.pop("audienceRefs", [])
+        data["共享范围"] = ["本人"] + [private["reviewChoices"][r]["name"] for r in people]
+    if task := data.pop("taskRef", None):
+        data["taskRefs"] = [task]
+    if refs := data.pop("taskRefs", []):
+        data["来源任务"] = [_pick(private["taskChoices"][r], "code", "skill_id", "version", "profile") for r in refs]
+    if ref := data.pop("sampleRef", None):
+        data["来源试用"] = private["sampleChoices"][ref]
+    if key == drafts.IMPORT_STANDARD:
+        package = drafts._package(state["view"]["prompt"], args["package_name"])
+        data.update(文件=sorted(package["files"]), 摘要=digest(package))
+    return data
 
 
 def _pick(value, *fields):
@@ -310,7 +298,8 @@ def _job(job, *, detail=False):
 
 def _read(authoring, owner, key, args, state):
     private = state["private"]
-    exporting = bool(re.search(r"导出|下载|领取", unquoted(state["view"]["prompt"])))
+    args = dict(args)
+    metadata_only = args.pop("metadataOnly", False)
     if key == LIST:
         return {"items": [_pick(item, "draft_id", "skill_id", "revision", "state", "name", "review_state",
                                 "published_version", "updated_at")
@@ -321,11 +310,11 @@ def _read(authoring, owner, key, args, state):
             private.setdefault("jobs", {})[job["job_id"]] = [
                 job.get(k) for k in ("kind", "state", "draft_id", "revision", "updated_at", "attempts")]
         if "job_id" in args:
-            return _job(result, detail=not exporting)
+            return _job(result, detail=not metadata_only)
         return {"items": [_job(item) for item in result["items"]]}
     draft = authoring.get(owner, args["draft_id"])
     bundle = drafts._revision(authoring, owner, draft["draft_id"], draft["revision"], archived=True)
-    if exporting:
+    if metadata_only:
         # Only the original endpoint can claim a package. This revision check cannot authorize submission.
         choices.remember(private, "inspection", [draft["draft_id"], draft["revision"]])
         return {**_pick(draft, "draft_id", "revision", "state"), "name": bundle["manifest"]["name"]}
@@ -431,7 +420,9 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         elif key not in SINGLE_ONLY:
             result = _read(authoring, owner, key, args, state)
             if key == LIST and "taskCode" in args:
-                result["source"] = choices.source(service, row, state, args["taskCode"])
+                result["source"], = choices.sources(service, row, state, args["taskCode"])
+            elif key == LIST and args.get("includeSources"):
+                result["sources"] = choices.sources(service, row, state)
         else:
             check_current()
             identity = [owner, state["actionId"], key]
@@ -442,6 +433,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 if state["route"].get("autonomy"):
                     data["provenance"] = choices.provenance(service, row, state, args)
                     data.pop("taskRef", None)
+                    data.pop("taskRefs", None)
                 result = _save(authoring, owner, data)
             elif key == EVALUATE:
                 if not callable(authoring.workbench._bound_completion):

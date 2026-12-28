@@ -8,6 +8,8 @@ import time
 
 import pytest
 
+from tests.support.legacy_material_offer import archived_offer
+
 from agentbridge.core import conversation_commands as commands
 from agentbridge.core import conversation_media as media
 from agentbridge.core import conversation_tool_catalog as catalog
@@ -59,6 +61,8 @@ def private(conversation, host, text, *, document=None, reply=None, stop=False,
     opened = op("open", message=text, hasExtras=False, skillProtocol=1, contextProtocol=1,
                 toolProtocol=1, toolRoute=route, mediaCapability=dict(
                     version=1, protocol=ROUTE["protocol"], model=media_model, images=True))
+    if model == "native":
+        return opened["toolSession"]
     assert opened["mode"] == "shared" and not opened["history"] and "toolSession" not in opened
     if model:
         return opened
@@ -72,6 +76,12 @@ def private(conversation, host, text, *, document=None, reply=None, stop=False,
 def test_nanobot_and_pi_admit_only_exact_commands_with_verified_telegram_replies():
     ref = {"from": {"id": BOT, "is_bot": True}, "message_id": 1, "chat": {"type": "private", "id": 42}}
     msg = {"chat": ref["chat"], "message_id": 2}
+    photo = dict(msg, photo=[dict(width=4, height=4, file_id="img")], caption="核对附图",
+                 reply_to_message=dict(ref, text="/stop"))
+    assert _intent(photo, BOT) == dict(kind="media", count=1, replyTo=1, inputHash=_hash("上传共享附件\n核对附图"))
+    assert _intent(photo, 19) == {"kind":"unsupported"}
+    for field in ("quote", "via_bot", "forward_origin"):
+        assert _intent(dict(photo, **{field:True}), BOT) == {"kind":"unsupported"}
     for text in commands.SLASH:
         intent = dict(kind="text", inputHash=_hash(text))
         assert _intent(dict(msg, text=text)) == intent
@@ -135,6 +145,49 @@ def test_once_private_dispatch_never_falls_back_or_changes_the_next_message(tmp_
         assert [row[1] for row in notices] == [2, 3]
         assert sends == [({"idempotency_key":f"tg:{BOT}:501:{i}", "requireShared":True}, body)
                          for i,body in [(1,text), (4,"下一轮")]]
+    finally:
+        close(pilot)
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+def test_shared_daily_text_skips_private_shortcuts(tmp_path, host):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from nanobot_agentbridge import telegram, telegram_daily_work
+    from tests.support.channel_idle import close
+    from tests.support.nanobot_telegram_loopback import TelegramPilot, update
+
+    text = "请帮我查看今天的工作汇总。"
+    ack = dict(accepted=True, generationScoped=False)
+    receive = Mock(side_effect=[dict(ack, conversation={"mode": "shared"}), ack])
+    key = f"tg:{BOT}:501:1"
+
+    def dispatch(*args):
+        yield {"type": "accepted", "runId": key}
+
+    send = Mock(side_effect=dispatch)
+    gateway = SimpleNamespace(host_type=host, _request=receive, send_dispatch=send)
+    pilot = TelegramPilot(tmp_path / "tg.db", bot_id=BOT, instance=host, gateway=gateway,
+                          bindings={}, api=None, sender_subject=lambda _: "owner")
+    try:
+        pilot._binding = lambda _: ({"user_subject": "owner"}, "bound")
+        pilot._typing = lambda _: None
+        pilot.timeline.advance = lambda: None
+        with (patch.object(telegram, "navigation_command", wraps=telegram.navigation_command) as navigation,
+              patch.object(telegram_daily_work, "matches", wraps=telegram_daily_work.matches) as matches,
+              patch.object(telegram_daily_work, "start") as daily):
+            pilot.ingest(update(1, message=1, text=text))
+            navigation.assert_not_called()
+            matches.assert_not_called()
+            daily.assert_not_called()
+            assert send.call_args.args[0] == {"idempotency_key": key, "requireShared": True}
+            assert send.call_args.args[2] == text
+
+            # The same text really is a shortcut on the private route.
+            pilot.ingest(update(2, message=2, text=text))
+            matches.assert_called_once()
+            daily.assert_called_once_with(pilot, 501, 2, {"user_subject": "owner"}, "bound", text)
+            send.assert_called_once()
     finally:
         close(pilot)
 
@@ -219,7 +272,8 @@ def test_caption_is_restored_only_after_one_use_consent(conversation, monkeypatc
     enable(monkeypatch, files=True, autonomy=True)
     document = attachment("编号,单价,数量\nA123,21,3".encode(), "说明.csv", "text/csv")
     question = "按表内的单价和数量计算每行的小计。"
-    offer, _ = private(conversation, host, question, document=document)
+    with archived_offer(page=1, operation="caption"):
+        offer, _ = private(conversation, host, question, document=document)
     assert "本条原问题" in offer and "A123" not in offer
     code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
     opened = private(conversation, host, code, model=True)
@@ -233,7 +287,8 @@ def test_modified_caption_never_reaches_the_model(conversation, monkeypatch):
     service, _, _ = conversation
     enable(monkeypatch, files=True, autonomy=True)
     document = attachment("A123".encode(), "说明.txt", "text/plain")
-    offer, _ = private(conversation, "pi", "分析其中的型号", document=document)
+    with archived_offer(page=1, operation="caption"):
+        offer, _ = private(conversation, "pi", "分析其中的型号", document=document)
     code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
     with service.workspace._connect() as db:
         db.execute("UPDATE conversation_turns SET prompt='其他问题' WHERE id IN (SELECT turn FROM conversation_media_consents)")
@@ -247,7 +302,9 @@ def test_old_upload_does_not_capture_ordinary_turns(conversation, monkeypatch, p
 
     _, start, _ = conversation
     enable(monkeypatch, files=True, autonomy=True)
-    start("pi-web", "上传", attachment=attachment(pdf("PRIVATE PAGE")), direct=True)
+    from tests.test_native_cross_endpoint import _finish
+    op, receipt = start("pi-web", "上传", attachment=attachment(pdf("PRIVATE PAGE")))
+    _finish(op, receipt, "已收到。")
     monkeypatch.setattr(conversation_decisions, "claim", lambda *a, **kw: pytest.fail("legacy dispatch"))
     _, opened = start("pi-web", prompt)
     assert "PRIVATE PAGE" not in str(opened)
@@ -257,7 +314,7 @@ def test_old_upload_does_not_capture_ordinary_turns(conversation, monkeypatch, p
 def test_protected_caption_does_not_offer_upload(conversation, monkeypatch, caption):
     enable(monkeypatch, files=True, autonomy=True)
     document = attachment("A123".encode(), "说明.txt", "text/plain")
-    offer, _ = private(conversation, "pi", caption, document=document)
+    offer = private(conversation, "pi", caption, document=document, model="native")
     assert "确认发送本页" not in offer and "A123" not in offer
 
 
@@ -275,7 +332,8 @@ def test_page_answer_is_bound_to_original_question_and_only_selected_bytes(conve
 
     monkeypatch.setattr(turns, "host_call", with_media)
     question = "第 2 页购买了哪些商品？列出单价。"
-    offer = start(endpoint, question, attachment=attachment(pdf("PRIVATE PAGE", "Coffee 12.00")), direct=True)
+    with archived_offer(page=2, operation="caption"):
+        offer = start(endpoint, question, attachment=attachment(pdf("PRIVATE PAGE", "Coffee 12.00")), direct=True)
     assert "本条原问题" in offer and "Coffee" not in offer
     code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
     _, opened = start(endpoint, code, capture_open=True)

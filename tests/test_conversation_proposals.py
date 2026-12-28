@@ -155,6 +155,42 @@ def _enqueue_and_open(
     return req_key, opened
 
 
+def _open_predecessor(service, subject, *args, **kwargs):
+    request, reply = _enqueue_and_open(service, subject, *args, **kwargs)
+    assert "proposals" not in reply
+    if kwargs.get("proposal_protocol", 1) == 1 and not kwargs.get("choice"):
+        _seed_issued(service, subject, reply, kwargs.get("input_budget"))
+    return request, reply
+
+
+def _seed_issued(service, subject, reply, budget=None):
+    """Resume fixed previous-generation fixtures through the real claim and authority checks."""
+    if "turnId" not in reply or {"directReply", "skillSystem", "toolSession", "media"} & reply.keys():
+        return
+    from agentbridge.core import conversation_compaction as compact
+    with store_transaction(service.workspace) as db:
+        row = dict(db.execute("SELECT * FROM conversation_turns WHERE id=?", (reply["turnId"],)).fetchone())
+        if not proposals.skills.allows_proposals(row["prompt"], None, None):
+            return
+        if subject == OA_OWNER:
+            offered = ["oa_pending_lookup"]
+            if pending.latest_query(db, row):
+                offered.append("oa_pending_detail")
+            if proposals.enabled("task-actions"):
+                offered.append("oa_pending_prepare")
+        elif subject in ("log-proposal-owner", "log-fixture"):
+            offered = ["taihua_log_query"]
+        else:
+            offered = ["oa_work_log_preview", "oa_work_log_prepare"]
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,
+            '$.proposalProtocol',1,'$.proposalsOffered',json(?),'$.inputBudget',?,'$.contextProtocol',1)
+            WHERE turn=?""", (json.dumps(offered), budget or compact.INPUT_BYTES, reply["turnId"]))
+    tool = proposals.VIRTUAL_TOOL_NAME
+    reply["proposals"] = dict(version=1, toolName=tool, actions=[dict(action=a) for a in offered],
+        tool=dict(name=tool, description="存量提案", parameters=dict(type="object")),
+        promptHint="[[AGENTBRIDGE_PROPOSE: title_keyword item_numbers " + " ".join(offered))
+
+
 def _host_op(service, subject, token, host, endpoint_key, req_key, action, **extra):
     payload = {"requestKey": req_key, "endpointKey": endpoint_key, "runId": req_key, **extra}
     reply = turns.host_call(service.workspace, subject, token, host, action, payload, service=service)
@@ -227,7 +263,7 @@ def oa_lab(tmp_path, monkeypatch):
     fixture.account_id = fixture.account["account_id"]
     fixture.endpoint_key = endpoint_key
     fixture.routes = routes
-    fixture.open_turn = lambda message, **kw: _enqueue_and_open(
+    fixture.open_turn = lambda message, **kw: _open_predecessor(
         service, OA_OWNER, cid, eid, endpoint_key, host, token, message, account_id=fixture.account_id, **kw
     )
     fixture.op = lambda req_key, action, **extra: _host_op(
@@ -243,7 +279,7 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
     service = oa_lab.service
 
     # 1. Legacy host omitting proposalProtocol gets no proposals and stays streamable on Web.
-    _, opened_legacy = _enqueue_and_open(
+    _, opened_legacy = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "今天天气怎么样", proposal_protocol=None,
     )
@@ -254,14 +290,14 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
              turnId=opened_legacy["turnId"], snapshotId=opened_legacy["snapshotId"])
 
     # 2. Invalid proposalProtocol stops the turn safely.
-    _, bad_proto = _enqueue_and_open(
+    _, bad_proto = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "你好", proposal_protocol=2,
     )
     assert bad_proto["mode"] == "stop"
 
     # 3. proposalProtocol=1 on ordinary turn returns permission-filtered proposals AND preserves streamable=True.
-    req1, opened1 = _enqueue_and_open(
+    req1, opened1 = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "我想查一下 OA 里有没有验收样本甲", proposal_protocol=1,
     )
@@ -287,7 +323,7 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
              turnId=opened1["turnId"], snapshotId=opened1["snapshotId"])
 
     # 4. Fast-path deterministic command omits proposals (zero overhead).
-    req_fast, opened_fast = _enqueue_and_open(
+    req_fast, opened_fast = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "查询我的 OA 待办", proposal_protocol=1,
     )
@@ -299,7 +335,7 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
 
     # 5. Now that an active OA list exists, oa_pending_detail IS offered; disabling task-actions hides prepare!
     monkeypatch.setattr(proposals, "enabled", lambda name: False if name == "task-actions" else controls.enabled(name))
-    req_no_write, opened_no_write = _enqueue_and_open(
+    req_no_write, opened_no_write = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "看看我的审批状态", proposal_protocol=1,
     )
@@ -311,7 +347,7 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
              turnId=opened_no_write["turnId"], snapshotId=opened_no_write["snapshotId"])
 
     # 6. Disabled skill choice suppresses proposals completely.
-    req_dis, opened_dis = _enqueue_and_open(
+    req_dis, opened_dis = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我看看 OA 待办", proposal_protocol=1, choice={"disabled": True},
     )
@@ -339,7 +375,7 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
     service = oa_lab.service
 
     # Verify keyword/query aliases also filter safely via _keyword_arg (e.g. text-sentinel models).
-    req_q, opened_q = _enqueue_and_open(
+    req_q, opened_q = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我找一下有没有和验收样本甲相关的待办", proposal_protocol=1,
     )
@@ -355,7 +391,7 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
 
     # Case A: Natural-language 0-match query ("验收样本甲") -> executes real OA read, 0 cards, 0 writes.
     prompt = "我想办理 OA 待办里一份标题为‘验收样本甲’的请假单，先只查有没有这条，不生成审批卡，不提交"
-    req1, opened1 = _enqueue_and_open(
+    req1, opened1 = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         prompt, proposal_protocol=1,
     )
@@ -392,7 +428,7 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
         assert db.execute("SELECT count(*) FROM interactions WHERE user_subject=?", (OA_OWNER,)).fetchone()[0] == 0
 
     # Case B: Filtered lookup matching item #2 ("加班申请-样本二") -> shows only #2!
-    req2, opened2 = _enqueue_and_open(
+    req2, opened2 = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我查一下 OA 待办里标题含样本二的那条", proposal_protocol=1,
     )
@@ -409,7 +445,7 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
                     turnId=opened2["turnId"], snapshotId=res2["snapshotId"], answer=res2["directReply"]) == {"allowed": True}
 
     # Attempting to prepare unseen item #1 from that filtered list MUST be refused!
-    req_unseen, opened_unseen = _enqueue_and_open(
+    req_unseen, opened_unseen = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "办理最近清单第 1 项待办", proposal_protocol=1,
     )
@@ -419,7 +455,7 @@ def test_oa_pending_lookup_filtered_zero_match_and_followup_prepare(oa_lab):
              turnId=opened_unseen["turnId"], snapshotId=opened_unseen["snapshotId"], answer=opened_unseen["directReply"])
 
     # Preparing visible item #2 from that filtered list SUCCEEDS and opens trusted verification card (0 commits)!
-    req_seen, opened_seen = _enqueue_and_open(
+    req_seen, opened_seen = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "办理最近清单第 2 项待办", proposal_protocol=1,
     )
@@ -543,7 +579,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
 
     # 1. No active OA list in conversation yet: proposing oa_pending_prepare MUST NOT open a card;
     #    it automatically performs a read-only lookup first (0 cards, 0 writes).
-    req0, opened0 = _enqueue_and_open(
+    req0, opened0 = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我把 OA 里样本一那条办一下", proposal_protocol=1,
     )
@@ -560,7 +596,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
         assert db.execute("SELECT count(*) FROM interactions WHERE user_subject=?", (OA_OWNER,)).fetchone()[0] == 0
 
     # Refresh a full visible list so both item #1 and item #2 are visible.
-    req_list, opened_list = _enqueue_and_open(
+    req_list, opened_list = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "查询我的 OA 待办", proposal_protocol=1,
     )
@@ -568,7 +604,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
              turnId=opened_list["turnId"], snapshotId=opened_list["snapshotId"], answer=opened_list["directReply"])
 
     # 2. Hard read-only downgrade: user forbids cards, host mistakenly proposes oa_pending_prepare -> downgraded!
-    req_ro, opened_ro = _enqueue_and_open(
+    req_ro, opened_ro = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "我想办 OA 待办里的考勤确认单，先只查有没有这条，不生成审批卡，不提交", proposal_protocol=1,
     )
@@ -593,7 +629,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
         assert audit["downgradedReadOnly"] is True
 
     # Refresh full list again so subsequent ambiguity/detail/prepare tests have full visibility.
-    req_list2, opened_list2 = _enqueue_and_open(
+    req_list2, opened_list2 = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "查询我的 OA 待办", proposal_protocol=1,
     )
@@ -601,7 +637,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
              turnId=opened_list2["turnId"], snapshotId=opened_list2["snapshotId"], answer=opened_list2["directReply"])
 
     # 3. Ambiguous title_keyword matching 2 items -> clarifies, creates 0 cards.
-    req_amb, opened_amb = _enqueue_and_open(
+    req_amb, opened_amb = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "把 样本 那条单子打开核对", proposal_protocol=1,
     )
@@ -617,7 +653,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
              turnId=opened_amb["turnId"], snapshotId=res_amb["snapshotId"], answer=res_amb["directReply"])
 
     # 4. oa_pending_detail by unique title_keyword works cleanly (0 cards, 0 writes).
-    req_det, opened_det = _enqueue_and_open(
+    req_det, opened_det = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "给我看看样本一的具体信息", proposal_protocol=1,
     )
@@ -634,7 +670,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
 
     # 5. Forbidden write execution actions are strictly rejected.
     for forbidden in ("authorize", "commit", "approve", "submit", "oa_pending_approve"):
-        req_bad, opened_bad = _enqueue_and_open(
+        req_bad, opened_bad = _open_predecessor(
             service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
             f"测试越权提案 {forbidden}", proposal_protocol=1,
         )
@@ -648,7 +684,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
                  turnId=opened_bad["turnId"], snapshotId=opened_bad["snapshotId"])
 
     # 6. Authorized unique oa_pending_prepare opens a trusted verification card (0 OA submissions!).
-    req_prep, opened_prep = _enqueue_and_open(
+    req_prep, opened_prep = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我把样本一那条待办打开核对一下", proposal_protocol=1,
     )
@@ -681,7 +717,7 @@ def test_oa_pending_prepare_hard_downgrade_no_list_ambiguity_and_forbidden(oa_la
 def test_oa_pending_expired_session_never_leaks_and_head_switch_stops(oa_lab):
     service = oa_lab.service
     # Seed an active list first.
-    req_l, opened_l = _enqueue_and_open(
+    req_l, opened_l = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "查询我的 OA 待办", proposal_protocol=1,
     )
@@ -691,7 +727,7 @@ def test_oa_pending_expired_session_never_leaks_and_head_switch_stops(oa_lab):
     # Expire the OA session and try oa_pending_detail -> MUST ask for login without leaking cached titles!
     with store_transaction(service.tasks) as db:
         db.execute("UPDATE sessions SET state='expired' WHERE user_subject=? AND system_id='oa'", (OA_OWNER,))
-    req_exp, opened_exp = _enqueue_and_open(
+    req_exp, opened_exp = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "看看样本一的内容", proposal_protocol=1,
     )
@@ -709,7 +745,7 @@ def test_oa_pending_expired_session_never_leaks_and_head_switch_stops(oa_lab):
     # Restore session and test mid-flight conversation head switch before propose -> STOP!
     with store_transaction(service.tasks) as db:
         db.execute("UPDATE sessions SET state='active' WHERE user_subject=? AND system_id='oa'", (OA_OWNER,))
-    req_sw, opened_sw = _enqueue_and_open(
+    req_sw, opened_sw = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "顺便帮我查一下 OA 待办", proposal_protocol=1,
     )
@@ -768,7 +804,7 @@ def test_oa_work_log_preview_prepare_and_readonly_downgrade(monkeypatch):
         today_ts = datetime(2026, 8, 31, 10, 0, tzinfo=_SHANGHAI).timestamp()
         with patch.object(service.adapter, "invoke_capability", side_effect=runner.read):
             # 1. Missing collections -> clarifies safely without creating any plan.
-            req_miss, opened_miss = _enqueue_and_open(
+            req_miss, opened_miss = _open_predecessor(
                 service, owner, cid, eid, endpoint_key, host, token,
                 "把昨天的记录整成日志看看", proposal_protocol=1, created_ts=today_ts,
             )
@@ -786,7 +822,7 @@ def test_oa_work_log_preview_prepare_and_readonly_downgrade(monkeypatch):
             assert runner.write.created_payload is None
 
             # 2. Hard read-only downgrade: user asks for draft only without card, model proposes prepare -> preview!
-            req_ro, opened_ro = _enqueue_and_open(
+            req_ro, opened_ro = _open_predecessor(
                 service, owner, cid, eid, endpoint_key, host, token,
                 "把昨天 OA 的已办和已发整一下，只在对话里给我看草稿，不要建卡",
                 proposal_protocol=1, created_ts=today_ts,
@@ -811,7 +847,7 @@ def test_oa_work_log_preview_prepare_and_readonly_downgrade(monkeypatch):
                 assert audit["downgradedReadOnly"] is True
 
             # 3. Authorized oa_work_log_prepare opens fill card (0 Taihua writes!) and repeat reuses existing card.
-            req_fill, opened_fill = _enqueue_and_open(
+            req_fill, opened_fill = _open_predecessor(
                 service, owner, cid, eid, endpoint_key, host, token,
                 "麻烦帮我把昨天的已办还有已发记成 1.5 小时日志卡片，项目选 AB-01",
                 proposal_protocol=1, created_ts=today_ts,
@@ -831,7 +867,7 @@ def test_oa_work_log_preview_prepare_and_readonly_downgrade(monkeypatch):
             assert runner.write.created_payload is None
 
             # Repeat same fill request -> reuses existing card, never creates a duplicate!
-            req_dup, opened_dup = _enqueue_and_open(
+            req_dup, opened_dup = _open_predecessor(
                 service, owner, cid, eid, endpoint_key, host, token,
                 "再帮我把昨天已办已发填成 1.5 小时日志卡片，项目 AB-01",
                 proposal_protocol=1, created_ts=today_ts,
@@ -899,7 +935,7 @@ def test_taihua_log_query_synthesize_attempt_gate_and_diagnostics(tmp_path, monk
         # Phrasing that avoids deterministic regex (no word "日志" in the message, just "工作进展")
         # so it enters ordinary + proposals with taihua_log_query!
         msg = "帮我复盘下合成日志库里人员编号 17 在 2026-08-30 的具体工作进展"
-        req1, opened1 = _enqueue_and_open(
+        req1, opened1 = _open_predecessor(
             service, owner, cid, eid, endpoint_key, host, token, msg,
             proposal_protocol=1, created_ts=today_ts,
         )
@@ -968,7 +1004,7 @@ def test_taihua_log_query_synthesize_attempt_gate_and_diagnostics(tmp_path, monk
 
         # Unauthorized source_id on a second turn returns direct decline without executing DB queries.
         queries_before = len(lab.queries)
-        req2, opened2 = _enqueue_and_open(
+        req2, opened2 = _open_predecessor(
             service, owner, cid, eid, endpoint_key, host, token,
             "帮我复盘下人员编号 17 在 2026-08-30 的具体工作进展",
             proposal_protocol=1, created_ts=today_ts + 10,
@@ -988,7 +1024,7 @@ def test_taihua_log_query_synthesize_attempt_gate_and_diagnostics(tmp_path, monk
                         turnId=opened2["turnId"], snapshotId=res2["snapshotId"], answer=res2["directReply"]) == {"allowed": True}
 
         # Model cannot fabricate owner_id when user message omits it -> 0 DB queries!
-        req3, opened3 = _enqueue_and_open(
+        req3, opened3 = _open_predecessor(
             service, owner, cid, eid, endpoint_key, host, token,
             "帮我复盘下合成日志库在 2026-08-30 的具体工作进展",
             proposal_protocol=1, created_ts=today_ts + 20,
@@ -1010,7 +1046,7 @@ def test_security_boundaries_toctou_and_malformed_payloads(oa_lab):
     service = oa_lab.service
 
     # 1. Proposing on a turn opened WITHOUT proposalProtocol=1 is rejected.
-    req_leg, opened_leg = _enqueue_and_open(
+    req_leg, opened_leg = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "旧宿主普通问题", proposal_protocol=None,
     )
@@ -1029,7 +1065,7 @@ def test_security_boundaries_toctou_and_malformed_payloads(oa_lab):
         {"action": "oa_pending_lookup", "arguments": {"title_keyword": "x" * 5000}},
         "not-a-dict",
     ):
-        req_m, opened_m = _enqueue_and_open(
+        req_m, opened_m = _open_predecessor(
             service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
             "畸形提案载荷测试", proposal_protocol=1,
         )
@@ -1042,7 +1078,7 @@ def test_security_boundaries_toctou_and_malformed_payloads(oa_lab):
                  turnId=opened_m["turnId"], snapshotId=opened_m["snapshotId"])
 
     # 3. TOCTOU: revoking OA grant between open() and propose() refuses execution with 0 OA reads / 0 cards.
-    req_rev, opened_rev = _enqueue_and_open(
+    req_rev, opened_rev = _open_predecessor(
         service, OA_OWNER, oa_lab.cid, oa_lab.eid, oa_lab.endpoint_key, oa_lab.host, oa_lab.token,
         "帮我查一下我的 OA 待办里有什么", proposal_protocol=1,
     )
@@ -1096,6 +1132,9 @@ def test_shared_turn_end_to_end_with_real_central_proposals(oa_lab):
                 arguments["data"],
                 service=service,
             )
+            if action == "open":
+                assert "proposals" not in reply
+                _seed_issued(service, OA_OWNER, reply)
             if action in ("finish", "stop") and reply.get("allowed") is True:
                 with store_transaction(service.workspace) as db:
                     db.execute(

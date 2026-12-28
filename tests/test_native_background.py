@@ -24,7 +24,8 @@ def _start(lab, eid=ENDS[0], prompt=PROMPT):
     service = lab.service
     session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
     service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
-    op, opened = lab.start(eid, prompt)
+    # Background is a frozen RTU example, never entered by interpreting new questions.
+    op, opened = lab.issued("foreground", eid, prompt)
     turn = opened["turnId"]
     rule, = (r for r in lab.rules if f"{r['host']}-{r['channel']}" == eid)
     with service.workspace._connect() as db:

@@ -11,20 +11,20 @@ LIST = "agentbridge_business_watch_list"
 UPDATE = "agentbridge_business_watch_update"
 KEYS = (CREATE, GET, LIST, UPDATE)
 SINGLE_ONLY = {CREATE, UPDATE}
-_ACTIONS = {"pause": "暂停", "stop": "停止", "resume": "恢复", "configure": "调整"}
-_EVENTS = {"节点变化": "nodes", "处理人变化": "handlers", "流程结束": "ended"}
+_EVENTS = ("nodes", "handlers", "ended")
 _REF = dict(type="string", minLength=32, maxLength=32)
 _PROPOSAL = dict(type="object", additionalProperties=False, properties={
     "interval_seconds": dict(type="integer", minimum=900, maximum=86400),
     "expires_in_days": dict(type="integer", minimum=1, maximum=30),
-    "event_types": dict(type="array", minItems=1, maxItems=3, items=dict(type="string", enum=list(_EVENTS.values()))),
-    "endpointRefs": dict(type="array", maxItems=20, items=_REF),
+    "event_types": dict(type="array", minItems=1, maxItems=3, items=dict(type="string", enum=list(_EVENTS))),
+    "endpointRefs": dict(type="array", maxItems=8, items=_REF),
 })
 
 
 def _tools(create, autonomous=False):
     changes = {"preview": _PROPOSAL} if create and autonomous else {}
     choices = dict(changes, proposal=_PROPOSAL) if changes else {}
+    actions = ["pause", "stop"] + (["resume"] if create else []) + (["configure"] if choices else [])
     help_text = (" 可传 preview 仅比较，或传 proposal 交本人确认。Telegram 提醒须从本轮 list 的"
                  " endpointRefs 选择本人端点，空数组仅在工作台查看。" if choices else "")
     return [
@@ -38,7 +38,7 @@ def _tools(create, autonomous=False):
         _tool(UPDATE, "仅按本人明确要求管理此前展示的关注。停止不会取消流程。"
               + ("需本人确认后生效。" if create else "当前只可暂停或停止。") + help_text,
               ["watchRef", "action", "expected_version"], watchRef=_REF,
-              action=dict(type="string", enum=list(_ACTIONS) if create else ["pause", "stop"]),
+              action=dict(type="string", enum=actions),
               expected_version=dict(type="integer", minimum=1), **choices),
         *([_tool(CREATE, "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。" + help_text,
                  ["rowRef"], rowRef=_REF, **choices)] if create else []),
@@ -64,7 +64,9 @@ def validate(key, args):
     if key not in KEYS:
         raise PermissionError
     oa._validate(args, next(t["parameters"] for t in _tools(True, True) if t["name"] == key))
-    if "preview" in args and "proposal" in args:
+    if (("preview" in args and "proposal" in args)
+            or args.get("action") in ("stop", "pause") and "proposal" in args
+            or args.get("action") == "configure" and not ("proposal" in args or "preview" in args)):
         raise ValueError
     if "preview" in args or "proposal" in args:
         preview = args.get("preview", args.get("proposal"))
@@ -116,7 +118,8 @@ def preflight(service, subject, credential, row, state, key, args):
 def _watch(state, watch):
     resume = state["private"].setdefault("resume", {}).setdefault("oa", {}).setdefault("watches", {})
     hints = state["private"].setdefault("hints", {}).setdefault("oa", {}).setdefault("watches", {})
-    source = {k: watch[k] for k in ("watch_id", "version", "title")}
+    source = {k: watch[k] for k in ("watch_id", "version", "title", "interval_seconds", "expires_at", "event_types")}
+    source["pushCount"] = len(watch.get("endpoint_ids", []))
     # Replace older versions, never promote a newly observed version to a user selection.
     for ref, old in list(resume.items()):
         if old["watch_id"] == watch["watch_id"] and old != source:
@@ -155,7 +158,14 @@ def summary(state, args):
     options = dict(args.get("proposal", {}))
     if "rowRef" in args:
         options = dict({"interval_seconds": 3600, "expires_in_days": 7,
-                        "event_types": list(_EVENTS.values()), "endpointRefs": []}, **options)
+                        "event_types": list(_EVENTS), "endpointRefs": []}, **options)
+    elif args["action"] in ("resume", "configure"):
+        current = _resume(state)["watches"][args["watchRef"]]
+        options = {**{k: current[k] for k in ("interval_seconds", "event_types") if k in current}, **options}
+        if "expires_in_days" not in options and "expires_at" in current:
+            options["expires_at"] = current["expires_at"]
+        if "endpointRefs" not in options and "pushCount" in current:
+            options["保留原提醒端点数"] = current["pushCount"]
     if "endpointRefs" in options:
         options["telegram"] = _hosts(state, options.pop("endpointRefs"))
     return dict(args, proposal=options)

@@ -158,30 +158,21 @@ def _attach(db, service, host, claim, tid, kind, log_date=None, request_hash=Non
         (tid, subject, host["agentHost"], host["hostInstanceId"]),
     ).fetchone()
     _require(lease)
-    db.execute(
-        """INSERT INTO conversation_business_tasks
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            tid,
-            subject,
-            row["conversation"],
-            row["epoch"],
-            secrets.token_hex(4).upper(),
-            kind,
-            row["endpoint"],
-            host["agentHost"],
-            host["hostInstanceId"],
-            lease[0],
-            binding and binding["binding_id"],
-            binding and binding["snapshot"]["content_hash"],
-            log_date,
-            request_hash,
-        ),
-    )
+    register_task(db, row, host, tid, kind, lease[0], binding and binding["binding_id"],
+                  binding and binding["snapshot"]["content_hash"], log_date, request_hash)
     if action_id := getattr(claim, "action_id", None):
         reserve(db, row, action_id, tid)
     else:
         db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+    return lease[0]
+
+
+def register_task(db, row, host, tid, kind, lease, binding=None, content=None, day=None, request=None):
+    """Mark a task as shared even when a read has no turn-wide view or follow-up."""
+    db.execute("""INSERT INTO conversation_business_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (tid, row["subject"], row["conversation"], row["epoch"], secrets.token_hex(4).upper(),
+                kind, row["endpoint"], host["agentHost"], host["hostInstanceId"], lease,
+                binding, content, day, request))
     # Suppress the private chat fanout in the same transaction as task.created.
     db.execute("DELETE FROM user_timeline WHERE task_id=? AND entry_type='task_event'", (tid,))
     db.execute("UPDATE task_subscriptions SET state='inactive' WHERE task_id=?", (tid,))

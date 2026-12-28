@@ -29,7 +29,13 @@ def test_read_without_edits_goes_straight_to_host(shared, monkeypatch, end):
     monkeypatch.setattr(decisions, "resolve_claim", _forbidden)
     monkeypatch.setattr(conversation_intent.Intent, "stop", _forbidden)
     monkeypatch.setattr(conversation_skills, "resolve", _forbidden)
-    monkeypatch.setattr(trusted, "dispatch", _forbidden)
+    assert not hasattr(trusted, "dispatch")
+    monkeypatch.setattr(trusted, "offer", _forbidden)
+    monkeypatch.setattr(trusted, "operate", _forbidden)
+    from agentbridge.core import conversation_proposals, conversation_tool_progress
+    assert not hasattr(conversation_proposals, "available_proposals")
+    monkeypatch.setattr(conversation_proposals, "claim_proposal", _forbidden)
+    monkeypatch.setattr(conversation_tool_progress, "start", _forbidden)
     original = decisions.quality.record
 
     def record(*args):
@@ -66,7 +72,10 @@ def test_versions_can_be_read_together_without_implicit_head_changes(client):
     _project(client)
     _new_document(client)
     draft = client.open("沿用这版周报，补齐本周第二个项目。")["toolSession"]
-    assert _DELIVERY_CHECK in draft["system"]
+    from tests.test_native_context_decisions import _revise
+    assert _DELIVERY_CHECK not in draft["system"]
+    assert not client.rows("SELECT * FROM conversation_documents WHERE state='pending'")
+    _revise(client)
     assert "只输出改后正文" not in draft["system"]
     client.finish("合成项目B36\n\n第二项目也已完成。")
     mark_rendered(client)

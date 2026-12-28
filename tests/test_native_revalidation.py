@@ -110,6 +110,14 @@ def test_reauthorization_requires_continuity_and_original_receipts(reads, monkey
     elif scenario == "catalog_change":
         stamps = service.skill_catalog_stamps(OWNER)
         monkeypatch.setattr(service, "skill_catalog_stamps", lambda _: dict(stamps, catalogVersion="changed"))
+        assert first("deliver", answerHash=_hash(ANSWER))["allowed"] and ANSWER in reads.visible()
+        op, view = reads.start("openclaw-telegram", "找之前的记录。")
+        assert old not in str(view)
+        view, (index,) = _group(op, view, ("list_results", {}))
+        assert index["result"]["items"][0]["historical"]
+        _finish(op, view, ANSWER)
+        assert len(reads.calls) == 1
+        return
     elif scenario == "changed_route":
         rules = [r for r in json.loads(os.environ[catalog.ROUTES]) if r["host"] != "pi"]
         monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -346,3 +354,12 @@ def test_history_free_fresh_results_belong_to_the_unchanged_project(reads, switc
     view, (listing,) = _group(op, view, ("list_results", {}))
     assert bool(listing["result"]["items"]) is not switch
     assert len(reads.calls) == 1
+
+def test_unrelated_skill_edit_does_not_stop_live_native_read(reads, monkeypatch):
+    op, view = reads.start("pi-web", "读取本人可见状态")
+    stamps = reads.service.skill_catalog_stamps(OWNER)
+    monkeypatch.setattr(reads.service, "skill_catalog_stamps", lambda _: dict(stamps, catalogVersion="new"))
+    view, (result,) = _group(op, view, (READ, {}))
+    assert "X-174" in str(result)
+    _finish(op, view, ANSWER)
+    assert ANSWER in reads.visible()

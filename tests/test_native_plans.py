@@ -44,7 +44,9 @@ def _args(c, *, legacy=False, history=False, consent=True, period=DAY, temporal=
     if "text" in summary:
         summary = json.loads(summary["text"])
     result = summary["result"]
-    assert {entry["name"] for entry in result["entries"]} == {*plans._SOURCES, *plans._TRANSFORMS}
+    assert {entry["name"] for entry in result["entries"]} == {
+        "oa.workflow.done.list", "oa.workflow.sent.list", "oa.workflow.history.query", "merge_work_items.v1",
+        "work_items_to_log_draft.v1", "work_items_to_log_draft.v2", "oa_history_report.v1"}
     revision = result["catalogRevision"]
     proposal = proposal_for(dict(profile="preview", collections=["done"], log_date=DAY))
     if temporal is not None:
@@ -54,13 +56,13 @@ def _args(c, *, legacy=False, history=False, consent=True, period=DAY, temporal=
         proposal.update(schemaVersion=plans._V1, steps=[
             dict(kind="capability", stepKey="done", capabilityName="oa.workflow.done.list",
                  arguments={"start_date": DAY, "end_date": DAY}),
-            dict(kind="transform", stepKey="draft", transformName=plans._LEGACY, dependsOn=["done"],
+            dict(kind="transform", stepKey="draft", transformName="work_items_to_log_draft.v1", dependsOn=["done"],
                  bindings={"items": dict(step="done", pointer="/items")})])
     if history:
         proposal["steps"] = [
             dict(kind="capability", stepKey="query", capabilityName=plans._HISTORY,
                  arguments={"collection": "done", "temporal": proposal["constraints"]["temporal"]}),
-            dict(kind="transform", stepKey="report", transformName=plans._REPORT, dependsOn=["query"],
+            dict(kind="transform", stepKey="report", transformName="oa_history_report.v1", dependsOn=["query"],
                  bindings={"report": dict(mode="single", step="query", pointer="")})]
     for step in proposal["steps"]:
         name = step.get("capabilityName") or step["transformName"]
@@ -103,9 +105,9 @@ def test_catalog_hides_ungranted_sources_and_management(client, monkeypatch):
     assert summary["result"]["entries"] == []
 
 
-def test_plan_rejects_hidden_commit_and_unseen_source(client):
+def test_plan_rejects_hidden_commit_and_incompatible_source(client):
     args = _args(client)
-    for name in ["oa.workflow.sent.list", "oa.workflow.history.query", "taihua.work_log.create.prepare",
+    for name in ["oa.workflow.history.query", "taihua.work_log.create.prepare",
                  "taihua.work_log.create.commit", "oa.addressbook.export", "oa.workflow.detail.get"]:
         changed = deepcopy(args)
         changed["steps"][0]["capabilityName"] = name
@@ -257,7 +259,7 @@ def test_original_read_only_terminal(client, history):
     result = confirm(client, (plans.PREPARE, args))
     plan = result["result"]["plan"]
     assert plan["state"] == "succeeded", plan
-    assert plan["steps"][-1]["transformName"] == (plans._REPORT if history else plans._LEGACY)
+    assert plan["steps"][-1]["transformName"] == ("oa_history_report.v1" if history else "work_items_to_log_draft.v1")
     assert all(s["effect"] == "read" for s in plan["steps"])
     if history:
         assert plan["report"]["delivery_complete"] is False and "cursor" not in json.dumps(plan)
@@ -294,3 +296,22 @@ def test_compile_independent_windows_without_starting_or_relaxing_prepare(client
         plans.validate(plans.PREPARE, args)
     with pytest.raises(ValueError):
         plans.validate(plans.PREVIEW, dict(args, constraints=constraints))
+
+
+def test_model_graph_uses_the_real_compiler_without_a_canned_source_or_detail_walk(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    client.open("试一下我这个组合")
+    summary, = client.call((plans.CATALOG, {}))
+    args = dict(goal="合成材料整理", expected_revision=summary["result"]["catalogRevision"],
+                constraints={"temporal": {"kind": "absolute_range", "start": DAY, "end": DAY}},
+                steps=[dict(stepKey="requests", kind="capability", capabilityName="oa.workflow.sent.list",
+                            arguments={"limit": 3}),
+                       dict(stepKey="outline", kind="transform", transformName="merge_work_items.v1",
+                            dependsOn=["requests"], bindings={"sources": dict(mode="many", items=[
+                                dict(step="requests", pointer="")])})])
+    preview, = client.call((plans.PREVIEW, args))
+    assert preview["result"]["compiled"] and not client.rows("SELECT * FROM task_plans"), preview
+    approved = confirm(client, (plans.PREPARE, args))
+    plan = approved["result"]["plan"]
+    assert plan["state"] == "succeeded"
+    assert [step["stepKey"] for step in plan["steps"]] == ["requests", "outline"]

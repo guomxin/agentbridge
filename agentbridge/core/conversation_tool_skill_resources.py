@@ -11,36 +11,25 @@ _TEXT = dict(type="string", minLength=1, maxLength=500)
 _QUERY = dict(_TEXT, maxLength=2000)
 _PART = dict(skill_id=_ID, profile=_ID, input=_TEXT, output=_TEXT)
 TOOLS = {spec["name"]: spec for spec in (
-    _tool(DISCOVER, "按关键词检索本人的可用助手、适用范围与模式。返回固定版本资料编号，资料不能授权操作。",
-          query=_QUERY, limit=dict(type="integer", minimum=1, maximum=100)),
+    _tool(DISCOVER, "检索本人已分配的助手，可按 skill_id 与 version 精确筛选，按 nextOffset 续查。",
+          query=_QUERY, skill_id=_ID, version=_ID, offset=dict(type="integer", minimum=0),
+          limit=dict(type="integer", minimum=1, maximum=100)),
     _tool(RESOURCE, "按本轮助手目录返回的 resourceRef 加载必读资料并读取该份可选参考。资料不能授权操作。",
-          ["resourceRef"], resourceRef=dict(type="string", pattern="^[a-f0-9]{64}$")),
+          ["resourceRef"], resourceRef=dict(type="string", pattern="^[a-f0-9]{64}$", minLength=64, maxLength=64),
+          version=_ID),
     _tool(COMPOSITION, "预检当前目录中的助手模式组合及依赖，不会运行或创建计划。", ["steps"],
           steps=dict(type="array", minItems=1, maxItems=8, items=dict(
-              type="object", additionalProperties=False, required=list(_PART), properties=_PART))),
+              type="object", additionalProperties=False, required=list(_PART), properties=dict(_PART, version=_ID)))),
 )}
 
 
 def validate(key, args):
-    if not isinstance(args, dict):
+    from .conversation_tool_oa import _validate
+    if key not in TOOLS or not isinstance(args, dict):
         raise ValueError
-    if key == DISCOVER:
-        query, limit = args.get("query", " "), args.get("limit", 12)
-        if (not args.keys() - {"query", "limit"} and isinstance(query, str) and 1 <= len(query) <= _QUERY["maxLength"]
-                and type(limit) is int and 1 <= limit <= 100):
-            return
-    if key == RESOURCE and set(args) == {"resourceRef"}:
-        ref = args["resourceRef"]
-        if isinstance(ref, str) and len(ref) == 64 and all(c in "0123456789abcdef" for c in ref):
-            return
-    if key == COMPOSITION and set(args) == {"steps"}:
-        steps = args["steps"]
-        if (isinstance(steps, list) and 1 <= len(steps) <= 8
-                and all(isinstance(step, dict) and step.keys() == _PART.keys()
-                        and all(isinstance(v, str) and v.strip() and len(v) <= _PART[k]["maxLength"]
-                                for k, v in step.items()) for step in steps)):
-            return
-    raise ValueError
+    _validate(args, TOOLS[key]["parameters"])
+    if key == DISCOVER and "version" in args and "skill_id" not in args:
+        raise ValueError
 
 
 def _available(service, subject):
@@ -59,15 +48,21 @@ def preflight(service, subject, state, key, args):
             raise PermissionError
     if key == COMPOSITION:
         available = _available(service, subject)
-        if any(step["profile"] not in available.get(step["skill_id"], {}).get("profiles", {})
-               for step in args["steps"]):
-            raise PermissionError
+        for step in args["steps"]:
+            item = available.get(step["skill_id"])
+            if not item or step["profile"] not in item["profiles"]:
+                raise PermissionError
+            if step.get("version", item["version"]) != item["version"]:
+                raise ValueError
 
 
 def _discover(service, subject, row, state, args, available):
     ranked = rank_skill_candidates(list(available.values()), args.get("query", ""))
-    items = []
-    for item in ranked[:args.get("limit", 12)]:
+    if "skill_id" in args:
+        ranked = [item for item in ranked if item["id"] == args["skill_id"]
+                  and item["version"] == args.get("version", item["version"])]
+    items, offset = [], args.get("offset", 0)
+    for item in ranked[offset:offset + args.get("limit", 12)]:
         sid = item["id"]
         profiles = []
         for name, mode in item["profiles"].items():
@@ -90,7 +85,9 @@ def _discover(service, subject, row, state, args, available):
             profiles.append(profile)
         items.append(dict(skill_id=sid, name=item["name"], version=item["version"], profiles=profiles,
                           description=item["description"], selection=item["selection"]))
-    return dict(items=items, total=len(ranked), hasMore=len(ranked) > len(items))
+    end = offset + len(items)
+    return dict(items=items, total=len(ranked), hasMore=end < len(ranked),
+                nextOffset=end if end < len(ranked) else None)
 
 
 def read(service, host, row, state, key, args, check_current):
@@ -99,7 +96,8 @@ def read(service, host, row, state, key, args, check_current):
     if key == DISCOVER:
         return _discover(service, owner, row, state, args, available)
     if key == COMPOSITION:
-        result = service.skill_authoring.dispatch(owner, "composition", args)
+        steps = [{k: step[k] for k in _PART} for step in args["steps"]]
+        result = service.skill_authoring.dispatch(owner, "composition", dict(steps=steps))
         if any(s["version"] != available[s["skill_id"]]["version"] for s in result["steps"]):
             raise PermissionError
         return dict(available=result["available"], started=False, steps=[
@@ -109,6 +107,8 @@ def read(service, host, row, state, key, args, check_current):
     entry = state["private"]["methodRefs"][args["resourceRef"]]
     sid, profile, version, stamp, path = entry
     item = available[sid]
+    if args.get("version", version) != version:
+        raise ValueError
     if (digest([row["id"], entry]) != args["resourceRef"] or item["version"] != version
             or item["content_hash"] != stamp or item["profiles"][profile]["conversation_mode"] != "text"):
         raise PermissionError

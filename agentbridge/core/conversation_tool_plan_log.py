@@ -1,11 +1,10 @@
 """Bridge a verified OA → draft → Taihua terminal into the existing task coordinator."""
-from datetime import datetime, timezone
+from datetime import datetime
 
-from . import conversation_tool_prepare as forms, conversation_worklog as log
+from . import conversation_tool_prepare as forms
 from .conversation_controls import enabled
 from . import conversation_tasks as tasks
 from .conversation_tasks import _require
-from .planning_policy import compile_temporal_constraints
 from .store_transactions import store_transaction
 
 
@@ -16,54 +15,35 @@ def permitted(service, owner, token, route):
     try:
         service.user_grants.require_tool(owner, forms.KEYS[forms.LOG])
         forms.check(service, owner, token, forms.LOG)
+        item = service.skills.available_item(owner, "oa-work-log", "fill")
+        return tasks.reviewed(service, "oa-work-log", "fill", item["content_hash"])
     except (KeyError, ValueError, PermissionError):
         return False
-    return True
 
 
 def requested(args):
     return any(step.get("capabilityName") == forms.LOG for step in args["steps"])
 
 
-def validate(service, owner, token, row, state, args, catalog):
-    """Freeze the same input, ordered source set, day and dependency edges as the actual runner.
-
-    Never dispatch an arbitrary graph to a writer. The established task service
-    retains its task binding, daily reservation, refresh and approval contract.
-    """
-    if ("windows" in args or not permitted(service, owner, token, state["route"])
-            or state.get("analysisTools")):
+def request(proposal, context, state):
+    """The daily lock and refresh both need one date and the actual OA collections."""
+    if state.get("analysisTools") or not context:
         raise PermissionError
-    from .planning_catalog import discover_planning_catalog
-    if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
+    fields = proposal["steps"][-1].get("arguments", {})
+    day = fields.get("log_date")
+    if (not day or context["absoluteRange"] != {"start": day, "end": day}
+            or set(fields) - {"log_date", "hours", "project"}):
         raise ValueError
-    sources = [step["stepKey"] for step in args["steps"][:-3]]
-    fields = args["steps"][-1].get("arguments", {})
-    if not sources or not set(sources) <= {"done", "sent"} or len(sources) != len(set(sources)):
+    sources = []
+    for step in proposal["steps"][:-1]:
+        if name := step.get("capabilityName"):
+            collection = {"oa.workflow.done.list": "done", "oa.workflow.sent.list": "sent"}.get(name)
+            if not collection or collection in sources:
+                raise ValueError
+            sources.append(collection)
+    if not sources or proposal["steps"][-1].get("capabilityName") != forms.LOG:
         raise ValueError
-    if not fields.get("log_date") or set(fields) - {"log_date", "hours", "project"}:
-        raise ValueError
-    request = dict(profile="fill", collections=tuple(sources), **fields)
-    expected = log.proposal_for(request)
-    if args.get("schema_version", expected["schemaVersion"]) != expected["schemaVersion"]:
-        raise ValueError
-    original = dict(expected, steps=args["steps"], constraints=args["constraints"])
-    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    compiled, context = compile_temporal_constraints(original, accepted_at=accepted)
-    reference, proof = compile_temporal_constraints(expected, accepted_at=accepted)
-    if (not context or context["absoluteRange"] != proof["absoluteRange"]
-            or context["stepDateBasis"] != proof["stepDateBasis"] or compiled["steps"] != reference["steps"]):
-        raise ValueError
-    seen = state["private"].get("contracts", {}).get(args["expected_revision"], {})
-    for step in compiled["steps"]:
-        name = step.get("capabilityName") or step["transformName"]
-        entries = catalog["capabilities" if "capabilityName" in step else "transforms"]
-        if not any(e["name"] == name for e in entries) or set(seen.get(name, [])) != {"input", "output", "planning"}:
-            raise ValueError
-        if "capabilityName" in step:
-            service.user_grants.require_capability(owner, name, step.get("arguments", {}))
-    tasks._authorize(service, owner, token, service.task_plan_required_scopes(reference))
-    return request
+    return dict(profile="fill", collections=sources, proposal=proposal, **fields)
 
 
 def start(service, host, token, row, state, request):

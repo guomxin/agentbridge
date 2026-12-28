@@ -97,26 +97,7 @@ def title(value):
 
 def topic(text, created):
     fallback = datetime.fromtimestamp(created, timezone.utc).astimezone().strftime("新对话 · %m月%d日 %H:%M")
-    if not public_mirror_text(text):
-        return fallback
-    for pattern, name in [
-        (r"待办|审批|补签|请假", "OA 待办"),
-        (r"日志|日报", "工作日志整理"),
-        (r"文稿|草稿", "文稿整理"),
-    ]:
-        if re.search(pattern, text):
-            return name
-    text = re.sub(r"^(?:你好[，, ]*|请|帮我|给我|麻烦|介绍一下|解释一下)+", "", text.strip()).strip(
-        "，。！?？ "
-    )
-    if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z ]{3,40}", text) or re.search(
-        r"申请|意见|姓名|金额|电话|我的|用户|员工|证件|附件|地址|账号|联系|工资|同意|驳回", text
-    ):
-        return fallback
-    try:
-        return title(text)[:20]
-    except ValueError:
-        return fallback
+    return fallback
 
 
 def name_first(db, cid, subject, epoch):

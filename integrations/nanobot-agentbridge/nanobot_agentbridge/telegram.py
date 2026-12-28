@@ -576,8 +576,8 @@ class TelegramPilot:
             return
         text = msg["text"].strip()
         shared = self._shared(chat_id, message_id)
-        navigation = navigation_command(text, msg.get("reply_to_message"))
-        plain = not navigation and not text.startswith("/") and "reply_to_message" not in msg
+        navigation = not shared and navigation_command(text, msg.get("reply_to_message"))
+        plain = not shared and not navigation and not text.startswith("/") and "reply_to_message" not in msg
         ordinary = plain and public_mirror_text(text) is not None
         from . import telegram_daily_work
         daily = ordinary and telegram_daily_work.matches(msg)
@@ -586,7 +586,7 @@ class TelegramPilot:
                 "INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,'accepting',NULL,NULL)",
                 (self.bot_id, chat_id, message_id, binding["user_subject"], digest),
             ).rowcount
-            if inserted and ordinary and not shared:
+            if inserted and ordinary:
                 if not daily:
                     self.direct_replies.admit(chat_id, message_id, digest)
                 self.timeline.queue(chat_id, message_id, "user", text, projection_mode="telegram_received_v2")

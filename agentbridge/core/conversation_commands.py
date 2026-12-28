@@ -39,7 +39,7 @@ def resolve(store, service, host, token, claim, still_active):
     ctx = row["context"]
     reply = ctx["selection"] == "reply"
     choice = None
-    if not action and route.get("navigation"):
+    if not action and route.get("navigation") and not route.get("autonomy"):
         action = _ALIASES.get(text)
         if reply:
             if choice := _PICK.fullmatch(text):

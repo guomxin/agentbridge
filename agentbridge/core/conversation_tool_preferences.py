@@ -111,7 +111,6 @@ def preflight(service, subject, credential, row, state, key, args):
     _authorize(service, subject, credential, set())
     if key not in SINGLE_ONLY:
         return
-    source = choices.feedback(service, row, state, args)[1] if key == FEEDBACK else ""
     if route.get("authoringManage") is not True:
         raise PermissionError
     if key == WITHDRAW:
@@ -121,7 +120,9 @@ def preflight(service, subject, credential, row, state, key, args):
         prior = private.get(PREFERENCES_GET if key == PREFERENCES_SET else SCOPES_GET)
         if prior != args["expected_revision"]:
             raise ValueError
-    elif not source:
+    elif "taskRef" in args or "sampleRef" in args:
+        choices.feedback(service, row, state, args)
+    else:
         item = service.skills.available_item(subject, args["skill_id"], args["profile"])
         if item["manifest"]["version"] != args["version"]:
             raise ValueError
@@ -168,7 +169,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                     return {"status": "conflict"}
                 result = service.skill_authoring.dispatch(owner, "withdraw", {"request_id": args["request_id"]})
             elif key == FEEDBACK:
-                data, _ = choices.feedback(service, row, state, args)
+                data = choices.feedback(service, row, state, args)
                 recorded = service.skill_authoring.dispatch(owner, "feedback", data)
                 result = {k: recorded[k] for k in ("status", "feedback_id", "profile", "version")}
             else:

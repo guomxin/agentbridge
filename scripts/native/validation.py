@@ -100,7 +100,8 @@ NATIVE_TESTS = {
     ),
     'agentbridge/core/conversation_tasks.py': ('tests/test_conversation_tasks.py', 'tests/test_native_progress.py'),
     'agentbridge/core/conversation_tool_background.py': ('tests/test_native_background.py', 'tests/test_native_progress.py'),
-    'agentbridge/core/conversation_tool_choices.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_materials.py': ('tests/test_native_mixed_materials.py', *SHARED_TOOL_TESTS),
+    'tests/support/legacy_material_offer.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_continuation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_media_xlsx.py': ('tests/test_native_xlsx.py', 'tests/test_native_media_lookup.py'),
     'agentbridge/workspace/dispatch_pipeline.py': (

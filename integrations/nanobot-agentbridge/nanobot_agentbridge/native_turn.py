@@ -4,6 +4,7 @@ The host never calls business functions. Central supplies a new authorized
 view after each complete group. No SDK memory survives the transition.
 """
 import asyncio
+import base64
 from hashlib import sha256
 import json
 from uuid import uuid4
@@ -38,7 +39,7 @@ def _validate_calls(calls, seen, names=None):
 
 
 def _validate_view(view, message, step, previous_calls, final):
-    _require(isinstance(view, dict) and set(view) == {
+    _require(isinstance(view, dict) and set(view) - {"materials"} == {
         "version", "step", "catalogRevision", "system", "history", "prompt", "tools", "groups"}
         and type(view["version"]) is int and view["version"] == NATIVE_PROTOCOL
         and type(view["step"]) is int and view["step"] == step
@@ -66,7 +67,17 @@ def _validate_view(view, message, step, previous_calls, final):
     else:
         _require(view["groups"] and _encoded(view["groups"][-1]["calls"]) == previous_calls)
     payload = _encoded(view)
-    _require(len(payload) <= INPUT_BYTES)
+    images = 0
+    if "materials" in view:
+        pages = view["materials"]
+        _require(isinstance(pages, list) and 1 <= len(pages) <= 8)
+        for page in pages:
+            _require(isinstance(page, dict) and set(page) == {"text", "image"} and _text(page["text"], INPUT_BYTES)
+                     and isinstance(page["image"], str))
+            if image := page["image"]:
+                images += len(image)
+                _require(images <= 1_400_000 and base64.b64decode(image, validate=True).startswith(b"\xff\xd8\xff"))
+    _require(len(payload) - images <= INPUT_BYTES)
     return names, seen, payload
 
 

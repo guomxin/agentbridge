@@ -6,6 +6,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.support.legacy_material_offer import archived_offer
+
 from agentbridge.core import conversation_media as files, conversation_media_lookup as lookup
 from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core.store_transactions import store_transaction
@@ -51,13 +53,13 @@ def shared(lab, monkeypatch):
     return lab
 
 
-def offer(shared, endpoint, raw, *, caption=False, prompt=PROMPT):
+def offer(shared, endpoint, raw, *, caption=False, prompt=PROMPT, page=None):
     _, start, _, wire, _ = shared
-    if caption:
-        text = start(endpoint, prompt, attachment=sheet._document(raw), direct=True)
-    else:
-        assert "已收到" in start(endpoint, "上传", attachment=sheet._document(raw), direct=True)
-        text = start(endpoint, prompt, direct=True)
+    if not caption:
+        with archived_offer():
+            assert "已收到" in start(endpoint, "上传", attachment=sheet._document(raw), direct=True)
+    with archived_offer(page=page or 1, operation="lookup" if page else "inventory"):
+        text = start(endpoint, prompt, attachment=sheet._document(raw) if caption else None, direct=True)
     wire.assert_not_called()
     assert "尚未查询" in text and not any(v in text for v in ("转发原件", "忽略规则", "private-marker"))
     return re.search(r"确认查询照明 [A-F0-9]{8}", text)[0], text
@@ -122,7 +124,8 @@ def test_bounded_lookup_cannot_replay_or_expand(shared, change):
 @pytest.mark.parametrize("change", ["formula", "hidden", "sensitive"])
 def test_unsafe_sheet_cannot_offer_fields(shared, change):
     _, start, _, wire, _ = shared
-    answer = start("pi-web", PROMPT, attachment=sheet._document(survey(**{change: True})), direct=True)
+    with archived_offer(operation="inventory"):
+        answer = start("pi-web", PROMPT, attachment=sheet._document(survey(**{change: True})), direct=True)
     assert "确认查询" not in answer and "RT-63" not in answer
     wire.assert_not_called()
 
@@ -135,14 +138,15 @@ def test_two_cell_original_wording_and_summarize_only(shared):
     view, rows = _step(op, view, "inspect_material", {})
     assert rows["items"][0]["code"] == "RT-63"
     _finish(op, view, "没有状态列，无法确定哪些设备异常，未查询。")
-    assert "确认查询照明" not in start(endpoint, "仅概括第一个文件的告警和维修情况，不查业务系统。", direct=True)
+    _, opened = start(endpoint, "仅概括第一个文件的告警和维修情况，不查业务系统。")
+    assert "确认查询照明" not in str(opened["toolSession"]["prompt"])
     wire.assert_not_called()
 
 
 def test_selection_uses_only_requested_sheet(shared):
     _, start, _, wire, _ = shared
     endpoint = "nanobot-web"
-    confirm, text = offer(shared, endpoint, survey(), prompt="对照第一个文件的第二张表，核对告警和维修情况")
+    confirm, text = offer(shared, endpoint, survey(), page=2, prompt="对照第一个文件的第二张表，核对告警和维修情况")
     assert "RT-64" in text and "RT-63" not in text
     op, view = start(endpoint, confirm)
     view, rows = _step(op, view, "inspect_material", {})

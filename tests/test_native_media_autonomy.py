@@ -4,6 +4,8 @@ import os
 
 import pytest
 
+from tests.support.legacy_material_offer import archived_offer
+
 from agentbridge.core import conversation_media_lookup as lookup, conversation_tool_catalog as catalog
 from tests.support.shared_media_samples import attachment, pdf
 from tests import test_native_media_lookup as media
@@ -18,7 +20,12 @@ def test_confirmed_code_supports_either_read_order(lab, monkeypatch, endpoint, f
     rules = [dict(r, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
     prompt = "根据第 1 个文件第 2 页的设备编码，核对智慧照明告警和维修记录"
-    confirm = media._offer(lab, endpoint, attachment(pdf("RTU CODE: OTHER", "RTU CODE: RT-63")), prompt)
+    with archived_offer():
+        assert "已收到" in start(endpoint, "上传", attachment=attachment(pdf("RTU CODE: OTHER", "RTU CODE: RT-63")), direct=True)
+    with archived_offer(page=2, operation="text"):
+        import re
+        confirm = re.search("确认查询照明 [A-F0-9]{8}", start(endpoint, prompt, direct=True))[0]
+    wire.assert_not_called()
     args = {lookup.ALARMS: dict(keyword="RT-63", page=2, size=20, sort_by="occurred_at"),
             lookup.REPAIRS: dict(keyword="RT-63", last_days=45, page=1, size=20)}
 

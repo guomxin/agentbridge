@@ -235,7 +235,7 @@ def test_archive_restore_clear_and_first_turn_transaction(client, monkeypatch):
     _, reused = client.send(empty, "fresh")
     assert not reused and client.send(empty, "fresh")[1]
     b = client.read()
-    assert b["activeId"] != a["activeId"] and b["conversations"][0]["title"] == "量子力学"
+    assert b["activeId"] != a["activeId"] and b["conversations"][0]["title"].startswith("新对话 · ")
     with pytest.raises(PermissionError):
         client.send(b, "other", query, digestSelection=dict(event="foreign",number=2))
     with pytest.raises(WorkspaceConflictError):

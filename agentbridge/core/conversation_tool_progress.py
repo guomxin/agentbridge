@@ -14,7 +14,6 @@ from . import conversation_compaction as compact, conversation_tool_continuation
 from . import conversation_tool_catalog as catalog, conversation_tool_resume as resume
 from . import conversation_tool_store as store
 from .conversation_controls import enabled
-from .conversation_oa_selection import ordinal
 
 
 # No login, file, watch, media, unbounded text, free SQL or joined result may
@@ -35,17 +34,6 @@ _SNAPSHOTS = _READS | {
     "smartlight_lamp_alarm_analysis", "smartlight_lamp_status_list", "smartlight_lamppost_list",
 }
 _RESUME = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[。！!]?")
-_MORE = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[，。,:：；;\s]+\S")
-_START = re.compile(r"^(?:请)?(分阶段分析|连续只读分析)[，。,:：；;\n]")
-_PAUSE = re.compile(r"[，。；,;\n](?:查完|查询|取得结果|第一组查完)后?暂停(?:分析)?(?:[，。！,;；\n!]|$)")
-_NO_REUSE = re.compile(r"翻译|复述|示例|举例|假设|不要|请勿|不允许|不查|不保存|不暂停|不记录|禁止|刷新|重查|重新查")
-_COUNT = re.compile(
-    r"(?:请)?(?:连续只读分析[，。,:：；;\n]\s*)?(?:请)?(?:帮我)?查(?:询|一下)?智慧照明\s*RTU\s*状态列表的?前\s*"
-    r"([1-9]|10|[一二三四五六七八九十])\s*页[，,。]\s*每页\s*"
-    r"([1-9]|[1-4][0-9]|50|[一二三四五六七八九]|[二三四]?十[一二三四五六七八九]?|五十)\s*条"
-    r"[，,。]\s*(?:只|仅)(?:统计|汇总)(?:实际)?返回的?条数[。！!]?",
-    re.IGNORECASE,
-)
 _RTU = "smartlight_rtu_status_list"
 _UNAVAILABLE = "上次只读分析未完整展示、已失效或已被接续。本轮未重查，请重新指定范围。"
 
@@ -62,7 +50,7 @@ def resuming(db, row, question):
     request from falling through to ordinary execution.
     """
     route = row.get("tool_route")
-    if not route or not (continuation(question) or route.get("autonomy") and _MORE.match(question.strip())):
+    if not route or route.get("autonomy") or not continuation(question):
         return False
     last = prior.previous(db, row)
     if not last:
@@ -100,51 +88,7 @@ def start(db, service, row, state, audience):
                 or not _claim(db, service, row, state, audience, original)):
             view["system"] += "\n请仅回复“" + _UNAVAILABLE + "”"
         return True
-    if not route.get("links"):
-        return False
-    # A count-only request has a finite, explicit scope. Keep the original tool
-    # and call IDs, but avoid spending the host context on hundreds of device rows.
-    count = _COUNT.fullmatch(message.strip())
-    if (count and not route.get("autonomy") and route.get("smartlight") and _RTU in state["index"]
-            and state["domain"] in (None, "smartlight") and not store.joined(db, row["id"])):
-        pages, size = map(ordinal, count.groups())
-        state["analysis"] = dict(mode="count", pages=pages, size=size, counts={},
-                                 grant=service.user_grants.get(row["subject"])["revision"])
-        state["private"]["analysisRead"] = True
-        view["system"] += (f"\n仅统计各页实际返回条数。请一次发出第 1 至 {pages} 页的调用，"
-                           f"每页只调用一次，size 固定为 {size}。中央会核对并汇总，勿自行估算总数。")
-        return True
-    text = catalog.unquoted(message).strip()
-    match = _START.match(text)
-    staged = bool(match and match[1] == "分阶段分析")
-    explicit = route.get("autonomy") and _PAUSE.search(text)
-    if (not explicit and not (match and _START.match(message.strip()))) or _NO_REUSE.search(text):
-        return False
-    staged = staged or bool(explicit)
-    if route.get("autonomy") and not staged:
-        return False  # general read receipts provide cross-tool reuse without a forced analysis workflow
-    if staged and (not _PAUSE.search(text) or not enabled("derived-read") or not enabled("presentation-use")):
-        return False
-    if route.get("autonomy"):
-        # A pause describes *when* to stop. Its sources come from the actual
-        # first group, each independently authorized by the normal read path.
-        keys = [k for k in state["index"] if k in _SNAPSHOTS]
-    else:
-        domain = catalog.topic(text)
-        if not route.get(domain) or state["domain"] not in (None, domain) or store.joined(db, row["id"]):
-            return False
-        keys = [k for k in state["index"] if k in _READS and catalog.domain(k) == domain]
-    if not keys:
-        return False
-    state["analysisTools"] = [*keys, *sorted(catalog.NAVIGATION)]
-    state["analysis"] = dict(mode="pause" if staged else "foreground", known={},
-                             grant=service.user_grants.get(row["subject"])["revision"])
-    state["private"]["analysisRead"] = True
-    if staged:
-        view["system"] += "\n先完成用户要求的首组只读查询。取得结果后由中央暂停，等本人继续分析。"
-    else:
-        view["system"] += "\n相同查询复用本轮已取得的结果。请完成分析后直接回答，不要要求用户手动接续。"
-    return True
+    return False
 
 
 def _key(call):
@@ -330,8 +274,6 @@ def _claim(db, service, row, state, audience, original):
         refs[ref] = catalog.encode(result["output"]).decode()
         keys[ref] = result["key"]
     view = state["view"]
-    expand = (not value["summary"] and state["route"].get("autonomy")
-              and _MORE.match(view["prompt"].strip()) and not _NO_REUSE.search(view["prompt"]))
     if value["summary"]:
         reader = state["index"]["read_result"]
         system = view["system"] + "\n上次分析已结束。仅归纳本人已看到的上一条回答，不得重查或补充事实。"
@@ -347,10 +289,6 @@ def _claim(db, service, row, state, audience, original):
                   "若问实际返回条数，使用读取结果的 returnedItemCount，它已统计完整列表，无需续读或用总量、每页大小推算。"
                   "仅需更多明细且 nextOffset 非空时，才用它作为 offset 续读。\n"
                   "下列每个来源对应一行调用参数。首次读取直接复制该行 JSON，不添加其他字段。\n" + examples)
-        if expand:
-            system = (view["system"] + "\n继续上一轮分析。先用 read_result 或 analyze_results 复核已保存结果，"
-                      "按用户要求补查缺项并比较，不重复原查询。原查询时间 " + _local(original["created"]) +
-                      "。以下为当时已查来源与本轮有效引用。\n" + examples)
     history = [dict(prompt=original["prompt"], answer=original["answer"])]
     if len(catalog.encode({**view, "tools": [reader], "history": history,
                            "system": system})) + 1024 > state["budget"]:
@@ -368,10 +306,6 @@ def _claim(db, service, row, state, audience, original):
     if not value["summary"]:
         analysis.update(readKeys=keys, pauseHash=catalog.digest(original["answer"].strip()))
     state.update(analysis=analysis, refs=refs)
-    if expand:
-        analysis["expand"] = True
-        state.pop("analysisTools", None)
-        state["domains"] = sorted(store.domains(db, row["id"]))
     state["private"].update(resumeExpiry=value["expires"], analysisRead=not value["summary"])
     validate(db, service, row, state)
     view.update(history=history, system=system)

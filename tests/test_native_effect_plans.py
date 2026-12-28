@@ -57,7 +57,7 @@ def _open(shared, monkeypatch, prompt, *, limits=None):
 
 
 @pytest.fixture
-def log_card(ephemeral_key, shared, monkeypatch):
+def log_card(ephemeral_key, shared, monkeypatch, request):
     service = shared.service
     op, view = _open(shared, monkeypatch, FILL)
     if plans.CATALOG not in [s["name"] for s in view["toolSession"]["tools"]]:
@@ -65,6 +65,16 @@ def log_card(ephemeral_key, shared, monkeypatch):
     view, summary = _step(op, view, plans.CATALOG, {"system":"taihua"})
     assert forms.LOG in {e["name"] for e in summary["entries"]}
     args = log.proposal_for(log.parse(FILL, today=date(2026, 8, 30)))
+    if getattr(request, "param", None) == "custom":
+        for step in args["steps"]:
+            step["stepKey"] = "custom_" + step["stepKey"]
+            if "dependsOn" in step:
+                step["dependsOn"] = ["custom_" + source for source in step["dependsOn"]]
+            for binding in step.get("bindings", {}).values():
+                for entry in binding.get("items", [binding]):
+                    entry["step"] = "custom_" + entry["step"]
+            if step.get("capabilityName", "").endswith(".list"):
+                step["arguments"]["limit"] = 55
     args["schema_version"] = args.pop("schemaVersion")
     args["expected_revision"] = summary["catalogRevision"]
     for step in args["steps"]:
@@ -123,6 +133,7 @@ def _refresh(shared, monkeypatch, *, hours=None, limits=None):
     return body
 
 
+@pytest.mark.parametrize("log_card", ["standard", "custom"], indirect=True)
 @pytest.mark.parametrize("restore", [False, True])
 def test_refresh_log_replaces_only_original_card(log_card, shared, monkeypatch, restore):
     from agentbridge.workspace.stores import WorkspaceConflictError
@@ -166,9 +177,9 @@ def test_interaction_actions_follow_original_route_and_grants(shared, monkeypatc
 
     assert set(fields()["action"]["enum"]) == {"adoptOpinion", "refreshLog"}
     assert fields(taihua=False)["action"]["enum"] == ["adoptOpinion"]
-    assert set(fields(oa=False)) == {"taskRef"}
+    assert set(fields(oa=False)) == {"taskRef", "offset"}
     monkeypatch.setattr(shared.service.user_grants, "get", lambda _: dict(permissions=[]))
-    assert set(fields()) == {"taskRef"}
+    assert set(fields()) == {"taskRef", "offset"}
 
 
 @pytest.mark.parametrize("fault", ["edited", "lease", "same_day", "expiring", "rejected"])

@@ -10,7 +10,7 @@ LIMIT = 2000
 _NAME = {"type": "string", "minLength": 1, "maxLength": 128}
 _NAMES = {"type": "array", "minItems": 1, "maxItems": 32, "items": _NAME, "uniqueItems": True}
 _COLS = dict.fromkeys(("resultRef", "collection", "rightRef", "rightCollection", "leftKey", "rightKey",
-                       "field", "sortBy", "filterField", "dateField"), _NAME)
+                       "leftAlias", "rightAlias", "field", "sortBy", "filterField", "dateField"), _NAME)
 _COLS.update(
     fields=_NAMES, groupBy=_NAMES, distinct=_NAMES, additionalRefs=_NAMES, rightAdditionalRefs=_NAMES,
     leftKeys=_NAMES, rightKeys=_NAMES, leftTime=_NAME, rightTime=_NAME,
@@ -27,8 +27,8 @@ _COLS.update(
 def definitions():
     return [dict(name=KEY,
                  description=("在本轮 resultRef 已返回的 items 或 rows 上计算，可指定 collection。"
-                              "additionalRefs/rightAdditionalRefs 可分别追加左右表的其他页，每侧合计最多2000行。"
-                              "按 leftKey/rightKey 或等长数组 leftKeys/rightKeys 与 rightRef 精确连接（右列前缀见 counts.rightPrefix）。"
+                              "additionalRefs/rightAdditionalRefs 可分块追加各页。每侧及输出最多2000行，输出2MB，连接最多10万单元格。"
+                              "按 leftKey/rightKey 或等长数组 leftKeys/rightKeys 与 rightRef 精确连接，可成对指定不同的 leftAlias 和 rightAlias 作为列名前缀。"
                               "可用 leftTime/rightTime 指定 ISO 时间列，minGapSeconds/maxGapSeconds 限定右减左秒数。"
                               "再用 filterField、"
                               "filterOp 和文本 filterValue 筛选，dateField 按 period 生成 period 列，"
@@ -60,6 +60,9 @@ def validate(key, args):
                   ("leftTime", "rightTime"), ("filterField", "filterOp"), ("dateField", "period")):
         _check(len(set(names) & args.keys()) in (0, len(names)))
     _check(len({"leftKeys", "leftKey"} & args.keys()) == int("rightRef" in args))
+    if "leftAlias" in args or "rightAlias" in args:
+        _check("rightRef" in args and all(args.get(k, "").isidentifier() for k in ("leftAlias", "rightAlias"))
+               and args["leftAlias"] != args["rightAlias"])
     if "leftKeys" in args:
         _check(len(args["leftKeys"]) == len(args["rightKeys"]))
     _check(("leftTime" in args) == bool({"minGapSeconds", "maxGapSeconds"} & args.keys()))
@@ -155,8 +158,14 @@ def _join(left, right, args, report):
     _keys(right, rk)
     # Keep every prior join intact. Choose the first noncolliding namespace
     # and report it instead of forcing the host to drop earlier evidence.
+    if "leftAlias" in args:
+        report["leftPrefix"] = args["leftAlias"] + "."
+        left = [{report["leftPrefix"] + k: v for k, v in r.items()} for r in left]
+        lk = [report["leftPrefix"] + k for k in lk]
+        if "leftTime" in args:
+            args = dict(args, leftTime=report["leftPrefix"] + args["leftTime"])
     left_columns = {k for row in left for k in row}
-    prefix = "right."
+    prefix = args.get("rightAlias", "right") + "."
     i = 1
     while any(k.startswith(prefix) for k in left_columns):
         i += 1

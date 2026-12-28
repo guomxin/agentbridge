@@ -145,7 +145,7 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     if (sheet) {
       meta.textContent = file.pages + " 张工作表 · " + Math.ceil(file.bytes/1024) + " KiB · " + expiry + " 到期";
       const note = document.createElement("small");
-      note.textContent = "仅在上传入口核对设备字段。确认后才会查询智慧照明，不会发送原件。";
+      note.textContent = "仅在上传入口使用。请核对授权的工作表和范围，不会发送原件。";
       if (sheetEntry(state) && sheetEntry(state) === message.instanceId) {
         if (file.pages > 1) {
           page.setAttribute("aria-label",label+"的工作表");
@@ -185,7 +185,7 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
     actions.append(button("概括文字",()=>command("text")),button("移除",()=>manage("mediaDelete")));
     const note=document.createElement("small");
     function hint() {
-      note.textContent=(textOnly ? "UTF-8 纯文本按完整行分页。" : "预览、提取和核对仅在中央处理。") + "可说“提取"+label+"第 "+page.value+" 页的字段「金额」”。模型概括需另行确认。";
+      note.textContent=(textOnly ? "UTF-8 纯文本按完整行分页。" : "预览仅在中央处理。") + "可说“提取"+label+"第 "+page.value+" 页的字段「金额」”。模型概括需另行确认。";
     }
     hint();
     page.addEventListener("change",() => {hide();hint();});

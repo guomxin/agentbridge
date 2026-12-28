@@ -61,8 +61,11 @@ def generate(authoring, account, body):
         raise ValueError("需要宿主和选定的对话回合。")
     instance = text(body['instance_id'], '宿主', 80)
     ids = body["turn_ids" if shared else "dispatch_ids"]
+    # Shared turns use compact UUIDs with a limits snapshot or legacy hyphenated IDs.
+    # Keep the stored spelling for exact source and history checks.
+    lengths = (32, 36) if shared else (36,)
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
-            or any(not isinstance(i, str) or len(i) != 36 for i in ids) or len(set(ids)) != len(ids)):
+            or any(not isinstance(i, str) or len(i) not in lengths for i in ids) or len(set(ids)) != len(ids)):
         raise ValueError("请选择有效且不重复的对话回合。")
     workspace = authoring.service.workspace
     with workspace._connect() as db:

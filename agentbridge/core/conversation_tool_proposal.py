@@ -3,6 +3,10 @@ from datetime import date, datetime, timedelta
 import json
 from types import SimpleNamespace
 
+from agentbridge.adapters.seeyon_pending_batch import (
+    PENDING_BATCH_INPUT_SCHEMA, PENDING_BATCH_TYPES, pending_workflow, select_pending_batch_items,
+)
+from . import actionable_results as actions, conversation_pending as pending, conversation_tasks as tasks
 from . import conversation_tool_catalog as catalog, conversation_tool_prepare as prepare
 from . import conversation_tool_oa as oa, conversation_tool_targets as targets
 from .conversation_controls import enabled
@@ -40,13 +44,29 @@ _FIELDS = {
     DISPOSE: dict(alarm_id=200), REPORT: dict(alarm_id=200), RETRACT: dict(alarm_id=200),
     prepare.LOG: dict(log_date=10, project=255, content=4000, hours=dict(type="number", minimum=0.5, maximum=16)),
 }
-KEYS = {prepare.KEYS[cap]: cap for cap in _FIELDS}
+PENDING = {prepare.KEYS[cap]: cap for cap in (*sorted(prepare.SINGLES), prepare.MISSED, prepare.BATCH)}
+KEYS = {prepare.KEYS[cap]: cap for cap in _FIELDS} | PENDING
 SINGLE_ONLY = frozenset(KEYS)
 
 
 def _definition(key):
     from .conversation_task_import import label
     cap = KEYS[key]
+    if key in PENDING:
+        fields = dict(listRef=_REF, **_SPECIAL)
+        if cap in prepare.SINGLES:
+            fields.update(rowRef=_REF)
+            return catalog._tool(key, label(cap) + "，选同一待办清单的一项。preview 筛选，prepare 待本人确认读取后建卡。",
+                                 list(fields), **fields)
+        schema = PENDING_BATCH_INPUT_SCHEMA["properties"]
+        fields.update(rowRefs=dict(type="array", items=_REF, minItems=1, maxItems=100),
+                      keyword=schema["keyword"], max_items=schema["max_items"])
+        if cap == prepare.BATCH:
+            fields.update(workflow_types=dict(schema["workflow_types"], maxItems=len(PENDING_BATCH_TYPES)))
+        return catalog._tool(key, ("批办 OA 待办" if cap == prepare.BATCH else "批办补签待办") +
+                             "，按原清单筛选，指定项按 rowRefs 顺序。默认上限20，超限不截断。"
+                             "preview 本地预览，prepare 待本人确认读取后建卡，不提交。",
+                             ["listRef", "mode"], **fields)
     result = {k: dict(type="string", minLength=1, maxLength=v) if type(v) is int else v
               for k, v in _FIELDS[cap].items()}
     note = "。会议室可以不填，由用户在卡片中选择" if cap == prepare.MEETING else ""
@@ -61,7 +81,16 @@ def _authorize(service, subject, token, route, key):
     _require(route.get("autonomy") and route.get("trustedPrepare") and route.get(catalog.domain(key)))
     _require(enabled("task-actions") and enabled("presentation-use"))
     service.user_grants.require_tool(subject, key)
-    prepare.check(service, subject, token, cap)
+    if key in PENDING:
+        service.user_grants.require_capability(subject, pending.CAPABILITY)
+        tasks._authorize(service, subject, token, tasks._pending_scopes(service))
+    if cap == prepare.BATCH:
+        # This dispatcher has no common commit capability. Verify each chosen
+        # workflow below instead of requiring an unrelated missed-punch grant.
+        service.user_grants.require_capability(subject, cap)
+        tasks._authorize(service, subject, token, service.planning_required_scopes(cap))
+    else:
+        prepare.check(service, subject, token, cap)
     if cap in PAGE_FORMS:
         service.user_grants.require_tool(subject, "oa_template_list")
         oa._authorize(service, subject, token, service.planning_required_scopes("oa.template.list"))
@@ -78,6 +107,8 @@ def definitions(service, subject, token, route, *, preview_only=False):
         if preview_only:
             tool["description"] = tool["description"].split("。", 1)[0] + "。仅限本地预检，不创建任务或核对卡。"
             tool["parameters"]["properties"]["mode"] = dict(type="string", enum=["preview"])
+        if KEYS[key] == prepare.BATCH and not any(KEYS[t["name"]] in prepare.SINGLES for t in tools):
+            continue
         tools.append(tool)
     return tools
 
@@ -99,10 +130,105 @@ def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     _require(subject == row["subject"] and not state.get("analysisTools"))
     _authorize(service, subject, credential, state["route"], key)
+    if key in PENDING:
+        _, selected = _selection(key, args, state)
+        if not selected and args["mode"] == "prepare":
+            raise ValueError
+        for cap in {item["display_summary"]["prepare_capability"] for item in selected}:
+            prepare.check(service, subject, credential, cap)
     if args["mode"] == "prepare" and not _preview_only(state):
         domain = catalog.domain(key)
         expected = state["private"].get("proposalOrigins", {}).get(domain)
         _require(expected and expected == _stamp(service, credential, row, domain))
+
+
+def pending_source(service, row, state, tid, operation, public):
+    """Seal the original complete operation. Only opaque list and row handles go to the model."""
+    with store_transaction(service.tasks) as db:
+        original = pending.checked_query(db, row["subject"], tid, operation)
+        if not original or not original["items"] or not all("rowRef" in v for v in public["items"]):
+            return
+        authority = pending._authority(service, db, row["subject"])
+    ref = public["listRef"] = oa.results._issue(state, "listRef", operation=operation)
+    rows, hints = {}, []
+    for raw, item in zip(original["items"], public["items"], strict=True):
+        record = oa.results.resolve(state, item["rowRef"], "rowRef")
+        _require(record["affair_id"] == raw["affair_id"] and record["title"] == raw["title"])
+        rows[item["rowRef"]] = raw["affair_id"]
+        item["workflow"] = pending_workflow(raw)
+        hints.append({k: item[k] for k in ("rowRef", "title", "date", "sender", "workflow") if k in item})
+    private = state["private"]
+    private.setdefault("resume", {}).setdefault("oa", {}).setdefault("pending", {})[ref] = dict(
+        authority=authority, task=tid, operation=operation, original=original, rows=rows,
+        pin=oa.pin(service, row["subject"], None, state["route"]))
+    private.setdefault("hints", {}).setdefault("oa", {}).setdefault("pending", {})[ref] = dict(
+        listRef=ref, items=hints)
+
+
+def _selection(key, args, state):
+    source = state["private"].get("resume", {}).get("oa", {}).get("pending", {}).get(args["listRef"])
+    if not source:
+        raise ValueError
+    criteria = {k: args[k] for k in ("workflow_types", "keyword", "max_items") if k in args}
+    if PENDING[key] == prepare.MISSED:
+        criteria["workflow_types"] = ["missed_punch"]
+    refs = [args["rowRef"]] if "rowRef" in args else args.get("rowRefs")
+    if refs:
+        criteria["affair_ids"] = [source["rows"].get(ref) for ref in refs]
+    selected = select_pending_batch_items(source["original"], criteria, oa._REGISTERED)
+    if PENDING[key] in prepare.SINGLES and selected[0]["display_summary"]["prepare_capability"] != PENDING[key]:
+        raise ValueError
+    return source, selected
+
+
+def _display(selected):
+    return [{k: item["display_summary"][k] for k in ("title", "sender", "date", "category", "profile")}
+            for item in selected]
+
+
+def pending_summary(key, args, state):
+    _, selected = _selection(key, args, state)
+    items = [dict(item, affair_id=row["resource_ref"]) for row, item in zip(selected, _display(selected))]
+    return json.dumps(dict(items=items, **{k: v for k, v in args.items() if k in
+                      ("workflow_types", "keyword", "max_items")}), ensure_ascii=False)
+
+
+def _approve(service, host, token, row, state, key, args, preview):
+    from . import conversation_tools as native
+    source, selected = _selection(key, args, state)
+    if preview:
+        return dict(status="succeeded", result=dict(items=_display(selected), preview=True, submitted=False))
+    owner, aid = row["subject"], state["actionId"]
+    _require(state.get("confirmed") and aid)
+    registration = service.require_host_registration(user_subject=owner, agent_host=host["agentHost"],
+        host_instance_id=host["hostInstanceId"], host_version=host["hostVersion"], minimum_level="L3")
+    try:
+        with store_transaction(service.tasks) as db:
+            accepted = _claim(db, row)
+            group = native.Claim(row["id"], state["view"]["step"], [], row["snapshot"])
+            claim = native.NativeEffect(accepted.row, service, host, token, group, accepted.message, accepted.run, aid)
+            workspace = pending._workspace(db, owner, registration, row)
+            _require(claim.live(db) and source["authority"] == pending._authority(service, db, owner))
+            operation = source["operation"]
+            keys = {v["affair_id"]: actions._target_key(operation, v) for v in source["original"]["items"]}
+            request = dict(operationId=operation, requestKey=aid, targetKeys=[keys[i["resource_ref"]] for i in selected])
+            receipt = actions._queue_preparation(service, owner, source["task"], request, workspace, db)
+            if receipt["status"] != "queued":
+                return dict(status="unavailable", submitted=False)
+            kind = "single" if len(selected) == 1 else "batch"
+            tid, command, binding = pending.queued_command(db, service, owner, receipt, kind, source["task"])
+            _require(command["selectedItems"] == selected and command["sourceHash"] == actions._hash(source["original"]))
+            lease = tasks._attach(db, service, host, claim, tid, kind, request_hash=source["authority"])
+    except (actions.ActionableResultError, pending.PendingError):
+        return dict(status="unavailable", submitted=False)
+    pending._skill(service, owner, host, binding, command)
+    pending._prepare(service, owner, registration, tid, command, workspace, lease, aid, row["run"])
+    with store_transaction(service.tasks) as db:
+        _require(claim.live(db))
+        task = tasks.describe(db, service, row, task_id=tid)
+        _require(task["status"] == "waiting_user" and task.get("card", {}).get("action") == "open")
+        tasks.bind_card(db, aid, tid)
+    return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
 
 
 def _stamp(service, token, row, domain):
@@ -186,13 +312,15 @@ def _claim(db, row):
 
 
 def execute(service, host, token, row, state, key, args, call_id, *, check_current):
-    from . import conversation_media as media, conversation_pending as pending
+    from . import conversation_media as media
     from .conversation_decisions import digest
 
     preflight(service, row["subject"], token, row, state, key, args)
     cap, prompt = KEYS[key], row["prompt"]
     _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == state.get("bodyHash", row["input_hash"]))
     preview = args["mode"] == "preview" or _preview_only(state)
+    if key in PENDING:
+        return _approve(service, host, token, row, state, key, args, preview)
     try:
         proposed = _form(cap, state, args)
     except ValueError:

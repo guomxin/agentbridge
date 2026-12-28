@@ -3,7 +3,6 @@ import base64
 from hashlib import sha256
 import json
 import os
-import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -207,26 +206,18 @@ def test_unknown_file_is_never_replayed_or_bypassed_in_ordered_batch(conversatio
     assert not op("fileClaim", **proof)["allowed"]
 
 
-def test_telegram_summary_requires_current_single_file_and_no_followup():
-    item = dict(kind="database", ref="selected", expires=time.time() + 300)
-    report = dict(source_id="logs", original_queried_at="2026-12-01T04:00:00+00:00", original_row_count=1,
-                  queried_at="2026-12-01T04:00:30+00:00", row_count=3, comparison="changed")
-    data = dict(report_id=item["ref"], public=report)
-    state = dict(view=dict(prompt="导出 CSV 然后立即领取"), private=dict(
-        telegramFiles=True, delivery={"one": item}, resume={"database": {"reports": {"r": data}}}))
-    ok = dict(status="succeeded", result=dict(delivery="pending", fileCount=1))
-    answer = delivery.telegram_reply(state, [ok])
-    assert "12:00:00" in answer and "12:00:30" in answer and "返回 1 行" in answer and "导出 3 行" in answer
-    assert "有变化" in answer and "一致" not in answer
-    report["comparison"] = "partial"
-    assert "无法比较" in delivery.telegram_reply(state, [ok])
-    assert delivery.telegram_reply(state, [dict(ok, status="partial")]) is None
-    assert delivery.telegram_reply(state, [ok, ok]) is None
-    for other in (dict(joined=True), dict(linkPins={"taihua": "pin"}), dict(telegramFiles=False),
-                  dict(delivery={}), dict(delivery={"one": item, "two": item}), dict(resume={}),
-                  dict(delivery={"one": dict(item, ref="other")}), dict(delivery={"one": dict(item, expires=0)})):
-        assert delivery.telegram_reply(dict(state, private={**state["private"], **other}), [ok]) is None
-    for prompt in ("分别导出两份 CSV 并领取", "导出 CSV 然后查泰华", "导出 CSV 并总结数据"):
-        assert delivery.telegram_reply(dict(state, view=dict(prompt=prompt)), [ok]) is None
-    del report["comparison"]
-    assert delivery.telegram_reply(state, [ok]) is None
+@pytest.mark.parametrize("prompt", ["导出 CSV 然后立即领取", "分别导出两份 CSV 并领取",
+                                    "导出 CSV 然后查泰华", "导出 CSV 并总结数据"])
+def test_telegram_summary_requires_current_single_file_and_no_followup(conversation, monkeypatch, prompt):
+    service, start, _ = conversation
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(r, autonomy=True, links=True)
+                                                 for r in json.loads(os.environ[catalog.ROUTES])]))
+    op = prepare(service, start, monkeypatch, "pi-telegram", prompt)
+    proof = {"answerHash": _hash(TELEGRAM)}
+    assert not op("fileClaim", **proof).get("allowed")
+    _private_receipt(op, TELEGRAM, 200)
+    claim = op("fileClaim", **proof)
+    assert claim["file"]
+    _check_file(claim["file"])
+    # No predicted delivery or second file may be inferred from prompt wording.
+    assert not op("fileClaim", **proof)["allowed"]

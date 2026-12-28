@@ -373,7 +373,6 @@ def claim(
     input_budget=compaction.INPUT_BYTES,
     context_protocol=0,
     media_capability=None,
-    proposal_protocol=0,
     tool_request=(None, None),
 ):
     from .conversation_turns import STOP
@@ -393,7 +392,7 @@ def claim(
         context["options"]["skipMemory"] = True
     return Claim(
         dict(row, context=context, input_budget=input_budget, context_protocol=context_protocol,
-             media_capability=consent.capability(media_capability), proposal_protocol=proposal_protocol,
+             media_capability=consent.capability(media_capability),
              tool_request=tool_request),
         run,
         message,
@@ -428,7 +427,7 @@ def _record_history(db, tid, batch, reference):
                (json.dumps(batch.usage), json.dumps(origins), tid))
 
 
-def autonomous(db, service, source, run, message, host, token, route, budget, protocol):
+def autonomous(db, service, source, run, message, host, token, route, budget, protocol, *, media_capability=None):
     """Admission has already authenticated the original message and selected nativeStep."""
     from . import conversation_tools
     tid, subject = source["id"], source["subject"]
@@ -436,6 +435,7 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
     options = context["options"]
     db.execute("UPDATE conversation_turns SET state='running',run=?,prompt=? WHERE id=?", (run, message, tid))
     row = dict(source, run=run, state="running", prompt=message, context=context, input_budget=budget,
+               media_capability=consent.capability(media_capability),
                context_protocol=protocol, tool_route=route, tool_host=host, tool_token=token)
     no_history = options.get("turnLimits", {}).get("noHistory")
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (tid,)).fetchone()
@@ -450,13 +450,16 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
                       options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
     else:
         tools = tool_catalog.definitions(service, subject, token, route)
+        if any(t["name"] == "oa_workflow_pending_list" for t in tools):
+            from . import service_events
+            notes += service_events.digest_reference(service, db, row)
         row["tool_history"] = tool_catalog.audience(service, token, tools, route)
         cache = memory.scope(row)
-        items = memory.projection(db, claim, cache)
-        reference = None
-        if not options.get("turnLimits", {}).get("previewOnly"):
-            _, reference = conversation_documents.plan(db, service, claim, index_only=True)
-            notes = conversation_document_output.instructions(db, row, reference, notes, message, consult=True)
+        items = list(memory.select(db, row, set(memory.FIELDS) - memory.OPINION, cache).values())
+        selected = context.get("selected")
+        reference = conversation_documents._text(db, service, row, selected) if selected else None
+        if reference and not tool_store.can_receive(db, reference["id"], row["tool_history"]):
+            raise PermissionError
         batch = compaction.assemble(db, service, claim, {}, reference, notes, permitted, cache, items=items)
         if batch is None and items:
             batch = compaction.assemble(db, service, claim, {}, reference, notes, permitted, cache)
@@ -499,22 +502,7 @@ def _prepare(db, service, claim, decision):
     writing = (decision.get("skill") if decision.get("instructions")
                and not decision.get("clearHistory") and not decision["skill"].get("source_id") else None)
     route = row.get("tool_route") or {}
-    draft_action = None
-    if (not decision and not claim.choice and not claim.preference
-            and route.get("host") in ("openclaw", "nanobot", "pi")
-            and route.get("authoring") and route.get("authoringManage")
-            and not row["context"].get("selected") and not row["context"].get("selection")
-            and not tool_catalog.statement(claim.message)):
-        from . import conversation_tool_authoring, conversation_tool_drafts
-        if conversation_tool_authoring.explicit_sample(claim.message):
-            draft_action = "sample"
-        elif route.get("autonomy") and conversation_tool_authoring.explicit_trials(claim.message):
-            draft_action = "trials"
-        elif route["host"] == "openclaw":
-            draft_action = conversation_tool_drafts.explicit(claim.message)
-        if draft_action in ("import", "restore", "sample", "trials"):
-            row["draft_action"] = draft_action
-    if (not decision or writing) and not row.get("draft_action"):
+    if not decision or writing:
         notice, reference = conversation_documents.plan(
             db, service, claim, writer=bool(writing and writing["profile"] == "use")
         )
@@ -595,7 +583,7 @@ def _prepare(db, service, claim, decision):
     has_skill = (bool(system) and "media" not in payload) or bool(proof and (proof.get("weekly") or proof.get("empty_read")))
     if not reply and "media" not in payload:
         items = []
-        if (not row.get("draft_action") and (writing or (not decision and reference is None) or consult)
+        if ((writing or (not decision and reference is None) or consult)
                 and not compaction.only_current(claim.message)):
             items = memory.projection(db, claim, cache, writing=writing)
         if row.get("context",{}).get("options",{}).get("newDocument"):
@@ -606,14 +594,11 @@ def _prepare(db, service, claim, decision):
             db, row, reference, payload.get("skillSystem", ""), claim.message, consult=consult)
         if consult and (preference_note := skills.preferred_method(service, claim)):
             instructions = "\n".join(filter(None, (instructions, preference_note)))
-        # A validated, fenced package is data. Its examples cannot select or
-        # suppress a tool. This turn is restricted to the import function below.
-        command = claim.message.splitlines()[0] if row.get("draft_action") == "import" else claim.message
         local_reference = bool(autonomous and reference is not None and not decision and not consult)
         plain = (not autonomous and not decision and reference is None and not instructions)
         if (route and not row.get("context", {}).get("options", {}).get("proposalCount")
-                and (consult or local_reference or (plain or row.get("draft_action"))
-                     and skills.allows_proposals(command, claim.choice, claim.preference))):
+                and (consult or local_reference or plain
+                     and skills.allows_proposals(claim.message, claim.choice, claim.preference))):
             # The receiving credential must independently allow every supplied domain.
             allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
             row["tool_history"] = tool_catalog.audience(service, row["tool_token"], allowed, route, claim.message)
@@ -708,39 +693,6 @@ def _prepare(db, service, claim, decision):
             (tid,),
         )
         payload["streamable"] = True
-    if (
-        row.get("proposal_protocol") == 1
-        and not autonomous
-        and not already_proposed
-        and skills.allows_proposals(claim.message, claim.choice, claim.preference)
-        and ordinary
-        and "directReply" not in payload
-        and "media" not in payload
-        and "skillSystem" not in payload
-    ):
-        from . import conversation_proposals
-
-        proposals = conversation_proposals.available_proposals(service, db, row, row["subject"])
-        if proposals:
-            offered = [entry["action"] for entry in proposals["actions"]]
-            db.execute(
-                """UPDATE conversation_turn_contexts
-                   SET options=json_set(
-                       options,
-                       '$.proposalProtocol', 1,
-                       '$.proposalsOffered', json(?),
-                       '$.inputBudget', ?,
-                       '$.contextProtocol', ?
-                   )
-                   WHERE turn=?""",
-                (
-                    json.dumps(offered, ensure_ascii=False),
-                    int(row.get("input_budget") or compaction.INPUT_BYTES),
-                    int(row.get("context_protocol") or 0),
-                    tid,
-                ),
-            )
-            payload["proposals"] = proposals
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], history, system, reply)
     if "media" in payload:
         snapshot=conv.digest(snapshot,payload["media"]["proof"])
@@ -872,17 +824,9 @@ def resolve_claim(store, service, host, token, claim):
                     return _prepare(db,service,claim,result)
             return STOP
         today = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date()
-        if native and not skills.bound_operation(claim, today):
+        if native:
             with store_transaction(store) as db:
                 return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
-        if trusted_route and (trusted_route.get("trustedPrepare") or trusted_route.get("trustedCards")):
-            from . import conversation_tool_trusted as trusted
-            # Let the approved prepare-only adapter inspect the original route.
-            # A non-match must leave the legacy action / skill decision untouched.
-            request = replace(claim, row=dict(row, tool_route=trusted_route))
-            result = trusted.dispatch(store, service, host, token, request)
-            if result is not None:
-                return result
         selection = skills.resolve(
             service,
             row["subject"],

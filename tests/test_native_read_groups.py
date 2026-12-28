@@ -94,16 +94,16 @@ def test_explicit_person_id_is_independent_of_same_group_directory(client, datab
     assert {r["user_id"] for r in selected["result"]["rows"]} == {17}
 
 
-def test_operations_require_previous_cursor_and_previous_or_explicit_id(client):
+def test_operations_require_previous_cursor_and_allow_visible_id(client):
     first, last = record(client), record(client)
     client.open("查看我的操作历史")
     page = (operations.LIST, {"limit": 1})
     detail = (operations.GET, {"operation_id": last})
     with patch.object(operations, "_rows", wraps=operations._rows) as read:
         _deny(client, page, (operations.LIST, {"cursor": "unavailable"}))
-        _deny(client, page, detail)
         read.assert_not_called()
-    output, = client.call(page)
+    output, selected = client.call(page, detail)
+    assert selected["result"]["operation"]["operation_id"] == last
     next_page = (operations.LIST, {"limit": 1, "cursor": output["result"]["next_cursor"]})
     older, current = client.call(next_page, detail)
     assert older["result"]["items"][0]["operation_id"] == first

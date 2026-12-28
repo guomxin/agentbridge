@@ -1,13 +1,7 @@
-"""Single-step host semantic proposals with central zero-trust adjudication.
+"""Consume only v1 offers already persisted before the native cutover.
 
-Hosts never execute business MCP tools during a shared turn. When a turn does
-not hit a fast deterministic central command and the host advertises
-``proposalProtocol: 1``, central exposes a permission-filtered schema of at
-most six bounded actions (four read-only, two prepare-only card openings; never
-authorize/commit/submit). The host may invoke ``action="propose"`` at most once
-per turn; central validates authority, session state, read-only downgrades and
-uniqueness, rotates ``snapshotId``, and returns either ``mode="direct"`` or
-``mode="synthesize"`` (for one final tool-free model pass).
+Recheck the original selection, grants and expiry before settling the last step.
+No new turn issues these offers.
 """
 
 from __future__ import annotations
@@ -33,23 +27,11 @@ from .chat_mirror import public_mirror_text
 from .conversation_controls import enabled
 from .conversation_pending import match_oa_items as _match_oa_items
 from .conversation_oa_selection import WORKFLOW_NAMES, proposed_ordinals
-from .quick_queries import CAPABILITY as OA_PENDING_CAPABILITY
 from .store_transactions import store_transaction
-from .user_grants import CAPABILITY_PERMISSIONS
 
 PROTOCOL_VERSION = 1
 VIRTUAL_TOOL_NAME = "agentbridge_propose_action"
 
-READ_ONLY_ACTIONS = frozenset((
-    "oa_pending_lookup",
-    "oa_pending_detail",
-    "oa_work_log_preview",
-    "taihua_log_query",
-))
-PREPARE_ACTIONS = frozenset((
-    "oa_pending_prepare",
-    "oa_work_log_prepare",
-))
 ALLOWED_ACTIONS = (
     "oa_pending_lookup",
     "oa_pending_detail",
@@ -117,16 +99,6 @@ _WORKFLOW_ALIASES = {
     "年假": "annual_leave_quota",
 }
 
-_ACTION_DESCRIPTIONS = {
-    "oa_pending_lookup": "只读查询当前用户的 OA 待办清单，可按 title_keyword 或 workflow_type 筛选，不建卡不提交。",
-    "oa_pending_detail": "只读查看当前会话 OA 待办清单中某一项的详情（按 item_number 或 title_keyword）。",
-    "oa_work_log_preview": "只读汇总指定日期的 OA 已办/已发生成工作日志草稿，仅对话预览，不建卡不提交。",
-    "taihua_log_query": "只读查询本人获授权的泰华日志（进展回顾、追踪、相似案例或评论）。",
-    "oa_pending_prepare": "为当前会话 OA 待办清单中指定的一项或多项准备可信核对卡（仅准备核对卡，绝不授权或提交）。",
-    "oa_work_log_prepare": "根据指定日期的 OA 已办/已发准备泰华工作日志填写卡（仅准备填写卡，绝不提交）。",
-}
-
-
 @dataclass(frozen=True)
 class ProposalClaim:
     row: dict
@@ -143,132 +115,6 @@ def forbids_card(message: str) -> bool:
         return False
     plain = unicodedata.normalize("NFKC", message)
     return bool(_READ_ONLY_GUARD.search(re.sub(r"\s+", "", plain)))
-
-
-def _has_capability_grant(service, subject: str, capability: str) -> bool:
-    perm = CAPABILITY_PERMISSIONS.get(capability)
-    if not perm:
-        return False
-    grant = service.user_grants.get(subject)
-    return bool(grant and perm in set(grant.get("permissions") or ()))
-
-
-def available_proposals(service, db, row: dict, subject: str) -> dict | None:
-    """Build the permission-filtered v1 proposal bundle for an ordinary turn."""
-    if not service or not subject:
-        return None
-    try:
-        catalog, _ = skills._catalog(service, subject)
-    except Exception:
-        return None
-    by_id = {item["id"]: item for item in catalog.get("items") or ()}
-    task_actions_on = enabled("task-actions")
-
-    actions_spec: list[dict] = []
-    if _has_capability_grant(service, subject, OA_PENDING_CAPABILITY):
-        actions_spec.append({"action": "oa_pending_lookup", "effect": "read"})
-        last = pending.latest_query(db, row)
-        if last and last["state"] == "answered" and last["operation"]:
-            actions_spec.append({"action": "oa_pending_detail", "effect": "read"})
-        oa_skill = by_id.get("oa-pending")
-        if oa_skill and task_actions_on and any(
-            p in oa_skill.get("profiles", {}) for p in ("single", "batch")
-        ):
-            actions_spec.append({"action": "oa_pending_prepare", "effect": "prepare"})
-
-    wl_skill = by_id.get("oa-work-log")
-    if wl_skill:
-        wl_profiles = wl_skill.get("profiles", {})
-        if "preview" in wl_profiles:
-            actions_spec.append({"action": "oa_work_log_preview", "effect": "read"})
-        if "fill" in wl_profiles and task_actions_on:
-            actions_spec.append({"action": "oa_work_log_prepare", "effect": "prepare"})
-
-    log_sources: list[dict] = []
-    seen_sources: set[str] = set()
-    for sid in ("log-review", "issue-tracking", "similar-cases"):
-        item = by_id.get(sid)
-        if not item:
-            continue
-        for pstate in item.get("profiles", {}).values():
-            for src in pstate.get("sources") or ():
-                if src not in seen_sources:
-                    seen_sources.add(src)
-                    log_sources.append({
-                        "source_id": src,
-                        "name": (catalog.get("source_names") or {}).get(src, src),
-                    })
-    if log_sources:
-        actions_spec.append({
-            "action": "taihua_log_query",
-            "effect": "read",
-            "sources": log_sources,
-        })
-
-    if not actions_spec:
-        return None
-
-    action_names = [entry["action"] for entry in actions_spec]
-    tool_schema = {
-        "name": VIRTUAL_TOOL_NAME,
-        "description": (
-            "当且仅当用户明确要求查询本人业务数据（OA待办、OA工作日志、泰华日志）或准备可信办理/填写卡时调用。"
-            "普通闲聊、知识问答或不需要查业务时绝对不要调用，直接用自然语言回答。"
-            "本工具仅提交只读或核对卡准备提案，由中央核验权限后执行，绝不会自动审批或提交。"
-        ),
-        "parameters": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["action", "arguments"],
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": action_names,
-                    "description": "；".join(
-                        f"{name}: {_ACTION_DESCRIPTIONS[name]}" for name in action_names
-                    ),
-                },
-                "arguments": {
-                    "type": "object",
-                    "description": (
-                        "结构化参数："
-                        "oa_pending_lookup 支持 title_keyword, workflow_type；"
-                        "oa_pending_detail 支持 item_number 或 title_keyword；"
-                        "oa_pending_prepare 支持 item_numbers (数组) 或 title_keyword；"
-                        "oa_work_log_preview 支持 date (YYYY-MM-DD/today/yesterday/day_before_yesterday), collections (done/sent数组)；"
-                        "oa_work_log_prepare 额外支持 hours (0.5..16), project；"
-                        "taihua_log_query 支持 date, purpose (review/track/search/comments), source_id, project_hint。"
-                    ),
-                },
-            },
-        },
-    }
-    action_hints = "；".join(_PROMPT_ARG_HINTS[name] for name in action_names)
-    prompt_hint = (
-        "若用户要求查询本人 OA 待办、OA 工作日志草稿、泰华日志，或打开核对/填写卡（绝不自动提交），"
-        "请勿声称无法访问业务系统，而应仅输出单行结构化提案："
-        '[[AGENTBRIDGE_PROPOSE:{"action":"<动作>","arguments":{...}}]]。'
-        f"可用动作及参数：{action_hints}。"
-        "用户提及具体标题、关键字或筛选条件时必须填入对应参数（如 title_keyword）。"
-        "普通问答直接正常回复，勿输出该标记。"
-    )
-    return {
-        "version": PROTOCOL_VERSION,
-        "toolName": VIRTUAL_TOOL_NAME,
-        "actions": actions_spec,
-        "tool": tool_schema,
-        "promptHint": prompt_hint,
-    }
-
-
-_PROMPT_ARG_HINTS = {
-    "oa_pending_lookup": "oa_pending_lookup（参数：title_keyword 标题关键字、workflow_type 流程类别，均可选）",
-    "oa_pending_detail": "oa_pending_detail（参数：item_number 序号 或 title_keyword 标题关键字）",
-    "oa_pending_prepare": "oa_pending_prepare（参数：item_numbers 序号数组 或 title_keyword 标题关键字）",
-    "oa_work_log_preview": "oa_work_log_preview（参数：date 如 today/yesterday/YYYY-MM-DD、collections 如 [\"done\",\"sent\"]）",
-    "oa_work_log_prepare": "oa_work_log_prepare（参数：date、hours 0.5..16、project、collections）",
-    "taihua_log_query": "taihua_log_query（参数：date、purpose 如 review/track/search/comments、source_id、project_hint）",
-}
 
 
 def _clean_text(value, *, max_len: int) -> str | None:

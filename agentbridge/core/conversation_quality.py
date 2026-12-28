@@ -138,7 +138,6 @@ def record(db, claim, decision, payload, proof, reference):
               WHERE turn=?""",
         (json.dumps(event), tid),
     )
-    return event
 
 
 def tool_decision(db, turn, view, calls=(), *, blocked=0, parallel=False, answer=None, trusted=False):

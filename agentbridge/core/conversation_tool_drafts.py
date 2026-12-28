@@ -28,7 +28,7 @@ TOOLS = {spec["name"]: spec for spec in (
           _DRAFT, **_DRAFT),
     _tool(EXPORT_STANDARD, "导出本人指定的助手草稿为标准 Agent Skills 文件包。须先 inspect 核对当前修订。",
           _DRAFT, **_DRAFT),
-    _tool(IMPORT_STANDARD, "仅导入本人在本轮原文提供的标准文件包，保存为新草稿。不要转录文件或自行生成。",
+    _tool(IMPORT_STANDARD, "按包名选择本轮 JSON 或 Markdown 代码块中的标准文件包，确认后保存为新草稿。不要转录或生成文件。",
           ["package_name"], package_name=dict(type="string", minLength=1, maxLength=64)),
     _tool(ADOPT, "仅按本人要求采纳指定生成任务的成功候选。若更新原草稿，先 inspect 并同时传入草稿编号与当前修订。",
           ["job_id"], job_id=_ID, **_DRAFT),
@@ -79,20 +79,20 @@ def _unique(pairs):
     return result
 
 
-def _package(prompt, name=None):
-    # Accept exactly the owner's literal package. Never consume model-generated files,
-    # fetched URLs, another turn's text, or instructions following an enclosed package.
-    match = re.fullmatch(r"(?:请)?(?:帮我|为我)?导入(?:为)?(?:一个|一份)?标准助手草稿[：:]?\s*"
-                         r"```(json|markdown|md)\s*\n(.+?)\n```", prompt.strip(), re.S)
-    if not match or "```" in match[2]:
-        raise PermissionError
-    if match[1] == "json":
-        package = json.loads(match[2], object_pairs_hook=_unique)
-    else:
-        package = {"format": "agentskills.files.v1", "files": {"SKILL.md": match[2]}}
-    if not isinstance(package, dict) or set(package) != {"format", "files"}:
+def _package(prompt, name):
+    """Select one named literal block from this turn. Never accept a model-supplied payload."""
+    matches = []
+    for language, body in re.findall(r"^```(json|markdown|md)[ \t]*\n(.*?)\n```[ \t]*$", prompt, re.M | re.S):
+        package = (json.loads(body, object_pairs_hook=_unique) if language == "json"
+                   else {"format": "agentskills.files.v1", "files": {"SKILL.md": body}})
+        if not isinstance(package, dict) or set(package) != {"format", "files"}:
+            continue
+        proposal = import_standard(package)
+        if proposal["name"] == name:
+            matches.append((proposal, package))
+    if len(matches) != 1:
         raise ValueError
-    proposal = import_standard(package)
+    proposal, package = matches[0]
     SkillProposal.model_validate(proposal)
     if not proposal["instructions"].strip() or len(proposal["instructions"]) > 40000:
         raise ValueError
@@ -101,27 +101,8 @@ def _package(prompt, name=None):
         if (not ref.startswith("references/") or path.suffix != ".md" or str(path) != ref
                 or ".." in path.parts or "\\" in ref or ":" in ref):
             raise ValueError
-    if name is not None and proposal["name"] != name:
-        raise PermissionError
     _safe(package)
     return package
-
-
-def explicit(prompt):
-    """Recognize isolated restore and literal import syntax before document routing."""
-    if not isinstance(prompt, str):
-        return None
-    if re.fullmatch(r"(?:请)?(?:为我|帮我|给我)?恢复(?:我的)?助手草稿\s*(?:" + _UUID +
-                    r'|“[^“”\n]{1,100}”|「[^「」\n]{1,100}」|"[^"\n]{1,100}")\s*'
-                    r"(?:到|至|为)\s*(?:第|修订号?|版本)?\s*[1-9]\d{0,2}\s*版?[。！!]?", prompt.strip()):
-        return "restore"
-    if "导入" not in prompt or "标准助手草稿" not in prompt:
-        return None
-    try:
-        _package(prompt)
-        return "import"
-    except (PermissionError, ValueError, RecursionError, TypeError):
-        return None
 
 
 def _revision(authoring, owner, draft_id, rev, *, archived=False, target=None):
@@ -183,15 +164,14 @@ def preflight(service, subject, credential, row, state, key, args):
 def _check(service, subject, row, state, key, args):
     validate(key, args)
     private, route = state["private"], state["route"]
-    prompt = state["view"]["prompt"]
-    if (row["subject"] != subject or row["prompt"] != prompt
+    if (row["subject"] != subject
             or route.get("authoring") is not True or route.get("authoringManage") is not True
             or route.get("channel") != row["channel"] or not extended_authoring(route, state["binding"])
             or key in _EXPORTS and route.get("files") is not True):
         raise PermissionError
     authoring = service.skill_authoring
     if key == IMPORT_STANDARD:
-        _package(prompt, args["package_name"])
+        _package(state["view"]["prompt"], args["package_name"])
     if "draft_id" in args:
         _object(authoring, subject, private, args, restore=key == RESTORE)
     if key == ADOPT:
@@ -253,7 +233,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         else:
             data = dict(args)
             if key == IMPORT_STANDARD:
-                data = dict(package=_package(row["prompt"], args["package_name"]))
+                data = dict(package=_package(state["view"]["prompt"], args["package_name"]))
             if key != ARCHIVE:
                 # Adoption is also idempotent across simultaneous turns and different endpoints.
                 source = args["job_id"] if key == ADOPT else state["actionId"]

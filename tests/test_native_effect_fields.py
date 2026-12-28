@@ -130,7 +130,8 @@ def test_shared_review_uses_named_opaque_recipient_and_never_grants(editor, monk
 def test_legacy_catalog_never_advertises_unavailable_effect_arguments(editor, monkeypatch):
     from agentbridge.core import conversation_tool_plans as plans
     monkeypatch.setattr(plans, "_identity", lambda *a: {"scopes": ["oa:read"]})
-    expected = {author.LIST: {"taskCode"}, author.SAVE: {"taskRef"}, author.SUBMIT: {"audienceRefs"},
+    expected = {author.LIST: {"taskCode", "includeSources"}, author.SAVE: {"taskRef", "taskRefs"},
+                author.SUBMIT: {"audienceRefs"}, author.evaluations.GENERATE: {"taskRefs"},
                 author.INSPECT: {"proposal", "expected_revision"}, prefs.FEEDBACK: {"taskRef", "sampleRef"},
                 plans.PREPARE: {"windows", "previewRef"}}
     for autonomous in (False, True, False):

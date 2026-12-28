@@ -394,6 +394,13 @@ for (const changes of [
   {input:[extra]},{tools:[],input:[extra,extra]},{tools:[{...tool,name:"shell"}]},
   {tools:[{...tool,parameters:{type:"string"}}]},
 ]) assert.throws(()=>render(changes));
+native.materials = [{text:"第 2 页",image:"/9j/QQ=="}, {text:"表格",image:""}];
+assert.throws(()=>render({}));
+model.input = ["text", "image"];
+const current = render({}).input.at(-1).content;
+assert.deepEqual(current.map(p=>p.text), [native.prompt,"第 2 页",undefined,"表格"]);
+assert.equal(current[2].image_url,"data:image/jpeg;base64,/9j/QQ==");
+delete native.materials;
 const group = {calls:[{nativeId:"A",key:tool.name,args:{}}],results:[{nativeId:"B",content:"ok"}]};
 native.groups.push(group);
 assert.throws(()=>render({}));

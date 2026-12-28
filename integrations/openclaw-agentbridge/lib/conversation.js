@@ -23,13 +23,14 @@ const routed = key => TG.test(key) || WEB.test(key);
 
 // The native channel supplies the private reply target. Only its numeric id
 // reaches Central, where the exact outbound receipt and pairing are verified.
-function quotedReply(input, event, context, id, raw) {
+function quotedReply(input, event, context, id, raw, upload) {
   const refs = [input.ReplyToId, input.ReplyToIdFull, event.replyToId, event.replyToIdFull,
     event.metadata?.replyToId, context.replyToId].filter(value => value != null && value !== "");
   const target = Number(input.ReplyToId || input.ReplyToIdFull);
   if (!Number.isSafeInteger(target) || target <= 0 || target >= Number(id) || !refs.length ||
       refs.some(value => String(value) !== String(target)) || input.ReplyToIsExternal ||
       input.ReplyToForwardedFrom || input.ExternalReply) return null;
+  if (upload) return target;
   const clean = obj => ({...obj,replyToId:null,replyToIdFull:null,replyToBody:null});
   if (!plainMessage({...clean(event),metadata:clean(event.metadata)},clean(context)) ||
       !plainDispatch({...input,ReplyToId:null,ReplyToIdFull:null,ReplyToBody:null},id,raw)) return null;
@@ -253,12 +254,13 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       if (!routeRef || routeRef !== telegramBotRouteRef(api.config,account,sender)) return reply();
       const requestKey = "tg:" + endpointKey.slice(9) + ":" + id;
       const raw = input.BodyForCommands || input.RawBody || input.Body;
-      const upload = runtimeModel && sharedUpload(receivedMessage,input,id);
+      const media = input.MediaPath || input.MediaPaths?.length;
+      const replyTo = quotedReply(input, receivedMessage, source.context, id, raw, media);
+      const upload = runtimeModel && sharedUpload(receivedMessage,input,id,replyTo);
       const message = upload ? upload.message : typeof raw === "string" ? raw.trim() : "";
       const stamp = receivedMessage.timestamp ?? input.Timestamp;
       const receivedAt = Number.isSafeInteger(stamp) ? Math.floor(stamp > 1e12 ? stamp/1000 : stamp) : 0;
-      const replyTo = quotedReply(input, receivedMessage, source.context, id, raw);
-      const plain = !event.inboundAudio && !event.images?.length && (replyTo ||
+      const plain = !media && !event.inboundAudio && !event.images?.length && (replyTo ||
         plainMessage(receivedMessage,source.context) && plainDispatch(input,id,raw)) &&
         receivedMessage.content?.trim() === message && message && message.length <= 20000;
       const once = typeof raw === "string" && raw.trimStart().startsWith("/once");

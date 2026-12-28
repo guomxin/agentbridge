@@ -98,12 +98,12 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
         if shared and mime_type=="application/pdf":
             signature=(b"%PDF-",".pdf")
         if shared and sheet and mime_type == xlsx.MIME:
-            if (len(values) != 1 or not isinstance(value.get("fileName"), str)
+            if (any(prior["mimeType"] == xlsx.MIME for prior in normalized) or not isinstance(value.get("fileName"), str)
                     or not value["fileName"].lower().endswith(".xlsx") or len(value["fileName"]) > 120
                     or "/" in value["fileName"] or "\\" in value["fileName"]
                     or not isinstance(value.get("content"), str)
                     or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3)):
-                raise ValueError("请单独上传一份不超过 256 KiB 的 .xlsx 文件。")
+                raise ValueError("每次可上传一份不超过 256 KiB 的 .xlsx 文件。")
             signature = (xlsx.SIGNATURE, ".xlsx")
         elif shared and mime_type not in {"image/png","image/jpeg","application/pdf"} and not (
                 webp and mime_type == "image/webp"):

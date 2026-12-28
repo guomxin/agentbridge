@@ -83,3 +83,22 @@ def test_reference_or_composition_cannot_escape_current_assignment(client, chang
     client.check()
     assert not client.op("toolStep", **client.batch((key, args))).get("allowed")
     assert not client.rows("SELECT 1 FROM task_plans")
+
+
+def test_paged_selection_and_pinned_version(client):
+    first, = client.call((methods.DISCOVER, {"limit": 1}))
+    assert first["result"]["nextOffset"] == 1
+    page, = client.call((methods.DISCOVER, {"limit": 1, "offset": 1}))
+    assert page["result"]["items"][0]["skill_id"] != first["result"]["items"][0]["skill_id"]
+    ref, part = _find(client)
+    entry, = client.call((methods.DISCOVER, {"skill_id": part["skill_id"]}))
+    current, = entry["result"]["items"]
+    version = current["version"]
+    stale, = client.call((methods.DISCOVER, {"skill_id": part["skill_id"], "version": "not-assigned"}))
+    assert not stale["result"]["items"]
+    resource, = client.call((methods.RESOURCE, {"resourceRef": ref, "version": version}))
+    assert resource["result"]["version"] == version
+    result, = client.call((methods.COMPOSITION, {"steps": [dict(part, version=version)]}))
+    assert result["result"]["steps"][0]["version"] == version
+    with pytest.raises(ValueError):
+        methods.preflight(client.service, OWNER, {}, methods.COMPOSITION, {"steps": [dict(part, version="obsolete")]})

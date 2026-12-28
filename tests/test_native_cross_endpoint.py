@@ -96,7 +96,7 @@ def conversation(tmp_path, monkeypatch):
                           sha256=media._hash(item["body"]))["allowed"]
         else:
             with store_transaction(service.workspace) as db:
-                files = media.prepare([attachment]) if attachment else None
+                files = media.prepare(attachment if isinstance(attachment, list) else [attachment]) if attachment else None
                 _enqueue_web(db, service, route, cid, account, request, message=prompt, files=files, turn_limits=turn_limits)
         opened = op("open", message=message, hasExtras=False, skillProtocol=1,
                     contextProtocol=1, proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)

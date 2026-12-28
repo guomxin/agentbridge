@@ -145,3 +145,36 @@ def test_free_sql_derivations_require_all_original_receipts(history, conversatio
     new, opened = start("pi-telegram", "继续数据库分析")
     assert opened["toolSession"]["history"] == []
     _finish(new, opened, "请明确新的查询条件。")
+
+
+def test_native_empty_day_then_change_person_and_request_comments(history, monkeypatch):
+    from agentbridge.core import conversation_skills as skills
+    from tests.test_native_database_tools import QUERY, COMMENT
+
+    db, start, _ = history
+    db.grants.set(OWNER, [QUERY, COMMENT], source_id=SID)
+    rules = json.loads(os.environ[catalog.ROUTES])
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(r, autonomy=True) for r in rules]))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("shared log query entered the old skill dispatcher")
+
+    monkeypatch.setattr(skills, "resolve", forbidden)
+    monkeypatch.setattr(skills.log_followups, "resolve", forbidden)
+    monkeypatch.setattr(skills, "read_logs", forbidden)
+    op, view = start("pi-web", "找 16 号 8 月 31 日的日志，空的往前看一天。")
+    query = dict(source_id=SID, capability=QUERY)
+    empty = dict(start_date="2026-08-31", end_date_exclusive="2026-09-01", user_id="16")
+    view, first = _step(op, view, EXECUTE, dict(query, arguments=empty))
+    assert not first["rows"]
+    view, earlier = _step(op, view, EXECUTE, dict(query, arguments=dict(WINDOW, user_id="16")))
+    assert {item["user_id"] for item in earlier["rows"]} == {16}
+    _finish(op, view, "31 日没有记录，30 日有。")
+    op, view = start("nanobot-telegram", "换成 17 号的，还是 30 日，加上当天的评论。")
+    assert view["toolSession"]["history"][-1]["answer"] == "31 日没有记录，30 日有。"
+    view, changed = _step(op, view, EXECUTE, dict(query, arguments=dict(WINDOW, user_id="17")))
+    assert {item["user_id"] for item in changed["rows"]} == {17}
+    assert "需跟进" not in str(changed)
+    view, comments = _step(op, view, EXECUTE, dict(source_id=SID, capability=COMMENT, arguments=WINDOW))
+    assert comments["rows"][0]["id"] == 51 and "需跟进" in str(comments)
+    _finish(op, view, "30 日有记录，当天评论中有“需跟进”。")

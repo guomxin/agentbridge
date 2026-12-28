@@ -1,8 +1,10 @@
 """OpenClaw authoring. Validate owner-confirmed changes against current drafts and job versions."""
 from contextlib import closing
+from copy import deepcopy
 import json
 import re
 
+from . import conversation_tool_skill_choices as choices
 from .conversation_tool_catalog import extended_authoring
 from .chat_mirror import public_mirror_text
 from .conversation_tool_catalog import _tool, digest
@@ -41,6 +43,10 @@ TOOLS = {spec["name"]: spec for spec in (
           ["job_id"], job_id=_ID),
 )}
 _UID = re.compile(r"(?<![a-zA-Z0-9-])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![a-zA-Z0-9-])")
+LEGACY_GENERATE = TOOLS[GENERATE]
+TOOLS[GENERATE] = deepcopy(LEGACY_GENERATE)
+TOOLS[GENERATE]["parameters"]["properties"]["taskRefs"] = choices.TASKS
+TOOLS[GENERATE]["description"] += "可用 list 提供的 taskRefs 关联最多五个已展示任务。"
 
 
 def validate(key, args):
@@ -50,7 +56,10 @@ def validate(key, args):
     if (not isinstance(args, dict) or set(args) - schema["properties"].keys()
             or not set(schema["required"]) <= args.keys()):
         raise ValueError
-    SkillAuthoringData.model_validate(args)
+    if "taskRefs" in args:
+        from .conversation_tool_oa import _validate
+        _validate(args["taskRefs"], choices.TASKS)
+    SkillAuthoringData.model_validate({k: v for k, v in args.items() if k != "taskRefs"})
     for field, value in args.items():
         if value is None and not (key == REGRESSION and field == "job_id"):
             raise ValueError
@@ -108,11 +117,10 @@ def _check_job(db, owner, job, state, binding, key, args):
 
 
 def _verify(authoring, db, subject, state, binding, key, args):
-    from .conversation_tool_skill_choices import proof_for
     job_id = args.get("job_id")
     if "draft_id" in args:
         draft, old, baseline = _current(authoring, db, subject, args)
-        if key in (SAVE, REGRESSION) and state["private"].get("pendingCases") != [
+        if key in (SAVE, REGRESSION) and choices.proof_for(state["private"], "pendingCases", draft["draft_id"]) != [
                 draft["draft_id"], draft["revision"], digest(old), baseline]:
             raise UserGrantConflict("题目或基线已变化")
         if key == SAVE:
@@ -124,7 +132,7 @@ def _verify(authoring, db, subject, state, binding, key, args):
             if not baseline:
                 raise ValueError
             job_id = baseline
-        elif key == GENERATE and proof_for(state["private"], "editing", draft["draft_id"]) != [draft["draft_id"], draft["revision"]]:
+        elif key == GENERATE and choices.proof_for(state["private"], "editing", draft["draft_id"]) != [draft["draft_id"], draft["revision"]]:
             raise ValueError
     if job_id:
         job = db.execute("SELECT * FROM skill_jobs WHERE job_id=? AND owner_subject=?", (job_id, subject)).fetchone()
@@ -146,6 +154,8 @@ def preflight(service, subject, credential, row, state, key, args):
     authoring = service.skill_authoring
     if key in (GENERATE, RETRY) and not callable(authoring.workbench._bound_completion):
         raise PermissionError
+    if key == GENERATE and "taskRefs" in args:
+        choices.provenance(service, row, state, args)
     binding = author._binding(service, subject, credential, state["binding"], row)
     with closing(authoring.store.connect()) as db:
         db.execute("BEGIN")
@@ -168,7 +178,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         with closing(authoring.store.connect()) as db:
             db.execute("BEGIN")
             draft, pending, baseline = _current(authoring, db, owner, args)
-        state["private"]["pendingCases"] = [draft["draft_id"], draft["revision"], digest(pending), baseline]
+        choices.remember(state["private"], "pendingCases", [draft["draft_id"], draft["revision"], digest(pending), baseline])
         result = dict(draft_id=draft["draft_id"], revision=draft["revision"], regression_job_id=baseline,
                       expected_version=pending["version"] if pending else 0)
         if pending:
@@ -186,7 +196,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     elif key == GENERATE:
         if not callable(bench._bound_completion):
             raise PermissionError
-        generation = bench._generate(owner, **args, request_key="unified:generation:" + digest([owner, call_id]),
+        data = dict(args)
+        if data.pop("taskRefs", None):
+            data["task_ids"] = choices.provenance(service, row, state, args)["task_ids"]
+        generation = bench._generate(owner, **data, request_key="unified:generation:" + digest([owner, call_id]),
                                      telegram_origin=binding["telegram_origin"])
         result = author._job(generation)
     else:

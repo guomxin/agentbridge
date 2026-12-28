@@ -68,11 +68,12 @@ def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
         return {"text": "合计三。", "execution": "tool_free_completion"}
 
     monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", complete)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     client.open("请试用助手草稿“汇总演练”" + suffix)
     if suffix:
         session = client.reply["toolSession"]
         assert not session["history"]
-        assert {t["name"] for t in session["tools"]} == {drafts.LIST, drafts.GET, drafts.SAMPLE, "read_result"}
+        assert {drafts.LIST, drafts.GET, drafts.SAMPLE, drafts.EVALUATE} <= {t["name"] for t in session["tools"]}
     result = confirm(client, (drafts.SAMPLE, dict(**mine, profile="use", prompt="合成数字一和二")))
     assert result["result"]["output"] == "合计三。"
     assert calls == ["合成数字一和二"]
@@ -81,8 +82,12 @@ def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
 
 @pytest.mark.parametrize("prompt", ["请试用助手草稿“汇总演练”第一版并送审", "不要试用助手草稿“汇总演练”第一版",
                                    "请修改文稿第一版", "查看材料“请试用助手草稿「汇总演练」第一版”"])
-def test_document_bypass_requires_one_literal_trial(prompt):
-    assert not drafts.explicit_sample(prompt)
+def test_compound_or_embedded_trial_cannot_authorize_itself(client, monkeypatch, prompt):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    mine = seed(client)
+    assert client.open(prompt).get("toolSession")
+    assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
+    assert not client.rows("SELECT 1 FROM skill_review_requests WHERE draft_id='" + mine["draft_id"] + "'")
 
 
 def test_numbered_trial_still_requires_management(client, monkeypatch):
@@ -95,7 +100,8 @@ def test_numbered_trial_still_requires_management(client, monkeypatch):
 
 @pytest.mark.parametrize("suffix", ["第 2 修订", "第 2 版", "第二版", "修订号 2", "第 1 修订和第 2 修订",
                                     "并修订", "并修订1处说明"])
-def test_sample_never_substitutes_a_different_revision_or_edits(client, suffix):
+def test_sample_never_substitutes_a_different_revision_or_edits(client, monkeypatch, suffix):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     mine = seed(client)
     client.open("请试用助手草稿“汇总演练”" + suffix)
     request = dict(**mine, profile="use", prompt="合成输入")
@@ -273,3 +279,106 @@ def test_transient_revisions_use_origin_without_saving_or_review_evidence(client
     assert results[0]["missing"] == ["合计"] and results[1]["missing"] == []
     assert saved() == initial
     client.finish("第二版覆盖了合计要求，均未保存。")
+
+
+def _completed_source(client, n):
+    """A legacy preview task already rendered on an earlier authenticated turn."""
+    from agentbridge.core import conversation_context as context
+    from agentbridge.core.store_transactions import store_transaction
+    from tests.support.native_tool_scenarios import mark_rendered
+
+    service = client.service
+    turn = client.open(f"演练记录 {n}")["turnId"]
+    client.finish(f"演练记录 {n} 完成。")
+    with store_transaction(client.store) as db:
+        row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+        task, _ = service.tasks.ensure_task(
+            user_subject=OWNER, agent_host=row["host"], host_task_key=f"sample:{n}",
+            origin_endpoint_id=client.eid, active_conversation_ref=client.cid, title=f"合成任务 {n}", connection=db)
+        tid = task["task_id"]
+        bid = service.skills.bind(OWNER, "oa-work-log", "preview", connection=db)
+        service.skills.attach(OWNER, tid, bid, connection=db)
+        binding = service.skills.binding(OWNER, bid, connection=db)
+        service.tasks.complete_task(user_subject=OWNER, task_id=tid, reason="synthetic", connection=db)
+        db.execute("""INSERT INTO conversation_business_tasks
+            (task_id,subject,conversation,epoch,code,kind,endpoint,host,instance,binding,content_hash)
+            VALUES(?,?,?,?,?,'preview',?,?,?,?,?)""",
+            (tid, OWNER, client.cid, row["epoch"], f"ABCD{n:04}", client.eid, row["host"], row["instance"],
+             bid, binding["snapshot"]["content_hash"]))
+        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (turn, tid))
+        db.execute("UPDATE conversation_turn_contexts SET version=? WHERE turn=?",
+                   (context._version(db, row, tid), turn))
+    mark_rendered(client)
+    return tid
+
+
+def test_five_current_visible_tasks_are_frozen_until_owner_approval(client, monkeypatch):
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+    from tests.support.web_items import present, post
+
+    grant_permissions(client.service.user_grants, OWNER, PERMISSIONS)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    ids = [_completed_source(client, i) for i in range(5)]
+    client.open("把前面几个任务提炼为方法")
+    listing, = client.call((drafts.LIST, {"includeSources": True}))
+    choices = listing["result"]["sources"]
+    assert len(choices) == 5 and not any(tid in str(choices) for tid in ids)
+    refs = [s["taskRef"] for s in sorted(choices, key=lambda x: x["ticket"])]
+    args = dict(proposal=PROPOSAL, taskRefs=refs)
+    with pytest.raises(ValueError):
+        drafts.validate(drafts.SAVE, dict(args, taskRefs=refs + [refs[0]]))
+    with pytest.raises(ValueError):
+        drafts.validate(drafts.SAVE, dict(args, taskRef=refs[0]))
+    bad, = client.call((drafts.SAVE, dict(args, taskRefs=[refs[0], refs[0]])))
+    assert bad["status"] != "confirmation_required"
+    proposed, = client.call((drafts.SAVE, args))
+    assert proposed["status"] == "confirmation_required"
+    client.finish("请核对五项来源。")
+    (item, body), = present(client.service, OWNER)
+    assert all(f"ABCD{i:04}" in item["summary"] for i in range(5))
+    assert all(ref not in item["summary"] for ref in refs)
+    approved = post(client.service, OWNER, body, decision="confirm")
+    assert approved["state"] == "completed"
+    did = approved["result"]["result"]["draft_id"]
+    source = client.service.skill_authoring.get(OWNER, did)["provenance"]
+    assert [task["task_id"] for task in source["tasks"]] == ids
+    monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", lambda *_: None)
+    client.open("用这些记录再生成一个草稿")
+    items, = client.call((drafts.LIST, {"includeSources": True}))
+    again = [s["taskRef"] for s in sorted(items["result"]["sources"], key=lambda x: x["ticket"])]
+    assert set(again).isdisjoint(refs)
+    job = confirm(client, (drafts.evaluations.GENERATE, dict(material="演练步骤", taskRefs=again)))
+    jid = job["result"]["job_id"]
+    payload, = client.rows("SELECT payload_json FROM skill_jobs WHERE job_id='" + jid + "'")
+    assert [task["task_id"] for task in json.loads(payload["payload_json"])["provenance"]["tasks"]] == ids
+    client.open("再列一下来源", turn_limits={"noHistory": True})
+    inaccessible, = client.call((drafts.LIST, {"includeSources": True}))
+    assert inaccessible["result"]["sources"] == []
+
+
+def test_host_chooses_method_version_and_log_followup_without_old_dispatch(client, monkeypatch):
+    from agentbridge.core import conversation_skills as skills
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+
+    grant_permissions(client.service.user_grants, OWNER, PERMISSIONS)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True, taihua=True)]))
+
+    def forbidden(*a, **kw):
+        pytest.fail("new turn entered the old assistant dispatcher")
+
+    monkeypatch.setattr(skills, "resolve", forbidden)
+    monkeypatch.setattr(skills.log_followups, "resolve", forbidden)
+    monkeypatch.setattr(skills, "read_logs", forbidden)
+    entry = next(i for i in skills.shared_catalog(client.service, OWNER)["items"]
+                 if i["profiles"].get("use", {}).get("conversation_mode") == "text")
+    for prompt in ("查团队日志，空的再找上一天，整理周报", "换成张三昨天的，并加上评论"):
+        view = client.open(prompt)["toolSession"]
+        assert view["prompt"] == prompt and "taihua_work_log_team_list" in {t["name"] for t in view["tools"]}
+        params = dict(kind="method", query=entry["id"], profile="use")
+        stale, = client.call(("search_context", dict(params, version="obsolete")))
+        assert stale["status"] == "invalid_arguments"
+        selected, = client.call(("search_context", dict(params, version=entry["version"])))
+        method, = selected["result"]["items"]
+        assert method["content"] and method["version"] == entry["version"]
+        client.finish("已参考助手说明，未查询日志。")
+    assert not client.rows("SELECT * FROM operations")

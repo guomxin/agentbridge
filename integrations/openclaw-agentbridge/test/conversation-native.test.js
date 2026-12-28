@@ -278,3 +278,20 @@ test('native schema and arguments preserve exact half hours across request diges
     } }] }, prompt, model));
   }
 });
+
+test("approved native pages remain paired with the same question through a tool group", () => {
+  const image = Buffer.from([255,216,255,10,12]).toString("base64");
+  const materials = [{text:"PDF 第 2 页",image}, {text:"表 1",image:""}];
+  for (const protocol of ["chat","responses"]) {
+    const snapshot = {...next, materials};
+    const {body,proof} = nativeRequest(snapshot, prompt, model, protocol);
+    const {messages,input} = JSON.parse(body);
+    const current = (messages || input).find(m => m.role === "user");
+    const parts = current.content;
+    assert.deepEqual(parts.map(p => p.text), [prompt, "PDF 第 2 页", undefined, "表 1"]);
+    assert.equal(parts[2].image_url.url || parts[2].image_url, "data:image/jpeg;base64," + image);
+    assert.notEqual(proof.payloadDigest, nativeRequest(next, prompt, model, protocol).proof.payloadDigest);
+    for (const invalid of [[], [{text:"1",image:"https://test.invalid/"}], [{...materials[0],extra:1}]])
+      assert.throws(()=>nativeRequest({...snapshot,materials:invalid},prompt,model,protocol));
+  }
+});

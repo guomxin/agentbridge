@@ -242,7 +242,7 @@ _BASE = (
     _tool(PROFILE, "查看当前可用的业务范围。"),
     _tool(CATALOG, "查看本人可用的业务助手和版本。"),
     _tool(DETAIL, "按目录中的 skill_id 查看助手模式。不会切换或启动助手。",
-          ["skill_id"], skill_id=_TEXT, profile=_TEXT),
+          ["skill_id"], skill_id=_TEXT, profile=_TEXT, version=dict(type="string", minLength=1, maxLength=128)),
     _tool("discover", "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。", domain=_TEXT, keywords={"type": "string", "maxLength": 256}),
     _tool("describe", "查看已授权函数的参数。", ["keys"],
           keys={"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True}),
@@ -260,6 +260,8 @@ def _available(key, limits):
     local, preview, no_send = (limits.get(k) for k in ("noFetch", "previewOnly", "noSend"))
     if limits.get("noHistory") and key in {"search_context", "read_context", "agentbridge_interaction_get", "agentbridge_task_cancel"}:
         return False
+    if key in ("draft_document", "propose_memory"):
+        return not (limits.get("noHistory") or preview)
     if key in proposal.KEYS:
         return True  # Local preview still works without business access.
     if local or preview or no_send:
@@ -275,6 +277,8 @@ def _available(key, limits):
                 return False
             if key in oa._MAY_MARK_READ or key.endswith("_session_status"):
                 return False
+    if local and key == "database_execute":
+        return not (preview or no_send)
     if local and key not in WATCH_KEYS and key != "oa_observation_progress":
         return domain(key) not in {"oa", "yuque", "smartlight", "taihua", "database"}
     return True
@@ -283,7 +287,8 @@ def _available(key, limits):
 def definitions(service, subject, token, route, *, limits=None):
     limits = limits or {}
     if limits.get("previewOnly") or limits.get("noFetch") or limits.get("noSend"):
-        route = dict(route, files=False, reports=False)
+        route = dict(route, files=False, reports=bool(route.get("reports") and not (
+            limits.get("previewOnly") or limits.get("noSend") or limits.get("noHistory"))))
     tools = list(_BASE)
     if route.get("autonomy"):
         from copy import deepcopy
@@ -295,12 +300,19 @@ def definitions(service, subject, token, route, *, limits=None):
         from . import conversation_tool_yuque
         tools.extend(conversation_tool_yuque.definitions(service, subject, token))
     for name in ("database", "oa", "smartlight", "operations", *ASSISTANT_DOMAINS):
-        if limits.get("noFetch") and name in {"smartlight", "database"}:
+        if limits.get("noFetch") and (name == "smartlight" or name == "database" and not route.get("reports")):
             continue
         if route.get(name) or name == "smartlight" and route.get("taihua"):
             for tool in _adapter(name).definitions(service, subject, token, route):
                 if not route.get(domain(tool["name"])):
                     raise PermissionError
+                if name == "database" and limits.get("noFetch"):
+                    from . import conversation_tool_reports as reports
+                    cap = tool["parameters"]["properties"]["capability"]
+                    cap["enum"] = sorted(set(cap["enum"]) & reports.CAPABILITIES)
+                    if tool["name"] != "database_execute" or not cap["enum"]:
+                        continue
+                    tool["description"] = "仅复用有效 CSV 或领取已有文件。" + reports.GUIDE
                 if tool["name"] == "agentbridge_interaction_get" and (limits.get("noFetch") or limits.get("previewOnly")):
                     fields = tool["parameters"]["properties"]
                     tool = dict(tool, description="只读本人交互状态。", parameters=dict(
@@ -342,13 +354,6 @@ def audience(service, token, tools, route, message=None):
     result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=None if route.get("autonomy") or not message else topic(message))
     if route.get("autonomy"):
         result["autonomy"] = True
-    if message and route.get("links") and not route.get("autonomy"):
-        from . import conversation_tool_choices as choices
-        if choices.selection(message):
-            # The explicit destination is not a new conversation topic. Only
-            # a verified previous list can supply an argument on this path.
-            result["topic"] = None
-            result["choice"] = True
     if "agentbridge_operation_list" in keys:
         result["operations"] = pin(service, route["subject"], token, "operations", route["host"])
     return result
@@ -367,7 +372,8 @@ def pin(service, subject, token, scope, host):
 
 def preflight(service, token, row, state, calls):
     from . import conversation_tool_progress, conversation_tool_proposal
-    conversation_tool_progress.preflight(state, calls)
+    if state.get("analysis"):
+        conversation_tool_progress.preflight(state, calls)
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
         conversation_media_lookup.check(state, calls)
@@ -430,7 +436,10 @@ def free_sql_listing(key, output):
 def revision(service, subject, token, route, tools):
     # The same schema can describe two different databases. Bind the initial
     # catalog to the actual sources and grant revisions, even before discovery.
-    parts = [service.skill_catalog_stamps(subject), tools]
+    # Native methods have individual version proofs. Other owners' catalog edits
+    # must not invalidate an unchanged function snapshot.
+    stamps = service.skill_catalog_stamps(subject)
+    parts = [stamps["permissionVersion"] if route.get("autonomy") else stamps, tools]
     if any(t["name"] == "database_execute" for t in tools):
         parts.append(_adapter("database").pin(service, subject, token, route))
     return digest(parts)
@@ -439,6 +448,9 @@ def revision(service, subject, token, route, tools):
 def validate(tools, key, args):
     if key not in tools or not isinstance(args, dict):
         raise ValueError
+    if key == "send_original" or key == "inspect_material" and "selections" in tools[key]["parameters"]["properties"]:
+        from . import conversation_tool_materials
+        return conversation_tool_materials.validate(key, args)
     if key == "inspect_material":
         from . import conversation_media_lookup
         return conversation_media_lookup.validate_inspect(args)
@@ -449,7 +461,7 @@ def validate(tools, key, args):
     if key == "analyze_results":
         from . import conversation_tool_analysis
         return conversation_tool_analysis.validate(key, args)
-    if key in ("search_context", "read_context"):
+    if key in ("search_context", "read_context", "propose_memory", "draft_document"):
         from . import conversation_tool_context
         return conversation_tool_context.validate(key, args)
     if key == "agentbridge_interaction_get":
@@ -527,9 +539,6 @@ def _visible(state):
         # Shared native sessions require a nonempty initial tool set. No
         # result references from an earlier generation are valid here.
         return {"read_result": state["index"]["read_result"]}
-    if state.get("choice"):
-        allowed = {"read_result"} if state["private"].get("selectedResult") else {"resolve_object"}
-        return {k: t for k, t in state["index"].items() if k in allowed}
     if state["route"].get("autonomy"):
         return state["index"]
     if state.get("private", {}).get("joined"):
@@ -542,6 +551,9 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     subject = row["subject"]
     tools = visible(state)
     validate(tools, key, args)
+    if key in ("inspect_material", "send_original") and state["private"].get("materials"):
+        from . import conversation_tool_materials
+        return conversation_tool_materials.execute(service, row, state, key, args)
     if key == "inspect_material":
         from . import conversation_media_lookup
         return conversation_media_lookup.inspect_material(state, args)
@@ -553,7 +565,7 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
         return output
     if key == resources.LIST:
         return resources.list_results(state, args)
-    if key in ("search_context", "read_context"):
+    if key in ("search_context", "read_context", "propose_memory", "draft_document"):
         from . import conversation_tool_context
         state["private"]["contextSource"] = True
         return conversation_tool_context.execute(service, row, state, key, args, token=token)
@@ -602,7 +614,8 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     if key == CATALOG:
         return {"items": projected}
     for entry, item in zip(entries, projected, strict=True):
-        if item["id"] == args["skill_id"] and ("profile" not in args or args["profile"] in item["profiles"]):
+        if (item["id"] == args["skill_id"] and args.get("version", item["version"]) == item["version"]
+                and ("profile" not in args or args["profile"] in item["profiles"])):
             return dict(item=item, description=public_mirror_text(entry["description"]) or "",
                         modes=[dict(profile=name, description=public_mirror_text(mode.get("description")) or "",
                                     needsSource=bool(mode.get("needs_source")), sourceCount=len(mode.get("sources") or []))

@@ -116,6 +116,8 @@ class PiRuntime:
             # An old worker must reject this mode, even if replaced after the readiness probe.
             payload["mode"] = "nativeStep"
             payload["native"] = {"protocol": self.native_protocol, "tools": native["tools"], "groups": native["groups"]}
+            if "materials" in native:
+                payload["native"]["materials"] = native["materials"]
         if streamable:
             if conversation_check is None or page is not None or central is not None or images or mode != "chat":
                 raise ValueError("Invalid streamable shared request")

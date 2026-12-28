@@ -129,11 +129,10 @@ def _meeting(state, key, args, raw):
              "busy_intervals": [_project(slot, "start_time end_time status_code status_label booked_by_name booked_by_department")
                                 for slot in room.get("busy_intervals", [])]}
             for room in raw["rooms"]]
-        if "oa_meeting_room_application_prepare" in state.get("index", {}):
-            for room in public["rooms"]:
-                if room.get("available") is True and room.get("room_name"):
-                    room["roomRef"] = _issue(state, "roomRef", room=room["room_name"],
-                                             start=args.get("start_time"), end=args.get("end_time"))
+        for room in public["rooms"]:
+            if room.get("available") is True and room.get("room_name"):
+                room["roomRef"] = _issue(state, "roomRef", room=room["room_name"],
+                                         start=args.get("start_time"), end=args.get("end_time"))
     else:
         public["items"] = [_project(row, "room_name room_capacity administrator_names meeting_name description "
             "applied_at start_time end_time audit_status audit_status_code audit_status_label usage_status_code usage_status_label")
@@ -244,6 +243,8 @@ def _workflow_detail(state, key, args, data, raw):
         "opinions": _opinions(detail.get("opinions", [])),
         "attachments": [_project(item, "name") for item in detail.get("attachments", [])],
     }
+    if detail.get("attachments") or detail.get("attachment_count"):
+        public["detail"]["attachmentCoverage"] = "仅有附件清单，未读取附件内容。"
     return public
 
 

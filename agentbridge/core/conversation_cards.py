@@ -118,10 +118,10 @@ def result_label(db, task, status):
         return state
     name = "OA 待办"
     try:
-        key = db.execute("SELECT command FROM conversation_pending WHERE task=? AND subject=?",
-                         (task["task_id"], task["subject"])).fetchone()
-        if key:
-            _, command = actions._load_command(db, task["subject"], task["task_id"], key[0])
+        from .conversation_pending import task_source
+        source = task_source(db, task["subject"], task["task_id"])
+        if source:
+            _, command = actions._load_command(db, task["subject"], task["task_id"], source["command"])
             labels = {WORKFLOW_NAMES[item["display_summary"]["profile"]] for item in command["selectedItems"]}
             if len(labels) == 1:
                 name = labels.pop()

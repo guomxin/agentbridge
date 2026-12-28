@@ -156,6 +156,7 @@ def test_b04_meeting_alias_and_visible_booking_owner_without_private_details(lab
             room_match=match, rooms=[room, dict(room_name="5层3#会议室", available=True)])):
         result = call(MEETING, room_name="三号会议室", **interval)["result"]
     assert result["room_match"] == match
+    assert "roomRef" not in result["rooms"][0] and len(result["rooms"][1]["roomRef"]) == 32
     assert result["rooms"][0]["busy_intervals"] == [slot]
     assert result["rooms"][0]["approval_requirement_code"] == "2"
     assert not result["rooms"][0]["requires_approval"] and "secret" not in json.dumps(result)
@@ -186,11 +187,17 @@ def test_b01_frozen_month_read_consent_and_detail_source(lab):
             _new(lab)[0](DETAIL, rowRef=ref)
         assert read.call_count == 1
         read.return_value = _ok(collection="sent", source_item=ITEM, detail=dict(text="首段", textOffset=0,
-            textRevision="secret-revision", nextTextOffset=2, fields=[dict(name="备注", value="https://example.invalid/secret")]))
+            textRevision="secret-revision", nextTextOffset=2, attachments=[dict(name="附件甲", id="secret")],
+            fields=[dict(name="备注", value="https://example.invalid/secret")]))
         state["confirmed"] = True  # Adapter contract after an authenticated decision.
         public = call(DETAIL, rowRef=ref, text_limit=2)["result"]
         assert public["detail"]["text"] == "首段" and "secret" not in json.dumps(public)
-        read.return_value["result"]["detail"].update(text="尾段", textOffset=2, nextTextOffset=None)
+        assert public["detail"]["attachments"] == [dict(name="附件甲")]
+        assert "未读取附件内容" in public["detail"]["attachmentCoverage"]
+        read.return_value["result"]["detail"].update(text="尾段", textOffset=2, nextTextOffset=None, textRevision="other")
+        with pytest.raises(PermissionError):
+            call(DETAIL, rowRef=ref, continueText=True)
+        read.return_value["result"]["detail"]["textRevision"] = "secret-revision"
         call(DETAIL, rowRef=ref, continueText=True)
         assert read.call_args.kwargs["arguments"] == dict(affair_id=ITEM["affair_id"], collection="sent",
                                                             text_offset=2, expected_text_revision="secret-revision")
@@ -293,7 +300,9 @@ def test_b03_b04_b18_reads_without_download_or_application(lab):
         read.return_value = _ok(rooms=[dict(room_name="会议室一", available=True, room_id="secret-room")],
                                 availability_evaluated=True, coverage=dict(status="complete"))
         rooms = call(MEETING, start_time="2026-12-02 13:00", end_time="2026-12-02 17:00", only_available=True)
-        assert rooms["result"]["rooms"] == [dict(room_name="会议室一", available=True, busy_intervals=[])]
+        room, = rooms["result"]["rooms"]
+        assert len(room.pop("roomRef")) == 32
+        assert room == dict(room_name="会议室一", available=True, busy_intervals=[])
         assert call(PROGRESS)["result"]["total"] > 0
         assert [c.kwargs["capability_name"] for c in read.call_args_list] == [
             "oa.document.certificate.search", "oa.meeting_room.availability.list"]

@@ -920,7 +920,6 @@ class WorkspaceStore:
             and (conversation.get("id") or "create" in conversation)
             and skill_trial is None
             and not continuation_task_id
-            and skill_choice is None
         ):
             # Decode and validate shared uploads before acquiring the global SQLite writer lock.
             from agentbridge.core import conversation_media
@@ -1023,8 +1022,6 @@ class WorkspaceStore:
                         if limits:
                             conversation["turnLimits"] = limits  # Include canonical controls in the dispatch digest.
                         if attachments:
-                            if skill_choice:
-                                raise ValueError("请单独上传共享附件。")
                             if prepared_shared_files is not None:
                                 shared_files = prepared_shared_files
                             else:

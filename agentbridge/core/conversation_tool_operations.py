@@ -15,6 +15,7 @@ GET = "agentbridge_operation_get"
 LIST = "agentbridge_operation_list"
 INTERACTION = "agentbridge_interaction_get"
 CANCEL = "agentbridge_task_cancel"
+_INTERACTION_PAGE = 20
 _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 _SYSTEMS = ("oa", "taihua", "smartlight", "yuque")
 _SCOPES = tuple(name + ":read" for name in _SYSTEMS) + ("oa:read:addressbook",)
@@ -22,7 +23,7 @@ _DATES = ("start_date", "end_date_exclusive")
 _ID = {"type": "string", "minLength": 1, "maxLength": 128}
 _DATE = {"type": "string", "format": "date"}
 _TOOLS = (
-    _tool(GET, "按本人提供或本轮列表返回的 operation_id 查询操作状态。状态未知不可重做。",
+    _tool(GET, "按本人可见记录的 operation_id 查询操作状态。状态未知不可重做。",
           ["operation_id"], operation_id=_ID),
     _tool(LIST, "分页查看本人可核验的操作，按系统和北京时间筛选，结束日不含。续页保留条件。只给状态，不代表业务已核验。",
           limit={"type": "integer", "minimum": 1, "maximum": 100}, cursor=_ID,
@@ -45,8 +46,8 @@ def definitions(service, subject, credential, route):
         return []
     tools = list(_TOOLS)
     if route.get("autonomy") and route.get("trustedCards") and enabled("presentation-use"):
-        fields = dict(taskRef=_REF)
-        hint = "查看本会话最近 20 个交互状态，或传 taskRef 复核一项。"
+        fields = dict(taskRef=_REF, offset=dict(type="integer", minimum=0))
+        hint = "分页查看本会话交互状态，续页传 offset=nextOffset，或仅传 taskRef 复核一项。"
         if enabled("task-actions"):
             grants = service.user_grants.get(subject) or {}
             if route.get("oa") and "oa:read" in scopes and "oa.workflow.read" in grants.get("permissions", ()):
@@ -76,7 +77,9 @@ def pin(service, subject, credential, route):
 
 def validate(key, args):
     if key in (INTERACTION, CANCEL):
-        if key == INTERACTION and not args:
+        if key == INTERACTION and set(args) <= {"offset"}:
+            if type(args.get("offset", 0)) is not int or args.get("offset", 0) < 0:
+                raise ValueError
             return
         ref = args.get("taskRef")
         if not isinstance(ref, str) or len(ref) != 32 or any(c not in "0123456789abcdef" for c in ref):
@@ -158,20 +161,11 @@ def _page(private, args):
     return scope, page["after"]
 
 
-def _known(private, prompt, oid):
-    return oid in private.get("seen", {}) or oid in prompt
-
-
 def preflight_group(state, calls):
     private = state["private"].get("operations", {})
-    listing = any(c["key"] == LIST for c in calls)
     for call in calls:
-        args = call["args"]
         if call["key"] == LIST:
-            _page(private, args)
-        elif call["key"] == GET and listing and not _known(private, state["view"]["prompt"], args["operation_id"]):
-            # A sibling list call cannot establish a new reference for this group.
-            raise ValueError
+            _page(private, call["args"])
 
 
 def _interactions(service, row, state, key, args):
@@ -186,18 +180,24 @@ def _interactions(service, row, state, key, args):
         return {"status": "not_found"}
     tid = selected and selected[0]
     items, positions = [], {}
+    skip = args.get("offset", 0)
     with store_transaction(service.tasks) as db:
         query = """SELECT b.task_id,a.turn,o.ticket,b.log_date FROM conversation_business_tasks b JOIN agent_tasks t USING(task_id)
             LEFT JOIN conversation_actions a ON a.task_id=b.task_id AND a.kind='card'
             LEFT JOIN conversation_turns o ON o.id=a.turn
             WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND (? IS NULL OR b.task_id=?)
             AND b.kind IN ('controlled','single','batch','fill')
-            ORDER BY t.created_at DESC,b.task_id LIMIT 20"""
+            ORDER BY t.created_at DESC,b.task_id"""
         for task_id, turn, ticket, day in db.execute(query, (row["subject"], row["conversation"], row["epoch"], tid, tid)):
             try:
                 task = tasks.describe(db, service, row, task_id=task_id)
             except (KeyError, PermissionError):
                 continue
+            if skip:
+                skip -= 1
+                continue
+            if len(items) == _INTERACTION_PAGE:
+                return dict(status="succeeded", result=dict(items=items, nextOffset=args.get("offset", 0) + len(items)))
             # Match card order in the original manifest, including canceled siblings.
             if turn and task_id not in positions:
                 cards = (a for a in conversation_actions.rows(db, turn) if a["kind"] == "card")
@@ -320,11 +320,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         return _change(service, host, credential, row, state, args, check_current)
     if key in (INTERACTION, CANCEL):
         return _interactions(service, row, state, key, args)
-    private = state["private"].setdefault("operations", {"seen": {}, "pages": {}})
+    private = state["private"].setdefault("operations", {"pages": {}})
     if key == GET:
-        oid = args["operation_id"]
-        if not _known(private, state["view"]["prompt"], oid):
-            return {"status": "not_found"}
         item = next(_rows(service, subject, credential, args, None), None)
         if not item:
             return {"status": "not_found"}
@@ -338,6 +335,5 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             last = items[-1]
             private["pages"][cursor] = dict(scope=scope, after=[last["created_at"], last["operation_id"]])
             break
-        private["seen"][item["operation_id"]] = True
         items.append(item)
     return {"status": "succeeded", "result": dict(items=items, next_cursor=cursor, count=len(items))}

@@ -273,7 +273,7 @@ def _project(raw, cap, arguments, private):
 def _prepare(service, subject, credential, row, state, key, args, *, before_query=None):
     validate(key, args)
     limits = state.get("limits", {})
-    if limits.get("noFetch"):
+    if limits.get("noFetch") and (key != EXECUTE or args["capability"] not in reports.CAPABILITIES):
         raise PermissionError
     allowed = allowed_capabilities(state)
     if not allowed or subject != row["subject"]:
@@ -288,6 +288,8 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
     if cap not in allowed:
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
     if cap in reports.CAPABILITIES:
+        if limits.get("noSend") or limits.get("previewOnly"):
+            raise PermissionError
         original = reports.require_original(state, row, args)
         sid = original["source_id"]
         if (args.get("source_id", sid) != sid or sid not in sources

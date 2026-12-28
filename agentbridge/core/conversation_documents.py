@@ -110,7 +110,7 @@ def describe(db, turn):
     entry = db.execute(
         """SELECT * FROM conversation_documents WHERE turn=? AND state!='pending'""", (turn["id"],)
     ).fetchone()
-    if entry and entry["digest"] == _digest(turn) and not (turn["attempt"] and output.no_draft(turn["answer"])):
+    if entry and entry["digest"] == _digest(turn) and not output.blocked(db, turn):
         return {"id": entry["document"], "version": entry["ordinal"], "state": entry["state"]}
 
 
@@ -147,13 +147,32 @@ def _reserve(db, turn, parent=None, *, expected=None):
     )
 
 
+def draft(db, service, row, parent):
+    """Only the accepted final answer can occupy a version, never tool calls."""
+    if not enabled("document-edit"):
+        raise PermissionError
+    if parent:
+        row = dict(row, context=intake.at_head(db, row))
+        versions = _versions(db, service, row)
+        base = next((v for v in versions if v["id"] == parent), None)
+        if not base or not scope.delivered(db, row, base):
+            raise PermissionError
+        expected = scope.expected(db, row, base, versions)
+        _point(db, row, base, "edit")
+        _reserve(db, row["id"], base, expected=expected if expected == parent else None)
+    else:
+        _reserve(db, row["id"])
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.nativeDocument',1)
+                  WHERE turn=?""", (row["id"],))
+
+
 def completed(db, row, answer):
     v = db.execute(
         "SELECT * FROM conversation_documents WHERE turn=? AND state='pending'", (row["id"],)
     ).fetchone()
     if not v:
         return
-    if row["state"] == "running" and row["attempt"] and (
+    if not output.native(db, row["id"]) and row["state"] == "running" and row["attempt"] and (
         output.no_draft(answer) or output.lost_identifiers(db, row, v, answer)
     ):
         output.decline(db, row["id"])
@@ -186,7 +205,7 @@ def _point(db, row, original, kind):
     )
 
 
-def plan(db, service, claim, *, writer=False, index_only=False):
+def plan(db, service, claim, *, writer=False):
     """Resolve a quote/version before admitting any model work. Return a direct decision or one exact pair."""
     row = claim.row
     ctx = row.get("context")
@@ -204,20 +223,6 @@ def plan(db, service, claim, *, writer=False, index_only=False):
     if readonly and (not autonomous or not selected):
         return None, None
     create, edit = bool(_CREATE.search(text)), bool(CHANGE.search(text))
-    if autonomous:
-        # A revision can refer to the latest draft by its structure or purpose.
-        # Reuse the same title, presentation, lineage and optimistic head checks.
-        edit |= bool(
-            re.search(r"周报|报告|文稿|通知|简报|原文|上版|这版|上一版", text)
-            and re.search(r"更新|补齐|续写|续上|沿用|修订|增补|接着写", text)
-            and not re.search(r"(?:不|别|勿|不要|禁止)(?:再)?(?:更新|补齐|续写|修订|增补)", text)
-        )
-    if index_only:
-        # Retain local draft lineage until I40. No commands, switching or direct answers.
-        from .conversation_intent import _NEGATE_EDIT
-        if (not (create or edit or selected) or _NEGATE_EDIT.search(text)
-                or _SAVE.fullmatch(text) or scope.RENAME.fullmatch(text) or text == "恢复上一版"):
-            return None, None
     if selected:
         quoted = intake.source(db, row, selected)
         if not quoted:
@@ -252,7 +257,7 @@ def plan(db, service, claim, *, writer=False, index_only=False):
     if (create or edit or scope.RENAME.fullmatch(text) or _SAVE.fullmatch(text)
             or text.startswith(("切回文稿", "恢复上一版"))) and not enabled("document-edit"):
         return direct("文稿编辑已暂停。", "decline", "document_paused"), None
-    only = not index_only and compaction.only_current(text)
+    only = compaction.only_current(text)
     if only and selected:
         return direct("本轮限定只用当前文字，请取消引用或明确改用所选原文。", "clarify", "reference_conflict", purpose="document"), None
     if only:
@@ -326,7 +331,7 @@ def plan(db, service, claim, *, writer=False, index_only=False):
         saved = quote or _text(db, service, row, intake.previous_ticket(row))
         if not saved:
             return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
-        if saved["attempt"] and output.no_draft(saved["answer"]):
+        if output.blocked(db, saved):
             return direct(output.NO_DRAFT, "reselect", "document_reselect", purpose="document"), None
         entry = describe(db, saved)
         if not entry:

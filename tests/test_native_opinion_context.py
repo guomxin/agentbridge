@@ -202,3 +202,37 @@ def test_opinion_proposal_requires_this_original_observation(lab, shared_oa, edi
             assert json.loads(draft[0]) == {"opinion": "本人已改"}
         else:
             assert not draft
+
+
+def test_choose_visible_approvals_out_of_order_and_adopt_only_the_observed_card(
+        lab, shared_oa, editor, monkeypatch, ephemeral_key):
+    from agentbridge.core.conversation_tool_operations import INTERACTION
+    app, task, sid = editor
+    for i in range(2):
+        lab.oa.add_affair("synthetic-approval-" + str(i), profile="missed_punch")
+        shared_oa(prior.cases.QUERY)
+        assert shared_oa("办理最近清单第" + str(i + 4) + "条")[1]
+    client, _ = _open(lab, monkeypatch, "把其中两份的材料对照看看。")
+    from agentbridge.core import conversation_tool_operations
+    monkeypatch.setattr(conversation_tool_operations, "_INTERACTION_PAGE", 2)
+    listing, = client.call((INTERACTION, {}))
+    last, middle = [v["taskRef"] for v in listing["result"]["items"]]
+    offset = listing["result"]["nextOffset"]
+    page, = client.call((INTERACTION, dict(offset=offset)))
+    first, = [v["taskRef"] for v in page["result"]["items"]]
+    assert "nextOffset" not in page["result"]
+    read, = client.call(("search_context", dict(kind="approval", approvalRefs=[last, first])))
+    assert [v["taskRef"] for v in read["result"]["items"]] == [last, first]
+    assert sid not in str(read) and task["task_id"] not in str(read)
+    opinion = "建议补充核实。"
+    for ref, status in ((middle, "invalid_arguments"), (first, "confirmation_required")):
+        result, = client.call((INTERACTION, dict(taskRef=ref, action="adoptOpinion", opinion=opinion)))
+        assert result["status"] == status, result
+    client.finish("请核对拟定意见。")
+    owner = prior.cases.OWNER
+    (item, body), = present(lab.service, owner)
+    assert task["code"] in item["summary"]
+    assert post(lab.service, owner, body, decision="confirm")["state"] == "completed"
+    issued = lab.service.field_submissions.create_presentation(
+        sid, user_subject=owner, endpoint_id=lab.account["endpoint_id"])
+    assert app.open(sid, presentation_id=issued["presentation_id"])["state"]["values"]["opinion"] == opinion

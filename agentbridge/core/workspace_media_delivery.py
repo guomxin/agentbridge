@@ -1,6 +1,6 @@
 """Per-original Workspace media delivery, with an explicit handoff from legacy senders."""
 import base64
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from uuid import uuid4
@@ -47,6 +47,96 @@ def enqueue(db,dispatch,entry,images):
              json.dumps(_manifest(image),sort_keys=True),actions._now().isoformat()))
 
 
+def target(db, service, row):
+    from . import conversations as conv
+    subject, source = row["subject"], row["endpoint"]
+    if row["channel"] != "web":
+        raise PermissionError
+    members = conv.members(db, row["conversation"])
+    routes = conv.endpoints(db, subject)
+    choices = [r for eid, r in routes.items() if r["channel"] == "telegram" and
+               r["hostType"] == row["host"] and r["instanceId"] == row["instance"]
+               and conv._matches(r, members.get(eid))]
+    if len(choices) != 1 or not conv._matches(routes.get(source), members.get(source)):
+        raise PermissionError
+    eid = choices[0]["id"]
+    pair = query.pair(db, subject, source, eid, endpoint_instances(db, subject))
+    if not pair or not query.registered(db, subject, row["host"], (row["host"], row["instance"]), pair[0]["token_id"]):
+        raise PermissionError
+    return dict(endpoint=eid, generation=members[eid], binding=pair[0]["_binding_hash"], proof=pair[1],
+                token=pair[0]["token_id"], grant=service.user_grants.get(subject)["revision"])
+
+
+def _original(item, ordinal):
+    return dict(attachment_id=item["id"], ordinal=ordinal, filename=item["name"], byte_size=item["size"],
+                content_type=item["mime"], content_hash=item["sha"],
+                expires_at=datetime.fromtimestamp(item["expires"], timezone.utc).isoformat())
+
+
+def _digest(frozen, job):
+    from .conversation_tool_catalog import digest
+    return digest([frozen, job["item_count"], job["ordinal"], job["attachment_id"], job["resource_json"]])
+
+
+def queue_originals(db, service, row, action, frozen, files):
+    from . import conversation_actions as ledger, conversation_media as media
+    if not media.enabled("files") or target(db, service, row) != frozen:
+        raise PermissionError
+    qid, subject = "original:" + action["action_id"], row["subject"]
+    candidates = [(frozen["endpoint"], row["host"], frozen["token"])]
+    if not query._pin_destination(db, qid, subject, row["endpoint"], candidates, endpoint_instances(db, subject)):
+        raise PermissionError
+    dispatch = dict(user_subject=subject, origin_endpoint_id=row["endpoint"], agent_host=row["host"],
+                    dispatch_id=row["dispatch"])
+    enqueue(db, dispatch, dict(entry_id=qid), [_original(item, i) for i, item in enumerate(files)])
+    jobs = db.execute(_JOIN + " WHERE d.question_id=? ORDER BY d.ordinal", (qid,)).fetchall()
+    for job, item in zip(jobs, files, strict=True):
+        media._read(db, item)
+        digest = _digest(frozen, job)
+        aid = ledger._new(db, row, action["call_id"], "original", "pending", digest, item=job["ordinal"] + 1,
+                          expires=min(action["expires"], item["expires"]))
+        child = next(a for a in ledger.rows(db, row["id"]) if a["action_id"] == aid)
+        ledger.ensure_receipt(db, child, frozen["endpoint"], frozen["generation"], proof=job["delivery_id"])
+        ledger.record_effect(db, subject, aid, [aid, job["ordinal"]], "original", digest)
+
+
+def _shared_original(db, service, row, read_body):
+    from . import conversation_media as media, conversation_decisions as decisions
+    turn = db.execute("""SELECT t.*,a.request_hash FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
+        JOIN conversation_item_receipts r ON r.action_id=a.action_id JOIN conversation_actions p ON p.turn=a.turn
+        AND p.call_id=a.call_id AND p.kind='confirm' AND p.state='completed'
+        WHERE p.action_id=? AND a.kind='original' AND a.item=? AND r.endpoint=? AND r.proof=?
+        AND a.state='pending' AND a.expires>? AND t.state='answered' AND t.subject=? AND t.dispatch=?""",
+        (row["question_id"][9:], row["ordinal"] + 1, row["endpoint_id"], row["delivery_id"],
+         actions._now().timestamp(), row["subject"], row["dispatch_id"])).fetchone()
+    if not turn or not media.enabled("files") or not decisions.permitted(db, service, turn, {"audience": "web"}):
+        return
+    try:
+        frozen = target(db, service, turn)
+        item = media._source(db, turn, ref=row["attachment_id"])
+        image = _manifest(_original(item, row["ordinal"]))
+        if (row["resource_json"] != json.dumps(image, sort_keys=True)
+                or turn["request_hash"] != _digest(frozen, row)):
+            return
+        if read_body:
+            image["contentBase64"] = base64.b64encode(media._read(db, item)).decode("ascii")
+        return image
+    except (ValueError, PermissionError, KeyError):
+        return
+
+
+def _receipt(db, did):
+    row = db.execute("SELECT state,receipt FROM workspace_media_deliveries WHERE delivery_id=?", (did,)).fetchone()
+    if row["state"] in ("sent", "rejected", "unavailable", "unknown"):
+        params = (row["state"], row["receipt"], actions._now().timestamp(), did)
+        db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=?
+            WHERE proof=? AND kind='original' AND state='pending'""", params)
+        for table in ("conversation_actions", "conversation_effects"):
+            db.execute(f"""UPDATE {table} SET state=?,updated=? WHERE action_id IN
+                (SELECT action_id FROM conversation_item_receipts WHERE proof=? AND kind='original')""",
+                (row["state"], params[2], did))
+
+
 def _handoff(db,row):
     """Acquire only an original item which no legacy sender ever claimed."""
     legacy=db.execute('''SELECT state,attempt_count FROM notification_outbox
@@ -87,6 +177,8 @@ def _current(db,row,*,read_body,service):
     current=query.pair(db,row['subject'],row['source'],row['endpoint_id'],endpoint_instances(db,row['subject']))
     if not current or (current[1],current[0]['_binding_hash'])!=(row['pair_proof'],row['endpoint_hash']):
         return None
+    if row["question_id"].startswith("original:"):
+        return _shared_original(db, service, row, read_body)
     image=db.execute('''SELECT i.*,q.payload_json,q.text FROM timeline_attachments i
         JOIN agent_host_dispatches d ON d.dispatch_id=? AND d.user_subject=i.user_subject
             AND d.message_key=i.message_key AND d.agent_host=? AND d.instance_id=? AND d.origin_endpoint_id=?
@@ -131,10 +223,13 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
         if (not query.registered(db,subject,host,scope,token) or
                 not permits_delivery(db, host, subject, instance, endpoint, token, pairing_protocol)):
             return []
-        db.execute('''UPDATE workspace_media_deliveries SET state='unknown',outcome='sending_timeout'
+        expired = db.execute('''UPDATE workspace_media_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE state='sending' AND due<=? AND question_id IN
-            (SELECT question_id FROM workspace_query_destinations WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=?)''',
+            (SELECT question_id FROM workspace_query_destinations WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=?) RETURNING delivery_id,question_id''',
             (now.isoformat(),subject,host,scope[1],endpoint,token))
+        for did, qid in expired.fetchall():
+            if qid.startswith("original:"):
+                _receipt(db, did)
         rows=db.execute(_JOIN+''' WHERE p.subject=? AND p.host=? AND p.instance=? AND p.endpoint_key=? AND p.token_id=?
             AND d.state IN ('pending','leased','retry_wait') AND d.due<=?
             AND NOT EXISTS(SELECT 1 FROM workspace_media_deliveries previous WHERE previous.question_id=d.question_id
@@ -146,8 +241,10 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
                 continue
             if row['attempt']>=5 or not _current(db,row,read_body=False,service=service):
                 db.execute("UPDATE workspace_media_deliveries SET state='unavailable' WHERE delivery_id=?",(row['delivery_id'],))
+                if row["question_id"].startswith("original:"):
+                    _receipt(db, row["delivery_id"])
                 continue
-            if row['attempt']==0 and not _handoff(db,row):
+            if not row["question_id"].startswith("original:") and row['attempt']==0 and not _handoff(db,row):
                 db.execute("UPDATE workspace_media_deliveries SET state='legacy' WHERE delivery_id=?",(row['delivery_id'],))
                 continue
             due=(now+timedelta(seconds=max(5,min(300,lease)))).isoformat()
@@ -166,7 +263,14 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
         if not row or tuple(row[x] for x in ('subject','host','instance','endpoint_key','token_id','pair_proof','attempt'))!=expected:
             return {key:False}
         if action=='ack':
-            return {key:query.settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)}
+            shared = row["question_id"].startswith("original:")
+            if shared and receipt is not None and db.execute("""SELECT 1 FROM conversation_item_receipts
+                    WHERE endpoint=? AND message_id=? AND proof<>?""", (row["endpoint_id"], receipt, delivery_id)).fetchone():
+                return {key: False}
+            settled = query.settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)
+            if settled and shared:
+                _receipt(db, delivery_id)
+            return {key: settled}
         if (any(x is not None for x in (outcome,receipt,retry_after_seconds)) or row['state']!='leased'
                 or not permits_delivery(db, host, subject, instance, endpoint_key, token_id, pairing_protocol)
                 or actions._date(row['due'])<=actions._now() or not query.registered(db,subject,host,(host,row['instance']),token_id)):

@@ -1,14 +1,8 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "dataCompatibility": "reviewed-schema-transition",
+  "dataCompatibility": "no-migration",
   "compatibleFrom": [
-    "8507e75c91ad"
+    "cf8cb4865de9"
   ],
-  "schemaTransitions": {
-    "agentbridge.db": {
-      "beforeSha256": "58e11bdd477cc4dec731a5c7ec0271256ea9c1e457f701b0007331bd3853fd4e",
-      "afterSha256": "ab35859a6aea0ec9aef6cd40405b2d1286906893015034a38d0a873f8c717382"
-    }
-  },
-  "reason": "Slice 2 adds actions, effects and per-item receipts. Existing tables and the other three databases are unchanged."
+  "reason": "Slice 3 keeps all four schemas and user versions unchanged from slice 2."
 }

@@ -222,7 +222,7 @@ def _field(sheet, strings, number):
 
 
 def process(raw, page, operation):
-    _require(operation in ("inspect", "lookup", "inventory"))
+    _require(operation in ("inspect", "lookup", "inventory", "structure", "sheet"))
     parts = _archive(raw)
     order = _package(parts)
     _require(1 <= page <= len(order))
@@ -231,6 +231,12 @@ def process(raw, page, operation):
         for item in parts[STRINGS]:
             _require(item.tag == MAIN + "si")
             strings.append(_text(item))
+    if operation in ("structure", "sheet"):
+        tables = [_rows(parts[path], strings) for path in order]
+        _require(sum(len(t) - 1 for t in tables) <= MAX_ROWS)
+        if operation == "structure":
+            return {"pages": len(order)}
+        return dict(pages=len(order), method="xlsx", sheet=page, rows=tables[page - 1])
     tables = [_field(parts[path], strings, i) for i, path in enumerate(order, 1)]
     _require(sum(map(len, tables)) <= MAX_ROWS)
     if operation == "inspect":

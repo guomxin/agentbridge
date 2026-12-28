@@ -395,9 +395,10 @@ def _process(raw, mime, page, operation):
         raise Refuse("size")
     if mime == "text/plain":
         return _plain(raw, page, operation)
-    if mime not in FORMATS or operation not in {"inspect", "text", "render"}:
+    if mime not in FORMATS or operation not in {"inspect", "text", "render", "mixed"}:
         raise Refuse("type")
     count = 1
+    layer = None
     if mime == "application/pdf":
         import pypdfium2 as pdf
 
@@ -422,13 +423,15 @@ def _process(raw, mime, page, operation):
             with closing(doc[page - 1]) as selected:
                 w, h = selected.get_size()
                 _area(w, h)
-                if operation == "text":
+                if operation in ("text", "mixed"):
                     with closing(selected.get_textpage()) as textpage:
                         if textpage.count_chars() > MAX_CHARS * 2:
                             raise Refuse("length")
                         text = textpage.get_text_bounded()
                         if text and text.strip():
-                            return {"pages": count, **_text(text, "pdf", [], [w, h])}
+                            layer = _text(text, "pdf", [], [w, h])
+                            if operation == "text":
+                                return {"pages": count, **layer}
                 scale = min(2.0, MAX_EDGE / max(w, h))
                 with closing(selected.render(scale=scale)) as bitmap:
                     image = bitmap.to_pil().convert("RGB")
@@ -441,6 +444,13 @@ def _process(raw, mime, page, operation):
         image.thumbnail((MAX_EDGE, MAX_EDGE))
     if operation == "text":
         return {"pages": count, **_ocr(image)}
+    if operation == "mixed" and not layer:
+        try:
+            layer = _ocr(image)
+        except Refuse as exc:
+            if str(exc) not in {"empty", "unclear"}:
+                raise
+            layer = {"method": "no-text"}
     # Render only a single static raster. No original bytes, EXIF, URLs or PDF
     # object graph leave this process. No fallback or partial upload.
     output = io.BytesIO()
@@ -452,6 +462,7 @@ def _process(raw, mime, page, operation):
         "pages": count,
         "method": "jpeg",
         "coverage": "rendered-page",
+        **({"layer": layer} if layer else {}),
         "size": image.size,
         "content": base64.b64encode(output.getvalue()).decode("ascii"),
     }

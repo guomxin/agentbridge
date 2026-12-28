@@ -104,7 +104,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     if (shared && webpEntry(state)) picker.accept += ",image/webp";
     if (sheetEntry(state)) {
       picker.accept += ",.xlsx," + XLSX;
-      attach.title += "。Excel 限 256 KiB、8 张可见工作表、共 32 行数据。首行填写设备编号或设备编码，纯文本，无公式。";
+      attach.title += "。Excel 限 256 KiB、8 张可见工作表、共 32 行数据，纯文本，无公式。";
     }
     attach.disabled = picker.disabled = Boolean(trial || input.disabled);
     if (shared) attach.setAttribute("aria-disabled", String(attach.disabled));
@@ -206,10 +206,9 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     }
     const files = [...(fileList || [])];
     const sheetHost = sheetEntry(state);
-    if ((sheetHost && files.some(file => normalizedImageType(file) === XLSX) ||
-         state.composerAttachments.some(item => item.mimeType === XLSX)) &&
-         files.length + state.composerAttachments.length !== 1) {
-      toast("请单独添加一份 Excel 表格。", true, "image-limit");
+    if (sheetHost && files.filter(file => normalizedImageType(file) === XLSX).length +
+        state.composerAttachments.filter(item => item.mimeType === XLSX).length > 1) {
+      toast("每次可添加一份 Excel 工作簿。", true, "image-limit");
       return;
     }
     if (files.length > available) {
@@ -245,8 +244,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         scope.assertCurrent();
         if (generation !== attachmentGeneration || state.composerSkillTrial) return;
         if (shared && webpHost && webpHost !== webpEntry(state)) return;
-        if (sheet && (sheetHost !== sheetEntry(state) || state.composerAttachments.length) ||
-            state.composerAttachments.some(item => item.mimeType === XLSX)) return;
+        if (sheet && (sheetHost !== sheetEntry(state) ||
+            state.composerAttachments.some(item => item.mimeType === XLSX))) return;
         // Parallel paste/drop events share the same attachment budget.
         const bytes = state.composerAttachments.reduce((total, item) => total + item.size, 0);
         if (state.composerAttachments.length >= MAX_COMPOSER_IMAGES ||
@@ -335,7 +334,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       if (shared) {
         preview.className += " shared-file-chip";
         image.textContent = attachment.fileName;
-        image.title = attachment.mimeType === XLSX ? "仅支持核对设备字段，原件不会发给模型"
+        image.title = attachment.mimeType === XLSX ? "仅在本人确认后读取指定工作表，原件不会发给模型"
           : "仅保存到本会话，需另选页码才能提取或发给模型";
       } else {
         image.src = attachment.dataUrl;
@@ -364,7 +363,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       note.className = "shared-file-note";
       note.textContent = "仅保存 24 小时。不会自动发送给模型或 Bot。";
       if (state.composerAttachments.some(item => item.mimeType === XLSX))
-        note.textContent = "仅保存 24 小时。首行填设备编号或设备编码，如 A1，下方如 A2 填文本值。支持多表。确认后才查询智慧照明。";
+        note.textContent = "仅保存 24 小时。支持多表，按 A1、A2 等原坐标显示。本人确认后才提供指定表内容。";
       container.append(note);
     }
   }
@@ -403,7 +402,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       textarea.value.trim() ||
       (attachments.length > 0 ? state.conversation?.activeId ? "上传共享附件" : "请处理附加图片中的内容。" : "");
     if (!message) return;
-    const shared = Boolean(state.conversation?.activeId);
+    const shared = Boolean(state.conversation?.activeId || state.conversation?.create || state.conversation?.capabilities?.unified);
     if (form.querySelector?.("#turn-limits input:checked") && (!shared || trial || attachments.length)) {
       toast("本轮限制仅用于会话文字提问，请移除附件或取消短试用。", true);
       return;
@@ -418,10 +417,6 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     }
     if (attachments.some(item => (item.sharedConversation || null) !== (state.conversation?.activeId || null))) {
       toast("附件所属会话已改变，请移除后重新选择。", true);
-      return;
-    }
-    if (shared && attachments.length && state.composerSkillChoice) {
-      toast("请单独添加共享附件。", true);
       return;
     }
     if (trial && (attachments.length || message.length > 3000)) {

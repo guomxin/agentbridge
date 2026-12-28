@@ -165,6 +165,15 @@ def test_single_part_telegram_proof_and_web_selection_require_identical_fresh_ta
         endpoint = target["endpoint_id"]
         row = {"subject": OWNER, "channel": "telegram", "endpoint": endpoint, "created": time.time() + 2,
                "context": {"options": {"inbound": 95, "presentedBefore": time.time() + 1}}}
+        native = dict(row, id="synthetic", context=dict(options=dict(row["context"]["options"], unmatchedReply=91)))
+        reference = events.digest_reference(service, db, native)
+        assert "第 2 项" in reference and event["id"] not in reference
+        assert not db.execute("SELECT 1 FROM workspace_notification_reads").fetchone()
+        assert not events.digest_reference(service, db, dict(native, endpoint="another"))
+        if web:
+            selected = events.web_digest_selection(service, db, OWNER, acct["account_id"], event["id"], 2)
+            assert '"number": 2' in events.digest_reference(
+                service, db, dict(row, channel="web", context=dict(options=dict(digestSelection=selected))))
         assert not events.digest_selection(service, db, row, 92, "办理第 1 项")
         assert not events.digest_selection(service, db, {**row, "endpoint": "another"}, 91, "办理第 1 项")
         assert events.digest_selection(service, db, row, 91, "办理第 3 项")["error"]

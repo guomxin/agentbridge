@@ -163,6 +163,17 @@ async def validate(host,record,key,*,opened=None):
     return body
 
 
+def reply_target(msg, bot):
+    ref = msg.get("reply_to_message")
+    if (bot and isinstance(ref, dict) and type(ref.get("message_id")) is int
+            and type(msg.get("message_id")) is int and 0 < ref["message_id"] < msg["message_id"]
+            and isinstance(ref.get("from"), dict) and ref["from"].get("id") == bot and ref["from"].get("is_bot") is True
+            and isinstance(ref.get("chat"), dict) and ref["chat"].get("type") == "private"
+            and ref["chat"].get("id") == msg.get("chat", {}).get("id")
+            and not any(k in ref for k in ("forward_origin", "via_bot", "sender_chat", "business_connection_id"))):
+        return ref["message_id"]
+
+
 def _intent(msg, bot=None):
     from agentbridge.core.chat_mirror import public_mirror_text
     from .telegram_media import MEDIA_FIELDS, shared_intake
@@ -180,18 +191,12 @@ def _intent(msg, bot=None):
         return {"kind": "limitedText", "turnLimits": limits, "inputHash": hashlib.sha256(text.encode()).hexdigest(),
                 "bodyHash": hashlib.sha256(body.encode()).hexdigest()}
     if any(key in msg for key in MEDIA_FIELDS):
-        return shared_intake(msg)[0]
+        return shared_intake(msg, bot)[0]
     from agentbridge.core.conversation_commands import SLASH
     ordinary = not text.startswith("/") or text in SLASH
     if "reply_to_message" in msg and ordinary and public_mirror_text(text, maximum=20000):
-        ref = msg["reply_to_message"]
-        if (isinstance(ref, dict) and type(ref.get("message_id")) is int and 0 < ref["message_id"] < msg["message_id"]
-                and isinstance(ref.get("from"), dict) and ref["from"].get("id") == bot and ref["from"].get("is_bot") is True
-                and isinstance(ref.get("chat"), dict) and ref["chat"].get("type") == "private"
-                and ref["chat"].get("id") == msg["chat"]["id"]
-                and not any(k in ref for k in ("forward_origin", "via_bot", "sender_chat", "business_connection_id"))):
-            return {"kind":"text", "inputHash":hashlib.sha256(text.encode()).hexdigest(),
-                    "replyTo":ref["message_id"]}
+        if target := reply_target(msg, bot):
+            return {"kind":"text", "inputHash":hashlib.sha256(text.encode()).hexdigest(), "replyTo":target}
     if "reply_to_message" not in msg and public_mirror_text(text, maximum=20000):
         if re.fullmatch(r"/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)", text):
             return {"kind":"command","command":text}

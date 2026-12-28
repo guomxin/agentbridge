@@ -170,10 +170,14 @@ def download(api, media):
                 time.sleep(delay)
 
 
-def shared_intake(msg):
+def shared_intake(msg, bot=None):
     """Pin only identity and caption at intake. Do not fetch before Central admits it."""
     caption=msg.get("caption","")
-    if ("reply_to_message" in msg or not isinstance(caption,str) or (caption and
+    from .telegram_reception import reply_target
+    target = reply_target(msg, bot)
+    if (("reply_to_message" in msg and not target)
+            or any(k in msg for k in ("external_reply","quote","forward_origin","forward_from","via_bot","sender_chat","business_connection_id"))
+            or not isinstance(caption,str) or (caption and
          (not telegram_text_fits(caption) or caption.lstrip().startswith("/") or not public_mirror_text(caption)))):
         return {"kind":"unsupported"},None
     if sum(key in msg for key in MEDIA_FIELDS)!=1:
@@ -191,12 +195,14 @@ def shared_intake(msg):
         if not isinstance(album,str) or not re.fullmatch(r"[0-9]{1,64}",album):
             return {"kind":"unsupported"},None
         intent["album"]=hashlib.sha256(album.encode()).hexdigest()
+    if target:
+        intent["replyTo"] = target
     return intent,text
 
 
 def _shared(pilot,msg,chat,message,binding,digest):
     from agentbridge.workspace.gateway import GatewayRequestError
-    _,text=shared_intake(msg)
+    _,text=shared_intake(msg, pilot.bot_id)
     if not text:
         pilot._state(chat,message,"unsupported")
         return

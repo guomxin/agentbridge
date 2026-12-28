@@ -48,7 +48,14 @@ def test_ephemeral_receipts_do_not_resume_or_become_continuations(monkeypatch, m
             assert provider_context is ctx and "old question" in str(actual)
         return Response(actual, actual)
 
-    factory = SimpleNamespace(make_provider=lambda _: SimpleNamespace(chat_stream_with_retry=invoke))
+    class Provider:
+        chat_stream = staticmethod(invoke)
+
+        async def chat_stream_with_retry(self, **kwargs):
+            # The SDK dispatches through the per-attempt hook installed by CheckedProvider.
+            return await self.chat_stream(**kwargs)
+
+    factory = SimpleNamespace(make_provider=lambda _: Provider())
     monkeypatch.setitem(sys.modules, "nanobot.providers.factory", factory)
     spec = spec_from_file_location("nanobot_agentbridge.test_provider", root / "nanobot_agentbridge/provider.py")
     module = module_from_spec(spec)

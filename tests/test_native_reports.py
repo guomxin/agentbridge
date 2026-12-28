@@ -78,7 +78,7 @@ def test_only_authorized_query_and_export_pair_enable_both_actions(csv_lab):
     assert _names(case) == {FREE, EXPORT, DOWNLOAD}
     for cap, arg in ((EXPORT, "queryRef"), (DOWNLOAD, "reportRef")):
         schema = case.call(CATALOG, {"capability": cap, "source_id": SID})["result"]["capability"]["input_schema"]
-        assert schema["required"] == [arg] and set(schema["properties"]) == {arg}
+        assert schema["required"] == [arg] and set(schema["properties"]) == ({arg, "mode"} if cap == EXPORT else {arg})
         with pytest.raises(ValueError):
             case.run(cap, {arg: "0"*32, "report_id": "1"*32})
         assert case.run(cap, {arg: "0"*32})["code"] == "DATABASE_REPORT_REFERENCE_REQUIRED"
@@ -440,3 +440,65 @@ def test_explicit_limits_exclude_report_actions_even_with_account_grants(csv_lab
     for cap, name in ((EXPORT, "queryRef"), (DOWNLOAD, "reportRef")):
         assert case.run(cap, {name: "0" * 32})["code"] == "DATABASE_CAPABILITY_DENIED"
     case.stage.assert_not_called()
+
+
+def test_report_modes_keep_local_only_requests_off_the_wire(csv_lab):
+    case = csv_lab
+    case.grant(FREE, EXPORT)
+    ref = _query(case)
+    assert case.run(EXPORT, dict(queryRef=ref, mode="reuse"))["code"] == "DATABASE_REPORT_NOT_FOUND"
+    case.state["limits"] = dict(noFetch=True)
+    assert case.run(EXPORT, dict(queryRef=ref, mode="refresh"))["code"] == "DATABASE_REPORT_NOT_FOUND"
+    assert len(case.sql.queries) == len(case.sql.previews) == 1
+    case.state["limits"] = {}
+    first = _export(case, ref)
+    case.state["actionId"] = "7" * 32
+    second = case.run(EXPORT, dict(queryRef=ref, mode="refresh"))["result"]
+    assert first["reportRef"] != second["reportRef"]
+    case.state["limits"] = dict(noFetch=True)
+    assert case.run(EXPORT, dict(queryRef=ref, mode="refresh"))["result"] == second
+    assert _download(case, first)["status"] == "succeeded"
+    assert len(case.sql.queries) == len(case.sql.previews) == 3
+    assert case.stage.call_args.kwargs["reference"] == case.state["private"]["resume"]["database"]["reports"][first["reportRef"]]["report_id"]
+
+
+def test_visible_report_by_display_position_after_intervening_turn_no_fetch(client, monkeypatch):
+    route = dict(client.rule, database=True, reports=True, freeSql=True, autonomy=True, links=True)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([route]))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        fixture = _Logs(conn)
+        monkeypatch.setattr("agentbridge.database.sources.connect",
+                            lambda _, config: fixture.connect(_, dict(config, source_id=SID)))
+
+        def invoke(cap, **args):
+            result, = client.call((EXECUTE, dict(capability=cap, arguments=args, source_id=base.SOURCE)))
+            return result
+
+        client.open("取工时并准备导出")
+        ref = invoke(FREE, sql=SQL)["result"]["queryRef"]
+        for mode in ("auto", "refresh"):
+            params = {} if mode == "auto" else {"mode": mode}
+            assert invoke(EXPORT, queryRef=ref, **params)["status"] == "confirmation_required"
+        client.finish("两份工时表已提议。")
+        issued = []
+        for _ in range(2):
+            actions = present(client.service, OWNER)
+            item, body = next((a, b) for a, b in actions if a["state"] == "waiting")
+            accepted = post(client.service, OWNER, body, decision="confirm")
+            issued.append((item["position"], accepted["result"]["result"]["reportRef"]))
+        present(client.service, OWNER)
+        assert len(fixture.queries) == 3
+        client.open("说一件无关的事")
+        client.finish("普通问答。")
+        mark_rendered(client)
+        opened = client.open("取第一份工时表", turn_limits={"noFetch": True})
+        tools = {t["name"]: t for t in opened["toolSession"]["tools"]}
+        assert set(tools[EXECUTE]["parameters"]["properties"]["capability"]["enum"]) == {EXPORT, DOWNLOAD}
+        found, = client.call(("search_context", dict(query="两份工时表")))
+        item, = found["result"]["items"]
+        old, = client.call(("read_context", dict(contextRef=item["contextRef"], fields=["results"])))
+        reports = old["result"]["reports"]
+        assert [(r["displayPosition"], r["reportRef"]) for r in reports] == issued
+        assert invoke(DOWNLOAD, reportRef=reports[0]["reportRef"])["status"] == "confirmation_required"
+        assert decide(client)["result"]["result"]["delivery"] == "pending"
+        assert len(fixture.queries) == 3

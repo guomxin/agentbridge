@@ -2,6 +2,9 @@
 import json
 import os
 from uuid import uuid4
+from unittest.mock import patch
+
+from agentbridge.core import conversation_decisions as decisions
 
 import pytest
 
@@ -66,8 +69,30 @@ def start(lab, shared_oa, monkeypatch):
         assert not db.execute("SELECT 1 FROM operations WHERE capability_name LIKE '%.commit'").fetchone()
 
 
+def _inflight(store, service, host, token, claim):
+    """Seed an already admitted, pre-upgrade selectionRef, outside new-turn admission."""
+    row = claim.row
+    route = row["tool_route"] = catalog.select(row, host, *row["tool_request"])
+    assert route and not route.get("autonomy")
+    with store_transaction(store) as db:
+        tool = trusted.offer(db, service, host, token, claim)
+        assert tool
+        tid, revision = row["id"], catalog.digest([route, tool])
+        view = dict(version=1, step=1, catalogRevision=revision, system="原提议", prompt=claim.message,
+                    history=[], tools=[tool], groups=[])
+        snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], catalog.digest(view))
+        trusted._save(db, tid, dict(route=catalog.digest(route), revision=revision, step=1, phase="ready",
+            system_hash=decisions.digest(view["system"]), payload_hash=catalog.digest(view),
+            generation=conv.endpoints(db, row["subject"])[row["endpoint"]]["generation"],
+            intake=trusted._intake(row, row["context"])))
+        db.execute("INSERT OR REPLACE INTO conversation_decisions(turn,reply_hash) VALUES(?,'trusted-pending')", (tid,))
+        db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
+    return dict(mode="shared", turnId=tid, snapshotId=snapshot, history=[], toolSession=view)
+
+
 def propose(start, text, key, **options):
-    op, opened = start(text, **options)
+    with patch.object(decisions, "resolve_claim", _inflight):
+        op, opened = start(text, **options)
     session = opened["toolSession"]
     assert session["prompt"] == text and not session["history"] and not session["groups"]
     tool, = session["tools"]

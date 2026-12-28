@@ -147,7 +147,7 @@ def _run(body, mime, page, op):
         if op not in ("inspect", "text"):
             raise Refused(TEXT_ONLY)
         mime = "text/plain"
-    if mime == xlsx.MIME and (not 1 <= page <= xlsx.MAX_SHEETS or op not in ("inspect", "lookup", "inventory")
+    if mime == xlsx.MIME and (not 1 <= page <= xlsx.MAX_SHEETS or op not in ("inspect", "lookup", "inventory", "sheet", "structure")
                              or len(body) > xlsx.MAX_BYTES):
         raise Refused(SHEET_ONLY)
     if (
@@ -234,7 +234,7 @@ def prepare(attachments):
             raise Refused(ERRORS["size"])
         name = _name(value.get("fileName"), value.get("mimeType"), web=True)
         if value["mimeType"] == xlsx.MIME:
-            if len(attachments) != 1 or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3):
+            if any(a["content_type"] == xlsx.MIME for a in prepared) or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3):
                 raise Refused(ERRORS["sheet"])
             try:
                 raw = base64.b64decode(value["content"], validate=True)
@@ -315,13 +315,16 @@ def _reserve(db, row, ordinal, mime, body, name):
     db.execute("INSERT INTO conversation_media_bytes VALUES(?,?)", (ref, body))
 
 
+def available(row):
+    return all(enabled(name, row=row) for name in ("files", "extraction", "derived-read", "page-model"))
+
+
 def sheet_allowed(db, subject, route):
     """Only an active Web binding with an approved native lookup route."""
-    from . import conversation_media_lookup as lookup
-
     return bool(route and route["channel"] == "web"
-                and conv.approved_tool_route(db, subject, route, "smartlight", "files", "links")
-                and lookup._enabled({"channel": "web", "host": route["hostType"]}))
+                and (conv.approved_tool_route(db, subject, route, "autonomy", "files")
+                     or conv.approved_tool_route(db, subject, route, "smartlight", "files", "links"))
+                and available({"channel": "web", "host": route["hostType"]}))
 
 
 def webp_allowed(db, subject, route):
@@ -340,7 +343,8 @@ def web_upload(db, turn, route, files):
                 or not webp_allowed(db, row["subject"], route)):
             raise Refused(ERRORS["type"])
     if any(item["content_type"] == xlsx.MIME for item in files):
-        if (len(files) != 1 or row["channel"] != "web" or row["endpoint"] != route["id"]
+        if (row["channel"] != "web" or row["endpoint"] != route["id"]
+                or len(files) > 1 and not conv.approved_tool_route(db, row["subject"], route, "autonomy", "files")
                 or not sheet_allowed(db, row["subject"], route)):
             raise Refused(ERRORS["type"])
     db.execute(
@@ -468,7 +472,7 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, capt
         JOIN conversation_members m ON t.conversation=m.conversation AND t.endpoint=m.endpoint
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND r.subject=t.subject AND r.conversation=t.conversation
         AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND r.expires>?
-        AND r.state=? AND (t.state=? OR (t.id=? AND t.state='running'))""",
+        AND r.state=? AND (t.state=? OR (t.id=? AND t.state IN ('queued','running')))""",
         (
             row["subject"],
             row["conversation"],
@@ -478,7 +482,7 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, capt
             time.time(),
             "pending" if pending else "ready",
             "running" if pending else "answered",
-            row["id"] if caption else None,
+            row["id"] if caption or pending else None,
         ),
     ).fetchone()
     if not source:
@@ -517,6 +521,15 @@ def valid(db, row, cache=None):
         cache = {}
     try:
         for use in db.execute("SELECT * FROM conversation_media_uses WHERE turn=?", (row["id"],)):
+            if use["purpose"] == "native":
+                proof = json.loads(use["proof"])
+                if not available(row) or not db.execute("""SELECT 1 FROM conversation_actions a
+                        JOIN conversation_turns t ON t.id=a.turn WHERE a.action_id=? AND a.state='completed'
+                        AND a.sealed IS NULL AND t.state='answered' AND t.conversation=? AND t.epoch=?
+                        AND t.subject=? AND t.endpoint=? AND (a.expires>? OR ?='answered')""",
+                        (proof["action"], row["conversation"], row["epoch"], row["subject"],
+                         row["endpoint"], time.time(), row["state"])).fetchone():
+                    return False
             if use["purpose"] in ("lookup-offer", "lookup"):
                 from . import conversation_media_lookup
                 if not conversation_media_lookup.valid(db, row, use):
@@ -538,7 +551,7 @@ def valid(db, row, cache=None):
                 if not approved or json.loads(use["proof"])["sent"]["model"] != approved["model"]:
                     return False
             if item["mime"] == xlsx.MIME and (
-                use["purpose"] not in ("list", "lookup-offer", "lookup")
+                use["purpose"] not in ("list", "lookup-offer", "lookup", "native")
                 or row["channel"] != "web" or row["endpoint"] != item["endpoint"]
             ):
                 return False
@@ -605,7 +618,7 @@ def _label(item):
     if item["mime"] in TEXT_TYPES:
         return f"第 {item['slot']} 个文件（UTF-8 文本，按行分为 {item['pages']} 页）"
     if item["mime"] == xlsx.MIME:
-        return f"第 {item['slot']} 个文件（Excel，共 {item['pages']} 张工作表，仅核对设备字段）"
+        return f"第 {item['slot']} 个文件（Excel，共 {item['pages']} 张工作表）"
     return f"第 {item['slot']} 个文件" + (
         "（图片）" if item["mime"] != "application/pdf" else f"（PDF，共 {item['pages']} 页）"
     )
@@ -650,6 +663,29 @@ def _upload(db, row, origin):
     if len(pending) != origin["count"] or any(i != f["ordinal"] for i, f in enumerate(pending)):
         raise Refused("附件未完整收到，未提取或转发。请重新发送所需文件。")
     return [(dict(f), _read(db, _source(db, row, ref=f["id"], pending=True))) for f in pending]
+
+
+class Upload:
+    def __init__(self, files):
+        self.files = files
+
+    def inspect(self):
+        for item, raw in self.files:
+            op = "structure" if item["mime"] == xlsx.MIME else "inspect"
+            try:
+                item["pages"] = _run(raw, item["mime"], 1, op)["pages"]
+            except Refused:
+                item["pages"] = 0
+
+    def apply(self, db, row):
+        _commit_upload(db, row, self.files, all(item["pages"] for item, _ in self.files))
+
+
+def pending(db, row):
+    origin = db.execute("SELECT * FROM conversation_media_origins WHERE turn=?", (row["id"],)).fetchone()
+    if origin and not db.execute("SELECT 1 FROM conversation_media_refs WHERE turn=? AND state!='pending'",
+                                 (row["id"],)).fetchone():
+        return Upload(_upload(db, row, origin))
 
 
 def _commit_upload(db, row, files, ready):
@@ -768,35 +804,6 @@ def confirmation(prompt):
     from . import conversation_media_lookup as lookup
     text = _compact_question(prompt)
     return CONFIRM.fullmatch(text) or lookup.CONFIRM.fullmatch(text)
-
-
-def control(db, row, prompt):
-    """Reserve exact controls even on replay. Only the original handler grants access."""
-    from . import conversation_media_lookup as lookup
-
-    text = _compact_question(prompt)
-    if confirmation(prompt) or any(p.fullmatch(text) for p in (PICK, EXACT, lookup.REQUEST, lookup.COMPOUND)):
-        return True
-    if QUOTED_PAGE.fullmatch(text) or THIS_PAGE.fullmatch(text) or MORE.fullmatch(text):
-        return bool(db.execute("""SELECT 1 FROM conversation_turn_contexts c JOIN conversation_turns t
-            ON t.ticket=c.selected WHERE c.turn=? AND c.selection='reply' AND t.subject=? AND t.conversation=?
-            AND t.epoch=? AND EXISTS(SELECT 1 FROM conversation_media_uses WHERE turn=t.id)""",
-            (row["id"], row["subject"], row["conversation"], row["epoch"])).fetchone())
-    # A quantity, a quotation or a request to produce a table is not a selection.
-    unquoted = lookup.catalog.unquoted(text)
-    slot = lookup.tables._LOCATION.search(unquoted)
-    if slot and not (slot[0].startswith("第") or slot["page"]):
-        return False
-    table = lookup.tables._TABLE.search(unquoted)
-    sheet = not slot and table and table[0] not in ("文件", "附件") and (
-        table[0].startswith(("这份", "上传的")) or unquoted[:table.start()].endswith(("这份", "上传的")))
-    if not (slot or sheet or LIST.fullmatch(text) or ALBUM_PICK.fullmatch(text)):
-        return False
-    return bool(db.execute("""SELECT 1 FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
-        WHERE r.subject=? AND r.conversation=? AND r.epoch=? AND t.ticket<? AND r.slot=coalesce(?,r.slot)
-        AND (?=0 OR (r.mime=? AND t.endpoint=?))""",
-        (row["subject"], row["conversation"], row["epoch"], row["ticket"],
-         _int(slot["slot"]) if slot else None, int(bool(sheet)), xlsx.MIME, row["endpoint"])).fetchone())
 
 
 def _choice(db, row, match):
@@ -928,43 +935,12 @@ def _select(db, claim, question):
         if not enabled("extraction"):
             raise Refused("文字提取已暂停。仍可在网页预览所选页。")
         return {"job": ("text", dict(item), page, _read(db, item)), "excerpt": request}
-    # A location in an open-ended question is a material selector, not an
-    # instruction to replace the question with a generic summary.
-    from . import conversation_media_consent as consent
-    locations = list(re.finditer(LOCATION, question, re.I))
-    if len(locations) == 1 and consent.can_ask(claim):
-        item, page = _choice(db, row, locations[0])
-        if item["mime"] == xlsx.MIME:
-            raise Refused(SHEET_ONLY)
-        as_text = item["mime"] in TEXT_TYPES or not row["media_capability"]["images"]
-        return consent.propose(claim, item, page, as_text, with_question=True)
     if RESERVED.search(question):
         return direct(
             "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。",
             "clarify", "media_page_required", purpose="attachment",
         )
     return None
-
-
-def _caption_offer(claim, question, files):
-    """Only an unambiguous upload can propose a page without a second user turn."""
-    from . import conversation_media_consent as consent
-
-    if (claim.row["context"]["selected"] or not consent.can_ask(claim)
-            or re.fullmatch(r"(?:上传|发送|接收)(?:共享)?(?:文件|附件|图片)?", question)):
-        return
-    locations = list(re.finditer(LOCATION, question, re.I))
-    pages = re.findall(rf"第?({NUMBER})页", question)
-    if len(locations) > 1 or len(pages) > 1:
-        return
-    candidates = [item for item, _ in files if not locations or _int(locations[0]["slot"]) == item["slot"]]
-    if len(candidates) != 1:
-        return
-    item = candidates[0]
-    page = _int(pages[0]) if pages else 1 if item["pages"] == 1 else 0
-    if 1 <= page <= item["pages"]:
-        as_text = item["mime"] in TEXT_TYPES or not claim.row["media_capability"]["images"]
-        return consent.propose(claim, item, page, as_text, with_question=True)
 
 
 def resolve(store, claim):
@@ -986,15 +962,10 @@ def resolve(store, claim):
             or PICK.fullmatch(question)
             or conversation_media_lookup.reserved(claim, question)
             or RESERVED.search(question)
-            or (row.get("tool_route") or {}).get("autonomy") and re.search(LOCATION, question, re.I)
         ):
-            if (row.get("tool_route") or {}).get("autonomy") and control(db, row, claim.message):
-                raise Refused.source_unavailable()
             return None
         if not enabled("files"):
             raise Refused("共享附件已暂停。")
-        if claim.choice:
-            return direct("请单独处理附件，暂不支持与助手调用合并。", "clarify", "media_skill_conflict", purpose="attachment")
         if origin:
             received = 0
             if origin["album"]:
@@ -1022,18 +993,6 @@ def resolve(store, claim):
             lines.append(_album_note(received + len(files)) + "可查看附件清单核对原消息顺序。")
         location = f"第 {files[0][0]['slot']} 个文件第 1 页"
         if files[0][0]["mime"] == xlsx.MIME:
-            kind = conversation_media_lookup.table_goals(claim, question)
-            tables = conversation_media_lookup.tables
-            if (kind and not row["context"]["selected"] and not tables._LOCATION.search(question)
-                    and not tables._SHEET.search(question)):
-                item, raw = files[0]
-                first = dict(item, endpoint=row["endpoint"], host=row["host"], channel=row["channel"])
-                try:
-                    fields = _run(raw, xlsx.MIME, 1, "inventory")
-                    return dict(conversation_media_lookup.candidate(first, 1, fields, kind, "inventory"),
-                                upload=(files, True))
-                except Refused as exc:
-                    return dict(exc.decision("attachment"), upload=(files, False))
             lines.append("仅本会话原网页入口可用，保留 24 小时。" + SHEET_ONLY)
             lines.append(f"可说“按{location}的设备编号查询智慧照明 RTU 详情”或“按{location}的设备编码查询智慧照明告警”。")
         else:
@@ -1041,15 +1000,6 @@ def resolve(store, claim):
             if any(item["mime"] in TEXT_TYPES for item, _ in files):
                 lines.append(TEXT_ONLY)
             lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
-            if not origin["album"]:
-                try:
-                    offer = _caption_offer(claim, question, files)
-                except Refused as exc:
-                    lines.append(str(exc))
-                else:
-                    if offer:
-                        offer["reply"] = "已收到\n" + "\n".join(lines[:len(files)]) + "\n" + offer["reply"]
-                        return dict(offer, upload=(files, True))
         return direct(
             "已收到\n" + "\n".join(lines),
             "continue", "media_received", purpose="attachment", upload=(files, True),

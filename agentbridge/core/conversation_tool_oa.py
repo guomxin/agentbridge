@@ -11,7 +11,7 @@ from agentbridge.adapters.seeyon_meeting_room import (
     _normalize_availability_arguments, _normalize_my_applications_arguments,
 )
 from . import conversation_tool_oa_results as results
-from .conversation_tasks import _authorize
+from .conversation_tasks import _authorize, register_task
 from .input_validation import ValidationProfile, schema_value_issue
 from .oa_observation_query import read_progress
 from .oa_query_temporal import normalize_oa_query_temporal, validate_oa_query_temporal, oa_query_temporal_schema
@@ -264,7 +264,7 @@ def preflight(service, subject, credential, row, state, key, args):
     return data
 
 
-def _pi_history_task(service, host, row, key, state, args, call_id):
+def _query_task(service, host, row, key, state, args, call_id):
     """Use an owner-bound task and coordinator lease, never accept model-supplied task IDs."""
     subject = row["subject"]
     context = dict(user_subject=subject, registration=host, endpoint_id=row["endpoint"])
@@ -274,14 +274,16 @@ def _pi_history_task(service, host, row, key, state, args, call_id):
         endpoint = service.validate_host_call_context(**context)["endpoint"]
         with store_transaction(service.tasks) as db:
             created, reused = service.tasks.ensure_task(
-                user_subject=subject, agent_host="pi", host_task_key=f"native-oa-history:{row['id']}:{call_id}",
+                user_subject=subject, agent_host=host["agentHost"], host_task_key=f"native-oa:{row['id']}:{call_id}",
                 origin_endpoint_id=row["endpoint"], active_conversation_ref=endpoint["conversation_ref"],
-                title="查询 OA 流程历史", connection=db)
+                title="查询 OA 待办" if key == "oa_workflow_pending_list" else "查询 OA 流程历史", connection=db)
             if reused:
                 raise PermissionError
             lease = service.host_contract.acquire_coordinator_lease(
                 task_id=created["task_id"], user_subject=subject, host_instance_id=host["hostInstanceId"],
-                agent_host="pi", lease_seconds=600, connection=db)
+                agent_host=host["agentHost"], lease_seconds=600, connection=db)
+            if key == "oa_workflow_pending_list":
+                register_task(db, row, host, created["task_id"], "query", lease["version"])
             task = {"task_id": created["task_id"], "expected_lease_version": lease["version"]}
     current = service.validate_host_call_context(**context, **task, require_coordinator_lease=True)
     if current["task"]["origin_endpoint_id"] != row["endpoint"]:
@@ -300,18 +302,23 @@ def execute(service, host, credential, row, state, key, args, call_id):
         return login
     if key in _MAY_MARK_READ and not state.get("confirmed"):
         return {"status": "confirmation_required", "executed": False}
+    from . import conversation_tool_proposal as proposal
+    pending = key == "oa_workflow_pending_list" and bool(proposal.PENDING.keys() & state.get("index", {}).keys())
     task = None
     if key == _STATUS:
         response = service.session_status(user_subject=subject, system_id="oa")
     elif key == _PROGRESS:
         response = {"status": "succeeded", "result": read_progress(service.db_path, user_subject=subject)}
     else:
-        if host["agentHost"] == "pi" and key in {_HISTORY, _NEXT}:
-            task = _pi_history_task(service, host, row, key, state, args, call_id)
+        if pending or host["agentHost"] == "pi" and key in {_HISTORY, _NEXT}:
+            task = _query_task(service, host, row, key, state, args, call_id)
         response = service.invoke(
             user_subject=subject, capability_name=_READS[key], arguments=data, request_id=call_id,
             host_type=host["agentHost"], host_instance_id=host["hostInstanceId"], host_run_id=row["run"],
             origin_endpoint_id=row["endpoint"], task_id=task["task_id"] if task else None)
+    if pending:
+        service.finish_host_task(user_subject=subject, task_id=task["task_id"],
+                                 outcome="succeeded" if response["status"] == "succeeded" else "failed")
     _authorize(service, subject, credential, {_scope(key)})
     _require(service, subject, key, data)
     if before != pin(service, subject, credential, route):
@@ -326,7 +333,13 @@ def execute(service, host, credential, row, state, key, args, call_id):
         if key == "oa_template_list":
             raw = service.user_grants.filter_templates(subject, raw)
         public = results.project(state, key, args, data, raw, task)
-        if task and raw.get("has_more") is False:
+        if key == "oa_workflow_pending_list" and route.get("autonomy"):
+            from . import service_events
+            with service.tasks._connect() as db:
+                service_events.digest_positions(service, db, row, raw["items"], public)
+        if pending:
+            proposal.pending_source(service, row, state, task["task_id"], response["operationId"], public)
+        elif task and raw.get("has_more") is False:
             service.finish_host_task(user_subject=subject, task_id=task["task_id"], outcome="succeeded")
         return {"status": "succeeded", "result": public}
     code = (response.get("error") or {}).get("code")

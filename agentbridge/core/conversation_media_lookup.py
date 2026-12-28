@@ -13,7 +13,6 @@ from . import conversation_media_xlsx as xlsx, conversation_media_tables as tabl
 from .conversation_media_tables import inspect_material as inspect_material, validate_inspect as validate_inspect
 from . import conversation_tool_catalog as catalog, conversation_tool_field as field
 from . import conversation_tool_store as receipts
-from .conversation_controls import enabled
 from .conversation_quality import direct
 
 DETAIL = "smartlight_asset_detail"
@@ -25,12 +24,6 @@ REQUEST = re.compile(
     r"(?:设备|终端|RTU)(?:编号|编码|ID|代码)(?:,?再|,?去|,?到|,?并|,)?"
     r"(?:查询?|查一下|查看)(?:智慧)?照明(?:系统)?(?:的)?(?:设备|终端|RTU)?"
     r"(?P<task>详情|告警|报警)", re.I)
-COMPOUND = re.compile(
-    rf"(?:请|请帮我|帮我)?(?:按|用|根据|提取|识别|对照|核对){files.LOCATION}(?:上|里|中)?的?"
-    r"(?:设备|终端|RTU)(?:编号|编码|代码)(?:,?再|,?去|,?到|,?并|,)?"
-    r"(?:查询?|查一下|查看|查下|比对|核对|对照)(?:(?:智慧)?照明(?:系统)?)?的?(?:设备|终端|RTU)?"
-    r"(?P<task>(?:(?:告警|报警)(?:与|及|和|、))?维修(?:情况|记录)?"
-    r"|维修(?:情况|记录)?(?:与|及|和|、)(?:告警|报警)|告警|报警)", re.I)
 CONFIRM = re.compile(r"确认查询照明([a-fA-F0-9]{8})")
 RESERVED = re.compile(
     r"(?:附件|图片|截图|图中|图上|照片|(?:文档|文件|PDF|表格|Excel)(?:里|中|上|的)|"
@@ -45,30 +38,19 @@ UNCLEAR = "没有识别出唯一、清晰且用途相符的设备编号。请对
 _PAGED = {"version": 1, "pages": 10000, "size": 100, "repairDays": 366}
 
 
-def _enabled(row):
-    return all(enabled(name, row=row) for name in ("files", "extraction", "derived-read", "page-model"))
-
-
 def reserved(claim, question):
-    if "确认查询照明" in question or _request(claim, question):
+    if "确认查询照明" in question or REQUEST.fullmatch(question):
         return True
     # Descriptive text must not take over legacy routing on other accounts.
     route = claim.row.get("tool_route") or {}
     return (all(route.get(name) for name in ("files", "links", "smartlight"))
-            and (RESERVED.search(question) or route.get("autonomy") and tables.purpose(question)))
-
-
-def _request(claim, question):
-    if match := REQUEST.fullmatch(question):
-        return match
-    if (claim.row.get("tool_route") or {}).get("autonomy"):
-        return COMPOUND.fullmatch(question)
+            and RESERVED.search(question))
 
 
 def _route(claim):
     row = claim.row
     route = row.get("tool_route") or {}
-    if (not _enabled(row) or not row["context_protocol"] or claim.choice or claim.preference
+    if (not files.available(row) or not row["context_protocol"] or claim.choice or claim.preference
             or not all(route.get(name) for name in ("files", "links", "smartlight"))
             or route != catalog.select(row, row["tool_host"], *row["tool_request"])):
         raise files.Refused("当前入口未开放附件联查，未发送材料或执行查询。")
@@ -89,11 +71,6 @@ def _checked_sheet(proof, sha):
             and proof.get("version") == files.VERSION and proof.get("parser") == xlsx.VERSION
             and proof.get("sourceSha256") == sha and proof.get("pages") == proof.get("sheet") == 1
             and proof.get("cell") in ("A2", "B1") and proof.get("labelCell") == "A1")
-
-
-def table_goals(claim, question):
-    if (claim.row.get("tool_route") or {}).get("autonomy") and (goals := tables.purpose(question)):
-        return COMPARE if len(goals) == 2 else ALARMS if "alarm" in goals else REPAIRS
 
 
 def select(db, claim, question):
@@ -122,21 +99,14 @@ def select(db, claim, question):
             op = "lookup" if _spreadsheet(item, offer["page"], row) else "text"
             return dict(job=(op, dict(item), offer["page"], files._read(db, item)), lookupConfirm=selector)
         return {"lookupConfirm": selector}
-    if match := _request(claim, question):
+    if match := REQUEST.fullmatch(question):
         _route(claim)
         item, page = files._choice(db, claim.row, match)
         if item["mime"] in files.TEXT_TYPES:
             raise files.Refused(files.TEXT_ONLY)
         kind = DETAIL if match["task"] == "详情" else ALARMS
-        if "维修" in match["task"]:
-            kind = COMPARE if re.search("告警|报警", match["task"]) else REPAIRS
         operation = "lookup" if _spreadsheet(item, page, claim.row) else "text"
         return {"job": (operation, dict(item), page, files._read(db, item)), "lookupKind": kind}
-    if (kind := table_goals(claim, question)) and (source := tables.select(db, claim.row, question)):
-        _route(claim)
-        item, page, operation = source
-        _spreadsheet(item, page, claim.row)
-        return dict(job=(operation, item, page, files._read(db, item)), lookupKind=kind)
     if reserved(claim, question):
         return direct("需要单独指定一页、设备字段和用途。可说“按第 1 个文件第 1 页的设备编号查询智慧照明 RTU 详情”"
                       "或“按第 1 个文件第 1 页的设备编码查询智慧照明告警”。本次未查询。",
@@ -344,7 +314,7 @@ def authorize(db, service, claim, decision):
 
 
 def valid(db, row, use):
-    if not _enabled(row) or not use["page"]:
+    if not files.available(row) or not use["page"]:
         return False
     try:
         proof = json.loads(use["proof"])

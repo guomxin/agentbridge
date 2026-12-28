@@ -4,6 +4,8 @@ import json
 from copy import copy
 from functools import partial
 from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -355,9 +357,15 @@ def test_rebind_between_receive_and_open_never_retargets(chat, projection):
     assert "自然月" not in content(result) and "自然年" not in content(result)
 
 
+def legacy_pair(chat):
+    # Legacy turns predate the mandatory limits digest on compact UUIDs.
+    with patch("agentbridge.core.conversation_turns.uuid4", side_effect=lambda: SimpleNamespace(hex=str(uuid4()))):
+        send(chat, 10, INITIAL, "好")
+        send(chat, 20, CHANGED + "。", "好")
+
+
 def test_legacy_known_scope_is_rechecked_unknown_is_not_guessed(chat, projection):
-    send(chat, 10, INITIAL, "好")
-    send(chat, 20, CHANGED + "。", "好")
+    legacy_pair(chat)
     with chat.store._connect() as db:
         db.execute("DELETE FROM conversation_fact_index")
         db.execute("DELETE FROM conversation_fact_progress")
@@ -378,8 +386,7 @@ def test_legacy_known_scope_is_rechecked_unknown_is_not_guessed(chat, projection
 
 
 def test_legacy_unverifiable_correction_blocks_an_older_confirmed_fact(chat, projection):
-    send(chat, 10, INITIAL, "好")
-    send(chat, 20, CHANGED + "。", "好")
+    legacy_pair(chat)
     with chat.store._connect() as db:
         db.execute("DELETE FROM conversation_fact_index")
         db.execute("DELETE FROM conversation_fact_progress")

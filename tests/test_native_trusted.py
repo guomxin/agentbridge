@@ -62,8 +62,8 @@ def finish(args, calls):
         row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
         text = opened["directReply"]
         assert turns._operate(db, row, "finish", {**opened, "runId": claim.run, "answer": text}, service)["allowed"]
-        task = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (tid,)).fetchone()[0]
-        return text, task
+        task = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (tid,)).fetchone()
+        return text, task and task[0]
 
 
 @pytest.fixture
@@ -80,10 +80,8 @@ def listed(lab, shared_oa, monkeypatch):
     assert_no_write(lab.service)
 
 
-def test_prepare_and_reopen_exact_original_without_id_or_link(lab, listed):
-    args = begin(lab, "办理第 2 项待办，不提交")
-    calls = call(args, trusted.LEAVE)
-    answer, tid = finish(args, calls)
+def test_prepare_and_reopen_exact_original_without_id_or_link(lab, listed, shared_oa):
+    answer, tid = shared_oa("办理第 2 项待办，不提交")
     assert "尚未提交" in answer
     task, state, sid = current(lab.service, tid)
     assert state["canCancel"] and state["status"] == "waiting_user"
@@ -136,7 +134,8 @@ def test_signed_but_unrendered_list_cannot_be_used_for_preparation(lab, listed):
 
 def test_telegram_proposals_keep_the_original_card_and_workspace_confirmation(lab, listed, chats):
     displayed(lab)
-    sequence = iter([trusted.LEAVE, trusted.GET, trusted.CANCEL])
+    prepared = chats(FIRST)
+    sequence = iter([trusted.GET, trusted.CANCEL])
 
     def dispatch(store, service, host, token, claim):
         args = (service, host, token, claim)
@@ -146,7 +145,6 @@ def test_telegram_proposals_keep_the_original_card_and_workspace_confirmation(la
 
     # Only the isolated resolver uses the pilot. The actual production catalog stays closed.
     with patch.object(decisions, "resolve_claim", dispatch):
-        prepared = chats(FIRST)
         opened = chats("查看原任务", reply=prepared.mid)
         request = chats("取消原任务", reply=opened.mid)
     assert prepared.task == opened.task == request.task and "尚未取消" in request.text
@@ -159,10 +157,11 @@ def test_second_claim_cannot_replay_the_same_turn(lab, listed):
     args = begin(lab, FIRST)
     calls = call(args, trusted.LEAVE)
     with patch.object(lab.service, "prepare_host_task", wraps=lab.service.prepare_host_task) as prepare:
-        assert trusted.execute(*args, calls)["reason"] == "pending_selected"
+        text, tid = finish(args, calls)
+        assert not tid and "需本人先确认" in text
         with pytest.raises(PermissionError):
             trusted.execute(*args, calls)
-        assert prepare.call_count == 1
+        prepare.assert_not_called()
 
 
 @pytest.mark.parametrize("text", [

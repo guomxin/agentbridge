@@ -159,6 +159,8 @@ def proposal_message(request, *, today):
 
 
 def proposal_for(request):
+    if "proposal" in request:  # Already compiled native graph, including its original bindings.
+        return request["proposal"]
     sources = list(request["collections"])
     day = request["log_date"]
     steps = [
@@ -445,6 +447,7 @@ def _checked_rows(result, collection, day):
 def refresh_fields(service, subject, task, submission, *, hours=None):
     """Recheck the original, bounded read set. Never start a second plan or write step."""
     from copy import deepcopy
+    import json
 
     from .business_draft_profiles import profile_for_source
 
@@ -462,12 +465,13 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
         plan
         and not plan["commit_operation_id"]
         and context["taskId"] == tid
-        and context["plan"] == {"planId": plan["plan_id"], "revision": plan["revision"], "stepKey": "write"}
+        and context["plan"] == {"planId": plan["plan_id"], "revision": plan["revision"],
+                                 "stepKey": plan["steps"][-1]["step_key"]}
         and fields["log_date"]["value"] == day
     )
     reads, (merge, draft, write) = plan["steps"][:-3], plan["steps"][-3:]
     _require(
-        [s["step_key"] for s in reads] in (["done"], ["sent"], ["done", "sent"])
+        reads and len({s["capability_name"] for s in reads}) == len(reads)
         and merge["transform_name"] == "merge_work_items.v1"
         and draft["transform_name"] == "work_items_to_log_draft.v2"
         and write["capability_name"] == _PREPARE
@@ -486,17 +490,21 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
     if hours is not None:
         _require(type(hours) in (int, float) and 0.5 <= hours <= 16 and hours * 2 == int(hours * 2))
         fields["hours"]["value"] = float(hours)
+    with service.tasks._connect() as db:
+        original = dict(db.execute("SELECT step_key,arguments_json FROM task_plan_steps WHERE plan_id=?", (plan["plan_id"],)))
     for step in reads:
-        collection = step["step_key"]
-        capability = f"oa.workflow.{collection}.list"
-        _require(step["capability_name"] == capability)
+        capability = step["capability_name"]
+        _require(capability in {"oa.workflow.done.list", "oa.workflow.sent.list"})
+        collection = capability.split(".")[2]
+        arguments = json.loads(original[step["step_key"]])
+        _require(arguments.get("start_date") == arguments.get("end_date") == day)
         previous = _checked_rows(_source_evidence(service, subject, step), collection, day)
         service.validate_skill_task(subject, tid, capability=capability)
         # Separate read operations must not overwrite a pending task's interaction.
         result = service.invoke(
             user_subject=subject,
             capability_name=capability,
-            arguments={"start_date": day, "end_date": day, "limit": 1000},
+            arguments=arguments,
             host_type="task_plan",
             host_run_id=plan["plan_id"],
         )
@@ -528,17 +536,17 @@ def apply_refresh(db, task, submission, form_schema, *, hours=None):
     _require(form_schema["_agentbridge_business_draft_context"] == context)
     plan_id = context["plan"]["planId"]
     rows = db.execute(
-        """SELECT s.step_key, s.arguments_json FROM task_plan_steps s JOIN task_plans p USING(plan_id)
+        """SELECT s.step_key, s.arguments_json, s.capability_name FROM task_plan_steps s JOIN task_plans p USING(plan_id)
         WHERE p.parent_task_id=? AND p.user_subject=? AND p.plan_id=? AND p.revision=?
         AND p.commit_operation_id IS NULL ORDER BY s.ordinal""",
         (tid, subject, plan_id, context["plan"]["revision"]),
     ).fetchall()
-    _require(rows and rows[-1][0] == "write")
+    _require(rows and rows[-1][0] == context["plan"]["stepKey"] and rows[-1][2] == _PREPARE)
     arguments = json.loads(rows[-1][1])
     _require(arguments["log_date"] == day)
     signature = task["request_hash"]
     if hours is not None:
-        signature = digest(day, [s[0] for s in rows[:-3]], float(hours), arguments.get("project"))
+        signature = digest(day, [s[2].split(".")[2] for s in rows[:-3]], float(hours), arguments.get("project"))
     check_refresh(db, task)
     conflict = db.execute(
         """SELECT 1 FROM conversation_business_tasks b JOIN agent_tasks t ON t.task_id=b.task_id

@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.support.native_tool_scenarios import ORDINARY, OWNER, QUESTIONS, base, workspace
+from tests.support.native_tool_scenarios import OWNER, QUESTIONS, base, workspace
 
 
 @pytest.mark.parametrize("case,prompt", QUESTIONS, ids=[row[0] for row in QUESTIONS])
@@ -14,4 +14,4 @@ def test_unified_control(tmp_path, case, prompt):
         assert bool(reply.get("skillSystem")) == (case == "B16")
         assert bool(reply.get("directReply")) == (case in {"B12", "B15"})
         actions = tuple(item["action"] for item in reply.get("proposals", {}).get("actions", ()))
-        assert actions == (() if case in {"B12", "B15", "B16"} else ORDINARY)
+        assert actions == ()

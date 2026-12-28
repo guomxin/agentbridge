@@ -39,6 +39,9 @@ def _project(client):
 def _new_document(client):
     view = client.open("请起草一份两段的项目周报。")["toolSession"]
     assert "自然周" in view["system"]
+    proposal, = client.call(("draft_document", {}))
+    assert proposal["result"] == dict(pendingFinalText=True, published=False)
+    assert not client.rows("SELECT * FROM conversation_documents")
     client.finish("合成项目B36\n\n上期已完成 3 项。")
     mark_rendered(client)
 
@@ -68,15 +71,23 @@ def test_native_research_keeps_prior_document_and_memory(client, monkeypatch, pr
     view = client.open(prompt)["toolSession"]
     assert len(view["history"]) == 1 and "合成项目B36" in view["history"][0]["answer"]
     assert "自然周" in view["system"] and "不调用工具" not in view["system"]
-    assert "标题不计入正文段落" in view["system"]
+    assert "标题不计入正文段落" not in view["system"]
     assert "两段" not in view["system"]  # The host reads the actual requested format from the prompt.
     data, = client.call(("taihua_work_log_team_list", dict(start_date="2026-12-21", end_date="2026-12-27")))
     assert data["status"] == "succeeded"
+    _revise(client)
     client.finish("合成项目B36\n\n本周完成四项。")
     assert len(client.view()) == 4
     versions = client.rows("SELECT document,ordinal FROM conversation_documents ORDER BY ordinal")
     assert [v["ordinal"] for v in versions] == [1, 2]
     assert versions[0]["document"] == versions[1]["document"]
+
+
+def _revise(client):
+    response, = client.call(("search_context", dict(kind="document")))
+    draft, = response["result"]["items"]
+    proposal, = client.call(("draft_document", dict(contextRef=draft["contextRef"])))
+    assert proposal["result"]["pendingFinalText"] and not proposal["result"]["published"]
 
 
 def test_soft_local_edit_preserves_catalog_and_does_no_automatic_read(client):
@@ -85,7 +96,7 @@ def test_soft_local_edit_preserves_catalog_and_does_no_automatic_read(client):
     reply = client.open("只润色周报，别查系统。")
     assert not reply["toolSession"]["groups"] and len(reply["toolSession"]["history"]) == 1
     assert "oa_workflow_done_list" in {t["name"] for t in reply["toolSession"]["tools"]}
-    assert not client.rows("SELECT * FROM conversation_tool_calls")
+    assert not client.rows("SELECT * FROM conversation_tool_calls WHERE name != 'draft_document'")
 
 
 def test_search_visible_sources_and_recheck_revisions(client):
@@ -284,3 +295,19 @@ def test_soft_exclusion_keeps_authorized_history_but_never_reuses_old_handles(sh
     assert read["status"] == "succeeded"
     _finish(op, view, "仅查了手册。")
     assert observed == ["smartlight.rtu.status.list", "yuque.document.search"]
+
+
+def test_memory_suggestions_are_inert_and_free_text_does_not_change_settings(client):
+    _project(client)
+    client.open("以后详细些，也想了解 OA 的情况")
+    suggested, = client.call(("propose_memory", dict(field="length", value="detailed")))
+    assert not suggested["result"]["saved"] and "待确认" in suggested["result"]["notice"]
+    client.finish("请在工作台核对建议。")
+    rows = client.rows("SELECT state,value FROM conversation_memory_items WHERE field='length'")
+    assert rows == [dict(state="proposed", value="detailed")]
+    client.open("记住这件事，帮我写一份周报")
+    result, = client.call(("search_context", dict(kind="memory")))
+    assert "详细" not in str(result)
+    client.finish("请提供正文。")
+    assert not client.rows("SELECT * FROM conversation_documents")
+    assert not client.rows("SELECT * FROM conversation_memory_items WHERE field='length' AND state='active'")

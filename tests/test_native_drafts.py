@@ -25,14 +25,15 @@ def denied(client, key, data):
     assert client.op("toolStep", **client.batch((key, data)))["mode"] == "stop"
 
 
-def test_restore_is_new_revision(client):
+def test_restore_is_new_revision(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     item = seed(client)
     store = client.service.skill_authoring
     store.save(OWNER, **item, proposal=dict(PROPOSAL, instructions="第二版"), request_key="fixture:two")
     item.update(expected_revision=2)
     reply = client.open("请恢复" + TITLE + "到第1版")
-    assert {t["name"] for t in reply["toolSession"]["tools"]} == {
-        drafts.RESTORE, authoring.GET, authoring.LIST, authoring.INSPECT, "read_result"}
+    assert {drafts.RESTORE, authoring.GET, authoring.LIST, authoring.INSPECT,
+            authoring.SAMPLE} <= {t["name"] for t in reply["toolSession"]["tools"]}
     inspect(client, item)
     response = confirm(client, (drafts.RESTORE, dict(item, target_revision=1)))
     assert response["result"]["revision"] == 3 and not response["result"]["published"]
@@ -61,9 +62,9 @@ def test_export_delivers_only_to_owner_at_original_revision(client, monkeypatch,
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, files=True)]))
     key = drafts.EXPORT_STANDARD if standard else drafts.EXPORT
     client.open("请导出" + ("标准" if standard else "") + TITLE)
-    opened, = client.call((authoring.GET, {"draft_id": item["draft_id"]}))
+    opened, = client.call((authoring.GET, {"draft_id": item["draft_id"], "metadataOnly": True}))
     assert set(opened["result"]) == {"draft_id", "revision", "state", "name"}
-    inspect(client, target)
+    client.call((authoring.INSPECT, dict(draft_id=target["draft_id"], metadataOnly=True)))
     response = confirm(client, (key, target))
     assert response["result"]["delivery"] == "pending"
     assert secret_marker not in repr(client.reply) and PROPOSAL["instructions"] not in repr(client.reply)
@@ -90,10 +91,11 @@ PACKAGE = {"format": "agentskills.files.v1", "files": {
 }}
 
 
-def test_import_only_the_literal_user_package(client):
+def test_import_only_the_literal_user_package(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     client.open("请导入标准助手草稿\n```json\n" + json.dumps(PACKAGE, ensure_ascii=False) + "\n```")
     assert "toolSession" in client.reply, (client.reply.get("mode"), client.reply.get("directReply"))
-    assert [t["name"] for t in client.reply["toolSession"]["tools"]] == [drafts.IMPORT_STANDARD]
+    assert {drafts.IMPORT_STANDARD, authoring.LIST} <= {t["name"] for t in client.reply["toolSession"]["tools"]}
     receipt = confirm(client, (drafts.IMPORT_STANDARD, {"package_name": "helper-demo"}))
     assert receipt["result"]["published"] is False
     actual = client.service.skill_authoring.get(OWNER, receipt["result"]["draft_id"])
@@ -172,13 +174,19 @@ def test_export_requires_delivery_and_management(client, monkeypatch, key):
         assert key not in {s["name"] for s in authoring.definitions(client.service, OWNER, client.token, route)}
 
 
-def test_commands_do_not_parse_embedded_or_compound_authority():
+def test_commands_do_not_parse_embedded_or_compound_authority(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     code = "请导入标准助手草稿\n```json\n" + json.dumps(PACKAGE, ensure_ascii=False) + "\n```"
-    assert drafts.explicit(code) == "import"
-    assert drafts.explicit("请恢复" + TITLE + "到第1版") == "restore"
-    for invalid in ("不要" + code, code + "然后送审", code + code, code.replace("references/example", "../bad"),
-                    code.replace("独立参考材料", "Cookie: hidden"), "请恢复" + TITLE + "到第1版并送审"):
-        assert drafts.explicit(invalid) is None
+    tables = ["skill_drafts", "skill_review_requests"]
+    before = [client.rows("SELECT * FROM " + table) for table in tables]
+    for prompt in ("不要" + code, code + "然后送审", "请恢复" + TITLE + "到第1版并送审"):
+        assert client.open(prompt).get("toolSession")
+        assert before == [client.rows("SELECT * FROM " + table) for table in tables]
+        client.finish("未操作。")
+    for invalid in (code + "\n" + code, code.replace("references/example", "../bad"),
+                    code.replace("独立参考材料", "Cookie: hidden"), "请恢复" + TITLE + "到第1版"):
+        with pytest.raises((PermissionError, ValueError)):
+            drafts._package(invalid, "helper-demo")
     for args in (dict(package_name="other", package=PACKAGE), dict(package_name="helper-demo", owner="other")):
         with pytest.raises(ValueError):
             drafts.validate(drafts.IMPORT_STANDARD, args)
@@ -195,7 +203,8 @@ def test_export_refuses_sensitive_or_foreign_content(client):
         drafts.payload(client.service, "other", entry)
 
 
-def test_restore_cannot_substitute_revision(client):
+def test_restore_cannot_substitute_revision(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     item = seed(client)
     for revision in (1, 2):
         client.service.skill_authoring.save(OWNER, proposal=dict(PROPOSAL, instructions="变更" + str(revision)),
@@ -228,3 +237,15 @@ def test_generated_identity_is_not_user_contact_data(client, monkeypatch, key):
         request_key="fixture:metadata", proposal=dict(PROPOSAL, standard_metadata=dict(name="usr-" + generated.hex)))
     with pytest.raises(PermissionError):
         drafts.payload(client.service, OWNER, dict(entry, revision=3))
+
+
+def test_named_literal_among_multiple_packages_and_separate_review(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    first = json.dumps(PACKAGE, ensure_ascii=False)
+    second = first.replace("helper-demo", "other-demo").replace("独立参考材料", "选中的资料")
+    client.open(f"先看看这两份材料，优先第二个。\n```json\n{first}\n```\n\n```json\n{second}\n```")
+    receipt = confirm(client, (drafts.IMPORT_STANDARD, {"package_name": "other-demo"}))
+    did = receipt["result"]["draft_id"]
+    draft = client.service.skill_authoring.get(OWNER, did)
+    assert draft["bundle"]["resources"]["references/example.md"] == "选中的资料"
+    assert not draft["requests"]

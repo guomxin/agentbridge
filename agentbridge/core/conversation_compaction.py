@@ -670,7 +670,7 @@ def _earlier(db, row, focus, pid, before, readable, byte_limit, recent, compact,
 
 
 def _recent(db, row, opts, focus, readable, items):
-    if focus.interval:
+    if focus and focus.interval:
         return []
     before = row["ticket"]
     sources = []
@@ -691,7 +691,7 @@ def _recent(db, row, opts, focus, readable, items):
             )
         )
         for item in reversed(page):
-            if readable(item) and focus.include(item):
+            if readable(item) and (focus is None or focus.include(item)):
                 sources.append(item)
                 if len(sources) > PAIRS:
                     break
@@ -740,7 +740,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         if any(opts.get(key) != value for key, value in current.items()):
             automatic = False
             items = [m for m in items if m["scope"] != "project"]
-    focus = _Focus(claim.message, project)
+    focus = None if bound else _Focus(claim.message, project)
 
     def readable(item):
         from . import conversation_tool_store
@@ -777,6 +777,10 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
     if not stripped:
         if reference is not None:
             incoming = [reference]
+        elif automatic and bound:
+            # Older evidence remains pageable via search_context. No term ranking
+            # or inferred conflict may suppress an otherwise readable source.
+            incoming = _recent(db, row, opts, None, readable, items)
         elif automatic:
             focus.cover(claim.message, current=True)
             if enabled("summary-read"):
@@ -823,7 +827,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
     def size(r):
         return cost(r["prompt"]) + cost(r["answer"]) + 96
 
-    if automatic and enabled("summary-read"):
+    if automatic and not bound and enabled("summary-read"):
         compact = (
             len(incoming) > PAIRS
             or sum(size(r) for r in incoming) + base >= limit * 4 // 5
@@ -842,11 +846,11 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
         recent.append(source)
         used += n
         chars += width
-    if project:
+    if project and focus:
         for r in recent:
             focus.cover(r["prompt"])
     excerpt = ""
-    if compact or focus.exact or focus.notices:
+    if focus and (compact or focus.exact or focus.notices):
         header = "" if initial else GUARD
         # A necessary complete fact has priority over optional recent pairs.
         while True:
@@ -863,7 +867,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
                 return None
             used -= size(recent.pop())
             compact = True
-    if project:
+    if project and focus:
         items = focus.defaults(items, bound=bound)
         initial = _initial(system, items)
     if excerpt:

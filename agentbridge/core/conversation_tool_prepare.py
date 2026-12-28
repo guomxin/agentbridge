@@ -3,7 +3,6 @@
 from datetime import date, datetime, time, timedelta
 from time import time as now
 import re
-import secrets
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -217,12 +216,7 @@ def _attach(db, service, host, row, binding, action_id):
         task_id=tid, user_subject=subject, host_instance_id=host["hostInstanceId"],
         agent_host=host["agentHost"], lease_seconds=600, connection=db)
     identity = original._identity(db, subject, tid, name.split(".", 1)[0])
-    db.execute("""INSERT INTO conversation_business_tasks VALUES(?,?,?,?,?,'controlled',?,?,?,?,NULL,?,NULL,?)""",
-               (tid, subject, row["conversation"], row["epoch"], secrets.token_hex(4).upper(), eid,
-                host["agentHost"], host["hostInstanceId"], lease["version"], identity, name))
-    db.execute("DELETE FROM user_timeline WHERE task_id=? AND entry_type='task_event'", (tid,))
-    db.execute("UPDATE task_subscriptions SET state='inactive' WHERE task_id=?", (tid,))
-    db.execute("DELETE FROM notification_outbox WHERE task_id=? AND state='pending'", (tid,))
+    tasks.register_task(db, row, host, tid, "controlled", lease["version"], content=identity, request=name)
     return tid, lease["version"]
 
 

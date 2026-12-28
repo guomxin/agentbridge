@@ -63,7 +63,7 @@ def host_session(service, owner, token, monkeypatch):
         cases.heads.activate(db, owner, routes)
 
     def propose(prompt, action, **args):
-        req, opened = cases._enqueue_and_open(service, owner, cid, eid, key, host, token,
+        req, opened = cases._open_predecessor(service, owner, cid, eid, key, host, token,
                                               prompt, proposal_protocol=1, created_ts=NOW)
         assert opened["mode"] == "shared"
         if action not in {a["action"] for a in opened.get("proposals", {}).get("actions", [])}:

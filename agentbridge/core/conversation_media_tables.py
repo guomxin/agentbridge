@@ -9,52 +9,6 @@ from . import conversation_media as files, conversation_media_xlsx as xlsx
 from . import conversation_tool_catalog as catalog
 
 INSPECT = "inspect_material"
-_TABLE = re.compile(r"表格|工作表|巡检表|清单表|Excel|xlsx|附件|文件|这份表|上传的表", re.I)
-_LOCATION = re.compile(files.LOCATION, re.I)
-_SHEET = re.compile(rf"第?(?P<sheet>{files.NUMBER})(?:张工作表|张表|号表|页)")
-_NEGATIVE = re.compile(r"禁止|不允许|无需|不查|别查|不核对|不联查|不授权|不上传|不传|不外发|暂不|不查询|"
-                       r"仅(?:做|需)?(?:总结|概括|提取|分析|看表)|翻译|举例|示例|假设|复述|提示词")
-
-
-def purpose(prompt):
-    """Determine the upper bound for a *local offer*. No reads are authorized here."""
-    question = catalog.unquoted(prompt)
-    from . import skill_turn
-    if not _TABLE.search(question) or _NEGATIVE.search(question) or skill_turn._NO_FETCH.search(
-            skill_turn._normalize(question)):
-        return
-    goals = [name for name, pattern in (("alarm", "告警|报警"), ("repair", "维修|检修"))
-             if re.search(pattern, question)]
-    if goals:
-        return goals
-
-
-def select(db, row, prompt):
-    matches = list(_LOCATION.finditer(prompt))
-    if len(matches) > 1:
-        raise files.Refused("请指定一份要核对的表格。", outcome="clarify")
-    pages = _SHEET.findall(prompt)
-    if len(pages) > 1:
-        raise files.Refused("请指定一张表或整份表格。", outcome="clarify")
-    page = files._int(pages[0]) if pages else None
-    if matches:
-        slot = matches[0]["slot"]
-    else:
-        selected = row["context"]["selected"]
-        options = [item for item in files._catalog(db, row)
-                   if item["mime"] == xlsx.MIME and (not selected or item["ticket"] == selected)]
-        if not options:
-            return
-        if len(options) != 1:
-            raise files.Refused("有多份设备表，请指定文件编号。", outcome="clarify")
-        slot = str(options[0]["slot"])
-    item, first = files._choice(db, row, dict(slot=slot, page=str(page or 1)))
-    if item["mime"] != xlsx.MIME:
-        return
-    # An explicit reply to a prior single-page selection cannot expand it.
-    if not page and item["pages"] > 1 and row["context"]["selected"] not in (None, item["ticket"]):
-        raise files.Refused("请指定所选工作表的页码。", outcome="clarify")
-    return dict(item), first, "lookup" if page else "inventory"
 
 
 def checked(proof, sha):

@@ -1,11 +1,11 @@
 """Bounded, turn-local references for provenance, feedback and review recipients."""
-import re
+import json
 from uuid import uuid4
 
 from .chat_mirror import public_mirror_text
-from .conversation_tool_catalog import unquoted
 
 REF = dict(type="string", pattern="^[a-f0-9]{32}$", minLength=32, maxLength=32)
+TASKS = dict(type="array", minItems=1, maxItems=5, items=REF)
 AUDIENCE = dict(type="array", minItems=1, maxItems=99, items=REF)
 CODE = dict(type="string", pattern="^[a-fA-F0-9]{8}$", minLength=8, maxLength=8)
 
@@ -27,8 +27,7 @@ def _directory(service, owner):
             "SELECT user_subject,username,account_id FROM workspace_accounts WHERE state='active'")}
     for item in entries:
         name, subject = item["name"], item["subject"]
-        if (subject != owner and (subject, name) in active and public_mirror_text(name) == name
-                and not re.search(r"[、，,；。\s“”《》]", name)):
+        if subject != owner and (subject, name) in active and public_mirror_text(name) == name:
             yield dict(name=name, subject=subject, account=active[(subject, name)])
 
 
@@ -65,53 +64,86 @@ def sample(private, draft, item):
     return item
 
 
-def _task(service, row, code):
+def _tasks(service, row, state, selected=None):
+    """Only completed tasks actually presented before this question, on this conversation epoch."""
     from . import conversation_tasks as tasks, conversation_context as context
     from . import conversation_presentation as presentation, conversation_decisions as decisions
+
+    if not state["route"].get("autonomy") or state.get("limits", {}).get("noHistory"):
+        raise PermissionError
     owner = row["subject"]
-    if not re.fullmatch(CODE["pattern"], code):
-        raise ValueError
     with service.tasks._connect() as db:
         db.execute("BEGIN")
-        task = db.execute(tasks._JOIN + """WHERE b.subject=? AND b.code=? AND b.conversation=?
-            AND b.epoch=? AND b.binding IS NOT NULL AND t.status='succeeded'""",
-            (owner, code.upper(), row["conversation"], row["epoch"])).fetchone()
-        if not task:
+        captured = db.execute("SELECT sources FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
+        if not captured:
             raise PermissionError
-        binding = tasks._check(db, service, task)
-        sources = db.execute("""SELECT t.* FROM conversation_turns t JOIN conversation_task_turns a ON a.turn=t.id
-            WHERE a.task_id=? AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
-            AND t.ticket<? ORDER BY t.ticket DESC""",
-            (task["task_id"], owner, row["conversation"], row["epoch"], row["ticket"]))
-        if not binding or not any(context.source(db, row, p["ticket"]) and presentation.delivered(db, row, p)
-                                  and decisions.permitted(db, service, p, {"audience": row["channel"]}) for p in sources):
-            raise PermissionError
-        service.require_task_result_access(user_subject=owner, task_id=task["task_id"])
-        return dict(code=code.upper(), task_id=task["task_id"], binding_id=binding["binding_id"],
-                    skill_id=binding["skill_id"], version=binding["version"], profile=binding["profile"])
+        ctx = dict(seen=dict(json.loads(captured[0])), options=context.options_for(db, row))
+        current = dict(row, context=ctx)
+        candidates = db.execute(tasks._JOIN + """
+            WHERE b.subject=? AND b.conversation=? AND b.epoch=? AND t.status='succeeded'
+            ORDER BY t.created_at DESC""", (owner, row["conversation"], row["epoch"]))
+        found = {}
+        for task in candidates:
+            tid, code = task["task_id"], task["code"]
+            if selected is not None and code not in selected:
+                continue
+            sources = db.execute("""SELECT t.* FROM conversation_turns t
+                WHERE t.id IN (SELECT turn FROM conversation_task_turns WHERE task_id=? UNION
+                    SELECT a.turn FROM conversation_actions a JOIN conversation_item_receipts r USING(action_id)
+                    WHERE a.task_id=? AND r.turn=a.turn AND r.revision=a.revision
+                    AND r.endpoint=? AND r.state IN ('presented','issued','received'))
+                AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
+                AND t.ticket<? ORDER BY t.ticket DESC""",
+                (tid, tid, "web" if row["channel"] == "web" else row["endpoint"],
+                 owner, row["conversation"], row["epoch"], row["ticket"]))
+            try:
+                ticket = next((p["ticket"] for p in sources if context.source(db, current, p["ticket"])
+                               and presentation.delivered(db, current, p)
+                               and decisions.permitted(db, service, p, {"audience": row["channel"]})), None)
+                if ticket is None:
+                    continue
+                binding = tasks._check(db, service, task)
+                service.require_task_result_access(user_subject=owner, task_id=tid)
+            except (PermissionError, KeyError, ValueError):
+                continue
+            proof = dict(code=code, task_id=tid, ticket=ticket, kind=task["kind"])
+            if binding:
+                proof.update({k: binding[k] for k in ("binding_id", "skill_id", "version", "profile")})
+            found[code] = proof
+        return found
 
 
-def source(service, row, state, code):
-    prompt = unquoted(state["view"]["prompt"])
-    if (not state["route"].get("autonomy") or state.get("limits", {}).get("noHistory")
-            or not re.search(r"(?:任务|事项)(?:编号)?[：:\s]*" + re.escape(code) + "(?![a-z0-9_-])", prompt, re.I)):
+def sources(service, row, state, code=None):
+    if state.get("limits", {}).get("noHistory"):
+        if code:
+            raise ValueError
+        return []
+    items = _tasks(service, row, state, {code.upper()} if code else None)
+    if code and not items:
+        raise ValueError
+    return [dict(taskRef=_issue(state["private"], "taskChoices", item),
+                 **{k: v for k, v in item.items() if k not in ("code", "binding_id", "task_id")})
+            for item in items.values()]
+
+
+def _selected(service, row, state, refs):
+    choices = state["private"].get("taskChoices", {})
+    if len(set(refs)) != len(refs) or set(refs) - choices.keys():
+        raise ValueError
+    selected = [choices[ref] for ref in refs]
+    current = _tasks(service, row, state, {item["code"] for item in selected})
+    if any(item != current.get(item["code"]) for item in selected):
         raise PermissionError
-    item = _task(service, row, code)
-    return dict(taskRef=_issue(state["private"], "taskChoices", item),
-                **{k: item[k] for k in ("code", "skill_id", "version", "profile")})
-
-
-def _selected_task(service, row, state, ref):
-    item = state["private"].get("taskChoices", {}).get(ref)
-    if not item or _task(service, row, item["code"]) != item:
-        raise PermissionError
-    return item
+    return selected
 
 
 def provenance(service, row, state, args):
-    if ref := args.get("taskRef"):
-        item = _selected_task(service, row, state, ref)
-        return dict(kind="interaction", task_ids=[item["task_id"]])
+    if "taskRef" in args and "taskRefs" in args:
+        raise ValueError
+    refs = [args["taskRef"]] if "taskRef" in args else args.get("taskRefs")
+    if refs:
+        tasks = _selected(service, row, state, refs)
+        return dict(kind="interaction", task_ids=[item["task_id"] for item in tasks])
     return dict(kind="revision" if args.get("draft_id") else "request")
 
 
@@ -119,7 +151,7 @@ def feedback(service, row, state, args):
     data = dict(args)
     trial, task = data.pop("sampleRef", None), data.pop("taskRef", None)
     if not trial and not task:
-        return data, ""
+        return data
     if not state["route"].get("autonomy") or (trial and task):
         raise PermissionError
     if trial:
@@ -132,20 +164,17 @@ def feedback(service, row, state, args):
                    for t in draft["tests"]):
             raise ValueError
         data["test_id"] = proof["test_id"]
-        label = "试用" + proof["test_id"]
     else:
-        proof = _selected_task(service, row, state, task)
+        proof, = _selected(service, row, state, [task])
+        if not proof.get("binding_id"):
+            raise ValueError
         data["binding_id"] = proof["binding_id"]
-        label = "任务" + proof["code"]
     if any(data[k] != proof[k] for k in ("profile", "version", "skill_id")):
         raise ValueError
-    return data, label
+    return data
 
 
 def remember(private, kind, proof):
-    # Old sessions used a single slot. Retain the last proof for those
-    # readers and use the per-draft index whenever the new reader is active.
-    private[kind] = proof
     private.setdefault("draftProofs", {}).setdefault(kind, {})[proof[0]] = proof
 
 

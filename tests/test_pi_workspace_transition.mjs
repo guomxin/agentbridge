@@ -98,3 +98,23 @@ test('enterWorkspace reads saved scroll anchor only after loadHostChoices resolv
   state.hostChoices = {default_instance_id:'openclaw-default'};
   assert.equal(viewState.reading().anchor, 'oc-old-msg');
 });
+
+test('first and active shared turns keep the question, assistant choice and attachments', async () => {
+  const field={}, container={replaceChildren(){}};
+  const sent=[];
+  const state={composerAttachments:[], conversation:{create:'new', capabilities:{unified:true}}};
+  const {sendChat}=createComposer({state, $:id => id === '#composer-attachments' ? container : field,
+    executeChatMessage:(...args) => sent.push(args), openToday:assert.fail, queryOaPending:assert.fail, toast:assert.fail,
+    skillPicker:{ready:()=>true, clear() {state.composerSkillChoice=null;}}});
+  for (const value of ['今日清单','查询我的 OA 待办']) {
+    await sendChat({preventDefault(){},currentTarget:{elements:{message:{value}}}});
+    assert.equal(sent.at(-1)[0],value);
+  }
+  state.conversation={activeId:'shared'};
+  const file={fileName:'one.png', mimeType:'image/png', sharedConversation:'shared'};
+  state.composerAttachments=[file];
+  state.composerSkillChoice={mode:'disabled'};
+  await sendChat({preventDefault(){},currentTarget:{elements:{message:{value:'按原题核对'}}}});
+  assert.deepEqual(sent.at(-1)[2],[file]);
+  assert.deepEqual(sent.at(-1)[7],{mode:'disabled'});
+});

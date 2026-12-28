@@ -206,49 +206,6 @@ def native_choice(claim):
     return True
 
 
-def bound_operation(claim, today):
-    """Only retain closed compatibility operations with their own persisted state.
-
-    A successful OA list command creates the source identity needed by its
-    subsequent prepare action. A generic search does not. Neither a vague
-    follow-up nor an arbitrary ordinal has that privilege.
-    """
-    from . import conversation_pending, conversation_worklog, conversation_task_choices as choices
-    from .conversation_oa_selection import scope_request
-
-    question = claim.message
-    text = unicodedata.normalize("NFKC", question).strip()
-    if (skill_selection._DIRECTORY.fullmatch(text) or directory.DETAIL.fullmatch(text)
-            or text.rstrip("。.！!？?") == "查看会话默认助手"):
-        return True
-    ctx = claim.row["context"]
-    options, route = ctx["options"], claim.row["tool_route"]
-    if options.get("digestSelection"):
-        return True
-    if route.get("oa") and route.get("trustedPrepare") and (
-            conversation_pending.intent(question) or scope_request(question)):
-        return True
-    if menu := choices.command(question):
-        return menu not in ("pick", "invalid") or bool(options.get("menuParent") or options.get("awaitingPick"))
-    from . import conversation_followups as followups
-    try:
-        if request := followups.parse(question):
-            return bool(request.code or ctx.get("selected") or options.get("priorPick")
-                        or options.get("taskGate", [0, "open"])[1] == "bound"
-                        or not request.contextual and request.action not in ("继续", "查看"))
-    except followups.Clarify:
-        return False
-    if not (route.get("oa") and route.get("trustedPrepare")):
-        return False
-    try:
-        log = conversation_worklog.parse(question, today=today)
-    except conversation_worklog.WorkLogRequestError:
-        return False
-    if log and log["profile"] == "fill" and all(route.get(key) for key in ("plans", "planManage", "taihua")):
-        return False  # The host can compile and propose this plan in the same tool loop.
-    return bool(log)
-
-
 def catalog_for_selector(service, subject, message, *, native=False):
     """Parse the same assigned name for the early intent check and final routing."""
     text = unicodedata.normalize("NFKC", message.strip())
@@ -460,14 +417,14 @@ def _load(service, subject, host, item, profile, source, read_path):
         )
 
 
-def method_reference(service, subject, agent, turn, sid, *, profile=None):
+def method_reference(service, subject, agent, turn, sid, *, profile=None, version=None):
     """Read published text guidance as data. No special tools or delegated execution."""
     from . import conversation_tool_catalog as tools
 
     service.user_grants.require_tool(subject, tools.DETAIL, dict(skill_id=sid))
     entries = shared_catalog(service, subject)["items"]
     item = next((i for i in entries if i["id"] == sid), None)
-    if not item:
+    if not item or version is not None and item["version"] != version:
         raise ValueError
     eligible = [p for p, mode in item["profiles"].items() if (not profile or p == profile) and mode.get("available")
                 and mode["conversation_mode"] == "text" and not mode.get("sources")]
@@ -500,6 +457,10 @@ def resolve(
     still_active=lambda: True,
 ):
     """Build an ephemeral system addition. Only the proof and public descriptor may be retained."""
+    # Named methods on native turns are references only. Legacy selection and
+    # log continuation remain available solely to the old dispatcher.
+    if claim and (claim.row.get("tool_route") or {}).get("autonomy"):
+        return {}
     read_binding = read_purpose = None
 
     def notice(text, outcome, reason):

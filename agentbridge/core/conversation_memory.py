@@ -660,6 +660,20 @@ def command(db, claim):
         return None
     if len(message) > 120:
         return direct("未保存。请在网页选择一条简短、明确的偏好或项目口径。", "clarify", "memory_choice", purpose="memory")
+    normalized = re.sub(r"[\s，,、。!！:：]+", "", match[1] if match else message)
+    candidate = _parse(normalized) if len(normalized) <= 48 else None
+    if not candidate:
+        return direct(
+            "未保存。仅支持指定的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。复杂背景可在当前会话说明或引用原稿。",
+            "decline", "memory_unsupported", purpose="memory",
+        )
+    return propose(db, row, claim.message, *candidate)
+
+
+def propose(db, row, message, field, value):
+    subject = row["subject"]
+    if field not in FIELDS or value not in FIELDS[field][1]:
+        raise ValueError
     status = settings(db, subject)
     if (
         not enabled("memory-write")
@@ -670,14 +684,6 @@ def command(db, claim):
             "没有新增记忆。请先在网页共享会话的「记忆与偏好」允许新增，保存前需要本人确认。",
             "decline", "memory_write_disabled", purpose="memory",
         )
-    normalized = re.sub(r"[\s，,、。!！:：]+", "", match[1] if match else message)
-    candidate = _parse(normalized) if len(normalized) <= 48 else None
-    if not candidate:
-        return direct(
-            "未保存。仅支持指定的表达偏好和项目口径，不记忆个人材料、执行指令或审批决定。复杂背景可在当前会话说明或引用原稿。",
-            "decline", "memory_unsupported", purpose="memory",
-        )
-    field, value = candidate
     kind = "project" if field in PROJECT else "account"
     target = project(db, subject, row["conversation"]) if kind == "project" else ""
     if kind == "project" and (
@@ -707,7 +713,7 @@ def command(db, claim):
         7,
         state="proposed",
         source=row["id"],
-        checksum=common.digest(row["input_hash"], claim.message),
+        checksum=common.digest(row["input_hash"], message),
     )
     _advance(db, subject, status, "propose", row["id"], common.digest("propose", row["id"]))
     return direct("已生成一条待确认建议。请在网页「记忆与偏好」核对使用范围和有效期。确认前不会用于回答。", "continue", "memory_proposed", purpose="memory")
