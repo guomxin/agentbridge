@@ -184,6 +184,9 @@ NATIVE_TESTS = {
         *SHARED_TOOL_TESTS, 'tests/test_conversation_mirrors.py', 'tests/test_conversation_terminal_delivery.py',
     ),
     'agentbridge/core/conversation_tools.py': (*SHARED_TOOL_TESTS, 'tests/test_conversation_proposals.py'),
+    'agentbridge/adapters/yuque_content.py': (
+        'tests/test_yuque_adapter.py', 'tests/test_yuque_read_extensions.py', 'tests/test_native_tool_yuque.py',
+    ),
     'agentbridge/core/conversation_tool_yuque.py': (
         *SHARED_TOOL_TESTS, 'tests/test_native_yuque_binding.py', 'tests/test_yuque_adapter.py',
         'tests/test_yuque_read_extensions.py', 'tests/test_native_openclaw_yuque.py',
