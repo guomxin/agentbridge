@@ -150,6 +150,155 @@ def begin(service, host, claim, system, *, read=False, existing=None, query_filt
     return unavailable
 
 
+def _existing_login_action(db, turn_id, system):
+    return db.execute(
+        """SELECT a.action_id, a.task_id, a.interaction_id
+        FROM conversation_actions a
+        JOIN conversation_business_tasks b ON b.task_id=a.task_id
+        JOIN agent_tasks t ON t.task_id=a.task_id AND t.current_interaction_id=a.interaction_id
+        JOIN interactions i ON i.interaction_id=a.interaction_id AND i.user_subject=t.user_subject
+        WHERE a.turn=? AND a.kind='login' AND a.state='waiting' AND a.expires>?
+          AND b.kind='login' AND b.request_hash=? AND t.status='waiting_user'
+          AND i.interaction_type='credential' AND julianday(i.expires_at)>julianday('now')
+        ORDER BY a.created ASC LIMIT 1""",
+        (turn_id, time.time(), system),
+    ).fetchone()
+
+
+def start_native(service, host, token, row, state, system, check_current, *, action_id=None):
+    """Verify session or create a real owner-bound trusted login card inside an autonomous turn."""
+    from .conversation_skills import _authorized
+
+    if system not in SYSTEMS:
+        raise PermissionError
+    label = SYSTEMS[system]
+    unavailable = {
+        "status": "unavailable",
+        "system": system,
+        "message": f"暂时无法确认本人的{label}登录状态，请稍后重试。请勿在对话中输入密码或验证码。",
+    }
+    limits = state.get("limits", {})
+    if (
+        not state.get("route", {}).get("autonomy")
+        or not enabled("task-actions")
+        or not enabled("presentation-use")
+        or any(limits.get(k) for k in ("previewOnly", "noFetch", "noSend"))
+    ):
+        return {"status": "login_required", "system": system, "nextStep": f"登录{label}"}
+    subject = row["subject"]
+    aid = action_id or state.get("actionId")
+    if not aid:
+        return {"status": "login_required", "system": system, "nextStep": f"登录{label}"}
+    tid = None
+    try:
+        registration = service.require_host_registration(
+            user_subject=subject,
+            agent_host=host["agentHost"],
+            host_instance_id=host["hostInstanceId"],
+            host_version=host["hostVersion"],
+            minimum_level="L3",
+        )
+        with store_transaction(service.tasks) as db:
+            if callable(check_current):
+                check_current(db)
+            credential = _check(service, db, row, system, False)
+            if credential != token or not _authorized(service, subject, credential, host):
+                raise PermissionError
+            if _existing_login_action(db, row["id"], system):
+                db.execute(
+                    "DELETE FROM conversation_actions WHERE action_id=? AND state='reserved' AND task_id IS NULL",
+                    (aid,),
+                )
+                return {
+                    "status": "login_card_prepared",
+                    "cardPrepared": True,
+                    "reused": True,
+                    "system": system,
+                    "nextStep": f"本轮已为本人准备{label}安全登录卡，请提示用户在安全卡片中完成登录。请勿在对话中输入密码或验证码。",
+                }
+            endpoint_row = db.execute(
+                "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
+                (row["endpoint"], subject),
+            ).fetchone()
+            if not endpoint_row:
+                raise PermissionError
+            task, reused = service.tasks.ensure_task(
+                user_subject=subject,
+                agent_host=registration["agentHost"],
+                host_task_key="login:" + aid,
+                origin_endpoint_id=row["endpoint"],
+                active_conversation_ref=endpoint_row[0],
+                title="登录 " + label,
+                summary={},
+                connection=db,
+            )
+            if reused:
+                raise PermissionError
+            tid = task["task_id"]
+            lease = service.host_contract.acquire_coordinator_lease(
+                task_id=tid,
+                user_subject=subject,
+                host_instance_id=registration["hostInstanceId"],
+                agent_host=registration["agentHost"],
+                lease_seconds=600,
+                connection=db,
+            )
+            tasks.register_task(db, row, host, tid, "login", lease["version"], request=system)
+            tasks.reserve(db, row, aid, tid)
+        response = service.start_login(
+            user_subject=subject,
+            expected_principal_ref=None,
+            system_id=system,
+            task_id=tid,
+            card_base_url=service.trusted_card_base_url,
+            continue_after_login=False,
+            workspace_login=None,
+        )
+        if response.get("interaction"):
+            with store_transaction(service.tasks) as db:
+                if callable(check_current):
+                    check_current(db)
+                described = tasks.describe(db, service, row, task_id=tid)
+                if described["status"] != "waiting_user" or (described.get("card") or {}).get("action") != "open":
+                    raise PermissionError
+                tasks.bind_card(db, aid, tid, kind="login")
+            return {
+                "status": "login_card_prepared",
+                "cardPrepared": True,
+                "system": system,
+                "nextStep": f"已在本人安全卡片中提供{label}登录入口，请提示用户点击安全登录卡片完成登录。请勿在对话中输入密码或验证码。",
+            }
+        if response.get("status") == "succeeded":
+            service.tasks.complete_task(
+                user_subject=subject,
+                task_id=tid,
+                reason="session_verified",
+                causation_ref=row["id"],
+            )
+            with store_transaction(service.tasks) as db:
+                db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'", (aid,))
+            return {
+                "status": "active",
+                "system": system,
+                "message": f"本人{label}登录已验证，当前会话有效，可直接继续。",
+            }
+    except Exception as exc:
+        from agentbridge.adapters.base import AdapterSessionCheckUnavailable
+        if not isinstance(exc, (ValueError, KeyError, PermissionError, AdapterSessionCheckUnavailable)):
+            raise
+    if tid:
+        service.fail_host_task(
+            user_subject=subject,
+            task_id=tid,
+            error_code="LOGIN_UNAVAILABLE",
+            message=unavailable["message"],
+            causation_ref=row["id"],
+        )
+    with store_transaction(service.tasks) as db:
+        db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'", (aid,))
+    return unavailable
+
+
 def _origin(service, db, subject, tid, record, pin):
     origin = db.execute(
         """SELECT t.*,a.status,a.current_interaction_id FROM conversation_turns t

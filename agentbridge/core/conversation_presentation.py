@@ -77,7 +77,7 @@ def negotiate(db, row, data):
     if version == 3:
         if "partCount" in data:
             return {"allowed": False}
-        text = "\n\n".join([row["answer"], *tails])
+        text = "\n\n".join([row["answer"].strip(), *tails])
         return dict(allowed=True, presentationVersion=3, tails=tails,
                     displayHash=hashlib.sha256(text.encode()).hexdigest(),
                     partCount=_fragments(text, html=row["host"] == "openclaw"))

@@ -70,7 +70,7 @@ _LEGACY = {
 _LABELS = {"smartlight": "智慧照明", "taihua": "泰华"}
 _DESCRIPTIONS = {k: _HINTS[v] for k, v in _READS.items()}
 for _domain, _label in _LABELS.items():
-    _DESCRIPTIONS[_domain + "_session_login"] = f"请求本人在可信界面登录{_label}。不要索取或传递凭据。"
+    _DESCRIPTIONS[_domain + "_session_login"] = f"核验或为本人发起可信界面{_label}安全登录卡（若已登录则直接确认有效）。不要索取或传递凭据。"
     _DESCRIPTIONS[_domain + "_session_status"] = f"核验本人{_label}登录状态。"
 KEYS = frozenset((*_DESCRIPTIONS, *_ALIASES))
 
@@ -160,10 +160,16 @@ def pin(service, subject, credential, route):
 class ReadExpired(PermissionError):
     """Proof of a first read expiring without changing the owner or session."""
 
-    def __init__(self, before, after):
+    def __init__(self, before, after, *, domain=None):
         super().__init__()
-        self.previous = before.domain + ":" + before.stamp()
-        self.current = after.domain + ":" + after.stamp()
+        if isinstance(before, str) and isinstance(after, str) and domain:
+            self.domain = domain
+            self.previous = domain + ":" + before
+            self.current = domain + ":" + after
+        else:
+            self.domain = before.domain
+            self.previous = before.domain + ":" + before.stamp()
+            self.current = after.domain + ":" + after.stamp()
 
 
 def validate(key, args):
@@ -381,7 +387,7 @@ def execute(service, host, credential, row, state, key, args, call_id):
     if after != before:
         expired = (status == "expired" if key.endswith("_session_status") else
                    status == "requires_user_action" and (response.get("error") or {}).get("code") == "LOGIN_REQUIRED")
-        if (domain == "smartlight" and expired and before.state == "active" and before.session
+        if (domain in ("smartlight", "taihua") and expired and before.state == "active" and before.session
                 and before.expected and before.expected == before.principal and type(before.generation) is int
                 and after == before._replace(state="expired", generation=before.generation + 1)):
             raise ReadExpired(before, after)

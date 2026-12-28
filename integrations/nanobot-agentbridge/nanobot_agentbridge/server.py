@@ -480,11 +480,24 @@ class Host:
                     )
                     raise
             images = validate_attachments(body.get("attachments"), telegram=channel == "telegram")
+            allowed_slash = False
+            if isinstance(message, str) and message.lstrip().startswith("/") and channel == "telegram" and require_shared:
+                from agentbridge.core.conversation_commands import SLASH
+                from .shared_conversation import parse_once
+                stripped = message.strip()
+                if stripped in SLASH:
+                    allowed_slash = True
+                elif stripped.startswith("/once"):
+                    try:
+                        parse_once(stripped)
+                        allowed_slash = True
+                    except ValueError:
+                        allowed_slash = False
             if (
                 not isinstance(message, str)
                 or not message.strip()
                 or len(message) > 100_000
-                or message.lstrip().startswith("/")
+                or (message.lstrip().startswith("/") and not allowed_slash)
                 or (images and (body.get("trial") is not None or channel not in {"workspace", "telegram"}))
                 or (body.get("trial") is not None and
                     (not self.skill_trials or channel_for(record["endpoint_key"])!="workspace" or not valid_trial(body["trial"],message)))

@@ -34,17 +34,24 @@ def _group(op, opened, *items):
 
 @pytest.mark.parametrize("channel", ("web", "telegram"))
 def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
     from tests.support.action_matrix_acceptance import MatrixOaTransport, MatrixOaWorker
     service = route.service
     from agentbridge.adapters.seeyon_central import SeeyonCentralAdapter
+    from agentbridge.adapters.smartlight import SmartlightCentralAdapter
     from tests.support.business_draft_acceptance import HTTP_ORIGIN
     service.adapter = service._adapters_by_system["oa"] = SeeyonCentralAdapter(base_url=HTTP_ORIGIN)
+    service._adapters_by_system["smartlight"] = SmartlightCentralAdapter(base_url="https://lighting.invalid/smartlight")
     fixture = MatrixOaTransport(service.home / "synthetic-oa-views.json")
     monkeypatch.setitem(service._worker_factories_by_system, "oa", lambda *_: MatrixOaWorker(fixture))
+    monkeypatch.setitem(service._worker_factories_by_system, "smartlight", lambda *_: nullcontext(Mock()))
     grant_permissions(service.user_grants, OWNER, PERMISSIONS)
     session = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
     oa = service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
     service.session_states.save(session["session_id"], {"cookies": []})
+    sl = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.mark_expired(sl["session_id"], "expired")
     file_lab = SimpleNamespace(service=service, sessions={"oa": oa})
     invoke, events = service.invoke, []
 
@@ -59,32 +66,36 @@ def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
         return _report(file_lab, **kw)
 
     monkeypatch.setattr(service, "invoke", synthetic)
-    op, opened = _start(route, channel, monkeypatch, "准备会议及用室，查询登录，另导出联系人。",
-                        oa=True, files=True, trustedCards=True, trustedPrepare=True, links=True)
+    op, opened = _start(route, channel, monkeypatch, "准备会议及用室，登录照明，另导出联系人。",
+                        oa=True, smartlight=True, files=True, trustedCards=True, trustedPrepare=True, links=True)
     meeting, room = forms.KEYS[forms.MEETING], forms.KEYS[forms.ROOM]
-    wanted = [meeting, room, "oa_session_login", ADDRESS, catalog.PROFILE]
+    wanted = [meeting, room, "oa_session_login", "smartlight_session_login", ADDRESS, catalog.PROFILE]
     if not set(wanted) <= {t["name"] for t in opened["toolSession"]["tools"]}:
         opened, _ = _group(op, opened, ("describe", dict(keys=wanted)))
     reply, results = _group(op, opened,
         (meeting, dict(mode="prepare", **SLOT, subject="周报")),
         (meeting, dict(mode="prepare", subject=42)),
         (room, dict(mode="prepare", **SLOT, purpose="周报讨论")),
-        ("oa_session_login", {}), (ADDRESS, PERSON))
+        ("oa_session_login", {}), ("smartlight_session_login", {}), (ADDRESS, PERSON))
     assert [r.get("status") for r in results] == [
-        "succeeded", "invalid_arguments", "succeeded", "login_required", "confirmation_required"]
+        "succeeded", "invalid_arguments", "succeeded", "active", "login_card_prepared", "confirmation_required"]
     assert all(results[i]["result"] == dict(cardPrepared=True, submitted=False) for i in (0, 2))
+    assert results[4]["cardPrepared"] is True and results[4]["system"] == "smartlight"
     assert events == [forms.MEETING, forms.ROOM]
     reply, _ = _group(op, reply, (catalog.PROFILE, {}))
-    answer = "两张卡片请分别核对，联系人导出仍待确认。"
+    answer = "两张卡片请分别核对，照明请使用安全登录卡，联系人导出仍待确认。"
     assert op("finish", **_checked(op, reply), answer=answer)["allowed"]
     proof = dict(answerHash=_hash(answer), presentationVersion=3)
     if channel == "telegram":
         result = op("deliver", **proof)
-        assert result["allowed"] and len(result["tails"]) == 2 and not result.get("fileCount")
+        assert result["allowed"] and len(result["tails"]) == 1 and not result.get("fileCount")
         assert op("present", **proof, displayHash=result["displayHash"], partCount=1,
                   messageIds=[101], complete=True)["allowed"]
     items = present(service, OWNER)
     assert [a["kind"] for a, _ in items] == ["card", "card", "login", "confirm"]
+    assert items[2][0]["task"]["card"]["action"] == "open"
+    assert items[2][0]["task"]["card"]["label"] == "安全登录"
+    assert post(service, OWNER, items[2][1], action="openCard")["url"].startswith(service.trusted_card_base_url)
     assert "http" not in str(results) and not any(a["actionId"] in str(reply) for a, _ in items)
     body = items[-1][1]
     assert post(service, OWNER, body, decision="confirm")["state"] == "completed"
@@ -108,9 +119,11 @@ def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
     with store_transaction(service.workspace) as db:
         rows = actions.rows(db, reply["turnId"])
         assert len({a["task_id"] for a in rows if a["kind"] == "card"}) == 2
+        assert len({a["task_id"] for a in rows if a["kind"] == "login" and a["task_id"] and a["interaction_id"]}) == 1
         assert not any(a["task_id"] in str(reply) for a in rows if a["task_id"])
         assert not db.execute("SELECT 1 FROM conversation_task_turns").fetchone()
-        assert not db.execute("SELECT 1 FROM auth_challenges").fetchone()
+        assert db.execute("SELECT count(*) FROM auth_challenges WHERE system_id='smartlight'").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM auth_challenges WHERE system_id='oa'").fetchone()
         assert db.execute("SELECT count(*) FROM conversation_effects WHERE state='completed'").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM conversation_item_receipts WHERE state='received'").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()

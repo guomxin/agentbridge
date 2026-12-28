@@ -86,14 +86,16 @@ def ensure_receipt(db, action, endpoint, generation, *, file_id=None, delivery_i
     return entry
 
 
-def bind_task(db, action_id, task_id, interaction_id):
+def bind_task(db, action_id, task_id, interaction_id, *, kind="card"):
+    if kind not in ("card", "login"):
+        raise PermissionError
     deadline, = db.execute("""SELECT i.expires_at FROM interactions i JOIN agent_tasks t
         ON i.user_subject=t.user_subject AND t.current_interaction_id=i.interaction_id
         WHERE i.interaction_id=? AND t.task_id=?""", (interaction_id, task_id)).fetchone()
     expires = datetime.fromisoformat(deadline).timestamp()
-    if not db.execute("""UPDATE conversation_actions SET task_id=?,interaction_id=?,kind='card',state='waiting',expires=?,
+    if not db.execute("""UPDATE conversation_actions SET task_id=?,interaction_id=?,kind=?,state='waiting',expires=?,
             sealed=NULL,revision=revision+1,updated=? WHERE action_id=? AND state IN ('reserved','executing')
-            AND (task_id IS NULL OR task_id=?)""", (task_id, interaction_id, expires, time.time(), action_id, task_id)).rowcount:
+            AND (task_id IS NULL OR task_id=?)""", (task_id, interaction_id, kind, expires, time.time(), action_id, task_id)).rowcount:
         raise PermissionError
     answered = db.execute("""SELECT t.id FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
             WHERE a.action_id=? AND t.state='answered' AND t.channel='telegram'""", (action_id,)).fetchone()
@@ -155,6 +157,8 @@ def _risk(key, args, state):
         if args["action"] == "refreshLog":
             return "重查原日 OA 来源并更新日志核对卡，旧卡失效，不提交"
         return "将建议写入指定原卡的意见草稿，不执行审批"
+    if state["route"].get("autonomy") and key.endswith("_session_login"):
+        return "login"
     if key == "agentbridge_task_cancel":
         return "cancellation"
     if key in oa._MAY_MARK_READ:
@@ -248,7 +252,7 @@ def reserve(db, service, row, state, call, args, token):
         except database.DatabaseRejected as exc:
             return dict(status="rejected", code=str(exc), message=database.reports.MESSAGES.get(str(exc), "原查询不可用。"))
     cid, digest = catalog.digest(call["callId"]), catalog.digest([key, args])
-    if reason in ("card", "cancellation"):
+    if reason in ("card", "cancellation", "login"):
         state["actionId"] = _new(db, row, cid, reason, "reserved", digest, expires=time.time() + 86400)
         return
     private = {k: v for k, v in state["private"].items() if k not in {
@@ -287,12 +291,19 @@ def reserve(db, service, row, state, call, args, token):
 def settle(db, service, row, state, call, output):
     if aid := state.get("actionId"):
         db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved' AND task_id IS NULL", (aid,))
-    if output.get("status") == "login_required" and state["route"].get("autonomy"):
+    if output.get("status") == "login_required" and state["route"].get("autonomy") and not output.get("loginCardPrepared"):
+        cid = catalog.digest(call["callId"])
+        if db.execute("SELECT 1 FROM conversation_actions WHERE turn=? AND call_id=? AND kind='login'",
+                      (row["id"], cid)).fetchone():
+            return
         from .conversation_login import SYSTEMS
         label = SYSTEMS.get(catalog.domain(call["key"]), "对应系统")
-        text = f"需要本人登录{label}，请在工作台登录后继续。请勿在对话中提供凭据。"
+        if state.get("limits"):
+            text = f"需要本人登录{label}；当前受本轮限制未发起登录卡，关闭限制后发送「登录{label}」即可登录。请勿在对话中提供凭据。"
+        else:
+            text = f"需要本人登录{label}，请发送「登录{label}」发起安全登录卡。请勿在对话中提供凭据。"
         aid = uuid4().hex
-        _new(db, row, catalog.digest(call["callId"]), "login", "waiting", catalog.digest(text), aid=aid,
+        _new(db, row, cid, "login", "waiting", catalog.digest(text), aid=aid,
              sealed=store.seal(service, "action/" + aid, dict(summary=text)))
 
 
@@ -305,10 +316,12 @@ def describe(service, action):
         status = dict(sent="已送达", unknown="结果未知，请核对私聊，勿重复发送", rejected="未送达",
                       unavailable="原件或配对已失效", pending="待投递")
         return dict(title=f"原件 {action['item']}", summary=status[action["state"]])
-    labels = dict(card="核对卡片", login="需要登录", file="领取文件", confirm="本人确认", cancellation="确认取消")
+    labels = dict(card="核对卡片", login="安全登录", file="领取文件", confirm="本人确认", cancellation="确认取消")
     title = labels.get(action["kind"], "操作提示")
     if action["expires"] <= time.time():
         return dict(title=title, summary="已过期，请重新发起。")
+    if action["kind"] == "login" and action["task_id"]:
+        return dict(title=title, summary="")
     if action["output"]:
         from .conversation_tool_resume import projection
         result = _result(service, action)["result"]

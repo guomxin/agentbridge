@@ -22,7 +22,12 @@ _BOUNDED_SECRET_LABEL = (
     rf"|(?<![\w]){_WEAK_ZH_SECRET_LABEL}"
     rf"|(?<![A-Za-z0-9_]){_ASCII_SECRET_LABEL})"
 )
+_STRONG_ASCII_SECRET_LABEL = (
+    r"(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+    r"access[_ -]?key(?:[_ -]?id)?|secret(?:[_ -]?key)?|api[_ -]?key|token|bearer)"
+)
 _SECRET_FIELD = re.compile(r"^" + _SECRET_LABEL + r"$", re.I)
+_STRONG_SECRET_FIELD = re.compile(rf"^(?:{_STRONG_ZH_SECRET_LABEL}|{_STRONG_ASCII_SECRET_LABEL})$", re.I)
 _SECRET_PATTERNS = (
     ("credential", re.compile(
         r"(?im)(" + _BOUNDED_SECRET_LABEL + r"[\"']?)([ \t]*[:：=][ \t]*)"
@@ -38,31 +43,47 @@ _SECRET_PATTERNS = (
 
 def _redact_table_text(text: str) -> tuple[str, list[str]]:
     lines = text.splitlines(keepends=True)
-    secret_columns: set[int] = set()
     categories = []
-    for index, line in enumerate(lines):
-        if not line.lstrip().startswith("|"):
-            secret_columns = set()
+    index = 0
+    while index < len(lines):
+        if not lines[index].lstrip().startswith("|"):
+            index += 1
             continue
-        cells = re.split(r"(?<!\\)\|", line.strip())[1:-1]
-        if not cells:
-            continue
-        if all(re.fullmatch(r"\s*:?-+:?\s*", cell) for cell in cells):
-            continue
-        header_columns = {i for i, cell in enumerate(cells)
-                          if _SECRET_FIELD.fullmatch(cell.strip().strip("*` "))}
-        # Both header/value tables and two-column field/value tables occur in Lake/OCR.
-        targets = set(secret_columns)
-        if len(cells) == 2 and 0 in header_columns and 1 not in header_columns:
-            targets.add(1)
-        for column in targets:
-            if (column < len(cells) and column not in header_columns
-                    and cells[column].strip() not in {"", "[REDACTED]"}):
-                cells[column] = " [REDACTED] "
-                categories.append("table_credential")
-        if header_columns and not (len(cells) == 2 and header_columns == {0}):
-            secret_columns = header_columns
-        lines[index] = "|" + "|".join(cells) + "|" + ("\n" if line.endswith("\n") else "")
+        end = index
+        while end < len(lines) and lines[end].lstrip().startswith("|"):
+            end += 1
+        # Only treat identity columns ("账号"/"用户名"/"user") in a Markdown
+        # table as credentials when the same table also carries a strong secret
+        # field (e.g. password/token/key). Ordinary directory/report tables stay readable.
+        parsed = []
+        has_strong = False
+        for pos in range(index, end):
+            cells = re.split(r"(?<!\\)\|", lines[pos].strip())[1:-1]
+            parsed.append((pos, cells))
+            if not cells or all(re.fullmatch(r"\s*:?-+:?\s*", cell) for cell in cells):
+                continue
+            if any(_STRONG_SECRET_FIELD.fullmatch(cell.strip().strip("*` ")) for cell in cells):
+                has_strong = True
+        if has_strong:
+            secret_columns: set[int] = set()
+            for pos, cells in parsed:
+                if not cells or all(re.fullmatch(r"\s*:?-+:?\s*", cell) for cell in cells):
+                    continue
+                header_columns = {i for i, cell in enumerate(cells)
+                                  if _SECRET_FIELD.fullmatch(cell.strip().strip("*` "))}
+                # Both header/value tables and two-column field/value tables occur in Lake/OCR.
+                targets = set(secret_columns)
+                if len(cells) == 2 and 0 in header_columns and 1 not in header_columns:
+                    targets.add(1)
+                for column in targets:
+                    if (column < len(cells) and column not in header_columns
+                            and cells[column].strip() not in {"", "[REDACTED]"}):
+                        cells[column] = " [REDACTED] "
+                        categories.append("table_credential")
+                if header_columns and not (len(cells) == 2 and header_columns == {0}):
+                    secret_columns = header_columns
+                lines[pos] = "|" + "|".join(cells) + "|" + ("\n" if lines[pos].endswith("\n") else "")
+        index = end
     return "".join(lines), categories
 
 

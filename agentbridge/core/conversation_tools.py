@@ -83,7 +83,7 @@ def _fit(view, budget, *, reference=False):
             raise ValueError("native turn exceeds model input budget")
 
 
-def _initial_catalog(view, budget):
+def _initial_catalog(view, budget, *, pin=()):
     """Page schemas without routing the user's question by its wording.
 
     Keep the complete, authorized index available to discover/describe.
@@ -93,18 +93,23 @@ def _initial_catalog(view, budget):
     tools = view["tools"]
     if not catalog.NAVIGATION <= {t["name"] for t in tools}:
         return
-    room = budget - len(catalog.encode({**view, "tools": [], "history": view["history"][-1:]}))
+    sample = {**view, "tools": [], "history": view["history"][-1:]}
+    if "groups" in view:
+        sample["groups"] = view["groups"][-1:]
+    room = budget - len(catalog.encode(sample))
     costs = {t["name"]: len(catalog.encode(t)) + 1 for t in tools}
     if len(tools) <= 128 and sum(costs.values()) + 4096 <= room:
         return
-    keep = (catalog.NAVIGATION | {resources.LIST}) & costs.keys()
+    keep = (catalog.NAVIGATION | {resources.LIST} | set(pin)) & costs.keys()
     room -= sum(costs[key] for key in keep) + 4096
     for key in sorted(costs, key=lambda k: (catalog.domain(k) in catalog.ASSISTANT_DOMAINS, costs[k])):
         if key not in keep and len(keep) < 128 and costs[key] <= room:
             keep.add(key)
             room -= costs[key]
     view["tools"] = [t for t in tools if t["name"] in keep]
-    view["system"] += "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
+    note = "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
+    if note not in view["system"]:
+        view["system"] += note
 
 
 def start(db, service, claim, history, notes):
@@ -427,6 +432,7 @@ def resolve(store, service, host, token, claim):
             return claim.errors[i]
         output = reads.reuse(state, call) if reads.enabled(state) else progress.reuse(state, call)
         if output is None:
+            state.pop("actionId", None)
             args = reads.adapter_args(call) if reads.enabled(state) else call["args"]
             if not reads.independent(call) or call["key"] in catalog.FILE_KEYS:
                 with store_transaction(store) as db:
@@ -444,9 +450,11 @@ def resolve(store, service, host, token, claim):
         try:
             return execute(i, claim.calls[i], row, state), None
         except ReadExpired as exc:
-            if catalog.domain(claim.calls[i]["key"]) != "smartlight":
+            from .conversation_login import SYSTEMS
+            domain = catalog.domain(claim.calls[i]["key"])
+            if domain not in SYSTEMS or domain != exc.domain:
                 raise
-            return {"status": "login_required", "nextStep": "登录照明"}, exc
+            return {"status": "login_required", "nextStep": "登录" + SYSTEMS[domain]}, exc
         except ValueError:
             return {"status": "invalid_arguments"}, None
 
@@ -456,14 +464,14 @@ def resolve(store, service, host, token, claim):
         if not reads.enabled(state) and len(claim.calls) != 1:
             raise PermissionError
         if db.execute("""SELECT 1 FROM conversation_tool_calls WHERE turn=?
-                         AND name GLOB 'smartlight_*' AND state='done'""", (tid,)).fetchone():
+                         AND name GLOB ? AND state='done'""", (tid, change.domain + "_*")).fetchone():
             raise PermissionError
         primary = db.execute("""UPDATE conversation_tool_runs SET session_pin=?
                                 WHERE turn=? AND session_pin=?""", (change.current, tid, change.previous))
         if not primary.rowcount:
             linked = db.execute("""UPDATE conversation_tool_links SET stamp=?
-                WHERE turn=? AND domain='smartlight' AND stamp=?""",
-                (change.current.split(":")[1], tid, change.previous.split(":")[1]))
+                WHERE turn=? AND domain=? AND stamp=?""",
+                (change.current.split(":")[1], tid, change.domain, change.previous.split(":")[1]))
             if not linked.rowcount:
                 raise PermissionError
         if reads.enabled(state):
@@ -471,6 +479,42 @@ def resolve(store, service, host, token, claim):
             pending["dependencyHash"] = reads.stamp(db, tid)
             db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?",
                        (receipts.seal(service, tid, pending), tid))
+
+    def ensure_login_card(row, state, call, output):
+        if output.get("status") != "login_required" or not state["route"].get("autonomy"):
+            return output
+        if call["key"].endswith("_session_login"):
+            return output
+        from . import conversation_login
+        from .conversation_controls import enabled
+        domain = catalog.domain(call["key"])
+        if (domain not in conversation_login.SYSTEMS
+                or (domain + "_session_login") not in state["index"]
+                or not enabled("task-actions") or not enabled("presentation-use")
+                or any(state.get("limits", {}).get(k) for k in ("previewOnly", "noFetch", "noSend"))):
+            return output
+        cid = catalog.digest(call["callId"])
+        with store_transaction(store) as db:
+            check_current(db)
+            if conversation_login._existing_login_action(db, row["id"], domain):
+                label = conversation_login.SYSTEMS[domain]
+                return {
+                    **output,
+                    "loginCardPrepared": True,
+                    "nextStep": f"本轮已为本人准备{label}安全登录卡，请提示用户在安全卡片中完成登录。请勿在对话中输入密码或验证码。",
+                }
+            aid = actions._new(db, row, cid, "login", "reserved", catalog.digest(["login", domain]),
+                               expires=time.time() + 86400)
+        login_out = conversation_login.start_native(
+            service, host, token, row, state, domain, check_current, action_id=aid
+        )
+        if login_out.get("cardPrepared"):
+            return {
+                **output,
+                "loginCardPrepared": True,
+                "nextStep": login_out["nextStep"],
+            }
+        return output
 
     try:
         from copy import deepcopy
@@ -488,12 +532,19 @@ def resolve(store, service, host, token, claim):
             with ThreadPoolExecutor(max_workers=min(4, len(claim.calls))) as pool:
                 jobs = [pool.submit(invoke, i, row, state) for i, state in enumerate(copies)]
                 completed = [job.result() for job in jobs]
+            if any(change for _, change in completed):
+                with store_transaction(store) as db:
+                    for _, change in completed:
+                        if change:
+                            expired(db, change, initial)
+                    check_current(db)
+            settled_outputs = [
+                ensure_login_card(row, worker, call, output)
+                for call, worker, (output, _) in zip(claim.calls, copies, completed, strict=True)
+            ]
             with store_transaction(store) as db:
-                for _, change in completed:
-                    if change:
-                        expired(db, change, initial)
                 _, state = check_current(db)
-                for call, worker, (output, _) in zip(claim.calls, copies, completed, strict=True):
+                for call, worker, output in zip(claim.calls, copies, settled_outputs, strict=True):
                     resources.settle(db, service, row, worker, token, call, output)
                     reads.transfer(initial["private"], worker["private"], state["private"])
                     outputs.append(output)
@@ -510,9 +561,12 @@ def resolve(store, service, host, token, claim):
             output, change = invoke(i, row, state)
             if not change and output.get("status") != "invalid_arguments":
                 private = state["private"]
-            with store_transaction(store) as db:
-                if change:
+            if change:
+                with store_transaction(store) as db:
                     expired(db, change, state)
+                    check_current(db)
+            output = ensure_login_card(row, state, call, output)
+            with store_transaction(store) as db:
                 _, current = check_current(db)
                 if catalog.free_sql_listing(call["key"], output):
                     if reads.enabled(state):
@@ -577,9 +631,13 @@ def _advance(db, service, state, claim, outputs):
                  and i not in (claim.errors or {}) for key in c["args"]["keys"]}
     if requested - previous:
         repeated = False
-        view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION | {resources.LIST}]
-        if autonomous and len(view["tools"]) > 128:
-            _initial_catalog(view, state["budget"])
+        keep = previous | requested | catalog.NAVIGATION | {resources.LIST}
+        view["tools"] = [t for key, t in visible.items() if key in keep]
+        if autonomous:
+            text_budget = state["budget"] + sum(len(p["image"]) for p in view.get("materials", ()))
+            _initial_catalog(view, text_budget, pin=requested)
+        elif len(catalog.encode({**view, "history": []})) + 1024 > state["budget"]:
+            view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION | {resources.LIST}]
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
         if (call["key"] == "yuque_document_read" or call["key"] == "resolve_object"
@@ -612,10 +670,16 @@ def _advance(db, service, state, claim, outputs):
     view["groups"].append(group)
     view["step"] += 1
     if repeated and autonomous:
-        repeated = False
-        if not state.get("warned"):
-            state["warned"] = True
-            view["system"] += "\n相同条件的只读结果已取得，请改用其他证据、调整条件或结束。"
+        count = state.get("repeatCount", 0) + 1
+        state["repeatCount"] = count
+        if count < 3:
+            repeated = False
+            if count == 1:
+                note = "\n相同条件的只读结果已取得，请改用其他证据、调整条件或结束。"
+                if note not in view["system"]:
+                    view["system"] += note
+    elif not repeated and state.get("repeatCount"):
+        state["repeatCount"] = 0
     if repeated:
         view["tools"] = []
         view["system"] += "\n本轮重复取得相同结果，已停止继续调用。请说明已核对的范围和未完成的部分。"

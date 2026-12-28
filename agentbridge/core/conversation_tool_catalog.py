@@ -43,9 +43,27 @@ TOPICS = {"yuque": r"语雀|yuque", "database": r"数据库|日志库|SQL|人员
 
 # SQL may only be retained in sealed execution and short-lived export state.
 # Keep raw statements out of the shared prompt, answer and public receipts.
-_STATEMENT = re.compile(
-    r"(?<![A-Za-z0-9_])(?:select(?=\s|/\*|\()|with\s+(?:recursive\s+)?[\w\"]+\s+as\s*\("
-    r"|delete\s+from\b|insert\s+into\b|update\s+[^\s]+\s+set\b|drop\s+table\b)", re.I)
+_NON_SQL_TABLES = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "his", "her", "its", "their",
+    "all", "any", "each", "every", "some", "no", "one", "two", "both", "more", "most", "other", "another",
+    "above", "below", "here", "there", "list", "menu", "dropdown", "option", "options", "item", "items",
+    "date", "dates", "time", "range", "available", "existing", "previous", "next", "following", "which",
+})
+_SQL_SELECT = re.compile(
+    r"(?<![A-Za-z0-9_])select\b(?:\s+distinct\b)?\s+"
+    r"(?:(?:\*|/\*.*?\*/|[^;。！？；]{1,400}?)\s+from\s+(?P<table>(?:[\w\"`]+\.)?[\w\"`]+)"
+    r"|(?:count|sum|avg|min|max|coalesce|now|version|current_\w+)\s*\("
+    r"|\d+(?:\.\d+)?\s+as\s+[\w\"`]+)",
+    re.I | re.S,
+)
+_SQL_OTHER = re.compile(
+    r"(?<![A-Za-z0-9_])(?:with\s+(?:recursive\s+)?[\w\"]+\s+as\s*\("
+    r"|delete\s+from\s+(?:[\w\"`]+\.)?[\w\"`]+"
+    r"|insert\s+into\s+(?:[\w\"`]+\.)?[\w\"`]+"
+    r"|update\s+(?:[\w\"`]+\.)?[\w\"`]+\s+set\s+[\w\"`]+\s*="
+    r"|drop\s+table\s+(?:if\s+exists\s+)?(?:[\w\"`]+\.)?[\w\"`]+)",
+    re.I,
+)
 _FENCED = re.compile(r"```(?:postgresql|postgres|sql)\b\s*(.*?)```", re.S | re.I)
 
 
@@ -57,9 +75,18 @@ def statement(text):
     fenced = _FENCED.search(text)
     if fenced:
         return fenced.group(1).strip()
-    match = _STATEMENT.search(text)
-    if match:
-        return text[match.start():].strip().rstrip("。；`").strip()
+    hits = []
+    for match in _SQL_SELECT.finditer(text):
+        table = match.group("table")
+        if table is not None and "." not in table and table[0] not in ('"', "`") and table.lower() in _NON_SQL_TABLES:
+            continue
+        hits.append(match.start())
+        break
+    other = _SQL_OTHER.search(text)
+    if other:
+        hits.append(other.start())
+    if hits:
+        return text[min(hits):].strip().rstrip("。；`").strip()
 
 
 def topic(message):
@@ -569,6 +596,11 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
         from . import conversation_tool_context
         state["private"]["contextSource"] = True
         return conversation_tool_context.execute(service, row, state, key, args, token=token)
+    if key.endswith("_session_login") and state["route"].get("autonomy"):
+        from . import conversation_login
+        return conversation_login.start_native(
+            service, host, token, row, state, domain(key), check_current, action_id=state.get("actionId")
+        )
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
         return conversation_tool_yuque.execute(service, host, token, row, key, args, call_id)

@@ -594,7 +594,21 @@ class Host:
                 if self.level != "L3" or not key[2].startswith("workspace:") or not valid_trial(trial, message) or body.get("attachments"):
                     raise HTTPException(400)
             if message.lstrip().startswith("/"):
-                raise HTTPException(400)
+                allowed_slash = False
+                if key[2].startswith("telegram:") and require_shared:
+                    from agentbridge.core.conversation_commands import SLASH
+                    from nanobot_agentbridge.shared_conversation import parse_once
+                    stripped = message.strip()
+                    if stripped in SLASH:
+                        allowed_slash = True
+                    elif stripped.startswith("/once"):
+                        try:
+                            parse_once(stripped)
+                            allowed_slash = True
+                        except ValueError:
+                            allowed_slash = False
+                if not allowed_slash:
+                    raise HTTPException(400)
             items = body.get("attachments", [])
             if items == []:
                 images, ids, documents = [], [], ""

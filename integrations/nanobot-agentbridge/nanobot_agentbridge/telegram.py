@@ -856,7 +856,7 @@ class TelegramPilot:
             tails = result.get("tails")
             if not isinstance(tails, list) or not all(isinstance(t, str) and 0 < len(t) <= 256 for t in tails):
                 return
-            answer = "\n\n".join([answer, *tails])
+            answer = "\n\n".join([answer.strip(), *tails])
             display_digest = hashlib.sha256(answer.encode()).hexdigest()
             if display_digest != result.get("displayHash"):
                 return

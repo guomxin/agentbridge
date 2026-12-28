@@ -59,7 +59,7 @@ _HINTS = {
 }
 _READS = {(_CERTIFICATES if name == "oa.document.certificate.search" else name.replace(".", "_")): name
           for name in _HINTS}
-_LOCAL = {_LOGIN: "请求本人在可信界面登录 OA，不得索取凭据。",
+_LOCAL = {_LOGIN: "核验或为本人发起可信界面 OA 安全登录卡（若已登录则直接确认有效）。不得索取凭据。",
           _STATUS: "核验本人的 OA 登录状态。", _PROGRESS: "查本人的 OA 优化观察进度。"}
 KEYS = (*_READS, *_LOCAL)
 _GROUP_TYPES = ("private", "personal", "system", "project")
@@ -295,6 +295,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
     subject, route = row["subject"], state["route"]
     if route["host"] != host["agentHost"]:
         raise PermissionError
+    before_session = service.sessions.find(user_subject=subject, system_id="oa") or {}
+    before_grant = (service.user_grants.get(subject) or {}).get("revision")
     before = pin(service, subject, credential, route)
     data = preflight(service, subject, credential, row, state, key, args)
     login = {"status": "login_required", "nextStep": "登录 OA"}
@@ -321,9 +323,27 @@ def execute(service, host, credential, row, state, key, args, call_id):
                                  outcome="succeeded" if response["status"] == "succeeded" else "failed")
     _authorize(service, subject, credential, {_scope(key)})
     _require(service, subject, key, data)
-    if before != pin(service, subject, credential, route):
-        raise PermissionError
     status = response.get("status")
+    after = pin(service, subject, credential, route)
+    if before != after:
+        code = (response.get("error") or {}).get("code")
+        expired = (status == "expired" if key == _STATUS else
+                   status == "requires_user_action" and code == "LOGIN_REQUIRED")
+        after_session = service.sessions.find(user_subject=subject, system_id="oa") or {}
+        after_grant = (service.user_grants.get(subject) or {}).get("revision")
+        if (expired and before_grant == after_grant
+                and before_session.get("state") == "active" and before_session.get("session_id")
+                and before_session.get("expected_principal_ref")
+                and before_session.get("expected_principal_ref") == before_session.get("downstream_principal_ref")
+                and type(before_session.get("authority_generation")) is int
+                and after_session.get("session_id") == before_session.get("session_id")
+                and after_session.get("state") == "expired"
+                and after_session.get("expected_principal_ref") == before_session.get("expected_principal_ref")
+                and after_session.get("downstream_principal_ref") == before_session.get("downstream_principal_ref")
+                and after_session.get("authority_generation") == before_session.get("authority_generation") + 1):
+            from .conversation_tool_field import ReadExpired
+            raise ReadExpired(before, after, domain="oa")
+        raise PermissionError
     if key == _STATUS:
         if status in {"expired", "new", "not_found", "logged_out"}:
             return login

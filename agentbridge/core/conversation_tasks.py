@@ -127,11 +127,11 @@ def reserve(db, row, action_id, tid):
         WHERE turn=? AND action_id=? AND task_id IS NULL""", (tid, row["id"], action_id)).rowcount == 1)
 
 
-def bind_card(db, action_id, tid):
+def bind_card(db, action_id, tid, *, kind="card"):
     from .conversation_actions import bind_task
     current = db.execute("SELECT current_interaction_id FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()
     _require(current and current[0])
-    bind_task(db, action_id, tid, current[0])
+    bind_task(db, action_id, tid, current[0], kind=kind)
 
 
 def _attach(db, service, host, claim, tid, kind, log_date=None, request_hash=None):

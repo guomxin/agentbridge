@@ -16,7 +16,7 @@ const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max &
 
 function privateDisplay(answer, result) {
   if (!Array.isArray(result.tails) || result.tails.some(t => !valid(t, 256))) return;
-  const text = [answer, ...result.tails].join("\n\n");
+  const text = [answer.trim(), ...result.tails].join("\n\n");
   if (digest(text) !== result.displayHash) return;
   const parts = [];
   let part = "";
