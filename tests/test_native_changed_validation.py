@@ -198,3 +198,8 @@ def test_all_conversation_core_modules_and_native_mappings_resolve_cleanly():
     assert unmapped == []
     assert selected and any(stage['id'] == 'python-development' for stage in stages)
 
+    _, removed, unknown = validation._development_checks(
+        ROOT, ['agentbridge/core/conversation_tool_retired.py', 'agentbridge/core/retired.py'], 'output/tmp')
+    assert set(validation.SHARED_TOOL_TESTS) <= set(removed)
+    assert unknown == ['agentbridge/core/retired.py']
+

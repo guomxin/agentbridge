@@ -84,7 +84,7 @@ class WorkspaceHostInstances:
     def _transaction(self):
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=30) as db:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True) as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -92,7 +92,7 @@ class WorkspaceHostInstances:
     def _read_transaction(self):
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=30) as db:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True) as db:
             db.execute("BEGIN")
             yield db
 

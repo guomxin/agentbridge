@@ -214,67 +214,21 @@ def validate(key, args):
         raise ValueError
 
 
-def _hard_periods(prompt):
-    """No implicit dates. Only enforce an explicit OA-only range."""
-    from .conversation_tool_catalog import TOPICS, unquoted
-    from .conversation_tool_plans import _PERIODS
-    for clause in re.split(r"[,，。；;！？\n]", unquoted(prompt)):
-        if not re.search(r"仅限|仅查|只查|范围限定|不得超出", clause):
-            continue
-        if not re.search(TOPICS["oa"], clause, re.I):
-            continue
-        periods = {kind for name, kind in _PERIODS.items() if name in clause}
-        if "上一个月" in clause:
-            periods.add("previous_calendar_month")
-        if len(periods) == 1:
-            yield next(iter(periods))
-
-
-def _dates(row, key, data, *, autonomous=False, limits=None):
-    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    if autonomous:
-        basis = ("initiated_at" if (key == "oa_workflow_sent_list" or data.get("collection") == "sent")
-                 else "processed_at")
-        supported = ("initiated_at", "processed_at") if key == _HISTORY and basis == "processed_at" else (basis,)
-        temporal = data.get("temporal")
-        if temporal:
-            normalized = normalize_oa_query_temporal(temporal, accepted_at=accepted, default_date_basis=basis,
-                                                       supported_date_bases=supported)
-            bounds = normalized["absoluteRange"]
-            if key == _HISTORY:
-                if bounds["start"] and bounds["end"]:
-                    data["temporal"] = dict(kind="absolute_range", date_basis=normalized["dateBasis"], **bounds)
-            else:
-                data.pop("temporal", None)
-                data.update({name + "_date": value for name, value in bounds.items() if value})
-        else:
-            bounds = {name: data.get(name + "_date") for name in ("start", "end")}
-        periods = limits["oaPeriods"] if limits and "oaPeriods" in limits else _hard_periods(row["prompt"])
-        for period in periods:
-            window = normalize_oa_query_temporal({"kind": period}, accepted_at=accepted)["absoluteRange"]
-            if not (bounds["start"] and bounds["end"]
-                    and window["start"] <= bounds["start"] <= bounds["end"] <= window["end"]):
-                raise ValueError
+def _dates(row, key, data):
+    if "temporal" not in data:
         return
-    last_month = re.search(r"上个?月|上一个月", row["prompt"])
-    if key in _DATE_LISTS and "temporal" in data:
-        raise ValueError
+    basis = "initiated_at" if key == "oa_workflow_sent_list" or data.get("collection") == "sent" else "processed_at"
+    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
+    supported = ("initiated_at", "processed_at") if key == _HISTORY and basis == "processed_at" else (basis,)
+    normalized = normalize_oa_query_temporal(
+        data["temporal"], accepted_at=accepted, default_date_basis=basis, supported_date_bases=supported)
+    bounds = normalized["absoluteRange"]
     if key == _HISTORY:
-        basis = "initiated_at" if data["collection"] == "sent" else "processed_at"
-        normalized = normalize_oa_query_temporal(data["temporal"], accepted_at=accepted, default_date_basis=basis,
-            supported_date_bases=("initiated_at",) if basis == "initiated_at" else ("initiated_at", "processed_at"))
-        bounds = normalized["absoluteRange"]
-        if last_month and bounds != normalize_oa_query_temporal(
-                {"kind": "previous_calendar_month"}, accepted_at=accepted)["absoluteRange"]:
-            raise ValueError
         if bounds["start"] and bounds["end"]:
-            data["temporal"] = {"kind": "absolute_range", "date_basis": normalized["dateBasis"], **bounds}
-    elif last_month:
-        bounds = normalize_oa_query_temporal({"kind": "previous_calendar_month"}, accepted_at=accepted)["absoluteRange"]
-        for field in ("start", "end"):
-            if data.get(field + "_date", bounds[field]) != bounds[field]:
-                raise ValueError
-            data[field + "_date"] = bounds[field]
+            data["temporal"] = dict(kind="absolute_range", date_basis=normalized["dateBasis"], **bounds)
+    else:
+        data.pop("temporal")
+        data.update({name + "_date": value for name, value in bounds.items() if value})
 
 
 def _arguments(row, state, key, args):
@@ -297,7 +251,7 @@ def _arguments(row, state, key, args):
             raise PermissionError
         data[name] = source[name]
     if key == _HISTORY or key in _DATE_LISTS:
-        _dates(row, key, data, autonomous=state.get("route", {}).get("autonomy"), limits=state.get("limits"))
+        _dates(row, key, data)
     return data
 
 

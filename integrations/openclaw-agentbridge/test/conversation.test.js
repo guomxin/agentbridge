@@ -148,6 +148,29 @@ function intake(plugin, message=MESSAGE) {
   return {event,sent,resumed:()=>resumed,dispatch};
 }
 
+test("Telegram /once binds original and body separately, rejects quotes and never falls back", async () => {
+  const raw = "/once noSend,previewOnly " + MESSAGE;
+  const valid = fixture({profile:{...PROFILE,toolProtocol:1}});
+  const update = intake(valid.plugin,raw);
+  await update.dispatch();
+  const data = valid.calls[0].data;
+  assert.equal(data.kind,"limitedText");
+  assert.equal(data.inputHash,digest(raw));
+  assert.equal(data.bodyHash,digest(MESSAGE));
+  assert.deepEqual(data.turnLimits,{noSend:true,previewOnly:true});
+  assert.equal(update.resumed(),0);
+  for (const [text,extra] of [[raw,{ReplyToId:42}],[raw,{IsForwarded:true}],[raw,{MediaPath:"a"}],
+      ["/once"],["/once noSend,noSend x"],["/once noSend /status"],["/once unknown x"]]) {
+    const {plugin,calls} = fixture();
+    const invalid = intake(plugin,text);
+    Object.assign(invalid.event.ctx, extra);
+    assert.ok((await invalid.dispatch()).handled);
+    assert.equal(calls[0].data.kind,"unsupported");
+    assert.match(invalid.sent[0].text,/\/once/);
+    assert.equal(invalid.resumed(),0);
+  }
+});
+
 for (const revoked of [true,false]) {
   test("Telegram delivery checks the original Bot, exact answer and current binding, revoked="+revoked, async () => {
     const {plugin,hooks,context,assemble,tickets,calls} = fixture({reject:revoked?"deliver":null});

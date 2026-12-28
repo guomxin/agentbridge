@@ -6,6 +6,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const bar = $("#composer-context");
   const drafts = new Map();
   const skip = $("#skip-memory");
+  const controls = ["noHistory", "noFetch", "noSend", "previewOnly"];
+  const limits = () => Object.fromEntries(controls.filter(k => $("#" + k).checked).map(k => [k, true]));
+  const hasControls = () => skip.checked || controls.some(k => $("#" + k).checked);
+  function restoreControls(saved) {
+    skip.checked = Boolean(saved?.skip);
+    for (const key of controls) $("#" + key).checked = saved?.limits?.[key] === true;
+  }
   const history = $("#conversation-history");
   const page = $("#history-page");
   const tab = globalThis.crypto.randomUUID();
@@ -67,6 +74,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     receipt?.scope.dispose();
     receipt = null;
     $("#memory-skip").hidden=true;
+    $("#turn-limits").hidden=true;
     if (history.open) history.close();
     page.replaceChildren();
     bar.hidden = true;
@@ -75,14 +83,14 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   function reset() {
     suspend();
     drafts.clear();
-    skip.checked=false;
+    restoreControls();
     state.turnNeedsReview = state.hasTurnDraft = false;
     state.restoredDraftNotice = null;
     detached = false;
     focus = quote = pinned = owner = switching = null;
   }
   function hasDraft() {
-    return Boolean(input.value || drafts.size || quote || skip.checked);
+    return Boolean(input.value || drafts.size || quote || hasControls());
   }
   function pin(context = snapshot(), historyPage = false) {
     const row = quote || current();
@@ -208,7 +216,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     const from = pinned?.taskId || scopeKey();
     const reselected = state.turnNeedsReview && next && !quote && next.task.taskId === pinned?.taskId;
     const implicit = reselected && !focus && !drafts.has(next.task.taskId);
-    if (!implicit && (input.value || quote || skip.checked)) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked});
+    if (!implicit && (input.value || quote || hasControls())) drafts.set(from, {value:input.value, pinned, quote, skip:skip.checked, limits:limits()});
     else drafts.delete(from);
     focus = next;
     detached = exit;
@@ -224,7 +232,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     input.value = saved?.value || "";
     pinned = saved?.pinned;
     quote = saved?.quote;
-    skip.checked=Boolean(saved?.skip);
+    restoreControls(saved);
     if (next && !quote && (!saved || reselected)) pin();
     else if (next && !quote && pinned?.taskId === next.task.taskId && !pinned.context.focus) {
       // Promote the original signed anchor, never a newer revision seen on return.
@@ -248,6 +256,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     bar.replaceChildren();
     bar.hidden = true;
     const conversation = latest();
+    $("#turn-limits").hidden = !conversation?.activeId || Boolean(state.composerSkillTrial || state.conversationBlocked);
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     adopt(conversation);
     if (retrySeed && !isRetrySeed()) retrySeed = null;
@@ -257,7 +266,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       pinned = null;
       toast("原查询已不可用，请重新选择条件。", true);
     }
-    if (focus && current() && !canContinue(current()) && !input.value && !quote && !skip.checked) {
+    if (focus && current() && !canContinue(current()) && !input.value && !quote && !hasControls()) {
       focus = pinned = switching = null;
       intent(null, true);
     }
@@ -512,6 +521,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function bind() {
     skip.addEventListener("change", render);
+    $("#turn-limits").addEventListener("change", render);
     $("#history-close").addEventListener("click", () => history.close());
     history.addEventListener("close", () => page.replaceChildren());
     input.addEventListener("input", () => {
@@ -526,7 +536,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   async function sent(key) {
     drafts.delete(pinned?.taskId || scopeKey());
-    skip.checked=false;
+    restoreControls();
     pinned = quote = null;
     if (focus && key && globalThis.crypto.subtle) {
       const scope = getScope();
@@ -543,13 +553,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     return context && skip.checked ? {...context,skipMemory:true} : context;
   }
   function saveDraft() {
-    return {focus,quote,pinned,detached,skip:skip.checked,drafts:new Map(drafts)};
+    return {focus,quote,pinned,detached,skip:skip.checked,limits:limits(),drafts:new Map(drafts)};
   }
   function restoreDraft(saved) {
     ({focus,quote,pinned,detached}=saved);
     for (const [id,value] of saved.drafts) drafts.set(id,value);
-    skip.checked=saved.skip;
+    restoreControls(saved);
     render();
   }
-  return {saveDraft,restoreDraft,locate:seq=>older(seq+1,seq),reset, suspend, adopt, owns, leaving, hasDraft, isRetrySeed, render, actions, bind, sent, previous, selection, prepare};
+  return {limits,saveDraft,restoreDraft,locate:seq=>older(seq+1,seq),reset, suspend, adopt, owns, leaving, hasDraft, isRetrySeed, render, actions, bind, sent, previous, selection, prepare};
 }

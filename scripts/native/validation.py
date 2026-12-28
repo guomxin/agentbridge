@@ -34,7 +34,7 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_skill_resources.py', 'tests/test_native_preferences.py',
     'tests/test_native_drafts.py', 'tests/test_native_evaluations.py',
     'tests/test_conversation_autonomy.py', 'tests/test_native_multisource.py',
-    'tests/test_native_revalidation.py', 'tests/test_native_effect_boundaries.py',
+    'tests/test_native_revalidation.py', 'tests/test_native_turn_limits.py', 'tests/test_native_effect_boundaries.py',
     'tests/test_native_evidence_trials.py',
     'tests/test_native_context_decisions.py', 'tests/test_native_media_autonomy.py',
     'tests/test_native_opinion_context.py', 'tests/test_native_host_queries.py',
@@ -74,8 +74,16 @@ SHARED_FILE_TESTS = (
 )
 
 NATIVE_TESTS = {
+    'agentbridge/admin/stores.py': ('tests/test_admin_control_plane.py', 'tests/test_central_storage.py'),
+    'agentbridge/workspace/stores.py': ('tests/test_workspace.py', 'tests/test_conversation_heads.py',
+                                       'tests/test_native_turn_limits.py', 'tests/test_central_storage.py'),
+    'agentbridge/core/operations.py': ('tests/test_native_tool_operations.py', 'tests/test_central_service.py'),
+    'agentbridge/core/sessions.py': ('tests/test_session_http.py', 'tests/test_central_storage.py'),
+    'agentbridge/core/store_transactions.py': ('tests/test_sqlite_pool_and_readonly_fastpaths.py',
+                                                'tests/test_native_revalidation.py', 'tests/test_central_storage.py'),
+    'agentbridge/core/task_plans.py': ('tests/test_task_plan_store.py', 'tests/test_task_plan_runtime.py'),
+    'tests/support/native_autonomy_cases.py': ('tests/test_native_evidence_trials.py', 'tests/test_native_refactor_chain.py'),
     'agentbridge/core/conversation_tool_resources.py': SHARED_TOOL_TESTS,
-    'agentbridge/core/conversation_tool_constraints.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_plan_log.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_effect_scope.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_skill_choices.py': SHARED_TOOL_TESTS,
@@ -96,7 +104,6 @@ NATIVE_TESTS = {
     ),
     'agentbridge/core/conversation_tool_form_evidence.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_evidence.py': SHARED_TOOL_TESTS,
-    'agentbridge/core/conversation_tool_link_pages.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_revalidation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_proposal.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_targets.py': SHARED_TOOL_TESTS,
@@ -400,6 +407,11 @@ def _development_checks(root, paths, output):
         file = root / path
         if name in {'README.md', 'AGENTS.md'} or (name.startswith('docs/') and path.suffix == '.md'):
             python_tests.add('tests/test_documentation.py')
+            continue
+        # A removed tool module has no remaining per-file mapping. Run the entire shared suite.
+        if (not file.exists() and not file.is_symlink() and path.parent == Path('agentbridge/core')
+                and path.match('conversation_tool_*.py')):
+            python_tests.update(SHARED_TOOL_TESTS)
             continue
         if not file.is_file() or file.resolve() != file:
             unmapped.append(name)

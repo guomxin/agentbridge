@@ -14,6 +14,15 @@ export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回�
 export const digest = text => createHash("sha256").update(text).digest("hex");
 const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max && !s.includes("\0") && s.isWellFormed();
 
+export function parseOnce(message) {
+  const match = /^\/once ([^ ]+) (.+)$/su.exec(message);
+  const keys = match?.[1].split(",");
+  const body = match?.[2].trim();
+  if (!body || body.startsWith("/") || new Set(keys).size !== keys.length ||
+      keys.some(k => !["noHistory","noFetch","noSend","previewOnly"].includes(k))) return;
+  return {body, turnLimits:Object.fromEntries(keys.map(k => [k,true]))};
+}
+
 export function conversationMeta(config, binding) {
   const meta = { ...hostContextMeta(), "io.agentbridge/conversation-version": 1 };
   if (binding?.channel === "telegram") {
@@ -209,6 +218,11 @@ export async function openConversation({client, scope, message, active, mediaCap
       scope = {...scope, turnId:reply.turnId, snapshotId:reply.snapshotId};
       reserved = true;
       if (!active() || !validHistory(reply.history)) break;
+      if (scope.requestKey?.startsWith("tg:") && message.startsWith("/once")) {
+        const limited = parseOnce(message);
+        if (!limited || !reply.toolSession) break;
+        message = limited.body; // Keep the full intake for open, verify each native step against the body.
+      }
       if ("toolSession" in reply) {
         const supported = (toolRoute?.protocol === "chat" && toolRoute.model?.startsWith("agentbridge-shared/")) ||
           (toolRoute?.protocol === "responses" && toolRoute.model === RUNTIME_MODEL);

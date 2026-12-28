@@ -23,6 +23,10 @@ def test_read_without_edits_goes_straight_to_host(shared, monkeypatch, end):
     _, start, _ = shared
     rules = [dict(r, trustedPrepare=True, trustedCards=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    from agentbridge.core import conversation_inbox
+    monkeypatch.setattr(conversation_inbox, "locate", _forbidden)
+    monkeypatch.setattr(decisions, "claim", _forbidden)
+    monkeypatch.setattr(decisions, "resolve_claim", _forbidden)
     monkeypatch.setattr(conversation_intent.Intent, "stop", _forbidden)
     monkeypatch.setattr(conversation_skills, "resolve", _forbidden)
     monkeypatch.setattr(trusted, "dispatch", _forbidden)
@@ -82,7 +86,7 @@ def test_versions_can_be_read_together_without_implicit_head_changes(client):
 def test_history_ban_does_not_prohibit_fresh_business_reads(client, question):
     _project(client)
     _new_document(client)
-    view = client.open(question)["toolSession"]
+    view = client.open(question, turn_limits={"noHistory": True})["toolSession"]
     names = {tool["name"] for tool in view["tools"]}
     assert "合成项目B36" not in str(view) and "自然周" not in view["system"]
     assert not view["history"] and not names & {"read_context", "search_context"}
@@ -118,9 +122,26 @@ def test_preference_is_a_hint_not_an_automatic_skill_call(client, monkeypatch, s
     client.finish("未启用助手。")
 
 
-def test_disable_assistant_preserves_standalone_reads(client):
+def test_soft_assistant_instruction_does_not_trim_the_catalog(client):
     view = client.open("本轮不使用任何助手，请求：查一下智慧照明告警。")["toolSession"]
     names = {tool["name"] for tool in view["tools"]}
-    assert not names & {catalog.CATALOG, catalog.DETAIL, "search_context", "read_context"}
+    assert {catalog.CATALOG, catalog.DETAIL, "search_context", "read_context"} <= names
     assert "smartlight_alarm_list" in names
     client.finish("未启用助手。")
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_explicit_method_choice_overrides_default_without_auto_loading(client, monkeypatch, disabled):
+    from agentbridge.core.store_transactions import store_transaction
+    from tests.support.native_tool_scenarios import OWNER
+
+    method = next(i for i in conversation_skills.shared_catalog(client.service, OWNER)["items"]
+                  if i["profiles"].get("use", {}).get("conversation_mode") == "text")
+    choice = dict(skill_id=method["id"], profile="use", version=method["version"])
+    with store_transaction(client.store) as db:
+        decisions.set_preference(db, OWNER, client.cid, choice)
+    monkeypatch.setattr(conversation_skills, "_load", _forbidden)
+    view = client.open("查询照明告警", choice={"disabled": True} if disabled else choice)["toolSession"]
+    assert ("本轮选择助手 " + method["id"] + "@" + method["version"] in view["system"]) is not disabled
+    assert "偏好助手 " not in view["system"] and not view["groups"]
+    assert "smartlight_alarm_list" in {t["name"] for t in view["tools"]}

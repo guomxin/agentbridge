@@ -3273,8 +3273,9 @@ label.work-entry:has(input:checked) { background:var(--accent-soft); box-shadow:
 .memory-project label { margin-top: .7rem; }
 .memory-badge { background:var(--accent-soft); color:var(--accent-dark); margin-left:.65rem; padding:4px 8px; border-radius:6px; font-size:.78rem; }
 #memory-confirm:not([hidden]) { position:sticky; bottom:0; background:var(--surface); padding:14px; border: 1px solid var(--accent-border); box-shadow:var(--float-shadow); border-radius:12px; }
-#memory-skip:not([hidden]) { display:flex; align-items:center; gap: 6px; color:var(--muted); font-size:.85rem; }
-#skip-memory { width: 16px; height: 16px; margin: 2px; }
+#turn-limits:not([hidden]), #memory-skip:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap: 6px; color:var(--muted); font-size:.85rem; }
+#turn-limits label { display:flex; align-items:center; gap:4px; cursor:pointer; }
+#turn-limits input, #skip-memory { width: 16px; height: 16px; margin: 2px; }
 @media (max-width: 640px) {
   .conversation-bar { flex-wrap:wrap; gap:6px; }
   #conversation-notice { flex-basis:100%; }

@@ -83,6 +83,62 @@ def test_nanobot_and_pi_admit_only_exact_commands_with_verified_telegram_replies
         assert _intent(dict(msg, text=text)) == dict(kind="command", command=text)
 
 
+def test_once_accepts_only_a_private_plain_text_header():
+    from agentbridge.core.conversation_context import parse_once
+    text = "/once noSend,noHistory,noFetch,previewOnly 查看上次的结果"
+    body, limits = parse_once(text)
+    assert _intent(dict(text=" " + text + " ")) == dict(kind="limitedText", inputHash=_hash(text),
+                                                       bodyHash=_hash(body), turnLimits=limits)
+    for key in ("forward_origin", "reply_to_message", "quote", "document", "via_bot"):
+        assert _intent({"text": text, key: {}}) == {"kind": "unsupported"}
+    for invalid in ("/once", "/once noSend", "/once  noSend x", "/once noSend,noSend x", "/once nope x",
+                    "/once noFetch /continue", "/once noFetch, x", "/once\tx noSend x"):
+        assert _intent({"text": invalid}) == {"kind": "unsupported"}
+        with pytest.raises(ValueError):
+            parse_once(invalid)
+    plain = "内容提到 " + text
+    assert _intent(dict(text=plain)) == {"kind":"text", "inputHash":_hash(plain)}
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+def test_once_private_dispatch_never_falls_back_or_changes_the_next_message(tmp_path, host):
+    from types import SimpleNamespace
+    from tests.support.channel_idle import close
+    from tests.support.nanobot_telegram_loopback import TelegramPilot, update
+
+    text = "/once noHistory,noSend 本轮问题"
+    seen, sends, notices = [], [], []
+
+    def receive(route, body):
+        assert route == "telegram-received-source"
+        seen.append(body["conversation"])
+        # Older gateways have no conversation field and cannot accept /once.
+        ack = dict(accepted=True, generationScoped=False)
+        return ack if body["messageId"] == 2 else dict(ack, conversation={"mode":"shared"})
+
+    def dispatch(request, binding, message, *args):
+        sends.append((request, message))
+        yield {"type":"accepted", "runId":request["idempotency_key"]}
+
+    gateway = SimpleNamespace(host_type=host, _request=receive, send_dispatch=dispatch)
+    pilot = TelegramPilot(tmp_path / "tg.db", bot_id=BOT, instance=host, gateway=gateway, bindings={},
+                          api=None, sender_subject=lambda _: "owner")
+    try:
+        pilot._binding = lambda _: ({"user_subject":"owner"}, "bound")
+        pilot._typing = lambda _: None
+        pilot.deliver = lambda *args: notices.append(args)
+        for i, incoming in enumerate([text, text, "/once nope x", "下一轮"], 1):
+            item = update(i, message=i, text=incoming)
+            pilot.ingest(item)
+            pilot.ingest(item)
+        assert seen == [_intent(dict(text=text))] * 2 + [{"kind":"unsupported"}, _intent(dict(text="下一轮"))]
+        assert [row[1] for row in notices] == [2, 3]
+        assert sends == [({"idempotency_key":f"tg:{BOT}:501:{i}", "requireShared":True}, body)
+                         for i,body in [(1,text), (4,"下一轮")]]
+    finally:
+        close(pilot)
+
+
 @pytest.mark.parametrize("host", HOSTS)
 def test_private_commands_are_central_only_and_status_is_receipt_bound(conversation, monkeypatch, host):
     service, _, _ = conversation
@@ -183,6 +239,18 @@ def test_modified_caption_never_reaches_the_model(conversation, monkeypatch):
         db.execute("UPDATE conversation_turns SET prompt='其他问题' WHERE id IN (SELECT turn FROM conversation_media_consents)")
     denied, _ = private(conversation, "pi", code)
     assert "未发送" in denied and "A123" not in denied
+
+
+@pytest.mark.parametrize("prompt", ["下一页", "查语雀的照明告警，生成1个文件", "在语雀搜索「第一个文件」"])
+def test_old_upload_does_not_capture_ordinary_turns(conversation, monkeypatch, prompt):
+    from agentbridge.core import conversation_decisions
+
+    _, start, _ = conversation
+    enable(monkeypatch, files=True, autonomy=True)
+    start("pi-web", "上传", attachment=attachment(pdf("PRIVATE PAGE")), direct=True)
+    monkeypatch.setattr(conversation_decisions, "claim", lambda *a, **kw: pytest.fail("legacy dispatch"))
+    _, opened = start("pi-web", prompt)
+    assert "PRIVATE PAGE" not in str(opened)
 
 
 @pytest.mark.parametrize("caption", ["密码 ABC，请分析这张图", "只在本地计算，不要给模型发送材料"])

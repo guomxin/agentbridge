@@ -1,13 +1,14 @@
 """Unresolvable actions should not remove unrelated, authorized reads."""
 import json
 import os
+from uuid import uuid4
 
 import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tools as tools
 from tests.support.native_tool_scenarios import OWNER
-from tests.test_native_cross_endpoint import ENDS, _step, _finish, conversation
+from tests.test_native_cross_endpoint import ENDS, _checked, _step, _finish, conversation
 
 
 @pytest.mark.parametrize("end", ENDS)
@@ -28,11 +29,9 @@ def test_ambiguous_task_can_still_read_unrelated_data(conversation, monkeypatch,
     op, opened = start(end, prompt, capture_open=True)
     view = opened["toolSession"]
     assert view["history"] == [] and view["prompt"] == prompt
-    assert "不依赖" in view["system"]
     names = {t["name"] for t in view["tools"]}
-    assert "smartlight_alarm_list" in names
-    assert not {"oa_workflow_detail_get", "search_context", "oa_addressbook_export"} & names
-    assert not any("prepare" in k for k in names)
+    assert {"smartlight_alarm_list", "oa_workflow_detail_get", "search_context"} <= names
+    assert any("prepare" in k for k in names)
     opened, result = _step(op, opened, "smartlight_alarm_list", {})
     assert len(result["items"]) == 1
     _finish(op, opened, "告警一条。未办理，请明确原清单。")
@@ -52,8 +51,6 @@ def test_large_catalog_keeps_navigation_and_bounds_first_message():
 def test_full_native_catalog_roundtrips_through_openclaw(conversation, monkeypatch):
     """One malformed schema can prevent the host from starting even an unrelated task."""
     from pathlib import Path
-    from uuid import uuid4
-    from tests.test_native_cross_endpoint import _checked
     import shutil
     import subprocess
     from tests.test_native_parity import (
@@ -112,7 +109,7 @@ def test_full_native_catalog_roundtrips_through_openclaw(conversation, monkeypat
 
 
 @pytest.mark.parametrize("end", ENDS)
-def test_listing_only_request_keeps_independent_reads_and_no_object_details(conversation, monkeypatch, end):
+def test_listing_only_request_has_full_catalog_and_only_calls_selected_lists(conversation, monkeypatch, end):
     from tests.test_native_multisource import _group
     service, start, _ = conversation
     routes = json.loads(os.environ[catalog.ROUTES])
@@ -138,8 +135,7 @@ def test_listing_only_request_keeps_independent_reads_and_no_object_details(conv
     session = opened["toolSession"]
     names = {s["name"] for s in session["tools"]}
     assert not session["history"]
-    assert names <= catalog._LISTINGS | catalog.NAVIGATION | {"analyze_results"}
-    assert not names & {"oa_workflow_detail_get", "smartlight_asset_detail", "yuque_document_search"}
+    assert {"oa_workflow_detail_get", "smartlight_asset_detail", "yuque_document_search"} <= names
     view, rows = _group(op, opened, ("oa_addressbook_organization_tree", {}),
                         ("smartlight_rtu_status_list", dict(page=1, size=3)))
     assert all(r["status"] == "succeeded" for r in rows)
@@ -148,5 +144,48 @@ def test_listing_only_request_keeps_independent_reads_and_no_object_details(conv
 
 
 @pytest.mark.parametrize("text", ["不要访问任何系统，查询 OA 列表，不查详情。", "不查详情。", "翻译“查询 OA”，不读详情。"])
-def test_no_detail_is_not_a_new_grant(text):
-    assert catalog.read_scope(text) is None
+def test_no_detail_is_not_a_new_grant(conversation, monkeypatch, text):
+    _, start, _ = conversation
+    routes = [dict(r, autonomy=True, links=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    _, opened = start("pi-web", text, capture_open=True)
+    names = {t["name"] for t in opened["toolSession"]["tools"]}
+    assert not any(k.startswith("oa_") for k in names)
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_no_fetch_keeps_local_oa_observation_and_never_invokes_a_service(conversation, monkeypatch, end):
+    from agentbridge.core import conversation_tool_authoring as authoring, conversation_tool_plans as plans
+    from agentbridge.core import conversation_tool_proposal as proposal, conversation_tool_watches as watches
+    from tests.test_native_multisource import _group
+
+    service, start, _ = conversation
+    routes = [dict(r, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))
+              for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A local-only turn reached a downstream adapter")
+
+    for method in ("invoke", "session_status", "prepare_task_plan"):
+        monkeypatch.setattr(service, method, unexpected)
+    monkeypatch.setattr("agentbridge.database.sources.connect", unexpected)
+    op, view = start(end, "查 OA 优化观察进度。", turn_limits={"noFetch": True})
+    tools = {t["name"]: t["parameters"] for t in view["toolSession"]["tools"]}
+    assert {"oa_observation_progress", "read_result", "list_results", "search_context"} <= tools.keys()
+    denied = catalog.FILE_KEYS | watches.SINGLE_ONLY | authoring.SINGLE_ONLY | plans.SINGLE_ONLY
+    assert tools.keys().isdisjoint(denied)
+    for key, params in tools.items():
+        if key in proposal.KEYS:
+            assert params["properties"]["mode"]["enum"] == ["preview"]
+        elif catalog.domain(key) in {"oa", "yuque", "taihua", "smartlight", "database"}:
+            assert key in {watches.LIST, watches.GET, "oa_observation_progress"}
+    view, (page,) = _group(op, view, ("oa_observation_progress", {}))
+    view, (summary,) = _group(op, view, ("read_result", {"resultRef": page["resultRef"], "fields": ["total"]}))
+    assert json.loads(summary["text"])["total"] == page["returnedItemCount"] > 0
+    _finish(op, view, "已核对本地观察进度。")
+
+    op, view = start(end, "刷新 OA 待办。", turn_limits={"noFetch": True})
+    call = dict(nativeId=uuid4().hex, callId=uuid4().hex, key="oa_workflow_pending_list", args={"refresh": True})
+    denied = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=[call])
+    assert denied["mode"] == "stop"

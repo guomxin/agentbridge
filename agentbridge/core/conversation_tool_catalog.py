@@ -53,37 +53,6 @@ def unquoted(prompt):
     return re.sub(r'```.*?```|`[^`]*`|“[^”]*”|‘[^’]*’|「[^」]*」|《[^》]*》|"[^"]*"|\'[^\']*\'', "", prompt, flags=re.S)
 
 
-_SYSTEMS = {
-    "oa": r"(?:致远(?:oa)?|oa)", "yuque": r"(?:语雀|yuque)(?:公共知识库|知识库)?",
-    "smartlight": r"(?:智慧照明|照明|smartlight)", "taihua": r"(?:泰华|taihua)",
-    "database": r"(?:数据库|日志库|database)",
-}
-# Reading a listing must never silently opt in to an object's detail,
-# a file, or an action. Only reviewed collection reads may enter this view.
-_LISTINGS = frozenset("""
-    oa_addressbook_organization_tree oa_addressbook_group_list oa_addressbook_person_search
-    oa_addressbook_private_contact_search oa_certificate_search oa_meeting_room_availability_list
-    oa_meeting_room_my_applications_list oa_template_list oa_workflow_pending_list
-    oa_workflow_done_list oa_workflow_sent_list oa_workflow_tracked_list
-    smartlight_asset_search smartlight_alarm_list smartlight_energy_record_list
-    smartlight_inspection_log_list smartlight_inspection_task_list smartlight_lamp_alarm_list
-    smartlight_lamp_status_list smartlight_lamppost_list smartlight_maintenance_record_list
-    smartlight_off_hours_current_list smartlight_rtu_leakage_alarm_list smartlight_rtu_status_list
-    taihua_project_search taihua_work_log_my_list taihua_work_log_team_list
-    yuque_document_catalog yuque_document_search yuque_public_books_list
-""".split())
-
-
-def local_preview(route, message):
-    from .conversation_tool_constraints import compile_limits
-    return bool(compile_limits(route, message).get("preview"))
-
-
-def read_scope(message):
-    from .conversation_tool_constraints import compile_limits
-    return frozenset(compile_limits({"autonomy": True}, message).get("sources", ())) or None
-
-
 def statement(text):
     fenced = _FENCED.search(text)
     if fenced:
@@ -283,20 +252,38 @@ _BASE = (
 )
 
 
-def definitions(service, subject, token, route, *, message=None, limits=None):
-    from .conversation_tool_constraints import compile_limits
-    if limits is None:
-        limits = compile_limits(route, message)
-    preview = []
-    if limits.get("preview"):
-        from . import conversation_tool_proposal as proposal
-        preview = proposal.definitions(service, subject, token, route, preview_only=True)
-        if not limits["sources"]:
-            return preview
-    scope = set(limits.get("sources", ()))
-    listings = set(limits.get("listings", ()))
-    if scope:
-        route = {**route, **{k: False for k in SWITCHES - scope - {"navigation", "freeSql", "links"}}}
+def _available(key, limits):
+    """Only intake options can restrict the catalog. Never use a model-supplied flag."""
+    if not limits:
+        return True
+    from . import conversation_tool_oa as oa, conversation_tool_proposal as proposal
+    local, preview, no_send = (limits.get(k) for k in ("noFetch", "previewOnly", "noSend"))
+    if limits.get("noHistory") and key in {"search_context", "read_context"}:
+        return False
+    if key in proposal.KEYS:
+        return True  # Local preview still works without business access.
+    if local or preview or no_send:
+        from . import conversation_tool_watches as watches, conversation_tool_authoring as authoring
+        if key in FILE_KEYS or key in watches.SINGLE_ONLY or key.endswith("_session_login"):
+            return False
+        if key in (authoring.SUBMIT, authoring.drafts.EXPORT, authoring.drafts.EXPORT_STANDARD):
+            return False
+        if key == "agentbridge_task_plan_prepare":
+            return False
+        if local or preview:
+            if key in authoring.SINGLE_ONLY or key == "agentbridge_task_plan_cancel":
+                return False
+            if key in oa._MAY_MARK_READ or key.endswith("_session_status"):
+                return False
+    if local and key not in WATCH_KEYS and key != "oa_observation_progress":
+        return domain(key) not in {"oa", "yuque", "smartlight", "taihua", "database"}
+    return True
+
+
+def definitions(service, subject, token, route, *, limits=None):
+    limits = limits or {}
+    if limits.get("previewOnly") or limits.get("noFetch") or limits.get("noSend"):
+        route = dict(route, files=False, reports=False)
     tools = list(_BASE)
     if route.get("autonomy"):
         from copy import deepcopy
@@ -304,10 +291,12 @@ def definitions(service, subject, token, route, *, message=None, limits=None):
         entry = tools[position] = deepcopy(tools[position])
         entry["parameters"]["properties"]["offset"] = dict(type="integer", minimum=0)
         entry["description"] += "保持筛选条件，使用 nextOffset 翻页。"
-    if route.get("yuque"):
+    if route.get("yuque") and not limits.get("noFetch"):
         from . import conversation_tool_yuque
         tools.extend(conversation_tool_yuque.definitions(service, subject, token))
     for name in ("database", "oa", "smartlight", "operations", *ASSISTANT_DOMAINS):
+        if limits.get("noFetch") and name in {"smartlight", "database"}:
+            continue
         if route.get(name) or name == "smartlight" and route.get("taihua"):
             for tool in _adapter(name).definitions(service, subject, token, route):
                 if not route.get(domain(tool["name"])):
@@ -324,35 +313,32 @@ def definitions(service, subject, token, route, *, message=None, limits=None):
         from . import conversation_tool_analysis, conversation_tool_context
         tools.append(resources.definition(_tool))
         tools.extend(conversation_tool_analysis.definitions())
-        tools.extend(conversation_tool_context.definitions())
+        if not limits.get("noHistory"):
+            tools.extend(conversation_tool_context.definitions())
         if route.get("trustedPrepare"):
             from . import conversation_tool_proposal as proposal
-            tools.extend(proposal.definitions(service, subject, token, route))
-    if scope:
-        from .conversation_tool_scope import independent
-        tools = [t for t in tools if (k := t["name"]) in NAVIGATION | {"analyze_results"}
-                 or domain(k) in scope and (domain(k) not in listings or k in _LISTINGS)
-                 and (independent({"key": k, "args": {}}) or k == "database_execute")]
-    if route.get("links") and (not scope or len(scope) > 1 and listings != scope):
+            tools.extend(proposal.definitions(service, subject, token, route,
+                                               preview_only=limits.get("previewOnly") or limits.get("noFetch")))
+    elif route.get("links"):
         from . import conversation_tool_links as links
-        tools.extend(links.definitions({t["name"] for t in tools}, autonomous=route.get("autonomy", False)))
+        tools.extend(links.definitions({t["name"] for t in tools}))
     if route.get("autonomy"):
         from .conversation_tool_scope import refresh_schema
         tools = [refresh_schema(t) for t in tools]
-    tools.extend(preview)
+    tools = [t for t in tools if _available(t["name"], limits)]
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
 
 
-def audience(service, token, tools, route, message):
+def audience(service, token, tools, route, message=None):
     # Use exact function grants on the receiving endpoint. An explicit change of
     # topic also starts a fresh business scope, without discarding ordinary chat.
     keys = {t["name"] for t in tools}
-    result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=None if route.get("autonomy") else topic(message))
+    result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=None if route.get("autonomy") or not message else topic(message))
     if route.get("autonomy"):
         result["autonomy"] = True
-    if route.get("links") and not route.get("autonomy"):
+    if message and route.get("links") and not route.get("autonomy"):
         from . import conversation_tool_choices as choices
         if choices.selection(message):
             # The explicit destination is not a new conversation topic. Only
@@ -381,8 +367,7 @@ def preflight(service, token, row, state, calls):
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
         conversation_media_lookup.check(state, calls)
-    # Cross-system reads are isolated resolve_object calls. Ordinary tools
-    # cannot pass document text or arbitrary query results to another system.
+    # Autonomous independent reads are preflighted one by one in scope.reserve.
     names = {domain(c["key"]) for c in calls} - {"platform"}
     if len(names) > 1 or (not state["route"].get("autonomy")
                           and state.get("domain") and names - {state["domain"]}):
@@ -392,7 +377,8 @@ def preflight(service, token, row, state, calls):
         name = domain(key)
         if len(calls) > 1 and key.endswith(("_session_login", "_session_status")):
             raise ValueError
-        if key == "describe" and names and any(domain(k) not in names | {"platform"} for k in args["keys"]):
+        if (key == "describe" and names and not state["route"].get("autonomy")
+                and any(domain(k) not in names | {"platform"} for k in args["keys"])):
             raise ValueError
         if key == "resolve_object":
             from . import conversation_tool_links as links
@@ -469,14 +455,8 @@ def validate(tools, key, args):
     if set(args) - spec["properties"].keys() or not set(spec["required"]) <= args.keys():
         raise ValueError
     for field, value in args.items():
-        if field in ("offset", "rowIndex"):
+        if field == "offset":
             if type(value) is not int or value < 0:
-                raise ValueError
-        elif key == "resolve_object" and field == "options":
-            from .conversation_tool_links import _OPTIONS
-            if (not isinstance(value, dict) or value.keys() - _OPTIONS.keys()
-                    or any(type(v) is not (int if _OPTIONS[k]["type"] == "integer" else str)
-                           for k, v in value.items())):
                 raise ValueError
         elif field == "fields":
             if (not isinstance(value, list) or not value
@@ -506,6 +486,8 @@ def checkpoint_reader(refs, *, paging=False):
 def visible(state):
     from .conversation_tool_scope import enabled
     result = _visible(state)
+    if limits := state.get("limits"):
+        result = {k: t for k, t in result.items() if _available(k, limits)}
     if state.get("route", {}).get("autonomy") and not enabled(state):
         # Media and legacy continuation calls have exact argument contracts.
         # Leave the sealed, revision-bound catalog untouched.
@@ -519,14 +501,6 @@ def visible(state):
 
 
 def _visible(state):
-    if state.get("previewOnly"):
-        return state["index"]
-    if state.get("independentOnly"):
-        from .conversation_tool_scope import independent
-        local = NAVIGATION | {"analyze_results", resources.LIST, "resolve_object"}
-        return {k: t for k, t in state["index"].items()
-                if k in local or independent({"key": k, "args": {}})
-                or k == "database_execute" and state.get("sourceScope")}
     if state.get("private", {}).get("mediaLookup"):
         from . import conversation_media_lookup
         return conversation_media_lookup.visible(state)

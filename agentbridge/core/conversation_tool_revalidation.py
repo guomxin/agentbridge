@@ -53,33 +53,11 @@ def _context(row, record, options, evidence):
                            options["project"], options["projectRevision"], options["toolStamp"], evidence])
 
 
-def capture(db, service, row, state, value, answer):
-    """Optional v1 proof inside the same encrypted snapshot with the same TTL."""
-    if not state["route"].get("autonomy") or state["view"]["history"] or state.get("reference"):
-        return
-    tid, subject = row["id"], row["subject"]
-    options = json.loads(db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (tid,)).fetchone()[0])
-    if (options.get("historySources") != {} or options.get("decision", {}).get("materials") != []
-            or options.get("methodBindings") or options.get("approvalObservation")):
-        return
-    record = store.run(db, tid)
-    requirements = _requirements(db, service, row, record, value)
-    if not requirements:
-        return
-    grant = service.user_grants.get(subject)
-    stamps = service.skill_catalog_stamps(subject)
-    if grant["revision"] != value["grant"] or catalog.digest(stamps) != options["toolStamp"]:
-        return
-    return dict(version=1, requirements=requirements, permissions=catalog.digest(grant["permissions"]),
-                catalog=stamps["catalogVersion"], context=_context(row, record, options, store.evidence(db, record, answer)))
-
-
-def _continuous(db, subject, grant, original, proof):
-    """An intervening revoke, a duplicate revision or a missing audit edge is terminal."""
-    required = {permission for _, _, permission in proof["requirements"]["reads"]}
-    revision, permissions = original, proof["permissions"]
-    if type(revision) is not int or not 0 < revision < grant["revision"]:
+def continuous(db, subject, grant, original, permissions, required):
+    """Every revision must preserve the permission and continue the exact audited chain."""
+    if not grant or not required.issubset(grant["permissions"]) or not 0 < original <= grant["revision"]:
         return False
+    revision = original
     for step, before, after in db.execute("""SELECT revision,before_json,after_json FROM user_business_grant_events
             WHERE user_subject=? AND revision>? ORDER BY revision""", (subject, original)):
         selected = json.loads(after)
@@ -96,6 +74,24 @@ def renew(db, service, row, record, options, stamps):
             or not enabled("presentation-use") or not enabled("derived-read")):
         return
     tid, subject = row["id"], row["subject"]
+    from .conversation_tool_resources import projections
+    from .conversation_tool_progress import _SNAPSHOTS
+    value = projections(db, service, row)
+    if value:
+        # Never use proof of a subset of calls to renew a complete answer.
+        host = value["binding"]
+        # A cache hit has its own ledger row but shares the exact original output.
+        observed = {(name, digest) for name, digest in db.execute("""SELECT name,result_hash
+            FROM conversation_tool_calls WHERE turn=? AND name NOT IN
+            ('discover','describe','read_result','list_results')""", (tid,))}
+        if (observed != value["observed"] or any(k not in _SNAPSHOTS | {"analyze_results"} for k, _ in observed)
+                or not presentation.origin(db, row) or not any(
+                    rule.get("links") and catalog.digest(rule) == record["route_hash"]
+                    for rule in catalog.approved(subject, host))):
+            return
+        origin = conv.endpoints(db, subject)[row["endpoint"]]
+        catalog.verify(service, subject, host, origin["credential"])
+        return value
     saved = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=? AND expires>?", (tid, time.time())).fetchone()
     if not saved:
         return
@@ -108,7 +104,8 @@ def renew(db, service, row, record, options, stamps):
             or not presentation.origin(db, row)):
         return
     grant = service.user_grants.get(subject)
-    if (not _continuous(db, subject, grant, value["grant"], proof)
+    if (not continuous(db, subject, grant, value["grant"], proof["permissions"],
+                       {p for _, _, p in proof["requirements"]["reads"]})
             or proof["requirements"] != _requirements(db, service, row, record, value)):
         return
     host = value["binding"]

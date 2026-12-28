@@ -45,7 +45,7 @@ class _SqliteStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=30) as connection:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True) as connection:
             yield connection
 
     def _now(self) -> datetime:

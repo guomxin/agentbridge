@@ -2,6 +2,7 @@
 import json
 import os
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -10,7 +11,7 @@ from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core.store_transactions import store_transaction
 from tests.authorization_fixtures import PERMISSIONS, grant_permissions
 from tests.database_fixtures import configured_source
-from tests.support.native_tool_scenarios import OWNER
+from tests.support.native_tool_scenarios import OWNER, mark_rendered
 from tests.test_native_cross_endpoint import _checked, _finish, _hash, conversation
 from tests.test_native_database_tools import lab, SID, SCHEMA, FREE, SQL
 
@@ -128,17 +129,14 @@ def test_each_document_can_be_read_before_returning_to_origin(shared, monkeypatc
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("openclaw-telegram", "查智慧照明 RTU 编号 17，" + words)
     view, (asset,) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")))
-    original = asset["result"]["detail"]["link"]
-    view, (blocked,) = _group(op, view, (SEARCH, dict(query="local-only")))
-    assert blocked["status"] == "source_condition_required" and len(sent) == 1
-    typed = dict(field="model", transform="trim", fromRef=original["fromRef"],
-                 targetTool=SEARCH, targetArgument="query")
-    view, (conflict,) = _group(op, view, (LINK, dict(original | typed, targetArgument="keyword")))
+    source = asset["result"]["detail"]
+    assert "link" not in source
+    view, (conflict,) = _group(op, view, (SEARCH, dict(keyword=source["model"])))
     assert conflict["status"] == "invalid_arguments" and len(sent) == 1
-    view, (docs,) = _group(op, view, (LINK, original | typed if "设备" in words else typed))
-    links = [(LINK, item["link"]) for item in docs["result"]["items"]]
-    assert len(links) == 2
-    view, documents = _group(op, view, *links)
+    view, (docs,) = _group(op, view, (SEARCH, dict(query=source["model"])))
+    targets = [("yuque_document_read", dict(document=str(item["id"]))) for item in docs["result"]["items"]]
+    assert len(targets) == 2
+    view, documents = _group(op, view, *targets)
     assert [r["result"]["document"]["id"] for r in documents] == [1, 2]
     view, (alarm,) = _group(op, view, (ALARM, {}))
     assert alarm["returnedItemCount"] == 2
@@ -175,14 +173,19 @@ def test_distinct_database_authorities_and_previews(lab, monkeypatch):
     assert lab.run(FREE, dict(sql=SQL), source_id=SID)["result"]["source_id"] == SID
     assert len(lab.sql.previews) == 2
     lab.state["view"]["prompt"] = "只查合成日志库"
-    assert lab.run(SCHEMA, {}, source_id="second")["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
+    assert lab.run(SCHEMA, {}, source_id="second")["status"] == "succeeded"
+
+
+def _activate_lighting(service):
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
 
 
 def test_resume_staged_analysis_can_read_original_and_supplement(shared, monkeypatch):
-    from types import SimpleNamespace
-    from tests.test_native_progress import _pause
+    from tests.test_native_progress import PAUSE
 
     service, start, _ = shared
+    _activate_lighting(service)
     observed = []
 
     def invoke(**kw):
@@ -193,10 +196,16 @@ def test_resume_staged_analysis_can_read_original_and_supplement(shared, monkeyp
         return dict(status="succeeded", result=_result(key))
 
     monkeypatch.setattr(service, "invoke", invoke)
-    _pause(SimpleNamespace(start=start, service=service), "pi-web")
+    op, view = start("pi-web", PAUSE)
+    view, (page,) = _group(op, view, (READ, dict(page=1, size=3)))
+    assert page["returnedItemCount"] == 1 and "X-174" in str(page)
+    _finish(op, view, "本页 1 条，等待继续。")
+    mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
     op, view = start("nanobot-telegram", "继续刚才的分析，比较清单与照明告警。")
-    ref = json.loads(view["toolSession"]["system"].splitlines()[-1])["resultRef"]
-    view, (read,) = _group(op, view, ("read_result", dict(resultRef=ref)))
+    view, (index,) = _group(op, view, ("list_results", {}))
+    prior, = index["result"]["items"]
+    assert prior["historical"] and prior["version"] == 1 and prior["source"] == READ
+    view, (read,) = _group(op, view, ("read_result", dict(resultRef=prior["resultRef"])))
     assert "X-174" in read["text"]
     view, (alarm,) = _group(op, view, (ALARM, {}))
     assert alarm["returnedItemCount"] == 2
@@ -207,10 +216,9 @@ def test_resume_staged_analysis_can_read_original_and_supplement(shared, monkeyp
 @pytest.mark.parametrize("fault", ["normal", "missing", "expired", "onlyCurrent"])
 def test_returned_pages_remain_available_to_next_presented_question(shared, monkeypatch, fault):
     import re
-    from types import SimpleNamespace
-    from tests.support.native_tool_scenarios import mark_rendered
 
     service, start, _ = shared
+    _activate_lighting(service)
     observed = []
 
     def invoke(**kw):
@@ -228,14 +236,11 @@ def test_returned_pages_remain_available_to_next_presented_question(shared, monk
         mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
     if fault == "expired":
         with store_transaction(service.workspace) as db:
-            db.execute("UPDATE conversation_tool_resume SET expires=0")
+            db.execute("UPDATE conversation_result_versions SET created=0,expires=1")
     op, view = start("nanobot-telegram", ("仅本轮，" if fault == "onlyCurrent" else "") + "哪些型号重复出现？",
                      capture_open=True)
-    if fault == "onlyCurrent":
-        assert "X-174" not in str(view) and "resultRef=" not in str(view) and "合计 7 条" not in str(view)
-        return
     refs = re.findall('"resultRef":"([0-9a-f]{32})"', view["toolSession"]["system"])
-    if fault != "normal":
+    if fault in {"missing", "expired"}:
         assert not refs
         return
     assert len(refs) == 3 and set(refs).isdisjoint(item["resultRef"] for item in results)
@@ -245,7 +250,7 @@ def test_returned_pages_remain_available_to_next_presented_question(shared, monk
     assert len(observed) == 3
 
 
-def test_free_query_requires_fresh_target_only_model_step(shared, monkeypatch):
+def test_free_query_keeps_other_authorized_evidence_and_sql_preflight(shared, monkeypatch):
     from contextlib import closing
     import sqlite3
     from tests.test_native_database_tools import _Logs
@@ -261,15 +266,13 @@ def test_free_query_requires_fresh_target_only_model_step(shared, monkeypatch):
         op, view = start("pi-web", "查 OA 待办并在合成日志库用自由 SQL 核对各部门工时")
         view, (oa,) = _group(op, view, (OA, {}))
         assert "设备巡检" in str(view)
-        view, (rejected,) = _group(op, view, ("database_execute", _sql(SQL)))
-        assert rejected["status"] == "source_condition_required" and not fixture.previews
         view, _ = _group(op, view, ("database_capabilities", dict(source_id=SID, capability=FREE)))
-        assert "设备巡检" not in str(view) and "source_condition_required" not in str(view)
-        assert {t["name"] for t in view["toolSession"]["tools"]} == {"database_execute", "read_result"}
-        view, (rejected,) = _group(op, view, ("read_result", dict(resultRef=oa["resultRef"])))
-        assert "设备巡检" not in str(view) and rejected["status"] == "source_condition_required"
+        assert "设备巡检" in str(view)
+        assert {OA, "database_execute", "read_result"} <= {t["name"] for t in view["toolSession"]["tools"]}
+        view, (proof,) = _group(op, view, ("read_result", dict(resultRef=oa["resultRef"])))
+        assert "设备巡检" in proof["text"]
         view, (schema,) = _group(op, view, ("database_execute", dict(source_id=SID, capability=SCHEMA, arguments={})))
-        assert "设备巡检" not in str(view) and schema["status"] == "succeeded"
+        assert "设备巡检" in str(view) and schema["status"] == "succeeded"
         view, (results,) = _group(op, view, ("database_execute", _sql(SQL)))
         assert "设备巡检" in str(view) and results["status"] == "succeeded" and len(fixture.previews) == 1
         assert OA in {t["name"] for t in view["toolSession"]["tools"]}

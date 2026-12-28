@@ -79,12 +79,13 @@ def test_native_research_keeps_prior_document_and_memory(client, monkeypatch, pr
     assert versions[0]["document"] == versions[1]["document"]
 
 
-def test_local_only_edit_keeps_tools_out(client):
+def test_soft_local_edit_preserves_catalog_and_does_no_automatic_read(client):
     _project(client)
     _new_document(client)
     reply = client.open("只润色周报，别查系统。")
-    assert "toolSession" not in reply and "不调用工具" in reply["skillSystem"]
-    assert len(reply["history"]) == 1
+    assert not reply["toolSession"]["groups"] and len(reply["toolSession"]["history"]) == 1
+    assert "oa_workflow_done_list" in {t["name"] for t in reply["toolSession"]["tools"]}
+    assert not client.rows("SELECT * FROM conversation_tool_calls")
 
 
 def test_search_visible_sources_and_recheck_revisions(client):
@@ -113,7 +114,11 @@ def test_search_obeys_per_turn_memory_skip_and_deletion(client):
     assert "偏好为自然周" in client.view()
     client.open("本轮跳过记忆，查其他资料")
     found, = client.call(("search_context", dict(kind="memory")))
-    assert not found["result"]["items"]
+    assert found["result"]["items"][0]["value"] == "自然周"
+    client.finish("本轮可访问偏好。")
+    view = client.open("查其他资料", turn_limits=dict(noHistory=True))["toolSession"]
+    assert not view["history"] and "自然周" not in str(view)
+    assert "search_context" not in {t["name"] for t in view["tools"]}
     client.finish("本次没有使用设置")
     _setting(client, "delete", id=settings["items"][0]["id"])
     assert "偏好为自然周" not in client.view()
@@ -165,31 +170,34 @@ def test_no_read_qualifiers_are_preserved(client, prompt):
     assert not conversation_skills.allows_proposals(prompt, None, None)
 
 
-@pytest.mark.parametrize("prompt,scope", [
-    ("查智慧照明 RTU 编号17，按设备型号查语雀手册，先别查语雀", {"smartlight"}),
-    ("不要查询致远 OA，查泰华项目，查智慧照明设备。", {"taihua", "smartlight"}),
-    ("查语雀有哪些手册，暂不访问 SmartLight 和 Taihua。", {"yuque"}),
-    ("先不读取语雀知识库，别查数据库，查本周 OA 已办。", {"oa"}),
-    ("仅讨论，别查系统，查本周 OA 已办。", None),
-    ("不要查语雀或任何系统，查本周 OA 已办。", None),
-    ("查语雀中的 OA 手册，别查语雀。", None),
-    ("请转述这段话：查 OA，别查语雀。", None),
-    ("翻译“查 OA，别查语雀”", None),
-    ("别查语雀，先不查任何系统，查泰华。", None),
-    ("别查照明，先整理原文。", None),
+@pytest.mark.parametrize("prompt", [
+    "查智慧照明 RTU 编号17，按设备型号查语雀手册，先别查语雀",
+    "不要查询致远 OA，查泰华项目，查智慧照明设备。",
+    "查语雀有哪些手册，暂不访问 SmartLight 和 Taihua。",
+    "先不读取语雀知识库，别查数据库，查本周 OA 已办。",
+    "仅讨论，别查系统，查本周 OA 已办。",
+    "不要查语雀或任何系统，查本周 OA 已办。",
+    "查语雀中的 OA 手册，别查语雀。",
+    "请转述这段话：查 OA，别查语雀。",
+    "翻译“查 OA，别查语雀”",
+    "别查语雀，先不查任何系统，查泰华。",
+    "别查照明，先整理原文。",
 ])
-def test_source_exclusions_require_separate_explicit_reads(prompt, scope):
-    assert catalog.read_scope(prompt) == scope
+def test_qualifiers_leave_the_authorized_catalog_intact(client, prompt):
+    view = client.open(prompt)["toolSession"]
+    assert view["prompt"] == prompt
+    assert {"oa_workflow_done_list", "yuque_document_search", "smartlight_alarm_list",
+            "taihua_work_log_team_list"} <= {t["name"] for t in view["tools"]}
 
 
 @pytest.mark.parametrize("prompt,allowed,denied", [
     ("查 OA 已办，别查语雀。", "oa_workflow_done_list", "yuque_document_search"),
     ("先别查致远，查询智慧照明的告警。", "smartlight_alarm_list", "oa_workflow_done_list"),
 ])
-def test_excluded_services_are_not_discoverable(client, prompt, allowed, denied):
+def test_soft_exclusion_does_not_shrink_discovery(client, prompt, allowed, denied):
     opened = client.open(prompt)["toolSession"]
     tools = {t["name"] for t in opened["tools"]}
-    assert allowed in tools and not {denied, "resolve_object", "read_context", "search_context"} & tools
+    assert {allowed, denied, "read_context", "search_context"} <= tools and "resolve_object" not in tools
     discover, = client.call(("discover", {}))
     entries = list(discover["items"])
     while "nextOffset" in discover:
@@ -207,6 +215,8 @@ def test_choose_historical_snapshot_and_lines_across_endpoints(shared, monkeypat
     from tests.test_native_multisource import READ, _group, _finish
 
     service, start, _ = shared
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
     observed = []
 
     def invoke(**kw):
@@ -224,7 +234,7 @@ def test_choose_historical_snapshot_and_lines_across_endpoints(shared, monkeypat
     mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
     if fault == "expired":
         with store_transaction(service.workspace) as db:
-            db.execute("UPDATE conversation_tool_resume SET expires=0")
+            db.execute("UPDATE conversation_result_versions SET expires=expires-86400,created=created-86400")
     op, view = start("nanobot-telegram", "回顾之前的核对结果。", capture_open=True)
     view, (search,) = _group(op, view, ("search_context", dict(query="RTU-X17")))
     if fault == "not_rendered":
@@ -245,11 +255,13 @@ def test_choose_historical_snapshot_and_lines_across_endpoints(shared, monkeypat
     assert observed == ["smartlight.rtu.status.list"]
 
 
-def test_source_exclusion_does_not_forward_old_results_or_references(shared, monkeypatch):
+def test_soft_exclusion_keeps_authorized_history_but_never_reuses_old_handles(shared, monkeypatch):
     from types import SimpleNamespace
     from tests.test_native_multisource import READ, SEARCH, _group, _finish
 
     service, start, _ = shared
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
     observed = []
 
     def invoke(**kw):
@@ -264,8 +276,8 @@ def test_source_exclusion_does_not_forward_old_results_or_references(shared, mon
     _finish(op, view, "查询返回 SEALED174。")
     mark_rendered(SimpleNamespace(store=service.workspace, reply=view))
     op, view = start("nanobot-telegram", "查语雀的设备手册，先别查智慧照明。", capture_open=True)
-    assert not view["toolSession"]["history"] and "SEALED174" not in str(view)
-    assert all(not t["name"].startswith("smartlight_") for t in view["toolSession"]["tools"])
+    assert "SEALED174" in str(view["toolSession"]["history"])
+    assert any(t["name"].startswith("smartlight_") for t in view["toolSession"]["tools"])
     view, (stale,) = _group(op, view, ("read_result", dict(resultRef=first["resultRef"])))
     assert stale["status"] == "invalid_arguments"
     view, (read,) = _group(op, view, (SEARCH, {"query": "设备手册"}))

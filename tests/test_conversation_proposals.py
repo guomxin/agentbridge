@@ -88,6 +88,7 @@ def _enqueue_and_open(
     tool_route: dict | None = None,
     input_budget: int | None = None,
     choice: dict | None = None,
+    turn_limits: dict | None = None,
     with_view: bool = True,
     created_ts: float | None = None,
 ):
@@ -129,7 +130,7 @@ def _enqueue_and_open(
             "idempotency_key": req_key,
         }
         view = _signed_web_view(db, service, subject, cid) if with_view else None
-        turns.enqueue_web(db, subject, cid, dispatch, message, choice=choice, context=view)
+        turns.enqueue_web(db, subject, cid, dispatch, message, choice=choice, context=view, turn_limits=turn_limits)
         if created_ts is not None:
             db.execute(
                 "UPDATE conversation_turns SET created=? WHERE dispatch=?",

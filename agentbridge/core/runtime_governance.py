@@ -72,7 +72,7 @@ class RuntimeGovernanceStore:
     def _connect(self, *, timeout: float = 30) -> Iterator[sqlite3.Connection]:
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=timeout) as connection:
+        with sqlite_connection(self.db_path, timeout=timeout, foreign_keys=True) as connection:
             yield connection
 
     def _initialize(self) -> None:

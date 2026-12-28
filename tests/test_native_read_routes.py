@@ -319,7 +319,7 @@ def test_six_endpoints_sql_and_cross_endpoint_authorization(conversation, endpoi
         assert answer not in visible() and "共 14.5 小时。" not in visible()
 
 
-def test_given_sql_is_exact_and_remains_ephemeral(client, monkeypatch):
+def test_given_sql_can_be_revised_and_remains_ephemeral(client, monkeypatch):
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.row_factory = lambda cursor, row: {c[0]: v for c, v in zip(cursor.description, row, strict=True)}
         fixture = _ReadOnlyFixture(connection)
@@ -327,10 +327,11 @@ def test_given_sql_is_exact_and_remains_ephemeral(client, monkeypatch):
         opened = client.open("只预检以下 SQL\n```sql\n" + SQL + ";\n```")
         assert EXECUTE in _names(opened) and PROJECT not in _names(opened)
         source = base.SOURCE
-        changed, = client.call((EXECUTE, dict(_sql(SQL + " LIMIT 1"), source_id=source)))
-        assert changed["code"] == "DATABASE_SUPPLIED_SQL_CHANGED" and not fixture.previews
-        preview, = client.call((EXECUTE, dict(_sql(), source_id=source)))
-        assert preview["result"]["dry_run"] and len(fixture.previews) == 1 and not fixture.queries
+        changed, = client.call((EXECUTE, dict(_sql(SQL + " LIMIT 1", dry_run=True), source_id=source)))
+        assert changed["result"]["dry_run"] and len(fixture.previews) == 1
+        preview, = client.call((EXECUTE, dict(_sql(dry_run=True), source_id=source)))
+        assert preview["result"]["dry_run"] and len(fixture.previews) == 2 and not fixture.queries
+        assert fixture.previews[0] != fixture.previews[1]
         client.check()
         assert not client.op("finish", **client.proof(), answer="执行的语句为 " + SQL)["allowed"]
         assert client.op("finish", **client.proof(), answer="预检通过，未读取数据。")["allowed"]
@@ -362,7 +363,7 @@ def test_independent_previews_survive_same_group_and_reverse_execution(client, m
         assert all(r["result"]["dry_run"] for r in checks)
         assert len(fixture.previews) == 2 and not fixture.queries
         client.check()
-        changed = client.batch(request(total), request(SQL + " LIMIT 1"))
+        changed = client.batch(request(total), request(SQL + " LIMIT 1", dry_run=True), request(SQL + " LIMIT 1"))
         assert not client.op("toolStep", **changed)["allowed"] and not fixture.queries
         client.reply = client.op("toolStep", **client.batch(request(total), request(SQL)))
         results = [json.loads(r["content"])["result"] for r in client.reply["toolSession"]["groups"][-1]["results"]]

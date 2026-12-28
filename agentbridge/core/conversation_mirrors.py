@@ -58,7 +58,8 @@ def policy(db, subject, routes, body, item):
 
 
 def pin(db, turn, routes):
-    if not enabled("shared-mirror"):
+    from .conversation_context import can_send
+    if not enabled("shared-mirror") or not can_send(db, turn):
         return
     row = db.execute(
         """SELECT t.*,c.title,COALESCE(s.mode,d.sync) mode,d.sync_revision FROM conversation_turns t
@@ -103,6 +104,9 @@ def pin(db, turn, routes):
 
 
 def _source(db, turn):
+    from .conversation_context import can_send
+    if not can_send(db, turn):
+        return
     return db.execute(
         """SELECT t.*,m.label,m.destination,m.generation,m.mode FROM conversation_mirrors m
         JOIN conversation_turns t ON t.id=m.turn JOIN conversations c ON c.id=t.conversation
@@ -199,7 +203,7 @@ def project(db, turn):
                 "SELECT 1 FROM workspace_text_deliveries WHERE question_id=? AND kind=?", (turn, kind)
             ).fetchone()
         ):
-            text._record(db, pin, turn if kind == "user" else str(uuid4()), kind, turn, value)
+            text._record(db, pin, str(uuid4()), kind, turn, value)
     mark_transaction_change(db, user_subject=source["subject"], topics=("notifications", "conversation"))
 
 

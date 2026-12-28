@@ -124,18 +124,20 @@ test("stream transport retries only a network failure and keeps the same idempot
   const scope = createLifecycle().scope();
   const calls = [];
   const progress = [];
-  const client = createWorkspaceRequests({ document, getScope: () => scope,
+  const client = createWorkspaceRequests({ document, getScope: () => scope, getPage: () => "page",
     addLiveProgress: (...args) => progress.push(args),
     fetch: async (path, options) => { calls.push({path, ...options}); if (calls.length === 1) throw new TypeError("offline"); return {ok: true}; },
   });
   const controller = new AbortController();
+  const conversation = {id:"active",turnLimits:{noFetch:true,noSend:true}};
   const result = await client.fetchChatStreamResponse({message: "请处理", idempotencyKey: "stable",
-    attachments: [{mimeType: "image/png", fileName: "a.png", content: "abc"}], activeStream: {controller},
+    hostSelection:{conversation}, attachments: [], activeStream: {controller},
   });
   assert.equal(result.ok, true);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].body, calls[1].body);
   assert.equal(JSON.parse(calls[0].body).idempotencyKey, "stable");
+  assert.deepEqual(JSON.parse(calls[0].body).conversation, {...conversation,webPage:"page"});
   assert.equal(calls[0].headers["X-AgentBridge-CSRF"], "opaque-token");
   assert.equal(progress.length, 1);
   scope.dispose();

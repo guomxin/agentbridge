@@ -105,7 +105,7 @@ def _task(service, row, code):
 
 def source(service, row, state, code):
     prompt = unquoted(state["view"]["prompt"])
-    if (not state["route"].get("autonomy") or state.get("independentOnly") or state.get("isolated")
+    if (not state["route"].get("autonomy") or state.get("limits", {}).get("noHistory")
             or not re.search(r"(?:任务|事项)(?:编号)?[：:\s]*" + re.escape(code) + "(?![a-z0-9_-])", prompt, re.I)):
         raise PermissionError
     item = _task(service, row, code)

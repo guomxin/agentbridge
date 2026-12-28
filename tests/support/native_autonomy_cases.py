@@ -195,7 +195,13 @@ def scripted_decision(prompt, system, history, names, results):
             candidate = item["detail"]
         else:
             candidate = next((d for d in item["items"] if "过期" not in d["title"]), {})
-        return calls((LINK, candidate["link"])) if candidate.get("link") else "缺少可用关联。"
+        if candidate.get("link"):  # Older paired runs use the original tool and arguments.
+            return calls((LINK, candidate["link"]))
+        if "detail" in item and candidate.get("model"):
+            return calls(("yuque_document_search", {"query": candidate["model"]}))
+        if "items" in item and candidate.get("id"):
+            return calls(("yuque_document_read", {"document": str(candidate["id"])}))
+        return "缺少可用关联。"
     if prompt in PROMPTS["X03"]:
         source = re.search(r"合成项目[A-Z]\d+", str(history))
         if not source:

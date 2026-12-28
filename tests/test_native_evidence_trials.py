@@ -78,7 +78,8 @@ def test_hosts_can_collect_both_sides_in_either_order(shared, monkeypatch, end, 
                                    (SEARCH.replace(".", "_"), dict(query="南区")))
     assert pending["result"]["items"][0]["title"] == "南区B81验收"
     current, = [r for r in docs["result"]["items"] if "现行" in r["title"]]
-    view, (doc,) = _group(op, view, ("resolve_object", current["link"]))
+    assert "link" not in current
+    view, (doc,) = _group(op, view, (DOCUMENT.replace(".", "_"), dict(document=str(current["id"]))))
     assert doc["result"]["document"]["id"] == 2
     assert "复测并记录" in str(doc["result"]) and "口头确认" not in str(doc)
     assert "口头确认" in trial.read(DOCUMENT, {"document": "1"})["content"]
@@ -96,10 +97,13 @@ def test_no_log_binding_from_language_alone(shared, prompt):
 
 
 def test_paused_sources_come_from_actual_group_and_resume_once(shared, monkeypatch):
-    from uuid import uuid4
-    from tests.test_native_cross_endpoint import _checked, _hash
+    from tests.support.native_tool_scenarios import OWNER
+    from tests.test_native_cross_endpoint import _hash
 
     service, start, _ = shared
+    for system in ("taihua", "smartlight"):
+        session = service.sessions.get_or_create(user_subject=OWNER, system_id=system, expected_principal_ref=OWNER)
+        service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
     raw = TRIALS[1].sources()
     calls = []
 
@@ -111,27 +115,23 @@ def test_paused_sources_come_from_actual_group_and_resume_once(shared, monkeypat
     monkeypatch.setattr(service, "invoke", execute)
     op, opened = start("pi-telegram", "分阶段分析。对照泰华团队日志和照明告警，查完暂停分析。")
     keys = {t["name"] for t in opened["toolSession"]["tools"]}
-    assert not keys & {"resolve_object", "yuque_document_read", "smartlight_report_export"}
-    proof = _checked(op, opened)
-    parts = [dict(nativeId=uuid4().hex, callId=uuid4().hex, key=key.replace(".", "_"), args=args)
-             for key, args in [(LOG, dict(start_date="2026-12-21", end_date="2026-12-27")), (ALARM, {})]]
-    result = op("toolStep", **proof, batchId=uuid4().hex, calls=parts)
-    assert result["mode"] == "direct"
-    answer = result["directReply"]
-    assert "2 项" in answer and "泰华" in answer and "照明" in answer and "B81" not in answer
-    proof["snapshotId"] = result["snapshotId"]
-    assert op("finish", **proof, answer=answer)["allowed"]
-    assert op("deliver", answerHash=_hash(answer))["allowed"]
+    assert "resolve_object" not in keys and "yuque_document_read" in keys
+    result, results = _group(op, opened, (LOG.replace(".", "_"), dict(start_date="2026-12-21", end_date="2026-12-27")),
+                             (ALARM.replace(".", "_"), {}))
+    assert len(results) == 2 and all(item["status"] == "succeeded" for item in results)
+    answer = "已读取泰华日志和照明告警两项，暂停分析。"
+    _finish(op, result, answer)
     assert op("present", answerHash=_hash(answer), messageIds=[start.next_message()], complete=True,
               presentationVersion=2, partCount=1)["allowed"]
     op, view = start("openclaw-web", "继续分析")
-    reader, = view["toolSession"]["tools"]
-    refs = reader["parameters"]["properties"]["resultRef"]["enum"]
-    assert reader["name"] == "read_result" and len(refs) == 2
+    view, (index,) = _group(op, view, ("list_results", {}))
+    entries = index["result"]["items"]
+    assert len(entries) == 2 and all(item["historical"] for item in entries)
+    assert {item["resultRef"] for item in entries}.isdisjoint(item["resultRef"] for item in results)
     seen = {}
-    for ref in refs:
-        view, (page,) = _group(op, view, ("read_result", dict(resultRef=ref)))
-        seen[page["source"]] = json.loads(page["text"])
+    for item in entries:
+        view, (page,) = _group(op, view, ("read_result", dict(resultRef=item["resultRef"])))
+        seen[item["source"]] = json.loads(page["text"])
     for key in (LOG, ALARM):
         data = seen[key.replace(".", "_")]
         assert data["result"] == raw[key] and data["fieldRoles"] == field_roles(key, raw[key])
@@ -158,7 +158,7 @@ def test_read_and_task_do_not_depend_on_a_comma(shared):
     _, start, _ = shared
     op, opened = start("pi-web", "办理第2条待办前查询工作日志", capture_open=True)
     view = opened["toolSession"]
-    assert view["history"] == [] and "不依赖" in view["system"]
+    assert view["history"] == [] and not view["groups"]
     names = {t["name"] for t in view["tools"]}
-    assert "taihua_work_log_team_list" in names and "oa_workflow_detail_get" not in names
+    assert {"taihua_work_log_team_list", "oa_workflow_detail_get"} <= names
     _finish(op, opened, "请先明确日志范围，未办理。")

@@ -294,6 +294,8 @@ def stop_turns(db, condition, params, *, revoke=False):
     db.execute(f"""UPDATE conversation_turn_contexts SET completed=?
         WHERE completed IS NULL AND turn IN (SELECT id FROM conversation_turns WHERE {condition})""",
         (time.time(), *params))
+    db.execute(f"""DELETE FROM conversation_result_versions
+                   WHERE turn IN (SELECT id FROM conversation_turns WHERE {condition})""", params)
     clear = ",answer=NULL" if revoke else ""
     db.execute(f"UPDATE conversation_turns SET state='stopped',prompt=''{clear} WHERE {condition}", params)
 

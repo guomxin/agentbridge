@@ -185,14 +185,16 @@ def methods_disabled(claim):
 
 def preferred_method(service, claim):
     """Advertise only a current public catalog identity. Never auto-load it."""
-    if not claim.preference or claim.choice or methods_disabled(claim):
+    selected = claim.choice or claim.preference
+    if not selected or selected.get("disabled"):
         return ""
-    choice = normalize_choice(claim.preference)
+    choice = normalize_choice(selected)
     catalog = shared_catalog(service, claim.row["subject"])
     if directory.labels(catalog, choice).get("skillInvalid"):
         return "原默认助手或版本不可用，不能以该助手名义处理。"
     name = choice["skill_id"] + "@" + choice["version"]
-    return f"偏好助手 {name}。仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
+    label = "本轮选择助手" if claim.choice else "偏好助手"
+    return f"{label} {name}。仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
 
 
 def native_choice(claim):
@@ -201,23 +203,7 @@ def native_choice(claim):
         return False
     if (claim.choice and not claim.choice.get("disabled")) or getattr(claim, "skill_catalog", None) is not None:
         return False
-    from . import conversation_tool_catalog as tools
-    text = skill_turn._normalize(tools.unquoted(claim.message))
-    text = skill_selection._DISABLED.sub("", text)
-    if conversation_compaction.without_history(claim.message):
-        text = conversation_compaction.strip_history_ban(text)
-    elif conversation_compaction.only_current(claim.message):
-        return False
-    if (skill_turn._NO_FETCH.search(text)
-            and not (tools.read_scope(claim.message) or tools.local_preview(claim.row["tool_route"], claim.message))):
-        return False
-    # Restrict to supplied evidence when the person asked for a local edit.
-    # A document or an example embedded in the question grants no permission.
-    return not re.search(
-        r"(?:只|仅)(?:需|要|做|想)?(?:润色|校对|改写|改格式|整理原文)"
-        r"|(?:只|仅)(?:允许|能)?(?:根据|用|按|参考|使用|基于|依据|凭|看|限于?)"
-        r"(?:我|本人)?(?:提供|给出|指定|引用|上传)?的?(?:这份|这个|上述|已有|现有|所引|当前|本次)?"
-        r"(?:原文|原稿|引用|材料|附件|文稿|这份表|表格|聊天记录|历史记录|资料)", text)
+    return True
 
 
 def bound_operation(claim, today):

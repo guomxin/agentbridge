@@ -294,6 +294,13 @@
           <p id="conversation-error" role="alert" hidden></p>
           <form id="chat-form" class="composer">
             <div id="composer-drop-zone" class="composer-panel">
+              <div id="turn-limits" role="group" aria-label="仅本轮生效" hidden>
+                仅本轮
+                <label><input type="checkbox" id="noHistory" autocomplete="off">禁历史</label>
+                <label><input type="checkbox" id="noFetch" autocomplete="off">禁回源</label>
+                <label><input type="checkbox" id="noSend" autocomplete="off">禁外发</label>
+                <label><input type="checkbox" id="previewOnly" autocomplete="off">仅预览</label>
+              </div>
               <label id="memory-skip" hidden><input type="checkbox" id="skip-memory"> 本轮不用记忆</label>
               <div id="composer-context" aria-live="polite" hidden></div>
               <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>

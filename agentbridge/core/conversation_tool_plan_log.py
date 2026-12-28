@@ -33,7 +33,7 @@ def validate(service, owner, token, row, state, args, catalog):
     retains its task binding, daily reservation, refresh and approval contract.
     """
     if ("windows" in args or "sourceText" in args or not permitted(service, owner, token, state["route"])
-            or state.get("isolated") or state.get("analysisTools") or state.get("independentOnly")):
+            or state.get("analysisTools")):
         raise PermissionError
     from .planning_catalog import discover_planning_catalog
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:

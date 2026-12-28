@@ -99,11 +99,13 @@ class WorkspaceStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=30, track_commits=True) as connection:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True, track_commits=True) as connection:
             yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:
+            if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+                raise RuntimeError("Workspace requires SQLite foreign key enforcement")
             connection.execute("PRAGMA journal_mode=WAL")
             from agentbridge.workspace.telegram_pilot_links import initialize_telegram_pilot_links
             initialize_telegram_pilot_links(connection)
@@ -901,8 +903,15 @@ class WorkspaceStore:
         ):
             raise ValueError("workspace acceptance stores must share one database")
         hosts = self.hosts
-        from agentbridge.core import conversation_turns
+        from agentbridge.core import conversation_context, conversation_turns
         shared_key = conversation_turns.web_key(idempotency_key)
+        limits = {}
+        if isinstance(conversation, dict) and "turnLimits" in conversation:
+            conversation = dict(conversation)
+            limits = conversation_context.turn_limits(conversation.pop("turnLimits"))
+            if (not (conversation.get("id") or "create" in conversation) or skill_trial
+                    or continuation_task_id or "digestSelection" in conversation):
+                raise ValueError("本轮限制仅适用于会话提问。")
         message_key = f"workspace:user:{idempotency_key}"
         prepared_shared_files = None
         if (
@@ -1011,6 +1020,8 @@ class WorkspaceStore:
                                 connection, user_subject, selection, uses_default=not (skill_choice or digest_selection))
                     shared_files=[]
                     if cid:
+                        if limits:
+                            conversation["turnLimits"] = limits  # Include canonical controls in the dispatch digest.
                         if attachments:
                             if skill_choice:
                                 raise ValueError("请单独上传共享附件。")
@@ -1073,6 +1084,11 @@ class WorkspaceStore:
                     # An accepted retry must remain reusable even after attachment
                     # expiration or while a different request fills the queue.
                     if reused:
+                        if cid:
+                            saved = connection.execute("SELECT id,input_hash FROM conversation_turns WHERE dispatch=?",
+                                                       (dispatch["dispatch_id"],)).fetchone()
+                            if not saved or conversation_context.options_for(connection, saved).get("turnLimits", {}) != limits:
+                                raise WorkspaceConflictError("IDEMPOTENCY_PAYLOAD_MISMATCH")
                         return dispatch, True
                     if cid:
                         if skill_choice is not None:
@@ -1081,7 +1097,7 @@ class WorkspaceStore:
                             validate_skill_choice(skill_choice)
                         conversation_turns.enqueue_web(connection, user_subject, cid, dispatch, message, skill_choice,
                                                        context=conversation.get("context"),files=shared_files,
-                                                       digest_selection=digest_selection)
+                                                       digest_selection=digest_selection, turn_limits=limits)
                         return dispatch, False
                 if skill_choice is not None:
                     if skill_trial or continuation_task_id or validate_skill_choice is None:

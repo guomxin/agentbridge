@@ -164,9 +164,21 @@ async def validate(host,record,key,*,opened=None):
 def _intent(msg, bot=None):
     from agentbridge.core.chat_mirror import public_mirror_text
     from .telegram_media import MEDIA_FIELDS, shared_intake
+    text = msg["text"].strip() if isinstance(msg.get("text"), str) else ""
+    if text.startswith("/once"):
+        from .shared_conversation import parse_once
+        try:
+            body, limits = parse_once(text)
+        except ValueError:
+            return {"kind": "unsupported"}
+        if (any(k in msg for k in (*MEDIA_FIELDS, "reply_to_message", "external_reply", "quote",
+                "forward_origin", "forward_from", "forward_date", "via_bot", "sender_chat", "business_connection_id"))
+                or not public_mirror_text(text, maximum=20000) or not public_mirror_text(body)):
+            return {"kind": "unsupported"}
+        return {"kind": "limitedText", "turnLimits": limits, "inputHash": hashlib.sha256(text.encode()).hexdigest(),
+                "bodyHash": hashlib.sha256(body.encode()).hexdigest()}
     if any(key in msg for key in MEDIA_FIELDS):
         return shared_intake(msg)[0]
-    text=(msg.get("text") or "").strip()
     from agentbridge.core.conversation_commands import SLASH
     ordinary = not text.startswith("/") or text in SLASH
     if "reply_to_message" in msg and ordinary and public_mirror_text(text, maximum=20000):
@@ -196,11 +208,12 @@ def preflight(pilot,msg,chat,message,binding,digest):
             stamp=datetime.fromtimestamp(date,timezone.utc).isoformat()
         except (ValueError,OverflowError):
             pass
+    intent = _intent(msg, pilot.bot_id)
     retried=False
     while True:
         try:
             value=pilot.gateway._request('telegram-received-source',{
-                'binding':binding,'messageId':message,'receivedAt':stamp,'conversation':_intent(msg,pilot.bot_id)})
+                'binding':binding,'messageId':message,'receivedAt':stamp,'conversation':intent})
             if value.get('accepted') is not True or type(value.get('generationScoped')) is not bool:
                 raise TelegramUnavailable('Original intake acknowledgement unavailable')
             if value['generationScoped']:
@@ -215,6 +228,11 @@ def preflight(pilot,msg,chat,message,binding,digest):
                     if tuple(original)!=(frozen,value['pairingRef'],stamp):
                         raise TelegramUnavailable('Original intake scope changed')
             decision=value.get("conversation") or {}
+            if isinstance(msg.get("text"), str) and msg["text"].lstrip().startswith("/once"):
+                if intent["kind"] != "limitedText":
+                    decision = dict(mode="stop", reason="请单独发纯文本，如 /once noHistory,noFetch 你的问题。")
+                elif decision.get("mode") not in ("shared", "stop"):
+                    decision = dict(mode="stop", reason="当前入口不支持本轮限制，未执行。")
             if decision.get("mode")=="stop":
                 with pilot.db:
                     first=pilot.db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,'conversation_notice',NULL,NULL)",

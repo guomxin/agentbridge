@@ -192,7 +192,7 @@ def _check_single_permitted(db, service, cur, cache):
     if ctx_row:
         try:
             usage = json.loads(ctx_row["usage"] or "{}") if ctx_row["usage"] else {}
-            options = json.loads(ctx_row["options"] or "{}") if ctx_row["options"] else {}
+            options = conversation_context.checked_options(cur, ctx_row["options"])
         except (TypeError, ValueError):
             return False, ()
 
@@ -413,49 +413,64 @@ def _live(db, claim):
     return resolving(db, row, claim.run)
 
 
-def _can_read_independently(db, claim):
-    """An unresolved reference has no authority, regardless of clause count.
-
-    Only pre-execution notices qualify. Never re-enter after an effect, a
-    material load, or an adapter reply that already consumed an operation.
-    """
-    if not skills.native_choice(claim):
-        return False
-    ctx = claim.row.get("context") or {}
-    return not (ctx.get("options", {}).get("proposalCount") or tool_catalog.statement(claim.message)
-                or db.execute("""SELECT 1 FROM conversation_turn_contexts c WHERE c.turn=? AND (
-                       c.resolved_task IS NOT NULL OR json_type(c.options,'$.trustedNative') IS NOT NULL
-                       OR EXISTS (SELECT 1 FROM conversation_task_turns WHERE turn=c.turn)
-                       OR EXISTS (SELECT 1 FROM conversation_references WHERE turn=c.turn)
-                       OR EXISTS (SELECT 1 FROM conversation_documents WHERE turn=c.turn)
-                       OR EXISTS (SELECT 1 FROM conversation_media_origins WHERE turn=c.turn)
-                       OR EXISTS (SELECT 1 FROM conversation_media_uses WHERE turn=c.turn))""",
-                              (claim.row["id"],)).fetchone())
+def _record_history(db, tid, batch, reference):
+    for item in batch.sources:
+        compaction.inherit(db,tid,item,exact=reference is not None)
+    if batch.summary:
+        db.execute("INSERT OR IGNORE INTO conversation_summary_reads VALUES(?)", (tid,))
+    for item in batch.summary:
+        compaction.inherit(db,tid,item,exact=True)
+    # Keep exact, bounded edges for later private method extraction.
+    # Do not make normal chat inherit every prior turn as a hard dependency.
+    origins = {r["id"]: compaction._hash(r) for r in batch.sources} if reference is None else {}
+    db.execute("""UPDATE conversation_turn_contexts SET usage=?,
+               options=json_set(options,'$.historySources',json(?)) WHERE turn=?""",
+               (json.dumps(batch.usage), json.dumps(origins), tid))
 
 
-def _restricted_request(claim):
-    row = claim.row
-    return (skills.native_choice(claim)
-            and not row.get("context", {}).get("options", {}).get("proposalCount")
-            and (tool_catalog.read_scope(claim.message)
-                 or tool_catalog.local_preview(row["tool_route"], claim.message)))
-
-
-def _without_context(db, service, claim, decision, *, unresolved):
+def autonomous(db, service, source, run, message, host, token, route, budget, protocol):
+    """Admission has already authenticated the original message and selected nativeStep."""
     from . import conversation_tools
-    row = claim.row
-    if not _live(db, claim) or not permitted(db, service, row, memory.scope(row)):
+    tid, subject = source["id"], source["subject"]
+    context = conversation_context.at_head(db, source)
+    options = context["options"]
+    db.execute("UPDATE conversation_turns SET state='running',run=?,prompt=? WHERE id=?", (run, message, tid))
+    row = dict(source, run=run, state="running", prompt=message, context=context, input_budget=budget,
+               context_protocol=protocol, tool_route=route, tool_host=host, tool_token=token)
+    no_history = options.get("turnLimits", {}).get("noHistory")
+    choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (tid,)).fetchone()
+    preferred = None
+    if not choice and not no_history:
+        frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (tid,)).fetchone()
+        preferred = json.loads(frozen[0]) if frozen else preference(db, row["conversation"])
+    claim = Claim(row, run, message, json.loads(choice[0]) if choice else None, preferred)
+    history, notes = [], skills.preferred_method(service, claim)
+    if no_history:
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
+                      options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
+    else:
+        tools = tool_catalog.definitions(service, subject, token, route)
+        row["tool_history"] = tool_catalog.audience(service, token, tools, route)
+        cache = memory.scope(row)
+        items = memory.projection(db, claim, cache)
+        reference = None
+        if not options.get("turnLimits", {}).get("previewOnly"):
+            _, reference = conversation_documents.plan(db, service, claim, index_only=True)
+            notes = conversation_document_output.instructions(db, row, reference, notes, message, consult=True)
+        batch = compaction.assemble(db, service, claim, {}, reference, notes, permitted, cache, items=items)
+        if batch is None and items:
+            batch = compaction.assemble(db, service, claim, {}, reference, notes, permitted, cache)
+        if batch is None:
+            raise ValueError("Input budget exceeded")
+        if batch.items:
+            memory.record(db, tid, batch.items)
+            batch.usage["memoryFields"] = [memory.FIELDS[m["field"]][0] for m in batch.items]
+        _record_history(db, tid, batch, reference)
+        history, notes = batch.history, (batch.system or "").removeprefix(compaction.GUARD)
+    if not permitted(db, service, row, memory.scope(row)):
         raise PermissionError
-    db.execute("""UPDATE conversation_turn_contexts SET
-               options=json_set(options,'$.historySources',json('{}')) WHERE turn=?""", (row["id"],))
-    quality.record(db, claim, decision, {}, None, None)
-    return conversation_tools.start(db, service, claim, [], "", unresolved=unresolved)
-
-
-def _missing_anchor(db, service, claim, notice):
-    if _can_read_independently(db, claim):
-        return _without_context(db, service, claim, notice, unresolved=True)
-    return _prepare(db, service, claim, notice)
+    quality.record(db, claim, {}, {}, None, None)
+    return conversation_tools.start(db, service, claim, history, notes)
 
 
 def _prepare(db, service, claim, decision):
@@ -464,9 +479,6 @@ def _prepare(db, service, claim, decision):
     system = reply = proof = None
     payload = {}
     reference = None
-    unresolved = bool(not decision and (row.get("no_history") or row.get("methods_disabled")))
-    if unresolved or (not decision and _restricted_request(claim)):
-        return _without_context(db, service, claim, decision, unresolved=unresolved)
     if decision:
         if "lookupCandidate" in decision or "lookupConfirm" in decision:
             from . import conversation_media_lookup
@@ -507,9 +519,6 @@ def _prepare(db, service, claim, decision):
             db, service, claim, writer=bool(writing and writing["profile"] == "use")
         )
         if notice:
-            if (not writing and not reference and notice.get("outcome") != "continue"
-                    and _can_read_independently(db, claim)):
-                return _without_context(db, service, claim, notice, unresolved=True)
             decision = notice
     if "logPrior" in decision:
         prior=log_followups.check(db,service,claim,decision["logPrior"])
@@ -606,7 +615,7 @@ def _prepare(db, service, claim, decision):
                 and (consult or local_reference or (plain or row.get("draft_action"))
                      and skills.allows_proposals(command, claim.choice, claim.preference))):
             # The receiving credential must independently allow every supplied domain.
-            allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route, message=claim.message)
+            allowed = tool_catalog.definitions(service, row["subject"], row["tool_token"], route)
             row["tool_history"] = tool_catalog.audience(service, row["tool_token"], allowed, route, claim.message)
             if reference is not None:
                 if not tool_store.can_receive(db, reference["id"], row["tool_history"]):
@@ -645,18 +654,7 @@ def _prepare(db, service, claim, decision):
             if batch.system:
                 payload["skillSystem"] = batch.system
                 system = digest(batch.system)
-            for item in batch.sources:
-                compaction.inherit(db,tid,item,exact=reference is not None)
-            if batch.summary:
-                db.execute("INSERT OR IGNORE INTO conversation_summary_reads VALUES(?)", (tid,))
-            for item in batch.summary:
-                compaction.inherit(db,tid,item,exact=True)
-            # Keep exact, bounded edges for later private method extraction.
-            # Do not make normal chat inherit every prior turn as a hard dependency.
-            origins = {r["id"]: compaction._hash(r) for r in batch.sources} if reference is None else {}
-            db.execute("""UPDATE conversation_turn_contexts SET usage=?,
-                       options=json_set(options,'$.historySources',json(?)) WHERE turn=?""",
-                       (json.dumps(batch.usage), json.dumps(origins), tid))
+            _record_history(db, tid, batch, reference)
     elif reference is not None:
         compaction.inherit(db,tid,reference,exact=True)
     if decision or system:
@@ -793,9 +791,6 @@ def resolve_claim(store, service, host, token, claim):
         if catalog is not None:
             claim = replace(claim, skill_catalog=catalog, intent=intents.parse(payload) if payload is not None else claim.intent)
         native = skills.native_choice(claim)
-        if native:
-            row["no_history"] = compaction.without_history(claim.message)
-            row["methods_disabled"] = skills.methods_disabled(claim)
         routing = claim.intent or intents.parse(claim.message)
         # On a negotiated route identifying a document or several possible
         # actions is not an instruction to execute any of them. Only a missing
@@ -810,7 +805,7 @@ def resolve_claim(store, service, host, token, claim):
         if notice:
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _missing_anchor(db, service, claim, notice)
+                    return _prepare(db, service, claim, notice)
             return STOP
         if hints := row.get("context", {}).get("options", {}).get("businessOrigins"):
             from . import conversation_inbox
@@ -822,7 +817,7 @@ def resolve_claim(store, service, host, token, claim):
                     valid = {host: stamp for host, stamp in hints.items() if current.get(host) == stamp}
                     tip = (conversation_inbox.origin_notice(valid) if valid else
                            "未能核实原清单。请发送「查询我的 OA 待办」。本次未办理。")
-                    return _missing_anchor(db, service, claim, quality.direct(tip, "clarify", "task_scope"))
+                    return _prepare(db, service, claim, quality.direct(tip, "clarify", "task_scope"))
             return STOP
         if conflict := row.get("context", {}).get("options", {}).get("listConflict"):
             tip = {
@@ -831,14 +826,14 @@ def resolve_claim(store, service, host, token, claim):
             }.get(conflict, "有多份可能的待办清单。请长按要办理的那份清单，选择「回复」并写明业务名称或序号。")
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _missing_anchor(db, service, claim, quality.direct(
+                    return _prepare(db, service, claim, quality.direct(
                         tip + "本次未办理。",
                         "clarify","task_scope"))
             return STOP
         if row.get("context", {}).get("selection") == "unavailable":
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _missing_anchor(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。","outcome":"reselect","reason":"reference_unavailable"})
+                    return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。","outcome":"reselect","reason":"reference_unavailable"})
             return STOP
         try:
             selection=media.resolve(store,claim)
@@ -862,9 +857,6 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim) and skills._authorized(service, row["subject"], token, host):
                     return _prepare(db, service, claim, _reset_preference(db, claim))
             return STOP
-        if native and (row.get("no_history") or row.get("methods_disabled")):
-            with store_transaction(store) as db:
-                return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
         if not claim.choice and (not native or memory.explicit_command(claim.message)):
             with store_transaction(store) as db:
                 if not _live(db,claim):
@@ -879,11 +871,6 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db,claim):
                     return _prepare(db,service,claim,result)
             return STOP
-        # A scoped read or local preflight has no actionable target. Do not
-        # reinterpret a form's contents as an unrelated log-review request.
-        if catalog is None and _restricted_request(claim):
-            with store_transaction(store) as db:
-                return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
         today = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date()
         if native and not skills.bound_operation(claim, today):
             with store_transaction(store) as db:

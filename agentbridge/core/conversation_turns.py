@@ -50,7 +50,7 @@ def _hash(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, files=None, digest_selection=None):
+def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, files=None, digest_selection=None, *, turn_limits=None):
     routes = conv.endpoints(db, subject)
     eid = dispatch["origin_endpoint_id"]
     route = routes.get(eid)
@@ -58,6 +58,9 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         conv.changed()
     if not public_mirror_text(message, maximum=20000):
         raise ValueError("共享会话仅支持普通文字，请勿发送敏感信息。")
+    limits = context_store.turn_limits({} if turn_limits is None else turn_limits)
+    if limits and (files or digest_selection or not conv.approved_tool_route(db, subject, route, "autonomy")):
+        raise ValueError("当前入口或附件不支持本轮限制。")
     turn = _enqueue(
         db,
         subject,
@@ -67,7 +70,7 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         dispatch["idempotency_key"],
         _hash(message),
         message,
-        dispatch["dispatch_id"], context=context,
+        dispatch["dispatch_id"], context=context, turn_limits=limits,
     )
     if digest_selection is not None:
         db.execute("UPDATE conversation_turn_bindings SET preference='null' WHERE turn=?", (turn,))
@@ -81,14 +84,16 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
         db.execute("INSERT INTO conversation_decisions(turn,choice) VALUES(?,?)", (turn, json.dumps(choice)))
 
 
-def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None, *, context=None, incoming=None, business_reply=False):
+def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch=None, *, context=None, incoming=None, business_reply=False, turn_limits=None):
     row = conv.require(db, subject, cid, routes, eid)
     route = routes[eid]
     now = time.time()
     pointer = conv.cursor(db, subject, "web" if dispatch else eid)
     if pointer["active"] != cid and not (business_reply and incoming and route["channel"] == "telegram"):
         conv.changed()
-    turn = str(uuid4())
+    limits = context_store.turn_limits((incoming or {}).get("turnLimits", turn_limits or {}))
+    # Compact UUID4 indicates a required limits snapshot. Legacy turns used str(uuid4()).
+    turn = uuid4().hex
     db.execute(
         """INSERT INTO conversation_turns(id,subject,conversation,epoch,endpoint,channel,instance,host,
         request_key,input_hash,prompt,state,dispatch,created,deadline,cursor_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
@@ -115,10 +120,11 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     if heads.enabled(db, subject):
         source = pages.surface() if dispatch else eid
         db.execute("INSERT INTO conversation_turn_bindings VALUES(?,?,?,?)",
-                   (turn, route["generation"], source, json.dumps(decisions.preference(db, cid))))
+                   (turn, route["generation"], source,
+                    json.dumps(None if limits.get("noHistory") else decisions.preference(db, cid))))
         if route["channel"] == "telegram":
             db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)", (turn,source))
-    context_store.capture(db, turn, route, context, incoming=incoming)
+    context_store.capture(db, turn, route, context, incoming=incoming, turn_limits=limits)
     if business_reply:
         from .conversation_inbox import bind
         bind(db, turn, pointer["active"])
@@ -413,6 +419,22 @@ def _receive(db, subject, routes, route, data, service=None):
             denied = "当前私聊未开放此命令。请在工作台查看原任务。"
     stamp = data.get("receivedAt")
     signature = conv.digest(kind, data.get("inputHash"), data.get("command"), stamp)
+    if kind == "limitedText":
+        try:
+            limits = context_store.turn_limits(data.get("turnLimits"))
+        except ValueError:
+            return STOP
+        if (not modern or not limits or "replyTo" in data or not service
+                or set(data) - {"endpointKey", "requestKey", "routeRef", "headProtocol", "receivedAt",
+                                "kind", "inputHash", "bodyHash", "turnLimits"}
+                or not all(isinstance(data.get(k), str) and re.fullmatch("[0-9a-f]{64}", data[k])
+                           for k in ("inputHash", "bodyHash"))
+                or not conv.approved_tool_route(db, subject, route, "autonomy")):
+            return STOP
+        data = dict(data, turnLimits=limits)
+        signature = conv.digest(signature, data["bodyHash"], limits)
+    elif "turnLimits" in data or "bodyHash" in data:
+        return STOP
     if kind=="media":
         if (type(data.get("count")) is not int or not 1<=data["count"]<=decisions.media.LIMIT or "replyTo" in data
                 or stamp is None or type(stamp) is not int or stamp+decisions.media.TTL<=time.time()
@@ -461,7 +483,7 @@ def _receive(db, subject, routes, route, data, service=None):
         result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
     elif kind == "text" and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
         result = STOP
-    elif (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
+    elif kind == "text" and "replyTo" in data and (destination := inbox.quoted(db, service, subject, routes, eid, status, message_id, data)):
         _enqueue(db, subject, destination, routes, eid, key, data["inputHash"], incoming=data, business_reply=True)
         result = dict(mode="shared")
     elif conflict:
@@ -469,7 +491,7 @@ def _receive(db, subject, routes, route, data, service=None):
     elif unified and status["choosing"]:
         result = dict(mode="stop",reason="请发 /threads 选择要继续的对话，或发 /newchat 开始新对话。")
     elif unified and not status["active"]:
-        if ("replyTo" in data or kind not in ("text","media")
+        if ("replyTo" in data or kind not in ("text","limitedText","media")
                 or kind == "media" and not decisions.media.enabled("files")
                 or not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
                 or eid not in heads.approved(db,subject,routes)):
@@ -496,7 +518,7 @@ def _receive(db, subject, routes, route, data, service=None):
     elif kind == "media" and not decisions.media.enabled("files"):
         result = dict(mode="stop", reason="共享附件已暂停。")
     elif (
-        kind in ("text","media")
+        kind in ("text","limitedText","media")
         and re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash")))
         and conv.available(db, status["active"], routes)
     ):
@@ -518,8 +540,14 @@ def _receive(db, subject, routes, route, data, service=None):
     return result
 
 
-def _open(db, row, data, run, service):
+def _open(db, row, data, run, service, host=None, token=None):
     prompt = public_mirror_text(data.get("message"), maximum=20000)
+    route = decisions.tool_catalog.select(row, host, data.get("toolProtocol"), data.get("toolRoute")) if host else None
+    native = bool(service and route and route.get("autonomy"))
+    if not route and service and host and any(r.get("autonomy") and r["channel"] == row["channel"]
+                                             for r in decisions.tool_catalog.approved(row["subject"], host)):
+        conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
+        return STOP
     if (
         not prompt
         or data.get("hasExtras") is not False
@@ -527,8 +555,26 @@ def _open(db, row, data, run, service):
         or row["state"] not in ("queued", "running")
         or row["run"] not in (None, run)
     ):
+        if native and row["run"] in (None, run):
+            conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
         return STOP
-    if service and row["channel"] == "telegram" and row["state"] == "queued" and not row["run"]:
+    from . import conversation_commands
+    try:
+        options = context_store.options_for(db, row)
+        limits = options.get("turnLimits", {})
+        once = context_store.parse_once(prompt) if row["channel"] == "telegram" else None
+        if once:
+            prompt, selected = once
+            if selected != limits or options.get("bodyHash") != _hash(prompt):
+                raise ValueError
+        elif "bodyHash" in options:
+            raise ValueError
+        if limits and (not native or decisions.media.confirmation(prompt)):
+            raise ValueError
+    except (TypeError, ValueError):
+        conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
+        return STOP
+    if not native and service and row["channel"] == "telegram" and row["state"] == "queued" and not row["run"]:
         from . import conversation_inbox
         row = conversation_inbox.locate(db, service, row, prompt)
     if db.execute(
@@ -554,6 +600,22 @@ def _open(db, row, data, run, service):
         ):
             conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
+        if native and (limits or not (
+                decisions.media.restricted(db, row["id"]) or decisions.media.control(db, row, prompt)
+                or options.get("digestSelection")
+                or row["channel"] == "telegram" and conversation_commands.reserved(row["input_hash"]))):
+            if row["state"] != "queued":
+                return STOP
+            db.execute("SAVEPOINT autonomous_open")
+            try:
+                return decisions.autonomous(db, service, row, run, prompt, host, token, route, budget, protocol)
+            except Exception as exc:
+                db.execute("ROLLBACK TO autonomous_open")
+                decisions._LOG.warning("Native open stopped on %s", type(exc).__name__)
+                conv.stop_turns(db, "id=?", (row["id"],))
+                return STOP
+            finally:
+                db.execute("RELEASE autonomous_open")
         return decisions.claim(
             db,
             row,
@@ -628,7 +690,7 @@ def _operate(db, row, action, data, service, host=None, token=None):
         if not delivery or delivery[0] not in (None, run):
             return STOP
     if action == "open":
-        return _open(db, row, data, run, service)
+        return _open(db, row, data, run, service, host, token)
     from . import conversation_tools, conversation_tool_store, conversation_tool_trusted
     if row["state"] == "running":
         result = conversation_tool_trusted.operate(db, service, row, host, token, action, data)

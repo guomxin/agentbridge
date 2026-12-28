@@ -764,6 +764,41 @@ def _int(raw):
     return 2 if raw == "两" else DIGITS.index(raw) + 1
 
 
+def confirmation(prompt):
+    from . import conversation_media_lookup as lookup
+    text = _compact_question(prompt)
+    return CONFIRM.fullmatch(text) or lookup.CONFIRM.fullmatch(text)
+
+
+def control(db, row, prompt):
+    """Reserve exact controls even on replay. Only the original handler grants access."""
+    from . import conversation_media_lookup as lookup
+
+    text = _compact_question(prompt)
+    if confirmation(prompt) or any(p.fullmatch(text) for p in (PICK, EXACT, lookup.REQUEST, lookup.COMPOUND)):
+        return True
+    if QUOTED_PAGE.fullmatch(text) or THIS_PAGE.fullmatch(text) or MORE.fullmatch(text):
+        return bool(db.execute("""SELECT 1 FROM conversation_turn_contexts c JOIN conversation_turns t
+            ON t.ticket=c.selected WHERE c.turn=? AND c.selection='reply' AND t.subject=? AND t.conversation=?
+            AND t.epoch=? AND EXISTS(SELECT 1 FROM conversation_media_uses WHERE turn=t.id)""",
+            (row["id"], row["subject"], row["conversation"], row["epoch"])).fetchone())
+    # A quantity, a quotation or a request to produce a table is not a selection.
+    unquoted = lookup.catalog.unquoted(text)
+    slot = lookup.tables._LOCATION.search(unquoted)
+    if slot and not (slot[0].startswith("第") or slot["page"]):
+        return False
+    table = lookup.tables._TABLE.search(unquoted)
+    sheet = not slot and table and table[0] not in ("文件", "附件") and (
+        table[0].startswith(("这份", "上传的")) or unquoted[:table.start()].endswith(("这份", "上传的")))
+    if not (slot or sheet or LIST.fullmatch(text) or ALBUM_PICK.fullmatch(text)):
+        return False
+    return bool(db.execute("""SELECT 1 FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
+        WHERE r.subject=? AND r.conversation=? AND r.epoch=? AND t.ticket<? AND r.slot=coalesce(?,r.slot)
+        AND (?=0 OR (r.mime=? AND t.endpoint=?))""",
+        (row["subject"], row["conversation"], row["epoch"], row["ticket"],
+         _int(slot["slot"]) if slot else None, int(bool(sheet)), xlsx.MIME, row["endpoint"])).fetchone())
+
+
 def _choice(db, row, match):
     item = _source(db, row, slot=_int(match["slot"]))
     if not _visible(db, row, item):
@@ -953,6 +988,8 @@ def resolve(store, claim):
             or RESERVED.search(question)
             or (row.get("tool_route") or {}).get("autonomy") and re.search(LOCATION, question, re.I)
         ):
+            if (row.get("tool_route") or {}).get("autonomy") and control(db, row, claim.message):
+                raise Refused.source_unavailable()
             return None
         if not enabled("files"):
             raise Refused("共享附件已暂停。")

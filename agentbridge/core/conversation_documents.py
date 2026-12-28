@@ -186,7 +186,7 @@ def _point(db, row, original, kind):
     )
 
 
-def plan(db, service, claim, *, writer=False):
+def plan(db, service, claim, *, writer=False, index_only=False):
     """Resolve a quote/version before admitting any model work. Return a direct decision or one exact pair."""
     row = claim.row
     ctx = row.get("context")
@@ -212,6 +212,12 @@ def plan(db, service, claim, *, writer=False):
             and re.search(r"更新|补齐|续写|续上|沿用|修订|增补|接着写", text)
             and not re.search(r"(?:不|别|勿|不要|禁止)(?:再)?(?:更新|补齐|续写|修订|增补)", text)
         )
+    if index_only:
+        # Retain local draft lineage until I40. No commands, switching or direct answers.
+        from .conversation_intent import _NEGATE_EDIT
+        if (not (create or edit or selected) or _NEGATE_EDIT.search(text)
+                or _SAVE.fullmatch(text) or scope.RENAME.fullmatch(text) or text == "恢复上一版"):
+            return None, None
     if selected:
         quoted = intake.source(db, row, selected)
         if not quoted:
@@ -246,7 +252,7 @@ def plan(db, service, claim, *, writer=False):
     if (create or edit or scope.RENAME.fullmatch(text) or _SAVE.fullmatch(text)
             or text.startswith(("切回文稿", "恢复上一版"))) and not enabled("document-edit"):
         return direct("文稿编辑已暂停。", "decline", "document_paused"), None
-    only = compaction.only_current(text)
+    only = not index_only and compaction.only_current(text)
     if only and selected:
         return direct("本轮限定只用当前文字，请取消引用或明确改用所选原文。", "clarify", "reference_conflict", purpose="document"), None
     if only:

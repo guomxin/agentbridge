@@ -17,9 +17,7 @@ _ALLOWED = {"rowRef": ("oa_workflow_sent_list", "oa_workflow_revoke_prepare", "a
 def _eligible(state):
     route = state["route"]
     return (all(route.get(k) for k in ("autonomy", "oa", "links", "trustedPrepare"))
-            and enabled("presentation-use") and enabled("derived-read")
-            and not compact.only_current(state["view"]["prompt"])
-            and not re.search("不保存|不记录|不记忆", state["view"]["prompt"]))
+            and enabled("presentation-use") and enabled("derived-read"))
 
 
 _DAY = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
@@ -94,7 +92,7 @@ def _number(db, parent):
 
 
 def restore(db, service, row, state, audience):
-    if not _eligible(state) or "oa" not in state.get("domains", ()):
+    if not _eligible(state) or state.get("limits", {}).get("noHistory") or "oa" not in state.get("domains", ()):
         return
     parent = prior.previous(db, row)
     if not parent or not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=? AND digest=?",
@@ -125,7 +123,7 @@ def historical(db, service, row, state, parent, audience):
     Never derive positions from prose summaries, refreshed lists, or from a
     broader grant than the one which originally sealed the presentation.
     """
-    if (not _eligible(state) or state.get("independentOnly")
+    if (not _eligible(state) or state.get("limits", {}).get("noHistory")
             or not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=? AND digest=?",
                               (row["id"], parent["id"], compact._hash(parent))).fetchone()):
         return []

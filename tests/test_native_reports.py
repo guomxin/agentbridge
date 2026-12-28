@@ -159,7 +159,7 @@ def test_only_export_no_automatic_download_and_expiry(csv_lab):
     assert not case.stage.called and len(case.sql.queries) == 2
 
 
-def test_no_report_for_preview_or_mixed_group_or_mutated_sql(csv_lab):
+def test_export_replays_only_the_bound_query_with_a_valid_reference(csv_lab):
     case = csv_lab
     case.grant(FREE, EXPORT)
     assert "queryRef" not in case.run(FREE, dict(sql=SQL, dry_run=True))["result"]
@@ -172,20 +172,24 @@ def test_no_report_for_preview_or_mixed_group_or_mutated_sql(csv_lab):
         catalog.preflight(case.service, case.token, dict(subject=SUBJECT), case.state,
                           [{"key": CATALOG, "args": {}}, {"key": EXECUTE, "args": request}])
     case.state["view"]["prompt"] = "请执行并导出以下 SQL\n```sql\n" + SQL + " LIMIT 1\n```"
-    assert case.call(EXECUTE, request)["code"] == "DATABASE_SUPPLIED_SQL_CHANGED"
-    assert len(case.sql.queries) == 1
+    assert case.call(EXECUTE, request)["result"]["status"] == "generated"
+    assert len(case.sql.queries) == 2 and case.sql.queries[0] == case.sql.queries[1]
     case.state["view"]["prompt"] = "执行以下只读 SQL，导出并下载 CSV\n```sql\n" + SQL + ";\n```"
     assert _download(case, _export(case, ref))["status"] == "succeeded"
     assert len(case.sql.queries) == 2
 
 
 @pytest.mark.parametrize("prompt", ["导出数据库查询结果为 CSV", "生成刚才的查询结果 CSV", "下载原文件，不要重新查询"])
-def test_reference_only_request_cannot_invent_a_query(csv_lab, prompt):
+def test_an_authorized_read_does_not_supply_a_missing_prior_file(csv_lab, prompt):
     case = csv_lab
     case.grant(FREE, EXPORT)
     case.state["view"]["prompt"] = prompt
-    assert case.run(FREE, CASES[FREE])["code"] == "DATABASE_REPORT_REFERENCE_REQUIRED"
-    assert not case.sql.queries and not case.sql.previews
+    ref = _query(case)
+    assert ref and len(case.sql.queries) == len(case.sql.previews) == 1
+    assert case.run(EXPORT, {"queryRef": ref})["code"] in {
+        "DATABASE_REPORT_REFERENCE_REQUIRED", "DATABASE_REPORT_INTENT_REQUIRED"}
+    assert case.run(DOWNLOAD, {"reportRef": "a" * 32})["code"] == "DATABASE_REPORT_REFERENCE_REQUIRED"
+    assert len(case.sql.queries) == 1 and not case.stage.called
 
 
 def test_reject_source_switch_and_stale_read_reference(csv_lab):
@@ -401,11 +405,12 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
         assert len(fixture.queries) == 2 and fixture.queries[0] == fixture.queries[1]
 
 
-def test_independent_reads_exclude_report_actions_even_with_account_grants(csv_lab):
+@pytest.mark.parametrize("limit", ["previewOnly", "noSend"])
+def test_explicit_limits_exclude_report_actions_even_with_account_grants(csv_lab, limit):
     case = csv_lab
     case.grant(FREE, EXPORT)
     assert {EXPORT, DOWNLOAD} <= _names(case)
-    case.state["independentOnly"] = True
+    case.state["limits"] = {limit: True}
     assert _names(case) == {FREE}
     case.state["view"]["prompt"] = "查询数据库条数"
     assert "queryRef" not in case.run(FREE, CASES[FREE])["result"]

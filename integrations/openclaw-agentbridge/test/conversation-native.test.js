@@ -127,7 +127,7 @@ async function pilot(options = {}) {
     if (action === 'toolStatus') return options.status(data);
     return { allowed: action !== options.reject };
   } };
-  const ticket = await openConversation({ scope, client, message: prompt,
+  const ticket = await openConversation({ scope: options.scope ?? scope, client, message: options.message ?? prompt,
     active: () => true, toolRoute: options.disable ? undefined : toolRoute });
   const actions = () => seen.map(item => item.action);
   if (ticket.mode === 'stop') return { answer: ticket.reason, actions: actions() };
@@ -158,6 +158,18 @@ async function pilot(options = {}) {
   assert.ok(bodies.every(b => b.model === model));
   return { answer, seen, actions: actions(), bodies };
 }
+
+test('/once keeps the raw intake outside model history and rejects a substituted native prompt', async () => {
+  const message = '/once noFetch,noSend ' + prompt;
+  const options = { message, scope: { ...scope, endpointKey: 'telegram:*:7', requestKey: 'tg:*:7:1' } };
+  const result = await pilot(options);
+  assert.equal(result.answer, '分析结果');
+  assert.equal(result.seen[0].data.message, message);
+  assert.equal(result.bodies.length, 2);
+  for (const body of result.bodies) assert.equal(body.messages[1].content, prompt);
+  assert.equal((await pilot({ ...options, message: message + 'X' })).answer, UNAVAILABLE);
+  assert.equal((await pilot({ ...options, open: { ...initial, toolSession: undefined } })).answer, UNAVAILABLE);
+});
 
 test('native model loop checks each HTTP attempt and commits only the final answer', async () => {
   const { actions, answer, seen, bodies } = await pilot({

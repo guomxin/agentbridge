@@ -206,7 +206,7 @@ class TaskHubStore:
     def _connect(self, *, timeout: float = 30) -> Iterator[sqlite3.Connection]:
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=timeout, track_commits=True) as connection:
+        with sqlite_connection(self.db_path, timeout=timeout, foreign_keys=True, track_commits=True) as connection:
             yield connection
 
     def _initialize(self) -> None:

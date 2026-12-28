@@ -82,15 +82,14 @@ def test_bad_directory_or_schema_filter_blocks_valid_first_read(client, database
     assert not database.previews and not database.queries
 
 
-def test_directory_cannot_select_a_user_in_the_same_group(client, database):
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_person_id_is_independent_of_same_group_directory(client, database, reverse):
     people = _request(DIRECTORY, entity="users", keyword="张工")
     logs = _request(QUERY, user_id=17, **WINDOW)
-    _deny(client, people, logs)
-    _deny(client, logs, people)
-    assert not database.queries
-    client.finish("需要确认人员编号。")
-    client.open(PROMPT["B16"])
-    candidates, selected = client.call(people, logs)
+    if reverse:
+        selected, candidates = client.call(logs, people)
+    else:
+        candidates, selected = client.call(people, logs)
     assert len(candidates["result"]["rows"]) == 3
     assert {r["user_id"] for r in selected["result"]["rows"]} == {17}
 

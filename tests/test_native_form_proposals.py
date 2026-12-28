@@ -31,9 +31,10 @@ def _request(op, view, key, **args):
     return dict(**_checked(op, view), calls=[call], batchId=uuid4().hex)
 
 
-def test_preview_then_prepare_meeting(lab, open_proposals, monkeypatch):
+@pytest.mark.parametrize("limits", [{}, {"noSend": True}, {"noHistory": True}, {"noSend": True, "noHistory": True}])
+def test_preview_then_prepare_meeting(lab, open_proposals, monkeypatch, limits):
     prompt = "新建 OA 会议，2026-10-21 10:00 至 11:00，主题是周报"
-    op, view = open_proposals(prompt)
+    op, view = open_proposals(prompt, turn_limits=limits)
     key = forms.KEYS[forms.MEETING]
     assert {"oa_meeting_room_availability_list", key, forms.KEYS[forms.ROOM]} <= {
         t["name"] for t in view["toolSession"]["tools"]}
@@ -267,16 +268,19 @@ def test_numbered_room_without_a_model_preference_and_with_a_conflicting_referen
 
 
 @pytest.mark.parametrize("mode", ["prepare", "preview"])
-def test_explicit_local_check_never_offers_reads_or_persists(lab, open_proposals, monkeypatch, mode):
+@pytest.mark.parametrize("limits", [{"noFetch": True}, {"previewOnly": True}, {"noFetch": True, "previewOnly": True}])
+def test_explicit_local_check_never_offers_unsafe_reads_or_persists(lab, open_proposals, monkeypatch, mode, limits):
     def unexpected(**kw):
         pytest.fail("Local checks must never reach the business adapter")
 
     monkeypatch.setattr(lab.service, "invoke", unexpected)
-    op, view = open_proposals("只做预检，不建卡，不执行。明天9点至10点新建 OA 会议，主题是周报")
-    offered = view["toolSession"]["tools"]
-    assert not view["toolSession"]["history"] and offered
-    assert all(t["name"] in proposals.KEYS and t["parameters"]["properties"]["mode"]["enum"] == ["preview"]
-               for t in offered)
+    op, view = open_proposals("明天9点至10点新建 OA 会议，主题是周报", turn_limits=limits)
+    offered = {t["name"]: t for t in view["toolSession"]["tools"]}
+    assert forms.KEYS[forms.MEETING] in offered
+    assert "oa_workflow_detail_get" not in offered and "oa_session_login" not in offered
+    assert ("oa_meeting_room_availability_list" in offered) == ("noFetch" not in limits)
+    assert all(offered[key]["parameters"]["properties"]["mode"]["enum"] == ["preview"]
+               for key in offered.keys() & proposals.KEYS.keys())
     view, result = _step(op, view, forms.KEYS[forms.MEETING], dict(mode=mode, subject="周报"))
     assert result["preview"] and not result["created"] and not result["submitted"]
     _finish(op, view, "仅本地核对，未创建核对卡。")

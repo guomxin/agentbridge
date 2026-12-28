@@ -21,9 +21,10 @@ class Host:
                          version=self.host["hostVersion"], channel="web", **ROUTE, yuque=yuque)
         monkeypatch.setenv(catalog.ROUTES, json.dumps([self.rule]))
 
-    def open(self, message="请查看当前服务支持的业务范围", route=ROUTE, budget=None):
+    def open(self, message="请查看当前服务支持的业务范围", route=ROUTE, budget=None, *, turn_limits=None, choice=None):
         self.key, self.reply = base._enqueue_and_open(
-            self.service, OWNER, self.cid, self.eid, self.endpoint, self.host, self.token, message, tool_route=route, input_budget=budget)
+            self.service, OWNER, self.cid, self.eid, self.endpoint, self.host, self.token, message, tool_route=route, input_budget=budget,
+            turn_limits=turn_limits, choice=choice)
         self.attempt = 0
         return self.reply
 

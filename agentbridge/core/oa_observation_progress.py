@@ -174,7 +174,7 @@ def _read(db, subject, name=None):
 
 
 def progress(db_path: Path | str, *, user_subject: str):
-    with sqlite_connection(db_path, timeout=2) as db:
+    with sqlite_connection(db_path, timeout=2, foreign_keys=True) as db:
         items = _read(db, user_subject)
     return dict(schema="agentbridge.oa_observation_progress.v1", total=len(items),
                 ready=sum(item["state"] == "sufficient" for item in items), items=items)
@@ -184,7 +184,7 @@ def should_observe(store, subject, name):
     if name not in LABELS:
         return False
     try:
-        with sqlite_connection(store.db_path, timeout=0.1) as db:
+        with sqlite_connection(store.db_path, timeout=0.1, foreign_keys=True) as db:
             return _read(db, subject, name)[0]["observing"]
     except Exception:
         # A missing or busy observation store must not prevent a permitted action.

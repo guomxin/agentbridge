@@ -157,7 +157,9 @@ class Background:
         pin = "smartlight:" + binding.stamp()
         origin = Origin(task, tid, subject, row["conversation"], row["epoch"], endpoint,
                         endpoint_info["generation"], row["channel"], row["host"], row["instance"])
-        _require(row["input_hash"] == turns._hash(row["prompt"]))
+        options = context.options_for(db, row)
+        _require(not options.get("turnLimits")
+                 and options.get("bodyHash", row["input_hash"]) == turns._hash(row["prompt"]))
         hard_stop = _deadline(db, row, permit.until)
         _require(time() < hard_stop)
         stamp = catalog.digest([asdict(permit), row["created"], row["input_hash"], row["run"], row["deadline"],

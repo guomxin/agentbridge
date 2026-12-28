@@ -3,7 +3,7 @@
 import json
 
 from . import conversation_mirrors as mirrors
-from . import conversations as conv
+from . import conversations as conv, conversation_context as context
 from . import conversation_heads as heads
 from .commit_notifications import mark_transaction_change
 from . import conversation_task_views as views
@@ -128,6 +128,8 @@ def allowed(db, service, row):
     if not pair:
         return False
     origin, consumer = pair
+    if not context.can_send(db, origin["id"]):
+        return False
     if any(
         row[k] != consumer[k]
         for k in (
@@ -190,7 +192,8 @@ def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
     for origin, consumer in destinations:
         if (turn and origin["id"] != turn) or (kind != WAITING and origin["channel"] == "web"):
             continue  # The web mirror already tracks terminal changes.
-        _send(db, tid, event_id, kind, payload, created_at, origin, consumer)
+        if context.can_send(db, origin["id"]):
+            _send(db, tid, event_id, kind, payload, created_at, origin, consumer)
 
 
 def _send(db, tid, event_id, kind, payload, created_at, origin, consumer):

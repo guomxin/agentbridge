@@ -97,11 +97,16 @@ def validate(key, args):
         raise ValueError
 
 
+def _preview_only(state):
+    limits = state.get("limits", {})
+    return limits.get("previewOnly") or limits.get("noFetch")
+
+
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
-    _require(subject == row["subject"] and not state.get("isolated") and not state.get("analysisTools"))
+    _require(subject == row["subject"] and not state.get("analysisTools"))
     _authorize(service, subject, credential, state["route"], key)
-    if args["mode"] == "prepare" and not state.get("previewOnly"):
+    if args["mode"] == "prepare" and not _preview_only(state):
         domain = catalog.domain(key)
         expected = state["private"].get("proposalOrigins", {}).get(domain)
         _require(expected and expected == _stamp(service, credential, row, domain))
@@ -287,11 +292,11 @@ def execute(service, host, token, row, state, key, args, call_id):
     from .conversation_decisions import digest
 
     preflight(service, row["subject"], token, row, state, key, args)
-    if state.get("previewOnly"):
+    if _preview_only(state):
         # Do not rely on the model following the single-value schema.
         args = dict(args, mode="preview")
     cap, prompt = KEYS[key], row["prompt"]
-    _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == row["input_hash"])
+    _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == state.get("bodyHash", row["input_hash"]))
 
     def resolve_form():
         return _form(cap, state, args, prompt, row["created"])

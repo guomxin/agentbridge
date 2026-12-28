@@ -111,7 +111,7 @@ class BusinessDraftStore:
     def _connect(self):
         from agentbridge.core.sqlite_pool import sqlite_connection
 
-        with sqlite_connection(self.db_path, timeout=30, track_commits=True) as connection:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True, track_commits=True) as connection:
             yield connection
 
     def cleanup(self):

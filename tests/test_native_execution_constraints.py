@@ -12,10 +12,10 @@ from tests.test_native_context_decisions import client
     "查语雀安装手册正文；查 OA 已办，不看详情。",
     "查 OA 已办，不读详情。另查语雀《安装手册》正文。",
 ])
-def test_only_list_belongs_to_one_request(client, prompt):
+def test_soft_listing_requests_keep_the_authorized_catalog(client, prompt):
     names = {t["name"] for t in client.open(prompt)["toolSession"]["tools"]}
     assert {"oa_workflow_done_list", "yuque_document_read"} <= names
-    assert not {"oa_workflow_detail_get", "smartlight_alarm_list", "search_context"} & names
+    assert {"oa_workflow_detail_get", "smartlight_alarm_list", "search_context"} <= names
 
 
 @pytest.mark.parametrize("restriction", ["不读正文", "不查详情", "不看全文"])
@@ -28,7 +28,7 @@ def test_an_unrelated_body_restriction_does_not_override_the_argument(client, mo
 
     monkeypatch.setattr(client.service, "invoke", invoke)
     session = client.open(f"查 OA 已办，{restriction}。查语雀文档 29 正文。")["toolSession"]
-    assert "oa_workflow_detail_get" not in {t["name"] for t in session["tools"]}
+    assert "oa_workflow_detail_get" in {t["name"] for t in session["tools"]}
     actual, = client.call(("yuque_document_read", {"document": "29"}))
     assert actual["result"]["content"] == "核对结果"
     assert sent == [("yuque.document.read", {"document": "29"})]
@@ -38,12 +38,12 @@ def test_an_unrelated_body_restriction_does_not_override_the_argument(client, mo
 def test_title_is_not_a_request_or_veto(client, title):
     prompt = "不要查 OA，查智慧照明告警，查语雀" + title
     names = {t["name"] for t in client.open(prompt)["toolSession"]["tools"]}
-    assert {"smartlight_alarm_list", "yuque_document_search", "resolve_object"} <= names
-    assert not any(k.startswith("oa_") for k in names)
+    assert {"smartlight_alarm_list", "yuque_document_search", "oa_workflow_detail_get"} <= names
+    assert "resolve_object" not in names
 
 
 @pytest.mark.parametrize("extra", ["", "，不查 OA", "。不要查询泰华。"])
-def test_actual_bound_parameters_survive_unrelated_opt_out(client, monkeypatch, extra):
+def test_natural_search_parameters_survive_unrelated_opt_out(client, monkeypatch, extra):
     sent = []
 
     def invoke(**kw):
@@ -59,16 +59,16 @@ def test_actual_bound_parameters_survive_unrelated_opt_out(client, monkeypatch, 
     monkeypatch.setattr(client.service, "invoke", invoke)
     client.open("查智慧照明 RTU 型号，按型号去语雀设备库查安装要求" + extra)
     source, = client.call(("smartlight_rtu_status_list", {}))
-    binding = dict(fromRef=source["resultRef"], rowIndex=0, field="model", targetTool="yuque_document_search",
-                   targetArgument="query", terms="安装", options=dict(book="设备库", document_type="doc", page=2))
-    good, bad, override, foreign = client.call(
-        ("resolve_object", binding), ("resolve_object", dict(binding, terms="未提供的词")),
-        ("resolve_object", dict(binding, options={"query": "替换"})),
-        ("resolve_object", dict(binding, options={"book": "MX17"})))
-    assert good["match"]["operation"] == "search" and "candidatesOnly" not in good["match"]
-    assert all(r["executed"] is False for r in (bad, override, foreign))
+    model = source["result"]["items"][0]["model"]
+    key = "yuque_document_search"
+    args = dict(query=f"{model} 安装", book="设备库", document_type="doc", page=2)
+    good, bad, override, derived = client.call(
+        (key, args), (key, dict(args, terms="未提供的词")), (key, dict(args, options={"query": "替换"})),
+        (key, dict(query="未提供的词", book=model)))
+    assert good["status"] == derived["status"] == "succeeded"
+    assert not bad["executed"] and not override["executed"]
     assert sent == [("smartlight.rtu.status.list", {}),
-                    ("yuque.document.search", dict(query="MX17 安装", **binding["options"]))]
+                    ("yuque.document.search", args), ("yuque.document.search", dict(query="未提供的词", book="MX17"))]
 
 
 @pytest.mark.parametrize("before", ["", "查上月泰华日志，另", "只查上月泰华日志。", "查语雀《只查昨天已办》。"])
@@ -95,6 +95,35 @@ def test_refresh_is_per_call_and_not_sent_downstream(client, monkeypatch):
     assert client.reply["toolSession"]["groups"][-1]["calls"][1]["args"] == dict(refresh=True)
     again, = client.call((key, {}))
     assert again["resultRef"] == update["resultRef"] and len(calls) == 2
+
+
+@pytest.mark.parametrize("refresh_first", [False, True])
+def test_identical_refresh_does_not_rebind_an_existing_version(client, monkeypatch, refresh_first):
+    from tests.support.native_tool_scenarios import OWNER
+
+    sessions = client.service.sessions
+    active = sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    sessions.activate(active["session_id"], observed_principal_ref=OWNER)
+    calls = []
+
+    def invoke(**kw):
+        calls.append(kw["arguments"])
+        return dict(status="succeeded", result=dict(items=[dict(deviceCode="D1")]))
+
+    monkeypatch.setattr(client.service, "invoke", invoke)
+    client.open("核实告警，再刷新并对照。")
+    key = "smartlight_alarm_list"
+    first, = client.call((key, {}))
+    batch = [(key, dict(refresh=True)), (key, {})]
+    pair = client.call(*(batch if refresh_first else reversed(batch)))
+    fresh, cached = pair if refresh_first else reversed(pair)
+    assert cached["resultRef"] == first["resultRef"] != fresh["resultRef"]
+    again, = client.call((key, {}))
+    assert again["resultRef"] == fresh["resultRef"] and calls == [{}, {}]
+    index, = client.call(("list_results", {}))
+    assert [(i["resultRef"], i["version"]) for i in index["result"]["items"]] == [
+        (first["resultRef"], 1), (fresh["resultRef"], 2)]
+    assert len(client.rows("SELECT version FROM conversation_result_versions")) == 2
 
 
 def test_local_join_can_keep_three_sources():

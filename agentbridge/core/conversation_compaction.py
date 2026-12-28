@@ -723,9 +723,10 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
 
     row = claim.row
     limit = min(INPUT_BYTES, row.get("input_budget", INPUT_BYTES))
-    stripped = (decision.get("clearHistory", False) or only_current(claim.message)
+    bound = bool((row.get("tool_history") or {}).get("autonomy"))
+    stripped = (decision.get("clearHistory", False) or not bound and only_current(claim.message)
                 or (row.get("tool_history") or {}).get("choice")
-                or (row.get("tool_history") and conversation_tool_progress.resuming(db, row, claim.message))
+                or (not bound and row.get("tool_history") and conversation_tool_progress.resuming(db, row, claim.message))
                 or bool(getattr(claim, "intent", None) and claim.intent.forbid_edit
                         and not (row.get("tool_history") or {}).get("autonomy")))
     automatic = not stripped and reference is None and not decision
@@ -740,7 +741,6 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
             automatic = False
             items = [m for m in items if m["scope"] != "project"]
     focus = _Focus(claim.message, project)
-    bound = bool((row.get("tool_history") or {}).get("autonomy"))
 
     def readable(item):
         from . import conversation_tool_store
@@ -781,7 +781,7 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
             focus.cover(claim.message, current=True)
             if enabled("summary-read"):
                 def _rebuild_eligible(t):
-                    if only_current(t["prompt"]) or not _verified_v1(t):
+                    if (not bound and only_current(t["prompt"])) or not _verified_v1(t):
                         return "permanent"
                     if readable(t):
                         return "ok"

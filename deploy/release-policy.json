@@ -1,6 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "compatibleFrom": "ancestor",
-  "dataCompatibility": "no-migration",
-  "reason": "Central tool routing, input binding and result projection fixes reuse the existing schemas and host protocols. No data migration."
+  "dataCompatibility": "reviewed-schema-transition",
+  "compatibleFrom": [
+    "4e5e07a82106"
+  ],
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "a2803aa00be8976e6763698d7f1e8bd193584837c1339a50f2e0040ea2a3c6a4",
+      "afterSha256": "58e11bdd477cc4dec731a5c7ec0271256ea9c1e457f701b0007331bd3853fd4e"
+    }
+  },
+  "reason": "Slice 1 adds result versions and their grant sources. Existing tables and the other three databases are unchanged."
 }

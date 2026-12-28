@@ -5,7 +5,7 @@ import { RUNTIME_MODEL } from "./conversation-runtime.js";
 import { capability } from "./conversation-page.js";
 import { sharedUpload, appendUpload } from "./conversation-media.js";
 import { registerConversationProvider, runtimeReply } from "./conversation-provider.js";
-import { authorizeConversation, conversationCall, conversationMeta, digest, openConversation, stopTicket, UNAVAILABLE } from "./conversation-turn.js";
+import { authorizeConversation, conversationCall, conversationMeta, digest, openConversation, parseOnce, stopTicket, UNAVAILABLE } from "./conversation-turn.js";
 import { sameTelegramAccount, telegramBotRouteRef } from "./telegram-identity.js";
 import { plainMessage, plainDispatch } from "./telegram-pending.js";
 
@@ -258,7 +258,12 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const plain = !event.inboundAudio && !event.images?.length && (replyTo ||
         plainMessage(receivedMessage,source.context) && plainDispatch(input,id,raw)) &&
         receivedMessage.content?.trim() === message && message && message.length <= 20000;
-      const intent = upload ? upload.intent : plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
+      const once = typeof raw === "string" && raw.trimStart().startsWith("/once");
+      const limited = once && plain && !replyTo && !upload && !input.ExternalReply &&
+        !input.ReplyToIsExternal && !input.ForwardFrom && !input.Quote && parseOnce(message);
+      const intent = once ? (limited ? {kind:"limitedText",inputHash:digest(message),bodyHash:digest(limited.body),
+        turnLimits:limited.turnLimits} : {kind:"unsupported"}) :
+        upload ? upload.intent : plain && !replyTo && COMMAND.test(message) ? {kind:"command",command:message} :
         plain && (!message.startsWith("/") || NAVIGATION.test(message)) ? {kind:"text",inputHash:digest(message),...(replyTo ? {replyTo} : {})} :
         {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
@@ -269,7 +274,8 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const decision = await conversationCall(identity.client,"receive",{...scope,receivedAt,...intent,headProtocol:1});
       // A pre-upgrade response must never release the raw Telegram update
       // into the host's private transcript, even if the user quoted a message.
-      if (decision?.mode !== "shared" || (intent.kind !== "text" && !upload)) return reply(decision?.reason);
+      if (once && !limited) return reply("请单独发纯文本，如 /once noHistory,noFetch 你的问题。");
+      if (decision?.mode !== "shared" || (intent.kind !== "text" && !limited && !upload)) return reply(decision?.reason);
       if (upload) await appendUpload(api,identity.client,scope,upload.files);
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
         toolRoute:toolRoute(native),

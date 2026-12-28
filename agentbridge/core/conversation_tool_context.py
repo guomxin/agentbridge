@@ -106,7 +106,7 @@ def _history(db, service, row, audience, cache, kind, query, source_id):
         ORDER BY t.ticket DESC""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], source_id,
          source_id, row["context"]["options"].get("project"))):
-        if (not item["answer"] or not item["prompt"] or compact.only_current(item["prompt"])
+        if (not item["answer"] or not item["prompt"]
                 or statement(item["prompt"]) or statement(item["answer"])
                 or query not in (item["prompt"] + "\n" + item["answer"]).casefold()
                 or not presentation.delivered(db, row, item)
@@ -121,7 +121,7 @@ def _history(db, service, row, audience, cache, kind, query, source_id):
 
 def execute(service, row, state, key, args, *, token=None):
     validate(key, args)
-    if not state["route"].get("autonomy") or not enabled("derived-read"):
+    if state.get("limits", {}).get("noHistory") or not state["route"].get("autonomy") or not enabled("derived-read"):
         raise ValueError
     private = state["private"].setdefault("contexts", {})
     query = args.get("query", "").strip().casefold()
@@ -134,7 +134,7 @@ def execute(service, row, state, key, args, *, token=None):
             raise ValueError
     if kind == "method":
         from . import conversation_skills as skills
-        if not query or offset or compact.only_current(state["view"]["prompt"]):
+        if not query or offset:
             raise ValueError
         method, guide = skills.method_reference(
             service, row["subject"], state["route"]["host"], row["id"], args["query"], profile=args.get("profile"))
@@ -146,7 +146,7 @@ def execute(service, row, state, key, args, *, token=None):
             raise PermissionError
         options = json.loads(event["options"])
         decision = options.get("decision") or {}
-        if decision.get("onlyCurrent") or compact.only_current(state["view"]["prompt"]):
+        if options.get("turnLimits", {}).get("noHistory"):
             raise PermissionError
         current = memory.capture_project(db, row["subject"], row["conversation"])
         if any(options.get(k) != value for k, value in current.items()):
@@ -173,9 +173,10 @@ def execute(service, row, state, key, args, *, token=None):
         cache["skipMemory"] |= bool(decision.get("skipMemory"))
         if kind == "memory":
             return dict(status="succeeded", result=dict(items=_settings(db, row, cache, query)[offset:]))
-        from .conversation_tool_catalog import audience as audience_for
-        audience = audience_for(service, token, state["index"].values(),
-                                dict(state["route"], subject=row["subject"]), state["view"]["prompt"])
+        from . import conversation_tool_catalog as catalog
+        route = dict(state["route"], subject=row["subject"])
+        allowed = catalog.definitions(service, row["subject"], token, route)
+        audience = catalog.audience(service, token, allowed, route)
         history = _history(db, service, row, audience, cache, kind, query, binding and binding[0])
         seen = options.get("historySources", {})
         items = []

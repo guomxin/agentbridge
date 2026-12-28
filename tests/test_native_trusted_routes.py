@@ -35,7 +35,7 @@ def start(lab, shared_oa, monkeypatch):
         endpoint = routes[lab.account["endpoint_id"]]
         endpoint["key"] = "web"
 
-    def begin(text, *, reply=None):
+    def begin(text, *, reply=None, turn_limits=None):
         displayed(lab)
         request = "shared:" + uuid4().hex
         context = view(lab)["context"]
@@ -43,7 +43,7 @@ def start(lab, shared_oa, monkeypatch):
             context["reply"] = reply
         with store_transaction(service.tasks) as db:
             tid = turns._enqueue(db, OWNER, lab.cid, routes, endpoint["id"], request, turns._hash(text), text,
-                                 context=context)
+                                 context=context, turn_limits=turn_limits)
 
         def op(action, **data):
             return turns.host_call(service.workspace, OWNER, endpoint["credential"], host, action,

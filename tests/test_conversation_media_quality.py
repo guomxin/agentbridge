@@ -143,7 +143,7 @@ def test_pdf_illustration_fields_are_not_in_text_and_only_confirmed_page_is_sent
         assert "仅 PDF 文字层" in text and "遗漏" in text and "冲突" in text
         # A random UUID or snapshot digest may itself contain 087. Check the
         # envelope separately and permit no second payload or history.
-        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", reply["turnId"])
+        assert re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", reply["turnId"])
         assert re.fullmatch(r"[0-9a-f]{64}", reply["snapshotId"])
         content = {k: v for k, v in reply.items() if k not in ("turnId", "snapshotId")}
         assert content == {"mode": "shared", "history": [], "directReply": text}

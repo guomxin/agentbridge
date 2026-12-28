@@ -64,7 +64,7 @@ def conversation(tmp_path, monkeypatch):
 
     numbers = count(50)
 
-    def start(eid, prompt, *, attachment=None, direct=False, capture_open=False):
+    def start(eid, prompt, *, attachment=None, direct=False, capture_open=False, turn_limits=None):
         from agentbridge.core import conversation_media as media
         route = routes[eid]
         host, token = identities[route["hostType"]]
@@ -76,11 +76,18 @@ def conversation(tmp_path, monkeypatch):
             scope["routeRef"] = route["routeRef"]
 
         def op(action, **kwargs):
-            return turns.host_call(service.workspace, OWNER, token, host, action, {**scope, **kwargs}, service=service)
+            data = {**scope, **kwargs}
+            if action == "receive":
+                data.pop("runId")
+            return turns.host_call(service.workspace, OWNER, token, host, action, data, service=service)
 
+        message = prompt
         if private:
             kind = dict(kind="media", count=1) if attachment else dict(kind="text")
-            received = op("receive", **kind, headProtocol=1, inputHash=_hash(prompt),
+            if turn_limits:
+                message = f"/once {','.join(turn_limits)} {prompt}"
+                kind = dict(kind="limitedText", bodyHash=_hash(prompt), turnLimits=turn_limits)
+            received = op("receive", **kind, headProtocol=1, inputHash=_hash(message),
                           receivedAt=int(time.time()) + 2)
             assert received["mode"] == "shared"
             if attachment:
@@ -90,8 +97,8 @@ def conversation(tmp_path, monkeypatch):
         else:
             with store_transaction(service.workspace) as db:
                 files = media.prepare([attachment]) if attachment else None
-                _enqueue_web(db, service, route, cid, account, request, message=prompt, files=files)
-        opened = op("open", message=prompt, hasExtras=False, skillProtocol=1,
+                _enqueue_web(db, service, route, cid, account, request, message=prompt, files=files, turn_limits=turn_limits)
+        opened = op("open", message=message, hasExtras=False, skillProtocol=1,
                     contextProtocol=1, proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)
         assert opened["mode"] == "shared" and opened["history"] == []
         if capture_open:

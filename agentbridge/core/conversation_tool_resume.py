@@ -120,14 +120,7 @@ def save(db, service, row, state, answer):
     # never a previous turn's business or file handles.
     if joined:
         resume = hints = None
-    snapshots = state.get("snapshotKeys")
-    from .conversation_compaction import only_current
-    if (not state["route"].get("links") or not enabled("derived-read") or not enabled("presentation-use")
-            or private.get("mediaLookup") or private.get("delivery")
-            or snapshots and (only_current(state["view"]["prompt"])
-                              or re.search(r"不保存|不记录|不记忆", state["view"]["prompt"]))):
-        snapshots = None
-    if not snapshots and (not resume or not hints):
+    if not resume or not hints:
         return
     now = time.time()
     expires = min(private.get("resumeExpiry", now + LIFETIME), now + LIFETIME)
@@ -140,20 +133,6 @@ def save(db, service, row, state, answer):
         # endpoints. Preserve the original route as well as the last one.
         value["reportOrigins"] = {**private.get("reportOrigins", {}), tid: {
             "grant": service.user_grants.get(row["subject"])["revision"], "binding": state["binding"]}}
-    if snapshots:
-        # Keep only the same bounded projections as an explicit checkpoint.
-        # Never evict a live OA/report handle to make room for ordinary reads.
-        extra = dict(value, binding=state["binding"], grant=service.user_grants.get(row["subject"])["revision"],
-                     snapshots=[[key, catalog.encode(projection(json.loads(state["refs"][ref]))).decode()]
-                                for ref, key in snapshots.items()])
-        if len(catalog.encode(extra)) <= LIMIT:
-            value = extra
-            from .conversation_tool_revalidation import capture
-            proof = capture(db, service, row, state, value, answer)
-            if proof and len(catalog.encode(dict(value, revalidation=proof))) <= LIMIT:
-                value["revalidation"] = proof
-        elif not resume or not hints:
-            return
     if len(catalog.encode(value)) <= LIMIT:
         db.execute("INSERT OR REPLACE INTO conversation_tool_resume VALUES(?,?,?)",
                    (tid, expires, store.seal(service, "resume/" + tid, value)))
@@ -188,19 +167,21 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
         previous = prior.previous(db, row)
         if not previous or previous["id"] != original["id"]:
             return
-    if not state["route"].get("links"):
+    if not state["route"].get("links") or state.get("limits", {}).get("noHistory"):
         return
     value = prior.load(db, service, row, original, audience, historical=historical, snapshots_only=True)
     if not value or not value.get("snapshots"):
         return
     refs, summary = {}, []
-    for key, raw in value["snapshots"]:
-        if key not in progress._SNAPSHOTS or key not in state["index"]:
+    for key, raw, *version in value["snapshots"]:
+        if key not in progress._SNAPSHOTS | {"analyze_results"} or key not in audience["keys"]:
             return
         ref = uuid4().hex
         result = json.loads(raw)["result"]
         refs[ref] = raw
-        summary.append(dict(source=key, resultRef=ref, **{k: result[k] for k in ("page", "size")
+        if version:
+            state["private"].setdefault("versions", {})[ref] = version[0]
+        summary.append(dict(source=key, resultRef=ref, **({"version": version[0][1]} if version else {}), **{k: result[k] for k in ("page", "size")
                                                           if type(result.get(k)) is int}))
     suffix = "\n上一轮已查结果，只代表当时的范围。需要复核时可用 read_result 或 analyze_results。" + catalog.encode(summary).decode()
     if len(suffix.encode()) > min(16384, state["budget"] // 4):
@@ -232,6 +213,7 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
 def restore(db, service, row, state, *, audience=None):
     now = time.time()
     db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (now,))
+    db.execute("DELETE FROM conversation_result_versions WHERE expires<=?", (now,))
     route, domain = state["route"], state["domain"]
     active = route.get("autonomy") and audience
     if domain not in {"oa", "database"} and not active:
@@ -240,12 +222,15 @@ def restore(db, service, row, state, *, audience=None):
     # or expired. Dependencies already incorporate exact reply selection.
     original = db.execute("""SELECT t.* FROM conversation_dependencies d
         JOIN conversation_turns t ON t.id=d.source JOIN conversation_tool_runs r ON r.turn=t.id
-        WHERE d.turn=? AND substr(d.digest,1,1)!='[' AND t.state='answered' AND r.session_pin IS NOT NULL
+        WHERE d.turn=? AND substr(d.digest,1,1)!='[' AND t.state='answered'
+        AND (r.session_pin IS NOT NULL OR EXISTS (SELECT 1 FROM conversation_result_versions v WHERE v.turn=t.id))
         AND t.conversation=? AND t.epoch=? AND t.subject=? AND t.ticket<?
         ORDER BY t.ticket DESC LIMIT 1""", (row["id"], row["conversation"], row["epoch"],
                                            row["subject"], row["ticket"])).fetchone()
     if not original or presentation.origin_status(db, original, as_of=row["created"]) != "complete":
         return
+    if active:
+        _snapshots(db, service, row, state, original, audience)
     record = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (original["id"],)).fetchone()
     if not record:
         return
@@ -254,8 +239,6 @@ def restore(db, service, row, state, *, audience=None):
             or value["answer"] != catalog.digest(original["answer"]) or "resume" not in value):
         return
     if active:
-        if value.get("snapshots") and route.get("links"):
-            _snapshots(db, service, row, state, original, audience)
         for source in sorted(set(value["resume"]) & set(state.get("domains", ()))):
             _restore_handles(db, service, row, state, original, value, source)
     else:

@@ -134,7 +134,7 @@ def test_catalog_only_shows_enabled_grants_and_route(lab):
     assert not lab.sql.queries and not lab.sql.previews
 
 
-def test_catalog_pages_skip_unavailable_sources_and_untrusted_model_selections(lab):
+def test_catalog_pages_skip_unavailable_sources_and_allow_explicit_selection(lab):
     lab.grant(SCHEMA)
     for index in range(12):
         sid = f"alpha_{index:02d}"
@@ -147,9 +147,10 @@ def test_catalog_pages_skip_unavailable_sources_and_untrusted_model_selections(l
     assert "alpha_02" not in json.dumps(first)
     assert lab.run(SCHEMA, {})["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
     lab.state["view"]["prompt"] = "查看数据库结构"
-    assert lab.run(SCHEMA, {}, source_id=SID)["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
+    lab.call(EXECUTE, dict(source_id=SID, capability=SCHEMA, arguments={}), preflight=True)
     lab.state["view"]["prompt"] = "查同名的数据库"
-    assert lab.run(STATS, WINDOW, source_id="alpha_00")["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
+    lab.call(EXECUTE, dict(source_id="alpha_00", capability=STATS,
+                           arguments=dict(**WINDOW, group_by="project_hours_top10")), preflight=True)
     with pytest.raises(ValueError):
         lab.call(EXECUTE, dict(source_id="alpha_01", capability=SCHEMA, arguments={}), preflight=True)
     assert not lab.sql.queries and "private" not in lab.state
@@ -171,15 +172,15 @@ def test_b12_synthetic_schema_preview_then_exact_read(lab):
     assert "executed_sql" not in json.dumps([preview, schema, lab.state])
     assert SQL not in json.dumps(lab.state)
     changed = dict(source_id=sid, capability=FREE, arguments=dict(sql=SQL + " LIMIT 1"))
-    with pytest.raises(ValueError):
-        lab.call(EXECUTE, changed, preflight=True)
-    assert lab.call(EXECUTE, changed)["code"] == "DATABASE_SQL_PREVIEW_MISMATCH"
-    assert lab.run(FREE, dict(sql=SQL), source_id="other")["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
-    assert len(lab.sql.previews) == 1 and not lab.sql.queries
+    lab.call(EXECUTE, changed, preflight=True)
+    assert len(lab.call(EXECUTE, changed)["result"]["rows"]) == 1
+    assert len(lab.sql.previews) == 2 and lab.sql.queries == lab.sql.previews[1:]
+    with pytest.raises(PermissionError):
+        lab.run(FREE, dict(sql=SQL), source_id="other")
     result = lab.run(FREE, dict(sql=SQL), source_id=sid)["result"]
     assert result["rows"] == [dict(name="运维", total=8), dict(name="研发", total=6.5)]
-    assert lab.sql.queries == lab.sql.previews and len(lab.sql.queries) == 1
-    assert lab.db.grants.audit_summary(source_id=sid)["stats"]["succeeded"] == 3
+    assert lab.sql.queries == list(reversed(lab.sql.previews)) and len(lab.sql.queries) == 2
+    assert lab.db.grants.audit_summary(source_id=sid)["stats"]["succeeded"] == 5
 
 
 def test_auto_explain_preview_only_and_disallowed_queries(lab):
@@ -190,8 +191,10 @@ def test_auto_explain_preview_only_and_disallowed_queries(lab):
     assert lab.run(FREE, dict(sql=SQL))["result"]["rows"]
     assert lab.sql.previews == lab.sql.queries
     lab.state["view"]["prompt"] = "只预检自由 SQL，不要实际执行"
-    assert lab.run(FREE, dict(sql=SQL, dry_run=False))["result"]["dry_run"]
+    assert lab.run(FREE, dict(sql=SQL, dry_run=True))["result"]["dry_run"]
     assert len(lab.sql.previews) == 2 and len(lab.sql.queries) == 1
+    assert lab.run(FREE, dict(sql=SQL, dry_run=False))["result"]["rows"]
+    assert len(lab.sql.previews) == len(lab.sql.queries) == 2
 
 
 def test_unapproved_member_rejects_entire_group_before_read(lab):
@@ -279,8 +282,9 @@ def test_b16_content_and_text_are_independent_of_comment_access(lab, cap):
     args = dict(**WINDOW, user_id="17", include_diagnostics=True)
     assert lab.run(COMMENT, WINDOW)["code"] == "DATABASE_CAPABILITY_DENIED"
     assert lab.run(cap, dict(**args, has_comments=False))["code"] == "DATABASE_CAPABILITY_DENIED"
-    assert lab.run(cap, dict(args, user_id="16"))["code"] == "DATABASE_PERSON_SELECTION_REQUIRED"
     assert not lab.sql.queries
+    alternate = lab.run(cap, dict(args, user_id="16"))["result"]["rows"]
+    assert {r["user_id"] for r in alternate} == {16}
     result = lab.run(cap, args)["result"]
     item, = result["rows"]
     assert item["user_id"] == 17 and item["passages"][0]["text"] == "完成联调"
@@ -288,15 +292,17 @@ def test_b16_content_and_text_are_independent_of_comment_access(lab, cap):
     assert "executed_sql" not in result and "work_log_comments" not in lab.sql.queries[0]
 
 
-def test_q01_no_person_mapping_or_name_guess(lab):
+def test_q01_model_selects_person_by_id_without_prompt_matching(lab):
     lab.grant(DIRECTORY, QUERY)
     lab.state["view"]["prompt"] = "查我的日志"
-    assert lab.run(QUERY, dict(**WINDOW, user_id="17"))["code"] == "DATABASE_PERSON_SELECTION_REQUIRED"
+    selected = lab.run(QUERY, dict(**WINDOW, user_id="17"))["result"]["rows"]
+    assert {r["user_id"] for r in selected} == {17}
     lab.state["view"]["prompt"] = "查张工的日志"
     people = lab.run(DIRECTORY, dict(entity="users", keyword="张工"))["result"]["rows"]
     assert len(people) == 3
-    assert lab.run(QUERY, dict(**WINDOW, user_id=people[0]["id"]))["code"] == "DATABASE_PERSON_SELECTION_REQUIRED"
-    assert len(lab.sql.queries) == 1
+    selected = lab.run(QUERY, dict(**WINDOW, user_id=people[0]["id"]))["result"]["rows"]
+    assert {str(r["user_id"]) for r in selected} == {people[0]["id"]}
+    assert len(lab.sql.queries) == 3
 
 
 def test_comments_resume_only_with_turn_private_receipt(lab):
@@ -331,7 +337,7 @@ def test_personal_oa_does_not_select_a_database_subject(lab):
     lab.state["view"]["prompt"] = "查我的 OA 待办，再统计团队工时"
     assert lab.run(STATS, args)["status"] == "succeeded"
     lab.state["view"]["prompt"] = "查 OA 待办，再统计我的工时"
-    assert lab.run(STATS, args)["code"] == "DATABASE_PERSON_SELECTION_REQUIRED"
+    assert lab.run(STATS, args)["status"] == "succeeded"
 
 
 def test_preview_is_scoped_and_changed_statement_gets_its_own_preflight(lab, monkeypatch):
@@ -342,12 +348,12 @@ def test_preview_is_scoped_and_changed_statement_gets_its_own_preflight(lab, mon
     lab.state["view"]["prompt"] = "合成日志库只预检，项目乙库查工时"
     monkeypatch.setattr("agentbridge.database.sources.connect",
                         lambda _, config: lab.sql.connect(_, dict(config, source_id=SID)))
-    assert lab.run(FREE, dict(sql=SQL), source_id=SID)["result"]["dry_run"]
+    assert lab.run(FREE, dict(sql=SQL, dry_run=True), source_id=SID)["result"]["dry_run"]
     assert not lab.sql.queries
     assert lab.run(FREE, dict(sql=SQL, dry_run=True), source_id="second")["result"]["dry_run"]
     revised = SQL.rstrip().removesuffix(";") + " LIMIT 1"
     assert lab.run(FREE, dict(sql=revised), source_id="second")["status"] == "succeeded"
     assert len(lab.sql.previews) == 3 and len(lab.sql.queries) == 1
     assert lab.sql.previews[-1] != lab.sql.previews[-2]
-    assert lab.run(FREE, dict(sql=SQL), source_id=SID)["result"]["dry_run"]
+    assert lab.run(FREE, dict(sql=SQL, dry_run=True), source_id=SID)["result"]["dry_run"]
     assert len(lab.sql.queries) == 1

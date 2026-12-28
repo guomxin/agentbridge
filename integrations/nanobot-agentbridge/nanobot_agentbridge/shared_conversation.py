@@ -68,6 +68,17 @@ def _text(value, maximum):
     return isinstance(value, str) and 0 < len(value) <= maximum and bool(value.strip()) and "\0" not in value
 
 
+def parse_once(text):
+    command, names, body = text.split(" ", 2)
+    keys = names.split(",")
+    limits = dict.fromkeys(keys, True)
+    if (command != "/once" or len(limits) != len(keys)
+            or limits.keys() - {"noHistory", "noFetch", "noSend", "previewOnly"}
+            or not body.strip() or body.lstrip().startswith("/")):
+        raise ValueError("Invalid per-turn controls")
+    return body.strip(), limits
+
+
 def _history(value):
     if not isinstance(value, list) or len(value) > 20:
         raise ValueError("Invalid conversation history")
@@ -126,7 +137,8 @@ async def _call(session, meta, action, data):
 async def shared_turn(session, meta, *, level, version, endpoint, key, run, message, extras, generate,
                       require_shared=False, media_capability=None, on_delta=None, native_route=None, report_timeout=False):
     """Return None only for an isolated legacy request. Never stream unverified output."""
-    explicit = require_shared or (isinstance(key, str) and key.startswith("shared:"))
+    limited = isinstance(endpoint, str) and endpoint.startswith("telegram:") and isinstance(message, str) and message.lstrip().startswith("/once")
+    explicit = limited or require_shared or (isinstance(key, str) and key.startswith("shared:"))
     if version is None and not explicit:
         return None
     if type(version) is not int or version != 1 or level != "L3":
@@ -160,6 +172,11 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
     try:
         request = {**scope, "message": message, "hasExtras": bool(extras), "skillProtocol": 1,
                    "inputBudget": INPUT_BYTES, "contextProtocol": 1, "proposalProtocol": PROPOSAL_PROTOCOL}
+        if limited:
+            # open binds the original intake. Every native step must match just its body.
+            message, _ = parse_once(message.strip())
+            if not native_route or extras:
+                return STOPPED
         if native_route is not None and not extras:
             from .native_turn import route_info
             request.update(route_info(native_route))
@@ -183,7 +200,7 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
             return STOPPED
         scope.update(turnId=reply["turnId"], snapshotId=reply["snapshotId"])
         opened = True
-        if extras:
+        if extras or limited and "toolSession" not in reply:
             return STOPPED
         streamable = (
             reply.get("streamable") is True

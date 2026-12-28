@@ -32,6 +32,8 @@ def _load(service, subject, entry, db=None):
 
 
 def stage(service, row, state, *, kind, payload, reference):
+    if state.get("limits", {}).keys() & {"noSend", "noFetch", "previewOnly"}:
+        raise PermissionError
     if kind not in ("oa", "smartlight", "database") or not reference:
         raise PermissionError
     files = state["private"].setdefault("delivery", {})
@@ -135,7 +137,10 @@ def telegram_reply(state, outputs):
 
 
 def save(db, service, row, state):
+    from .conversation_context import can_send
     tid = row["id"]
+    if state["private"].get("delivery") and not can_send(db, tid, file=True):
+        raise PermissionError
     for i, entry in enumerate(state["private"].get("delivery", {}).values()):
         fid = uuid4().hex
         value = dict(entry, host=state["binding"], channel=row["channel"])
@@ -177,6 +182,9 @@ def count(db, row):
 
 
 def _materialize(db, service, row, file, host):
+    from .conversation_context import can_send
+    if not can_send(db, row["id"], file=True):
+        raise PermissionError
     # _current() checks the accepted owner, membership, source grants and evidence first.
     value = _entry(service, row, file)
     record = store.run(db, row["id"])

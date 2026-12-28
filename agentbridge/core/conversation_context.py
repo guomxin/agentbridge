@@ -86,6 +86,13 @@ def web_view(db, status, subject, cid, epoch, visible, *, before=None):
 
 def completed(db, row, answer):
     from . import conversation_documents, conversation_compaction
+    from . import conversation_memory as memory
+    # Only after generation, associate a history-free answer with its unchanged scope.
+    options = options_for(db, row)
+    if (options.get("turnLimits", {}).get("noHistory")
+            and options["projectRevision"] == memory.scope_revision(db, row["conversation"])):
+        db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.project',?) WHERE turn=?",
+                   (memory.project(db, row["subject"], row["conversation"]), row["id"]))
     conversation_documents.completed(db, row, answer)
     conversation_compaction.index(db, row, answer)
     current = dict(row, answer=answer)
@@ -107,11 +114,72 @@ def completed(db, row, answer):
     )
 
 
-def capture(db, turn, route, context=None, *, incoming=None):
+LIMIT_KEYS = {"noHistory", "noFetch", "noSend", "previewOnly"}
+
+
+def turn_limits(value):
+    if not isinstance(value, dict) or value.keys() - LIMIT_KEYS or any(type(v) is not bool for v in value.values()):
+        raise ValueError("本轮限制无效。")
+    return {k: True for k in sorted(value) if value[k]}
+
+
+def parse_once(text):
+    if not text.startswith("/once"):
+        return None
+    prefix, names, body = text.split(" ", 2)
+    keys = names.split(",")
+    if prefix != "/once" or len(set(keys)) != len(keys) or not body.strip() or body.strip().startswith("/"):
+        raise ValueError("本轮限制无效。")
+    return body.strip(), turn_limits(dict.fromkeys(keys, True))
+
+
+def options_for(db, row):
+    entry = db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
+    if not entry:
+        raise ValueError("缺少会话上下文")
+    return checked_options(row, entry[0])
+
+
+def checked_options(row, raw):
+    options = json.loads(raw)
+    if not isinstance(options, dict):
+        raise ValueError("本轮上下文无效")
+    if len(row["id"]) == 32 or "turnLimits" in options or "limitsDigest" in options:
+        limits = turn_limits(options.get("turnLimits"))
+        if options.get("limitsDigest") != conv.digest(row["id"], row["input_hash"], limits, options.get("bodyHash")):
+            raise ValueError("本轮限制已变化")
+    return options
+
+
+def can_send(db, turn, *, file=False):
+    row = db.execute("SELECT id,input_hash FROM conversation_turns WHERE id=?", (turn,)).fetchone()
+    if not row:
+        return False
+    try:
+        limits = options_for(db, row).get("turnLimits", {})
+    except (ValueError, TypeError):
+        return False
+    return not (limits.get("noSend") or limits.get("previewOnly") or file and limits.get("noFetch"))
+
+
+def capture(db, turn, route, context=None, *, incoming=None, turn_limits=None):
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
-    selection = selected = None
     from . import conversation_memory as memory
-    options = {"memory": memory.intake(db, row),
+    limits = turn_limits or {}
+    body = (incoming or {}).get("bodyHash")
+    frozen = dict(turnLimits=limits, limitsDigest=conv.digest(turn, row["input_hash"], limits, body))
+    if body:
+        frozen["bodyHash"] = body
+    if limits.get("noHistory"):
+        # The origin receipt of this reply still needs the current endpoint generation.
+        if incoming:
+            frozen["paired"] = conv.turn_generation(db, turn, route)
+        frozen.update(skipMemory=True, projectRevision=memory.scope_revision(db, row["conversation"]))
+        db.execute("""INSERT INTO conversation_turn_contexts(turn,sources,options)
+                      VALUES(?,'[]',?)""", (turn, json.dumps(frozen)))
+        return
+    selection = selected = None
+    options = {**frozen, "memory": memory.intake(db, row),
                **memory.capture_project(db, row["subject"], row["conversation"])}
     if memory.settings(db, row["subject"])["writing"]:
         options["mayPropose"] = True
@@ -143,6 +211,9 @@ def at_head(db, row):
     entry = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
     if not entry:
         return {"seen": {}, "selected": None, "selection": "unavailable_view", "options": {}}
+    options = options_for(db, row)
+    if options.get("turnLimits", {}).get("noHistory"):
+        return {"seen": {}, "selected": None, "selection": None, "options": options}
     base = db.execute(
         """SELECT max(ticket) FROM conversation_turns
                       WHERE conversation=? AND epoch=? AND state='answered' AND ticket<?""",
@@ -153,7 +224,7 @@ def at_head(db, row):
         "seen": dict(json.loads(entry["sources"])),
         "selected": entry["selected"],
         "selection": entry["selection"],
-        "options": json.loads(entry["options"]),
+        "options": options,
     }
 
 

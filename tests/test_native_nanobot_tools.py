@@ -233,7 +233,7 @@ class _Session:
         return [ev["action"] for ev in self.events]
 
 
-def _run(session, *, generate=None, native=True, endpoint="web:1"):
+def _run(session, *, generate=None, native=True, endpoint="web:1", message="find"):
     from nanobot_agentbridge.shared_conversation import shared_turn
 
     async def complete(system, history, check, *, native):
@@ -244,9 +244,23 @@ def _run(session, *, generate=None, native=True, endpoint="web:1"):
     route = dict(model="custom/agentbridge-sdk-probe", protocol="chat", mode="nativeStep")
     return asyncio.run(shared_turn(
         session, {}, level="L3", version=1, key="shared:web", run="run", endpoint=endpoint,
-        message="find", extras=False, generate=generate or complete, native_route=route if native else None,
+        message=message, extras=False, generate=generate or complete, native_route=route if native else None,
         on_delta=lambda _: (_ for _ in ()).throw(AssertionError("unverified streaming")),
     ))
+
+
+def test_nanobot_and_pi_open_full_once_and_check_body_at_every_step():
+    from nanobot_agentbridge.shared_conversation import STOPPED
+    raw = "/once noSend,previewOnly find"
+    session = _Session()
+    assert _run(session, endpoint="telegram:1:2", message=raw) == "ok"
+    assert session.events[0]["data"]["message"] == raw
+    assert session.actions == ["open", "check", "toolStep", "check", "finish"]
+    for message in (raw + " changed", "/once noSend,noSend find", "/once previewOnly /status"):
+        session = _Session()
+        assert _run(session, endpoint="telegram:1:2", message=message) == STOPPED
+        assert "check" not in session.actions
+    assert _run(_Session(), endpoint="telegram:1:2", message=raw, native=False) == STOPPED
 
 
 def test_native_waiting_lost_receipt_and_direct():

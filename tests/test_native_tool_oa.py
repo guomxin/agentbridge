@@ -166,7 +166,7 @@ def test_b01_frozen_month_read_consent_and_detail_source(lab):
     call, row, state = _new(lab)
     with patch.object(service, "invoke", return_value=_ok(collection="sent", items=[ITEM],
             coverage=dict(status="partial", hasMore=True, queryHash="secret-hash"))) as read:
-        first = call(SENT)["result"]
+        first = call(SENT, temporal=dict(kind="previous_calendar_month"))["result"]
         assert read.call_args.kwargs["arguments"] == dict(start_date="2026-11-01", end_date="2026-11-30")
         assert first["coverage"] == dict(status="partial", hasMore=True)
         assert "secret" not in json.dumps(first)
@@ -335,7 +335,7 @@ def test_same_title_different_rows_cannot_mark_an_arbitrary_one_read(lab):
     call, row, _ = _new(lab)
     with patch.object(lab[0], "invoke", return_value=_ok(collection="sent", items=[
             ITEM, dict(ITEM, affair_id="secret-other", date="2026-11-03")])) as read:
-        first = call(SENT)["result"]["items"]
+        first = call(SENT, temporal=dict(kind="previous_calendar_month"))["result"]["items"]
         assert first == call(SENT)["result"]["items"]
         assert call(DETAIL, rowRef=first[0]["rowRef"])["status"] == "clarification_required"
         row.update(prompt="查已办流程" + CONSENT)

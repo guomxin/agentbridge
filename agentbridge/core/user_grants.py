@@ -22,8 +22,9 @@ except ImportError:
         return None
 
     @contextmanager
-    def _sqlite_connection(db_path: Path | str, *, timeout: float = 30.0, row_factory=None):
+    def _sqlite_connection(db_path: Path | str, *, timeout: float = 30.0, row_factory=None, foreign_keys=True):
         with closing(sqlite3.connect(db_path, timeout=timeout)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
             db.row_factory = row_factory
             try:
                 yield db
@@ -59,7 +60,7 @@ class UserGrants:
         if _is_schema_initialized(self.path, "user_grants"):
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
+        with _sqlite_connection(self.path, timeout=30, foreign_keys=True, row_factory=None) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS user_business_grants (
                 user_subject TEXT PRIMARY KEY, permissions_json TEXT NOT NULL,
                 revision INTEGER NOT NULL, updated_at TEXT NOT NULL
@@ -72,7 +73,7 @@ class UserGrants:
         _mark_schema_initialized(self.path, "user_grants")
 
     def get(self, subject: str) -> dict | None:
-        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
+        with _sqlite_connection(self.path, timeout=30, foreign_keys=True, row_factory=None) as db:
             row = db.execute(
                 "SELECT permissions_json, revision FROM user_business_grants WHERE user_subject = ?",
                 (subject,),
@@ -102,7 +103,7 @@ class UserGrants:
             raise ValueError("grant change actor is required")
         normalized = sorted(set(permissions))
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with _sqlite_connection(self.path, timeout=30, row_factory=None) as db:
+        with _sqlite_connection(self.path, timeout=30, foreign_keys=True, row_factory=None) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT permissions_json, revision FROM user_business_grants WHERE user_subject = ?",
@@ -124,6 +125,22 @@ class UserGrants:
                 (str(uuid.uuid4()), subject, actor.strip(), reason.strip(),
                  json.dumps(old), json.dumps(normalized), revision + 1, now),
             )
+            lost = sorted(set(old) - set(normalized))
+            if lost and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_result_sources'").fetchone():
+                # Invalidate dependent deliveries and handles in the same writer as revocation.
+                affected = """SELECT v.turn FROM conversation_result_versions v
+                    JOIN conversation_result_sources s USING(result_id,version)
+                    JOIN conversation_turns t ON t.id=v.turn
+                    WHERE t.subject=? AND s.permission IN (SELECT value FROM json_each(?))"""
+                args = (subject, json.dumps(lost))
+                for table in ("conversation_tool_files", "conversation_tool_resume"):
+                    db.execute(f"""DELETE FROM {table} WHERE turn IN (
+                        SELECT turn FROM conversation_provenance WHERE source IN ({affected}))""", args)
+                db.execute("""DELETE FROM conversation_result_versions WHERE (result_id,version) IN (
+                    SELECT s.result_id,s.version FROM conversation_result_sources s
+                    JOIN conversation_result_versions v USING(result_id,version)
+                    JOIN conversation_turns t ON t.id=v.turn
+                    WHERE t.subject=? AND s.permission IN (SELECT value FROM json_each(?)))""", args)
             if audit_callback:
                 audit_callback(db, {"permissions": old, "revision": revision},
                                {"user_subject": subject, "permissions": normalized, "revision": revision + 1})

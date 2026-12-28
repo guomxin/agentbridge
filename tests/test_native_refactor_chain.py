@@ -12,7 +12,7 @@ from agentbridge.core import conversation_tool_catalog as catalog
 from tests.authorization_fixtures import PERMISSIONS, grant_permissions
 from tests.support.native_tool_scenarios import OWNER, mark_rendered
 from tests.test_native_cross_endpoint import ENDS, ROUTE, _finish, _hash, conversation
-from tests.test_native_multisource import LINK, READ, _group
+from tests.test_native_multisource import SEARCH, READ, _group
 
 ROOT = Path(__file__).resolve().parents[1]
 REPAIRS = "smartlight_maintenance_record_list"
@@ -54,10 +54,10 @@ def _openclaw(requests):
 
 class Host:
     """Use only the tools and result bytes returned over the shared protocol."""
-    def __init__(self, session, endpoint, prompt):
+    def __init__(self, session, endpoint, prompt, *, turn_limits=None):
         self.service, self.start, self.visible = session
         self.endpoint = endpoint
-        self._op, self.view = self.start(endpoint, prompt)
+        self._op, self.view = self.start(endpoint, prompt, turn_limits=turn_limits)
         self.prompt, self.previous, self.step = prompt, None, 1
         self.requests = []
 
@@ -162,11 +162,11 @@ def test_chain_keeps_evidence_after_eviction_and_handoff(conversation, monkeypat
     assert model not in str(host.view)
     source = host.call(READ, page=1, size=1)
     rtu, = source["result"]["items"]
-    candidates = host.result(LINK, fromRef=source["resultRef"], field="model", rowIndex=0, targetTool="yuque_document_search", targetArgument="query")["items"]
+    candidates = host.result(SEARCH, query=rtu["model"])["items"]
     assert len(candidates) == 12
     documents = []
     for item in candidates:
-        output = host.call(LINK, **item["link"])
+        output = host.call("yuque_document_read", document=str(item["id"]))
         if not documents:
             first_step = host.view["toolSession"]["step"] - 1
             assert output["nextOffset"] and "修订号" not in output["text"]
@@ -197,7 +197,7 @@ def test_chain_keeps_evidence_after_eviction_and_handoff(conversation, monkeypat
     host.present(answer)
     prior_count = len(calls)
     other = ENDS[(ENDS.index(endpoint) + 3) % len(ENDS)]
-    next_host = Host(conversation, other, FOLLOWUP)
+    next_host = Host(conversation, other, FOLLOWUP, turn_limits={"noFetch": True})
     history = next_host.result("list_results")["items"]
     archived = [item for item in history if item.get("historical") and item["source"] == REPAIRS]
     assert len(archived) == last_page

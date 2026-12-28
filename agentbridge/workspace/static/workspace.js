@@ -990,12 +990,14 @@ async function executeChatMessage(
     const hostSelection = continuationTaskId ? { continuationTaskId }
       : { instanceId: choices.default_instance_id, expectedRevision: choices.revision };
     if (!skillTrial && !continuationTaskId) {
+      const limits = original?.activeId && !contextOverride ? conversations.turn.limits() : {};
       const context = await conversations.turn.prepare(contextOverride);
       scope.assertCurrent();
       if (original?.capabilities?.unified && (original.revision !== state.conversation?.revision ||
           original.activeId !== state.conversation?.activeId || original.epoch !== state.conversation?.epoch))
         throw Object.assign(Error("会话已变更"), { code: "CONVERSATION_CHANGED" });
       Object.assign(hostSelection, conversationSelection(original, context));
+      if (Object.keys(limits).length) hostSelection.conversation.turnLimits = limits;
       if (digestSelection) hostSelection.conversation.digestSelection = digestSelection;
     }
     await consumeChatStream({ message, idempotencyKey, attachments, skillTrial, skillChoice, hostSelection, onAccepted, onCanceled });

@@ -1,11 +1,13 @@
-"""Native host choices constrained by field, action, visible hierarchy and source."""
+"""Autonomous read arguments, downstream contracts and effect boundaries."""
 from datetime import datetime
 import json
+import time
 from unittest.mock import patch
 
 import pytest
 
 from agentbridge.core import conversation_tool_oa as oa, conversation_tool_scope as scope
+from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_files as files
 from agentbridge.core import conversation_tool_links as links
 from agentbridge.core import conversation_tool_analysis as analysis
@@ -17,12 +19,89 @@ from tests.test_native_context_decisions import client, _new_document, _project
 from tests.test_native_database_tools import lab, SCHEMA, FREE, SQL, SID, EXECUTE, CATALOG
 from tests.test_native_files import client as reports, _report
 
+SENT = "oa_workflow_sent_list"
 DONE = "oa_workflow_done_list"
 TEAM = "taihua_work_log_team_list"
 MINE = "taihua_work_log_my_list"
 X12 = ("这周南区项目交付风险在哪？结合告警、维修、泰华团队日志、OA 待办和语雀资料给出依据，"
        "更新我引用的周报，先别发送。请把已交付和待验收项目都列全，逐项写清各自的交付状态、告警状态、"
        "记录中的编号是什么编号，说明哪些对应关系尚不能确定。")
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+@pytest.mark.parametrize("order", [(ALARM, SEARCH), (SEARCH, ALARM)])
+def test_empty_lighting_and_independent_search_work_in_both_orders(shared, monkeypatch, endpoint, order):
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        observed.append((kw["capability_name"], kw["arguments"]))
+        rows = [] if kw["capability_name"] == "smartlight.alarm.list" else [dict(id=41, title="值守指南")]
+        return dict(status="succeeded", result=dict(items=rows))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    prompt = "看看照明告警，再看看语雀里有没有操作指南。"
+    query = "配电值守手册"
+    assert query not in prompt
+    op, view = start(endpoint, prompt)
+    for key in order:
+        view, (output,) = _group(op, view, (key, dict(query=query) if key == SEARCH else {}))
+        assert output["status"] == "succeeded" and output["returnedItemCount"] == int(key == SEARCH)
+    assert len(observed) == 2 and dict(observed) == {
+        "smartlight.alarm.list": {}, "yuque.document.search": {"query": query}}
+
+
+def test_revoked_yuque_is_neither_offered_nor_callable(shared, monkeypatch):
+    from uuid import uuid4
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+    from tests.support.native_tool_scenarios import OWNER
+    from tests.test_native_cross_endpoint import _checked
+
+    service, start, _ = shared
+    grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"yuque.content.read"})
+    observed = []
+    monkeypatch.setattr(service, "invoke", lambda **kw: observed.append(kw["capability_name"]))
+    op, view = start("pi-web", "查照明和语雀")
+    assert SEARCH not in {t["name"] for t in view["toolSession"]["tools"]}
+    response = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=[
+        dict(nativeId=uuid4().hex, callId=uuid4().hex, key=SEARCH, args={"query": "值守手册"})])
+    assert not observed
+    if response.get("mode") == "continue":
+        denied = json.loads(response["toolSession"]["groups"][-1]["results"][0]["content"])
+        assert denied["executed"] is False
+    else:
+        assert response.get("mode") == "stop"
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    frozen = datetime.fromisoformat("2026-12-27T10:00:00+08:00").timestamp()
+    monkeypatch.setattr(time, "time", lambda: frozen)
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+@pytest.mark.parametrize("order", [(DONE, SENT), (SENT, DONE), None])
+def test_distinct_oa_windows_by_call_and_order(fixed_clock, shared, monkeypatch, endpoint, order):
+    service, start, _ = shared
+    observed = []
+
+    def invoke(**kw):
+        key = kw["capability_name"]
+        observed.append((key, kw["arguments"]))
+        return dict(status="succeeded", result=dict(collection=key.split(".")[2], items=[]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start(endpoint, "OA 已办只查上月、已发只查本月")
+    assert "2026-12-27T10:00:00+08:00" in view["toolSession"]["system"]
+    calls = {DONE: dict(temporal=dict(kind="previous_calendar_month", date_basis="processed_at")),
+             SENT: dict(temporal=dict(kind="current_calendar_month", date_basis="initiated_at"))}
+    batches = [(key,) for key in order] if order else [(DONE, SENT)]
+    for batch in batches:
+        view, results = _group(op, view, *((key, calls[key]) for key in batch))
+        assert all(r["status"] == "succeeded" for r in results)
+    expected = {DONE: ("oa.workflow.done.list", dict(start_date="2026-11-01", end_date="2026-11-30")),
+                SENT: ("oa.workflow.sent.list", dict(start_date="2026-12-01", end_date="2026-12-27"))}
+    assert observed == [expected[key] for key in (order or (DONE, SENT))]
 
 
 def test_each_query_window_uses_its_own_arguments():
@@ -39,8 +118,7 @@ def test_each_query_window_uses_its_own_arguments():
         assert history["temporal"] == dict(kind="absolute_range", start=start, end=end, date_basis="processed_at")
     with pytest.raises(ValueError):
         oa.validate(DONE, dict(absolute, **relative))
-    with pytest.raises(ValueError):
-        oa._arguments(dict(row, prompt="只查上个月 OA 已办"), state, DONE, absolute)
+    assert oa._arguments(dict(row, prompt="只查上个月 OA 已办"), state, DONE, absolute) == absolute
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
@@ -64,18 +142,18 @@ def test_multiple_periods_survive_unrelated_failure(shared, monkeypatch, endpoin
     assert all(set(x) == {"start_date", "end_date"} for x in observed)
 
 
-@pytest.mark.parametrize("suffix,allowed", [
-    ("，不要把结果发给别人", True), ("，先别发送", True), ("，不办理", True), ("，只查不发送", True),
-    ("，不得把型号传给语雀", False), ("，先别查语雀", False), ("，不跨系统传值", False),
-    ("，别把设备型号发给语雀", False), ("，不能传给语雀", False),
-    ("，说明哪些对应关系尚不能确定", True), ("，把仍不能证实的部分标出来", True),
-    ("，哪些判断还不能直接下结论？", True), ("，不可据此断定两者相同", True),
-    ("，不能确认的单列，不能把型号带到语雀", False), ("，不能确定时禁止传值", False),
-    ("，不能确认后再转给语雀", False), ("，严禁泄露设备编码", False),
-    ("，不要按型号搜索语雀", False), ("，对缺项不能想当然", True),
-    ("，无法核实时不要揣测", True), ("，仍不明确时再查语雀", True),
+@pytest.mark.parametrize("suffix", [
+    "，不要把结果发给别人", "，先别发送", "，不办理", "，只查不发送",
+    "，不得把型号传给语雀", "，先别查语雀", "，不跨系统传值",
+    "，别把设备型号发给语雀", "，不能传给语雀",
+    "，说明哪些对应关系尚不能确定", "，把仍不能证实的部分标出来",
+    "，哪些判断还不能直接下结论？", "，不可据此断定两者相同",
+    "，不能确认的单列，不能把型号带到语雀", "，不能确定时禁止传值",
+    "，不能确认后再转给语雀", "，严禁泄露设备编码",
+    "，不要按型号搜索语雀", "，对缺项不能想当然",
+    "，无法核实时不要揣测", "，仍不明确时再查语雀",
 ])
-def test_user_restriction_applies_to_its_action(shared, monkeypatch, suffix, allowed):
+def test_soft_constraints_leave_catalog_and_natural_signature_unchanged(shared, monkeypatch, suffix):
     service, start, _ = shared
     observed = []
 
@@ -94,22 +172,17 @@ def test_user_restriction_applies_to_its_action(shared, monkeypatch, suffix, all
     op, view = start("nanobot-web", "查智慧照明 RTU 编号17，按设备型号查语雀手册" + suffix, capture_open=True)
     names = {spec["name"] for spec in view["toolSession"]["tools"]}
     view, (asset,) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")))
-    assert ("link" in asset["result"]["detail"]) == allowed
-    if suffix == "，先别查语雀":
-        assert ASSET in names and not {LINK, SEARCH} & names
-        assert len(observed) == 1
-        return
-    lookup = dict(fromRef=asset["resultRef"], rowIndex=0, field="model", targetTool=SEARCH, targetArgument="query")
-    view, (valid, bad, raw) = _group(op, view, (LINK, lookup), (LINK, dict(lookup, field="name")),
-                                    (SEARCH, {"query": "M17"}))
-    assert (valid["status"] == "succeeded") == allowed
-    assert bad["status"] == "invalid_arguments" and raw["status"] == "source_condition_required"
-    assert observed[1:] == ([("yuque.document.search", {"query": "M17"})] if allowed else [])
+    assert {ASSET, SEARCH} <= names and LINK not in names
+    detail = asset["result"]["detail"]
+    assert "link" not in detail
+    _, (bad, ok) = _group(op, view, (SEARCH, dict(fromRef=asset["resultRef"])),
+                           (SEARCH, dict(query=detail["model"])))
+    assert bad["status"] == "invalid_arguments" and ok["status"] == "succeeded"
+    assert observed[1:] == [("yuque.document.search", {"query": "M17"})]
 
 
-@pytest.mark.parametrize("ban,allowed", [("先别发送报告", True), ("不要给其他人发消息", True),
-                                        ("禁止把型号发给语雀", False), ("别发送设备编号", False)])
-def test_repeated_device_evidence_retains_action_scoped_links(shared, monkeypatch, ban, allowed):
+@pytest.mark.parametrize("ban", ["先别发送报告", "不要给其他人发消息", "禁止把型号发给语雀", "别发送设备编号"])
+def test_repeated_device_evidence_leaves_document_navigation_to_host(shared, monkeypatch, ban):
     service, start, _ = shared
     captures = []
 
@@ -132,17 +205,15 @@ def test_repeated_device_evidence_retains_action_scoped_links(shared, monkeypatc
     op, view = start("pi-web", ban + "，去智慧照明看 17 号 RTU 的型号，再拿型号去语雀核实手册。")
     view, (row, detail) = _group(op, view, ("smartlight_rtu_status_list", {}), (ASSET, dict(asset_type="rtu", asset_id="17")))
     for item in (row["result"]["items"][0], detail["result"]["detail"]):
-        assert bool(item.get("link")) == allowed
-    if allowed:
-        link = row["result"]["items"][0]["link"]
-        assert link == detail["result"]["detail"]["link"]
-        view, (found,) = _group(op, view, (LINK, link))
-        view, (result,) = _group(op, view, (LINK, found["result"]["items"][0]["link"]))
-        assert "53 厘米" in result["result"]["content"]
-        assert captures[2:] == [("yuque.document.search", {"query": "Z72"}), ("yuque.document.read", {"document": "4"})]
+        assert item["model"] == "Z72" and "link" not in item
+    view, (found,) = _group(op, view, (SEARCH, dict(query=item["model"])))
+    target = found["result"]["items"][0]["id"]
+    _, (result,) = _group(op, view, (links.READ, dict(document=str(target))))
+    assert "53 厘米" in result["result"]["content"]
+    assert captures[2:] == [("yuque.document.search", {"query": "Z72"}), ("yuque.document.read", {"document": "4"})]
 
 
-def test_host_chooses_placement_by_type_not_question_template(shared, monkeypatch):
+def test_host_chooses_placement_across_domains(shared, monkeypatch):
     service, start, _ = shared
     observed = []
 
@@ -162,12 +233,12 @@ def test_host_chooses_placement_by_type_not_question_template(shared, monkeypatc
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("pi-web", "核实最值得关注的风险")
     view, (alarms, _) = _group(op, view, (ALARM, {}), (OA, {}))
-    args = dict(fromRef=alarms["resultRef"], field="deviceCode", rowIndex=1,
-                targetTool="smartlight_maintenance_record_list", targetArgument="keyword")
+    code = alarms["result"]["items"][1]["deviceCode"]
+    maintenance = "smartlight_maintenance_record_list"
     view, (bad, good, search, mismatch) = _group(
-        op, view, (LINK, dict(args, rowIndex=2)), (LINK, args), (LINK, dict(args, targetTool=links.PROJECT)),
-        (LINK, dict(args, targetTool=links.READ, targetArgument="document")))
-    assert search["match"]["operation"] == "search"
+        op, view, (maintenance, dict(rowIndex=2)), (maintenance, dict(keyword=code)),
+        (links.PROJECT, dict(keyword=code)), (links.READ, dict(keyword=code)))
+    assert search["status"] == "succeeded" and "match" not in search
     assert bad["status"] == mismatch["status"] == "invalid_arguments"
     assert good["result"]["items"] == [dict(deviceCode="D2")]
     assert observed[2:] == [("smartlight.maintenance_record.list", {"keyword": "D2"}),
@@ -190,11 +261,11 @@ def test_original_document_code_filters_without_forwarding_text(client, monkeypa
 
     monkeypatch.setattr(client.service, "invoke", invoke)
     client.open("沿用这版周报，按项目约定的周期补齐本期泰华日志，写成两段。")
-    blocked, unbound, selected = client.call((tool, dict(window, keyword="B36")),
+    keyword, unmatched, selected = client.call((tool, dict(window, keyword="B36")),
                                              (tool, dict(window, project_code="B3")),
                                              (tool, dict(window, project_code="B36")))
-    assert observed == [window]
-    assert blocked["status"] == "source_condition_required" and unbound["status"] == "invalid_arguments"
+    assert observed == [dict(window, keyword="B36"), window, window]
+    assert keyword["status"] == "succeeded" and unmatched["result"]["items"] == []
     result = selected["result"]
     assert result["items"] == [dict(logDate="2026-12-23", projectCode="B36", projectName="同名", content="已完成")]
     assert result["total"] == 4 and result["count"] == 1 and result["partial"]
@@ -202,22 +273,23 @@ def test_original_document_code_filters_without_forwarding_text(client, monkeypa
     assert "未开始" not in str(selected) and "待核对" not in str(selected)
 
 
-def test_search_excerpt_cannot_supply_filter_until_original_is_read(client):
+def test_project_filter_does_not_require_a_document_or_specific_search_order(client):
     _project(client)
     _new_document(client)
     client.open("你好")
     client.finish("你好！")
     client.open("看看之前文稿写了什么")
-    found, = client.call(("search_context", dict(kind="document", query="合成项目")))
+    found, = client.call(("search_context", dict(kind="history", query="合成项目")))
     item, = found["result"]["items"]
     query = (TEAM, dict(project_code="B36", start_date="2026-12-21", end_date="2026-12-27"))
     with patch.object(client.service, "invoke", return_value=dict(status="succeeded", result=dict(items=[]))) as invoke:
-        blocked, = client.call(query)
-        assert blocked["status"] == "invalid_arguments" and not invoke.called
+        first, = client.call(query)
+        assert first["status"] == "succeeded" and invoke.call_count == 1
         value, = client.call(("read_context", dict(contextRef=item["contextRef"])))
-        assert value["result"]["document"]["version"] == 1
+        assert "B36" in value["result"]["answer"]
         selected, = client.call(query)
         assert selected["status"] == "succeeded" and "project_code" not in invoke.call_args.kwargs["arguments"]
+        assert invoke.call_count == 1
 
 
 @pytest.mark.parametrize("words,allowed", [("东区下属综合部", True), ("西区/综合部", False), ("综合部", False)])
@@ -258,16 +330,18 @@ def test_changed_schema_invalidate_source_cache_and_corrective_guidance(lab):
     assert not lab.state["private"]["databaseSources"][SID].get("previews")
 
 
-def test_multi_source_exclusion_and_discovery_are_independent(lab):
+def test_database_grants_and_structured_source_selection_are_independent_of_prose(lab, monkeypatch):
     lab.state["route"]["autonomy"] = True
     configured_source(lab.home, "second", name="项目乙库")
     lab.grant(SCHEMA)
     lab.grant(SCHEMA, sid="second")
     lab.state["view"]["prompt"] = "排除项目乙库，查看其他数据库的结构"
-    assert lab.run(SCHEMA, {}, source_id=SID)["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
-    assert lab.call(CATALOG, {})["status"] == "succeeded"
+    monkeypatch.setattr("agentbridge.database.sources.connect",
+                        lambda _, config: lab.sql.connect(_, dict(config, source_id=SID)))
     assert lab.run(SCHEMA, {}, source_id=SID)["status"] == "succeeded"
-    assert lab.run(SCHEMA, {}, source_id="second")["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
+    assert lab.call(CATALOG, {})["status"] == "succeeded"
+    assert lab.run(SCHEMA, {}, source_id="second")["status"] == "succeeded"
+    assert lab.run(SCHEMA, {}, source_id="unknown")["code"] == "DATABASE_CAPABILITY_DENIED"
 
 
 def test_join_pages_by_composite_columns_and_time_window():
@@ -294,7 +368,7 @@ def test_join_pages_by_composite_columns_and_time_window():
 
 
 @pytest.mark.parametrize("listing,arg", [(SEARCH, "query"), ("yuque_document_catalog", "keyword")])
-def test_multisource_document_read_uses_only_offered_ids(shared, monkeypatch, listing, arg):
+def test_multisource_document_read_accepts_authorized_natural_selectors(shared, monkeypatch, listing, arg):
     service, start, _ = shared
     observed = []
 
@@ -302,7 +376,7 @@ def test_multisource_document_read_uses_only_offered_ids(shared, monkeypatch, li
         key, args = kw["capability_name"], kw["arguments"]
         if key == "yuque.document.read":
             observed.append(args)
-            payload = dict(document=dict(id=int(args["document"])), content="留存复测记录")
+            payload = dict(document=dict(id=9 if args["document"] == "现行" else int(args["document"])), content="留存复测记录")
         elif key == "oa.workflow.pending.list":
             payload = _result(key)
         else:
@@ -313,16 +387,15 @@ def test_multisource_document_read_uses_only_offered_ids(shared, monkeypatch, li
     op, view = start("openclaw-web", "对照南区 OA 待办和语雀验收要求，查证后写周报，先别发送。")
     view, (found, _) = _group(op, view, (listing, {arg: "南区"}), (OA, {}))
     old, chosen, bad = found["result"]["items"]
-    assert old["link"] != chosen["link"] and "link" not in bad
+    assert all("link" not in item for item in (old, chosen, bad))
     read = "yuque_document_read"
-    view, (selected, forged, title, extra) = _group(
+    view, (selected, separate, title, extra) = _group(
         op, view, (read, dict(document="9", max_rows=40)), (read, dict(document="3")),
         (read, dict(document="现行")), (read, dict(document="9", book="未核验")))
     assert selected["result"]["content"] == "留存复测记录"
-    assert {r["status"] for r in (forged, title, extra)} == {"source_condition_required"}
-    view, (via_link,) = _group(op, view, (LINK, chosen["link"]))
-    assert via_link["result"]["document"]["id"] == 9
-    assert observed == [dict(document="9", max_rows=40), dict(document="9")]
+    assert {r["status"] for r in (separate, title, extra)} == {"succeeded"}
+    assert observed == [dict(document="9", max_rows=40), dict(document="3"),
+                        dict(document="现行"), dict(document="9", book="未核验")]
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
@@ -344,16 +417,17 @@ def test_evidence_limits_do_not_block_verified_document_navigation(shared, monke
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start(endpoint, X12)
     view, (_, _, found) = _group(op, view, (OA, {}), (ALARM, {}), (SEARCH, dict(query="南区 项目 交付 风险")))
-    page = dict(fromRef=found["resultRef"], rowIndex=1, field="id", targetTool=links.READ, targetArgument="document")
-    link = found["result"]["items"][1]["link"]
-    _, (direct, via_link, via_page, forged) = _group(
-        op, view, (links.READ, dict(document="29")), (LINK, link), (LINK, page), (links.READ, dict(document="30")))
-    assert [r["result"]["content"] for r in (direct, via_link, via_page)] == ["分批验收"] * 3
-    assert forged["status"] == "source_condition_required" and read_ids == ["29"] * 3
+    doc = dict(document=str(found["result"]["items"][1]["id"]))
+    view, (direct,) = _group(op, view, (links.READ, doc))
+    _, (cached, refreshed, malformed) = _group(
+        op, view, (links.READ, doc), (links.READ, dict(doc, refresh=True)),
+        (links.READ, dict(doc, rowIndex=1)))
+    assert [r["result"]["content"] for r in (direct, cached, refreshed)] == ["分批验收"] * 3
+    assert malformed["status"] == "invalid_arguments" and read_ids == ["29"] * 2
 
 
 @pytest.mark.parametrize("suffix", ["禁止跨系统传值", "各自查，不能把型号交给语雀", "不跨系统关联"])
-def test_navigation_pin_cannot_be_used_for_cross_source_search(shared, monkeypatch, suffix):
+def test_navigation_and_cross_source_search_share_ordinary_parameters(shared, monkeypatch, suffix):
     service, start, _ = shared
     queries = []
 
@@ -374,23 +448,20 @@ def test_navigation_pin_cannot_be_used_for_cross_source_search(shared, monkeypat
     view, (device, docs) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")),
                                   (SEARCH, dict(query="南区")))
     assert not device["result"]["detail"].get("link")
-    page = dict(fromRef=device["resultRef"], rowIndex=0, field="model", targetTool=SEARCH, targetArgument="query")
-    _, (typed, raw, linked, direct) = _group(op, view, (LINK, page), (SEARCH, dict(query="M17")),
-                                            (LINK, docs["result"]["items"][0]["link"]),
-                                            (links.READ, dict(document="29")))
-    assert typed["status"] == "invalid_arguments" and raw["status"] == "source_condition_required"
-    assert direct["result"]["content"] == linked["result"]["content"] == "南区记录"
-    assert queries == ["南区"]
+    _, (raw, direct) = _group(op, view, (SEARCH, dict(query=device["result"]["detail"]["model"])),
+                              (links.READ, dict(document=str(docs["result"]["items"][0]["id"]))))
+    assert raw["status"] == "succeeded" and direct["result"]["content"] == "南区记录"
+    assert queries == ["南区", "M17"]
 
 
 @pytest.mark.parametrize("suffix", ["正文不要读", "只看标题", "仅查看文档标题", "全文暂时别打开", "不用读取正文"])
-def test_user_metadata_only_limit_blocks_typed_and_raw_document_read(shared, monkeypatch, suffix):
+def test_metadata_only_phrases_do_not_change_catalog(shared, monkeypatch, suffix):
     service, start, _ = shared
     prompt = "查语雀南区资料，文档编号29，" + suffix
-    assert not links.permits_content(prompt)
-    assert scope._foreign(dict(view=dict(prompt=prompt), private={}), links.READ, dict(document="29"))
 
     def invoke(**kw):
+        if kw["capability_name"] == "yuque.document.read":
+            return dict(status="succeeded", result=dict(document=dict(id=29), content="模拟正文"))
         assert kw["capability_name"] == "yuque.document.search"
         return dict(status="succeeded", result=dict(items=[dict(id=29, title="南区资料")]))
 
@@ -400,19 +471,13 @@ def test_user_metadata_only_limit_blocks_typed_and_raw_document_read(shared, mon
     assert SEARCH in names
     view, (docs,) = _group(op, view, (SEARCH, dict(query="南区")))
     assert "link" not in docs["result"]["items"][0]
-    if links.READ not in names:  # Explicit detail bans may also narrow the catalog.
-        assert LINK not in names
-        return
-    page = dict(fromRef=docs["resultRef"], rowIndex=0, field="id", targetTool=links.READ, targetArgument="document")
-    _, (typed, direct) = _group(op, view, (LINK, page), (links.READ, dict(document="29")))
-    assert typed["status"] == "invalid_arguments"
-    assert direct["status"] == "source_condition_required" and direct["canRevise"] is False
+    assert links.READ in names and LINK not in names
+    _, (direct,) = _group(op, view, (links.READ, dict(document="29")))
+    assert direct["result"]["content"] == "模拟正文"
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
 def test_platform_inspection_does_not_block_a_multisource_first_group(shared, monkeypatch, endpoint):
-    from agentbridge.core import conversation_tool_catalog as catalog
-
     service, start, _ = shared
     observed = []
 
@@ -433,7 +498,6 @@ def test_platform_inspection_does_not_block_a_multisource_first_group(shared, mo
 
 
 def test_reviewed_platform_metadata_complete_and_separate_from_side_effects():
-    from agentbridge.core import conversation_tool_catalog as catalog
     from agentbridge.core import conversation_tool_proposal as proposal
 
     assert {spec["name"] for spec in catalog._BASE} <= scope._PLATFORM_READS
@@ -441,7 +505,7 @@ def test_reviewed_platform_metadata_complete_and_separate_from_side_effects():
     assert "inspect_material" not in scope._PLATFORM_READS
 
 
-def test_user_phrase_tokenization_and_verified_page_metadata(shared, monkeypatch):
+def test_search_whole_phrases_segmented_and_new_terms(shared, monkeypatch):
     service, start, _ = shared
     observed = []
 
@@ -459,18 +523,17 @@ def test_user_phrase_tokenization_and_verified_page_metadata(shared, monkeypatch
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("pi-web", "查北区项目交付风险，结合 OA、泰华、语雀。")
     view, (_, projects) = _group(op, view, (OA, {}), ("taihua_project_search", dict(keyword="北区")))
-    args = dict(fromRef=projects["resultRef"], rowIndex=0, field="name", kind="project", purpose="search",
-                targetDomain="yuque", targetTool=SEARCH, targetArgument="query", transform="trim")
+    query = projects["result"]["items"][0]["name"]
     _, (valid, wrong, segmented, altered) = _group(
-        op, view, (LINK, args), (LINK, dict(args, purpose="read")),
+        op, view, (SEARCH, dict(query=query)), (SEARCH, dict(query=query, purpose="read")),
         (SEARCH, dict(query="北区 项目 交付 风险")), (SEARCH, dict(query="北区 其他 风险")))
-    assert valid["status"] == segmented["status"] == "succeeded"
-    assert wrong["status"] == "invalid_arguments" and altered["status"] == "source_condition_required"
-    assert observed == [dict(query="巡检"), dict(query="北区 项目 交付 风险")]
+    assert valid["status"] == segmented["status"] == altered["status"] == "succeeded"
+    assert wrong["status"] == "invalid_arguments"
+    assert observed == [dict(query="巡检"), dict(query="北区 项目 交付 风险"), dict(query="北区 其他 风险")]
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
-def test_verified_separate_search_terms_and_typed_codes(shared, monkeypatch, endpoint):
+def test_nonempty_lighting_evidence_allows_new_derived_terms_and_natural_codes(shared, monkeypatch, endpoint):
     service, start, _ = shared
     sent = []
 
@@ -489,35 +552,34 @@ def test_verified_separate_search_terms_and_typed_codes(shared, monkeypatch, end
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start(endpoint, X12)
     view, (alarm, log) = _group(op, view, (ALARM, {}), (TEAM, {}))
-    device = dict(fromRef=alarm["resultRef"], rowIndex=0, field="deviceCode", targetTool=SEARCH, targetArgument="query")
-    project = dict(fromRef=log["resultRef"], rowIndex=0, field="projectCode",
-                   targetTool="yuque_document_catalog", targetArgument="keyword")
-    assert device in alarm["links"] and project in log["links"]
-    assert not {"message", "content", "id"} & {p["field"] for p in alarm["links"] + log["links"]}
-    view, (raw, missing, wrong, ok) = _group(
-        op, view, (SEARCH, dict(query="B81")), (SEARCH, dict(query="南区 复测")),
-        (LINK, dict(device, field="id")), (SEARCH, dict(query="南区 验收")))
-    assert raw["status"] == missing["status"] == "source_condition_required"
-    assert wrong["status"] == "invalid_arguments" and device in wrong["links"]
-    assert raw["canRevise"] and raw["executed"] is False and device in raw["links"]
-    assert ok["status"] == "succeeded" and sent == [dict(query="南区 验收")]
-    _, (matched, listed) = _group(op, view, (LINK, device), (LINK, project))
-    assert all(item["match"]["operation"] == "search" for item in [matched, listed])
-    assert sent[1:] == [dict(query="B81"), dict(keyword="J31")]
+    device = alarm["result"]["items"][0]["deviceCode"]
+    project = log["result"]["items"][0]["projectCode"]
+    assert device == "B81" and project == "J31" and "links" not in alarm and "links" not in log
+    derived = "配电故障回访"
+    assert all(derived not in text for text in (X12, str(alarm), str(log)))
+    view, (raw, extra, wrong, ok) = _group(
+        op, view, (SEARCH, dict(query=device)), (SEARCH, dict(query=derived)),
+        (SEARCH, dict(query=device, field="id")), (SEARCH, dict(query="南区 验收")))
+    assert raw["status"] == extra["status"] == ok["status"] == "succeeded"
+    assert wrong["status"] == "invalid_arguments" and not wrong["executed"]
+    _, (cached, listed) = _group(op, view, (SEARCH, dict(query=device)),
+                                 ("yuque_document_catalog", dict(keyword=project)))
+    assert cached["status"] == listed["status"] == "succeeded"
+    assert sent == [dict(query="B81"), dict(query=derived), dict(query="南区 验收"), dict(keyword="J31")]
 
 
-@pytest.mark.parametrize("requested,allowed", [
-    ("复核 状态", True), ("状态 复核", True), ("海港 W-317", True), ("W-31", False), ("317", False),
-    ("海港 查", False), ("海港 海港", False), ("海港状态", False), ("海港 未给词", False),
-    ("海港 Q129", False), ("海港 F-28", False), ("海港 R56", False),
+@pytest.mark.parametrize("requested", [
+    "复核 状态", "状态 复核", "海港 W-317", "W-31", "317",
+    "海港 查", "海港 海港", "海港状态", "海港 未给词",
+    "海港 Q129", "海港 F-28", "海港 R56",
 ])
-def test_terms_are_whole_original_conditions_not_guessed_ids(requested, allowed):
-    prompt = "到语雀复核海港的设备 W-317 的状态。备注“Q129”，口令=F-28，https://example.invalid/R56"
-    state = dict(private={}, domains=["oa"], view=dict(prompt=prompt), index={SEARCH: {"parameters": {}}})
-    assert scope._foreign(state, SEARCH, dict(query=requested)) is not allowed
+def test_yuque_accepts_soft_search_terms(requested):
+    catalog.validate({SEARCH: {}}, SEARCH, {"query": requested})
+    with pytest.raises(ValueError):
+        catalog.validate({SEARCH: {}}, SEARCH, {"query": requested, "fromRef": "a" * 32})
 
 
-def test_hidden_rows_are_not_linkable_until_projected(shared, monkeypatch):
+def test_projected_rows_support_follow_up_search(shared, monkeypatch):
     service, start, _ = shared
     sent = []
 
@@ -533,12 +595,11 @@ def test_hidden_rows_are_not_linkable_until_projected(shared, monkeypatch):
     op, view = start("pi-web", "帮我找同名项目的材料，不能因同名直接判为同一项目。")
     view, (log,) = _group(op, view, (TEAM, {}))
     assert log["nextOffset"] and "J15" not in log["text"]
-    page = dict(fromRef=log["resultRef"], rowIndex=15, field="projectCode", targetTool=SEARCH, targetArgument="query")
-    view, (forged, selected) = _group(op, view, (LINK, page),
+    view, (forged, selected) = _group(op, view, ("read_result", dict(resultRef="unknown")),
                                      ("read_result", dict(resultRef=log["resultRef"], fields=["projectCode"])))
     assert forged["status"] == "invalid_arguments" and "J15" in selected["text"] and not sent
-    _, (ok, bad) = _group(op, view, (LINK, page), (LINK, dict(page, field="projectName")))
-    assert ok["match"]["operation"] == "search" and bad["status"] == "invalid_arguments"
+    _, (ok, bad) = _group(op, view, (SEARCH, dict(query="J15")), (SEARCH, dict(projectName="J15")))
+    assert ok["status"] == "succeeded" and bad["status"] == "invalid_arguments"
     assert sent == [dict(query="J15")]
 
 
@@ -562,17 +623,15 @@ def test_code_navigation_checks_receiver_argument_and_new_destination(shared, mo
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("openclaw-web", "查清问题来源，有证据不足的地方请指出。")
     view, (alarm,) = _group(op, view, (ALARM, {}))
-    rtu = next(p for p in alarm["links"] if p["targetTool"] == "smartlight_rtu_status_list")
-    view, (bad, device) = _group(op, view, (LINK, dict(rtu, targetArgument="model")), (LINK, rtu))
+    rtu = "smartlight_rtu_status_list"
+    code = alarm["result"]["items"][0]["deviceCode"]
+    view, (bad, device) = _group(op, view, (rtu, dict(query=code)), (rtu, dict(keyword=code)))
     assert bad["status"] == "invalid_arguments" and sent == [dict(keyword="R-87")]
-    follow = next(p for p in device["links"] if p["field"] == "model" and p["targetTool"] == SEARCH)
-    _, (ok,) = _group(op, view, (LINK, follow))
-    assert ok["match"]["operation"] == "search" and sent[-1] == {"query": "L-39"}
+    _, (ok,) = _group(op, view, (SEARCH, dict(query=device["result"]["items"][0]["model"])))
+    assert ok["status"] == "succeeded" and sent[-1] == {"query": "L-39"}
 
 
-def test_omitted_link_schema_can_be_loaded_and_consumed(client, monkeypatch):
-    from agentbridge.core import conversation_tool_catalog as catalog
-
+def test_omitted_search_schema_can_be_loaded_and_consumed(client, monkeypatch):
     calls = []
 
     def invoke(**kw):
@@ -591,14 +650,13 @@ def test_omitted_link_schema_can_be_loaded_and_consumed(client, monkeypatch):
     client.call(("describe", {"keys": [ALARM]}))
     alarm, = client.call((ALARM, {}))
     assert len(catalog.encode(client.reply["toolSession"])) <= budget
-    assert alarm["linkTool"] == LINK
-    client.call(("describe", alarm["loadLinkTool"]["describe"]))
-    search = next(p for p in alarm["links"] if p["targetTool"] == SEARCH)
-    docs, = client.call((LINK, search))
+    assert "links" not in alarm
+    client.call(("describe", {"keys": [SEARCH]}))
+    docs, = client.call((SEARCH, dict(query=alarm["result"]["items"][0]["deviceCode"])))
     assert docs["status"] == "succeeded" and calls == [{}, dict(query="L71")]
 
 
-def test_changed_receiver_pin_never_sends_a_typed_identifier(shared, monkeypatch):
+def test_changed_receiver_pin_never_sends_a_new_query(shared, monkeypatch):
     from tests.test_native_cross_endpoint import _checked
     from uuid import uuid4
 
@@ -612,15 +670,16 @@ def test_changed_receiver_pin_never_sends_a_typed_identifier(shared, monkeypatch
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("nanobot-web", "查看最新设备故障及相关资料")
     view, (first,) = _group(op, view, (ALARM, {}))
-    search = next(p for p in first["links"] if p["targetTool"] == SEARCH)
+    view, _ = _group(op, view, (SEARCH, dict(query="故障")))
     proof = _checked(op, view)
     monkeypatch.setattr("agentbridge.core.conversation_tool_yuque.pin", lambda *_: "other-generation")
     response = op("toolStep", **proof, batchId=uuid4().hex, calls=[
-        dict(nativeId=uuid4().hex, callId=uuid4().hex, key=LINK, args=search)])
-    assert not response.get("allowed") and called == ["smartlight.alarm.list"]
+        dict(nativeId=uuid4().hex, callId=uuid4().hex, key=SEARCH,
+             args=dict(query=first["result"]["items"][0]["deviceCode"]))])
+    assert not response.get("allowed") and called == ["smartlight.alarm.list", "yuque.document.search"]
 
 
-def test_same_group_results_cannot_satisfy_a_guessed_binding(shared, monkeypatch):
+def test_same_group_results_cannot_satisfy_a_guessed_reference(shared, monkeypatch):
     service, start, _ = shared
     sent = []
 
@@ -630,13 +689,12 @@ def test_same_group_results_cannot_satisfy_a_guessed_binding(shared, monkeypatch
 
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("pi-web", "核对项目材料")
-    guessed = dict(fromRef="a" * 32, rowIndex=0, field="projectCode", targetTool=SEARCH, targetArgument="query")
-    _, (source, invalid) = _group(op, view, (TEAM, {}), (LINK, guessed))
-    assert "links" in source and "links" not in invalid and invalid["status"] == "invalid_arguments"
+    _, (source, invalid) = _group(op, view, (TEAM, {}), ("read_result", dict(resultRef="a" * 32)))
+    assert source["status"] == "succeeded" and invalid["status"] == "invalid_arguments"
     assert sent == ["taihua.work_log.team.list"]
 
 
-def test_same_name_stale_page_cannot_authorize_a_new_search(shared, monkeypatch):
+def test_same_name_fresh_version_controls_new_search(shared, monkeypatch):
     from tests.test_native_cross_endpoint import _finish
 
     service, start, _ = shared
@@ -655,22 +713,21 @@ def test_same_name_stale_page_cannot_authorize_a_new_search(shared, monkeypatch)
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("pi-web", "查泰华同名工程")
     view, (old,) = _group(op, view, (links.PROJECT, {}))
-    old_path = next(p for p in old["links"] if p["field"] == "code" and p["targetTool"] == SEARCH)
     _finish(op, view, "已核实上一轮项目。")
     op, view = start("openclaw-telegram", "重新查泰华同名工程及配套材料。")
     view, (new,) = _group(op, view, (links.PROJECT, {}))
-    new_path = next(p for p in new["links"] if p["field"] == "code" and p["targetTool"] == SEARCH)
-    _, (old_link, stale, ok) = _group(op, view, (LINK, old["result"]["items"][0]["link"]),
-                                      (LINK, old_path), (LINK, new_path))
-    assert old_link["status"] == stale["status"] == "invalid_arguments"
-    assert ok["match"]["operation"] == "search" and sent == [dict(query="Y35")]
+    assert old["resultRef"] != new["resultRef"]
+    _, (stale, ok) = _group(op, view, ("read_result", dict(resultRef=old["resultRef"])),
+                             (SEARCH, dict(query=new["result"]["items"][0]["code"])))
+    assert stale["status"] == "invalid_arguments"
+    assert ok["status"] == "succeeded" and sent == [dict(query="Y35")]
 
 
 @pytest.mark.parametrize("restriction", [
     "不得在语雀检索设备型号", "不要在语雀里查设备型号", "设备型号不得去知识库里搜索",
     "不得在 Yuque 中用型号检索", "型号禁止作为语雀目录的检索条件",
 ])
-def test_restricted_destination_keeps_model_out_of_all_search_paths(shared, monkeypatch, restriction):
+def test_soft_destination_phrases_do_not_narrow_authorized_reads(shared, monkeypatch, restriction):
     service, start, _ = shared
     sent = []
 
@@ -687,13 +744,11 @@ def test_restricted_destination_keeps_model_out_of_all_search_paths(shared, monk
     op, view = start("nanobot-web", "查智慧照明 RTU 编号17，再查语雀手册，" + restriction)
     view, (asset,) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")))
     assert "link" not in asset["result"]["detail"]
-    typed = dict(fromRef=asset["resultRef"], rowIndex=0, field="model", targetTool=SEARCH, targetArgument="query")
-    listing = dict(typed, targetTool="yuque_document_catalog", targetArgument="keyword")
-    _, (ruled_out, catalog_ban, raw) = _group(op, view, (LINK, typed), (LINK, listing), (SEARCH, dict(query="M17")))
-    for output in (asset, ruled_out, catalog_ban, raw):
-        assert not any(link["targetTool"] in links.DOCUMENT_LISTS for link in output.get("links", ()))
-    assert ruled_out["status"] == catalog_ban["status"] == "invalid_arguments"
-    assert raw["status"] == "source_condition_required" and sent == []
+    model = asset["result"]["detail"]["model"]
+    _, (search, listing) = _group(op, view, (SEARCH, dict(query=model)),
+                                  ("yuque_document_catalog", dict(keyword=model)))
+    assert search["status"] == listing["status"] == "succeeded"
+    assert sent == [dict(query="M17"), dict(keyword="M17")]
 
 
 @pytest.mark.parametrize("restriction,terms", [
@@ -702,7 +757,7 @@ def test_restricted_destination_keeps_model_out_of_all_search_paths(shared, monk
     ("不要将南区带到语雀", "验收 南区"),
     ("语雀里禁用项目编码 B81", "B81"),
 ])
-def test_prohibition_overrides_positive_search_terms(shared, monkeypatch, restriction, terms):
+def test_soft_phrases_do_not_override_natural_search_terms(shared, monkeypatch, restriction, terms):
     service, start, _ = shared
     sent = []
 
@@ -717,13 +772,13 @@ def test_prohibition_overrides_positive_search_terms(shared, monkeypatch, restri
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("pi-web", "请结合 OA 待办、语雀材料核实 M17 B81 南区 验收，核实交付日期。" + restriction)
     view, (direct, _) = _group(op, view, (SEARCH, dict(query=terms)), (OA, {}))
-    _, (bad, listing, ok) = _group(op, view, (SEARCH, dict(query=terms)),
+    _, (cached, listing, ok) = _group(op, view, (SEARCH, dict(query=terms)),
                                    ("yuque_document_catalog", dict(keyword=terms)), (SEARCH, dict(query="交付 日期")))
-    assert {x["status"] for x in (direct, bad, listing)} == {"source_condition_required"}
-    assert ok["status"] == "succeeded" and sent == [dict(query="交付 日期")]
+    assert {x["status"] for x in (direct, cached, listing, ok)} == {"succeeded"}
+    assert sent == [dict(query=terms), dict(keyword=terms), dict(query="交付 日期")]
 
 
-def test_restricted_field_cannot_be_relabelled_or_repeated_verbatim(shared, monkeypatch):
+def test_same_code_in_different_sources_remains_a_search_term(shared, monkeypatch):
     service, start, _ = shared
     sent = []
 
@@ -741,31 +796,19 @@ def test_restricted_field_cannot_be_relabelled_or_repeated_verbatim(shared, monk
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start("openclaw-web", "核实智慧照明 RTU 17 的型号 M17，查泰华项目。不要在语雀检索型号。")
     view, (_, project) = _group(op, view, (ASSET, dict(asset_type="rtu", asset_id="17")), (links.PROJECT, {}))
-    ref = dict(fromRef=project["resultRef"], rowIndex=0, field="code", targetTool=SEARCH, targetArgument="query")
-    _, (raw, relabelled, other) = _group(op, view, (SEARCH, dict(query="M17")), (LINK, ref),
-                                         (LINK, dict(ref, field="name")))
-    assert raw["status"] == "source_condition_required" and relabelled["status"] == "invalid_arguments"
-    assert other["match"]["operation"] == "search" and sent == [dict(query="西堤工程")]
+    item = project["result"]["items"][0]
+    view, (raw,) = _group(op, view, (SEARCH, dict(query="M17")))
+    _, (cached, other) = _group(op, view, (SEARCH, dict(query=item["code"])), (SEARCH, dict(query=item["name"])))
+    assert raw["status"] == cached["status"] == other["status"] == "succeeded"
+    assert "match" not in raw and sent == [dict(query="M17"), dict(query="西堤工程")]
 
 
-def test_denied_literal_covers_every_keyword_receiver_and_relabelled_column():
-    for tool, fields in links._RECEIVERS.items():
-        if tool == links.READ:
-            continue
-        destination = dict(yuque="语雀", taihua="泰华", smartlight="智慧照明")[tool.split("_")[0]]
-        for argument, kinds in fields.items():
-            source, collection, field = next(
-                (key, collection, field) for key, (collection, columns) in links._FIELDS.items()
-                for field, kind in columns.items() if kind in kinds)
-            state = dict(view=dict(prompt=f"请核对 M17，禁止在{destination}检索 M17。", groups=[], tools=[]),
-                         route=dict(autonomy=True, host="pi"), private={}, index={tool: {}, source: {}, LINK: {}},
-                         fieldSources={"r": source}, shownFields={"r": {field: [0]}},
-                         refs={"r": json.dumps(dict(result={collection: [{field: "M17"}]}))})
-            with patch.object(links.catalog, "pin", return_value="bound"):
-                links.prepare(None, None, None, state)
-            assert scope._foreign(state, tool, {argument: "M17"})
-            assert not links.permits_search(state, tool, {argument: "M17"})
-            assert not links._permitted_value(state, tool, "M17")
-            with pytest.raises(ValueError):
-                links.mapping(state, dict(fromRef="r", rowIndex=0, field=field, targetTool=tool,
-                                          targetArgument=argument))
+@pytest.mark.parametrize("tool,argument", [
+    (SEARCH, "query"), ("yuque_document_catalog", "keyword"), (links.PROJECT, "keyword"),
+    ("smartlight_rtu_status_list", "keyword"), ("smartlight_maintenance_record_list", "keyword"),
+])
+def test_receiver_validates_natural_arguments_and_rejects_mapping_fields(tool, argument):
+    args = {argument: "M17"}
+    catalog.validate({tool: {}}, tool, args)
+    with pytest.raises(ValueError):
+        catalog.validate({tool: {}}, tool, dict(args, targetTool=tool, targetArgument=argument))

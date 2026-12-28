@@ -28,6 +28,24 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS conversation_tool_sources(
           turn TEXT NOT NULL, step INTEGER NOT NULL, ordinal INTEGER NOT NULL, sealed BLOB NOT NULL,
           PRIMARY KEY(turn,step,ordinal));
+        CREATE TABLE IF NOT EXISTS conversation_result_versions(
+          result_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+          turn TEXT NOT NULL REFERENCES conversation_turns(id),
+          call_id TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot>=0),
+          kind TEXT NOT NULL, sealed BLOB NOT NULL, digest TEXT NOT NULL,
+          created REAL NOT NULL, expires REAL NOT NULL CHECK(expires>created),
+          PRIMARY KEY(result_id,version), UNIQUE(turn,call_id,slot),
+          FOREIGN KEY(turn,call_id) REFERENCES conversation_tool_calls(turn,call_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS crv_expiry ON conversation_result_versions(expires);
+        CREATE TABLE IF NOT EXISTS conversation_result_sources(
+          result_id TEXT NOT NULL, version INTEGER NOT NULL,
+          source_key TEXT NOT NULL, permission TEXT NOT NULL,
+          grant_revision INTEGER NOT NULL, grant_digest TEXT NOT NULL, generation TEXT NOT NULL,
+          PRIMARY KEY(result_id,version,source_key,permission),
+          FOREIGN KEY(result_id,version) REFERENCES conversation_result_versions(result_id,version) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS crs_revoke ON conversation_result_sources(source_key,generation,permission);
         CREATE TRIGGER IF NOT EXISTS conversation_tool_cleanup AFTER UPDATE OF state ON conversation_turns
         WHEN NEW.state IN ('stopped','answered')
         BEGIN

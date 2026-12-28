@@ -70,6 +70,35 @@ def client(gateway):
     return Client(gateway)
 
 
+@pytest.mark.parametrize("birth", [False, True])
+def test_web_turn_limits_bound_to_dispatch_across_retries(client, monkeypatch, birth):
+    from agentbridge.core import conversation_tool_catalog as catalog
+    view = client.start()
+    if birth:
+        view = client.read("archive", desktop=1, items=[view["activeDirectory"]], value=True,
+                           expectedRevision=view["revision"], requestKey="park")
+        assert not view["activeId"]
+    flags = dict(noHistory=True, noFetch=True, noSend=True, previewOnly=True)
+    for invalid in (None, [], {"unknown": True}, {"noSend": 1}, {"noFetch": "true"}, flags):
+        with pytest.raises(ValueError):
+            client.send(view, "controlled", turnLimits=invalid)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(
+        subject=OWNER, host="openclaw", instance=HOST["hostInstanceId"], version=HOST["hostVersion"],
+        channel="web", model="agentbridge-shared/demo", protocol="chat", mode="nativeStep", autonomy=True)]))
+    dispatch, reused = client.send(view, "controlled", turnLimits=flags)
+    assert not reused
+    assert client.send(view, "controlled", turnLimits=dict(reversed(flags.items())))[1]
+    for changed in ({}, {"turnLimits": dict(flags, noFetch=False)}):
+        with pytest.raises(WorkspaceConflictError):
+            client.send(view, "controlled", **changed)
+    with client.store._connect() as db:
+        turn = db.execute("SELECT * FROM conversation_turns WHERE dispatch=?", (dispatch["dispatch_id"],)).fetchone()
+        context = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (turn["id"],)).fetchone()
+        assert json.loads(context["options"])["turnLimits"] == flags
+        assert json.loads(context["sources"]) == [] and context["selected"] is None
+        assert db.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0] == 1
+
+
 def test_one_invitation_does_not_grant_future_history_or_leak_the_active_title(client):
     a = client.start()
     assert not next(e for e in a["endpoints"] if e["channel"]=="telegram")["approved"]

@@ -25,7 +25,7 @@ NEEDED = "smartlight.status.read"
 def reads(shared, monkeypatch):
     service, start, visible = shared
     calls = []
-    for system in ("smartlight", "oa", "taihua"):
+    for system in ("smartlight", "oa", "taihua", "yuque"):
         session = service.sessions.get_or_create(user_subject=OWNER, system_id=system, expected_principal_ref=OWNER)
         service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
 
@@ -60,8 +60,13 @@ def _read(lab, key=READ, args=None, *, show=True):
     return op, result["resultRef"]
 
 
-def _saved(lab):
+def _saved(lab, *, legacy=False):
     with lab.store._connect() as db:
+        if not legacy:
+            data = db.execute("""SELECT * FROM conversation_result_versions JOIN conversation_result_sources
+                                USING(result_id,version) WHERE turn=?""", (lab.reply["turnId"],)).fetchall()
+            assert data
+            return [tuple(r) for r in data]
         r = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (lab.reply["turnId"],)).fetchone()
         return receipts.unseal(lab.service, dict(turn="resume/" + r["turn"], sealed=r["sealed"]))
 
@@ -113,11 +118,8 @@ def test_reauthorization_requires_continuity_and_original_receipts(reads, monkey
             token = conversations.endpoints(db, OWNER)["pi-web"]["credential"]
         McpIdentityTokenStore(service.db_path).revoke(token)
     elif scenario == "unknown_proof":
-        saved = _saved(reads)
-        del saved["revalidation"]
         with store_transaction(reads.store) as db:
-            db.execute("UPDATE conversation_tool_resume SET sealed=? WHERE turn=?",
-                       (receipts.seal(service, "resume/" + tid, saved), tid))
+            db.execute("DELETE FROM conversation_result_sources")
     elif scenario == "grant_gap":
         _change(reads)
         with store_transaction(reads.store) as db:
@@ -126,7 +128,7 @@ def test_reauthorization_requires_continuity_and_original_receipts(reads, monkey
     elif scenario in {"expired", "principal", "other_subject", "tampered_calls"}:
         with store_transaction(reads.store) as db:
             if scenario == "expired":
-                db.execute("UPDATE conversation_tool_resume SET expires=0")
+                db.execute("UPDATE conversation_result_versions SET expires=expires-86400,created=created-86400")
             elif scenario == "principal":
                 db.execute("UPDATE sessions SET downstream_principal_ref='someone' WHERE system_id='smartlight'")
             elif scenario == "other_subject":
@@ -159,7 +161,7 @@ def test_renewal_drops_oa_watch_and_prepare_targets(reads, monkeypatch):
     monkeypatch.setattr(reads.service, "invoke", lambda **kw: dict(status="succeeded", result=dict(
         collection="sent", items=[dict(title="X-174", affair_id="a123", date="2026-10-15")])))
     _read(reads, "oa_workflow_sent_list")
-    saved = _saved(reads)
+    saved = _saved(reads, legacy=True)
     old, = saved["proposals"]
     _change(reads, OTHER)
     op, view = reads.start("nanobot-telegram", "再看看刚才的结果")
@@ -169,3 +171,178 @@ def test_renewal_drops_oa_watch_and_prepare_targets(reads, monkeypatch):
         state = receipts.unseal(reads.service, receipts.run(db, view["turnId"]))
     assert "proposalRows" not in state["private"] and "resume" not in state["private"]
     _finish(op, view, "已查看记录。")
+
+
+@pytest.mark.parametrize("source,destination", [("pi-web", "nanobot-telegram"), ("openclaw-telegram", "pi-web")])
+@pytest.mark.parametrize("suffix", ["", "不要改稿。", "不要查语雀。", "不读详情。", "不保存。"])
+def test_count_only_then_recover_unquoted_field_without_fetch(reads, source, destination, suffix):
+    op, view = reads.start(source, "查看照明设备列表，只答数量。" + suffix)
+    view, (current,) = _group(op, view, (READ, {}))
+    assert current["result"]["items"][0]["model"] == "X-174"
+    answer = "共 1 项。"
+    _finish(op, view, answer)
+    reads.reply = view
+    if source.endswith("web"):
+        mark_rendered(reads)
+    else:
+        assert op("present", answerHash=_hash(answer), messageIds=[reads.start.next_message()],
+                  complete=True, presentationVersion=2, partCount=1)["allowed"]
+    with reads.store._connect() as db:
+        assert receipts.run(db, view["turnId"])["sealed"] is None
+    op, view = reads.start(destination, "刚才的型号？", turn_limits={"noFetch": True})
+    assert "X-174" not in str(view)
+    names = {t["name"] for t in view["toolSession"]["tools"]}
+    assert "read_result" in names and not names & {READ, OA, SEARCH}
+    view, (listed,) = _group(op, view, ("list_results", {}))
+    entry, = listed["result"]["items"]
+    assert entry["version"] == 1 and entry["historical"] and entry["resultRef"] != current["resultRef"]
+    view, (value,) = _group(op, view, ("read_result", {"resultRef": entry["resultRef"]}))
+    assert "X-174" in value["text"]
+    _finish(op, view, ANSWER)
+    assert reads.calls == ["smartlight.rtu.status.list"]
+
+
+def test_no_history_skips_capture_without_losing_fresh_results(reads, monkeypatch):
+    from agentbridge.core import conversation_context as ctx, conversation_memory as memory
+    _, old = _read(reads)
+
+    def forbidden(*a, **kw):
+        pytest.fail("noHistory touched an earlier source")
+
+    with monkeypatch.context() as scoped:
+        for module, name in ((ctx.presentation, "private"), (ctx.web, "capture"), (ctx.task_focus, "capture"),
+                             (memory, "intake"), (memory, "capture_project"), (memory, "projection")):
+            scoped.setattr(module, name, forbidden)
+        op, view = reads.start("nanobot-telegram", "查照明列表。", turn_limits=dict(noHistory=True))
+        assert not view["toolSession"]["history"] and "X-174" not in str(view)
+        view, (old_page,) = _group(op, view, ("read_result", dict(resultRef=old)))
+        assert old_page["status"] == "invalid_arguments"
+        view, (new,) = _group(op, view, (READ, {}))
+        assert "X-174" in str(new["result"])
+        _finish(op, view, "本次 1 项。")
+        assert op("present", answerHash=_hash("本次 1 项。"), messageIds=[reads.start.next_message()],
+                  complete=True, presentationVersion=2, partCount=1)["allowed"]
+    op, view = reads.start("pi-web", "复核型号。", turn_limits=dict(noFetch=True))
+    view, (listing,) = _group(op, view, ("list_results", {}))
+    entry, = listing["result"]["items"]
+    assert entry["version"] == 2
+    view, (result,) = _group(op, view, ("read_result", dict(resultRef=entry["resultRef"])))
+    assert "X-174" in result["text"] and len(reads.calls) == 2
+
+
+@pytest.mark.parametrize("loss", ["erase", "stop", "revoke"])
+def test_new_version_per_refresh_and_cascading_cleanup(reads, loss):
+    op, view = reads.start("pi-web", "核对读数。")
+    tid = view["turnId"]
+    for args in ({}, {"refresh": True}):
+        view, (item,) = _group(op, view, (READ, args))
+        assert item["status"] == "succeeded"
+    assert len(reads.calls) == 2
+    with store_transaction(reads.store) as db:
+        rows = db.execute("""SELECT result_id,version,kind,digest,result_hash,sealed FROM conversation_result_versions
+            JOIN conversation_tool_calls USING(turn,call_id) WHERE turn=? ORDER BY version""", (tid,)).fetchall()
+        assert len(rows) == 2 and rows[0][0] == rows[1][0]
+        assert [r[1] for r in rows] == [1, 2] and all(r[2] == READ and r[3] == r[4] for r in rows)
+        assert db.execute("SELECT count(*) FROM conversation_result_sources").fetchone()[0] == 2
+        if loss == "erase":
+            receipts.erase(db, db.execute("SELECT conversation FROM conversation_turns WHERE id=?", (tid,)).fetchone()[0])
+        elif loss == "stop":
+            conversations.stop_turns(db, "id=?", (tid,))
+    if loss == "revoke":
+        _finish(op, view, "核对结束。")
+        _change(reads, NEEDED)
+        _change(reads)
+    with reads.store._connect() as db:
+        for table in ("conversation_result_versions", "conversation_result_sources"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_derived_projection_inherits_source_union_and_earliest_expiry(reads):
+    op, view = reads.start("pi-web", "对照设备和手册。")
+    view, (light, doc) = _group(op, view, (READ, {}), (SEARCH, dict(query="手册")))
+    view, (joined,) = _group(op, view, ("analyze_results", dict(
+        resultRef=light["resultRef"], rightRef=doc["resultRef"], leftKey="model", rightKey="title", join="left")))
+    assert joined["result"]["counts"]["joinedRows"] == 1
+    _finish(op, view, "仅作对照。")
+    with reads.store._connect() as db:
+        deps = db.execute("""SELECT source_key,expires FROM conversation_result_sources
+            JOIN conversation_result_versions USING(result_id,version) WHERE kind='analyze_results'""").fetchall()
+        assert {r[0] for r in deps} == {"smartlight", "yuque"}
+        earliest = db.execute("SELECT min(expires) FROM conversation_result_versions WHERE kind!='analyze_results'").fetchone()[0]
+        assert all(r[1] == earliest for r in deps)
+    _change(reads, NEEDED)
+    with reads.store._connect() as db:
+        assert [r[0] for r in db.execute("SELECT kind FROM conversation_result_versions")] == [SEARCH]
+
+
+def test_main_database_foreign_keys_on_new_reused_and_borrowed_writers(reads, monkeypatch):
+    import sqlite3
+    from agentbridge.core import sqlite_pool
+    monkeypatch.setenv("AGENTBRIDGE_SQLITE_POOL", "1")
+    path = reads.store.db_path
+    sqlite_pool.close_pooled_connections(path)
+    with reads.store._connect() as fresh:
+        assert fresh.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    with sqlite_pool.sqlite_connection(path, foreign_keys=False) as idle:
+        assert fresh is idle and idle.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+    with store_transaction(reads.store) as owned, store_transaction(reads.store, owned) as borrowed:
+        assert fresh is borrowed and borrowed.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError):
+            borrowed.execute("INSERT INTO conversation_result_sources VALUES('missing',1,'x','y',1,'u','v')")
+    with sqlite_pool.sqlite_connection(path, foreign_keys=False) as legacy:
+        legacy.execute("BEGIN")
+        with pytest.raises(ValueError, match="foreign keys"), store_transaction(reads.store, legacy):
+            pytest.fail("inactive enforcement")
+
+
+def test_cached_call_proves_the_same_output_after_unrelated_revision(reads):
+    op, view = reads.start("pi-web", "复核同一设备。")
+    for _ in range(2):
+        view, (item,) = _group(op, view, (READ, {}))
+        assert "X-174" in str(item)
+    _finish(op, view, ANSWER)
+    reads.reply = view
+    mark_rendered(reads)
+    _change(reads, OTHER)
+    op, view = reads.start("nanobot-telegram", "复核型号。", turn_limits=dict(noFetch=True))
+    view, (listing,) = _group(op, view, ("list_results", {}))
+    item, = listing["result"]["items"]
+    assert item["source"] == READ and item["historical"] and len(reads.calls) == 1
+
+
+def test_local_analysis_reusable_without_a_new_session_pin(reads):
+    _read(reads)
+    op, view = reads.start("pi-web", "整理型号。", turn_limits=dict(noFetch=True))
+    ref, = re.findall(r'"resultRef":"([a-f0-9]+)"', view["toolSession"]["system"])
+    view, (out,) = _group(op, view, ("analyze_results", dict(resultRef=ref, fields=["model"])))
+    assert "X-174" in str(out["result"])
+    _finish(op, view, "已整理。")
+    reads.reply = view
+    mark_rendered(reads)
+    op, view = reads.start("nanobot-telegram", "复核整理结果。", turn_limits=dict(noFetch=True))
+    view, (listing,) = _group(op, view, ("list_results", {}))
+    item, = listing["result"]["items"]
+    assert item["source"] == "analyze_results"
+    view, (result,) = _group(op, view, ("read_result", dict(resultRef=item["resultRef"])))
+    assert "X-174" in result["text"] and len(reads.calls) == 1
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_history_free_fresh_results_belong_to_the_unchanged_project(reads, switch):
+    from tests.test_native_context_decisions import _project, _setting
+    with reads.store._connect() as db:
+        reads.cid = conversations.cursor(db, OWNER)["active"]
+    _project(reads)
+    op, view = reads.start("pi-web", "查设备。", turn_limits=dict(noHistory=True))
+    assert "自然周" not in str(view)
+    view, (item,) = _group(op, view, (READ, {}))
+    _finish(op, view, "设备 1 台。")
+    reads.reply = view
+    mark_rendered(reads)
+    if switch:
+        _setting(reads, "createProject", label="新项目")
+    op, view = reads.start("nanobot-telegram", "复核型号。", turn_limits=dict(noFetch=True))
+    view, (listing,) = _group(op, view, ("list_results", {}))
+    assert bool(listing["result"]["items"]) is not switch
+    assert len(reads.calls) == 1

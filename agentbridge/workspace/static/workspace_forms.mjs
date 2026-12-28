@@ -88,6 +88,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   function renderComposerTrial() {
     const trial = state.composerSkillTrial;
     const shared = Boolean(state.conversation?.activeId);
+    $("#turn-limits").hidden = !shared || Boolean(trial || state.conversationBlocked);
     const card = $("#composer-skill-trial");
     if (skillPicker) $("#composer-skill-picker").hidden = Boolean(trial);
     card.replaceChildren();
@@ -403,6 +404,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       (attachments.length > 0 ? state.conversation?.activeId ? "上传共享附件" : "请处理附加图片中的内容。" : "");
     if (!message) return;
     const shared = Boolean(state.conversation?.activeId);
+    if (form.querySelector?.("#turn-limits input:checked") && (!shared || trial || attachments.length)) {
+      toast("本轮限制仅用于会话文字提问，请移除附件或取消短试用。", true);
+      return;
+    }
     if (shared && !webpEntry(state) && attachments.some(item => item.mimeType === "image/webp")) {
       toast("当前入口不支持共享 WebP 图片，请返回原入口或移除后重新选择。", true);
       return;

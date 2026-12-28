@@ -124,12 +124,13 @@ def test_recent_log_is_not_an_implicit_target_of_an_unresolved_request(client, m
     from tests.support.native_tool_scenarios import mark_rendered
 
     rule = dict(client.rule, database=True, oa=True, smartlight=True, autonomy=True)
-    monkeypatch.setenv(catalog.ROUTES, json.dumps([rule]))
+    # Seed a historical skill receipt using the legacy route, then switch to native.
     bound = f"只使用技能 ID：log-review@{VERSION}，模式：review，来源：synthetic_logs，请求：" + B17
     opened = client.open(bound)
     assert _check(client, opened) and len(client.reads) == 1
     _finish(client, opened, "当日完成联调。")
     mark_rendered(client)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([rule]))
     view = client.open(question)["toolSession"]
     assert view["prompt"] == question
     assert {"oa_workflow_done_list", "smartlight_alarm_list"} <= {t["name"] for t in view["tools"]}

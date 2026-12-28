@@ -195,6 +195,7 @@ class SkillStore:
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
+        db.execute("PRAGMA foreign_keys=ON")
         db.row_factory = sqlite3.Row
         return db
 
@@ -204,7 +205,7 @@ class SkillStore:
 
         # Match store_transaction's connection ownership contract. Shared
         # transactions remain owned and committed by the caller.
-        with sqlite_connection(self.db_path, timeout=30) as db:
+        with sqlite_connection(self.db_path, timeout=30, foreign_keys=True) as db:
             yield db
 
     def current(self, sid, connection=None):

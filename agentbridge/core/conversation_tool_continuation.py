@@ -55,6 +55,11 @@ def load(db, service, row, parent, audience, *, historical=False, snapshots_only
             or not decisions.permitted(db, service, parent, {"audience": row["channel"]})):
         return
     tid = parent["id"]
+    if snapshots_only:
+        from .conversation_tool_resources import projections
+        value = projections(db, service, parent)
+        if value:
+            return value if _authorized(db, service, row, parent, value) else None
     record = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (tid,)).fetchone()
     if not record or record["expires"] <= time.time():
         return
@@ -76,6 +81,9 @@ def load(db, service, row, parent, audience, *, historical=False, snapshots_only
 def proof(db, parent, value):
     from .conversation_tool_links import dependencies
     tid = parent["id"]
+    if "renewedPins" in value:
+        return dict(parent=tid, pins=value["renewedPins"], binding=value["binding"], grant=value["grant"],
+                    versions=[pair for _, _, pair in value["snapshots"]])
     if "renewedPin" in value:
         return dict(parent=tid, pins=[value["renewedPin"]], binding=value["binding"], grant=value["grant"])
     pins = []
@@ -111,6 +119,11 @@ def validate(db, service, row, data):
     target = conv.endpoints(db, row["subject"]).get(row["endpoint"])
     if not target:
         raise PermissionError
+    if data.get("versions"):
+        from .conversation_tool_resources import projections
+        value = projections(db, service, parent)
+        if not value or data["versions"] != [pair for _, _, pair in value["snapshots"]]:
+            raise PermissionError
     for domain, stamp in data["pins"]:
         if catalog.pin(service, row["subject"], target["credential"], domain, row["host"]) != stamp:
             raise PermissionError

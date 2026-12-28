@@ -66,10 +66,9 @@ class NativeEffect:
         from .conversation_decisions import digest
         from .conversation_tool_proposal import _claim
         current, state = _live(db, self.service, self.host, self.credential, self.group)
-        return (state["route"].get("autonomy") and not state.get("independentOnly")
-                and not state.get("isolated") and not state.get("analysisTools")
+        return (state["route"].get("autonomy") and not state.get("analysisTools")
                 and current["run"] == self.run and current["prompt"] == self.message
-                and current["input_hash"] == digest(self.message.strip())
+                and state.get("bodyHash", current["input_hash"]) == digest(self.message.strip())
                 and self.row == _claim(db, current).row)
 
 
@@ -125,14 +124,15 @@ def _initial_catalog(view, budget):
     view["system"] += "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
 
 
-def start(db, service, claim, history, notes, *, unresolved=False):
+def start(db, service, claim, history, notes):
     row = claim.row
     subject, route, token = row["subject"], row["tool_route"], row["tool_token"]
     catalog.verify(service, subject, row["tool_host"], token)
-    from .conversation_tool_constraints import compile_limits
-    limits = compile_limits(route, claim.message)
+    options = row.get("context", {}).get("options", {})
+    limits = options.get("turnLimits", {})
     tools = catalog.definitions(service, subject, token, route, limits=limits)
-    audience = catalog.audience(service, token, tools, route, claim.message)
+    audience = (row.get("tool_history") if route.get("autonomy") else None) or catalog.audience(
+        service, token, tools, route, claim.message)
     if not receipts.can_receive(db, row["id"], audience):
         raise PermissionError
     stamp = catalog.digest(service.skill_catalog_stamps(subject))
@@ -163,37 +163,15 @@ def start(db, service, claim, history, notes, *, unresolved=False):
             state["private"]["databaseHistory"] = True
         if state["reference"]:
             state["private"]["contextSource"] = True
-        view["system"] += ("\n可独立查询多个授权系统，再对照结果。跨系统传值须引用获准的 link，"
-                           "不能转发材料原文。resultRef 是已查结果的本轮引用，可用于复查和本地分析。"
-                           "fieldRoles 标明相应字段的含义。可用 list_results 找回移出窗口的结果。"
-                           "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。"
-                           "按需给出可核对的依据，不展示内部引用。")
-    if limits.get("preview"):
-        state.update(independentOnly=True, previewOnly=True)
-        view["system"] += "\n试填只在本地预检，不建卡、不提交。"
-        if limits["sources"]:
-            state.update(sourceScope=True, scopedLinks=True)
-            links.prepare(service, subject, token, state)
-    elif limits.get("sources"):
-        state.update(independentOnly=True, sourceScope=True, scopedLinks=True)
-        links.prepare(service, subject, token, state)
-        view["system"] += "\n仅可在本轮允许的来源和字段范围内只读查询。"
-        if unresolved:
-            view["system"] += "原引用或办理目标未能核实，请说明哪些部分没有处理。"
-    elif unresolved:
-        if not autonomy or domains or history:
-            raise PermissionError
-        state.update(independentOnly=True, scopedLinks=True)
-        if row.get("no_history"):
-            view["system"] += "\n本轮不使用历史记录。只按本轮请求在授权范围内读取。"
-        elif row.get("methods_disabled"):
-            view["system"] += "\n本轮禁用助手，仅可直接查证，不执行助手、办理或修改。"
-        else:
-            view["system"] += ("\n原引用、办理目标或复合操作未能唯一核实。本轮不办理、不改稿、不使用原清单。"
-                               "仅完成原话中明确且不依赖缺失材料的独立查询，没有独立请求时只追问缺项。"
-                               "说明哪些部分没有处理。")
-        links.prepare(service, subject, token, state)
-    elif row.get("draft_action"):
+        view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
+                           "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
+                           "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
+    if "bodyHash" in options:
+        state["bodyHash"] = options["bodyHash"]
+    if limits:
+        labels = dict(noHistory="禁历史", noFetch="禁回源，仅能使用本地结果", noSend="禁外发", previewOnly="仅预览")
+        view["system"] += "\n本人为本轮设置了" + "、".join(labels[k] for k in limits) + "。"
+    if row.get("draft_action"):
         from . import conversation_tool_authoring as authoring, conversation_tool_drafts as drafts
         if domains - {"authoring"}:
             raise PermissionError
@@ -209,20 +187,22 @@ def start(db, service, claim, history, notes, *, unresolved=False):
     elif row.get("media_lookup"):
         from . import conversation_media_lookup
         conversation_media_lookup.restrict(state, row["media_lookup"])
-    elif (not autonomy and choices.restore(db, service, row, state, token)
-          or progress.start(db, service, row, state, audience)):
+    elif not autonomy and (choices.restore(db, service, row, state, token)
+                           or progress.start(db, service, row, state, audience)):
         pass  # A constrained continuation replaces general tool discovery.
     elif not autonomy and receipts.joined(db, tid):
         state["private"]["joined"] = True
         state["indexSummaryOnly"] = True
     else:
-        links.prepare(service, subject, token, state)
-        resume.restore(db, service, row, state, audience=audience)
+        if not autonomy:
+            links.prepare(service, subject, token, state)
+        if not limits.get("noHistory"):
+            resume.restore(db, service, row, state, audience=audience)
         if autonomy and route.get("trustedPrepare"):
             from . import conversation_tool_proposal
             conversation_tool_proposal.restore(db, service, row, state, audience)
     view["tools"] = list(catalog.visible(state).values())
-    if (not state.get("independentOnly") and not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
+    if (not limits.get("noHistory") and not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
             and any(t["name"] == "yuque_document_read" for t in tools)):
         docs = receipts.sources(db, service, tid, min(budget // 8, budget - len(catalog.encode(view)) - 256))
         if docs:
@@ -261,8 +241,12 @@ def _active(db, service, row, record, host, token):
         raise PermissionError
     catalog.verify(service, row["subject"], host, token)
     state = receipts.unseal(service, record)
-    tools = catalog.definitions(service, row["subject"], token, route, message=state["view"]["prompt"],
-                                limits=state.get("limits"))
+    from .conversation_context import options_for
+    frozen = options_for(db, row)
+    if (state.get("limits", {}) != frozen.get("turnLimits", {})
+            or state.get("bodyHash") != frozen.get("bodyHash")):
+        raise PermissionError
+    tools = catalog.definitions(service, row["subject"], token, route, limits=state.get("limits"))
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):
@@ -358,9 +342,7 @@ def operate(db, service, row, host, token, record, action, data):
             return DENIED
         if not catalog.public_mirror_text(data["answer"], maximum=40000):
             return DENIED
-        if state.get("independentOnly"):
-            pass  # No new list selection, preparation target or history snapshot.
-        elif state["private"].get("choices"):
+        if state["private"].get("choices"):
             choices.save(db, service, row, state, data["answer"])
         elif state.get("analysis"):
             progress.save(db, service, row, state, data["answer"])
@@ -463,7 +445,8 @@ def resolve(store, service, host, token, claim):
             args = reads.adapter_args(call) if reads.enabled(state) else call["args"]
             output = catalog.execute(service, host, token, row, state, call["key"], args,
                                      uuid4().hex, check_current)
-        links.offer(state, call["key"], call["args"], output)
+        if not state["route"].get("autonomy"):
+            links.offer(state, call["key"], call["args"], output)
         return output
 
     def worker(i):
@@ -479,8 +462,7 @@ def resolve(store, service, host, token, claim):
             output = {"status": "invalid_arguments"}
         with store_transaction(store) as db:
             _live(db, service, host, token, claim)
-            db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
-                  WHERE turn=? AND step=? AND ordinal=?""", (catalog.digest(output), tid, step, i))
+            resources.settle(db, service, row, state, token, claim.calls[i], output)
         return output, state["private"]
 
     try:
@@ -545,8 +527,7 @@ def resolve(store, service, host, token, claim):
                                    (receipts.seal(service, tid, current), tid))
                     else:
                         receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
-                db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
-                      WHERE turn=? AND step=? AND ordinal=?""", (catalog.digest(output), tid, step, i))
+                resources.settle(db, service, row, state, token, call, output)
                 if expiry:
                     return _advance(db, service, current, claim, [output])
             outputs.append(output)
@@ -625,9 +606,12 @@ def _advance(db, service, state, claim, outputs):
             output = dict(output, resultRef=ref)
         if ref and autonomous:
             if call["key"] != "read_result":
-                resources.register(state, ref, state.get("fieldSources", {}).get(ref, call["key"]),
-                                   step=step, ordinal=i)
-            links.annotate(state, ref, output)
+                resources.register(state, ref, call["key"], step=step, ordinal=i)
+                version = db.execute("""SELECT result_id,version FROM conversation_result_versions
+                    WHERE turn=? AND call_id=? AND slot=0""", (tid, catalog.digest(call["callId"]))).fetchone()
+                if version:
+                    state["private"].setdefault("versions", {})[ref] = list(version)
+                    state["resultIndex"][ref]["version"] = version[1]
             result = outputs[i].get("result") or {}
             if isinstance(result, dict):
                 rows = result.get("rows", result.get("items"))
@@ -637,8 +621,6 @@ def _advance(db, service, state, claim, outputs):
         group["results"].append(dict(nativeId=call["nativeId"], content=catalog.encode(output).decode()))
     view["groups"].append(group)
     view["step"] += 1
-    if autonomous:
-        reads.isolate(state, claim.calls, outputs)
     if repeated and autonomous:
         repeated = False
         if not state.get("warned"):

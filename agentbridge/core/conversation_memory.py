@@ -184,16 +184,18 @@ def _catalog(db, subject):
     }
 
 
+def scope_revision(db, cid):
+    revision = db.execute("SELECT revision FROM conversation_project_scopes WHERE conversation=?", (cid,)).fetchone()
+    return revision[0] if revision else 0
+
+
 def capture_project(db, subject, cid):
     pid = project(db, subject, cid)
     aliases = _catalog(db, subject)
-    revision = db.execute(
-        "SELECT revision FROM conversation_project_scopes WHERE conversation=?", (cid,)
-    ).fetchone()
     return {
         "project": pid,
         "projectState": "bound" if pid else "unbound",
-        "projectRevision": revision[0] if revision else 0,
+        "projectRevision": scope_revision(db, cid),
         "projectNamesVersion": common.digest(aliases) if aliases else None,
         **({"projectAlias": common.digest(aliases[pid])} if pid else {}),
     }
