@@ -38,6 +38,37 @@ def _reviewed_agent(spec):
     return model, main.get("agentDir")
 
 
+def _reviewed_openai_models(spec, model):
+    config = json.loads(Path(spec["configPath"]).read_text(encoding="utf-8-sig"))
+    provider = (config.get("models") or {}).get("providers", {}).get("openai")
+    if not isinstance(provider, dict):
+        return None
+    model_id = model.split("/", 1)[1]
+    selected = [
+        item for item in (provider.get("models") or [])
+        if isinstance(item, dict) and item.get("id") == model_id
+    ]
+    if (
+        provider.get("baseUrl") != "https://chatgpt.com/backend-api/codex"
+        or provider.get("api") != "openai-chatgpt-responses"
+        or provider.get("auth") != "oauth"
+        or provider.get("headers")
+        or len(selected) != 1
+    ):
+        raise ValueError("Reviewed OpenClaw openai provider definition does not match ChatGPT OAuth Responses")
+    return {
+        "mode": "merge",
+        "providers": {
+            "openai": {
+                "baseUrl": provider["baseUrl"],
+                "auth": "oauth",
+                "api": provider["api"],
+                "models": selected,
+            }
+        },
+    }
+
+
 def configured_model(spec: dict) -> str:
     """Read the selected model without resolving credentials or starting a host."""
     return _reviewed_agent(spec)[0]
@@ -126,6 +157,9 @@ def workspace(home: Path, spec: dict, options: Namespace):
             host.env.update(HOME=str(host.home), TMPDIR=ipc, OPENCLAW_DISABLE_BONJOUR="1")
             path = host.home / "openclaw.json"
             config = json.loads(path.read_text())
+            reviewed_models = _reviewed_openai_models(spec, model)
+            if reviewed_models:
+                config["models"] = reviewed_models
             config["tools"] = {"deny": ["*"], "elevated": {"enabled": False}}
             write_metadata(path, config)
             host.validate_host(node=node, openclaw=openclaw)

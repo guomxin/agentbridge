@@ -118,6 +118,32 @@ def test_failure_cleans_up_before_yield(runtime):
         pytest.fail("No Workspace may start before model authorization")
     release._EchoHost.start_gateway.assert_not_called()
     assert not list(home.iterdir())
+
+
+def test_forwards_reviewed_openai_oauth_model_definition(runtime, monkeypatch):
+    home, spec, options = runtime
+    cfg_path = Path(spec["configPath"])
+    data = json.loads(cfg_path.read_text())
+    data["models"] = {
+        "mode": "merge",
+        "providers": {
+            "openai": {
+                "baseUrl": "https://chatgpt.com/backend-api/codex",
+                "auth": "oauth",
+                "api": "openai-chatgpt-responses",
+                "models": [{"id": "test", "name": "Test", "api": "openai-chatgpt-responses", "input": ["text", "image"]}],
+            }
+        },
+    }
+    cfg_path.write_text(json.dumps(data))
+    host = release._EchoHost
+    gateway = host.start_gateway.return_value
+    monkeypatch.setattr(release, "_completed_echo", Mock(side_effect=[("run-" + c, "AB-" + c * 32) for c in "ab"]))
+    gateway.call.side_effect = [_turn("a"), _turn("b")]
+    with release.workspace(home, spec, options):
+        base = Path(os.environ["AGENTBRIDGE_SESSION_KEY_FILE"]).parent
+        cfg = json.loads((base / "openclaw.json").read_text())
+        assert cfg["models"]["providers"]["openai"]["models"][0]["id"] == "test"
     assert os.environ["AGENTBRIDGE_SESSION_KEY_FILE"] == "previous"
 
 
