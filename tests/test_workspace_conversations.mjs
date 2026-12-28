@@ -291,11 +291,11 @@ test("a late fetch after logout, malformed directory, or stale mutation cannot m
   assert.equal(stale.reloads.length, 0);
 });
 
-test("shared composer accepts personal attachments, sends OA pending requests as text, opens daily panel and keeps trials separate", async () => {
+test("shared composer keeps OA and daily questions in the conversation and keeps trials separate", async () => {
   const f = await fixture();
   const sent = [];
   const composer = createComposer({...f, getScope:() => f.scope, skillPicker:{},
-    executeChatMessage:message => sent.push(message), queryOaPending:assert.fail, openToday:intent=>sent.push(intent),
+    executeChatMessage:message => sent.push(message), queryOaPending:assert.fail, openToday:assert.fail,
     toast:message => f.warnings.push(message)});
   composer.renderComposerTrial();
   assert.equal(f.$("#composer-skill-picker").hidden, false);
@@ -312,9 +312,11 @@ test("shared composer accepts personal attachments, sends OA pending requests as
   f.input.value = "今日清单";
   await send();
   assert.equal(f.input.value, "");
+  f.input.value = "帮我总结今天的工作，看看还有哪些没写进日志。";
+  await send();
   f.input.value = "普通问题";
   await send();
-  assert.deepEqual(sent, ["查看我的OA待办", "today", "普通问题"]);
+  assert.deepEqual(sent, ["查看我的OA待办", "今日清单", "帮我总结今天的工作，看看还有哪些没写进日志。", "普通问题"]);
   assert.equal(f.warnings.length, 2);
   const legacy = await fixture({revision:0, activeId:null, endpoints:[], conversations:[], messages:[]});
   assert.equal(legacy.$("#conversation-open").hidden, true);

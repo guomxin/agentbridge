@@ -113,6 +113,12 @@ class Intent:
     task_selection: oa.Selection | None
     limited: bool
     conflict: bool
+    revision_conflict: bool
+
+    def missing_binding(self, unquoted):
+        """Quoted examples never supply or consume a real task selection."""
+        return bool(self.target and self.task_selection is None
+                    and _TARGET.search(re.sub(r"[^\S\n]+", "", document_text(unquoted))))
 
     def stop(self, claim):
         from .conversation_quality import direct
@@ -132,7 +138,7 @@ class Intent:
             return direct("文稿编辑已暂停，请核对原文。", "decline", "document_paused")
 
 
-def parse(message, *, allow_document_reads=False):
+def parse(message):
     from .conversation_compaction import only_current
     raw = document_text(message)
     text = re.sub(r"[^\S\n]+", "", raw)
@@ -200,7 +206,7 @@ def parse(message, *, allow_document_reads=False):
     groups = set(actions)
     # Reading evidence and producing a revision are compatible. Keep all
     # object, version, memory mutation and explicit task conflicts below.
-    combined = allow_document_reads and groups == {"read", "document"}
+    combined = groups == {"read", "document"}
     conflict = (len(groups) > 1 and not combined) or creates > 1
     if groups == {"memory", "fact"} and not re.search(r"同时|然后|并且|另[外再]", text):
         conflict = False
@@ -226,8 +232,10 @@ def parse(message, *, allow_document_reads=False):
                   or ("第" in text and "版" in text and not versions)
                   or (versions and not all(code in codes for code, _ in versions))):
         conflict = True
+    # Legacy coordinators need exclusive actions. A host can consult a source
+    # while composing a revision, but still needs an unambiguous revision base.
     return Intent(tuple(actions), next(iter(kinds), None), deny, negative, bool(targets),
-                  selection, only_current(message), conflict)
+                  selection, only_current(message), conflict or combined, conflict)
 
 
 def incompatible(message):

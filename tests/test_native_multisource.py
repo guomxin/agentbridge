@@ -283,5 +283,5 @@ def test_colliding_ids_are_comparable_but_do_not_prove_identity():
     result = catalog.execute(None, None, None, {"subject": OWNER}, state, ANALYZE,
                              dict(resultRef="a", rightRef="b", leftKey="id", rightKey="id", join="left"),
                              None, None)["result"]
-    assert result["match"]["candidatesOnly"] and result["counts"]["joinedRows"] == 1
+    assert result["match"] == {"operation": "join"} and result["counts"]["joinedRows"] == 1
     assert result["rows"][0]["owner"] == "a" and result["rows"][0]["right.owner"] == "b"

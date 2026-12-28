@@ -214,26 +214,29 @@ def validate(key, args):
         raise ValueError
 
 
-def _dates(row, key, data, *, autonomous=False):
-    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    last_month = re.search(r"上个?月|上一个月", row["prompt"])
-    if autonomous:
-        # A comparison can use different periods in adjacent calls. Only a
-        # single, exclusive user constraint overrides an explicit time window.
-        from .conversation_tool_catalog import unquoted
-        from .conversation_tool_plans import _PERIODS
-        text = unquoted(row["prompt"])
-        periods = {_PERIODS[p] for p in _PERIODS if p in text}
-        if "上一个月" in text:
+def _hard_periods(prompt):
+    """No implicit dates. Only enforce an explicit OA-only range."""
+    from .conversation_tool_catalog import TOPICS, unquoted
+    from .conversation_tool_plans import _PERIODS
+    for clause in re.split(r"[,，。；;！？\n]", unquoted(prompt)):
+        if not re.search(r"仅限|仅查|只查|范围限定|不得超出", clause):
+            continue
+        if not re.search(TOPICS["oa"], clause, re.I):
+            continue
+        periods = {kind for name, kind in _PERIODS.items() if name in clause}
+        if "上一个月" in clause:
             periods.add("previous_calendar_month")
+        if len(periods) == 1:
+            yield next(iter(periods))
+
+
+def _dates(row, key, data, *, autonomous=False, limits=None):
+    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
+    if autonomous:
         basis = ("initiated_at" if (key == "oa_workflow_sent_list" or data.get("collection") == "sent")
                  else "processed_at")
         supported = ("initiated_at", "processed_at") if key == _HISTORY and basis == "processed_at" else (basis,)
         temporal = data.get("temporal")
-        if not temporal and not {"start_date", "end_date"} & data.keys() and periods:
-            if len(periods) > 1:
-                raise ValueError
-            temporal = {"kind": next(iter(periods))}
         if temporal:
             normalized = normalize_oa_query_temporal(temporal, accepted_at=accepted, default_date_basis=basis,
                                                        supported_date_bases=supported)
@@ -246,12 +249,14 @@ def _dates(row, key, data, *, autonomous=False):
                 data.update({name + "_date": value for name, value in bounds.items() if value})
         else:
             bounds = {name: data.get(name + "_date") for name in ("start", "end")}
-        if len(periods) == 1 and re.search(r"仅限|仅查|只查|范围限定|不得超出", text):
-            window = normalize_oa_query_temporal({"kind": next(iter(periods))}, accepted_at=accepted)["absoluteRange"]
+        periods = limits["oaPeriods"] if limits and "oaPeriods" in limits else _hard_periods(row["prompt"])
+        for period in periods:
+            window = normalize_oa_query_temporal({"kind": period}, accepted_at=accepted)["absoluteRange"]
             if not (bounds["start"] and bounds["end"]
                     and window["start"] <= bounds["start"] <= bounds["end"] <= window["end"]):
                 raise ValueError
         return
+    last_month = re.search(r"上个?月|上一个月", row["prompt"])
     if key in _DATE_LISTS and "temporal" in data:
         raise ValueError
     if key == _HISTORY:
@@ -292,7 +297,7 @@ def _arguments(row, state, key, args):
             raise PermissionError
         data[name] = source[name]
     if key == _HISTORY or key in _DATE_LISTS:
-        _dates(row, key, data, autonomous=state.get("route", {}).get("autonomy"))
+        _dates(row, key, data, autonomous=state.get("route", {}).get("autonomy"), limits=state.get("limits"))
     return data
 
 

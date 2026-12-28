@@ -15,7 +15,7 @@ from agentbridge.core.store_transactions import store_transaction
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.support.native_tool_scenarios import OWNER, grant_permissions
 from tests.test_native_cross_endpoint import ENDS, _checked, _step, _finish, conversation, _hash
-from tests.test_native_files import _report, ADDRESS, PERSON
+from tests.test_native_files import _report, ADDRESS, PERSON, REPORT, ALARM
 
 ANSWER = "已生成一份文件，等待本人领取。"
 TELEGRAM = "OA 通讯录已导出 1 行。本次导出已截断，仅包含部分结果。\n文件将在本条回复后单独发送到本私聊，请以实际收到的附件为准。"
@@ -127,6 +127,37 @@ def test_no_telegram_delivery_after_revocation(conversation, monkeypatch, failur
         with store_transaction(service.workspace) as db:
             db.execute("UPDATE conversation_tool_files SET expires=0")
     assert not op("fileClaim", answerHash=_hash(TELEGRAM)).get("allowed")
+
+
+@pytest.mark.parametrize("connect,independent", [("同时", True), ("然后", False)])
+def test_unknown_file_is_never_replayed_or_bypassed_in_ordered_batch(conversation, monkeypatch, connect, independent):
+    service, start, _ = conversation
+    rules = [dict(r, smartlight=True, files=True, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    fake = SimpleNamespace(service=service, sessions={"smartlight": service.sessions.activate(
+        session["session_id"], observed_principal_ref=OWNER)})
+    monkeypatch.setattr(service, "invoke", lambda **kw: _report(fake, **kw))
+    op, view = start("pi-telegram", f"请导出最近三天的照明告警，{connect}导出最近五天的照明告警")
+    for period in (3, 5):
+        view, result = _step(op, view, REPORT, dict(ALARM, last_days=period))
+        assert result["delivery"] == "pending"
+    answer = "两份文件已备妥，以收到的附件为准。"
+    _finish(op, view, answer)
+    proof = dict(answerHash=_hash(answer))
+    assert op("deliver", **proof)["fileCount"] == 2
+    assert op("present", **proof, messageIds=[200], complete=True, presentationVersion=2, partCount=1)["allowed"]
+    first = op("fileClaim", **proof)["file"]
+    second = op("fileClaim", **proof)
+    assert second["allowed"] is independent
+    if independent:
+        assert second["file"]["id"] != first["id"]
+        assert not op("fileClaim", **proof)["allowed"]
+    assert op("fileAck", **proof, fileId=first["id"], sha256=first["sha256"], messageId=201)["allowed"]
+    if not independent:
+        second = op("fileClaim", **proof)
+    assert second["file"]["id"] != first["id"]
+    assert not op("fileClaim", **proof)["allowed"]
 
 
 def test_telegram_summary_requires_current_single_file_and_no_followup():

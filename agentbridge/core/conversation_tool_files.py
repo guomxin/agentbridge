@@ -93,9 +93,11 @@ def definitions(service, subject, credential, route):
             return False
 
     tools = []
+    selection = ("完整标题、文件名或上轮清单中的序号（displayPosition）、唯一版本"
+                 if route.get("autonomy") else "完整标题或文件名")
     for key, description in [
-        (ONE, "下载本人按完整标题或文件名选定的单份 OA 证照。只用已核验候选的 candidateRef。"),
-        (MANY, "下载本人按完整标题或文件名选定的 1–20 份 OA 证照。一次提交全部不同 candidateRef，歧义先澄清。"),
+        (ONE, f"下载本人按{selection}选定的单份 OA 证照。只用已核验候选的 candidateRef。"),
+        (MANY, f"下载本人按{selection}选定的 1–20 份 OA 证照。按本人选择顺序一次提交全部不同 candidateRef，歧义先澄清。"),
     ]:
         if allowed(key):
             tools.append(dict(name=key, description=description, parameters=_schema(key)))
@@ -234,6 +236,63 @@ def named_certificates(text, candidates):
     return named
 
 
+def certificate_positions(answer, candidates):
+    """An ordinal belongs to an actual, contiguous presentation of one list."""
+    numbered = re.compile(r"^\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*(.+)$")
+    positions = {}
+    for line in answer.splitlines():
+        match = numbered.fullmatch(line)
+        if not match:
+            if named_certificates(line, candidates):
+                return {}
+            continue
+        refs = named_certificates(match[2], candidates)
+        if len(refs) != 1 or int(match[1]) != len(positions) + 1:
+            return {}
+        ref, = refs
+        if ref in positions:
+            return {}
+        positions[ref] = int(match[1])
+    return positions if positions.keys() == named_certificates(answer, candidates) else {}
+
+
+def _shown_selection(prompt, shown):
+    """Verify the host's selection against sealed display positions, never search ranks."""
+    if not shown or re.search(r"[0-9]\s+[0-9]", prompt):
+        return []
+    text = _text(prompt).rstrip("。!")
+    command = r"(?:请|麻烦)?(?:帮我)?(?:下载|取件|发给我|发送给我)"
+    target = r"(?:刚才|上次|上面|上一轮)?的?(?:oa)?(?:证照|专利|软著|证书)?(?:清单|列表)?(?:中|里)?的?"
+    match = re.fullmatch(command + target + r"(.+)", text)
+    if not match:
+        return []
+    choice = match[1]
+    # Match version tokens as whole tokens, with a single candidate only.
+    if re.fullmatch(r"v\d+(?:\.\d+){0,5}", choice):
+        version = re.compile(r"(?<![a-z0-9])" + re.escape(choice) + r"(?![a-z0-9]|\.\d)")
+        matches = [ref for ref, item in shown.items() if version.search(_text(item["title"]))]
+        return matches if len(matches) == 1 else []
+    if fragment := re.fullmatch(r"(?:文件名|标题)?(?:包含|含有|含)(.{2,120}?)的(?:那|这)?(?:一)?份", choice):
+        matches = [ref for ref, item in shown.items()
+                   if any(fragment[1] in _text(item[k]) for k in ("title", "filename"))]
+        return matches if len(matches) == 1 else []
+    positions = {source.get("displayPosition"): ref for ref, source in shown.items()}
+    if len(positions) != len(shown) or positions.keys() != set(range(1, len(shown) + 1)):
+        return []
+    excepted = re.fullmatch(r"除了?(.+?)以?外,?(?:其余|其他|剩余)?(?:的)?(?:全部|所有|都要)?", choice)
+    group = excepted[1] if excepted else choice
+    number = r"[0-9一二三四五六七八九十百]+"
+    if not re.fullmatch(rf"第{number}(?:[份个项件]?[、,和及]第?{number})*[份个项件]", group):
+        return []
+    try:
+        refs = [positions[ordinal(n)] for n in re.findall(number, group)]
+    except (KeyError, ValueError):
+        return []
+    if len(set(refs)) != len(refs):
+        return []
+    return ([positions[p] for p in sorted(positions) if positions[p] not in refs] if excepted else refs)
+
+
 def _named_entry(prompt, state, kind, ref):
     """Only a unique named path in the returned hierarchy can resolve a tie."""
     source = resolve(state, ref, kind)
@@ -313,20 +372,41 @@ def _report_intent(prompt, args):
     return True
 
 
-def _requested(row, state, key, args):
-    prompt = _text(row["prompt"])
-    if _UNCLEAR.search(row["prompt"]) or _UNCLEAR.search(prompt) or len(prompt) > 4096:
+def _requested(text, state, key, args):
+    prompt = _text(text)
+    if _UNCLEAR.search(text) or _UNCLEAR.search(prompt) or len(prompt) > 4096:
         return False
     command = r"(?:^|请|帮我|麻烦|我要|我想|需要|直接|并|然后|顺便|同时|准备|[,。!])"
     if key in (ONE, MANY):
         if not re.search(command + r"(?:下载|取件|发给我|发送给我|(?:把|将).+(?:下载|发给我|发送给我))", prompt):
             return False
         candidates, _ = _certificates(state, key, args)
-        refs = {args["candidateRef"]} if key == ONE else set(args["candidateRefs"])
-        return refs == named_certificates(row["prompt"], candidates)
+        refs = [args["candidateRef"]] if key == ONE else args["candidateRefs"]
+        if state["route"].get("autonomy"):
+            shown = state["private"].get("resume", {}).get("oa", {}).get("certificates", {})
+            if selected := _shown_selection(text, shown):
+                return refs == selected
+        return set(refs) == named_certificates(text, candidates)
     if not re.search(command + r"(?:导出|(?:把|将).+导出)", prompt):
         return False
     return _address_intent(prompt, args, state) if key == ADDRESS else _report_intent(prompt, args)
+
+
+def _effect_slot(row, state, key, args):
+    """A separate effect needs a separate request. Filters cannot mint extra files."""
+    text = row["prompt"]
+    if not state["route"].get("autonomy") or key in (ONE, MANY):
+        return 0 if _requested(text, state, key, args) else None
+    if (_UNCLEAR.search(text) or _UNCLEAR.search(_text(text)) or len(text) > 4096
+            or re.search(r"取消|或者|还是|改为|作废|假设|以下|如下|示范|二选一|转述", text)):
+        return None
+    # Keep each request's parameters together. Never pair the subject of
+    # the first export with e.g. the date of a second export.
+    parts = re.split(r"[。;；]|(?:[,，]?(?:然后|同时|顺便|再|另|并)|[,，])(?=(?:请)?导出)", text)
+    for slot, part in enumerate(parts):
+        if _requested(part.strip(), state, key, args):
+            return slot
+    return None
 
 
 def _prepare(service, subject, key, state, args):
@@ -394,20 +474,27 @@ def execute(service, host, credential, row, state, key, args, call_id):
     if route["host"] != host["agentHost"]:
         raise PermissionError
     data = preflight(service, subject, credential, row, state, key, args)
-    if not _requested(row, state, key, args):
+    slot = _effect_slot(row, state, key, args)
+    if slot is None:
         return {"status": "confirmation_required",
-                "nextStep": "请本人明确要求导出并指定来源和筛选条件，或按完整标题和版本选择要下载的证照。"}
+                "nextStep": "请本人明确要求导出并指定来源和筛选条件，或从已显示的清单中明确选择证照。"}
     pin = oa.pin if system == "oa" else field.pin
     before = pin(service, subject, credential, {system: True})
     family = key if key in _CAPABILITIES else "certificates"
     target = data if key in _CAPABILITIES else sorted(s["download_id"] for s in _certificates(state, key, args)[1])
     reference = digest([row["subject"], row["id"], row["endpoint"], family, target])
     receipts = state["private"].setdefault("fileReceipts", {})
-    if family in receipts:
-        previous = receipts[family]
-        if previous["reference"] != reference or previous["authority"] != before:
+    # Older in-flight turns used one slot per family. Keep those frozen.
+    receipt_key = family if not route.get("autonomy") or family in receipts else f"{family}/{slot}"
+    previous = next((r for r in receipts.values() if r["reference"] == reference), None)
+    if previous:
+        if previous["authority"] != before:
             raise PermissionError
         return previous["result"]
+    if receipt_key in receipts:
+        if not route.get("autonomy"):
+            raise PermissionError
+        return {"status": "confirmation_required", "nextStep": "该项已按原条件处理。请明确另一份文件的条件。"}
     try:
         payload = (_export(service, host, row, key, data, reference) if key in _CAPABILITIES
                    else _prepare(service, subject, key, state, args))
@@ -437,5 +524,5 @@ def execute(service, host, credential, row, state, key, args, call_id):
         # Once the call has started a validation error can no longer be treated
         # as a correctable model argument that invites another execution.
         raise RuntimeError("Unconfirmed file preparation outcome") from exc
-    receipts[family] = dict(reference=reference, authority=before, result=result)
+    receipts[receipt_key] = dict(reference=reference, authority=before, result=result)
     return result

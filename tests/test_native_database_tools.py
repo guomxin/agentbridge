@@ -322,3 +322,32 @@ def test_comments_resume_only_with_turn_private_receipt(lab):
 def test_closed_argument_contract(args):
     with pytest.raises(ValueError):
         tools.validate(EXECUTE, args)
+
+
+def test_personal_oa_does_not_select_a_database_subject(lab):
+    lab.grant(STATS)
+    lab.state["route"]["autonomy"] = True
+    args = dict(**WINDOW, group_by="project_hours_top10")
+    lab.state["view"]["prompt"] = "查我的 OA 待办，再统计团队工时"
+    assert lab.run(STATS, args)["status"] == "succeeded"
+    lab.state["view"]["prompt"] = "查 OA 待办，再统计我的工时"
+    assert lab.run(STATS, args)["code"] == "DATABASE_PERSON_SELECTION_REQUIRED"
+
+
+def test_preview_is_scoped_and_changed_statement_gets_its_own_preflight(lab, monkeypatch):
+    configured_source(lab.home, "second", name="项目乙库")
+    for sid in [SID, "second"]:
+        lab.grant(SCHEMA, FREE, sid=sid)
+    lab.state["route"]["autonomy"] = True
+    lab.state["view"]["prompt"] = "合成日志库只预检，项目乙库查工时"
+    monkeypatch.setattr("agentbridge.database.sources.connect",
+                        lambda _, config: lab.sql.connect(_, dict(config, source_id=SID)))
+    assert lab.run(FREE, dict(sql=SQL), source_id=SID)["result"]["dry_run"]
+    assert not lab.sql.queries
+    assert lab.run(FREE, dict(sql=SQL, dry_run=True), source_id="second")["result"]["dry_run"]
+    revised = SQL.rstrip().removesuffix(";") + " LIMIT 1"
+    assert lab.run(FREE, dict(sql=revised), source_id="second")["status"] == "succeeded"
+    assert len(lab.sql.previews) == 3 and len(lab.sql.queries) == 1
+    assert lab.sql.previews[-1] != lab.sql.previews[-2]
+    assert lab.run(FREE, dict(sql=SQL), source_id=SID)["result"]["dry_run"]
+    assert len(lab.sql.queries) == 1

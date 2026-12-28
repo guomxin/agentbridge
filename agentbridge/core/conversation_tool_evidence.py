@@ -7,7 +7,7 @@ _LAMP = dict(_ALARM, lampPostId="灯杆编号", lampId="单灯编号")
 _LEAK = dict(_ALARM, rtuId="RTU 编号", rtuCode="RTU 编码", clearedAt="解除时间",
              stateLabel="记录状态")
 _LOG = dict(id="日志编号", logDate="日志归属日", createdAt="日志创建时间", updatedAt="日志更新时间",
-            content="日志正文，所述事件日期以正文为准", projectId="项目编号", projectCode="项目编码")
+            content="日志正文", projectId="项目编号", projectCode="项目编码")
 _DEVICE = dict(id="设备编号", code="设备编码", lastOnlineAt="最近在线时间", lastSurveyAt="最近巡测时间")
 _ROLES = {
     "smartlight.alarm.list": ("items", _RTU_ALARM),

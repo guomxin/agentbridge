@@ -28,7 +28,7 @@ def definitions():
     return [dict(name=KEY,
                  description=("在本轮 resultRef 已返回的 items 或 rows 上计算，可指定 collection。"
                               "additionalRefs/rightAdditionalRefs 可分别追加左右表的其他页，每侧合计最多2000行。"
-                              "按 leftKey/rightKey 或等长数组 leftKeys/rightKeys 与 rightRef 精确连接（右列加 right.）。"
+                              "按 leftKey/rightKey 或等长数组 leftKeys/rightKeys 与 rightRef 精确连接（右列前缀见 counts.rightPrefix）。"
                               "可用 leftTime/rightTime 指定 ISO 时间列，minGapSeconds/maxGapSeconds 限定右减左秒数。"
                               "再用 filterField、"
                               "filterOp 和文本 filterValue 筛选，dateField 按 period 生成 period 列，"
@@ -153,7 +153,15 @@ def _join(left, right, args, report):
               else ([args["leftKey"]], [args["rightKey"]]))
     _keys(left, lk)
     _keys(right, rk)
-    _check(not any(k.startswith("right.") for r in left for k in r))
+    # Keep every prior join intact. Choose the first noncolliding namespace
+    # and report it instead of forcing the host to drop earlier evidence.
+    left_columns = {k for row in left for k in row}
+    prefix = "right."
+    i = 1
+    while any(k.startswith(prefix) for k in left_columns):
+        i += 1
+        prefix = f"right{i}."
+    report["rightPrefix"] = prefix
     index = defaultdict(list)
     counts = Counter()
     for r in right:
@@ -197,7 +205,7 @@ def _join(left, right, args, report):
                         sizes[id(source)] = len(json.dumps(source, ensure_ascii=False).encode())
                     byte_count += sizes[id(source)]
                 _check(cells <= 100_000 and byte_count <= 4_000_000)
-                out.append({**row, **{"right." + k: v for k, v in other.items()}})
+                out.append({**row, **{prefix + k: v for k, v in other.items()}})
         _check(len(out) <= LIMIT)
     matched = len(matched_right) if timed else sum(len(v) for k, v in index.items() if k in counts)
     report.update(leftMissing=missing, rightMissing=len(right) - sum(map(len, index.values())),

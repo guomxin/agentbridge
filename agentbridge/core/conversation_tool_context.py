@@ -33,7 +33,7 @@ def definitions():
               query={"type": "string", "maxLength": 128},
               offset={"type": "integer", "minimum": 0}),
         _tool(READ, "根据 search_context 返回的 contextRef 读取原问答或文稿正文，长内容按结果引用续读。"
-              "fields 可选原问、正文、文稿信息和历史只读结果。results 只取仍有效的当时结果引用，空时不重查。"
+              "fields 可选原问、正文、文稿信息和历史只读结果。results 只取仍有效的当时结果引用和已展示的对象引用，空时不重查。"
               "正文可按起止行读取，首行编号 1。历史状态未必仍有效。", ["contextRef"],
               fields=dict(type="array", items=dict(type="string", enum=list(_FIELDS)),
                           minItems=1, maxItems=len(_FIELDS), uniqueItems=True),
@@ -204,9 +204,12 @@ def execute(service, row, state, key, args, *, token=None):
                     selected.update(answer="".join(lines[start-1:end]), startLine=start, endLine=end,
                                     totalLines=len(lines))
                 if "results" in fields:
-                    from . import conversation_tool_resume
+                    from . import conversation_tool_resume, conversation_tool_targets
                     selected["results"] = conversation_tool_resume._snapshots(
                         db, service, row, state, item, audience, historical=True) or []
+                    targets = conversation_tool_targets.historical(db, service, row, state, item, audience)
+                    if targets:
+                        selected["displayedTargets"] = targets
                 return dict(status="succeeded", result=selected)
             ref = uuid4().hex
             private[ref] = [item["id"], digest]

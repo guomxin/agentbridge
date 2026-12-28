@@ -189,7 +189,13 @@ def test_excluded_services_are_not_discoverable(client, prompt, allowed, denied)
     tools = {t["name"] for t in opened["tools"]}
     assert allowed in tools and not {denied, "resolve_object", "read_context", "search_context"} & tools
     discover, = client.call(("discover", {}))
-    assert {item["name"] for item in discover["items"]} == tools
+    entries = list(discover["items"])
+    while "nextOffset" in discover:
+        assert discover["nextOffset"] == len(entries)
+        discover, = client.call(("discover", {"offset": len(entries)}))
+        entries.extend(discover["items"])
+    assert {item["name"] for item in entries} == tools
+    assert len(entries) == len(tools)
     client.finish("未执行其他来源的查询。")
 
 

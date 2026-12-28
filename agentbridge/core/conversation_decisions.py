@@ -405,33 +405,32 @@ def claim(
 
 def _live(db, claim):
     from .conversation_turns import resolving
-    from .conversation_tools import Login
+    from .conversation_tools import Login, NativeEffect
 
-    if isinstance(claim, Login):
+    if isinstance(claim, Login) or type(claim) is NativeEffect:
         return claim.live(db)
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (claim.row["id"],)).fetchone()
     return resolving(db, row, claim.run)
 
 
-def _can_read_independently(db, claim, decision):
-    """A missing task anchor must not veto an independent part of the request."""
-    if (not decision or decision.get("reason") not in {"task_scope", "multiple_actions", "reference_unavailable"}
-            or set(decision) - {"reply", "reason", "outcome"} or not skills.native_choice(claim)):
+def _can_read_independently(db, claim):
+    """An unresolved reference has no authority, regardless of clause count.
+
+    Only pre-execution notices qualify. Never re-enter after an effect, a
+    material load, or an adapter reply that already consumed an operation.
+    """
+    if not skills.native_choice(claim):
         return False
     ctx = claim.row.get("context") or {}
-    if (ctx.get("options", {}).get("proposalCount") or ctx.get("resolved_task")
-            or tool_catalog.statement(claim.message)
-            or db.execute("SELECT 1 FROM conversation_media_origins WHERE turn=?", (claim.row["id"],)).fetchone()):
-        return False
-    # Only the user's own request can supply another independent clause.
-    # No reply payload, list or embedded material is copied into this turn.
-    text = tool_catalog.unquoted(claim.message)
-    if len([p for p in intents._SPLIT.split(text) if p.strip()]) > 1:
-        return True
-    # An explicit read and a conflicting action can share a single clause.
-    # Never use the quoted payload as the independent read request.
-    actions = set(intents.parse(text, allow_document_reads=True).actions)
-    return "read" in actions and "task" in actions
+    return not (ctx.get("options", {}).get("proposalCount") or tool_catalog.statement(claim.message)
+                or db.execute("""SELECT 1 FROM conversation_turn_contexts c WHERE c.turn=? AND (
+                       c.resolved_task IS NOT NULL OR json_type(c.options,'$.trustedNative') IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM conversation_task_turns WHERE turn=c.turn)
+                       OR EXISTS (SELECT 1 FROM conversation_references WHERE turn=c.turn)
+                       OR EXISTS (SELECT 1 FROM conversation_documents WHERE turn=c.turn)
+                       OR EXISTS (SELECT 1 FROM conversation_media_origins WHERE turn=c.turn)
+                       OR EXISTS (SELECT 1 FROM conversation_media_uses WHERE turn=c.turn))""",
+                              (claim.row["id"],)).fetchone())
 
 
 def _restricted_request(claim):
@@ -442,21 +441,32 @@ def _restricted_request(claim):
                  or tool_catalog.local_preview(row["tool_route"], claim.message)))
 
 
+def _without_context(db, service, claim, decision, *, unresolved):
+    from . import conversation_tools
+    row = claim.row
+    if not _live(db, claim) or not permitted(db, service, row, memory.scope(row)):
+        raise PermissionError
+    db.execute("""UPDATE conversation_turn_contexts SET
+               options=json_set(options,'$.historySources',json('{}')) WHERE turn=?""", (row["id"],))
+    quality.record(db, claim, decision, {}, None, None)
+    return conversation_tools.start(db, service, claim, [], "", unresolved=unresolved)
+
+
+def _missing_anchor(db, service, claim, notice):
+    if _can_read_independently(db, claim):
+        return _without_context(db, service, claim, notice, unresolved=True)
+    return _prepare(db, service, claim, notice)
+
+
 def _prepare(db, service, claim, decision):
     row = claim.row
     tid = row["id"]
     system = reply = proof = None
     payload = {}
     reference = None
-    unresolved = _can_read_independently(db, claim, decision)
+    unresolved = bool(not decision and (row.get("no_history") or row.get("methods_disabled")))
     if unresolved or (not decision and _restricted_request(claim)):
-        from . import conversation_tools
-        if not _live(db, claim) or not permitted(db, service, row, memory.scope(row)):
-            raise PermissionError
-        db.execute("""UPDATE conversation_turn_contexts SET
-                   options=json_set(options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
-        quality.record(db, claim, decision, {}, None, None)
-        return conversation_tools.start(db, service, claim, [], "", unresolved=unresolved)
+        return _without_context(db, service, claim, decision, unresolved=unresolved)
     if decision:
         if "lookupCandidate" in decision or "lookupConfirm" in decision:
             from . import conversation_media_lookup
@@ -497,6 +507,9 @@ def _prepare(db, service, claim, decision):
             db, service, claim, writer=bool(writing and writing["profile"] == "use")
         )
         if notice:
+            if (not writing and not reference and notice.get("outcome") != "continue"
+                    and _can_read_independently(db, claim)):
+                return _without_context(db, service, claim, notice, unresolved=True)
             decision = notice
     if "logPrior" in decision:
         prior=log_followups.check(db,service,claim,decision["logPrior"])
@@ -582,6 +595,8 @@ def _prepare(db, service, claim, decision):
         # without inventing a skill assignment or a new authority dependency.
         instructions = conversation_document_output.instructions(
             db, row, reference, payload.get("skillSystem", ""), claim.message, consult=consult)
+        if consult and (preference_note := skills.preferred_method(service, claim)):
+            instructions = "\n".join(filter(None, (instructions, preference_note)))
         # A validated, fenced package is data. Its examples cannot select or
         # suppress a tool. This turn is restricted to the import function below.
         command = claim.message.splitlines()[0] if row.get("draft_action") == "import" else claim.message
@@ -664,13 +679,15 @@ def _prepare(db, service, claim, decision):
     if decision and decision.get("requestedCard"):
         from . import conversation_task_views
         conversation_task_views.request(db, service, row, decision["requestedCard"])
-    decision_event = quality.record(db, claim, decision, payload, proof, reference)
+    # Diagnostics describe the request. They never select the protocol, the
+    # permitted action set or whether the original host may stream.
+    quality.record(db, claim, decision, payload, proof, reference)
     opts = row.get("context", {}).get("options") or {}
     already_proposed = int(opts.get("proposalCount") or 0) >= 1
     context_system = payload.get("skillSystem", "")
-    ordinary = (not decision and reference is None
+    ordinary = (not decision and reference is None and not proof
                 and (not context_system or context_system.startswith(compaction.GUARD))
-                and decision_event.get("intent") == decision_event.get("outcome") == "ordinary")
+                and not db.execute("SELECT 1 FROM conversation_documents WHERE turn=?", (tid,)).fetchone())
     if (row.get("tool_history") and not already_proposed and not local_reference
             and "directReply" not in payload and "media" not in payload
             and (consult or ordinary)):
@@ -681,15 +698,9 @@ def _prepare(db, service, claim, decision):
     streamable = bool(
         row["channel"] == "web"
         and not already_proposed
-        and decision_event.get("intent") == "ordinary"
-        and decision_event.get("outcome") == "ordinary"
+        and ordinary
         and "directReply" not in payload
         and "media" not in payload
-        and not decision.get("skill")
-        and not decision.get("material")
-        and not decision.get("restatement")
-        and not decision.get("requestedCard")
-        and reference is None
     )
     if streamable:
         db.execute(
@@ -701,14 +712,13 @@ def _prepare(db, service, claim, decision):
         payload["streamable"] = True
     if (
         row.get("proposal_protocol") == 1
+        and not autonomous
         and not already_proposed
         and skills.allows_proposals(claim.message, claim.choice, claim.preference)
-        and decision_event.get("intent") == "ordinary"
-        and decision_event.get("outcome") == "ordinary"
+        and ordinary
         and "directReply" not in payload
         and "media" not in payload
         and "skillSystem" not in payload
-        and reference is None
     ):
         from . import conversation_proposals
 
@@ -752,7 +762,7 @@ def resolve_claim(store, service, host, token, claim):
         row = claim.row
         row["tool_route"] = tool_catalog.select(row, host, *row.get("tool_request", (None, None)))
         trusted_route = row["tool_route"]
-        if trusted_route and tool_catalog.legacy_request(claim.message, trusted_route):
+        if trusted_route and not trusted_route.get("autonomy") and tool_catalog.legacy_request(claim.message, trusted_route):
             row["tool_route"] = None
         if row["tool_route"]:
             row["tool_host"], row["tool_token"] = host, token
@@ -778,16 +788,29 @@ def resolve_claim(store, service, host, token, claim):
                         ctx["selection"] = None
                         options["digestSelection"] = choice
                         claim = replace(claim, message="查询我的 OA 待办", intent=None, choice=None, preference=None)
-        catalog, payload = skills.catalog_for_selector(service, row["subject"], claim.message)
+        catalog, payload = skills.catalog_for_selector(
+            service, row["subject"], claim.message, native=bool((row.get("tool_route") or {}).get("autonomy")))
         if catalog is not None:
             claim = replace(claim, skill_catalog=catalog, intent=intents.parse(payload) if payload is not None else claim.intent)
-        if skills.native_choice(claim) and catalog is None:
-            claim = replace(claim, intent=intents.parse(claim.message, allow_document_reads=True))
+        native = skills.native_choice(claim)
+        if native:
+            row["no_history"] = compaction.without_history(claim.message)
+            row["methods_disabled"] = skills.methods_disabled(claim)
         routing = claim.intent or intents.parse(claim.message)
-        if notice := routing.stop(claim):
+        # On a negotiated route identifying a document or several possible
+        # actions is not an instruction to execute any of them. Only a missing
+        # task binding restricts this to an isolated, read-only tool view.
+        if native:
+            if routing.missing_binding(tool_catalog.unquoted(claim.message)):
+                notice = quality.direct("未能核实办理对象。", "clarify", "task_scope")
+            else:
+                notice = None
+        else:
+            notice = routing.stop(claim)
+        if notice:
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _prepare(db, service, claim, notice)
+                    return _missing_anchor(db, service, claim, notice)
             return STOP
         if hints := row.get("context", {}).get("options", {}).get("businessOrigins"):
             from . import conversation_inbox
@@ -799,7 +822,7 @@ def resolve_claim(store, service, host, token, claim):
                     valid = {host: stamp for host, stamp in hints.items() if current.get(host) == stamp}
                     tip = (conversation_inbox.origin_notice(valid) if valid else
                            "未能核实原清单。请发送「查询我的 OA 待办」。本次未办理。")
-                    return _prepare(db, service, claim, quality.direct(tip, "clarify", "task_scope"))
+                    return _missing_anchor(db, service, claim, quality.direct(tip, "clarify", "task_scope"))
             return STOP
         if conflict := row.get("context", {}).get("options", {}).get("listConflict"):
             tip = {
@@ -808,14 +831,14 @@ def resolve_claim(store, service, host, token, claim):
             }.get(conflict, "有多份可能的待办清单。请长按要办理的那份清单，选择「回复」并写明业务名称或序号。")
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _prepare(db, service, claim, quality.direct(
+                    return _missing_anchor(db, service, claim, quality.direct(
                         tip + "本次未办理。",
                         "clarify","task_scope"))
             return STOP
         if row.get("context", {}).get("selection") == "unavailable":
             with store_transaction(store) as db:
                 if _live(db, claim):
-                    return _prepare(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。","outcome":"reselect","reason":"reference_unavailable"})
+                    return _missing_anchor(db, service, claim, {"reply": "未能核实这条引用。请切换到原会话并选择已投递的消息。","outcome":"reselect","reason":"reference_unavailable"})
             return STOP
         try:
             selection=media.resolve(store,claim)
@@ -839,7 +862,10 @@ def resolve_claim(store, service, host, token, claim):
                 if _live(db, claim) and skills._authorized(service, row["subject"], token, host):
                     return _prepare(db, service, claim, _reset_preference(db, claim))
             return STOP
-        if not claim.choice:
+        if native and (row.get("no_history") or row.get("methods_disabled")):
+            with store_transaction(store) as db:
+                return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
+        if not claim.choice and (not native or memory.explicit_command(claim.message)):
             with store_transaction(store) as db:
                 if not _live(db,claim):
                     return STOP
@@ -856,6 +882,10 @@ def resolve_claim(store, service, host, token, claim):
         # A scoped read or local preflight has no actionable target. Do not
         # reinterpret a form's contents as an unrelated log-review request.
         if catalog is None and _restricted_request(claim):
+            with store_transaction(store) as db:
+                return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
+        today = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date()
+        if native and not skills.bound_operation(claim, today):
             with store_transaction(store) as db:
                 return _prepare(db, service, claim, {}) if _live(db, claim) else STOP
         if trusted_route and (trusted_route.get("trustedPrepare") or trusted_route.get("trustedCards")):
@@ -875,7 +905,7 @@ def resolve_claim(store, service, host, token, claim):
             claim.choice,
             turn_id=row["id"],
             claim=claim,
-            today=datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date(),
+            today=today,
             preference=claim.preference,
             still_active=still_active,
         )

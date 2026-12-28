@@ -139,12 +139,19 @@ def test_paused_sources_come_from_actual_group_and_resume_once(shared, monkeypat
     assert sorted(calls) == sorted([LOG, ALARM])
 
 
-def test_partial_rollout_keeps_authorized_sibling():
+@pytest.mark.parametrize("prompt", ["对照照明告警与 OA 待办", "查 OA 待办", "说明“查 OA 待办”"])
+def test_partial_rollout_keeps_authorized_sibling(shared, monkeypatch, prompt):
+    import os
     from agentbridge.core import conversation_tool_catalog as catalog
-    route = dict(autonomy=True, smartlight=True)
-    assert not catalog.legacy_request("对照照明告警与 OA 待办", route)
-    assert catalog.legacy_request("查 OA 待办", route)
-    assert not catalog.legacy_request("说明“查 OA 待办”", route)
+    _, start, _ = shared
+    rules = [dict(r, oa=False) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    monkeypatch.setattr(catalog, "legacy_request", lambda *args: pytest.fail("legacy fallback"))
+    op, opened = start("pi-web", prompt)
+    names = {t["name"] for t in opened["toolSession"]["tools"]}
+    assert "smartlight_alarm_list" in names and "oa_workflow_pending_list" not in names
+    assert "proposals" not in opened
+    _finish(op, opened, "未查询待办。")
 
 
 def test_read_and_task_do_not_depend_on_a_comma(shared):

@@ -34,7 +34,7 @@ _OTHER_ACTION = re.compile(
     rf"(?:给?{_PEOPLE})?(?=$|[，,。！？、；;])")
 _BODY = r"(?:正文|全文|内文|文档内容|原文|文章内容|文档详情|文档|文章)"
 _NEGATIVE = r"(?:严禁|禁止|请勿|别|勿|无需|暂缓|不(?:允许|能|可(?:以)?|应(?:该)?|必|用|需要?|准|许|得|要)?)"
-_NO_LINK = re.compile(r"翻译|转述|复述|举例|假设|示例|提示词|取消|仅限|只限|独立查|分别查|各自查|只查(?!不)|仅查(?!不)")
+_NO_LINK = re.compile(r"翻译|转述|复述|举例|假设|示例|提示词|取消联查|独立查|各自查|只查(?!不)|仅查(?!不)")
 _DENY = re.compile(
     r"严禁|禁用|禁止|勿|无需|暂缓|不得|不许|不准|不允许|不要|不能|不可|不应|不必|不用|(?<!分)别|"
     r"不(?=在|去|按|用|让|拿|把|将|向|给|查|搜|检索|访问|传|带|发|转|送|共享|关联|联查|跨|外发|提供|透露)")
@@ -76,6 +76,24 @@ def _restrictions(prompt):
         yield targets, fields, clause
 
 
+def _disconnected(state):
+    return state.get("independentOnly") and not state.get("scopedLinks")
+
+
+def restrictions(state):
+    limits = state.get("limits", {})
+    if "transfers" in limits:
+        return ((set(names), set(fields), clause) for names, fields, clause in limits["transfers"])
+    return _restrictions(state["view"]["prompt"])
+
+
+def content_allowed(state):
+    limits = state.get("limits", {})
+    if "content" in limits:
+        return limits["content"]
+    return permits_content(state["view"]["prompt"])
+
+
 def permits_search(state, tool, args):
     """Use the same policy for literal arguments, field references and hints."""
     if tool not in _RECEIVERS or tool == READ:
@@ -95,7 +113,7 @@ def _search_value(state, target, value):
     if not words:
         return True
     restricted = set()
-    for targets, fields, clause in _restrictions(state["view"]["prompt"]):
+    for targets, fields, clause in restrictions(state):
         if not clause or targets and target not in targets:
             continue
         restricted.update(fields or {kind for kind, label in _BINDING_OBJECT.items() if label.search(clause)})
@@ -158,12 +176,49 @@ _RECEIVERS = {
     SEARCH: {"query": _KEYWORDS},
     "yuque_document_catalog": {"keyword": _KEYWORDS},
     READ: {"document": {"document"}},
-    PROJECT: {"keyword": {"project", "projectCode"}},
-    "smartlight_maintenance_record_list": {"keyword": {"deviceCode"}},
-    "smartlight_alarm_list": {"keyword": {"deviceCode"}},
-    "smartlight_energy_record_list": {"keyword": {"deviceCode"}},
-    "smartlight_rtu_status_list": {"model": {"device"}, "keyword": {"deviceCode"}},
+    PROJECT: {"keyword": _KEYWORDS},
+    "smartlight_maintenance_record_list": {"keyword": _KEYWORDS},
+    "smartlight_alarm_list": {"keyword": _KEYWORDS},
+    "smartlight_energy_record_list": {"keyword": _KEYWORDS},
+    "smartlight_rtu_status_list": {"model": {"device"}, "keyword": _KEYWORDS},
 }
+
+
+# Only adapter-validated controls and literal query terms can accompany a
+# field binding. No IDs, free-form payloads, effect flags or column overrides.
+_OPTIONS = {
+    **{key: dict(type="integer", minimum=0) for key in
+       ("page", "size", "limit", "max_chars", "row_offset", "max_rows")},
+    **{key: dict(type="string", minLength=1, maxLength=200) for key in
+       ("book", "updated_after", "updated_before", "start_date", "end_date")},
+    "document_type": dict(type="string", enum=["all", "doc", "sheet", "table"]),
+    "sort": dict(type="string", enum=["updated_desc", "updated_asc", "title_asc", "title_desc"]),
+}
+
+
+def _params(state, key, value, args):
+    from .conversation_tool_scope import _scalar, _terms, search_prompt
+    options = args.get("options", {})
+    if not isinstance(options, dict) or options.keys() - _OPTIONS.keys():
+        raise ValueError
+    argument = args.get("targetArgument") or next(iter(_RECEIVERS[key]))
+    schema = catalog.visible(state)[key]["parameters"]
+    prompt = search_prompt(state["view"]["prompt"], key)
+    if not _scalar("", options, schema, catalog.domain(key), prompt):
+        raise ValueError
+    if "book" in options and not _search_value(state, catalog.domain(key), options["book"]):
+        raise ValueError
+    if "terms" in args:
+        terms = args["terms"]
+        if (argument not in ("keyword", "query") or not _terms(terms, prompt)
+                or not _search_value(state, catalog.domain(key), terms)):
+            raise ValueError
+        value += " " + terms
+        if not _permitted_value(state, key, value):
+            raise ValueError
+    params = {argument: value, **options}
+    catalog.validate(catalog.visible(state), key, params)
+    return params
 
 
 def _destinations(keys):
@@ -190,10 +245,12 @@ def definitions(keys, *, autonomous=False):
         tool["description"] = ("按业务需要选取已查结果中的完整 link 或 links 中的一项。fromRef=resultRef 时，"
                                "要传 rowIndex（本页从0起，可改选已见行）、field、targetTool 和 targetArgument。"
                                "只按真实来源列检索，不能转传原值。用户原话中的检索词可用空格分开直接查语雀。"
-                               "命中仅为候选，编码相同也不能认定为同一对象。")
+                               "可用 terms 附加用户原词，options 传目标工具支持的分页及筛选参数。")
         tool["parameters"]["required"] = ["fromRef", "field"]
         tool["parameters"]["properties"].update(
             rowIndex=dict(type="integer", minimum=0),
+            options=dict(type="object", properties=_OPTIONS, additionalProperties=False),
+            terms=dict(type="string", minLength=1, maxLength=128),
             field=choices(*sorted({f for key, (_, fields) in _FIELDS.items() if key in keys
                                    for f, kind in fields.items() if kind in kinds})),
             transform=choices("trim"), targetTool=choices(*destinations),
@@ -237,16 +294,15 @@ def _intended(prompt, source, target, *, autonomous=False):
 def prepare(service, subject, token, state):
     """Bind just the requested destinations before the model sees the first source."""
     keys = state["index"]
-    if "resolve_object" not in keys or state.get("independentOnly"):
+    if "resolve_object" not in keys or _disconnected(state):
         return
     if state["route"].get("autonomy"):
         # Navigating within Yuque uses a different permission from sending a
         # value from another system to Yuque. Never expose this pin to search.
-        prompt = state["view"]["prompt"]
-        navigate = READ in keys and DOCUMENT_LISTS.intersection(keys) and permits_content(prompt)
+        navigate = READ in keys and DOCUMENT_LISTS.intersection(keys) and content_allowed(state)
         targets = {catalog.domain(key) for key in _destinations(keys) if key != READ}
         denied = state["private"]["deniedKinds"] = {}
-        for names, fields, _ in _restrictions(prompt):
+        for names, fields, _ in restrictions(state):
             for target in targets & names if names else targets:
                 denied[target] = sorted(set(denied.get(target, ())) | (fields or _KEYWORDS))
         targets = {target for target in targets if _KEYWORDS.difference(denied.get(target, ()))}
@@ -309,7 +365,7 @@ def reference(state, item, rule, value):
 
 def document_link(state, args):
     """Resolve the exact id of an already offered document, never its title or position."""
-    if (not state["route"].get("autonomy") or state.get("independentOnly") or state.get("isolated")
+    if (not state["route"].get("autonomy") or _disconnected(state) or state.get("isolated")
             or state.get("choice") or not _pin(state, READ)
             or args.keys() - {"document", "row_offset", "max_rows", "max_chars"}):
         return
@@ -328,7 +384,7 @@ def offer(state, key, args, output):
         if str(output["result"]["document"].get("id")) != args["document"]:
             raise PermissionError
     rule = DOCUMENT if autonomous and key in DOCUMENT_LISTS else SOURCES.get(key)
-    if (state.get("independentOnly") or "resolve_object" not in state["index"]
+    if (_disconnected(state) or "resolve_object" not in state["index"]
             or not rule or output.get("status") != "succeeded"
             or not autonomous and not _intended(state["view"]["prompt"], catalog.domain(key), rule[2])):
         return
@@ -354,7 +410,7 @@ def offer(state, key, args, output):
 def register(state, call, ref):
     """Bind a verified page to its producer. Never accept a provider schema."""
     key, args = call["key"], call["args"]
-    if state.get("independentOnly") or state.get("isolated"):
+    if _disconnected(state) or state.get("isolated"):
         return
     if key == "resolve_object":
         _, key, _ = mapping(state, args)
@@ -367,7 +423,7 @@ def register(state, call, ref):
 
 def _offered(state, ref, output):
     source = state.get("fieldSources", {}).get(ref)
-    if source not in _FIELDS or state.get("isolated") or state.get("independentOnly"):
+    if source not in _FIELDS or state.get("isolated") or _disconnected(state):
         return {}
     collection, fields = _FIELDS[source]
     seen = {}
@@ -395,7 +451,7 @@ def record_display(state):
 
 def _paths(state, ref, offered, target=None):
     visible = catalog.visible(state)
-    if "resolve_object" not in visible or state.get("isolated") or state.get("independentOnly"):
+    if "resolve_object" not in visible or state.get("isolated") or _disconnected(state):
         return
     source = state["fieldSources"][ref]
     collection, fields = _FIELDS[source]
@@ -479,7 +535,16 @@ def _page_mapping(state, args):
 
 
 def mapping(state, args):
-    if state.get("independentOnly"):
+    if not state["route"].get("autonomy") or state.get("choice"):
+        return _binding(state, args)
+    binding = {k: v for k, v in args.items() if k not in ("options", "terms")}
+    domain, tool, value = _binding(state, binding)
+    _params(state, tool, value, args)
+    return domain, tool, value
+
+
+def _binding(state, args):
+    if _disconnected(state):
         raise ValueError
     if state["route"].get("autonomy") and "rowIndex" in args and not state.get("choice"):
         return _page_mapping(state, args)
@@ -534,7 +599,7 @@ def execute(service, host, token, row, state, args, call_id):
     if state.get("choice"):
         state["private"]["selectedResult"] = True
     argument = args.get("targetArgument") or next(iter(_RECEIVERS[key]))
-    params = {argument: value}
+    params = _params(state, key, value, args) if state["route"].get("autonomy") else {argument: value}
     if catalog.domain(key) in ("taihua", "smartlight"):
         result = field.execute(service, host, token, row, state, key, params, call_id)
     else:
@@ -548,5 +613,9 @@ def execute(service, host, token, row, state, args, call_id):
                 len(result["result"]["items"]) == 1 and _reading(state["view"]["prompt"])):
             for item in result["result"]["items"]:
                 reference(state, item, DOCUMENT, item.get("id"))
-        result["match"] = dict(targetDomain=catalog.domain(key), field=args["field"], candidatesOnly=key != READ)
+        match = result["match"] = dict(targetDomain=catalog.domain(key), field=args["field"])
+        if state["route"].get("autonomy"):
+            match.update(operation="read" if key == READ else "search", targetTool=key, argument=argument)
+        else:
+            match["candidatesOnly"] = key != READ
     return result

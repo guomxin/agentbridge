@@ -18,7 +18,7 @@ from tests.support.nanobot_telegram_loopback import BOT
 from nanobot_agentbridge.telegram_media import shared_intake
 from nanobot_agentbridge.telegram_reception import _intent
 from tests.support.native_tool_scenarios import HOSTS, OWNER
-from tests.support.shared_media_samples import attachment, picture
+from tests.support.shared_media_samples import attachment, picture, pdf
 from tests.test_native_cross_endpoint import ENDS, conversation  # noqa: F401
 from tests.test_native_six_endpoints import ROUTE, _hash
 
@@ -156,6 +156,65 @@ def test_plain_document_secrets_and_cross_host_revocation(conversation, monkeypa
     monkeypatch.setenv(catalog.ROUTES, json.dumps(approvals))
     assert "321.50" not in str(visible())
     assert "321.50" not in start("nanobot-web", "提取第 1 个文件第 1 页", direct=True)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_caption_is_restored_only_after_one_use_consent(conversation, monkeypatch, host):
+    enable(monkeypatch, files=True, autonomy=True)
+    document = attachment("编号,单价,数量\nA123,21,3".encode(), "说明.csv", "text/csv")
+    question = "按表内的单价和数量计算每行的小计。"
+    offer, _ = private(conversation, host, question, document=document)
+    assert "本条原问题" in offer and "A123" not in offer
+    code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
+    opened = private(conversation, host, code, model=True)
+    prompt = opened["media"]["prompt"]
+    assert question in prompt and "A123" in prompt and code not in str(opened)
+    assert "请概括" not in prompt
+    assert "toolSession" not in opened and not opened["history"]
+
+
+def test_modified_caption_never_reaches_the_model(conversation, monkeypatch):
+    service, _, _ = conversation
+    enable(monkeypatch, files=True, autonomy=True)
+    document = attachment("A123".encode(), "说明.txt", "text/plain")
+    offer, _ = private(conversation, "pi", "分析其中的型号", document=document)
+    code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
+    with service.workspace._connect() as db:
+        db.execute("UPDATE conversation_turns SET prompt='其他问题' WHERE id IN (SELECT turn FROM conversation_media_consents)")
+    denied, _ = private(conversation, "pi", code)
+    assert "未发送" in denied and "A123" not in denied
+
+
+@pytest.mark.parametrize("caption", ["密码 ABC，请分析这张图", "只在本地计算，不要给模型发送材料"])
+def test_protected_caption_does_not_offer_upload(conversation, monkeypatch, caption):
+    enable(monkeypatch, files=True, autonomy=True)
+    document = attachment("A123".encode(), "说明.txt", "text/plain")
+    offer, _ = private(conversation, "pi", caption, document=document)
+    assert "确认发送本页" not in offer and "A123" not in offer
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_page_answer_is_bound_to_original_question_and_only_selected_bytes(conversation, monkeypatch, endpoint):
+    _, start, _ = conversation
+    enable(monkeypatch, files=True, autonomy=True)
+    call = turns.host_call
+
+    def with_media(store, subject, token, host, action, data, *, service):
+        if action == "open":
+            data = dict(data, mediaCapability=dict(version=1, protocol=ROUTE["protocol"],
+                                                   model=ROUTE["model"], images=False))
+        return call(store, subject, token, host, action, data, service=service)
+
+    monkeypatch.setattr(turns, "host_call", with_media)
+    question = "第 2 页购买了哪些商品？列出单价。"
+    offer = start(endpoint, question, attachment=attachment(pdf("PRIVATE PAGE", "Coffee 12.00")), direct=True)
+    assert "本条原问题" in offer and "Coffee" not in offer
+    code = re.search(r"确认发送本页 [A-F0-9]{8}", offer)[0]
+    _, opened = start(endpoint, code, capture_open=True)
+    assert not opened["history"] and "toolSession" not in opened
+    prompt = opened["media"]["prompt"]
+    assert question in prompt and "Coffee" in prompt and "PRIVATE PAGE" not in prompt and code not in prompt
+    assert opened["media"]["proof"]["page"] == 2
 
 
 def test_inert_document_allowlist_and_bounded_decoding():

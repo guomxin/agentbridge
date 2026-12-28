@@ -65,6 +65,17 @@ def only_current(message):
     return bool(_THIS_TURN.search(text) or _NO_HISTORY.search(text))
 
 
+def without_history(message):
+    """A ban on prior turns leaves this turn's external reads independent."""
+    text = facts.normalize(message)
+    return bool(_NO_HISTORY.search(text) and not _THIS_TURN.search(text))
+
+
+def strip_history_ban(message):
+    """Examine remaining restrictions after isolating history and memory."""
+    return _NO_HISTORY.sub("", message)
+
+
 def current_only_notice(message):
     """An explicit two-sentence source cannot be completed from a previous turn."""
     text = facts.normalize(message.replace("\n", "。"))
@@ -715,7 +726,8 @@ def assemble(db, service, claim, decision, reference, system, permitted, cache, 
     stripped = (decision.get("clearHistory", False) or only_current(claim.message)
                 or (row.get("tool_history") or {}).get("choice")
                 or (row.get("tool_history") and conversation_tool_progress.resuming(db, row, claim.message))
-                or bool(getattr(claim, "intent", None) and claim.intent.forbid_edit))
+                or bool(getattr(claim, "intent", None) and claim.intent.forbid_edit
+                        and not (row.get("tool_history") or {}).get("autonomy")))
     automatic = not stripped and reference is None and not decision
     opts = row.get("context", {}).get("options", {})
     pid = opts.get("project")

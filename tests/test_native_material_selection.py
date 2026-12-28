@@ -179,6 +179,24 @@ def test_one_reservation_can_read_multiple_sheets_and_multiple_granted_queries(s
     _finish(op, view, "按首 20 条候选核对了两台设备的告警和其中一台的维修。")
 
 
+def test_granted_pages_preserve_identity_and_do_not_repeat(shared):
+    _, start, _, wire, _ = shared
+    confirm, text = offer(shared, "pi-web", survey())
+    assert "页码" in text and "366 天" in text
+    op, view = start("pi-web", confirm)
+    view, rows = _step(op, view, "inspect_material", dict(sheet=1, startRow=3))
+    args = rows["items"][0]["availableCalls"][lookup.REPAIRS]
+    wire.side_effect = lambda **kw: dict(status="succeeded", result=dict(items=[dict(
+        recordId="1", deviceCode="RT-63", deviceType="rtu")]))
+    for page in (1, 2):
+        view, result = _step(op, view, lookup.REPAIRS, dict(args, page=page, last_days=90))
+        assert result["page"] == page and result["last_days"] == 90
+    repeated = dict(key=lookup.REPAIRS, args=dict(args, page=2, size=15),
+                    callId=uuid4().hex, nativeId=uuid4().hex)
+    assert not op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=[repeated]).get("allowed")
+    assert wire.call_count == 2
+
+
 @pytest.mark.parametrize("fault", ["duplicate", "unread", "invalid", "duplicate_local"])
 def test_group_rejected_before_downstream_when_any_member_is_invalid(shared, fault):
     _, start, _, wire, _ = shared

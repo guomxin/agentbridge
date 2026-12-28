@@ -306,7 +306,8 @@ def _manage(service, row, state, key, args, source):
             preview = _preview(service, row, state, current, candidate)
         return dict(status="succeeded", result=dict(preview=preview))
     if state["route"].get("autonomy"):
-        row = _command(row)
+        from .conversation_tool_effect_scope import effect_sentence
+        row = _command(dict(row, prompt=effect_sentence(row["prompt"])))
     selected = _display_selection(row, state, key, args, source)
     options = _options(selected, key, args, source, peers, recipients)
     expected = dict(proposal)

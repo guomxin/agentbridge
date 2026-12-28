@@ -587,6 +587,25 @@ def _setting_query(db, row, text):
     return label + " · " + values[item["value"]]
 
 
+def explicit_command(message):
+    """Only a standalone owner command may create a pending memory proposal.
+
+    V2 hosts can query authorized settings on demand. A reference to a project
+    or one of its saved fields must not consume an unrelated business request.
+    """
+    text = unicodedata.normalize("NFKC", message).strip()
+    if STATUS.fullmatch(text) or SKIP.fullmatch(re.sub(r"\s+", "", text.rstrip("。！!"))):
+        return True
+    if match := REMEMBER.fullmatch(text):
+        value = match.group(1)
+    elif text.startswith(("以后周报", "以后审批意见", "今后审批意见", "以后回复", "以后回答")):
+        value = text
+    else:
+        return False
+    from .conversation_intent import _SPLIT
+    return sum(bool(part.strip()) for part in _SPLIT.split(value)) == 1
+
+
 def command(db, claim):
     from . import conversation_facts as facts
 

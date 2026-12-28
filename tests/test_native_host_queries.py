@@ -153,6 +153,8 @@ def test_host_chooses_placement_by_type_not_question_template(shared, monkeypatc
             result = dict(items=[dict(deviceCode="D1"), dict(deviceCode="D2")])
         elif key == "smartlight.maintenance_record.list":
             result = dict(items=[dict(deviceCode="D2")])
+        elif key == "taihua.project.search":
+            result = dict(items=[])
         else:
             result = _result(key)
         return dict(status="succeeded", result=result)
@@ -162,11 +164,14 @@ def test_host_chooses_placement_by_type_not_question_template(shared, monkeypatc
     view, (alarms, _) = _group(op, view, (ALARM, {}), (OA, {}))
     args = dict(fromRef=alarms["resultRef"], field="deviceCode", rowIndex=1,
                 targetTool="smartlight_maintenance_record_list", targetArgument="keyword")
-    view, (bad, good, mismatch) = _group(op, view, (LINK, dict(args, rowIndex=2)), (LINK, args),
-                                        (LINK, dict(args, targetTool=links.PROJECT, targetArgument="keyword")))
+    view, (bad, good, search, mismatch) = _group(
+        op, view, (LINK, dict(args, rowIndex=2)), (LINK, args), (LINK, dict(args, targetTool=links.PROJECT)),
+        (LINK, dict(args, targetTool=links.READ, targetArgument="document")))
+    assert search["match"]["operation"] == "search"
     assert bad["status"] == mismatch["status"] == "invalid_arguments"
     assert good["result"]["items"] == [dict(deviceCode="D2")]
-    assert observed[2:] == [("smartlight.maintenance_record.list", {"keyword": "D2"})]
+    assert observed[2:] == [("smartlight.maintenance_record.list", {"keyword": "D2"}),
+                            ("taihua.project.search", {"keyword": "D2"})]
 
 
 @pytest.mark.parametrize("tool", [MINE, TEAM])
@@ -497,7 +502,7 @@ def test_verified_separate_search_terms_and_typed_codes(shared, monkeypatch, end
     assert raw["canRevise"] and raw["executed"] is False and device in raw["links"]
     assert ok["status"] == "succeeded" and sent == [dict(query="南区 验收")]
     _, (matched, listed) = _group(op, view, (LINK, device), (LINK, project))
-    assert all(item["match"]["candidatesOnly"] for item in [matched, listed])
+    assert all(item["match"]["operation"] == "search" for item in [matched, listed])
     assert sent[1:] == [dict(query="B81"), dict(keyword="J31")]
 
 
@@ -533,7 +538,7 @@ def test_hidden_rows_are_not_linkable_until_projected(shared, monkeypatch):
                                      ("read_result", dict(resultRef=log["resultRef"], fields=["projectCode"])))
     assert forged["status"] == "invalid_arguments" and "J15" in selected["text"] and not sent
     _, (ok, bad) = _group(op, view, (LINK, page), (LINK, dict(page, field="projectName")))
-    assert ok["match"]["candidatesOnly"] and bad["status"] == "invalid_arguments"
+    assert ok["match"]["operation"] == "search" and bad["status"] == "invalid_arguments"
     assert sent == [dict(query="J15")]
 
 
@@ -562,7 +567,7 @@ def test_code_navigation_checks_receiver_argument_and_new_destination(shared, mo
     assert bad["status"] == "invalid_arguments" and sent == [dict(keyword="R-87")]
     follow = next(p for p in device["links"] if p["field"] == "model" and p["targetTool"] == SEARCH)
     _, (ok,) = _group(op, view, (LINK, follow))
-    assert ok["match"]["candidatesOnly"] and sent[-1] == {"query": "L-39"}
+    assert ok["match"]["operation"] == "search" and sent[-1] == {"query": "L-39"}
 
 
 def test_omitted_link_schema_can_be_loaded_and_consumed(client, monkeypatch):
@@ -658,7 +663,7 @@ def test_same_name_stale_page_cannot_authorize_a_new_search(shared, monkeypatch)
     _, (old_link, stale, ok) = _group(op, view, (LINK, old["result"]["items"][0]["link"]),
                                       (LINK, old_path), (LINK, new_path))
     assert old_link["status"] == stale["status"] == "invalid_arguments"
-    assert ok["match"]["candidatesOnly"] and sent == [dict(query="Y35")]
+    assert ok["match"]["operation"] == "search" and sent == [dict(query="Y35")]
 
 
 @pytest.mark.parametrize("restriction", [
@@ -740,7 +745,7 @@ def test_restricted_field_cannot_be_relabelled_or_repeated_verbatim(shared, monk
     _, (raw, relabelled, other) = _group(op, view, (SEARCH, dict(query="M17")), (LINK, ref),
                                          (LINK, dict(ref, field="name")))
     assert raw["status"] == "source_condition_required" and relabelled["status"] == "invalid_arguments"
-    assert other["match"]["candidatesOnly"] and sent == [dict(query="西堤工程")]
+    assert other["match"]["operation"] == "search" and sent == [dict(query="西堤工程")]
 
 
 def test_denied_literal_covers_every_keyword_receiver_and_relabelled_column():

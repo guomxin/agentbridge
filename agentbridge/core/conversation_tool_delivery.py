@@ -47,6 +47,13 @@ def stage(service, row, state, *, kind, payload, reference):
                               expires=datetime.fromisoformat(file["expiresAt"]).timestamp()))
     if not batch or len(batch) > 20:
         raise PermissionError
+    # Independent deliveries can continue after a lost acknowledgement for
+    # a different request. A batch, an ordered request and all legacy files
+    # keep strict ordering. No transport handle leaves the sealed envelope.
+    prompt = row.get("prompt", "")
+    independent = (state.get("route", {}).get("autonomy")
+                   and re.search(r"分别|同时|并行|独立|各自|分开", prompt)
+                   and not re.search(r"依次|先后|按序|按顺序|先发|之后|然后|接着|再发", prompt))
     for item in batch:
         raw = _load(service, row["subject"], item)
         name = raw["filename"]
@@ -57,6 +64,8 @@ def stage(service, row, state, *, kind, payload, reference):
         if kind == "database" and fingerprint != payload["sha256"]:
             raise PermissionError
         item.update(filename=name, digest=fingerprint, size=len(raw["body"]))
+        if independent:
+            item["fileGroup"] = catalog.digest([row["id"], kind, reference])
         key = catalog.digest([kind, item["ref"]])
         if key in files and files[key]["digest"] != fingerprint:
             raise PermissionError
@@ -187,6 +196,22 @@ def _materialize(db, service, row, file, host):
                 contentType=raw["content_type"], contentBase64=base64.b64encode(body).decode("ascii"))
 
 
+def _next_claim(db, service, row):
+    blocked = set()
+    for file in db.execute("""SELECT * FROM conversation_tool_files WHERE turn=? AND state!='sent'
+                              ORDER BY ordinal""", (row["id"],)):
+        group = _entry(service, row, file).get("fileGroup")
+        if file["state"] == "ready":
+            if not blocked or group and group not in blocked:
+                return file
+            if not group:
+                return
+        elif file["state"] == "claimed" and group:
+            blocked.add(group)
+        else:
+            return
+
+
 def telegram(db, service, row, host, action, data):
     denied = {"allowed": False}
     if (row["channel"] != "telegram" or row["state"] != "answered" or data.get("runId") != row["run"]
@@ -225,11 +250,12 @@ def telegram(db, service, row, host, action, data):
                          WHERE id=? AND state='claimed'""", (message, f["id"])).rowcount
         return {"allowed": ok == 1}
     # No automatic retries after an ambiguous send, including for a later batch member.
-    f = db.execute("""SELECT * FROM conversation_tool_files WHERE turn=? AND state!='sent'
-                      ORDER BY ordinal LIMIT 1""", (row["id"],)).fetchone()
-    if action != "fileClaim" or not f or f["state"] != "ready":
+    if action != "fileClaim":
         return denied
     try:
+        f = _next_claim(db, service, row)
+        if not f:
+            return denied
         payload = _materialize(db, service, row, f, host)
     except Exception:
         return denied

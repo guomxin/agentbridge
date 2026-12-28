@@ -214,6 +214,38 @@ def _select(db, subject, sources, multiple, sid, prompt, *, state=None):
     return sid
 
 
+def _source_conditions(state, sources, sid):
+    """Restrict a named job without resolving any person from another system.
+
+    Only unambiguously separate jobs can be removed. Unqualified restrictions
+    apply to all sources. Never synthesize a new SQL statement from clauses.
+    """
+    from .conversation_tool_catalog import TOPICS, statement, unquoted
+    prompt = state["view"]["prompt"]
+    if not state["route"].get("autonomy"):
+        return prompt
+    sql = statement(prompt)
+    text = unquoted(prompt.replace(sql, " SQL ") if sql else prompt)
+    clauses = re.split(r"[，,。；;\n]", text)
+
+    def named(clause):
+        value = " ".join(clause.lower().split())
+        return {key for key, data in sources.items() if _mentions(value, key) or _mentions(value, data["name"])}
+
+    selected = [named(c) for c in clauses]
+    known = any(sid in group for group in selected)
+    relevant = []
+    for clause, targets in zip(clauses, selected, strict=True):
+        if targets and known and sid not in targets:
+            continue
+        if (not targets and not re.search(TOPICS["database"] + r"|工时|日志|填报|取数|预检", clause, re.I)
+                and any(re.search(TOPICS[d], clause, re.I) for d in ("oa", "yuque", "smartlight", "taihua"))
+                and not _PREVIEW.search(clause) and not _OWNER.search(clause)):
+            continue
+        relevant.append(clause)
+    return "。".join(relevant)
+
+
 def _preview_only(arguments, prompt):
     return (arguments.get("dry_run") or _PREVIEW.search(prompt)
             or ("预检" in prompt and not re.search(r"执行|取数|读取|再查|后查", prompt)))
@@ -241,7 +273,7 @@ def _arguments(arguments, private):
     return {**arguments, "comment_scope": scope}
 
 
-def _query(db, subject, sid, cap, arguments, private, prompt, recheck, record):
+def _query(db, subject, sid, cap, arguments, private, prompt, recheck, record, *, allow_revision=False):
     if cap != FREE:
         return db.execute(subject, cap, _arguments(arguments, private), sid)
 
@@ -251,10 +283,10 @@ def _query(db, subject, sid, cap, arguments, private, prompt, recheck, record):
     # Each one-use receipt is bound to both original and normalized statements,
     # even when they are consumed by separate batches or in reverse order.
     previews = private.setdefault("previews", {})
-    if preview or not previews:
+    stamp, sql_hash = _receipt(sql, private["authority"], record)
+    if preview or not previews or allow_revision and stamp not in previews:
         checked = db.execute(subject, cap, {"sql": sql, "dry_run": True}, sid)
         recheck()
-        stamp, sql_hash = _receipt(sql, private["authority"], record)
         if (checked.get("dry_run") is not True or checked["source_id"] != sid
                 or checked["source_revision"] != record["revision"]
                 or checked["sql_sha256"] != sql_hash):
@@ -262,10 +294,8 @@ def _query(db, subject, sid, cap, arguments, private, prompt, recheck, record):
         previews[stamp] = True
         if preview:
             return checked
-    else:
-        stamp, sql_hash = _receipt(sql, private["authority"], record)
-        if stamp not in previews:
-            raise DatabaseRejected("DATABASE_SQL_PREVIEW_MISMATCH")
+    elif stamp not in previews:
+        raise DatabaseRejected("DATABASE_SQL_PREVIEW_MISMATCH")
     del previews[stamp]
     result = db.execute(subject, cap, arguments, sid)
     if result["sql_sha256"] != sql_hash:
@@ -372,16 +402,17 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
     authority = _digest([subject, credential, sid, grant["revision"], record["revision"], sorted(allowed)])
     if private.get("authority", authority) != authority:
         raise PermissionError
+    conditions = _source_conditions(state, sources, sid)
     if cap not in (SCHEMA, DIRECTORY) and cap not in reports.CAPABILITIES:
-        owners = set(_OWNER.findall(prompt))
+        owners = set(_OWNER.findall(conditions))
         chosen = {str(x) for x in arguments.get("user_ids", ())}
         if arguments.get("user_id") is not None:
             chosen.add(str(arguments["user_id"]))
-        if ((_PERSONAL.search(prompt) and not owners)
+        if ((_PERSONAL.search(conditions) and not owners)
                 or (cap != FREE and owners and chosen != owners)
                 or (chosen - owners) & set(private.get("ambiguous", ()))):
             raise DatabaseRejected("DATABASE_PERSON_SELECTION_REQUIRED")
-    return db, sid, grant, record, authority
+    return db, sid, grant, record, authority, conditions
 
 
 def preflight(service, subject, credential, row, state, key, args):
@@ -389,15 +420,16 @@ def preflight(service, subject, credential, row, state, key, args):
     checked = _prepare(service, subject, credential, row, state, key, args)
     if key == CATALOG:
         return
-    _, sid, grant, record, authority = checked
+    _, sid, grant, record, authority, conditions = checked
     cap, data = args["capability"], args["arguments"]
     if cap in reports.CAPABILITIES:
         return
     private = _private(state, sid)
     if cap == FREE:
         stamp, _ = _receipt(data["sql"], authority, record)
-        preview = bool(_preview_only(data, state["view"]["prompt"]))
-        if not preview and private.get("previews") and stamp not in private["previews"]:
+        preview = bool(_preview_only(data, conditions))
+        if (not state["route"].get("autonomy") and not preview
+                and private.get("previews") and stamp not in private["previews"]):
             raise ValueError
         return stamp, preview
     if cap == SCHEMA:
@@ -460,7 +492,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
                     visible[item["source_id"]] = True
         else:
             cap, arguments = args["capability"], args["arguments"]
-            db, sid, grant, record, authority = checked
+            db, sid, grant, record, authority, conditions = checked
             parts = state.setdefault("private", {})
             private = parts.setdefault("database", {})
             if state["route"].get("autonomy"):
@@ -472,12 +504,13 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
                 db.unchanged(subject, reports.EXPORT if cap in reports.CAPABILITIES else cap, sid, grant, record)
 
             if cap in reports.CAPABILITIES:
-                if _preview_only({}, prompt):
+                if _preview_only({}, conditions):
                     raise DatabaseRejected("DATABASE_REPORT_INTENT_REQUIRED")
                 return reports.execute(service, row, state, db, args, grant, record, recheck)
 
             try:
-                raw = _query(db, subject, sid, cap, arguments, private, prompt, recheck, record)
+                raw = _query(db, subject, sid, cap, arguments, private, conditions, recheck, record,
+                             allow_revision=state["route"].get("autonomy", False))
             except DatabaseRejected as exc:
                 if str(exc) != "DATABASE_SCHEMA_CHANGED" or not state["route"].get("autonomy"):
                     raise

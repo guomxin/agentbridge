@@ -14,6 +14,7 @@ from . import conversations as conv
 from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
 from . import conversation_tool_choices as choices, conversation_tool_progress as progress
 from . import conversation_tool_scope as reads
+from . import conversation_tool_resources as resources
 from .conversation_quality import tool_decision
 from .conversation_compaction import INPUT_BYTES
 from .store_transactions import store_transaction
@@ -50,6 +51,28 @@ class Login:
         return True
 
 
+@dataclass(frozen=True)
+class NativeEffect:
+    """An existing task coordinator may check liveness of a reserved native group."""
+    row: dict
+    service: object
+    host: dict
+    credential: str
+    group: Claim
+    message: str
+    run: str
+
+    def live(self, db):
+        from .conversation_decisions import digest
+        from .conversation_tool_proposal import _claim
+        current, state = _live(db, self.service, self.host, self.credential, self.group)
+        return (state["route"].get("autonomy") and not state.get("independentOnly")
+                and not state.get("isolated") and not state.get("analysisTools")
+                and current["run"] == self.run and current["prompt"] == self.message
+                and current["input_hash"] == digest(self.message.strip())
+                and self.row == _claim(db, current).row)
+
+
 def _login(service, host, token, row, claim, system):
     from . import conversation_login
     first = re.split(r"(?:然后|接着|并且|并|再|，|。|,)", row["prompt"].strip(), maxsplit=1)[0]
@@ -72,8 +95,8 @@ def _fit(view, budget, *, reference=False):
             view["history"].pop(0)
         elif len(view["groups"]) > 1:
             view["groups"].pop(0)
-        elif reference and any(item["name"] not in catalog.NAVIGATION for item in view["tools"]):
-            view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
+        elif reference and any(item["name"] not in catalog.NAVIGATION | {resources.LIST} for item in view["tools"]):
+            view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION | {resources.LIST}]
         else:
             raise ValueError("native turn exceeds model input budget")
 
@@ -92,7 +115,7 @@ def _initial_catalog(view, budget):
     costs = {t["name"]: len(catalog.encode(t)) + 1 for t in tools}
     if len(tools) <= 128 and sum(costs.values()) + 4096 <= room:
         return
-    keep = set(catalog.NAVIGATION)
+    keep = (catalog.NAVIGATION | {resources.LIST}) & costs.keys()
     room -= sum(costs[key] for key in keep) + 4096
     for key in sorted(costs, key=lambda k: (catalog.domain(k) in catalog.ASSISTANT_DOMAINS, costs[k])):
         if key not in keep and len(keep) < 128 and costs[key] <= room:
@@ -106,7 +129,9 @@ def start(db, service, claim, history, notes, *, unresolved=False):
     row = claim.row
     subject, route, token = row["subject"], row["tool_route"], row["tool_token"]
     catalog.verify(service, subject, row["tool_host"], token)
-    tools = catalog.definitions(service, subject, token, route, message=claim.message)
+    from .conversation_tool_constraints import compile_limits
+    limits = compile_limits(route, claim.message)
+    tools = catalog.definitions(service, subject, token, route, limits=limits)
     audience = catalog.audience(service, token, tools, route, claim.message)
     if not receipts.can_receive(db, row["id"], audience):
         raise PermissionError
@@ -130,7 +155,7 @@ def start(db, service, claim, history, notes, *, unresolved=False):
     budget = min(INPUT_BYTES, row["input_budget"])
     state = dict(view=view, binding={k: row["tool_host"][k] for k in catalog.MAPPING.values()}, budget=budget, refs={}, index={t["name"]: t for t in tools},
                  route={k: v for k, v in route.items() if k in catalog.ROUTE_OPTIONS or k in ("host", "channel")},
-                 private={}, domain=next(iter(sorted(domains)), None))
+                 private={}, limits=limits, domain=next(iter(sorted(domains)), None))
     if autonomy:
         state.update(domains=sorted(domains), reference=bool(row.get("tool_context_source")))
         # Prior database receipts establish authority, not shared source identity.
@@ -140,24 +165,33 @@ def start(db, service, claim, history, notes, *, unresolved=False):
             state["private"]["contextSource"] = True
         view["system"] += ("\n可独立查询多个授权系统，再对照结果。跨系统传值须引用获准的 link，"
                            "不能转发材料原文。resultRef 是已查结果的本轮引用，可用于复查和本地分析。"
-                           "fieldRoles 标明相应字段的含义。同值只提示可能的联系，不能证明对象相同。"
-                           "逐项核对事实所指的对象、事件与时间。区分直接证据与推测，状态本身不能证明变化时间或原因。"
+                           "fieldRoles 标明相应字段的含义。可用 list_results 找回移出窗口的结果。"
+                           "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。"
                            "按需给出可核对的依据，不展示内部引用。")
-    if catalog.local_preview(route, claim.message):
+    if limits.get("preview"):
         state.update(independentOnly=True, previewOnly=True)
-        view["system"] += "\n仅用本轮用户给出的字段在本地预检。未查询业务系统、未建卡、未提交。"
-    elif autonomy and catalog.read_scope(claim.message):
-        state.update(independentOnly=True, sourceScope=True)
-        view["system"] += "\n仅执行本轮未排除来源的独立只读请求，其余来源及跨系统关联均不执行。"
+        view["system"] += "\n试填只在本地预检，不建卡、不提交。"
+        if limits["sources"]:
+            state.update(sourceScope=True, scopedLinks=True)
+            links.prepare(service, subject, token, state)
+    elif limits.get("sources"):
+        state.update(independentOnly=True, sourceScope=True, scopedLinks=True)
+        links.prepare(service, subject, token, state)
+        view["system"] += "\n仅可在本轮允许的来源和字段范围内只读查询。"
         if unresolved:
             view["system"] += "原引用或办理目标未能核实，请说明哪些部分没有处理。"
     elif unresolved:
         if not autonomy or domains or history:
             raise PermissionError
-        state["independentOnly"] = True
-        view["system"] += ("\n原引用、办理目标或复合操作未能唯一核实。本轮不办理、不改稿、不使用原清单。"
-                           "仅完成原话中明确且不依赖缺失材料的独立查询，没有独立请求时只追问缺项。"
-                           "说明哪些部分没有处理。")
+        state.update(independentOnly=True, scopedLinks=True)
+        if row.get("no_history"):
+            view["system"] += "\n本轮不使用历史记录。只按本轮请求在授权范围内读取。"
+        elif row.get("methods_disabled"):
+            view["system"] += "\n本轮禁用助手，仅可直接查证，不执行助手、办理或修改。"
+        else:
+            view["system"] += ("\n原引用、办理目标或复合操作未能唯一核实。本轮不办理、不改稿、不使用原清单。"
+                               "仅完成原话中明确且不依赖缺失材料的独立查询，没有独立请求时只追问缺项。"
+                               "说明哪些部分没有处理。")
         links.prepare(service, subject, token, state)
     elif row.get("draft_action"):
         from . import conversation_tool_authoring as authoring, conversation_tool_drafts as drafts
@@ -175,14 +209,15 @@ def start(db, service, claim, history, notes, *, unresolved=False):
     elif row.get("media_lookup"):
         from . import conversation_media_lookup
         conversation_media_lookup.restrict(state, row["media_lookup"])
-    elif choices.restore(db, service, row, state, token) or progress.start(db, service, row, state, audience):
+    elif (not autonomy and choices.restore(db, service, row, state, token)
+          or progress.start(db, service, row, state, audience)):
         pass  # A constrained continuation replaces general tool discovery.
     elif not autonomy and receipts.joined(db, tid):
         state["private"]["joined"] = True
         state["indexSummaryOnly"] = True
     else:
-        resume.restore(db, service, row, state, audience=audience)
         links.prepare(service, subject, token, state)
+        resume.restore(db, service, row, state, audience=audience)
         if autonomy and route.get("trustedPrepare"):
             from . import conversation_tool_proposal
             conversation_tool_proposal.restore(db, service, row, state, audience)
@@ -195,7 +230,7 @@ def start(db, service, claim, history, notes, *, unresolved=False):
     if autonomy:
         _initial_catalog(view, budget)
     if len(catalog.encode({**view, "history": []})) + 1024 > budget:
-        view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION]
+        view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION | {resources.LIST}]
     _fit(view, budget, reference=state.get("reference", False))
     payload = catalog.digest(view)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
@@ -226,7 +261,8 @@ def _active(db, service, row, record, host, token):
         raise PermissionError
     catalog.verify(service, row["subject"], host, token)
     state = receipts.unseal(service, record)
-    tools = catalog.definitions(service, row["subject"], token, route, message=state["view"]["prompt"])
+    tools = catalog.definitions(service, row["subject"], token, route, message=state["view"]["prompt"],
+                                limits=state.get("limits"))
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):
@@ -424,7 +460,8 @@ def resolve(store, service, host, token, claim):
             return claim.errors[i]
         output = reads.reuse(state, call) if reads.enabled(state) else progress.reuse(state, call)
         if output is None:
-            output = catalog.execute(service, host, token, row, state, call["key"], call["args"],
+            args = reads.adapter_args(call) if reads.enabled(state) else call["args"]
+            output = catalog.execute(service, host, token, row, state, call["key"], args,
                                      uuid4().hex, check_current)
         links.offer(state, call["key"], call["args"], output)
         return output
@@ -526,7 +563,11 @@ def resolve(store, service, host, token, claim):
 
 def _advance(db, service, state, claim, outputs):
     tid, step = claim.turn, claim.step
-    state["refs"].update(state["private"].pop("historyResults", {}))
+    history_results = state["private"].pop("historyResults", {})
+    if history_results:
+        state["refs"].update(history_results)
+        for summary in state["private"].get("historyIndex", {}).values():
+            resources.restored(state, [i for i in summary if i["resultRef"] in history_results])
     view = state["view"]
     needs_login = next((o for o in outputs if o.get("status") == "login_required"), None)
     autonomous = reads.enabled(state)
@@ -538,7 +579,8 @@ def _advance(db, service, state, claim, outputs):
         text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
         text = (state["private"].pop("preparationReply", None)
-                or delivery.telegram_reply(state, outputs) or choices.render(state, claim.calls, outputs)
+                or delivery.telegram_reply(state, outputs)
+                or (not state["route"].get("autonomy") and choices.render(state, claim.calls, outputs))
                 or progress.pause(db, state, claim, outputs))
     tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),
                   parallel=claim.concurrent, answer="central" if text else None)
@@ -564,7 +606,7 @@ def _advance(db, service, state, claim, outputs):
                  and i not in (claim.errors or {}) for key in c["args"]["keys"]}
     if requested - previous:
         repeated = False
-        view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION]
+        view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION | {resources.LIST}]
         if autonomous and len(view["tools"]) > 128:
             _initial_catalog(view, state["budget"])
     group = dict(calls=[], results=[])
@@ -582,6 +624,9 @@ def _advance(db, service, state, claim, outputs):
         elif ref:
             output = dict(output, resultRef=ref)
         if ref and autonomous:
+            if call["key"] != "read_result":
+                resources.register(state, ref, state.get("fieldSources", {}).get(ref, call["key"]),
+                                   step=step, ordinal=i)
             links.annotate(state, ref, output)
             result = outputs[i].get("result") or {}
             if isinstance(result, dict):

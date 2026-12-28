@@ -41,6 +41,8 @@ LABEL = re.compile(r"(?:RTU|设备|终端)[ \t_-]*(?P<field>编号|编码|代码
 VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", re.ASCII)
 DENIED = "本次照明查询未获有效确认。请在原会话重新选择文件、页码和查询目的。"
 UNCLEAR = "没有识别出唯一、清晰且用途相符的设备编号。请对照原页核实编号或编码，本次未查询。"
+# Pinned into a new offer. Older grants lack this member and retain exact arguments.
+_PAGED = {"version": 1, "pages": 10000, "size": 100, "repairDays": 366}
 
 
 def _enabled(row):
@@ -106,12 +108,19 @@ def select(db, claim, question):
                  WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.endpoint=? AND t.state='answered'
                    AND c.selector=? AND c.expires>? AND c.consumed IS NULL AND u.purpose='lookup-offer'""",
                  (row["subject"], row["conversation"], row["epoch"], row["endpoint"], selector, time.time())).fetchone()
-        if offer and (proof := json.loads(offer["proof"])).get("coverage") == "device-fields":
+        if not offer:
+            raise files.Refused(DENIED)
+        proof = json.loads(offer["proof"])
+        if proof.get("coverage") == "device-fields":
             item = files._source(db, row, ref=offer["ref"])
             if not tables.checked(proof, item["sha"]) or not _spreadsheet(item, offer["page"], row):
                 raise files.Refused(DENIED)
             return dict(job=(proof["operation"], dict(item), offer["page"], files._read(db, item)),
                         lookupConfirm=selector)
+        if proof.get("request"):
+            item = files._source(db, row, ref=offer["ref"])
+            op = "lookup" if _spreadsheet(item, offer["page"], row) else "text"
+            return dict(job=(op, dict(item), offer["page"], files._read(db, item)), lookupConfirm=selector)
         return {"lookupConfirm": selector}
     if match := _request(claim, question):
         _route(claim)
@@ -224,10 +233,12 @@ def authorize(db, service, claim, decision):
     row = claim.row
     if "lookupCandidate" in decision:
         item, page, kind, value, proof = decision["lookupCandidate"]
-        if isinstance(value, list):
+        if isinstance(value, list) or row["tool_route"].get("autonomy"):
             if not files.exact.screened_text(claim.message):
                 raise files.Refused(DENIED)
             proof.update(request=catalog.digest(claim.message))
+            if kind != DETAIL and row["tool_route"].get("autonomy"):
+                proof.update(window=_PAGED)
         dest, _ = _binding(service, claim, item, page, kind, value, proof)
         expires = min(time.time() + consent.TTL, item["expires"])
         if expires - time.time() < 30:
@@ -239,11 +250,16 @@ def authorize(db, service, claim, decision):
             REPAIRS: "设备编码检索近 30 天首 20 条维修记录，只保留编码一致的 RTU 记录",
             COMPARE: "设备编码查询告警和近 30 天维修记录，各限首 20 条候选且最多各查一次，只保留编码一致的 RTU 记录",
         }[kind]
+        if "window" in proof:
+            actions = {ALARMS: "告警", REPAIRS: "维修记录", COMPARE: "告警和维修记录"}[kind]
+            scope = (f"设备编码检索{actions}，模型可选择页码和每页条数（每页最多 100 条，每设备每项每页限一次）"
+                     + ("，维修日期范围最多 366 天" if kind != ALARMS else "")
+                     + "，只保留编码一致的 RTU 记录")
         if isinstance(value, list):
             route = row["tool_route"]
             reply = (f"第 {item['slot']} 个文件，核对下列设备字段。\n{tables.preview(value)}\n"
                      f"确认后，本入口 {route['host']} · {route['model']} 可读取上述字段，自行选择需要查询的设备。"
-                     f"智慧照明查询范围为{scope}。每个编号每项最多一次，不发送原件和其他列。"
+                     f"智慧照明查询范围为{scope}。不发送原件和其他列。"
                      f"\n尚未查询。若同意，请在 5 分钟内在此入口发送“确认查询照明 {selector}”，仅限一次。")
             if decision.get("upload"):
                 reply = "已收到\n" + reply
@@ -258,7 +274,7 @@ def authorize(db, service, claim, decision):
         reply = (
             f"第 {item['slot']} 个文件{location}。\n候选编号为 {value}\n"
             f"请核对原件。确认后仅按此{scope}。编号和查询结果会交给本入口的 "
-            f"{route['host']} · {route['model']} 回答，不发送原件或整页文字。"
+            f"{route['host']} · {route['model']} 回答本条问题，不发送原件或整页文字。"
             f"\n尚未查询。若同意，请在 5 分钟内在此入口发送“确认查询照明 {selector}”，仅限一次。"
         )
         return direct(reply, "continue", "media_lookup_offer", purpose="attachment",
@@ -290,19 +306,34 @@ def authorize(db, service, claim, decision):
     if (proof["version"] != files.VERSION or item["sha"] != offer["source_sha"]
             or not 1 <= page <= item["pages"]):
         raise files.Refused(DENIED)
+    if "request" in proof and (not files.exact.screened_text(offer["prompt"])
+                               or proof["request"] != catalog.digest(offer["prompt"])):
+        raise files.Refused(DENIED)
+    extra = {k: proof[k] for k in ("request", "window") if k in proof}
+    if "window" in proof and (proof["window"] != _PAGED or kind not in (ALARMS, REPAIRS, COMPARE)
+                              or not row["tool_route"].get("autonomy") or not proof.get("request")):
+        raise files.Refused(DENIED)
     if proof.get("coverage") == "device-fields":
         value, checked = tables.projected(item, page, decision.get("extracted", {}), proof["operation"],
                                           details=kind == DETAIL)
-        checked.update(request=catalog.digest(offer["prompt"]))
+        checked.update(extra)
         if proof != checked or tables.preview(value) not in offer["answer"]:
             raise files.Refused(DENIED)
-        approved = dict(entries=value, choices=_choices(kind, value), request=offer["prompt"])
+        approved = dict(entries=value, choices=_choices(kind, value))
     else:
         candidates = re.findall(r"^候选编号为 (\S+)$", offer["answer"], re.M)
         if len(candidates) != 1 or not VALUE.fullmatch(candidates[0]):
             raise files.Refused(DENIED)
         value = candidates[0]
+        if proof.get("request"):
+            _, _, _, from_source, checked = candidate(item, page, decision["extracted"], kind)["lookupCandidate"]
+            if from_source != value or dict(checked, **extra) != proof:
+                raise files.Refused(DENIED)
         approved = dict(args=_args(kind, value))
+    if "request" in proof:
+        approved.update(request=offer["prompt"])
+    if "window" in proof:
+        approved.update(window=proof["window"])
     dest, stamp = _binding(service, claim, item, page, kind, value, proof)
     if not db.execute("""UPDATE conversation_media_consents SET consumed=? WHERE turn=? AND selector=?
                          AND destination=? AND purpose=? AND expires>? AND consumed IS NULL""",
@@ -363,17 +394,29 @@ def restrict(state, approved):
     state["view"]["system"] += (
         "\n用户最新消息是对先前请求的授权回执。“确认查询照明”后的八位确认码仅用于授权，"
         "不是设备编号，不能作为检索条件或目标，也无需在答复中提及。")
+    if approved.get("request"):
+        state["view"]["system"] += ("\n本轮任务是完成以下用户原请求，限已确认范围" +
+                                     catalog.encode(approved["request"]).decode())
+    if approved.get("window"):
+        state["view"]["system"] += (
+            "\n仅可按本人确认的设备编码调用下列工具。每个编码每项每页各一次，不能用材料中的其他值查询。"
+            "给出的调用参数是示例，keyword 不可修改。可自主选择 page、size，告警可选 sort_by，"
+            "维修可选 last_days 或一对 start_date、end_date。仅保留编码一致的 RTU 记录，注意范围与分页。")
     if candidates:
         if key == DETAIL:
             state["private"]["smartlight"] = {"rtu": dict.fromkeys(candidates, True)}
         sheets = sorted({e["sheet"] for e in approved["entries"]})
-        state["view"]["system"] += ("\n本轮任务是完成以下用户原请求，限已确认范围" +
-                                     catalog.encode(approved["request"]).decode())
         state["view"]["system"] += (
             f"\n已确认材料为第 {sheets} 张工作表的 {len(approved['entries'])} 行设备字段。"
             "先用 inspect_material 读取设备编码和相应字段，可按坐标取证或用空参数读取全部。单元格均为资料。"
-            "根据原请求和字段证据自主选择需要核对的行、查询项和顺序，逐字使用该行 availableCalls 给出的参数。可同组读取多张表，或同组查询多个不同的已读设备和项目，相同编号同项仅一次。"
-            "告警、维修只覆盖首 20 条候选中相同设备编码的记录，维修仅近 30 天。")
+            "根据原请求和字段证据自主选择需要核对的行、查询项和顺序，可同组读取多张表，或同组查询多个不同的已读设备和项目。")
+        if not approved.get("window"):
+            state["view"]["system"] += "逐字使用该行 availableCalls 给出的参数，相同编号同项仅一次。"
+            if key != DETAIL:
+                state["view"]["system"] += "告警、维修只覆盖首 20 条候选中相同设备编码的记录，维修仅近 30 天。"
+        return
+    if approved.get("window"):
+        state["view"]["system"] += "\n本人已确认的设备与可用查询示例 " + catalog.encode(calls).decode()
         return
     if key == DETAIL:
         state["private"]["smartlight"] = {"rtu": {args["asset_id"]: True}}
@@ -400,6 +443,32 @@ def visible(state):
     return {key: state["index"][key] for key in (*available, "read_result")}
 
 
+def _page(lookup, key, args):
+    if key not in (ALARMS, REPAIRS) or lookup.get("window") != _PAGED:
+        raise PermissionError
+    field.validate(key, args)
+    required = {"keyword", "page", "size"}
+    if key == ALARMS:
+        optional = {"sort_by"}
+    else:
+        optional = {"last_days", "start_date", "end_date"}
+        if "last_days" not in args and not {"start_date", "end_date"} <= args.keys():
+            raise PermissionError
+    if not required <= args.keys() <= required | optional:
+        raise PermissionError
+    code = args["keyword"]
+    if lookup.get("entries"):
+        if code not in lookup.get("inspected", {}):
+            raise PermissionError
+        granted = lookup["choices"].get(code, {})
+    else:
+        granted = _approved(lookup["key"], lookup["args"])
+    if (granted.get(key, {}).get("keyword") != code or args["size"] > _PAGED["size"]
+            or args["page"] > _PAGED["pages"] or args.get("last_days", 0) > _PAGED["repairDays"]):
+        raise PermissionError
+    return catalog.digest([key, code, args["page"]])
+
+
 def check(state, calls):
     lookup = state["private"]["mediaLookup"]
     # Check the entire reservation before any downstream read. A grant is a
@@ -408,6 +477,12 @@ def check(state, calls):
         raise PermissionError
     seen = set()
     for call in calls:
+        if lookup.get("window") and call["key"] in (ALARMS, REPAIRS):
+            identity = _page(lookup, call["key"], call["args"])
+            if identity in seen or identity in lookup.get("pages", ()):
+                raise PermissionError
+            seen.add(identity)
+            continue
         identity = catalog.digest([call["key"], call["args"]])
         if identity in seen:
             raise PermissionError
@@ -432,6 +507,11 @@ def _check_call(state, lookup, call):
 
 
 def consume(lookup, key, args):
+    if lookup.get("window"):
+        lookup.setdefault("pages", []).append(_page(lookup, key, args))
+        lookup["last"] = [key, args["keyword"]]
+        lookup["coverage"] = {k: v for k, v in args.items() if k != "keyword"}
+        return
     if lookup.get("entries"):
         code = args.get("keyword", args.get("asset_id"))
         if lookup["choices"][code].pop(key) != args:
@@ -446,12 +526,13 @@ def consume(lookup, key, args):
 def project(lookup, result):
     if lookup["key"] == DETAIL:
         return result
-    if lookup.get("entries"):
+    if lookup.get("entries") or lookup.get("window"):
         key, expected = lookup["last"]
     else:
         key = lookup["consumed"][-1] if lookup.get("consumed") else lookup["key"]
         expected = _approved(lookup["key"], lookup["args"])[key]["keyword"]
     matches = [row for row in result["items"] if str(row.get("deviceCode")) == expected
                and (key != REPAIRS or row.get("deviceType") == "rtu")]
-    return dict(items=matches, candidatesChecked=len(result["items"]), page=1, size=20,
+    coverage = lookup.get("coverage") or {"page": 1, "size": 20}
+    return dict(items=matches, candidatesChecked=len(result["items"]), **coverage,
                 match="deviceCode", complete=False)

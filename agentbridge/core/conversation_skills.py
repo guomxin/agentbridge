@@ -178,19 +178,39 @@ def allows_proposals(message, choice, preference):
     )
 
 
+def methods_disabled(claim):
+    return bool((claim.choice or claim.preference or {}).get("disabled")
+                or skill_selection._DISABLED.match(unicodedata.normalize("NFKC", claim.message.strip())))
+
+
+def preferred_method(service, claim):
+    """Advertise only a current public catalog identity. Never auto-load it."""
+    if not claim.preference or claim.choice or methods_disabled(claim):
+        return ""
+    choice = normalize_choice(claim.preference)
+    catalog = shared_catalog(service, claim.row["subject"])
+    if directory.labels(catalog, choice).get("skillInvalid"):
+        return "原默认助手或版本不可用，不能以该助手名义处理。"
+    name = choice["skill_id"] + "@" + choice["version"]
+    return f"偏好助手 {name}。仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
+
+
 def native_choice(claim):
     """Let the host decide on ordinary turns, including read-and-write-up requests."""
     if not claim or not (claim.row.get("tool_route") or {}).get("autonomy"):
         return False
-    if claim.choice or claim.preference:
+    if (claim.choice and not claim.choice.get("disabled")) or getattr(claim, "skill_catalog", None) is not None:
         return False
-    text = skill_turn._normalize(claim.message)
-    if not allows_proposals(claim.message, None, None):
-        from . import conversation_tool_catalog as tools
-        if (skill_selection._DISABLED.match(unicodedata.normalize("NFKC", claim.message.strip()))
-                or conversation_compaction.only_current(claim.message)
-                or not (tools.read_scope(claim.message) or tools.local_preview(claim.row["tool_route"], claim.message))):
-            return False
+    from . import conversation_tool_catalog as tools
+    text = skill_turn._normalize(tools.unquoted(claim.message))
+    text = skill_selection._DISABLED.sub("", text)
+    if conversation_compaction.without_history(claim.message):
+        text = conversation_compaction.strip_history_ban(text)
+    elif conversation_compaction.only_current(claim.message):
+        return False
+    if (skill_turn._NO_FETCH.search(text)
+            and not (tools.read_scope(claim.message) or tools.local_preview(claim.row["tool_route"], claim.message))):
+        return False
     # Restrict to supplied evidence when the person asked for a local edit.
     # A document or an example embedded in the question grants no permission.
     return not re.search(
@@ -200,13 +220,61 @@ def native_choice(claim):
         r"(?:原文|原稿|引用|材料|附件|文稿|这份表|表格|聊天记录|历史记录|资料)", text)
 
 
-def catalog_for_selector(service, subject, message):
+def bound_operation(claim, today):
+    """Only retain closed compatibility operations with their own persisted state.
+
+    A successful OA list command creates the source identity needed by its
+    subsequent prepare action. A generic search does not. Neither a vague
+    follow-up nor an arbitrary ordinal has that privilege.
+    """
+    from . import conversation_pending, conversation_worklog, conversation_task_choices as choices
+    from .conversation_oa_selection import scope_request
+
+    question = claim.message
+    text = unicodedata.normalize("NFKC", question).strip()
+    if (skill_selection._DIRECTORY.fullmatch(text) or directory.DETAIL.fullmatch(text)
+            or text.rstrip("。.！!？?") == "查看会话默认助手"):
+        return True
+    ctx = claim.row["context"]
+    options, route = ctx["options"], claim.row["tool_route"]
+    if options.get("digestSelection"):
+        return True
+    if route.get("oa") and route.get("trustedPrepare") and (
+            conversation_pending.intent(question) or scope_request(question)):
+        return True
+    if menu := choices.command(question):
+        return menu not in ("pick", "invalid") or bool(options.get("menuParent") or options.get("awaitingPick"))
+    from . import conversation_followups as followups
+    try:
+        if request := followups.parse(question):
+            return bool(request.code or ctx.get("selected") or options.get("priorPick")
+                        or options.get("taskGate", [0, "open"])[1] == "bound"
+                        or not request.contextual and request.action not in ("继续", "查看"))
+    except followups.Clarify:
+        return False
+    if not (route.get("oa") and route.get("trustedPrepare")):
+        return False
+    try:
+        log = conversation_worklog.parse(question, today=today)
+    except conversation_worklog.WorkLogRequestError:
+        return False
+    if log and log["profile"] == "fill" and all(route.get(key) for key in ("plans", "planManage", "taihua")):
+        return False  # The host can compile and propose this plan in the same tool loop.
+    return bool(log)
+
+
+def catalog_for_selector(service, subject, message, *, native=False):
     """Parse the same assigned name for the early intent check and final routing."""
     text = unicodedata.normalize("NFKC", message.strip())
     if not skill_selection._PREFIX.match(text):
         return None, None
     catalog, methods = _catalog(service, subject)
     named = skill_selection.named_selector(text, catalog)
+    if native and not named and not skill_selection.selector_payload(text):
+        prefix = skill_selection._PREFIX.match(text)
+        candidate = skill_selection.selection_details("只使用" + text[prefix.end():].strip(), catalog)
+        if candidate["status"] == "ordinary":
+            return None, None
     payload = named.get("payload") if named else skill_selection.selector_payload(text)
     return (catalog, methods), payload
 
@@ -512,34 +580,6 @@ def resolve(
             if original:
                 return notice("请取消本轮禁用后，单独发送原任务指令。", "decline", "skill_disabled")
             return {}
-        if decision["status"] == "ordinary" and not original and native_choice(claim):
-            from . import conversation_pending, conversation_worklog
-
-            # A typed task, an explicitly selected log summary, or an actual
-            # OA-to-worklog request must continue on its existing coordinator.
-            # An unsupported phrase in a compound read is not an OA draft.
-            try:
-                worklog = conversation_worklog.parse(question, today=today)
-            except conversation_worklog.WorkLogRequestError:
-                # An incomplete parse supplies neither a task nor an authorization.
-                worklog = None
-            context = claim.row.get("context") or {}
-            followup = log_followups.interpret(normalized)
-            # Tentative language cannot establish the object of a continuation.
-            # Preserve explicit citations, scope conflicts and source-only edits.
-            if followup and followup.action == "unresolved" and not context.get("selected"):
-                # A tentative match is not a reference, even if an unrelated
-                # log happens to be the last item in the conversation.
-                followup = None
-            elif followup and followup.action in {"unresolved", "read", "date", "switch"}:
-                with service.skills._connect() as db:
-                    db.execute("BEGIN")
-                    followup = log_followups._source(db, service, claim)
-            if (not worklog and not conversation_pending.intent(question)
-                    and not followup
-                    and not (getattr(claim, "intent", None) and claim.intent.target)
-                    and not context.get("options", {}).get("digestSelection")):
-                return {}
         # A saved preference controls automatic selection of a new skill.
         # An explicit reference must resolve against the original binding.
         follow = (

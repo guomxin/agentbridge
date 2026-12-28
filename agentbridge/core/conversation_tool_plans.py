@@ -6,6 +6,7 @@ from copy import deepcopy
 from pydantic import TypeAdapter
 
 from .chat_mirror import public_mirror_text
+from . import conversation_tool_plan_log as log, conversation_tool_effect_scope as scope
 from .conversation_oa_selection import ordinal
 from .conversation_tool_catalog import _tool, digest, unquoted
 from .conversation_tool_oa import _CONSENT, _consented, pin as oa_pin
@@ -95,9 +96,10 @@ _TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
 _SINGLE = deepcopy(_TOOLS[PREPARE])
 _TOOLS[PREPARE]["parameters"]["properties"].update(
     windows=_TOOLS[PREVIEW]["parameters"]["properties"]["windows"],
-    previewRef=dict(type="string", pattern=r"^[a-f0-9]{64}$"))
+    previewRef=dict(type="string", pattern=r"^[a-f0-9]{64}$"), sourceText=scope.SOURCE)
 _TOOLS[PREPARE]["description"] += ("本人明确要求按多个时窗分别启动只读列表计划时，先 preview，"
-                                   "再原样传 windows、同一方案和 previewRef。禁止跨窗复用已读同意。")
+                                   "再原样传 windows、同一方案和 previewRef。禁止跨窗复用已读同意。"
+                                   "若目录允许且本人明确要求，可把单日日志填写卡作为末步，须按目录的完整依赖准备，不能提交。")
 
 
 def _identity(service, subject, credential, scopes=()):
@@ -132,9 +134,12 @@ def pin(service, subject, credential, route):
 def _catalog(service, subject, credential, route):
     identity = _identity(service, subject, credential)
     catalog = service.planning_catalog(user_subject=subject, granted_scopes=identity["scopes"])
+    terminal = log.permitted(service, subject, credential, route)
     catalog["capabilities"] = [c for c in catalog["capabilities"]
-                               if route.get("oa") is True and c["name"] in _SOURCES
-                               and c["effect"] == "read" and not c["mayRequireTrustedInteraction"]]
+                               if (route.get("oa") is True and c["name"] in _SOURCES
+                                   and c["effect"] == "read" and not c["mayRequireTrustedInteraction"])
+                               or (terminal and c["name"] == log.forms.LOG and c["mayRequireTrustedInteraction"]
+                                   and c["planningRole"] == "write_sink")]
     catalog["transforms"] = [t for t in catalog["transforms"]
                              if catalog["capabilities"] and t["name"] in _TRANSFORMS
                              and t["deterministic"] and not t["networkAccess"]]
@@ -213,7 +218,7 @@ _MODIFIERS = re.compile(r"OA|致远|本人|我的|全部|所有|历史|已办|�
                         r"按照|从|[按的和与及、\s]", re.I)
 
 
-def _launch(prompt):
+def _launch_authority(prompt):
     """Bind a command to one plan; source/date modifiers may precede or follow it."""
     stripped = _DATE_BASIS.sub("", _RANGE.sub("", prompt))
     actions = list(_LAUNCH.finditer(stripped))
@@ -222,8 +227,12 @@ def _launch(prompt):
             or re.search(r"预览|不|(?<!分)别|未|禁止|取消|撤回|如果|假设|如何|是否|[?？]|吗", prompt)):
         return False
     action, target = actions[0], targets[0]
-    if action.end() > target.start():
-        return False
+    if action.start() >= target.end():
+        # The user may name a plan before requesting its launch. A mention
+        # of running history, preview, diagnostics etc. is never a launch.
+        prefix, suffix = stripped[:action.start()], stripped[action.end():]
+        return (not _MODIFIERS.sub("", _PLAN.sub("", prefix).strip("，,；; "))
+                and not suffix.strip("。,.，！! "))
     # No other command, quote or query may supply the operative verb.
     prefix = stripped[:action.start()].rstrip("，,；; ")
     return not _MODIFIERS.sub("", prefix) and not _MODIFIERS.sub("", stripped[action.end():target.start()])
@@ -231,7 +240,7 @@ def _launch(prompt):
 
 def _proposal(service, owner, credential, row, state, args, *, wanted=None):
     prompt = unquoted(state["view"]["prompt"]).strip()
-    if not _launch(prompt):
+    if not _launch_authority(prompt):
         raise ValueError
     catalog = _catalog(service, owner, credential, state["route"])
     revision = args["expected_revision"]
@@ -355,8 +364,12 @@ def _compile_window(service, owner, credential, row, catalog, args):
         return {"compiled": False, "reason": getattr(err, "code", "invalid_plan"), "started": False}
     _identity(service, owner, credential, scopes)
     return {"compiled": True, "started": False, "steps": [
-        {"step": s["stepKey"], "dependsOn": s.get("dependsOn", [])} for s in steps],
+        {"step": s["stepKey"], "dependsOn": s.get("dependsOn", []),
+         "effect": ("prepare" if s.get("capabilityName") == log.forms.LOG else
+                    "read" if s["kind"] == "capability" else "transform")} for s in steps],
         "dateRange": context["absoluteRange"] if context else None,
+        "dateBasis": context["stepDateBasis"] if context else {},
+        "requiresTrustedCard": log.requested(args),
         "requiresReadConsent": any(s.get("capabilityName") == _HISTORY for s in steps)}
 
 
@@ -364,7 +377,7 @@ def _windows(service, owner, credential, row, state, args):
     """Recheck every window against original request and scope before admitting the first."""
     proposal = dict(args)
     ref = proposal.pop("previewRef")
-    if (not state["route"].get("autonomy") or ref != state["private"].get("planPreview")
+    if (not state["route"].get("autonomy") or ref not in state["private"].get("planPreviews", [state["private"].get("planPreview")])
             or ref != digest([owner, row["id"], proposal])
             or any(step.get("capabilityName") == _HISTORY for step in proposal["steps"])):
         raise ValueError
@@ -397,6 +410,13 @@ def preflight(service, subject, credential, row, state, key, args):
     if key == PREVIEW:
         return _preview(service, subject, credential, row, state, args)
     if key == PREPARE:
+        if log.requested(args):
+            return log.validate(service, subject, credential, row, state, args,
+                                _catalog(service, subject, credential, state["route"]))
+        if "sourceText" in args:
+            if "windows" in args or not state["route"].get("autonomy"):
+                raise ValueError
+            state = dict(state, view=dict(state["view"], prompt=scope.select(prompt, args["sourceText"])))
         if "windows" in args:
             return _windows(service, subject, credential, row, state, args)
         return _proposal(service, subject, credential, row, state, args)
@@ -488,9 +508,13 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     validated = preflight(service, owner, credential, row, state, key, args)
     private = state["private"]
     if key == PREVIEW:
-        private.pop("planPreview", None)
-        if "windows" in args and validated["compiled"] and state["route"].get("planManage"):
-            validated["previewRef"] = private["planPreview"] = digest([owner, row["id"], args])
+        if ("windows" in args and validated["compiled"] and state["route"].get("planManage")
+                and not log.requested(args)):
+            validated["previewRef"] = digest([owner, row["id"], args])
+            previous = private.setdefault("planPreviews", [])
+            if validated["previewRef"] not in previous:
+                previous.append(validated["previewRef"])
+                del previous[:-12]
         return dict(status="succeeded", result=validated)
     if key == CATALOG:
         catalog = _catalog(service, owner, credential, state["route"])
@@ -503,6 +527,9 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         if key == PREPARE:
             if (service.sessions.find(user_subject=owner, system_id="oa") or {}).get("state") != "active":
                 return {"status": "login_required", "nextStep": "登录 OA"}
+            if log.requested(args):
+                check_current()
+                return log.start(service, host, credential, row, state, validated)
             private["planCommand"] = key
             if "windows" in args:
                 ids = private["planIds"] = []

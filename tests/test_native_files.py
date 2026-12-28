@@ -257,6 +257,53 @@ def test_same_title_requires_unique_filename():
     assert files.named_certificates("下载" + TITLE + ".jpg", items) == {"jpg"}
 
 
+@pytest.mark.parametrize("selection,indices", [
+    ("请下载第2份", [0]), ("下载 OA 证照第一、三份", [2, 1]),
+    ("下载除第一份外的全部", [0, 1]), ("下载 V10.0", [1]),
+    ("下载标题包含合成专利的那份", [2]),
+])
+def test_download_uses_only_displayed_order(client, monkeypatch, selection, indices):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, **SETTINGS, autonomy=True)]))
+    titles = [TITLE, "合成设备证书V10.0", "合成专利V3.0"]
+    client.open("查询 OA 证照")
+    refs = _search(client, *titles)
+    client.finish(f"可见以下证照\n1. {titles[2]}\n2. {titles[0]}\n3. {titles[1]}")
+    mark_rendered(client)
+    reply = client.open(selection)
+    assert "displayPosition" in reply["toolSession"]["system"]
+    with patch.object(client.service, "fetch_document_downloads", side_effect=_fetch) as fetch:
+        wrong, = client.call((MANY, dict(candidateRefs=[refs[2 if indices != [2] else 0]])))
+        assert wrong["status"] == "confirmation_required"
+        fetch.assert_not_called()
+        good, = client.call((MANY, dict(candidateRefs=[refs[i] for i in indices])))
+        assert good["result"]["fileCount"] == len(indices)
+        assert [r["filename"] for r in fetch.call_args.args[0]] == [titles[i]+".pdf" for i in indices]
+
+
+def test_certificate_ordinals_require_one_unambiguous_list():
+    items = {k: dict(title=TITLE, filename=TITLE + "." + k) for k in ("pdf", "jpg")}
+    assert not files.certificate_positions(f"1. {TITLE}.pdf\n3. {TITLE}.jpg", items)
+    assert not files.certificate_positions(f"1. {TITLE}.pdf\n2. {TITLE}.pdf", items)
+    assert not files.certificate_positions(f"1. {TITLE}.pdf\n2. {TITLE}", items)
+    assert files.certificate_positions(f"1. {TITLE}.jpg\n2. {TITLE}.pdf", items) == dict(jpg=1, pdf=2)
+
+
+def test_each_export_has_its_own_receipt_and_bound_filters(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, **SETTINGS, autonomy=True)]))
+    client.open("请导出最近三天的照明告警，再导出最近五天的照明告警")
+    with patch.object(client.service, "invoke", side_effect=lambda **kw: _report(client, **kw)) as invoke:
+        one = (REPORT, ALARM)
+        two = (REPORT, dict(ALARM, last_days=5))
+        first, = client.call(one)
+        second, = client.call(two)
+        assert first["status"] == second["status"] == "succeeded"
+        assert client.call(one) == [first] and client.call(two) == [second]
+        assert invoke.call_count == 2
+        assert len({c.kwargs["idempotency_key"] for c in invoke.call_args_list}) == 2
+        client.finish("两份文件均已生成，请分别领取。")
+        assert len(client.rows("SELECT * FROM conversation_tool_files")) == 2
+
+
 @pytest.mark.parametrize("message", ["查询 OA 证照" + TITLE, "只查不下载 OA 证照" + TITLE,
                                      "下载 OA 证照第一份", "下载 OA 证照合成设备证书",
                                      "请下载 OA 证照" + TITLE + "1", "请下载 OA 证照" + TITLE + "新版"])

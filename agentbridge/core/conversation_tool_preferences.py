@@ -1,7 +1,9 @@
 """OpenClaw personal review, capture settings and feedback. No access grants or publishing."""
 import re
+from copy import deepcopy
 
-from .conversation_tool_catalog import extended_authoring
+from .conversation_tool_catalog import extended_authoring, unquoted
+from . import conversation_tool_skill_choices as choices
 from .chat_mirror import public_mirror_text
 from .conversation_tasks import _authorize
 from .conversation_tool_catalog import _tool
@@ -35,12 +37,21 @@ TOOLS = {t["name"]: t for t in (
 )}
 
 
+LEGACY_FEEDBACK = TOOLS[FEEDBACK]
+TOOLS[FEEDBACK] = deepcopy(LEGACY_FEEDBACK)
+TOOLS[FEEDBACK]["parameters"]["properties"].update(sampleRef=choices.REF, taskRef=choices.REF)
+TOOLS[FEEDBACK]["description"] = ("记录本人对助手模式的明确评价。对历史试用或任务，分别传 get 的 sampleRef 或 list 的 taskRef。"
+                                  "版本须与该来源相同。需本人明确给出试用编号或任务短码。备注逐字引用。")
+
+
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
     schema = TOOLS[key]["parameters"]
     if (not isinstance(args, dict) or set(args) - schema["properties"].keys()
             or not set(schema["required"]).issubset(args)):
+        raise ValueError
+    if "taskRef" in args and "sampleRef" in args:
         raise ValueError
     for field, value in args.items():
         rule = schema["properties"][field]
@@ -91,7 +102,7 @@ def _settings(service, owner, key, args):
         return current
 
 
-def _intent(prompt, key, args):
+def _intent(prompt, key, args, source=""):
     start = r"(?:请|帮我|为我|现在|\s)*"
     if key == WITHDRAW:
         command = r"撤回(?:我的)?(?:业务)?助手(?:送审|审核|发布)申请(?:编号)?[\s:：]*" + re.escape(args["request_id"])
@@ -104,6 +115,9 @@ def _intent(prompt, key, args):
         identifier, profile = re.escape(args["skill_id"]), re.escape(args["profile"])
         command = (r"(?:提交|记录)?(?:业务)?助手(?:反馈|评价)[\s:：]*" + identifier
                    + r"[\s/]+(?:模式)?\s*" + profile + r"[\s,，:：]+" + _RATING[args["rating"]])
+        if source:
+            target = re.escape(source[:2]) + r"(?:编号)?[：:\s]*" + re.escape(source[2:])
+            command += r"[,，\s]+" + target
         if "comment" in args:
             command += r"[，,]备注[：:]" + re.escape(args["comment"])
     return bool(re.fullmatch(start + command + r"[。！!\s]*", prompt))
@@ -118,12 +132,14 @@ def preflight(service, subject, credential, row, state, key, args):
         raise PermissionError
     _authorize(service, subject, credential, set())
     prompt = state["view"]["prompt"]
-    if key == RECIPIENTS and not re.search(r"助手.{0,8}(?:共享对象|接收人|共享用户)", prompt):
+    if (key == RECIPIENTS and not re.search(r"助手.{0,8}(?:共享对象|接收人|共享用户)", unquoted(prompt))
+            and not (route.get("autonomy") and re.search("送审.*共享给|送审.*分享给", unquoted(prompt)))):
         raise PermissionError
     if key not in SINGLE_ONLY:
         return
+    source = choices.feedback(service, row, state, args)[1] if key == FEEDBACK else ""
     if (route.get("authoringManage") is not True or private.get("draftCommand")
-            or not _intent(prompt, key, args)):
+            or not _intent(prompt, key, args, source)):
         raise PermissionError
     if key == WITHDRAW:
         if private.get("pendingReviews", {}).get(args["request_id"]) != args["expected_revision"]:
@@ -132,7 +148,7 @@ def preflight(service, subject, credential, row, state, key, args):
         prior = private.get(PREFERENCES_GET if key == PREFERENCES_SET else SCOPES_GET)
         if prior != args["expected_revision"]:
             raise ValueError
-    else:
+    elif not source:
         item = service.skills.available_item(subject, args["skill_id"], args["profile"])
         if item["manifest"]["version"] != args["version"]:
             raise ValueError
@@ -166,7 +182,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         raise PermissionError
     try:
         if key not in SINGLE_ONLY:
-            result = _read(service, owner, key, state["private"])
+            if key == RECIPIENTS and state["route"].get("autonomy") and state["route"].get("authoringManage"):
+                result = choices.recipients(service, owner, state)
+            else:
+                result = _read(service, owner, key, state["private"])
         else:
             check_current()
             if key == WITHDRAW:
@@ -176,7 +195,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                     return {"status": "conflict"}
                 result = service.skill_authoring.dispatch(owner, "withdraw", {"request_id": args["request_id"]})
             elif key == FEEDBACK:
-                recorded = service.skill_authoring.dispatch(owner, "feedback", args)
+                data, _ = choices.feedback(service, row, state, args)
+                recorded = service.skill_authoring.dispatch(owner, "feedback", data)
                 result = {k: recorded[k] for k in ("status", "feedback_id", "profile", "version")}
             else:
                 result = _settings(service, owner, key, args)

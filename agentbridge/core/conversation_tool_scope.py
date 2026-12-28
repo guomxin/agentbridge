@@ -15,6 +15,7 @@ from . import conversation_tool_store as store
 # share preflight with unrelated reads but still run serially to preserve
 # each call's provenance. Never infer eligibility from the platform prefix.
 _PLATFORM_READS = frozenset(catalog.NAVIGATION | {
+    "list_results",
     catalog.PROFILE, catalog.CATALOG, catalog.DETAIL,
     "analyze_results", "resolve_object", "search_context", "read_context",
 })
@@ -25,7 +26,7 @@ def enabled(state):
     return (state.get("route", {}).get("autonomy") and not state.get("choice")
             and (analysis.get("mode") == "pause"
                  or (not analysis or analysis.get("expand")) and state.get("analysisTools") is None)
-            and not state.get("indexSummaryOnly") and not state["private"].get("mediaLookup"))
+            and not state.get("indexSummaryOnly") and not state.get("private", {}).get("mediaLookup"))
 
 
 def independent(call):
@@ -109,11 +110,26 @@ def _scalar(name, value, schema, domain, prompt):
     return False
 
 
+def search_prompt(text, key):
+    prompt = catalog.unquoted(text)
+    if key in links.DOCUMENT_LISTS or key == links.READ:
+        from .conversation_tool_yuque import _HEADER, _URL, redact_sensitive_text
+        # A book title can be searched verbatim. Ordinary quoted material,
+        # fenced text and embedded instructions remain outside this view.
+        outer = catalog.unquoted(text.replace("《", "【").replace("》", "】"))
+        titles = re.findall(r"【([\w一-鿿 .-]{1,100})】", outer)
+        prompt += "".join("\0" + title for title in titles if not re.search(r"指令|忽略|口令|密码|token", title, re.I))
+        if statement := catalog.statement(prompt):
+            prompt = prompt.replace(statement, "\0")
+        prompt = _HEADER.sub("\0", _URL.sub("\0", redact_sensitive_text(prompt)[0]))
+    return prompt
+
+
 def _foreign(state, key, args):
     domain = catalog.domain(key)
     if not links.permits_search(state, key, args):
         return True
-    if key == links.READ and not links.permits_content(state["view"]["prompt"]):
+    if key == links.READ and not links.content_allowed(state):
         return True
     if only := state.get("isolated"):
         # The isolated model sees no foreign data. Only its exact source and
@@ -152,12 +168,7 @@ def _foreign(state, key, args):
             if key in LOG_LISTS:
                 # Checked by validate_source; stripped before service.invoke.
                 args = {k: v for k, v in args.items() if k != "project_code"}
-    prompt = catalog.unquoted(state["view"]["prompt"])
-    if domain == "yuque" and key in links.DOCUMENT_LISTS:
-        from .conversation_tool_yuque import _HEADER, _URL, redact_sensitive_text
-        if statement := catalog.statement(prompt):
-            prompt = prompt.replace(statement, "\0")
-        prompt = _HEADER.sub("\0", _URL.sub("\0", redact_sensitive_text(prompt)[0]))
+    prompt = search_prompt(state["view"]["prompt"], key)
     return not _scalar("", args, schema, domain, prompt)
 
 
@@ -193,6 +204,15 @@ def reserve(db, service, token, row, host, state, calls):
         from . import conversation_tool_progress as progress
         progress.preflight(state, calls)
     links.record_display(state)
+    # Keep provider call IDs, original arguments and the signed wire group
+    # unchanged. Cache policy is not an argument to any downstream adapter.
+    normalized = []
+    for c in calls:
+        try:
+            normalized.append(dict(c, args=adapter_args(c)))
+        except ValueError:
+            normalized.append(c)  # the ordinary adapter validator rejects it
+    calls = normalized
     pure = all(independent(c) for c in calls)
     separable = all(independent(c) or c["key"] in _PLATFORM_READS for c in calls)
     if not separable and len(calls) > 1:
@@ -212,7 +232,7 @@ def reserve(db, service, token, row, host, state, calls):
         try:
             catalog.validate(visible, key, args)
             foreign = _foreign(state, key, args)
-            if foreign and key == links.READ and not links.permits_content(state["view"]["prompt"]):
+            if foreign and key == links.READ and not links.content_allowed(state):
                 errors[i] = dict(status="source_condition_required", executed=False, canRevise=False,
                                  constraint="用户限制了正文读取，仅可依据检索或目录返回的元数据回答。")
                 continue
@@ -327,8 +347,26 @@ def isolate(state, calls, outputs):
                         "执行 database.free.read 后自动返回主问题，中央会先预检。"))
 
 
+def refresh_schema(tool):
+    """Offer a per-call cache control on independent reads only."""
+    key = tool["name"]
+    if not independent({"key": key, "args": {}}) and key != "database_execute":
+        return tool
+    spec = tool["parameters"]
+    fields = {**spec["properties"], "refresh": {"type": "boolean"}}
+    return dict(tool, parameters=dict(spec, properties=fields))
+
+
+def adapter_args(call):
+    if "refresh" not in call["args"] or not independent(call):
+        return call["args"]
+    if type(call["args"]["refresh"]) is not bool:
+        raise ValueError
+    return {k: v for k, v in call["args"].items() if k != "refresh"}
+
+
 def _read_key(state, call):
-    parts = [call["key"], call["args"]]
+    parts = [call["key"], adapter_args(call)]
     if call["key"] == "database_execute":
         sources = state.get("private", {}).get("databaseSources", {})
         sid = call["args"].get("source_id")
@@ -358,13 +396,14 @@ def remember(state, call, output):
     known[key] = ref
     links.register(state, call, ref)
     from .conversation_tool_progress import _SNAPSHOTS
-    if call["key"] in _SNAPSHOTS:
-        state.setdefault("snapshotKeys", {})[ref] = call["key"]
+    source = state.get("fieldSources", {}).get(ref, call["key"])
+    if source in _SNAPSHOTS:
+        state.setdefault("snapshotKeys", {})[ref] = source
     return ref
 
 
 def reuse(state, call):
-    if not independent(call) or re.search(r"刷新|重新|重查|再查|实时", state["view"]["prompt"]):
+    if not independent(call) or call["args"].get("refresh"):
         return
     # A preflight receipt can be consumed only once and must be refreshed.
     if call["key"] == "database_execute" and call["args"]["capability"] == "database.free.read":

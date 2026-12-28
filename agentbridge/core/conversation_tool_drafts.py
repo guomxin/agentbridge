@@ -145,7 +145,8 @@ def _revision(authoring, owner, draft_id, rev, *, archived=False, target=None):
 
 def _object(authoring, owner, private, args, *, restore=False):
     did, rev = args["draft_id"], args["expected_revision"]
-    if private.get("editing") != [did, rev] and private.get("inspection", [])[:2] != [did, rev]:
+    from .conversation_tool_skill_choices import proof_for
+    if proof_for(private, "editing", did) != [did, rev] and proof_for(private, "inspection", did)[:2] != [did, rev]:
         raise PermissionError
     current = _revision(authoring, owner, did, rev, archived=restore)
     title = current["manifest"]["name"]

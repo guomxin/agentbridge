@@ -1,10 +1,12 @@
 """Personal drafts for a current, verified shared endpoint. No publishing or business execution."""
 import re
+from copy import deepcopy
 
 from agentbridge.workspace.skill_model_route import checked_binding, request_evaluation_origin, snapshot
 from agentbridge.workspace.telegram_pilot_links import mirror_binding, mirror_pair_proof
 
 from .business_skills import skill_bundle
+from . import conversation_tool_skill_choices as choices
 from . import conversation_tool_preferences as preferences, conversation_tool_evaluations as evaluations
 from . import conversation_tool_drafts as drafts, conversation_tool_skill_resources as resources
 from .chat_mirror import public_mirror_text
@@ -57,6 +59,21 @@ _TOOLS = {
 }
 _TOOLS[SAVE]["parameters"]["$defs"] = _TOOLS[PREVIEW]["parameters"]["$defs"] = _DEFS
 _TOOLS.update(resources.TOOLS)
+# Preserve the original non-autonomous contract, including the old descriptions
+# and $defs. Never mutate a shared schema while constructing a user's catalog.
+_LEGACY_TOOLS = {key: spec for key, spec in _TOOLS.items() if key != PREVIEW}
+_TOOLS = deepcopy(_TOOLS)
+for _key, _extras, _description in (
+    (LIST, dict(taskCode=choices.CODE), "可按本人明确给出的已完成任务短码查当前主题的 taskRef。"),
+    (INSPECT, dict(proposal=_PROPOSAL, expected_revision=_DRAFT["expected_revision"]),
+     "附 proposal 与 expected_revision 可对比改稿的实际差异，不保存。"),
+    (SAVE, dict(taskRef=choices.REF), "可用 list 的 taskRef 关联本人明确指定的来源。"),
+    (SUBMIT, dict(audienceRefs=choices.AUDIENCE),
+     "本人另行明确共享给指定接收人时，传 recipients 返回的 audienceRefs。不会发布。"),
+):
+    _TOOLS[_key]["parameters"]["properties"].update(_extras)
+    _TOOLS[_key]["description"] = _TOOLS[_key]["description"].replace("仅限自己，不能发布。", "默认仅自己。") + _description
+_TOOLS[INSPECT]["parameters"]["$defs"] = _DEFS
 KEYS = (*KEYS, *resources.KEYS)
 _EXTENSIONS = (drafts, preferences, evaluations)
 _BY_KEY = {key: adapter for adapter in _EXTENSIONS for key in adapter.KEYS}
@@ -88,12 +105,12 @@ def definitions(service, subject, credential, route):
     if route.get("authoring") is not True or route.get("host") not in {"nanobot", "pi", "openclaw"}:
         return []
     _authorize(service, subject, credential, set())
-    tools = dict(_TOOLS)
-    if not route.get("autonomy"):
-        tools.pop(PREVIEW)
+    tools = dict(_TOOLS if route.get("autonomy") else _LEGACY_TOOLS)
     if route["host"] == "openclaw" or route.get("autonomy") is True:
         for adapter in _EXTENSIONS:
             tools.update(adapter.TOOLS)
+        if not route.get("autonomy"):
+            tools[preferences.FEEDBACK] = preferences.LEGACY_FEEDBACK
     return [spec for key, spec in tools.items()
             if (key not in SINGLE_ONLY or route.get("authoringManage") is True)
             and (key not in (drafts.EXPORT, drafts.EXPORT_STANDARD) or route.get("files") is True)]
@@ -140,7 +157,13 @@ def validate(key, args):
         if any(not isinstance(args[k], str) or not args[k].strip() for k in ("profile", "prompt")):
             raise ValueError
     else:
-        SkillAuthoringData.model_validate(args)
+        from .conversation_tool_oa import _validate
+        extra = {"taskCode", "taskRef", "audienceRefs"} & args.keys()
+        for field in extra:
+            _validate(args[field], schema["properties"][field])
+        SkillAuthoringData.model_validate({k: v for k, v in args.items() if k not in extra})
+        if key == INSPECT and ("proposal" in args) != ("expected_revision" in args):
+            raise ValueError
     for field in args:
         value = args[field]
         if value is None and field != "expected_report_job_id":
@@ -284,6 +307,9 @@ def _sequence(prompt):
 def _authorize_step(authoring, owner, state, key, args):
     private = state["private"]
     prompt = state["view"]["prompt"]
+    if state["route"].get("autonomy"):
+        from .conversation_tool_effect_scope import effect_sentence
+        prompt = effect_sentence(prompt)
     sequence = (_trials(prompt) or _sequence(prompt)) if state["route"].get("autonomy") else None
     if not sequence:
         if private.get("draftCommand"):
@@ -312,6 +338,9 @@ def preflight(service, subject, credential, row, state, key, args):
             or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
             or not state["route"].get("autonomy") and not topic(state["view"]["prompt"]) and state.get("domain") != "authoring"):
         raise PermissionError
+    if not state["route"].get("autonomy") and ({"taskCode", "taskRef", "audienceRefs"} & args.keys()
+                                               or key == INSPECT and "proposal" in args):
+        raise PermissionError
     if key in SINGLE_ONLY:
         if state["route"].get("authoringManage") is not True or (key in _BY_KEY and state["private"].get("draftCommand")):
             raise PermissionError
@@ -330,10 +359,14 @@ def preflight(service, subject, credential, row, state, key, args):
             raise PermissionError
     elif key in SINGLE_ONLY:
         _authorize_step(service.skill_authoring, subject, state, key, args)
-        if key == SAVE and "draft_id" in args and state["private"].get("editing") != [
+        if key == SAVE and "taskRef" in args:
+            choices.provenance(service, row, state, args)
+        if key == SUBMIT:
+            choices.audience(service, subject, state, args)
+        if key == SAVE and "draft_id" in args and choices.proof_for(state["private"], "editing", args["draft_id"]) != [
                 args["draft_id"], args["expected_revision"]]:
             raise ValueError
-        if key == SUBMIT and state["private"].get("inspection") != [
+        if key == SUBMIT and choices.proof_for(state["private"], "inspection", args["draft_id"]) != [
                 args["draft_id"], args["expected_revision"], args["expected_report_job_id"]]:
             raise ValueError
     return _binding(service, subject, credential, state["binding"], row)
@@ -390,24 +423,28 @@ def _read(authoring, owner, key, args, state):
     bundle = drafts._revision(authoring, owner, draft["draft_id"], draft["revision"], archived=True)
     if exporting:
         # Only the original endpoint can claim a package. This revision check cannot authorize submission.
-        private["inspection"] = [draft["draft_id"], draft["revision"]]
+        choices.remember(private, "inspection", [draft["draft_id"], draft["revision"]])
         return {**_pick(draft, "draft_id", "revision", "state"), "name": bundle["manifest"]["name"]}
     result = {**_pick(draft, "draft_id", "revision", "state", "tested_profiles"),
               **_pick(bundle["manifest"], "name", "description", "selection", "executionMode"),
               "profiles": list(bundle["manifest"]["profiles"])}
     if key == GET:
-        private["editing"] = [draft["draft_id"], draft["revision"]]
+        choices.remember(private, "editing", [draft["draft_id"], draft["revision"]])
         return {**result, "skill_id": draft["skill_id"], "instructions": bundle["resources"]["SKILL.md"],
                 "profile_details": bundle["manifest"]["profiles"],
                 **_pick(bundle["manifest"], "required_resources", "standard_metadata"),
                 "references": {k: v for k, v in bundle["resources"].items() if k != "SKILL.md"},
                 "revisions": [_pick(r, "revision", "created_at", "published") for r in draft["revisions"]],
-                "tests": [_pick(t, "test_id", "revision", "profile", "status", "finished_at") for t in draft["tests"]]}
-    inspection = authoring.dispatch(owner, "inspect", args)
+                "tests": [choices.sample(private, draft, item) if state["route"].get("autonomy") else item
+                          for t in draft["tests"]
+                          if (item := _pick(t, "test_id", "revision", "profile", "status", "finished_at"))]}
+    if "proposal" in args:
+        result["candidate"] = choices.compare(authoring, draft, bundle, args)
+    inspection = authoring.dispatch(owner, "inspect", {"draft_id": args["draft_id"]})
     report = inspection["evaluation"] or {}
     if authoring.get(owner, draft["draft_id"])["revision"] != draft["revision"]:
         raise ValueError
-    private["inspection"] = [draft["draft_id"], draft["revision"], report.get("job_id")]
+    choices.remember(private, "inspection", [draft["draft_id"], draft["revision"], report.get("job_id")])
     return {**result, **_pick(inspection, "diagnostics", "diff", "published_version", "conversation_modes",
                               "previous_report", "comparison", "publication_evidence"),
             "changed": [v["field"] for v in inspection["diff"]],
@@ -418,10 +455,7 @@ def _save(authoring, owner, data):
     if "draft_id" in data:
         # Never erase them as a side effect of a simple instruction edit.
         bundle = authoring.get(owner, data["draft_id"])["bundle"]
-        manifest = bundle["manifest"]
-        original = _pick(manifest, "profiles", "executionMode", "required_resources", "standard_metadata")
-        original["references"] = {k: v for k, v in bundle["resources"].items() if k != "SKILL.md"}
-        data["proposal"] = {**original, **data["proposal"]}
+        data["proposal"] = choices.merged(bundle, data["proposal"])
     return authoring.dispatch(owner, "save", data)
 
 
@@ -492,6 +526,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             result = resources.read(service, host, row, state, key, args, check_current)
         elif key not in SINGLE_ONLY:
             result = _read(authoring, owner, key, args, state)
+            if key == LIST and "taskCode" in args:
+                result["source"] = choices.source(service, row, state, args["taskCode"])
         else:
             check_current()
             state["private"]["draftCommand"] = key
@@ -502,12 +538,17 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             if key == SAMPLE:
                 result = _sample(service, owner, data, binding, check_current)
             elif key == SAVE:
+                if state["route"].get("autonomy"):
+                    data["provenance"] = choices.provenance(service, row, state, args)
+                    data.pop("taskRef", None)
                 result = _save(authoring, owner, data)
             elif key == EVALUATE:
                 if not callable(authoring.workbench._bound_completion):
                     raise PermissionError
                 result = _job(authoring.dispatch(owner, "evaluate", data, telegram_origin=binding["telegram_origin"]))
             else:
+                if data.pop("audienceRefs", None):
+                    data["audience"] = choices.audience(service, owner, state, args)
                 result = authoring.dispatch(owner, "submit", data)
             if state["route"].get("autonomy") and key in (SAVE, SAMPLE, EVALUATE):
                 state["private"].setdefault("completedDraftActions", []).append(key)

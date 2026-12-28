@@ -7,7 +7,7 @@ from . import conversation_compaction as compact, conversation_tool_catalog as c
 from . import conversation_tool_continuation as prior, conversation_tool_resume as resume
 from . import conversation_tool_store as store
 from .conversation_controls import enabled
-from .conversation_oa_selection import proposed_ordinals
+from .conversation_oa_selection import ordinal, proposed_ordinals
 
 _ALLOWED = {"rowRef": ("oa_workflow_sent_list", "oa_workflow_revoke_prepare", "affair_id"),
             "applicationRef": ("oa_meeting_room_my_applications_list",
@@ -85,6 +85,14 @@ def save(db, service, row, state, answer):
                    (tid, value["expires"], store.seal(service, "resume/" + tid, value)))
 
 
+def _number(db, parent):
+    # Database tickets are global, not a user's ordinal. Number answered
+    # turns inside this topic and epoch only, without leaking other traffic.
+    return db.execute("""SELECT count(*) FROM conversation_turns
+        WHERE subject=? AND conversation=? AND epoch=? AND ticket<=? AND state='answered'""",
+        (parent["subject"], parent["conversation"], parent["epoch"], parent["ticket"])).fetchone()[0]
+
+
 def restore(db, service, row, state, audience):
     if not _eligible(state) or "oa" not in state.get("domains", ()):
         return
@@ -104,10 +112,51 @@ def restore(db, service, row, state, audience):
     proof = prior.proof(db, parent, record)
     prior.validate(db, service, row, proof)
     private = state["private"]
-    private.update(proposalRows=rows, snapshotProof=proof,
+    ticket = _number(db, parent)
+    private.update(proposalRows={r: dict(v, ticket=ticket) for r, v in rows.items()}, snapshotProof=proof,
                    resumeExpiry=min(private.get("resumeExpiry", record["expires"]), record["expires"]))
     state["view"]["system"] += ("\n上一轮本人实际看到的清单引用，仅按本轮原话选择。"
                                 "位置按展示顺序，缺位置不可按序号选。\n" + catalog.encode(hints).decode())
+
+
+def historical(db, service, row, state, parent, audience):
+    """Rehydrate handles only after an explicit, authorized history read.
+
+    Never derive positions from prose summaries, refreshed lists, or from a
+    broader grant than the one which originally sealed the presentation.
+    """
+    if (not _eligible(state) or state.get("independentOnly")
+            or not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=? AND digest=?",
+                              (row["id"], parent["id"], compact._hash(parent))).fetchone()):
+        return []
+    private = state["private"]
+    proofs = private.setdefault("historyProofs", {})
+    if parent["id"] not in proofs and len(proofs) >= 8:
+        return []
+    record = prior.load(db, service, row, parent, audience, historical=True)
+    if not record or not record.get("proposals"):
+        return []
+    current = private.setdefault("proposalRows", {})
+    ticket = _number(db, parent)
+    rows = {ref: dict(v, ticket=ticket, historical=True)
+            for ref, v in record["proposals"].items()
+            if set(_ALLOWED[v["kind"]][:2]) <= state["index"].keys()}
+    if not rows or any(r in current and current[r].get("ticket") != ticket for r in rows):
+        return []
+    hints = [{v["kind"]: r, "title": v["title"], "displayPosition": v["position"],
+              "date": v["date"], "sourceTurn": ticket} for r, v in rows.items()]
+    if len(catalog.encode(hints)) > min(16384, state["budget"] // 4):
+        return []
+    proof = dict(prior.proof(db, parent, record), historical=True)
+    prior.validate(db, service, row, proof)
+    proofs[parent["id"]] = proof
+    private["resumeExpiry"] = min(private.get("resumeExpiry", record["expires"]), record["expires"])
+    for ref, item in rows.items():
+        current.setdefault(ref, item)
+    return hints
+
+
+_TICKET = re.compile(r"第\s*([0-9一二三四五六七八九十百]+)\s*轮")
 
 
 def target(state, ref, kind, prompt):
@@ -115,7 +164,17 @@ def target(state, ref, kind, prompt):
     item = shown.get(ref)
     if not item or item["kind"] != kind:
         raise ValueError
-    if any(other["title"] != item["title"] and other["title"] in prompt for other in shown.values()):
+    tickets = [ordinal(raw) for raw in _TICKET.findall(prompt)]
+    if tickets:
+        if tickets != [item.get("ticket")]:
+            raise ValueError
+        prompt = _TICKET.sub(" ", prompt)
+    elif item.get("historical"):
+        # A model-selected history entry can never rebind "the second one".
+        # Require an explicit source for old lists, even if only one was read.
+        raise ValueError
+    peers = [v for v in shown.values() if v.get("ticket") == item.get("ticket")]
+    if any(other["title"] != item["title"] and other["title"] in prompt for other in peers):
         raise ValueError
     dates = _DAY.findall(prompt)
     if dates and dates != [_day(item)]:

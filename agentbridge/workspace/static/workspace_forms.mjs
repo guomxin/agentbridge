@@ -442,7 +442,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       await executeChatMessage(message, form, attachments, undefined, undefined, undefined, undefined, choice);
       return;
     }
-    const intent = openToday && !attachments.length && dayIntent(message);
+    const intent = !shared && openToday && !attachments.length && dayIntent(message);
     if (intent) {
       textarea.value = "";
       await openToday(intent);

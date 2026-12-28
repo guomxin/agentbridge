@@ -194,11 +194,17 @@ def plan(db, service, claim, *, writer=False):
         return None, None
     text = document_text(claim.message).strip().removesuffix("。")
     routing = getattr(claim, "intent", None)
-    if routing and (routing.forbid_edit or routing.negated_change):
-        return None, None
     selected = ctx["selected"]
+    autonomous = bool((row.get("tool_route") or {}).get("autonomy") and not writer)
+    # A comparison may mention several versions, or forbid edits explicitly.
+    # Let the host inspect delivered versions via search_context/read_context.
+    # Never reserve a version, switch heads, or replace the user's question.
+    readonly = bool(routing and (routing.forbid_edit or routing.negated_change
+                                 or autonomous and routing.revision_conflict))
+    if readonly and (not autonomous or not selected):
+        return None, None
     create, edit = bool(_CREATE.search(text)), bool(CHANGE.search(text))
-    if (row.get("tool_route") or {}).get("autonomy") and not writer:
+    if autonomous:
         # A revision can refer to the latest draft by its structure or purpose.
         # Reuse the same title, presentation, lineage and optimistic head checks.
         edit |= bool(
@@ -226,6 +232,17 @@ def plan(db, service, claim, *, writer=False):
         return direct(_UNAVAILABLE, "reselect", "reference_unavailable", purpose="document"), None
     if selected:
         selected = quote["ticket"]
+    if readonly:
+        _point(db, row, quote, "quote")
+        return None, quote
+    if (autonomous and not create and not edit and not selected
+            and not text.startswith(("查看文稿", "请查看文稿", "切回文稿", "切换文稿", "选择文稿",
+                                     "请切回文稿", "请使用文稿", "使用文稿", "请选择文稿"))
+            and not (scope.RENAME.fullmatch(text) or _SAVE.fullmatch(text) or _LIST.fullmatch(text)
+                     or scope.MORE.fullmatch(text) or text == "恢复上一版")):
+        # Mentioned names, titles and ordinals are searchable data. They do
+        # not designate an exclusive source, nor imply a mutation.
+        return None, None
     if (create or edit or scope.RENAME.fullmatch(text) or _SAVE.fullmatch(text)
             or text.startswith(("切回文稿", "恢复上一版"))) and not enabled("document-edit"):
         return direct("文稿编辑已暂停。", "decline", "document_paused"), None

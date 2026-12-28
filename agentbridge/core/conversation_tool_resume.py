@@ -72,13 +72,18 @@ def _selected(private, route, answer):
             continue
         items = {r: v for r, v in private.get("oa", {}).items() if v["kind"] == kind
                  and (key != "rows" or v.get("target_ref"))}
+        if kind == "candidateRef" and route.get("autonomy"):
+            # A new answer may reorder or omit prior candidates. Do not
+            # silently carry the positions of an older list into this answer.
+            items = {**private.get("resume", {}).get("oa", {}).get(key, {}), **items}
         if not items:
             continue
         saved = private.setdefault("resume", {}).setdefault("oa", {})[key] = {}
         hints = private.setdefault("hints", {}).setdefault("oa", {})[key] = {}
         if kind == "candidateRef":
-            from .conversation_tool_files import named_certificates
+            from .conversation_tool_files import certificate_positions, named_certificates
             eligible = named_certificates(answer, items)
+            positions = certificate_positions(answer, items) if route.get("autonomy") else {}
         for ref, source in items.items():
             title = source.get("title")
             if kind == "candidateRef":
@@ -86,8 +91,10 @@ def _selected(private, route, answer):
                     continue
             elif not _shown_title(answer, title) or sum(v.get("title") == title for v in items.values()) != 1:
                 continue
-            saved[ref] = source
+            saved[ref] = {k: v for k, v in source.items() if k != "displayPosition"}
             hints[ref] = {k: source[k] for k in fields if source.get(k)}
+            if kind == "candidateRef" and ref in positions:
+                saved[ref]["displayPosition"] = hints[ref]["displayPosition"] = positions[ref]
 
 
 def projection(data):
@@ -102,12 +109,17 @@ def projection(data):
 
 def save(db, service, row, state, answer):
     private = state["private"]
+    joined = private.get("joined")
+    if joined and not state["route"].get("autonomy"):
+        return
     _selected(private, state["route"], answer)
     if state["route"].get("autonomy"):
         _positions(private, answer)
     resume, hints = private.get("resume"), private.get("hints")
-    if private.get("joined"):
-        return
+    # A joined run can carry evidence with every original pin revalidated,
+    # never a previous turn's business or file handles.
+    if joined:
+        resume = hints = None
     snapshots = state.get("snapshotKeys")
     from .conversation_compaction import only_current
     if (not state["route"].get("links") or not enabled("derived-read") or not enabled("presentation-use")
@@ -192,7 +204,9 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
                                                           if type(result.get(k)) is int}))
     suffix = "\n上一轮已查结果，只代表当时的范围。需要复核时可用 read_result 或 analyze_results。" + catalog.encode(summary).decode()
     if len(suffix.encode()) > min(16384, state["budget"] // 4):
-        return
+        if "list_results" not in state["index"]:
+            return
+        suffix = "\n上轮已查结果见 list_results。"
     proof = prior.proof(db, original, value)
     if historical:
         proof["historical"] = True
@@ -211,6 +225,8 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
     state["private"].update(snapshotProof=proof, resumeExpiry=value["expires"])
     state["view"]["system"] += suffix
     state["refs"].update(refs)
+    from .conversation_tool_resources import restored
+    restored(state, summary)
 
 
 def restore(db, service, row, state, *, audience=None):

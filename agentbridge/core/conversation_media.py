@@ -468,7 +468,7 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, capt
         JOIN conversation_members m ON t.conversation=m.conversation AND t.endpoint=m.endpoint
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND r.subject=t.subject AND r.conversation=t.conversation
         AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND r.expires>?
-        AND r.state=? AND (t.state=? OR (t.id=? AND t.state='running' AND r.mime=?))""",
+        AND r.state=? AND (t.state=? OR (t.id=? AND t.state='running'))""",
         (
             row["subject"],
             row["conversation"],
@@ -479,7 +479,6 @@ def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, capt
             "pending" if pending else "ready",
             "running" if pending else "answered",
             row["id"] if caption else None,
-            xlsx.MIME,
         ),
     ).fetchone()
     if not source:
@@ -531,7 +530,7 @@ def valid(db, row, cache=None):
                         return False
             if use["purpose"] == "local" and not enabled("extraction"):
                 return False
-            item = _source(db, row, ref=use["ref"], caption=use["purpose"] == "lookup-offer")
+            item = _source(db, row, ref=use["ref"], caption=use["purpose"] in ("lookup-offer", "proposal"))
             if item["mime"] in EXTENDED and use["purpose"] == "model":
                 route = conv.endpoints(db, row["subject"]).get(row["endpoint"])
                 approved = conv.approved_tool_route(db, row["subject"], route, "files",
@@ -890,16 +889,47 @@ def _select(db, claim, question):
             from . import conversation_media_consent
 
             as_text = "文字" in (match["how"] or "")
-            return conversation_media_consent.propose(db, claim, item, page, as_text)
+            return conversation_media_consent.propose(claim, item, page, as_text)
         if not enabled("extraction"):
             raise Refused("文字提取已暂停。仍可在网页预览所选页。")
         return {"job": ("text", dict(item), page, _read(db, item)), "excerpt": request}
+    # A location in an open-ended question is a material selector, not an
+    # instruction to replace the question with a generic summary.
+    from . import conversation_media_consent as consent
+    locations = list(re.finditer(LOCATION, question, re.I))
+    if len(locations) == 1 and consent.can_ask(claim):
+        item, page = _choice(db, row, locations[0])
+        if item["mime"] == xlsx.MIME:
+            raise Refused(SHEET_ONLY)
+        as_text = item["mime"] in TEXT_TYPES or not row["media_capability"]["images"]
+        return consent.propose(claim, item, page, as_text, with_question=True)
     if RESERVED.search(question):
         return direct(
             "一次请选择一个文件的一页。可发“查看附件清单”或“提取第 2 个文件第 1 页”。",
             "clarify", "media_page_required", purpose="attachment",
         )
     return None
+
+
+def _caption_offer(claim, question, files):
+    """Only an unambiguous upload can propose a page without a second user turn."""
+    from . import conversation_media_consent as consent
+
+    if (claim.row["context"]["selected"] or not consent.can_ask(claim)
+            or re.fullmatch(r"(?:上传|发送|接收)(?:共享)?(?:文件|附件|图片)?", question)):
+        return
+    locations = list(re.finditer(LOCATION, question, re.I))
+    pages = re.findall(rf"第?({NUMBER})页", question)
+    if len(locations) > 1 or len(pages) > 1:
+        return
+    candidates = [item for item, _ in files if not locations or _int(locations[0]["slot"]) == item["slot"]]
+    if len(candidates) != 1:
+        return
+    item = candidates[0]
+    page = _int(pages[0]) if pages else 1 if item["pages"] == 1 else 0
+    if 1 <= page <= item["pages"]:
+        as_text = item["mime"] in TEXT_TYPES or not claim.row["media_capability"]["images"]
+        return consent.propose(claim, item, page, as_text, with_question=True)
 
 
 def resolve(store, claim):
@@ -921,6 +951,7 @@ def resolve(store, claim):
             or PICK.fullmatch(question)
             or conversation_media_lookup.reserved(claim, question)
             or RESERVED.search(question)
+            or (row.get("tool_route") or {}).get("autonomy") and re.search(LOCATION, question, re.I)
         ):
             return None
         if not enabled("files"):
@@ -973,6 +1004,15 @@ def resolve(store, claim):
             if any(item["mime"] in TEXT_TYPES for item, _ in files):
                 lines.append(TEXT_ONLY)
             lines.append(f"可说“提取{location}”“核对{location}的数字”或“提取{location}的字段「金额」”。")
+            if not origin["album"]:
+                try:
+                    offer = _caption_offer(claim, question, files)
+                except Refused as exc:
+                    lines.append(str(exc))
+                else:
+                    if offer:
+                        offer["reply"] = "已收到\n" + "\n".join(lines[:len(files)]) + "\n" + offer["reply"]
+                        return dict(offer, upload=(files, True))
         return direct(
             "已收到\n" + "\n".join(lines),
             "continue", "media_received", purpose="attachment", upload=(files, True),
@@ -1013,7 +1053,7 @@ def apply(db, claim, decision):
         ))
     if "evidence" in decision:
         item, page, purpose, proof = decision.pop("evidence")
-        current = _source(db, row, ref=item["id"], caption=purpose == "lookup-offer")
+        current = _source(db, row, ref=item["id"], caption=purpose in ("lookup-offer", "proposal"))
         if current["sha"] != item["sha"] or _hash(_read(db, current)) != item["sha"]:
             raise Refused.source_unavailable()
         _link(db, row, current, page, purpose, proof)

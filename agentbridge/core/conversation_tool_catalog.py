@@ -5,6 +5,7 @@ import os
 import re
 
 from . import conversation_skills as skills, conversation_tasks as tasks
+from . import conversation_tool_resources as resources
 from .chat_mirror import public_mirror_text
 
 NAVIGATION = {"discover", "describe", "read_result"}
@@ -57,11 +58,6 @@ _SYSTEMS = {
     "smartlight": r"(?:智慧照明|照明|smartlight)", "taihua": r"(?:泰华|taihua)",
     "database": r"(?:数据库|日志库|database)",
 }
-_EXCLUSION = re.compile(
-    r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
-    r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|使用|调用)(.+)", re.I)
-
-
 # Reading a listing must never silently opt in to an object's detail,
 # a file, or an action. Only reviewed collection reads may enter this view.
 _LISTINGS = frozenset("""
@@ -76,64 +72,16 @@ _LISTINGS = frozenset("""
     taihua_project_search taihua_work_log_my_list taihua_work_log_team_list
     yuque_document_catalog yuque_document_search yuque_public_books_list
 """.split())
-_DETAIL_OBJECT = r"(?:详情|明细|正文|全文|详细信息)"
-_DENY_READ = (r"(?:请|本次|本轮|暂时|暂|这次|先)*(?:不要|不必|不准|禁止|无需|不用|别|勿|不)"
-              r"(?:再|去|另行|重新|实际)?(?:查询?|检索|读取?|访问|打开|查看|看|点开)")
-_NO_DETAIL = re.compile(rf"(?:{_DENY_READ}(?:任何|具体|单项)?{_DETAIL_OBJECT}|{_DETAIL_OBJECT}{_DENY_READ})")
 
 
 def local_preview(route, message):
-    """A local draft check may not turn into a lookup, persistent card or task."""
-    if not message or not route.get("autonomy") or not route.get("trustedPrepare"):
-        return False
-    from . import skill_turn
-    text = skill_turn._normalize(message)
-    if unquoted(text) != text or statement(text) or re.search(TOPICS["database"], text, re.I):
-        return False
-    if not re.search(r"(?:只|仅)(?:需|要|做|作|给我|进行)?(?:本地)?(?:预检|预览|试填|核对字段)", text):
-        return False
-    remaining, count = re.subn(r"(?:不要|禁止|别|不|勿)(?:真的|实际|直接)?执行(?=$|[,。.;!?、])", "", text)
-    return bool(count and not skill_turn._NO_FETCH.search(remaining))
+    from .conversation_tool_constraints import compile_limits
+    return bool(compile_limits(route, message).get("preview"))
 
 
 def read_scope(message):
-    scope, _ = _read_limits(message) or (None, False)
-    return scope
-
-
-def _read_limits(message):
-    """Only narrow a source or detail ban paired with a separate positive read.
-
-    Keep global prohibitions, mixed clauses, quotations and local rewrites on
-    the no-fetch path. Resolve names to service domains before schema discovery.
-    """
-    from . import skill_turn
-    if not message:
-        return
-    text = skill_turn._normalize(message)
-    if not skill_turn._NO_FETCH.search(text) and not _NO_DETAIL.search(text):
-        return
-    if unquoted(text) != text or statement(text):
-        return
-    excluded, requests, listings = set(), [], False
-    for clause in re.split(r"[,。.;!?、\n]", text):
-        if _NO_DETAIL.fullmatch(clause):
-            listings = True
-        elif ban := _EXCLUSION.fullmatch(clause):
-            for term in re.split(r"和|及|与|或", ban[1]):
-                names = [k for k, pattern in _SYSTEMS.items() if re.fullmatch(pattern + r"(?:系统)?", term, re.I)]
-                if len(names) != 1:
-                    return
-                excluded.update(names)
-        elif skill_turn._NO_FETCH.search(clause):
-            return
-        elif (re.search(r"查|检索|读取|核对|查看|列出|统计", clause)
-              or requests and clause.startswith(("以及", "还有", "和", "及"))):
-            requests.append({k for k, pattern in TOPICS.items()
-                             if k in _SYSTEMS and re.search(pattern, clause, re.I)})
-    allowed = {k for names in requests if names.isdisjoint(excluded) for k in names}
-    if allowed and (excluded or listings):
-        return frozenset(allowed), listings
+    from .conversation_tool_constraints import compile_limits
+    return frozenset(compile_limits({"autonomy": True}, message).get("sources", ())) or None
 
 
 def statement(text):
@@ -215,12 +163,6 @@ def _adapter_for_key(key):
 
 
 def legacy_request(message, route):
-    if route.get("autonomy"):
-        # Preserve fallback when none of the named systems has a native
-        # adapter. An absent sibling cannot suppress a working read path.
-        names = [name for name, pattern in TOPICS.items() if re.search(pattern, unquoted(message), re.I)]
-        if not names or any(route.get(name) for name in names):
-            return False
     if route.get(topic(message)):
         return False
     if (route.get("links") and route.get("database") and route.get("taihua")
@@ -341,16 +283,27 @@ _BASE = (
 )
 
 
-def definitions(service, subject, token, route, *, message=None):
-    if local_preview(route, message):
+def definitions(service, subject, token, route, *, message=None, limits=None):
+    from .conversation_tool_constraints import compile_limits
+    if limits is None:
+        limits = compile_limits(route, message)
+    preview = []
+    if limits.get("preview"):
         from . import conversation_tool_proposal as proposal
-        return proposal.definitions(service, subject, token, route, preview_only=True)
-    limits = _read_limits(message) if route.get("autonomy") else None
-    scope, listings = limits or (None, False)
+        preview = proposal.definitions(service, subject, token, route, preview_only=True)
+        if not limits["sources"]:
+            return preview
+    scope = set(limits.get("sources", ()))
+    listings = set(limits.get("listings", ()))
     if scope:
-        # Do not even look up an excluded adapter or issue cross-system links.
-        route = {**route, **{k: False for k in SWITCHES - scope - {"navigation", "freeSql"}}}
+        route = {**route, **{k: False for k in SWITCHES - scope - {"navigation", "freeSql", "links"}}}
     tools = list(_BASE)
+    if route.get("autonomy"):
+        from copy import deepcopy
+        position = next(i for i, t in enumerate(tools) if t["name"] == "discover")
+        entry = tools[position] = deepcopy(tools[position])
+        entry["parameters"]["properties"]["offset"] = dict(type="integer", minimum=0)
+        entry["description"] += "保持筛选条件，使用 nextOffset 翻页。"
     if route.get("yuque"):
         from . import conversation_tool_yuque
         tools.extend(conversation_tool_yuque.definitions(service, subject, token))
@@ -367,11 +320,9 @@ def definitions(service, subject, token, route, *, message=None):
                 if tool["name"] not in keys or not route.get(domain(tool["name"])):
                     raise PermissionError
                 tools.append(tool)
-    if route.get("links"):
-        from . import conversation_tool_links as links
-        tools.extend(links.definitions({t["name"] for t in tools}, autonomous=route.get("autonomy", False)))
     if route.get("autonomy"):
         from . import conversation_tool_analysis, conversation_tool_context
+        tools.append(resources.definition(_tool))
         tools.extend(conversation_tool_analysis.definitions())
         tools.extend(conversation_tool_context.definitions())
         if route.get("trustedPrepare"):
@@ -380,8 +331,15 @@ def definitions(service, subject, token, route, *, message=None):
     if scope:
         from .conversation_tool_scope import independent
         tools = [t for t in tools if (k := t["name"]) in NAVIGATION | {"analyze_results"}
-                 or domain(k) in scope and (not listings or k in _LISTINGS)
+                 or domain(k) in scope and (domain(k) not in listings or k in _LISTINGS)
                  and (independent({"key": k, "args": {}}) or k == "database_execute")]
+    if route.get("links") and (not scope or len(scope) > 1 and listings != scope):
+        from . import conversation_tool_links as links
+        tools.extend(links.definitions({t["name"] for t in tools}, autonomous=route.get("autonomy", False)))
+    if route.get("autonomy"):
+        from .conversation_tool_scope import refresh_schema
+        tools = [refresh_schema(t) for t in tools]
+    tools.extend(preview)
     if len({t["name"] for t in tools}) != len(tools):
         raise PermissionError
     return tools
@@ -394,7 +352,7 @@ def audience(service, token, tools, route, message):
     result = dict(keys=keys, freeSql=route.get("freeSql", False), topic=None if route.get("autonomy") else topic(message))
     if route.get("autonomy"):
         result["autonomy"] = True
-    if route.get("links"):
+    if route.get("links") and not route.get("autonomy"):
         from . import conversation_tool_choices as choices
         if choices.selection(message):
             # The explicit destination is not a new conversation topic. Only
@@ -446,7 +404,8 @@ def preflight(service, token, row, state, calls):
         if name in ("platform", "yuque"):
             continue
         adapter = _adapter_for_key(key)
-        if len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ()):
+        if (len(calls) > 1 and key in getattr(adapter, "SINGLE_ONLY", ())
+                and not (adapter is conversation_tool_proposal and args.get("mode") == "preview")):
             raise ValueError
         if name == "oa" or name in ASSISTANT_DOMAINS or key in FILE_KEYS or key in conversation_tool_proposal.KEYS:
             adapter.preflight(service, row["subject"], token, row, state, key, args)
@@ -513,6 +472,12 @@ def validate(tools, key, args):
         if field in ("offset", "rowIndex"):
             if type(value) is not int or value < 0:
                 raise ValueError
+        elif key == "resolve_object" and field == "options":
+            from .conversation_tool_links import _OPTIONS
+            if (not isinstance(value, dict) or value.keys() - _OPTIONS.keys()
+                    or any(type(v) is not (int if _OPTIONS[k]["type"] == "integer" else str)
+                           for k, v in value.items())):
+                raise ValueError
         elif field == "fields":
             if (not isinstance(value, list) or not value
                     or any(not isinstance(k, str) or not 1 <= len(k) <= 256 for k in value)
@@ -539,11 +504,26 @@ def checkpoint_reader(refs, *, paging=False):
 
 
 def visible(state):
+    from .conversation_tool_scope import enabled
+    result = _visible(state)
+    if state.get("route", {}).get("autonomy") and not enabled(state):
+        # Media and legacy continuation calls have exact argument contracts.
+        # Leave the sealed, revision-bound catalog untouched.
+        result = result.copy()
+        for key, entry in result.items():
+            params = entry.get("parameters", {})
+            if "refresh" in params.get("properties", {}):
+                fields = {k: v for k, v in params["properties"].items() if k != "refresh"}
+                result[key] = dict(entry, parameters=dict(params, properties=fields))
+    return result
+
+
+def _visible(state):
     if state.get("previewOnly"):
         return state["index"]
     if state.get("independentOnly"):
         from .conversation_tool_scope import independent
-        local = NAVIGATION | {"analyze_results"}
+        local = NAVIGATION | {"analyze_results", resources.LIST, "resolve_object"}
         return {k: t for k, t in state["index"].items()
                 if k in local or independent({"key": k, "args": {}})
                 or k == "database_execute" and state.get("sourceScope")}
@@ -587,10 +567,10 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
         from . import conversation_tool_analysis
         output = conversation_tool_analysis.execute(state, args)
         if args.get("rightRef"):
-            output["result"]["match"] = dict(
-                candidatesOnly=True,
-                constraint="连接仅比较列值。局部编号或名称相同不能证明是同一人员或对象，跨库需另核映射。")
+            output["result"]["match"] = dict(operation="join")
         return output
+    if key == resources.LIST:
+        return resources.list_results(state, args)
     if key in ("search_context", "read_context"):
         from . import conversation_tool_context
         state["private"]["contextSource"] = True
@@ -611,9 +591,15 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
         return links.execute(service, host, token, row, state, args, call_id)
     if key == "discover":
         keyword = args.get("keywords", "").casefold()
-        return {"items": [dict(name=k, description=t["description"], domain=domain(k))
-                          for k, t in tools.items()
-                          if args.get("domain", domain(k)) == domain(k) and keyword in (k + t["description"]).casefold()]}
+        entries = [dict(name=k, description=t["description"], domain=domain(k))
+                   for k, t in tools.items()
+                   if args.get("domain", domain(k)) == domain(k) and keyword in (k + t["description"]).casefold()]
+        if state["route"].get("autonomy"):
+            result = resources.bounded_page(sorted(entries, key=lambda i: i["name"]), args.get("offset", 0))
+            if result["nextOffset"] is None:
+                del result["nextOffset"]
+            return result
+        return {"items": entries}
     if key == "describe":
         # Schemas are installed on the next native request. Avoid duplicating
         # entire schemas inside the message on small model windows.

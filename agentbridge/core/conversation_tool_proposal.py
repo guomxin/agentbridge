@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from . import conversation_tool_catalog as catalog, conversation_tool_prepare as prepare
 from . import conversation_tool_oa as oa, conversation_tool_targets as targets
-from . import conversation_tool_form_evidence as evidence
+from . import conversation_tool_form_evidence as evidence, conversation_tool_effect_scope as scope
 from .conversation_controls import enabled
 from .conversation_tool_time import bounds
 from .conversation_tasks import _require
@@ -28,13 +28,14 @@ RETRACT = "smartlight.alarm.work_area.revoke.prepare"
 _DIRECT = frozenset({DISPOSE, REPORT, RETRACT})
 REVOKE = "oa.workflow.revoke.prepare"
 CANCEL = "oa.meeting_room.application.cancel.prepare"
-_SPECIAL = {"mode": dict(type="string", enum=["preview", "prepare"])}
+_SPECIAL = {"mode": dict(type="string", enum=["preview", "prepare"]), "sourceText": scope.SOURCE}
 _REF = dict(type="string", minLength=32, maxLength=32, pattern="^[a-f0-9]{32}$")
 _ENDS = {"start_time": 16, "end_time": 16}
 _MEETING = dict(_ENDS, room=100, roomRef=_REF)
-_TRIP = dict(_ENDS, origin=255, destination=255, reason=4000,
+_SUPERVISOR = dict(type="boolean", description="本人是否有直接上级。原文未说明时省略，不得默认填否。")
+_TRIP = dict(_ENDS, has_direct_supervisor=_SUPERVISOR, origin=255, destination=255, reason=4000,
              travel_mode=dict(type="string", enum=["大巴", "火车", "飞机", "轮渡", "自驾车"]))
-_LEAVE = dict(_ENDS, reason=4000, leave_type=dict(type="string", enum=["年休", "事假", "调休"]))
+_LEAVE = dict(_ENDS, has_direct_supervisor=_SUPERVISOR, reason=4000, leave_type=dict(type="string", enum=["年休", "事假", "调休"]))
 _FIELDS = {
     TRIP: _TRIP, TRIP_SUBMIT: _TRIP, LEAVE: _LEAVE, LEAVE_SUBMIT: _LEAVE,
     PUNCH: dict(_ENDS, location=255, explanation=4000,
@@ -166,13 +167,16 @@ def _command(clause, scope):
     return not re.search(r"的方法|的步骤|的流程|的条件|的记录|的历史|的示范|的说明", clause[action.end():])
 
 
-def _requested(cap, prompt):
+def _card_authority(cap, prompt):
     if cap in _DIRECT:
         # These operations lead directly to a pending authorization, never
         # a draft editor. Keep the original exact request contract.
         original = prepare.parse(prompt, created=0)
         return bool(original and original.capability == cap)
-    text = re.sub(r"[ \t]+", "", catalog.unquoted(prompt))
+    text = catalog.unquoted(prompt)
+    if cap in (TRIP, TRIP_SUBMIT, LEAVE, LEAVE_SUBMIT):
+        text = evidence._SUPERVISOR.sub("，", text)
+    text = re.sub(r"[ \t]+", "", text)
     # A request to prepare one object does not authorize a neighbouring
     # query, example or comparison merely mentioning another object.
     clauses = re.split(r"[，,。；;！!\n]|(?:同时|另外|然后|以及|并且)", text)
@@ -187,6 +191,10 @@ def _requested(cap, prompt):
     if cap in (CANCEL, REVOKE, REMARK) and re.search("查看|了解|查一下|查询|检查|看看", text) and "准备" not in text:
         return False
     return True
+
+
+# Kept for callers checking whether a complete standalone request has authority.
+_requested = _card_authority
 
 
 def _target(cap, state, args, prompt):
@@ -206,8 +214,9 @@ def _target(cap, state, args, prompt):
 
 def _form(cap, state, args, prompt, created):
     """Resolve proposed values with their own evidence, independent of clause order."""
-    original, prompt = prompt, catalog.unquoted(prompt)
-    data = {k: v for k, v in args.items() if k != "mode"}
+    original = scope.select(prompt, args.get("sourceText"), preview=args.get("mode") == "preview")
+    prompt = catalog.unquoted(original)
+    data = {k: v for k, v in args.items() if k not in _SPECIAL}
     target, schedule, room = "", (), ""
     if cap in prepare._TARGETS:
         target = _target(cap, state, data, prompt)
@@ -243,6 +252,28 @@ def _form(cap, state, args, prompt, created):
     return prepare.Form(cap, target=target, schedule=schedule, room=room, ordinary=tuple(sorted(data.items())))
 
 
+def _preview(cap, args, issues=None):
+    """Project field names from actual card definitions, without creating a card."""
+    from agentbridge.adapters.seeyon_business_trip import BUSINESS_TRIP_FIELD_CARD_SCHEMA
+    from agentbridge.adapters.seeyon_leave import LEAVE_FIELD_CARD_SCHEMA
+    from agentbridge.adapters.seeyon_missed_punch import MISSED_PUNCH_FIELD_CARD_SCHEMA
+
+    schemas = {"business_trip": BUSINESS_TRIP_FIELD_CARD_SCHEMA, "leave": LEAVE_FIELD_CARD_SCHEMA,
+               "missed_punch": MISSED_PUNCH_FIELD_CARD_SCHEMA}
+    proposed = {k: v for k, v in args.items() if k not in _SPECIAL}
+    facts = dict(preview=True, created=False, submitted=False, verified=issues is None,
+                 fields=sorted(proposed), fieldsToCheck=issues or {})
+    if schema := schemas.get(cap.split(".")[1]):
+        required = {f["name"] for f in schema["fields"] if f.get("required")}
+        facts["requiredOnCard"] = sorted(required)
+        facts["missingOnCard"] = sorted(required - proposed.keys())
+    if issues is not None:
+        facts.update(proposed=proposed, note="仅是建议。尚不能依本人原话及引用核对，未创建核对卡。")
+    else:
+        facts["note"] = "仅校验候选，未建卡。本人明确要求准备后才可请求核对卡。"
+    return dict(status="succeeded", result=facts)
+
+
 def _claim(db, row):
     event = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
     ctx = dict(seen=dict(json.loads(event["sources"])), options=json.loads(event["options"]),
@@ -270,14 +301,11 @@ def execute(service, host, token, row, state, key, args, call_id):
     except ValueError as exc:
         issues = getattr(exc, "issues", {})
         if args["mode"] == "preview":
-            return dict(status="succeeded", result=dict(preview=True, created=False, submitted=False,
-                        verified=False, fieldsToCheck=issues, proposed={k: v for k, v in args.items() if k != "mode"},
-                        note="仅是建议。尚不能依本人原话及引用核对，未创建核对卡。"))
+            return _preview(cap, args, issues)
         return dict(status="clarification_required", executed=False, canRevise=True, fieldsToCheck=issues,
                     constraint="请核对本人原话中的字段、日期时段和所选清单引用。缺项可补查或仅追问，未建卡。")
-    if args["mode"] == "preview" or not _requested(cap, prompt):
-        return dict(status="succeeded", result=dict(preview=True, created=False, submitted=False,
-                    verified=True, fields=sorted(set(args) - {"mode"}), note="仅校验候选，未建卡。本人明确要求准备后才可请求核对卡。"))
+    if args["mode"] == "preview" or not _card_authority(cap, scope.select(prompt, args.get("sourceText"))):
+        return _preview(cap, args)
     group = native.Claim(row["id"], state["view"]["step"], [], row["snapshot"])
 
     def verify(db, service, host, token, claim):

@@ -199,6 +199,7 @@ def _check_job(db, owner, job, state, binding, key, args):
 
 
 def _verify(authoring, db, subject, state, binding, key, args):
+    from .conversation_tool_skill_choices import proof_for
     prompt = state["view"]["prompt"]
     draft = name = None
     job_id = args.get("job_id")
@@ -222,7 +223,7 @@ def _verify(authoring, db, subject, state, binding, key, args):
             if not baseline:
                 raise ValueError
             job_id = baseline
-        elif key == GENERATE and state["private"].get("editing") != [draft["draft_id"], draft["revision"]]:
+        elif key == GENERATE and proof_for(state["private"], "editing", draft["draft_id"]) != [draft["draft_id"], draft["revision"]]:
             raise ValueError
     _command(prompt, key, args, draft, name)
     if job_id:

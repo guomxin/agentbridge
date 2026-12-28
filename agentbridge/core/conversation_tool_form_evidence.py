@@ -21,6 +21,18 @@ _ROUTE = re.compile(
     r"\s*(?P<destination>[^，,。；;！？\n]{1,64}?)(?=\s*(?:[，,。；;！？\n]|出差|乘坐|坐|$))")
 _QUOTED = re.compile(r"""```.*?```|`[^`]*`|“[^”]*”|‘[^’]*’|「[^」]*」|《[^》]*》|"[^"]*"|'[^']*'""", re.S)
 _BIND = r"(?:\s*(?:是|为|[:：=])\s*|[ \t]+)"
+_SUPERVISOR = re.compile(
+    r"(?:^|[，,。；;！!\n])\s*(?:我|本人)?\s*"
+    r"(?:(?P<prefix>没有|无|有)\s*(?:直接|直属)(?:上级|领导|主管)"
+    r"|(?:是否有)?(?:直接|直属)(?:上级|领导|主管)\s*(?:为|是|[:：=])?\s*"
+    r"(?P<option>是|否|有|没有|无|true|false))\s*(?=$|[，,。；;！!\n])", re.I)
+
+
+def supervisor_values(prompt):
+    # A third-party reference in the reason or a question about a manager
+    # cannot answer the owner's boolean field. Preserve explicit False.
+    for match in _SUPERVISOR.finditer(prompt):
+        yield (match["prefix"] or match["option"]).lower() in ("有", "是", "true")
 
 
 class UnverifiedFields(ValueError):
@@ -37,6 +49,10 @@ def check(prompt, data, schema, *, original):
     """
     expected = defaultdict(list)
     issues = {}
+    if "has_direct_supervisor" in schema:
+        expected["has_direct_supervisor"].extend(supervisor_values(prompt))
+        if "has_direct_supervisor" in data and type(data["has_direct_supervisor"]) is not bool:
+            issues["has_direct_supervisor"] = "invalid_type"
     if "origin" in schema:
         for match in _ROUTE.finditer(prompt):
             for field, value in match.groupdict().items():
@@ -62,9 +78,11 @@ def check(prompt, data, schema, *, original):
     for field, values in expected.items():
         if not values:
             continue
-        if field not in data:
+        if len(set(values)) != 1:
+            issues[field] = "conflict"
+        elif field not in data:
             issues[field] = "missing"
-        elif len(set(values)) != 1 or data[field] != values[0]:
+        elif data[field] != values[0]:
             issues[field] = "conflict"
     for field, value in data.items():
         if field == "hours":
