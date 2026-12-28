@@ -43,9 +43,11 @@ def test_read_without_edits_goes_straight_to_host(shared, monkeypatch, end):
 
 
 def test_prior_draft_still_readable_when_edits_are_forbidden(client):
+    from agentbridge.core.conversation_document_output import _DELIVERY_CHECK
     _project(client)
     _new_document(client)
     view = client.open("不要修改原文，复核这份周报和今天泰华日志是否一致。")["toolSession"]
+    assert _DELIVERY_CHECK not in view["system"]
     assert "taihua_work_log_team_list" in {tool["name"] for tool in view["tools"]}
     entries, = client.call(("search_context", dict(kind="document")))
     draft, = entries["result"]["items"]
@@ -56,9 +58,11 @@ def test_prior_draft_still_readable_when_edits_are_forbidden(client):
 
 
 def test_versions_can_be_read_together_without_implicit_head_changes(client):
+    from agentbridge.core.conversation_document_output import _DELIVERY_CHECK
     _project(client)
     _new_document(client)
     draft = client.open("沿用这版周报，补齐本周第二个项目。")["toolSession"]
+    assert _DELIVERY_CHECK in draft["system"]
     assert "只输出改后正文" not in draft["system"]
     client.finish("合成项目B36\n\n第二项目也已完成。")
     mark_rendered(client)

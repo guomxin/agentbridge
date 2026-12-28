@@ -68,6 +68,8 @@ def test_native_research_keeps_prior_document_and_memory(client, monkeypatch, pr
     view = client.open(prompt)["toolSession"]
     assert len(view["history"]) == 1 and "合成项目B36" in view["history"][0]["answer"]
     assert "自然周" in view["system"] and "不调用工具" not in view["system"]
+    assert "标题不计入正文段落" in view["system"]
+    assert "两段" not in view["system"]  # The host reads the actual requested format from the prompt.
     data, = client.call(("taihua_work_log_team_list", dict(start_date="2026-12-21", end_date="2026-12-27")))
     assert data["status"] == "succeeded"
     client.finish("合成项目B36\n\n本周完成四项。")
