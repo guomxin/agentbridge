@@ -255,7 +255,7 @@ def test_actual_nano_http_media_admission_and_public_caption_use_distinct_proofs
     # runs below. Native SDK qualification remains a separate registered gate.
     loaded_server="nanobot_agentbridge.server" in sys.modules
     monkeypatch.setitem(sys.modules,"nanobot_agentbridge.cards",SimpleNamespace(
-        CredentialCards=None,coordinated_waiting=None,present_coordinated=None,present_credential=None))
+        RUN_BUDGET_SECONDS=300., CredentialCards=None,coordinated_waiting=None,present_coordinated=None,present_credential=None))
     monkeypatch.setitem(sys.modules,"nanobot_agentbridge.worker",SimpleNamespace(
         channel_for=lambda key:"telegram" if re.fullmatch(r"telegram:[0-9]+:[0-9]+",key) else "workspace"))
     from nanobot_agentbridge.server import Host,create_app

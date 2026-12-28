@@ -9,7 +9,8 @@ MULTI = "native-tools-v2"  # new storage proof, independent of the host wire pro
 
 def initialize(db):
     from . import conversation_tool_resume, conversation_tool_links, conversation_tool_delivery
-    for extra in (conversation_tool_resume, conversation_tool_links, conversation_tool_delivery):
+    from . import conversation_actions
+    for extra in (conversation_tool_resume, conversation_tool_links, conversation_tool_delivery, conversation_actions):
         extra.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS conversation_tool_runs(

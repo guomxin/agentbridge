@@ -77,11 +77,11 @@ def _link(db, turn):
     return link[0] if link else None
 
 
-def web_view(db, status, subject, cid, epoch, visible, *, before=None):
+def web_view(db, status, subject, cid, epoch, visible, *, before=None, items=None):
     seen = [[r["ticket"], _version(db, r, task and task["taskId"])] for r, task in visible]
     revision = task_focus.revision(db, dict(subject=subject, conversation=cid, epoch=epoch))
     return web.signed(db, subject, cid, epoch, status["revision"], seen=seen,
-                      window=before or 0, taskRevision=revision)
+                      window=before or 0, taskRevision=revision, **({"items": items} if items else {}))
 
 
 def completed(db, row, answer):

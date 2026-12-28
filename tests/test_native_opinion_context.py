@@ -1,4 +1,4 @@
-"""Evidence-only notes on one already presented approval, without opening or editing a draft."""
+"""Presented approval material and explicit owner adoption into the original editor."""
 from copy import deepcopy
 import json
 from uuid import uuid4
@@ -10,6 +10,8 @@ from agentbridge.core import conversation_turns as turns, conversation_decisions
 from agentbridge.core import conversations, conversation_heads
 from agentbridge.core.store_transactions import store_transaction
 from tests import test_conversation_opinions as prior
+from tests.support.web_items import present, post
+from tests.test_native_trusted_routes import ephemeral_key
 from tests.test_conversation_opinion_text import cases
 from tests.test_native_tool_protocol import ROUTE, Host
 
@@ -32,30 +34,21 @@ def test_projection_exposes_decimal_disagreement_as_an_observation(cases):
     assert "明细" in after["conflict"] and "facts" not in after
 
 
-@pytest.mark.parametrize("multiple", [False, True])
-def test_read_original_cards_and_recheck_manual_edits(lab, shared_oa, editor, monkeypatch, multiple):
-    app, task, sid = editor
+def _open(lab, monkeypatch, message, *, rendered=True):
     owner, service, eid = prior.cases.OWNER, lab.service, lab.account["endpoint_id"]
-    page = app.open(sid)
-    prior.save_page(app, sid, page, "保留本人的个人意见")
-    saved = app.open(sid)
     with service.tasks._connect() as db:
         routes = conversations.endpoints(db, owner)
     token = routes[eid]["credential"]
     client = Host((service, lab.cid, eid, "web", lab.host, token), monkeypatch)
-    config = dict(client.rule, oa=True, autonomy=True, subject=owner)
+    config = dict(client.rule, oa=True, autonomy=True, subject=owner, operations=True, trustedCards=True)
     monkeypatch.setenv(catalog.ROUTES, json.dumps([config]))
-    message = "看原核对卡的材料，拟两句审批意见，指出金额疑点。"
-    if multiple:
-        lab.oa.add_affair("synthetic-second-opinion", profile="missed_punch")
-        shared_oa(prior.cases.QUERY)
-        answer, second = shared_oa("办理最近清单第四条")
-        assert second and second != task["task_id"] and "尚未提交" in answer, answer
-        message = "对比最近两张原核对卡的材料，逐单拟写意见，只给建议，不建卡，不提交。"
     run = uuid4().hex
     with store_transaction(service.tasks) as db:
         conversation_heads.activate(db, owner, routes)
         view = conversations.view(db, owner, routes, service=service)
+        if rendered:
+            from agentbridge.core.conversation_web_views import presented
+            assert presented(db, owner, routes, dict(expectedRevision=view["revision"], context=view["context"]))["recorded"]
         tid = turns._enqueue(db, owner, lab.cid, routes, eid, run, turns._hash(message), message,
                              context=view.get("context"))
         row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
@@ -73,7 +66,28 @@ def test_read_original_cards_and_recheck_manual_edits(lab, shared_oa, editor, mo
         return result
 
     client.op = operate
-    result, = client.call(("search_context", dict(kind="approval")))
+    return client, tid
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_read_original_cards_and_recheck_manual_edits(lab, shared_oa, editor, monkeypatch, multiple):
+    app, task, sid = editor
+    owner, service, eid = prior.cases.OWNER, lab.service, lab.account["endpoint_id"]
+    page = app.open(sid)
+    prior.save_page(app, sid, page, "保留本人的个人意见")
+    saved = app.open(sid)
+    message = "帮我起草两句话，先弄清原委。"
+    if multiple:
+        lab.oa.add_affair("synthetic-second-opinion", profile="missed_punch")
+        shared_oa(prior.cases.QUERY)
+        answer, second = shared_oa("办理最近清单第四条")
+        assert second and second != task["task_id"] and "尚未提交" in answer, answer
+        message = "把这两件事的分歧理一下，分别给个建议。"
+    client, tid = _open(lab, monkeypatch, message)
+    args = dict(kind="approval")
+    if multiple:
+        args["approvalCount"] = 2
+    result, = client.call(("search_context", args))
     assert result["status"] == "succeeded", result
     assert len(result["result"]["items"]) == (2 if multiple else 1)
     for observation in result["result"]["items"]:
@@ -90,3 +104,101 @@ def test_read_original_cards_and_recheck_manual_edits(lab, shared_oa, editor, mo
              expected_revision=page["state"]["revision"], values={"opinion": "本人的修改仍保留"})
     with service.tasks._connect() as db:
         assert not decisions.permitted(db, service, row)
+
+
+@pytest.mark.parametrize("decision", ["confirm", "reject", "edited", "opened"])
+def test_adopt_requires_owner_and_rebinds_only_the_saved_revision(lab, editor, monkeypatch, ephemeral_key, decision):
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from agentbridge.core.conversation_tool_operations import INTERACTION
+
+    owner, service = prior.cases.OWNER, lab.service
+    app, task, sid = editor
+    client, tid = _open(lab, monkeypatch, "帮我想个提法。")
+    for args in (dict(kind="approval"), dict(kind="approval", approvalCount=1)):
+        read, = client.call(("search_context", args))
+        assert read["status"] == "succeeded"
+    listing, = client.call((INTERACTION, {}))
+    entry, = listing["result"]["items"]
+    opinion = "建议与现场签到记录交叉核对后再决定。"
+    proposal, = client.call((INTERACTION, dict(taskRef=entry["taskRef"], action="adoptOpinion", opinion=opinion)))
+    assert proposal["status"] == "confirmation_required" and not proposal["executed"], proposal
+    assert task["task_id"] not in str(client.reply) and sid not in str(client.reply)
+    client.finish("请核对建议。")
+    (item, body), = present(service, owner)
+    assert opinion in item["summary"] and task["code"] in item["summary"]
+    with service.tasks._connect() as db:
+        row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+        assert decisions.permitted(db, service, row)
+        original = db.execute("SELECT sources FROM conversation_turn_contexts WHERE turn=?", (tid,)).fetchone()[0]
+        assert not db.execute("SELECT 1 FROM business_drafts WHERE source_submission_id=?", (sid,)).fetchone()
+    presentation = service.field_submissions.create_presentation(
+        sid, user_subject=owner, endpoint_id=lab.account["endpoint_id"])["presentation_id"]
+
+    def manual_save(page, value):
+        app.save(sid, presentation_id=presentation, csrf_cookie=page["csrfToken"], csrf_token=page["csrfToken"],
+                 expected_revision=page["state"]["revision"], values={"opinion": value})
+
+    if decision == "edited":
+        manual_save(app.open(sid, presentation_id=presentation), "人工改稿")
+        with pytest.raises(WorkspaceConflictError):
+            post(service, owner, body, decision="confirm")
+        assert app.open(sid, presentation_id=presentation)["state"]["values"] == {"opinion": "人工改稿"}
+        return
+    if decision == "opened":
+        untouched = app.open(sid, presentation_id=presentation)
+        decision = "confirm"
+    else:
+        untouched = None
+    result = post(service, owner, body, decision=decision)
+    assert result["state"] == ("completed" if decision == "confirm" else "rejected"), result
+    if decision == "confirm":
+        assert result["result"]["result"] == {"updated": True, "submitted": False}
+    if untouched:
+        with pytest.raises(prior.BusinessDraftError) as stale:
+            manual_save(untouched, "原页迟到的改稿")
+        assert stale.value.code == "DRAFT_REVISION_CONFLICT"
+    with pytest.raises(WorkspaceConflictError):
+        post(service, owner, body, decision="confirm")
+    with service.tasks._connect() as db:
+        assert decisions.permitted(db, service, row)
+        assert original == db.execute("SELECT sources FROM conversation_turn_contexts WHERE turn=?", (tid,)).fetchone()[0]
+        for table in ("conversation_task_turns", "conversation_task_views"):
+            assert not db.execute(f"SELECT 1 FROM {table} WHERE turn=?", (tid,)).fetchone()
+        assert not db.execute("SELECT 1 FROM private_business_draft_contents").fetchone()
+        assert not db.execute("SELECT 1 FROM business_draft_previews").fetchone()
+    page = app.open(sid, presentation_id=presentation)
+    assert page["state"]["values"] == {"opinion": opinion if decision == "confirm" else ""}
+    assert page["state"]["revision"] == (2 if decision == "confirm" else 1)
+    manual_save(page, page["state"]["values"]["opinion"])
+    with service.tasks._connect() as db:
+        assert not decisions.permitted(db, service, row)
+
+
+@pytest.mark.parametrize("fault", ["unread", "unrendered", "personal", "other_card"])
+def test_opinion_proposal_requires_this_original_observation(lab, shared_oa, editor, monkeypatch, ephemeral_key, fault):
+    from agentbridge.core.conversation_tool_operations import INTERACTION
+
+    app, _, sid = editor
+    if fault == "personal":
+        prior.save_page(app, sid, app.open(sid), "本人已改")
+    if fault == "other_card":
+        lab.oa.add_affair("synthetic-other-opinion", profile="missed_punch")
+        shared_oa(prior.cases.QUERY)
+        assert shared_oa("办理最近清单第四条")[1]
+    client, tid = _open(lab, monkeypatch, "立即采纳我给的意见", rendered=fault != "unrendered")
+    if fault != "unread":
+        read, = client.call(("search_context", {"kind": "approval"}))
+        assert read["status"] == "succeeded"
+    listing, = client.call((INTERACTION, {}))
+    items = listing["result"]["items"]
+    assert len(items) == (2 if fault == "other_card" else 1)
+    result, = client.call((INTERACTION, dict(taskRef=items[-1]["taskRef"], action="adoptOpinion", opinion="建议另核。")))
+    assert result["status"] == "invalid_arguments"
+    client.finish("未回填。")
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE turn=?", (tid,)).fetchone()
+        draft = db.execute("SELECT values_json FROM business_drafts WHERE source_submission_id=?", (sid,)).fetchone()
+        if fault == "personal":
+            assert json.loads(draft[0]) == {"opinion": "本人已改"}
+        else:
+            assert not draft

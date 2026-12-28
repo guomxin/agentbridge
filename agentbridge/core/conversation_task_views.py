@@ -5,6 +5,8 @@ bound before sending the answer. Receipt retries and subsequent task events
 cannot move it to another endpoint or silently substitute the next step.
 """
 
+import time
+
 from . import conversation_heads as heads
 from . import conversations as conv
 from . import telegram_notification_delivery as delivery
@@ -59,6 +61,7 @@ def request(db, service, row, revision):
         JOIN task_interactions a ON a.interaction_id=i.interaction_id AND a.task_id=t.task_id
             AND a.user_subject=t.user_subject
         WHERE l.turn=? AND b.subject=? AND b.conversation=? AND b.epoch=?
+        AND NOT EXISTS(SELECT 1 FROM conversation_actions x WHERE x.turn=l.turn)
         AND (b.endpoint!=? OR b.kind='controlled')
         AND b.kind IN ('single','batch','fill','controlled') AND i.interaction_type IN ('business_input','execution_authorization')
         AND t.status='waiting_user' AND a.last_state='pending' AND julianday(i.expires_at)>julianday('now')""",
@@ -85,8 +88,99 @@ def request(db, service, row, revision):
                (tid, iid, row["endpoint"], row["id"], proof, expires))
 
 
+def pin(db, row, items):
+    """Fix action positions and the receiving consumer before any Telegram send."""
+    from . import conversation_actions as actions, conversation_presentation as presentation
+
+    presentation.freeze(db, row["id"], items)
+    consumer = _consumer(db, row)
+    for item in items:
+        if item["kind"] == "file" or db.execute("""SELECT 1 FROM conversation_item_receipts
+            WHERE action_id=? AND turn=? AND endpoint=? AND generation=? AND kind=?""",
+            (item["action_id"], row["id"], row["endpoint"], row["paired"], item["kind"])).fetchone():
+            continue
+        proof = None
+        if item["kind"] in ("card", "login") and (iid := item["interaction_id"]):
+            proof = _proof(db, row, consumer, iid)
+            if not proof:
+                continue
+        actions.ensure_receipt(db, item, row["endpoint"], row["paired"], proof=proof)
+
+
+def refresh(db, tid, iid):
+    """The original coordinator can supersede a step without moving its destination."""
+    from . import conversation_actions as actions
+
+    step = db.execute("""SELECT i.expires_at FROM interactions i JOIN agent_tasks t
+        ON t.current_interaction_id=i.interaction_id AND i.user_subject=t.user_subject
+        WHERE t.task_id=? AND i.interaction_id=?""", (tid, iid)).fetchone()
+    if not step:
+        return
+    previous = db.execute("""SELECT t.*,a.action_id,a.interaction_id,r.proof,r.generation,r.delivery_id
+        FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
+        LEFT JOIN conversation_item_receipts r ON r.action_id=a.action_id AND r.revision=a.revision
+            AND r.turn=t.id AND r.endpoint=t.endpoint
+        WHERE a.task_id=? AND a.kind IN ('card','login') AND a.state='waiting' AND a.interaction_id!=?""",
+        (tid, iid)).fetchall()
+    for row in previous:
+        db.execute("""UPDATE conversation_actions SET revision=revision+1,interaction_id=?,expires=?,updated=?
+            WHERE action_id=?""", (iid, delivery.actions._date(step[0]).timestamp(), time.time(), row["action_id"]))
+        db.execute("""UPDATE telegram_notification_deliveries SET state='revoked'
+            WHERE delivery_id=? AND state IN ('pending','leased','retry_wait')""", (row["delivery_id"],))
+        db.execute("""UPDATE conversation_item_receipts SET state='revoked',updated=?
+            WHERE action_id=? AND state='pending'""", (time.time(), row["action_id"]))
+        if row["channel"] != "telegram" or not row["proof"]:
+            continue
+        consumer = _consumer(db, row)
+        if _proof(db, row, consumer, row["interaction_id"]) == row["proof"]:
+            item = next(a for a in actions.rows(db, row["id"]) if a["action_id"] == row["action_id"])
+            actions.ensure_receipt(db, item, row["endpoint"], row["generation"], proof=_proof(db, row, consumer, iid))
+
+
+def _bound(db, tid, endpoint, interaction, terminal, as_of):
+    from . import conversation_presentation as presentation
+
+    for row in db.execute("""SELECT t.*,r.proof,r.delivery_id,r.action_id,r.revision,a.interaction_id,
+            q.current_interaction_id
+        FROM conversation_actions a JOIN conversation_item_receipts r ON r.action_id=a.action_id
+            AND r.turn=a.turn AND r.revision=a.revision AND r.kind=a.kind
+        JOIN conversation_business_tasks b ON b.task_id=a.task_id
+        JOIN agent_tasks q ON q.task_id=b.task_id AND q.user_subject=b.subject
+            AND q.origin_endpoint_id=b.endpoint AND q.agent_host=b.host
+        JOIN conversations c ON c.id=b.conversation AND c.subject=b.subject AND c.epoch=b.epoch
+        JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
+        JOIN conversation_turns t ON t.id=r.turn AND t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
+        JOIN conversation_members m ON m.conversation=c.id AND m.endpoint=t.endpoint AND m.generation=r.generation
+        JOIN interactions i ON i.interaction_id=a.interaction_id AND i.user_subject=q.user_subject
+        JOIN task_interactions x ON x.interaction_id=i.interaction_id AND x.task_id=q.task_id AND x.user_subject=b.subject
+        WHERE a.task_id=? AND a.kind IN ('card','login') AND t.state='answered'
+        AND t.channel='telegram' AND t.endpoint=r.endpoint
+        AND (? IS NULL OR t.endpoint=?) AND (b.kind IN ('single','batch','fill','controlled')
+            AND i.interaction_type IN ('business_input','execution_authorization')
+            OR b.kind='login' AND i.interaction_type='credential' AND t.endpoint=b.endpoint)
+        AND (? OR (a.interaction_id=? AND a.state='waiting' AND r.state NOT IN ('revoked','expired','rejected')
+            AND r.expires>? AND julianday(i.expires_at)>julianday(COALESCE(?,'now'))
+            AND EXISTS(SELECT 1 FROM agent_task_coordinator_leases k WHERE k.task_id=b.task_id
+                AND k.state='active' AND k.agent_host=b.host AND k.host_instance_id=b.instance
+                AND k.user_subject=b.subject AND k.version=b.lease_version)))""",
+        (tid, endpoint, endpoint, terminal, interaction,
+         delivery.actions._date(as_of).timestamp() if as_of else time.time(), as_of)):
+        # Combined approval replaces the pending input with a decided
+        # authorization in the same transaction. Only its proven parent
+        # can supply the decision endpoint; a different wait cannot.
+        current = row["current_interaction_id"]
+        if not terminal and current != interaction and (
+                not current or decision_source(db, row["subject"], tid, row["endpoint"], current) != interaction):
+            continue
+        consumer = _consumer(db, row)
+        if (row["proof"] == _proof(db, row, consumer, row["interaction_id"])
+                and presentation.origin(db, row)):
+            yield row, consumer
+
+
 def destinations(db, tid, *, endpoint=None, interaction=None, terminal=False, as_of=None):
     """Recheck the original membership and the requesting endpoint on every use."""
+    yield from _bound(db, tid, endpoint, interaction, terminal, as_of)
     for row in db.execute("""SELECT t.*,v.proof,v.interaction
         FROM conversation_task_views v JOIN conversation_task_turns l ON l.turn=v.turn AND l.task_id=v.task_id
         JOIN conversation_business_tasks b ON b.task_id=l.task_id

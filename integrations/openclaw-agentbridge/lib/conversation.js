@@ -158,10 +158,9 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   }
 
   async function approved(route, answer) {
-    let count = 0;
-    if (!await route.deliver(answer, n => { count = n; }).catch(() => false) || !active(route)) return false;
+    const store = (display, fileCount) => Object.assign(route, {display, fileCount});
+    if (!await route.deliver(answer, store).catch(() => false) || !active(route)) return false;
     route.approvedDigest = digest(answer.trim());
-    route.fileCount = count;
     return true;
   }
 
@@ -169,12 +168,15 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     const current = () => routes.get(route.key) === route && (route.mode === "stop" || active(route));
     const confirmed = route.mode === "shared" && route.approvedDigest === digest(text.trim());
     const scope = {...route.scope, answerHash:digest(text.trim())};
+    const display = confirmed && route.display;
+    const receipt = display ? {presentationVersion:3, partCount:display.parts.length,
+      displayHash:display.displayHash} : {presentationVersion:2, partCount:1};
     const present = async data => {
       if (!confirmed) return false;
       const start = performance.now();
       try {
         const reply = await conversationCall(route.client, "present", {
-          ...scope, ...data, presentationVersion:2, partCount:1,
+          ...scope, ...data, ...receipt,
         }, 4000);
         route.presented = data.complete && reply?.allowed === true;
         route.trace("present", route.presented ? "verified" : data.complete ? "denied" : "failed", start);
@@ -192,8 +194,9 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       ack: data => conversationCall(route.client, "fileAck", {...scope, ...data}),
     } : null;
     return send?.(text, current,
-      messageId => present({messageIds:[messageId], complete:true}),
-      () => present({messageIds:[], complete:false, deliveryState:"failed"}), files);
+      messageIds => present({messageIds, complete:true}),
+      messageIds => present({messageIds, complete:false, deliveryState:messageIds.length ? "partial" : "failed"}),
+      files, display?.parts);
   }
 
   async function telegram(event, context, legacy) {
@@ -278,7 +281,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       if (decision?.mode !== "shared" || (intent.kind !== "text" && !limited && !upload)) return reply(decision?.reason);
       if (upload) await appendUpload(api,identity.client,scope,upload.files);
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
-        toolRoute:toolRoute(native),
+        privateSender:Boolean(senderForTurn), toolRoute:toolRoute(native),
         scope:{...scope,runId:randomUUID()}});
       if (!runtimeModel) {
         if (senderForTurn) documentSenders.set(route, senderForTurn);
@@ -416,7 +419,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       if (route.ownDelivery) return {cancel:true};
       const sender = documentSenders.get(route);
       documentSenders.delete(route);
-      if (!route.fileCount) return reply(answer);
+      if (!route.fileCount && !route.display) return reply(answer);
       // The normal dispatcher provides no verified file receipt. Take over
       // this reply once and suppress any automatic second send.
       route.ownDelivery = true;

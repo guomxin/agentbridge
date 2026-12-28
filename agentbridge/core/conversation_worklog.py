@@ -294,6 +294,7 @@ def start(
     token,
     lease_version,
     today=None,
+    request=None,
 ):
     """Prepare once. Return the private central response only to the task dispatcher."""
     _require(still_active())
@@ -302,7 +303,9 @@ def start(
     _require(current["binding_id"] == binding["binding_id"] and task["user_subject"] == subject)
     if today is None:
         today = datetime.fromisoformat(task["created_at"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
-    request = parse(message, current["profile"], today=today)
+    if request is None:
+        request = parse(message, current["profile"], today=today)
+    _require(request["profile"] == current["profile"])
     proposal = proposal_for(request)
     identity = _authority(service, subject, task, token, lease_version, proposal)
     prior = service.task_plans.get_for_task(parent_task_id=task_id, user_subject=subject)

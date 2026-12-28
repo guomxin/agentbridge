@@ -1,6 +1,7 @@
 """Reviewed form preparations shared between legacy commands and verified native proposals."""
 
 from datetime import date, datetime, time, timedelta
+from time import time as now
 import re
 import secrets
 from typing import NamedTuple
@@ -174,7 +175,7 @@ def check(service, subject, token, capability):
 
 def bind(db, service, token, row, parsed):
     name = parsed.capability
-    _require(name in FORMS and not row["context"]["selected"])
+    _require(name in FORMS)
     subject, domain = row["subject"], name.split(".", 1)[0]
     check(service, subject, token, name)
     if name in _FORMS and name.split(".")[1] in {"business_trip", "leave", "missed_punch"}:
@@ -198,16 +199,16 @@ def _template(service, subject, token, capability, details):
     adapter._resolve_template(service.user_grants.filter_templates(subject, response["result"]))
 
 
-def _attach(db, service, host, row, binding, key):
+def _attach(db, service, host, row, binding, action_id):
     subject, eid = row["subject"], row["endpoint"]
     name = binding.capability
     ref, = db.execute("SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
                       (eid, subject)).fetchone()
-    summary = {"sharedPreparation": key}
+    summary = {}
     if name == LOG:
         summary["dailyWorkDate"] = binding.schedule[0]
     task, reused = service.tasks.ensure_task(
-        user_subject=subject, agent_host=host["agentHost"], host_task_key="shared-prepare:" + row["id"],
+        user_subject=subject, agent_host=host["agentHost"], host_task_key="card:" + action_id,
         origin_endpoint_id=eid, active_conversation_ref=ref, title=original.label(name),
         summary=summary, connection=db)
     _require(not reused)
@@ -225,13 +226,13 @@ def _attach(db, service, host, row, binding, key):
     return tid, lease["version"]
 
 
-def start(service, host, token, claim, binding, verify, *, resolve_form=None):
+def start(service, host, token, claim, binding, verify, *, action_id=None):
     """Create an untouched input or a pending authorization. No presentation or commit is returned."""
     from . import conversation_quality as quality
 
     def recheck(db):
         verify(db, service, host, token, claim)
-        parsed = (resolve_form() if resolve_form else parse(claim.message, created=row["created"]))
+        parsed = binding if action_id else parse(claim.message, created=row["created"])
         _require(bind(db, service, token, row, parsed) == binding)
 
     row, name = claim.row, binding.capability
@@ -252,33 +253,29 @@ def start(service, host, token, claim, binding, verify, *, resolve_form=None):
         args = dict(zip(("start_time", "end_time"), binding.schedule))
         if binding.room:
             args["room"] = binding.room
-    if resolve_form:
-        args.update(binding.ordinary)
+    args.update(binding.ordinary)
+    request = action_id or conv.digest("legacy", row["id"], claim.run)
     details = dict(user_subject=subject, host_type=host["agentHost"], host_instance_id=host["hostInstanceId"],
                    host_run_id=claim.run, origin_endpoint_id=row["endpoint"])
     try:
-        _template(service, subject, token, name, dict(details, request_id="template:" + row["id"]))
+        _template(service, subject, token, name, dict(details, request_id="template:" + request))
     except (KeyError, ValueError, RuntimeError, PermissionError):
+        if action_id:
+            return dict(status="unavailable", result=dict(cardPrepared=False, submitted=False))
         return quality.direct("未能核实本人可用的 OA 申请模板。请在工作台检查登录和权限，本次未建卡。",
                               "decline", "task_unavailable")
     with store_transaction(service.tasks) as db:
         recheck(db)
-        # Reserve a single central target across hosts before any downstream work.
-        # An unknown outcome is never a retry signal. Never attach a foreign or private task.
+        # Keep the business invariant (one log per day), never merge independent drafts.
         if name == LOG and (conflict := work_log_guard.conflict(db, subject, binding.schedule[0])):
+            if action_id:
+                return dict(status="conflict", result=dict(cardPrepared=False, submitted=False))
             return quality.direct(conflict.message, "lookup", "task_existing")
-        key = conv.digest(subject, name, binding.target, binding.schedule)
-        existing = db.execute("""SELECT b.*,t.status FROM agent_tasks t JOIN conversation_business_tasks b
-            ON b.task_id=t.task_id AND b.subject=t.user_subject
-            WHERE b.subject=? AND b.kind='controlled' AND json_extract(t.summary_json,'$.sharedPreparation')=?
-            AND (t.status IN ('active','running','waiting_user','outcome_unknown')
-              OR EXISTS (SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id AND r.state='uncertain'))
-            LIMIT 1""", (subject, key)).fetchone()
-        if existing:
-            return quality.direct("已有同类事项待处理或结果待核实，请先查看工作台原任务。未重复准备。",
-                                  "lookup", "task_existing")
-        tid, version = _attach(db, service, host, row, binding, key)
-        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+        tid, version = _attach(db, service, host, row, binding, request)
+        if action_id:
+            tasks.reserve(db, row, action_id, tid)
+        else:
+            db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
     registration = service.require_host_registration(user_subject=subject, agent_host=host["agentHost"],
         host_instance_id=host["hostInstanceId"], host_version=host["hostVersion"], minimum_level="L3")
     service.validate_host_call_context(user_subject=subject, registration=registration, task_id=tid,
@@ -287,11 +284,20 @@ def start(service, host, token, claim, binding, verify, *, resolve_form=None):
         db.execute("BEGIN")
         recheck(db)
     response = service.invoke(**details, task_id=tid, capability_name=name, arguments=args,
-                              request_id=row["id"], idempotency_key="shared-prepare:" + row["id"])
-    with service.tasks._connect() as db:
-        db.execute("BEGIN")
+                              request_id=request, idempotency_key="card:" + request)
+    with store_transaction(service.tasks) as db:
         recheck(db)
-        task = tasks.describe(db, service, row)
+        task = tasks.describe(db, service, row, task_id=tid)
+        if action_id:
+            if task["status"] == "failed" and response.get("status") in ("failed", "rejected"):
+                # Only a definitive failure from both ledgers is a local, non-retriable notice.
+                db.execute("""UPDATE conversation_actions SET kind='notice',state='failed',updated=?
+                            WHERE action_id=? AND task_id=? AND state='reserved'""", (now(), action_id, tid))
+                return dict(status="unavailable", result=dict(cardPrepared=False, submitted=False))
+            _require(response.get("status") == "requires_user_action" and task["status"] == "waiting_user"
+                     and task.get("card", {}).get("action") == "open")
+            tasks.bind_card(db, action_id, tid)
+            return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
     if (response.get("status") != "requires_user_action" or task["status"] != "waiting_user"
             or task.get("card", {}).get("action") != "open"):
         return tasks._reply(service, claim, tid, "未能核实安全卡状态，请在工作台查看原任务，勿重复办理。",

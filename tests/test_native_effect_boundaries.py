@@ -11,6 +11,8 @@ from agentbridge.core import conversation_tool_targets as targets, conversation_
 from agentbridge.core.business_skills import skill_catalog
 from agentbridge.core.business_watch_notifications import validate_watch_delivery
 from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+from tests.support.web_items import present, post
+from tests.support.native_actions import confirm, decide
 from tests.support.native_tool_scenarios import OWNER
 from tests.test_native_authoring import client as editor, PROPOSAL
 from tests.test_native_cross_endpoint import _step
@@ -31,36 +33,36 @@ from tests.test_native_watches import lab as watcher, snapshot, CONSENT, TITLE
     (proposal.PUNCH, "准备补签申请草稿，地点是北京，说明是外勤", dict(location="外勤", explanation="北京"),
      {"location": "conflict", "explanation": "conflict"}),
 ])
-def test_mapped_roles_are_enforced_before_live_forms(lab, open_proposals, cap, prompt, args, issues):
+def test_role_wording_no_longer_gates_local_form_drafts(lab, open_proposals, cap, prompt, args, issues):
     op, view = open_proposals(prompt)
     key = proposal.prepare.KEYS[cap]
+    if cap == proposal.prepare.LOG:
+        args["log_date"] = "2026-10-21"
     view, candidate = _step(op, view, key, dict(mode="preview", **args))
-    assert candidate["proposed"] == args and not candidate["verified"] and candidate["fieldsToCheck"] == issues
-    result = op("toolStep", **_request(op, view, key, mode="prepare", **args))
-    answer = json.loads(result["toolSession"]["groups"][-1]["results"][0]["content"])
-    assert answer["status"] == "clarification_required" and answer["fieldsToCheck"] == issues
+    assert candidate["verified"] and candidate["fieldsToCheck"] == {}
+    assert not candidate["created"] and not candidate["submitted"] and candidate["fields"] == sorted(args)
+    if cap in proposal.PAGE_FORMS:
+        result = op("toolStep", **_request(op, view, key, mode="prepare", **args))
+        answer = json.loads(result["toolSession"]["groups"][-1]["results"][0]["content"])
+        assert answer["status"] == "confirmation_required" and not answer["executed"]
     with lab.service.tasks._connect() as db:
         for table in ("conversation_business_tasks", "operations"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
 
 
-def test_separate_read_is_not_a_card_request():
-    prompt = "查看我的出差申请草稿，准备请假申请草稿"
-    assert not proposal._requested(proposal.TRIP, prompt)
-    assert proposal._requested(proposal.LEAVE, prompt)
+def test_all_page_forms_need_first_touch_authority():
+    assert proposal.PAGE_FORMS == {proposal.TRIP, proposal.TRIP_SUBMIT,
+                                   proposal.LEAVE, proposal.LEAVE_SUBMIT, proposal.PUNCH}
 
 
 def test_literal_field_values_never_supply_instructions_or_authority():
-    text = "新建 OA 会议，2026-10-21 10:00 至 11:00，主题是“准备请假申请草稿”"
-    assert not proposal._requested(proposal.LEAVE, text)
-    assert proposal._requested(proposal.prepare.MEETING, text)
-    assert proposal._requested(proposal.prepare.MEETING, "明天 10:00 至 11:00 请新建 OA 会议")
-    form = proposal._form(proposal.prepare.MEETING, {}, dict(subject="准备请假申请草稿"), text, 0)
+    fields = dict(start_time="2026-10-21 10:00", end_time="2026-10-21 11:00", subject="准备请假申请草稿")
+    form = proposal._form(proposal.prepare.MEETING, {}, fields)
     assert dict(form.ordinary) == {"subject": "准备请假申请草稿"}
-    with pytest.raises(proposal.evidence.UnverifiedFields):
-        proposal._form(proposal.prepare.MEETING, {}, {}, text, 0)
-    for prompt in ("查看准备出差申请草稿的历史", "标题是准备出差申请草稿", "查询出差申请草稿的办理条件"):
-        assert not proposal._requested(proposal.TRIP, prompt)
+    assert form.capability == proposal.prepare.MEETING
+    for extra in (dict(submitted=True), dict(confirmed=True), dict(actionId="fake")):
+        with pytest.raises(ValueError):
+            proposal.validate(proposal.prepare.KEYS[proposal.prepare.MEETING], dict(mode="prepare", **fields, **extra))
 
 
 def test_disambiguation_uses_date_and_visible_order_not_object_order():
@@ -71,11 +73,12 @@ def test_disambiguation_uses_date_and_visible_order_not_object_order():
     for bad in (answer.replace("2026-10-01", ""), answer.replace("2026-10-02", "2026-10-01")):
         assert targets._shown(state, bad) == {}
     state["private"]["proposalRows"] = targets._shown(state, answer)
-    assert targets.target(state, "b", "rowRef", "撤回第1条申请") == "id-b"
-    assert targets.target(state, "a", "rowRef", "撤回2026-10-01的合成申请") == "id-a"
-    for p in ("撤回第1条申请", "撤回合成申请", "撤回第2条2026-10-02的合成申请"):
-        with pytest.raises(ValueError):
-            targets.target(state, "a", "rowRef", p)
+    assert targets.target(state, "b", "rowRef") == "id-b"
+    assert targets.target(state, "a", "rowRef") == "id-a"
+    assert state["private"]["proposalRows"]["b"]["position"] == 1
+    assert state["private"]["proposalRows"]["a"]["position"] == 2
+    with pytest.raises(ValueError):
+        targets.target(state, "a", "applicationRef")
 
 
 def _windows(planner, monkeypatch, period):
@@ -98,14 +101,17 @@ def test_multi_window_bound_preview_persists_and_recovers_without_replay(planner
         batch = c.batch((plans.PREPARE, args))
         c.reply = c.op("toolStep", **batch)
         assert c.reply == c.op("toolStep", **batch)
-    results = json.loads(c.reply["toolSession"]["groups"][-1]["results"][0]["content"])["result"]
+        assert not c.rows("SELECT * FROM task_plans")
+        results = decide(c)["result"]["result"]
     ids = [p["planId"] for p in results["plans"]]
     assert len(set(ids)) == 2 and all(p["state"] == "validated" for p in results["plans"])
     assert len(c.rows("SELECT * FROM task_plans")) == 2
     assert runtime.recover()["completed"] == 2
     assert runtime.recover()["advanced"] == 0
     for pid in ids:
+        c.open("查看任务计划 " + pid)
         checked, = c.call((plans.GET, {"plan_id": pid}))
+        c.finish("已核对状态。")
         plan = checked["result"]["plan"]
         assert plan["state"] == "succeeded" and all(s["effect"] == "read" for s in plan["steps"])
     assert not c.rows("SELECT * FROM operations WHERE capability_name LIKE '%.prepare'")
@@ -120,7 +126,15 @@ def test_not_one_window_starts_on_scope_drift(planner, monkeypatch, change):
     elif change == "forged":
         args["previewRef"] = "a" * 64
     planner.check()
-    assert not planner.op("toolStep", **planner.batch((plans.PREPARE, args))).get("allowed")
+    planner.reply = planner.op("toolStep", **planner.batch((plans.PREPARE, args)))
+    if planner.reply.get("mode") == "continue":
+        output = json.loads(planner.reply["toolSession"]["groups"][-1]["results"][0]["content"])
+        if output["status"] == "confirmation_required":
+            assert decide(planner, decision="reject")["state"] == "rejected"
+        else:
+            assert change in ("different", "forged") and output["status"] != "succeeded"
+    else:
+        assert change in ("different", "forged") and not planner.reply.get("allowed")
     assert not planner.rows("SELECT * FROM task_plans")
 
 
@@ -132,7 +146,15 @@ def test_read_only_wording_never_launches_a_plan(planner, monkeypatch, request_t
     with patch.object(planner, "open", side_effect=lambda _prompt, original=planner.open: original(request_text)):
         args = _args(planner)
     planner.check()
-    assert not planner.op("toolStep", **planner.batch((plans.PREPARE, args))).get("allowed")
+    planner.reply = planner.op("toolStep", **planner.batch((plans.PREPARE, args)))
+    if planner.reply.get("mode") == "continue":
+        output = json.loads(planner.reply["toolSession"]["groups"][-1]["results"][0]["content"])
+        if output["status"] == "confirmation_required":
+            assert decide(planner, decision="reject")["state"] == "rejected"
+        else:
+            assert change in ("different", "forged") and output["status"] != "succeeded"
+    else:
+        assert change in ("different", "forged") and not planner.reply.get("allowed")
     assert not planner.rows("SELECT * FROM task_plans") and not planner.rows("SELECT * FROM operations")
 
 
@@ -142,7 +164,7 @@ def test_direct_plan_command_binds_date_in_any_position(planner, monkeypatch, me
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(planner.rule, autonomy=True)]))
     with patch.object(planner, "open", side_effect=lambda _prompt, original=planner.open: original(message)):
         args = _args(planner)
-    report, = planner.call((plans.PREPARE, args))
+    report = confirm(planner, (plans.PREPARE, args))
     assert report["result"]["plan"]["state"] == "succeeded"
     assert len(planner.rows("SELECT * FROM task_plans")) == 1
 
@@ -195,7 +217,7 @@ def test_watch_host_choices_rechecked_at_delivery_and_resume(watcher, tmp_path, 
         rejected = lab.call(watches.CREATE, rowRef=lab.ref, proposal={**prefs, **wrong})
         assert rejected["status"] == "confirmation_required"
     lab.observe.assert_not_called()
-    result = lab.call(watches.CREATE, rowRef=lab.ref, proposal=prefs)
+    result = lab.authorized(watches.CREATE, rowRef=lab.ref, proposal=prefs)
     assert result["result"]["watch"]["pushCount"] == 2
     watch, = lab.watches.list(OWNER)["items"]
     assert set(watch["endpoint_ids"]) == set(selected.values())
@@ -219,7 +241,7 @@ def test_watch_host_choices_rechecked_at_delivery_and_resume(watcher, tmp_path, 
     lab.follow(f"恢复关注《{TITLE}》")
     assert lab.call(watches.UPDATE, **args)["status"] == "confirmation_required"
     lab.follow(f"恢复关注《{TITLE}》" + CONSENT)
-    assert lab.call(watches.UPDATE, **args)["result"]["watch"]["state"] == "active"
+    assert lab.authorized(watches.UPDATE, **args)["result"]["watch"]["state"] == "active"
     watch, = lab.watches.list(OWNER)["items"]
     assert set(watch["endpoint_ids"]) == set(selected.values())
 
@@ -231,7 +253,7 @@ def test_watch_proposal_cannot_replay_across_turn_or_confer_consent(watcher, tmp
     assert lab.call(watches.CREATE, rowRef=lab.ref, proposal=prefs)["status"] == "confirmation_required"
     lab.follow(lab.row["prompt"] + CONSENT)
     with pytest.raises(ValueError):
-        lab.call(watches.CREATE, rowRef=lab.ref, proposal=prefs)
+        lab.authorized(watches.CREATE, rowRef=lab.ref, proposal=prefs)
     lab.observe.assert_not_called()
 
 
@@ -245,7 +267,7 @@ def test_recipient_rebind_invalidates_turn_choice(watcher, tmp_path, monkeypatch
         db.execute("UPDATE client_endpoints SET token_id=? WHERE endpoint_id=?",
                    (replacement["token_id"], selected["openclaw"]))
     with pytest.raises(ValueError):
-        lab.call(watches.CREATE, rowRef=lab.ref, proposal=prefs)
+        lab.authorized(watches.CREATE, rowRef=lab.ref, proposal=prefs)
     assert not lab.watches.list(OWNER)["items"]
     lab.observe.assert_not_called()
 
@@ -261,29 +283,31 @@ def test_multiturn_revision_trial_report_then_separate_synthetic_admin_decision(
 
     monkeypatch.setattr(drafts.workbench, "_bound_completion", complete)
     c.open("请新建助手草稿“汇总演练”")
-    first, = c.call((author.SAVE, dict(proposal=PROPOSAL)))
+    first = confirm(c, (author.SAVE, dict(proposal=PROPOSAL)))
     target = dict(draft_id=first["result"]["draft_id"])
     sid = first["result"]["skill_id"]
-    c.finish("已创建本人助手草稿。")
     c.open("请修改助手草稿“汇总演练”")
     c.call((author.GET, target))
-    revised, = c.call((author.SAVE, dict(**target, expected_revision=1,
+    revised = confirm(c, (author.SAVE, dict(**target, expected_revision=1,
                                 proposal=dict(PROPOSAL, instructions="仅输出核对过的合成汇总。"))))
     assert revised["result"]["revision"] == 2
-    c.finish("已保存第二版。")
     c.open("请试用和评测助手草稿“汇总演练”第二版")
     args = dict(**target, expected_revision=2)
     case = dict(profile="use", prompt="合成数据")
-    queued, = c.call((author.EVALUATE, dict(**args, cases=[dict(**case, contains=["合成汇总"])])))
-    sampled, = c.call((author.SAMPLE, dict(**args, **case)))
+    pending, = c.call((author.EVALUATE, dict(**args, cases=[dict(**case, contains=["合成汇总"])])))
+    trial, = c.call((author.SAMPLE, dict(**args, **case)))
+    assert pending["status"] == trial["status"] == "confirmation_required"
+    c.finish("评测与试用均需本人确认。")
+    (_, first), (_, second) = present(c.service, OWNER)
+    queued = post(c.service, OWNER, first, decision="confirm")["result"]
+    sampled = post(c.service, OWNER, second, decision="confirm")["result"]
     assert sampled["result"]["output"] == "合成汇总"
-    c.finish("已试用并安排评测。")
     assert drafts.workbench.run_once(None, bound_completion=complete)
     c.open("请送审助手草稿“汇总演练”")
     inspected, = c.call((author.INSPECT, target))
     report = inspected["result"]
     assert report["evaluation"]["passed"] and report["expected_report_job_id"] == queued["result"]["job_id"]
-    reviewed, = c.call((author.SUBMIT, dict(**args, reason="合成复核", expected_report_job_id=report["expected_report_job_id"])))
+    reviewed = confirm(c, (author.SUBMIT, dict(**args, reason="合成复核", expected_report_job_id=report["expected_report_job_id"])))
     request = reviewed["result"]
     assert not request["published"]
     assert sid not in {item["id"] for item in skill_catalog(c.service, OWNER)["items"]}
@@ -295,7 +319,13 @@ def test_multiturn_revision_trial_report_then_separate_synthetic_admin_decision(
 
 
 @pytest.mark.parametrize("prompt", ["请先试用助手草稿“汇总演练”再评测", "请试用助手草稿“汇总演练”然后评测"])
-def test_ordered_trial_not_reversible(editor, prompt):
-    state = dict(private={}, route=dict(autonomy=True), view=dict(prompt=prompt))
-    with pytest.raises(PermissionError):
-        author._authorize_step(editor.service.skill_authoring, OWNER, state, author.EVALUATE, {})
+def test_even_ordered_trial_requires_independent_authorization(editor, prompt, monkeypatch):
+    from tests.test_native_authoring import seed
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(editor.rule, autonomy=True)]))
+    target = seed(editor)
+    editor.open(prompt)
+    args = dict(**target, cases=[dict(profile="use", prompt="合成数据", contains=["合成汇总"])])
+    pending, = editor.call((author.EVALUATE, args))
+    assert pending["status"] == "confirmation_required"
+    assert decide(editor, decision="reject")["state"] == "rejected"
+    assert not editor.rows("SELECT * FROM skill_jobs")

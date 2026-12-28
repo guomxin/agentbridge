@@ -669,6 +669,8 @@ class WriteAuthorizationStore:
                 raise WriteAuthorizationStateError(
                     "write authorization could not be consumed"
                 )
+            from .conversation_actions import bind_commit
+            bind_commit(connection, row, commit_operation_id)
             row = self._select(connection, authorization_id)
         return _authorization_from_row(row, include_plan=True)
 

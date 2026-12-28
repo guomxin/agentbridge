@@ -11,7 +11,8 @@ def _seal(db, subject, cid, epoch, revision, view):
     key = db.execute("SELECT secret FROM conversation_context_keys WHERE singleton=1").fetchone()[0]
     from .conversation_pages import surface
     scope = conv.digest("web:2" if surface()=="web" else surface(), subject, cid, epoch, revision, view["window"], view["seen"],
-                        view.get("page"), view.get("sequence"), view["taskRevision"])
+                        view.get("page"), view.get("sequence"), view["taskRevision"],
+                        *([view["items"]] if "items" in view else []))
     return hmac.digest(key, scope.encode(), "sha256").hex()
 
 
@@ -38,10 +39,11 @@ def presented(db, subject, routes, body):
     epoch = db.execute("SELECT epoch FROM conversations WHERE id=? AND subject=?", (cid, subject)).fetchone()[0]
     view = body.get("context")
     seen = validate(db, subject, cid, epoch, status["revision"], view)
-    page, sequence = "", 0
+    page, sequence, displayed = "", 0, {}
     if "render" in body:
         info = body["render"]
-        if not isinstance(info, dict) or set(info) != {"page", "sequence", "visible"} or "page" in view:
+        if (not isinstance(info, dict) or set(info) - {"items"} != {"page", "sequence", "visible"}
+                or "page" in view):
             conv.changed()
         page, sequence, visible = info["page"], info["sequence"], info["visible"]
         if (not isinstance(page, str) or not re.fullmatch("[a-f0-9-]{32,36}", page)
@@ -53,8 +55,14 @@ def presented(db, subject, routes, body):
         seen = [pair for pair in seen if pair[0] in keys]
         if [pair[0] for pair in seen] != visible:
             conv.changed()
+        items = [item for item in view.get("items", ()) if item[0] in keys]
+        if conv.digest(info.get("items", [])) != conv.digest(items):
+            conv.changed()
+        for item in items:
+            displayed.setdefault(item[0], []).append(item)
         view = signed(db, subject, cid, epoch, status["revision"], seen=seen, window=view["window"],
-                      taskRevision=view["taskRevision"], page=page, sequence=sequence)
+                      taskRevision=view["taskRevision"], page=page, sequence=sequence,
+                      **({"items": items} if items else {}))
     elif view["window"] or "page" in view:
         # A legacy client cannot tell which subset of a history modal it showed.
         return {"recorded": False}
@@ -62,24 +70,27 @@ def presented(db, subject, routes, body):
         when = time.time()
         generation = str(status["revision"])
         for ticket, version in seen:
-            item = db.execute("""SELECT id FROM conversation_turns WHERE ticket=? AND subject=?
+            item = db.execute("""SELECT id,ticket,subject,conversation,epoch FROM conversation_turns WHERE ticket=? AND subject=?
                 AND conversation=? AND epoch=? AND state='answered'""", (ticket, subject, cid, epoch)).fetchone()
             if not item:
                 conv.changed()
+            if ticket in displayed:
+                from . import conversation_web_items
+                conversation_web_items.presented(db, item, status["revision"], displayed[ticket])
             db.execute("""INSERT OR IGNORE INTO conversation_renderings
                 VALUES(?,?,?,?,?,?,?,?)""",
-                (item[0], generation, page, sequence, view["window"], view["viewId"], version, when))
+                (item["id"], generation, page, sequence, view["window"], view["viewId"], version, when))
             db.execute("""INSERT INTO conversation_presentations VALUES(?,'web',?,0,?,?)
                 ON CONFLICT(turn,surface,message_id) DO UPDATE SET presented=excluded.presented,
                   version=excluded.version,generation=excluded.generation
-                WHERE version!=excluded.version""", (item[0], generation, when, version))
+                WHERE version!=excluded.version""", (item["id"], generation, when, version))
     return {"recorded": True, **({"rendered": view} if page else {})}
 
 
 def capture(db, row, view, options):
     if not isinstance(view, dict) or set(view) - {
         "seen", "viewId", "focus", "reply", "detached", "skipMemory", "quotation",
-        "viewProtocol", "window", "page", "sequence", "taskRevision",
+        "viewProtocol", "window", "page", "sequence", "taskRevision", "items",
     }:
         conv.changed()
     args = (db, row["subject"], row["conversation"], row["epoch"], row["cursor_revision"])
@@ -113,9 +124,6 @@ def capture(db, row, view, options):
             conv.changed()
         options["skipMemory"] = True
     rendered = []
-    allowed_views = {view["viewId"]}
-    if "quotation" in view:
-        allowed_views.add(view["quotation"]["viewId"])
     for ticket, ver in seen:
         params = [row["subject"], row["conversation"], row["epoch"], ticket, ver, row["created"]]
         sql = """SELECT 1 FROM conversation_renderings r
@@ -123,8 +131,11 @@ def capture(db, row, view, options):
                  WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket=?
                    AND r.version=? AND r.presented<?"""
         if view.get("page"):
-            sql += " AND r.view_id IN (" + ",".join("?" for _ in allowed_views) + ")"
-            params.extend(sorted(allowed_views))
+            # A changed item re-signs the page without changing the answer.
+            # The unique rendering keeps the first sequence for that answer.
+            receipt = view["quotation"] if "quotation" in view and ticket == view["reply"] else view
+            sql += " AND r.page=? AND r.generation=? AND r.window=? AND r.sequence<=?"
+            params.extend((receipt["page"], str(row["cursor_revision"]), receipt["window"], receipt["sequence"]))
         if db.execute(sql + " LIMIT 1", params).fetchone():
             rendered.append(ticket)
     options["webRendered"] = rendered

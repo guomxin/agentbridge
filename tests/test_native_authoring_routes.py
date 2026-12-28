@@ -1,13 +1,31 @@
 """Six verified authoring origins. Only the isolated model transport is synthetic."""
+import json
+import time
 from uuid import uuid4
 
 import pytest
 
 from agentbridge.core import conversation_tool_authoring as drafts, conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_plans as plans
+from agentbridge.core import conversation_heads as heads, conversation_turns as turns, conversations as conv
+from agentbridge.core.store_transactions import store_transaction
 from tests.authorization_fixtures import grant_permissions
+from tests.support.adapter_versions import PI_ADAPTER_VERSION
+from tests.support.web_items import present, post
+from tests.test_native_cross_endpoint import _checked
+from tests.test_native_six_endpoints import ROUTE
 from agentbridge.core.mcp_identities import McpIdentityTokenStore
 from tests.test_skill_evaluation_routes import HOSTS, OWNER, pi, route  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def current_pi(pi, monkeypatch):
+    # The downstream-only fixture uses Pi 0.1.7, before unified entry support.
+    from tests.test_pi_workspace import private_json
+    monkeypatch.setitem(HOSTS, "pi", (*HOSTS["pi"][:2], PI_ADAPTER_VERSION))
+    pi.spec["adapterVersion"] = PI_ADAPTER_VERSION
+    private_json(pi.route_file, pi.manifest)
+    pi.provision.save(pi.admin, "", dict(pi.config, expected_revision=1))
 
 
 def _origin(route, channel):
@@ -24,26 +42,79 @@ def _origin(route, channel):
     return dict(subject=OWNER, id=uuid4().hex, channel=channel, endpoint=endpoint)
 
 
-def _run(route, channel, key):
+def _start(route, channel, monkeypatch, text, **options):
     service = route.service
-    origin = _origin(route, channel)
-    data = {k: v for k, v in route.data.items() if k != "request_key"}
-    action = "评测"
+    host, token = route.context, route.state["identity"]["token_id"]
+    web, tg = _origin(route, "web")["endpoint"], route.state["endpoint_id"]
+    with store_transaction(service.workspace) as db:
+        routes = {eid: dict(id=eid, channel=ch, instanceId=route.instance, hostType=route.host,
+            credential=token, key=db.execute("SELECT endpoint_key FROM client_endpoints WHERE endpoint_id=?",
+                                             (eid,)).fetchone()[0], label=ch, generation="registered")
+            for eid, ch in ((web,"web"),(tg,"telegram"))}
+        if route.host == "openclaw":
+            routes[tg]["routeRef"] = "registered"
+        monkeypatch.setattr(conv, "endpoints", lambda db, owner: routes if owner == OWNER else {})
+        if not heads.enabled(db, OWNER):
+            cid = conv.create(db, OWNER, "合成助手确认", routes, list(routes))
+            conv.point(db, OWNER, "web", cid)
+            heads.activate(db, OWNER, routes)
+        cid = conv.cursor(db, OWNER)["active"]
+        endpoint = routes[web if channel == "web" else tg]
+        request = turns.web_key(uuid4().hex)
+        if channel == "web":
+            turns._enqueue(db, OWNER, cid, routes, web, request, turns._hash(text), text)
+        else:
+            request = f"tg:{endpoint['key'][9:]}:{100+2*len(route.calls)}"
+    rule = dict(host=route.host, instance=host["hostInstanceId"], version=host["hostVersion"],
+                channel=channel, **options, **ROUTE)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(dict(version=2, subjects=[OWNER], routes=[rule])))
+
+    def op(action, **kw):
+        data = dict(endpointKey=endpoint["key"], requestKey=request, **kw)
+        if action != "receive":
+            data["runId"] = request
+        if "routeRef" in endpoint:
+            data["routeRef"] = endpoint["routeRef"]
+        return turns.host_call(service.workspace, OWNER, token, host, action, data, service=service)
+
+    if channel == "telegram":
+        assert op("receive", kind="text", headProtocol=1, inputHash=turns._hash(text),
+                  receivedAt=int(time.time())+2)["mode"] == "shared"
+    opened = op("open", message=text, hasExtras=False, skillProtocol=1, contextProtocol=1,
+                proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)
+    return op, opened
+
+
+def _run(route, channel, key, monkeypatch):
+    service = route.service
+    op, opened = _start(route, channel, monkeypatch, "核对助手试用或评测", authoring=True, authoringManage=True)
+    args = {k: v for k, v in route.data.items() if k != "request_key"}
     if key == drafts.SAMPLE:
-        action = "试用"
-        data = dict(draft_id=data["draft_id"], expected_revision=1, profile="preview", prompt="合成样例")
-    state = dict(binding=route.context, route=dict(authoring=True, authoringManage=True, host=route.host, channel=channel),
-                 view=dict(prompt=f"请{action}助手草稿 {data['draft_id']}"), private={})
-    return drafts.execute(service, route.context, route.state["identity"]["token_id"], origin, state, key, data,
-                          uuid4().hex, check_current=lambda: None)
+        args = dict(draft_id=args["draft_id"], expected_revision=1, profile="preview", prompt="合成样例")
+    call = dict(key=key, args=args, nativeId=uuid4().hex, callId=uuid4().hex)
+    before = len(route.calls)
+    reply = op("toolStep", **_checked(op, opened), batchId=uuid4().hex, calls=[call])
+    content = reply["toolSession"]["groups"][-1]["results"][0]["content"]
+    assert json.loads(content)["status"] == "confirmation_required"
+    answer = "请在工作台核对。"
+    assert op("finish", **_checked(op, reply), answer=answer)["allowed"]
+    if channel == "telegram":
+        proof = dict(answerHash=turns._hash(answer), presentationVersion=3)
+        delivery = op("deliver", **proof)
+        assert delivery["allowed"] and "工作台" in delivery["tails"][0]
+        assert op("present", **proof, partCount=1, complete=True, messageIds=[101+2*before],
+                  displayHash=delivery["displayHash"])["allowed"]
+    (_, body), = present(service, OWNER)
+    assert len(route.calls) == before
+    return post(service, OWNER, body, decision="confirm")
 
 
 @pytest.mark.parametrize("channel", ("web", "telegram"))
-def test_bound_draft_sample_and_evaluation(route, channel):
+def test_bound_draft_sample_and_evaluation(route, channel, monkeypatch):
     route.select(next(host for host in HOSTS if host != route.host))
-    trial = _run(route, channel, drafts.SAMPLE)
+    trial = _run(route, channel, drafts.SAMPLE, monkeypatch)["result"]
     assert trial["result"]["output"] == "完成"
-    queued = _run(route, channel, drafts.EVALUATE)
+    queued = _run(route, channel, drafts.EVALUATE, monkeypatch)["result"]
     route.run()
     job = route.service.skill_authoring.workbench.jobs(OWNER, queued["result"]["job_id"])
     assert job["state"] == "succeeded"
@@ -51,10 +122,10 @@ def test_bound_draft_sample_and_evaluation(route, channel):
     assert len(route.calls) == 5 and {c["host"] for c in route.calls} == {route.host}
 
 
-def test_revocation_during_bound_trial_discards_output(route):
+def test_revocation_during_bound_trial_discards_output(route, monkeypatch):
     route.after_call[0] = route.revoke
-    with pytest.raises(PermissionError):
-        _run(route, "telegram", drafts.SAMPLE)
+    rejected = _run(route, "telegram", drafts.SAMPLE, monkeypatch)
+    assert rejected["state"] == "unknown" and not rejected["result"]
     draft = route.service.skill_authoring.get(OWNER, route.data["draft_id"])
     assert len(route.calls) == 1 and draft["tests"][0]["output"] is None
 

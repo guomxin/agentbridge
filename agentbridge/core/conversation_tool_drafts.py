@@ -137,7 +137,7 @@ def _revision(authoring, owner, draft_id, rev, *, archived=False, target=None):
         ref = json.loads(source["provenance_json"]).get("conversation") or {}
         if ref.get("source") == "unified":
             material(db, authoring.service, owner, ref)
-        if (source["content_hash"] != bundle["content_hash"]
+        if (draft["skill_id"] != bundle["manifest"]["id"] or source["content_hash"] != bundle["content_hash"]
                 or digest({k: bundle[k] for k in ("manifest", "resources")}) != source["content_hash"]):
             raise PermissionError
         return bundle
@@ -148,18 +148,8 @@ def _object(authoring, owner, private, args, *, restore=False):
     from .conversation_tool_skill_choices import proof_for
     if proof_for(private, "editing", did) != [did, rev] and proof_for(private, "inspection", did)[:2] != [did, rev]:
         raise PermissionError
-    current = _revision(authoring, owner, did, rev, archived=restore)
-    title = current["manifest"]["name"]
-    choices = [re.escape(did)]
-    with closing(authoring.store.connect()) as db:
-        # The ordinary owner listing is capped at 100. Include archived names in disambiguation.
-        matches = db.execute("""SELECT d.draft_id FROM skill_drafts d JOIN skill_draft_revisions r
-                   ON r.draft_id=d.draft_id AND r.revision=d.revision WHERE d.owner_subject=?
-                   AND json_extract(r.payload_json,'$.manifest.name')=? LIMIT 2""", (owner, title)).fetchall()
-    if [match[0] for match in matches] == [did]:
-        choices.extend(re.escape(left + title + right) for left, right in (("“", "”"), ("「", "」"), ('"', '"')))
-    return (r"(?:我的)?(?:助手草稿|草稿助手|助手|草稿)\s*(?:" + "|".join(choices)
-            + r")(?:\s*(?:当前)?(?:第|修订号?|版本)\s*" + str(rev) + r"\s*版?)?")
+    _revision(authoring, owner, did, rev, archived=restore,
+              target=args["target_revision"] if restore else None)
 
 
 def _candidate(authoring, owner, private, args):
@@ -194,7 +184,7 @@ def _check(service, subject, row, state, key, args):
     validate(key, args)
     private, route = state["private"], state["route"]
     prompt = state["view"]["prompt"]
-    if (row["subject"] != subject or row["prompt"] != prompt or private.get("draftCommand")
+    if (row["subject"] != subject or row["prompt"] != prompt
             or route.get("authoring") is not True or route.get("authoringManage") is not True
             or route.get("channel") != row["channel"] or not extended_authoring(route, state["binding"])
             or key in _EXPORTS and route.get("files") is not True):
@@ -202,28 +192,10 @@ def _check(service, subject, row, state, key, args):
     authoring = service.skill_authoring
     if key == IMPORT_STANDARD:
         _package(prompt, args["package_name"])
-    else:
-        target = _object(authoring, subject, private, args, restore=key == RESTORE) if "draft_id" in args else ""
-        if key == RESTORE:
-            action = r"恢复(?:到|至|为)?\s*(?:第|修订号?|版本)?\s*" + str(args["target_revision"]) + r"\s*版?"
-            command = r"(?:恢复\s*" + target + r"\s*(?:到|至|为)\s*(?:第|修订号?|版本)?\s*" + str(
-                args["target_revision"]) + r"\s*版?|(?:将|把)?" + target + r"\s*" + action + ")"
-        elif key == ADOPT:
-            _candidate(authoring, subject, private, args)
-            suffix = (r"(?:到|更新到|替换)\s*" + target) if target else r"(?:为|另存为)新(?:助手)?草稿"
-            command = r"(?:采纳|采用)(?:助手)?(?:生成)?(?:任务|候选)\s*" + args["job_id"] + r"\s*(?:的候选)?" + suffix
-        elif key == ARCHIVE:
-            command = r"(?:归档\s*" + target + r"|(?:将|把)" + target + r"\s*归档)"
-        else:
-            format_name = r"(?:标准|Agent Skills )" if key == EXPORT_STANDARD else r"(?:原生|原格式)?"
-            command = r"导出\s*" + format_name + r"\s*" + target + r"(?:包)?"
-            if key == EXPORT_STANDARD:
-                command = r"(?:" + command + r"|导出\s*" + target + r"(?:为|的)标准(?:格式|包))"
-        if not re.fullmatch(r"(?:请)?(?:为我|帮我|给我)?" + command + r"[。！!]?", prompt.strip()):
-            raise PermissionError
-        if key == RESTORE:
-            _revision(authoring, subject, args["draft_id"], args["expected_revision"],
-                      archived=True, target=args["target_revision"])
+    if "draft_id" in args:
+        _object(authoring, subject, private, args, restore=key == RESTORE)
+    if key == ADOPT:
+        _candidate(authoring, subject, private, args)
 
 
 def payload(service, subject, entry):
@@ -234,8 +206,22 @@ def payload(service, subject, entry):
     did, rev = entry["ref"], entry["revision"]
     _revision(authoring, subject, did, rev)
     package = authoring.dispatch(subject, key.removeprefix(_PREFIX), {"draft_id": did})
-    _revision(authoring, subject, did, rev)
-    _safe(package)
+    bundle = _revision(authoring, subject, did, rev)
+    # Generated IDs and digests can contain phone-shaped digit runs. Exclude
+    # only their verified metadata slots, never a matching string in user text.
+    sid = bundle["manifest"]["id"]
+    if key == EXPORT:
+        source = dict(package["source"])
+        if (source.pop("skill_id") != sid or source.pop("content_hash") != bundle["content_hash"]
+                or source["manifest"] != bundle["manifest"]):
+            raise PermissionError
+        source["manifest"] = {k: v for k, v in source["manifest"].items() if k != "id"}
+        _safe(dict(package, source=source))
+    else:
+        files = dict(package["files"])
+        if "name" not in bundle["manifest"].get("standard_metadata", {}):
+            files["SKILL.md"] = files["SKILL.md"].removeprefix(f'---\nname: "{sid}"\n')
+        _safe(dict(package, files=files))
     name = "agent-skills" if key == EXPORT_STANDARD else "agentbridge-draft"
     return dict(filename=f"{name}-r{rev}.json", content_type="application/json", body=encode(package))
 
@@ -255,7 +241,7 @@ def _export(service, owner, row, state, key, args):
 
 def execute(service, host, credential, row, state, key, args, call_id, *, check_current):
     owner = row["subject"]
-    if state["binding"] != {k: host[k] for k in state["binding"]}:
+    if not state.get("confirmed") or state["binding"] != {k: host[k] for k in state["binding"]}:
         raise PermissionError
     try:
         # The shared adapter verifies the active host/credential. Recheck the
@@ -270,7 +256,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 data = dict(package=_package(row["prompt"], args["package_name"]))
             if key != ARCHIVE:
                 # Adoption is also idempotent across simultaneous turns and different endpoints.
-                source = args["job_id"] if key == ADOPT else row["id"]
+                source = args["job_id"] if key == ADOPT else state["actionId"]
                 data["request_key"] = "unified:draft:" + digest([owner, key, source])
             receipt = service.skill_authoring.dispatch(owner, key.removeprefix(_PREFIX), data)
             result = {k: receipt[k] for k in ("draft_id", "revision", "status", "published",

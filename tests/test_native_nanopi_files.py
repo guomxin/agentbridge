@@ -32,7 +32,8 @@ def channel(request, tmp_path, monkeypatch):
     digest = sha256(answer.encode()).hexdigest()
     record = {"endpoint_key": "telegram:8001:7"}
     state = SimpleNamespace(binding=(record, "bound"), actions=[], messages=[], uploads=[], claims=0,
-                            files=[_file(0), _file(1)], outcome="ok", count=2, acks=[])
+                            files=[_file(0), _file(1)], outcome="ok", count=2, acks=[], tails=None,
+                            wire=[], answer=answer)
 
     async def scope(*args):
         return {"conversationVersion": 1, "generationScoped": False}
@@ -44,12 +45,26 @@ def channel(request, tmp_path, monkeypatch):
         base = dict(endpointKey=record["endpoint_key"], requestKey="tg:8001:7:1", runId="run1", answerHash=digest)
         assert base.items() <= data.items()
         if action == "deliver":
+            assert data["presentationVersion"] == 3 and "partCount" not in data
             result = dict(allowed=True, presentationVersion=2, partCount=2)
+            if state.tails:
+                digest_input = "\n\n".join([answer, *state.tails])
+                shown = sha256(digest_input.encode()).hexdigest()
+                result.update(presentationVersion=3, displayHash=shown, tails=state.tails)
+                if state.outcome == "hash":
+                    result.update(displayHash=digest)
+                if state.outcome == "count":
+                    result.update(partCount=1)
             if state.count is not None:
                 result["fileCount"] = state.count
         elif action == "present":
+            if state.tails:
+                assert data["displayHash"] == sha256("\n\n".join([answer, *state.tails]).encode()).hexdigest()
+                assert data["presentationVersion"] == 3 and data["partCount"] == 2
             assert data["complete"] is (len(state.messages) == 2)
             assert data["messageIds"] == state.messages
+            if state.outcome == "presentation_lost" and data["complete"]:
+                raise TelegramUnavailable()
             result = dict(allowed=state.outcome != "presentation_denied" and data["complete"])
         elif action == "fileClaim":
             assert data == base and len(state.messages) == 2
@@ -88,6 +103,7 @@ def channel(request, tmp_path, monkeypatch):
         assert method == "sendMessage"
         if state.outcome == "text_lost" and state.messages:
             raise TelegramUnavailable()
+        state.wire.append(kwargs["text"])
         state.messages.append(10 + len(state.messages))
         return {"message_id": state.messages[-1], "chat": {"id": 7, "type": "private"},
                 "from": {"id": bot}, "reply_to_message": {"message_id": 1}}
@@ -201,3 +217,31 @@ def test_only_claim_can_receive_large_files_and_never_retries(host, tmp_path, mo
     with pytest.raises(GatewayRequestError):
         run("fileClaim")
     assert connection.request.call_count == 4
+
+
+@pytest.mark.parametrize("fault", ["ok", "hash", "count", "text_lost", "presentation_denied"])
+def test_display_confirmation_and_file_are_independent(channel, fault):
+    channel.tails = ["第1项：请回到工作台确认。", "第2项：需要登录。"]
+    channel.outcome = fault
+    channel.send()
+    if fault in ("hash", "count"):
+        assert not channel.messages
+    elif fault == "text_lost":
+        assert channel.messages == [10]
+    else:
+        assert "".join(channel.wire) == "\n\n".join([channel.answer, *channel.tails])
+    assert len(channel.acks) == (2 if fault == "ok" else 0)
+    before = list(channel.actions)
+    channel.send()
+    assert channel.actions == before
+
+
+def test_lost_final_presentation_resumes_only_the_exact_receipt(channel):
+    channel.tails = ["第1项：请回到工作台确认。"]
+    channel.outcome = "presentation_lost"
+    channel.send()
+    assert channel.messages == [10, 11] and not channel.acks
+    channel.outcome = "ok"
+    channel.send()
+    assert channel.messages == [10, 11] and len(channel.acks) == 2
+    assert channel.actions == ["deliver", "present"] * 3 + ["fileClaim", "fileAck"] * 2

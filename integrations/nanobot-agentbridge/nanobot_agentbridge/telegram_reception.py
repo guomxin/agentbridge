@@ -96,6 +96,8 @@ async def receive(host,record,body):
                 status = {"allowed":decision.get("allowed") is True, "stopped":decision.get("stopped") is True}
                 if intent["kind"] == "deliver" and status["allowed"] and "presentationVersion" in decision:
                     status.update(presentationVersion=decision["presentationVersion"], partCount=decision.get("partCount"))
+                    if decision["presentationVersion"] == 3:
+                        status.update(tails=decision.get("tails"), displayHash=decision.get("displayHash"))
                 if intent["kind"] == "deliver" and status["allowed"] and type(decision.get("fileCount")) is int:
                     if decision["fileCount"] > 0:
                         status["fileCount"] = decision["fileCount"]

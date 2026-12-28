@@ -148,3 +148,39 @@ def test_other_authority_changes_and_previous_results_still_stop(lab, monkeypatc
         assert db.execute("SELECT phase FROM conversation_tool_runs").fetchone()[0] == "stopped"
         if failure == "rebind":
             assert service.sessions.get(sid)["expected_principal_ref"] == "another"
+
+
+@pytest.mark.parametrize("keys", [
+    (RTU, "oa_workflow_pending_list"),
+    ("oa_workflow_pending_list", RTU),
+    ("oa_workflow_pending_list", RTU, catalog.PROFILE),
+])
+def test_first_expiry_preserves_other_actions_and_final_text(lab, monkeypatch, keys):
+    service, start, _, sid, _ = lab
+    routes = [dict(r, oa=True, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    called = []
+
+    def read(**kwargs):
+        name = kwargs["capability_name"]
+        called.append(name)
+        if name == "oa.workflow.pending.list":
+            return dict(status="succeeded", result=dict(collection="pending", items=[dict(title="设备巡检", affair_id="31")]))
+        assert name == "smartlight.rtu.status.list"
+        service.sessions.mark_expired(sid)
+        return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED"))
+
+    monkeypatch.setattr(service, "invoke", read)
+    op, view = start("pi-web", PROMPT)
+    request = _request(op, view, *keys)
+    result = op("toolStep", **request)
+    assert result["mode"] == "continue" and op("toolStatus", **request) == result
+    outputs = [json.loads(r["content"]) for r in result["toolSession"]["groups"][-1]["results"]]
+    assert outputs[keys.index(RTU)]["status"] == "login_required"
+    assert outputs[keys.index("oa_workflow_pending_list")]["returnedItemCount"] == 1
+    result = op("toolStep", **_request(op, result, catalog.PROFILE))
+    assert result["mode"] == "continue"
+    _finish(op, result, "有一条待办。照明登录已过期。")
+    assert len(called) == 2
+    with service.workspace._connect() as db:
+        assert [r[0] for r in db.execute("SELECT kind FROM conversation_actions")] == ["login"]

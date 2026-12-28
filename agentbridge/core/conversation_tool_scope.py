@@ -5,16 +5,6 @@ from uuid import uuid4
 from . import conversation_tool_catalog as catalog, conversation_tool_links as links
 from . import conversation_tool_store as store
 
-# These platform actions inspect authorized metadata or evidence. They may
-# share preflight with unrelated reads but still run serially to preserve
-# each call's provenance. Never infer eligibility from the platform prefix.
-_PLATFORM_READS = frozenset(catalog.NAVIGATION | {
-    "list_results",
-    catalog.PROFILE, catalog.CATALOG, catalog.DETAIL,
-    "analyze_results", "search_context", "read_context",
-})
-
-
 def enabled(state):
     analysis = state.get("analysis") or {}
     return (state.get("route", {}).get("autonomy") and not state.get("choice")
@@ -73,16 +63,6 @@ def reserve(db, service, token, row, host, state, calls):
             normalized.append(c)  # the ordinary adapter validator rejects it
     calls = normalized
     pure = all(independent(c) for c in calls)
-    separable = all(independent(c) or c["key"] in _PLATFORM_READS for c in calls)
-    if not separable and len(calls) > 1:
-        # Mixed groups keep their former atomic preflight and effect checks.
-        for call in calls:
-            catalog.validate(visible, call["key"], call["args"])
-        scope = catalog.preflight(service, token, row, state, calls)
-        if scope:
-            key = next(c["key"] for c in calls if catalog.domain(c["key"]) == store.scope_domain(scope))
-            store.bind_read(db, service, row, token, host, scope, key)
-        return errors, False
     for i, call in enumerate(calls):
         key, args = call["key"], call["args"]
         try:
@@ -91,8 +71,6 @@ def reserve(db, service, token, row, host, state, calls):
                 catalog.page(state, args["resultRef"], args.get("offset", 0), fields=args.get("fields"))
             scope = catalog.preflight(service, token, row, state, [call])
         except (TypeError, ValueError):
-            if not separable:
-                raise
             errors[i] = (_invalid(state, call) if key in visible else
                          dict(status="invalid_arguments", executed=False, canRevise=True,
                               constraint="该操作不在本轮可见范围内。请按当前目录重新选择。"))

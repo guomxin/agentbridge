@@ -1,6 +1,7 @@
 """Route new shared cards to the initiating private chat or its pinned Web mirror."""
 
 import json
+import time
 
 from . import conversation_mirrors as mirrors
 from . import conversations as conv, conversation_context as context
@@ -109,6 +110,8 @@ def live_chat(db, subject, tid, endpoint, *, web=None, interaction=None, decisio
         and web != consumer["source"]
     ):
         return False
+    if "action_id" in origin.keys() and (not origin["delivery_id"] or not context.can_send(db, origin["id"])):
+        return False
     pair = delivery.pair(db, subject, consumer["source"], endpoint, endpoint_instances(db, subject))
     return bool(
         pair and pair[1] == consumer["pair_proof"] and pair[0]["_binding_hash"] == consumer["endpoint_hash"]
@@ -145,6 +148,19 @@ def allowed(db, service, row):
     ):
         return False
     routes = conv.endpoints(db, row["subject"])
+    if "action_id" in origin.keys() and row["kind"] == "trusted_interaction":
+        from . import conversation_tasks as tasks
+
+        if origin["delivery_id"] != row["delivery_id"]:
+            return False
+        task = db.execute(tasks._JOIN + " WHERE b.task_id=?", (row["task_id"],)).fetchone()
+        try:
+            tasks._check(db, service, task)
+            scopes = service.interaction_required_scopes(user_subject=row["subject"], interaction_id=row["interaction_id"])
+            for eid in {task["endpoint"], row["endpoint_id"]}:
+                tasks._authorize(service, row["subject"], routes[eid]["credential"], scopes)
+        except (KeyError, PermissionError, ValueError):
+            return False
     return (
         conv.available(db, origin["conversation"], routes)
         and routes[row["endpoint_id"]]["credential"] == row["token_id"]
@@ -154,25 +170,27 @@ def allowed(db, service, row):
 
 def answered(db, turn):
     """The first wait is emitted during preparation, before an answer is committed."""
-    if not db.execute("SELECT 1 FROM conversation_task_turns WHERE turn=?", (turn,)).fetchone():
-        return
-    event = db.execute(
-        """SELECT e.* FROM conversation_task_turns l
-        JOIN agent_tasks a ON a.task_id=l.task_id JOIN task_events e ON e.task_id=l.task_id
-        WHERE l.turn=? AND e.event_type=? AND json_extract(e.payload_json,'$.interactionId')=a.current_interaction_id
-        ORDER BY e.rowid DESC LIMIT 1""",
-        (turn, WAITING),
-    ).fetchone()
-    if event:
-        publish(
-            db,
-            event["task_id"],
-            event["event_id"],
-            WAITING,
-            json.loads(event["payload_json"]),
-            event["created_at"],
-            turn=turn,
-        )
+    from . import conversation_actions as actions, conversation_presentation as presentation
+
+    items = actions.rows(db, turn)
+    if items:
+        row = db.execute("""SELECT t.*,json_extract(c.options,'$.paired') paired
+            FROM conversation_turns t JOIN conversation_turn_contexts c ON c.turn=t.id
+            WHERE t.id=? AND t.channel='telegram' AND t.state='answered'""", (turn,)).fetchone()
+        if not row or not row["paired"]:
+            return
+        views.pin(db, row, items)
+        if not presentation.origin(db, row):
+            return
+        tasks = [i["task_id"] for i in items if i["kind"] in ("card","login") and i["interaction_id"]]
+    else:
+        tasks = [r[0] for r in db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (turn,))]
+    for tid in tasks:
+        event = db.execute("""SELECT e.* FROM task_events e JOIN agent_tasks a ON a.task_id=e.task_id
+            WHERE e.task_id=? AND e.event_type=? AND json_extract(e.payload_json,'$.interactionId')=a.current_interaction_id
+            ORDER BY e.rowid DESC LIMIT 1""", (tid, WAITING)).fetchone()
+        if event:
+            publish(db, tid, event["event_id"], WAITING, json.loads(event["payload_json"]), event["created_at"], turn=turn)
 
 
 def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
@@ -185,6 +203,13 @@ def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
             JOIN agent_tasks a USING(task_id) WHERE b.task_id=?""", (tid,)).fetchone()
         if not task or task["kind"] not in ("single","controlled") or task["status"] != kind.rsplit(".", 1)[-1]:
             return
+    if kind == WAITING and not turn and (payload or {}).get("interactionId"):
+        views.refresh(db, tid, payload["interactionId"])
+    elif kind in TERMINAL:
+        db.execute("""UPDATE conversation_actions SET state=(SELECT status FROM agent_tasks WHERE task_id=?),updated=?
+            WHERE task_id=? AND kind IN ('card','login') AND state='waiting' AND EXISTS
+            (SELECT 1 FROM agent_tasks WHERE task_id=? AND status IN ('succeeded','failed','canceled','outcome_unknown'))""",
+            (tid, time.time(), tid, tid))
     destinations = list(views.destinations(db, tid, interaction=(payload or {}).get("interactionId"),
                                            terminal=kind in TERMINAL))
     if pair := _destination(db, tid):
@@ -217,8 +242,12 @@ def _send(db, tid, event_id, kind, payload, created_at, origin, consumer):
         grant = delivery.grant_generation(db, subject, consumer["instance"], *target)
         if grant:
             event["pairGeneration"] = grant["generation"]
+    item = origin if kind == WAITING and "action_id" in origin.keys() else None
+    if item and item["delivery_id"]:
+        return
     delivery.enqueue(
         db,
+        item=item,
         subject=subject,
         source=consumer["source"],
         endpoint=eid,

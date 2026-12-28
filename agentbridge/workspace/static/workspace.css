@@ -1183,6 +1183,12 @@ code {
   color: var(--ink-strong);
 }
 
+.shared-business-card .item-summary {
+  white-space: pre-wrap;
+  font-weight: 400;
+  unicode-bidi: plaintext;
+}
+
 .live-message {
   min-width: min(420px, 82%);
 }

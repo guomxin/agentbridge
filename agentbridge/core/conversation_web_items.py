@@ -1,0 +1,111 @@
+"""Per-action workspace projections. No item handle is part of the model transcript."""
+import hmac
+import time
+
+from . import conversation_actions as actions, conversation_context as context, conversations as conv
+from . import conversation_decisions, conversation_pages, conversation_tasks
+
+
+def _proof(db, turn, action, revision):
+    key = db.execute("SELECT secret FROM conversation_context_keys WHERE singleton=1").fetchone()[0]
+    scope = conv.digest("web-item", conversation_pages.surface(), turn["subject"], turn["conversation"],
+                        turn["epoch"], revision, turn["id"], action["action_id"], action["position"],
+                        action["revision"], action["kind"], action["state"], action["request_hash"],
+                        action["expires"], action["task_id"], action["interaction_id"],
+                        context._task_version(db, action["task_id"]))
+    return hmac.digest(key, scope.encode(), "sha256").hex()
+
+
+def projection(db, service, turn, revision, manifest):
+    from . import conversation_tool_delivery
+
+    result = []
+    for a in actions.rows(db, turn["id"]):
+        item = dict(actions.describe(service, a), actionId=a["action_id"], position=a["position"],
+                    revision=a["revision"], kind=a["kind"], state=a["state"], expires=a["expires"],
+                    proof=_proof(db, turn, a, revision))
+        if a["task_id"] and a["kind"] in ("card", "login", "cancellation"):
+            try:
+                item["task"] = conversation_tasks.describe(db, service, turn, task_id=a["task_id"])
+            except PermissionError:
+                item.update(title="原任务不可用", summary="请核对原任务权限。")
+        if a["kind"] == "file":
+            item.update(conversation_tool_delivery.buttons(db, service, turn, action=a))
+        manifest.append([turn["ticket"], item["actionId"], item["position"], item["revision"], item["proof"]])
+        result.append(item)
+    return result
+
+
+def presented(db, turn, revision, items):
+    """Only a rendered and still current item can issue a control in this browser."""
+    current = {a["action_id"]: a for a in actions.rows(db, turn["id"])}
+    for _, aid, position, version, proof in items:
+        a = current.get(aid)
+        if (not a or (a["position"], a["revision"]) != (position, version)
+                or not hmac.compare_digest(proof, _proof(db, turn, a, revision))):
+            conv.changed()
+        receipt = actions.ensure_receipt(db, a, "web", str(revision))
+        if receipt["position"] != position or receipt["revision"] != version:
+            conv.changed()
+        db.execute("""UPDATE conversation_item_receipts SET state='presented',updated=?
+            WHERE action_id=? AND turn=? AND endpoint='web' AND generation=? AND revision=?
+            AND state='pending'""", (time.time(), aid, turn["id"], str(revision), version))
+
+
+def verify(db, service, subject, body):
+    """Check the one clicked item. A sibling's transition does not invalidate its proof."""
+    status = conv.cursor(db, subject)
+    cid, revision = status["active"], status["revision"]
+    ticket, aid, proof = body.get("ticket"), body.get("actionId"), body.get("proof")
+    op = body.get("action")
+    fields = {"action", "ticket", "actionId", "proof", "conversationId", "expectedRevision",
+              "position", "revision", "context"}
+    if op in ("decideAction", "cancelItem"):
+        fields.add("decision")
+    if op in ("toolFile", "toolFileAck"):
+        fields.add("id")
+    if op == "toolFileAck":
+        fields.add("sha256")
+    if (set(body) != fields or not cid or cid != body.get("conversationId") or revision != body.get("expectedRevision")
+            or any(type(body.get(k)) is not int for k in ("expectedRevision", "ticket", "position", "revision"))
+            or not 0 < ticket < 2**63 or not isinstance(aid, str) or not isinstance(proof, str)
+            or not proof.isascii() or not conv.available(db, cid, conv.endpoints(db, subject))):
+        conv.changed()
+    turn = db.execute("""SELECT t.* FROM conversation_turns t JOIN conversations c
+        ON t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
+        WHERE t.subject=? AND t.conversation=? AND t.ticket=? AND t.state='answered'""",
+        (subject, cid, ticket)).fetchone()
+    if not turn or not conversation_decisions.permitted(db, service, turn, {"audience": "web"}):
+        conv.changed()
+    view = body.get("context")
+    seen = dict(context._validate(db, subject, cid, turn["epoch"], revision, view))
+    a = next((a for a in actions.rows(db, turn["id"]) if a["action_id"] == aid), None)
+    version, position = body["revision"], body["position"]
+    if (not a or a["revision"] != version or a["position"] != position or a["expires"] <= time.time()
+            or not hmac.compare_digest(proof, _proof(db, turn, a, revision))
+            or not view.get("page") or ticket not in seen
+            or [ticket, aid, position, version, proof] not in view.get("items", ())
+            or not db.execute("""SELECT 1 FROM conversation_renderings w
+                JOIN conversation_item_receipts r ON r.turn=w.turn AND r.generation=w.generation
+                WHERE w.turn=? AND w.generation=? AND w.page=? AND w.window=? AND w.sequence<=? AND w.version=?
+                AND r.endpoint='web' AND r.action_id=? AND r.position=? AND r.revision=?
+                AND r.state IN ('presented','issued','received') AND r.expires>?""",
+                (turn["id"], str(revision), view["page"], view["window"], view["sequence"], seen[ticket],
+                 aid, position, version, time.time())).fetchone()):
+        conv.changed()
+    if op == "decideAction":
+        if a["kind"] != "confirm" or a["state"] != "waiting" or body.get("decision") not in ("confirm", "reject"):
+            conv.changed()
+    elif op in ("openCard", "cancelItem"):
+        task = context._task_version(db, a["task_id"])
+        if not task or not task[0] or task[0] != a["interaction_id"] or a["state"] != "waiting":
+            conv.changed()
+        if op == "openCard" and a["kind"] not in ("card", "login"):
+            conv.changed()
+        if op == "cancelItem" and (a["kind"] not in ("card", "cancellation")
+                or body.get("decision") not in ("confirm", "reject")
+                or body["decision"] == "reject" and a["kind"] != "cancellation"):
+            conv.changed()
+    elif op not in ("toolFile", "toolFileAck") or a["kind"] != "file" or a["state"] != "ready":
+        conv.changed()
+    return a

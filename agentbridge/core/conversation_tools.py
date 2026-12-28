@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
-import re
 import sqlite3
 import time
 from uuid import uuid4
@@ -14,7 +13,7 @@ from . import conversations as conv
 from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
 from . import conversation_tool_choices as choices, conversation_tool_progress as progress
 from . import conversation_tool_scope as reads
-from . import conversation_tool_resources as resources
+from . import conversation_tool_resources as resources, conversation_actions as actions
 from .conversation_quality import tool_decision
 from .conversation_compaction import INPUT_BYTES
 from .store_transactions import store_transaction
@@ -38,20 +37,6 @@ class Claim:
 
 
 @dataclass(frozen=True)
-class Login:
-    """Only an explicitly requested login may enter the existing private card flow."""
-    row: dict
-    service: object
-    host: dict
-    credential: str
-    group: Claim
-
-    def live(self, db):
-        _live(db, self.service, self.host, self.credential, self.group)
-        return True
-
-
-@dataclass(frozen=True)
 class NativeEffect:
     """An existing task coordinator may check liveness of a reserved native group."""
     row: dict
@@ -61,23 +46,21 @@ class NativeEffect:
     group: Claim
     message: str
     run: str
+    action_id: str = ""
 
     def live(self, db):
         from .conversation_decisions import digest
         from .conversation_tool_proposal import _claim
-        current, state = _live(db, self.service, self.host, self.credential, self.group)
+        if self.action_id:
+            current, state, token, *_ = actions._check(db, self.service, self.action_id)
+            if token != self.credential or current["id"] != self.group.turn:
+                return False
+        else:
+            current, state = _live(db, self.service, self.host, self.credential, self.group)
         return (state["route"].get("autonomy") and not state.get("analysisTools")
                 and current["run"] == self.run and current["prompt"] == self.message
                 and state.get("bodyHash", current["input_hash"]) == digest(self.message.strip())
                 and self.row == _claim(db, current).row)
-
-
-def _login(service, host, token, row, claim, system):
-    from . import conversation_login
-    first = re.split(r"(?:然后|接着|并且|并|再|，|。|,)", row["prompt"].strip(), maxsplit=1)[0]
-    if conversation_login.intent(first) != system:
-        return None
-    return conversation_login.begin(service, host, Login(row, service, host, token, claim), system)["reply"]
 
 
 def _direct(tid, snapshot, text):
@@ -431,11 +414,11 @@ def resolve(store, service, host, token, claim):
     outputs = []
     private = None
 
-    def check_current():
-        # A single tool call may open more than one downstream transaction.
-        # Release the local writer before any database/network I/O.
-        with store_transaction(store) as db:
-            _live(db, service, host, token, claim)
+    def check_current(db=None):
+        if db is not None:
+            return _live(db, service, host, token, claim)
+        with store_transaction(store) as writer:
+            return check_current(writer)
 
     def execute(i, call, row, state):
         if claim.errors and i in claim.errors:
@@ -443,82 +426,92 @@ def resolve(store, service, host, token, claim):
         output = reads.reuse(state, call) if reads.enabled(state) else progress.reuse(state, call)
         if output is None:
             args = reads.adapter_args(call) if reads.enabled(state) else call["args"]
+            if not reads.independent(call) or call["key"] in catalog.FILE_KEYS:
+                with store_transaction(store) as db:
+                    check_current(db)
+                    proposal = actions.reserve(db, service, row, state, call, args, token)
+                    if proposal:
+                        return proposal
             output = catalog.execute(service, host, token, row, state, call["key"], args,
-                                     uuid4().hex, check_current)
+                                     state.get("actionId") or uuid4().hex, check_current)
         if not state["route"].get("autonomy"):
             links.offer(state, call["key"], call["args"], output)
         return output
 
-    def worker(i):
-        with store_transaction(store) as db:
-            row, state = _live(db, service, host, token, claim)
-            changed = db.execute("""UPDATE conversation_tool_calls SET state='running'
-                WHERE turn=? AND step=? AND ordinal=? AND state='pending'""", (tid, step, i))
-            if changed.rowcount != 1:
-                raise PermissionError
+    def invoke(i, row, state):
         try:
-            output = execute(i, claim.calls[i], row, state)
+            return execute(i, claim.calls[i], row, state), None
+        except ReadExpired as exc:
+            if catalog.domain(claim.calls[i]["key"]) != "smartlight":
+                raise
+            return {"status": "login_required", "nextStep": "登录照明"}, exc
         except ValueError:
-            output = {"status": "invalid_arguments"}
-        with store_transaction(store) as db:
-            _live(db, service, host, token, claim)
-            resources.settle(db, service, row, state, token, claim.calls[i], output)
-        return output, state["private"]
+            return {"status": "invalid_arguments"}, None
+
+    def expired(db, change, state):
+        # Never move prior facts to a different account generation. Only the
+        # adapter-proven active -> expired transition of a first read is legal.
+        if not reads.enabled(state) and len(claim.calls) != 1:
+            raise PermissionError
+        if db.execute("""SELECT 1 FROM conversation_tool_calls WHERE turn=?
+                         AND name GLOB 'smartlight_*' AND state='done'""", (tid,)).fetchone():
+            raise PermissionError
+        primary = db.execute("""UPDATE conversation_tool_runs SET session_pin=?
+                                WHERE turn=? AND session_pin=?""", (change.current, tid, change.previous))
+        if not primary.rowcount:
+            linked = db.execute("""UPDATE conversation_tool_links SET stamp=?
+                WHERE turn=? AND domain='smartlight' AND stamp=?""",
+                (change.current.split(":")[1], tid, change.previous.split(":")[1]))
+            if not linked.rowcount:
+                raise PermissionError
+        if reads.enabled(state):
+            pending = receipts.unseal(service, receipts.run(db, tid))
+            pending["dependencyHash"] = reads.stamp(db, tid)
+            db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?",
+                       (receipts.seal(service, tid, pending), tid))
 
     try:
+        from copy import deepcopy
         if claim.concurrent:
             from concurrent.futures import ThreadPoolExecutor
-            from copy import deepcopy
-            with ThreadPoolExecutor(max_workers=min(4, len(claim.calls))) as pool:
-                completed = list(pool.map(worker, range(len(claim.calls))))
+            # Only disjoint independent reads share this reservation. Settle
+            # together so an expired source cannot race a sibling's recheck.
             with store_transaction(store) as db:
-                _, state = _live(db, service, host, token, claim)
-                base = deepcopy(state["private"])
-                for output, changes in completed:
-                    reads.transfer(base, changes, state["private"])
+                row, initial = check_current(db)
+                changed = db.execute("""UPDATE conversation_tool_calls SET state='running'
+                    WHERE turn=? AND step=? AND state='pending'""", (tid, step))
+                if changed.rowcount != len(claim.calls):
+                    raise PermissionError
+            copies = [deepcopy(initial) for _ in claim.calls]
+            with ThreadPoolExecutor(max_workers=min(4, len(claim.calls))) as pool:
+                jobs = [pool.submit(invoke, i, row, state) for i, state in enumerate(copies)]
+                completed = [job.result() for job in jobs]
+            with store_transaction(store) as db:
+                for _, change in completed:
+                    if change:
+                        expired(db, change, initial)
+                _, state = check_current(db)
+                for call, worker, (output, _) in zip(claim.calls, copies, completed, strict=True):
+                    resources.settle(db, service, row, worker, token, call, output)
+                    reads.transfer(initial["private"], worker["private"], state["private"])
                     outputs.append(output)
                 return _advance(db, service, state, claim, outputs)
         for i, call in enumerate(claim.calls):
             with store_transaction(store) as db:
-                row, state = _live(db, service, host, token, claim)
+                row, state = check_current(db)
                 changed = db.execute("""UPDATE conversation_tool_calls SET state='running'
                     WHERE turn=? AND step=? AND ordinal=? AND state='pending'""", (tid, step, i))
                 if changed.rowcount != 1:
                     raise PermissionError
             if private is not None:
-                from copy import deepcopy
                 state["private"] = deepcopy(private)
-            expiry = None
-            try:
-                output = execute(i, call, row, state)
+            output, change = invoke(i, row, state)
+            if not change and output.get("status") != "invalid_arguments":
                 private = state["private"]
-                if call["key"].endswith("_session_login"):
-                    # A model request alone never authorizes opening a login challenge.
-                    output["reply"] = _login(service, host, token, row, claim, catalog.domain(call["key"]))
-            except ReadExpired as exc:
-                if len(claim.calls) != 1 or catalog.domain(call["key"]) != "smartlight":
-                    raise
-                expiry = exc
-                output = {"status": "login_required", "nextStep": "登录照明"}
-            except ValueError:
-                output = {"status": "invalid_arguments"}
             with store_transaction(store) as db:
-                if expiry:
-                    # Only the first isolated read can become a fixed notice. A prior
-                    # business result must never acquire the new generation's pin.
-                    changed = db.execute("""UPDATE conversation_tool_runs SET session_pin=?
-                        WHERE turn=? AND session_pin=? AND NOT EXISTS (
-                          SELECT 1 FROM conversation_tool_calls WHERE turn=? AND step<?
-                          AND name NOT IN ('discover','describe'))""",
-                        (expiry.current, tid, expiry.previous, tid, step))
-                    if changed.rowcount != 1:
-                        raise PermissionError
-                if expiry and reads.enabled(state):
-                    pending = receipts.unseal(service, receipts.run(db, tid))
-                    pending["dependencyHash"] = reads.stamp(db, tid)
-                    db.execute("UPDATE conversation_tool_runs SET sealed=? WHERE turn=?",
-                               (receipts.seal(service, tid, pending), tid))
-                _, current = _live(db, service, host, token, claim)
+                if change:
+                    expired(db, change, state)
+                _, current = check_current(db)
                 if catalog.free_sql_listing(call["key"], output):
                     if reads.enabled(state):
                         receipts.bind_read(db, service, row, token, host["agentHost"], "freeSql", call["key"])
@@ -528,15 +521,14 @@ def resolve(store, service, host, token, claim):
                     else:
                         receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
                 resources.settle(db, service, row, state, token, call, output)
-                if expiry:
-                    return _advance(db, service, current, claim, [output])
             outputs.append(output)
         with store_transaction(store) as db:
-            _, state = _live(db, service, host, token, claim)
+            _, state = check_current(db)
             if private is not None:
                 state["private"] = private
             return _advance(db, service, state, claim, outputs)
-    except Exception:
+    except Exception as exc:
+        actions._trace(exc)
         with store_transaction(store) as db:
             conv.stop_turns(db, "id=? AND state='running' AND snapshot=?", (tid, claim.snapshot))
         return DENIED
@@ -554,13 +546,12 @@ def _advance(db, service, state, claim, outputs):
     autonomous = reads.enabled(state)
     if autonomous:
         state["domains"] = sorted(receipts.domains(db, tid))
-    if needs_login and (not autonomous or needs_login.get("reply")):
+    if needs_login and not state["route"].get("autonomy"):
         from .conversation_login import SYSTEMS
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
-        text = needs_login.get("reply") or f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
+        text = f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
-        text = (state["private"].pop("preparationReply", None)
-                or delivery.telegram_reply(state, outputs)
+        text = (delivery.telegram_reply(state, outputs)
                 or (not state["route"].get("autonomy") and choices.render(state, claim.calls, outputs))
                 or progress.pause(db, state, claim, outputs))
     tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),

@@ -211,13 +211,14 @@ def _card(db, service, token, claim):
     return key, binding, task, source
 
 
-def _log(db, service, token, claim):
+def _log(db, service, token, claim, request=None):
     row, subject = claim.row, claim.row["subject"]
-    _require(not row["context"]["selected"])
     today = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date()
-    request = worklog.parse(claim.message, today=today)
+    if request is None:
+        _require(not row["context"]["selected"])
+        request = worklog.parse(claim.message, today=today)
+        focus.guard(db, row)
     _require(request and request["profile"] == "fill")
-    focus.guard(db, row)
     item = next((item for item in skills._catalog(service, subject)[0]["items"] if item["id"] == "oa-work-log"), None)
     _require(item and "fill" in item["profiles"] and tasks.reviewed(service, item["id"], "fill", item["content_hash"]))
     tasks._authorize(service, subject, token, service.task_plan_required_scopes(worklog.proposal_for(request)))
@@ -288,6 +289,14 @@ def execute(service, host, token, claim, calls):
             _check(db, service, host, token, claim)
             return True
 
+    if row.get("tool_route"):
+        from .conversation_quality import direct
+        from .conversation_tool_proposal import PAGE_FORMS
+        # Old clients can still open or cancel a card. Their selectionRef is
+        # not an authorization for first-page reads, CAP4 or a persistent plan.
+        if not isinstance(binding, prepare.Form) or binding.capability in PAGE_FORMS:
+            return direct("此项需本人先确认页面读取或计划启动。请从统一会话工具入口重新提议，本次未建卡、未提交。",
+                          "decline", "task_unavailable")
     if isinstance(binding, prepare.Form):
         return prepare.start(service, host, token, claim, binding, _check)
     if key == prepare.KEYS[prepare.LOG]:

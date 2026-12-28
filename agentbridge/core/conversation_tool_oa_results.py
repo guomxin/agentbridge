@@ -193,8 +193,15 @@ def _workflow_list(state, key, args, data, raw, task):
             if raw.get(field):
                 public[field] = _project(raw[field], keys)
         if raw.get("has_more") is True and raw.get("next_cursor"):
+            # Carry only the public scope into the next signed page confirmation.
+            scope = previous if key == "oa_workflow_history_next" else data
+            dates = scope.get("temporal", {})
+            if "date_basis" in dates:
+                dates = dict(dateBasis=dates["date_basis"], absoluteRange=_project(dates, "start end"))
             public["cursorRef"] = _issue(state, "cursorRef", cursor=raw["next_cursor"],
-                collection=collection, query_id=raw["query_id"], task=task)
+                collection=collection, query_id=raw["query_id"], task=task, **_project(scope, "keyword limit"),
+                temporal=public["temporal"] if public["temporal"]["absoluteRange"] else dates,
+                selection=public.get("selection", scope.get("selection", {})), delivery=public.get("delivery", {}))
     items = []
     for row in raw["items"]:
         entry = _workflow_row(row)

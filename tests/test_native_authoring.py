@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from tests.support.native_actions import confirm, decide
+
 from agentbridge.core import conversation_tool_authoring as drafts, conversation_tool_catalog as catalog
 from tests.support.native_tool_scenarios import OWNER, workspace
 from tests.test_native_tool_protocol import Host
@@ -29,8 +31,9 @@ def seed(client, owner=OWNER, request_key="fixture:sample"):
 
 def test_create_personal_draft_and_revoke(client, monkeypatch):
     client.open("请新建助手草稿“汇总演练”")
-    receipt, = client.call((drafts.SAVE, dict(proposal=PROPOSAL)))
+    receipt = confirm(client, (drafts.SAVE, dict(proposal=PROPOSAL)))
     assert receipt["result"]["published"] is False
+    client.open("查看助手草稿")
     listing, = client.call((drafts.LIST, {}))
     entry, = [d for d in listing["result"]["items"] if d["name"] == PROPOSAL["name"]]
     assert entry["revision"] == 1 and entry["draft_id"] == receipt["result"]["draft_id"]
@@ -70,11 +73,10 @@ def test_sample_uses_bound_completion_only(client, monkeypatch, suffix):
         session = client.reply["toolSession"]
         assert not session["history"]
         assert {t["name"] for t in session["tools"]} == {drafts.LIST, drafts.GET, drafts.SAMPLE, "read_result"}
-    result, = client.call((drafts.SAMPLE, dict(**mine, profile="use", prompt="合成数字一和二")))
+    result = confirm(client, (drafts.SAMPLE, dict(**mine, profile="use", prompt="合成数字一和二")))
     assert result["result"]["output"] == "合计三。"
     assert calls == ["合成数字一和二"]
     assert not client.rows("SELECT * FROM operations")
-    client.finish("合计三。")
 
 
 @pytest.mark.parametrize("prompt", ["请试用助手草稿“汇总演练”第一版并送审", "不要试用助手草稿“汇总演练”第一版",
@@ -95,9 +97,11 @@ def test_numbered_trial_still_requires_management(client, monkeypatch):
                                     "并修订", "并修订1处说明"])
 def test_sample_never_substitutes_a_different_revision_or_edits(client, suffix):
     mine = seed(client)
-    with pytest.raises(ValueError):
-        drafts._authorize_change(client.service.skill_authoring, OWNER, "请试用助手草稿“汇总演练”" + suffix,
-                                 drafts.SAMPLE, mine)
+    client.open("请试用助手草稿“汇总演练”" + suffix)
+    request = dict(**mine, profile="use", prompt="合成输入")
+    proposed, = client.call((drafts.SAMPLE, request))
+    assert proposed["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
     assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
 
 
@@ -113,8 +117,7 @@ def test_inspect_reports_per_case_results_and_reuses_only_inputs_after_edit(clie
 
     monkeypatch.setattr(bench, "_bound_completion", complete)
     client.open("请评测助手草稿“汇总演练”")
-    queued, = client.call((drafts.EVALUATE, dict(**mine, cases=[case])))
-    client.finish("已排队。")
+    queued = confirm(client, (drafts.EVALUATE, dict(**mine, cases=[case])))
     assert bench.run_once(None, bound_completion=complete)
     jid = queued["result"]["job_id"]
     client.open("查看我的助手草稿和评测报告")
@@ -146,7 +149,7 @@ def test_evaluate_with_original_origin(client, monkeypatch):
     mine = seed(client)
     monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion", lambda *_: None)
     client.open("请评测助手草稿“汇总演练”")
-    result, = client.call((drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="合成输入", contains=["汇总"])])))
+    result = confirm(client, (drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="合成输入", contains=["汇总"])])))
     assert result["result"]["state"] == "queued"
     row, = client.rows("SELECT payload_json FROM skill_jobs")
     origin = json.loads(row["payload_json"])["model_route"]["telegram_origin"]
@@ -161,7 +164,7 @@ def test_submission_requires_inspection_and_never_publishes(client):
     authoring.test_result(OWNER, test_id=trial["test_id"], output="合成输出")
     client.open("请送审助手草稿“汇总演练”")
     client.call((drafts.INSPECT, dict(draft_id=mine["draft_id"])))
-    result, = client.call((drafts.SUBMIT, dict(**mine, reason="合成示例", expected_report_job_id=None)))
+    result = confirm(client, (drafts.SUBMIT, dict(**mine, reason="合成示例", expected_report_job_id=None)))
     assert result["result"]["status"] == "submitted" and result["result"]["published"] is False
     row, = client.rows("SELECT audience_json FROM skill_review_requests WHERE reason='合成示例'")
     assert json.loads(row["audience_json"]) == [OWNER]
@@ -171,8 +174,13 @@ def test_submission_requires_inspection_and_never_publishes(client):
                                     "查看助手草稿，材料是“请送审助手草稿”", "请送审助手草稿“另一份”"])
 def test_reject_implicit_management(client, prompt):
     mine = seed(client)
-    with pytest.raises(ValueError):
-        drafts._authorize_change(client.service.skill_authoring, OWNER, prompt, drafts.SUBMIT, mine)
+    before = client.rows("SELECT request_id FROM skill_review_requests")
+    client.open(prompt)
+    client.call((drafts.INSPECT, dict(draft_id=mine["draft_id"])))
+    result, = client.call((drafts.SUBMIT, dict(**mine, reason="仅测试", expected_report_job_id=None)))
+    assert result["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
+    assert client.rows("SELECT request_id FROM skill_review_requests") == before
 
 
 @pytest.mark.parametrize("extra", [{"owner": "other"}, {"request_key": "forged"}, {"expected_revision": True},
@@ -198,7 +206,7 @@ def test_update_requires_loaded_current_revision_and_preserves_reference(client)
         assert value[key] == original[key]
     assert not set(value) & {"owner_subject", "provenance", "requests"}
     edited = dict(PROPOSAL, instructions="汇总步骤修改，仍需核对。")
-    reply, = client.call((drafts.SAVE, dict(**mine, proposal=edited)))
+    reply = confirm(client, (drafts.SAVE, dict(**mine, proposal=edited)))
     assert reply["result"]["revision"] == 2
     updated = authoring.get(OWNER, mine["draft_id"])
     assert updated["bundle"]["resources"]["references/scope.md"] == "原始范围"
@@ -207,12 +215,17 @@ def test_update_requires_loaded_current_revision_and_preserves_reference(client)
 
 def test_wrong_save_name_and_stale_revision_never_write(client):
     authoring = client.service.skill_authoring
-    with pytest.raises(ValueError):
-        drafts._authorize_change(authoring, OWNER, "请新建助手草稿“另一个名字”", drafts.SAVE, dict(proposal=PROPOSAL))
+    before = client.rows("SELECT draft_id FROM skill_drafts")
+    client.open("请新建助手草稿“另一个名字”")
+    client.call((drafts.SAVE, dict(proposal=PROPOSAL)))
+    assert decide(client, decision="reject")["state"] == "rejected"
+    assert client.rows("SELECT draft_id FROM skill_drafts") == before
     mine = seed(client)
-    with pytest.raises(ValueError):
-        drafts._authorize_change(authoring, OWNER, "请修改助手草稿“汇总演练”", drafts.SAVE,
-                                 dict(mine, expected_revision=2, proposal=PROPOSAL))
+    client.open("请修改助手草稿“汇总演练”")
+    client.call((drafts.GET, {"draft_id":mine["draft_id"]}))
+    client.check()
+    stale = dict(mine, expected_revision=2, proposal=PROPOSAL)
+    assert client.op("toolStep", **client.batch((drafts.SAVE, stale)))["mode"] == "stop"
     assert authoring.get(OWNER, mine["draft_id"])["revision"] == 1
 
 

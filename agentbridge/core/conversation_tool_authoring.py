@@ -10,7 +10,6 @@ from . import conversation_tool_skill_choices as choices
 from . import conversation_tool_preferences as preferences, conversation_tool_evaluations as evaluations
 from . import conversation_tool_drafts as drafts, conversation_tool_skill_resources as resources
 from .chat_mirror import public_mirror_text
-from .conversation_oa_selection import ordinal
 from .conversation_tasks import _authorize
 from .conversation_tool_catalog import _tool, digest, unquoted
 from .endpoint_instances import endpoint_instances
@@ -81,7 +80,6 @@ SINGLE_ONLY = SINGLE_ONLY.union(*(adapter.SINGLE_ONLY for adapter in _EXTENSIONS
 OPENCLAW_KEYS = frozenset(_BY_KEY)
 _ACTION = {SAVE: r"保存|新建|创建|修改|更新|修订", SAMPLE: r"试用|试跑|测试",
            EVALUATE: r"评测|评估", SUBMIT: r"送审|提请审核|提交审核|提交审批"}
-_NEGATIVE = r"不|别|未|禁止|取消|撤回|能否|是否|可否|如何|怎么|假设|如果|比如|例如|示例指令|[?？]|吗"
 _NUMBER = r"([0-9一二三四五六七八九十百]+)"
 _REVISION = re.compile(r"第\s*" + _NUMBER + r"\s*(?:次?修订|版)|(?:修订号|版本)\s*" + _NUMBER)
 
@@ -212,50 +210,6 @@ def _binding(service, subject, credential, host, row):
         return snapshot(service.workspace, db, subject, telegram_origin=origin)
 
 
-def _authorize_change(authoring, owner, prompt, key, args):
-    # Commands must come from the user, outside quoted draft material. One action per turn.
-    text = unquoted(prompt).strip()
-    # A numbered revision identifies the target, not a second instruction to edit it.
-    revisions = list(_REVISION.finditer(text)) if "draft_id" in args else []
-    if revisions:
-        number = revisions[0][1] or revisions[0][2]
-        version = int(number) if number.isascii() else ordinal(number)
-        if len(revisions) != 1 or version != args["expected_revision"]:
-            raise ValueError
-        text = text[:revisions[0].start()] + " " + text[revisions[0].end():]
-    verbs = [k for k, pattern in _ACTION.items() if re.search(pattern, text)]
-    if (verbs != [key] or re.search(_NEGATIVE, text) or not re.search(r"助手|草稿", text)
-            or not re.match(r"^(?:请|帮我|为我|把|将|我想|我要|给我|现在|对|用|发起|开始|独立|我的|这个|业务|助手|草稿|\s)*"
-                            r"(?:" + _ACTION[key] + ")", text)):
-        raise ValueError
-    ids = re.findall(r"(?<![\w-])[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}(?![\w-])", text, re.ASCII | re.I)
-    title = re.search(r'(?:助手|草稿|命名为|名为|叫)\s*[“「《"]([^”」》"]+)[”」》"]', prompt)
-    if "draft_id" not in args:
-        if (ids or re.search("修改|更新|修订|原有|已有|原来", text)
-                or title and title[1] != args["proposal"]["name"]):
-            raise ValueError
-        return
-    if key == SAVE and re.search("新建|创建", text):
-        raise ValueError
-    try:
-        draft = authoring.get(owner, args["draft_id"])
-    except KeyError:
-        raise PermissionError from None
-    if draft["state"] == "archived" or draft["revision"] != args["expected_revision"]:
-        raise ValueError
-    name = draft["bundle"]["manifest"]["name"]
-    if title and title[1] != name:
-        raise ValueError
-    if ids:
-        if ids != [args["draft_id"]]:
-            raise ValueError
-        return
-    matches = [item["draft_id"] for item in authoring.list(owner)["items"]
-               if item["state"] != "archived" and item["name"] == name]
-    if matches != [args["draft_id"]] or not title:
-        raise ValueError
-
-
 def _trials(prompt):
     """Two independent, explicitly named trials on one existing draft.
 
@@ -282,56 +236,6 @@ def explicit_trials(prompt):
     return bool(_trials(prompt) and _REVISION.search(unquoted(prompt)))
 
 
-def _sequence(prompt):
-    """Only extend one explicit command with isolated trial/evaluation of THAT revision.
-
-    Never infer a save, submission, publication or background action from material.
-    """
-    parts = re.split(r"(?:[，,、]\s*|然后|接着|并且|并|再)(?:然后|接着|再|并)?\s*", prompt.strip())
-    if len(parts) < 2 or len(parts) > 3 or re.search(_NEGATIVE, unquoted(prompt)):
-        return None
-    first = unquoted(parts[0])
-    initial = [k for k in (SAVE, SAMPLE) if re.search(_ACTION[k], first)]
-    if len(initial) != 1:
-        return None
-    actions = initial[:]
-    for part in parts[1:]:
-        matched = [k for k in (SAMPLE, EVALUATE)
-                   if re.fullmatch("(?:" + _ACTION[k] + r")(?:一下|一例|一次|这版|该版本|这个助手)?[。！! ]*", part)]
-        if not matched or matched[0] in actions or EVALUATE in actions:
-            return None
-        actions.append(matched[0])
-    return parts[0], actions, True
-
-
-def _authorize_step(authoring, owner, state, key, args):
-    private = state["private"]
-    prompt = state["view"]["prompt"]
-    if state["route"].get("autonomy"):
-        from .conversation_tool_effect_scope import effect_sentence
-        prompt = effect_sentence(prompt)
-    sequence = (_trials(prompt) or _sequence(prompt)) if state["route"].get("autonomy") else None
-    if not sequence:
-        if private.get("draftCommand"):
-            raise PermissionError
-        _authorize_change(authoring, owner, prompt, key, args)
-        return
-    first, keys, ordered = sequence
-    completed = private.get("completedDraftActions", [])
-    if (key not in keys or key in completed or not set(completed) <= set(keys)
-            or ordered and completed + [key] != keys[:len(completed) + 1]
-            or private.get("draftCommand") != (completed[-1] if completed else None)):
-        raise PermissionError
-    if not completed:
-        _authorize_change(authoring, owner, first, keys[0], args)
-        return
-    if private.get("draftTarget") != [args.get("draft_id"), args.get("expected_revision")]:
-        raise ValueError
-    current = authoring.get(owner, args["draft_id"])
-    if current["state"] == "archived" or current["revision"] != args["expected_revision"]:
-        raise ValueError
-
-
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     if (row["subject"] != subject or state["route"].get("authoring") is not True
@@ -342,7 +246,7 @@ def preflight(service, subject, credential, row, state, key, args):
                                                or key == INSPECT and "proposal" in args):
         raise PermissionError
     if key in SINGLE_ONLY:
-        if state["route"].get("authoringManage") is not True or (key in _BY_KEY and state["private"].get("draftCommand")):
+        if state["route"].get("authoringManage") is not True:
             raise PermissionError
     if key in _BY_KEY:
         if state["route"]["host"] != "openclaw" and not state["route"].get("autonomy"):
@@ -352,13 +256,13 @@ def preflight(service, subject, credential, row, state, key, args):
     if key in resources.KEYS:
         resources.preflight(service, subject, state, key, args)
     if key == PREVIEW:
-        instruction = unquoted(state["view"]["prompt"])
-        if (not state["route"].get("autonomy") or not re.search(r"助手|草稿", instruction)
-                or not re.search(r"试用|试跑|测试|评测|试改|试写|试一试", instruction)
-                or re.search(r"(?:不|别|无需|禁止|取消|未|不要)(?:再|做)?(?:试|测|评)|假设|举例|如何|怎么|是否|吗", instruction)):
+        if not state["route"].get("autonomy"):
             raise PermissionError
     elif key in SINGLE_ONLY:
-        _authorize_step(service.skill_authoring, subject, state, key, args)
+        if "draft_id" in args:
+            draft = service.skill_authoring.get(subject, args["draft_id"])
+            if draft["state"] == "archived" or draft["revision"] != args["expected_revision"]:
+                raise ValueError
         if key == SAVE and "taskRef" in args:
             choices.provenance(service, row, state, args)
         if key == SUBMIT:
@@ -509,6 +413,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     owner, authoring = row["subject"], service.skill_authoring
     if state["binding"] != {k: host[k] for k in state["binding"]}:
         raise PermissionError
+    if key in SINGLE_ONLY and key != PREVIEW and not state.get("confirmed"):
+        raise PermissionError
     try:
         binding = preflight(service, owner, credential, row, state, key, args)
         if key in _BY_KEY:
@@ -516,8 +422,6 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 check_current()
             reply = _BY_KEY[key].execute(service, host, credential, row, state, key, args, call_id,
                                          check_current=check_current)
-            if key in SINGLE_ONLY:
-                state["private"]["draftCommand"] = key
             _safe(reply)
             return reply
         if key == PREVIEW:
@@ -530,10 +434,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 result["source"] = choices.source(service, row, state, args["taskCode"])
         else:
             check_current()
-            state["private"]["draftCommand"] = key
-            identity = [owner, row["id"]]
-            if state["route"].get("autonomy"):
-                identity.append(key)
+            identity = [owner, state["actionId"], key]
             data = {**args, "request_key": "unified:draft:" + digest(identity)}
             if key == SAMPLE:
                 result = _sample(service, owner, data, binding, check_current)
@@ -550,10 +451,6 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 if data.pop("audienceRefs", None):
                     data["audience"] = choices.audience(service, owner, state, args)
                 result = authoring.dispatch(owner, "submit", data)
-            if state["route"].get("autonomy") and key in (SAVE, SAMPLE, EVALUATE):
-                state["private"].setdefault("completedDraftActions", []).append(key)
-                state["private"]["draftTarget"] = ([result["draft_id"], result["revision"]] if key == SAVE
-                                                   else [args["draft_id"], args["expected_revision"]])
         _safe(result)
         return {"status": "succeeded", "result": result}
     except KeyError:

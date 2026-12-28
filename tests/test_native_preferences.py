@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from tests.support.native_actions import confirm, decide
+
 from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_preferences as prefs
 from tests.support.native_tool_scenarios import OWNER, workspace
@@ -39,7 +41,7 @@ def test_withdraw_one_frozen_personal_submission(client):
     listing, = client.call((prefs.REQUESTS, {}))
     assert mine in json.dumps(listing) and other not in json.dumps(listing)
     assert "private-marker" not in json.dumps(listing)
-    response, = client.call((prefs.WITHDRAW, dict(request_id=mine, expected_revision=1)))
+    response = confirm(client, (prefs.WITHDRAW, dict(request_id=mine, expected_revision=1)))
     assert response["result"]["status"] == "withdrawn"
     assert client.service.skill_authoring.reviews("other")["items"][0]["state"] == "submitted"
     assert not client.rows("SELECT * FROM operations")
@@ -59,6 +61,10 @@ def test_owner_setting_is_explicit_versioned_and_idempotent(client, read, write,
     reply = client.op("toolStep", **batch)
     assert reply["mode"] == "continue" and client.op("toolStep", **batch) == reply
     client.reply = reply
+    assert not client.service.skill_authoring.workbench.scopes(OWNER)["items"]
+    assert not client.service.skill_authoring.preferences(OWNER)["value"]["auto_draft"]
+    assert decide(client)["state"] == "completed"
+    _open(client, "查看助手设置", read)
     actual, = client.call((read, {}))
     assert actual["result"]["revision"] == 1
     if write == prefs.SCOPES_SET:
@@ -79,7 +85,7 @@ def test_workspace_external_aba_invalidates_scope_revision(client):
         scope, _ = prefs._scope(db, OWNER)
     for value in (True, False):
         client.service.skill_authoring.workbench.scopes(OWNER, scope=scope, enabled=value)
-    conflict, = client.call((prefs.SCOPES_SET, dict(expected_revision=0, enabled=True)))
+    conflict = confirm(client, (prefs.SCOPES_SET, dict(expected_revision=0, enabled=True)))
     assert conflict == {"status": "conflict"}
     assert not client.service.skill_authoring.workbench.scopes(OWNER)["items"][0]["enabled"]
 
@@ -88,8 +94,9 @@ def test_current_catalog_feedback_and_personal_metrics(client):
     version = client.service.skills.available_item(OWNER, "oa-work-log", "preview")["manifest"]["version"]
     _open(client, "请记录助手反馈 oa-work-log preview 有用，备注：覆盖完整", prefs.FEEDBACK, prefs.METRICS)
     args = dict(skill_id="oa-work-log", profile="preview", version=version, rating="useful", comment="覆盖完整")
-    receipt, = client.call((prefs.FEEDBACK, args))
+    receipt = confirm(client, (prefs.FEEDBACK, args))
     assert receipt["result"]["status"] == "recorded" and "source" not in receipt["result"]
+    _open(client, "查看助手反馈指标", prefs.METRICS)
     metrics, = client.call((prefs.METRICS, {}))
     assert metrics["result"]["feedback"]["useful"] == 1
     assert "覆盖完整" not in json.dumps(metrics, ensure_ascii=False)
@@ -113,8 +120,13 @@ def test_no_openclaw_settings_on_other_hosts(client, name):
 
 @pytest.mark.parametrize("prompt", ["请不要开启助手自动沉淀总开关", "如何开启助手自动沉淀总开关", "关闭工作台助手自动沉淀",
                                     "请开启工作台助手自动沉淀", "请引用“开启助手自动沉淀总开关”"])
-def test_no_inferred_enablement(prompt):
-    assert not prefs._intent(prompt, prefs.PREFERENCES_SET, {"enabled": True})
+def test_no_inferred_enablement(client, prompt):
+    _open(client, prompt, prefs.PREFERENCES_GET, prefs.PREFERENCES_SET)
+    client.call((prefs.PREFERENCES_GET, {}))
+    request, = client.call((prefs.PREFERENCES_SET, dict(enabled=True, expected_revision=0)))
+    assert request["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
+    assert not client.service.skill_authoring.preferences(OWNER)["value"]["auto_draft"]
 
 
 @pytest.mark.parametrize("extra", [{"scope": "workspace:other"}, {"enabled": 1}, {"expected_revision": False},

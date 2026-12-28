@@ -68,7 +68,8 @@ def _sdk(monkeypatch, route, sends):
             entries = [(m["tool_call_id"], m["content"]) for m in data["messages"] if m["role"] == "tool"]
         else:
             assert request.url.path.endswith("/responses") and data["parallel_tool_calls"] is True
-            assert data["input"][0]["content"][0]["text"] == PROMPT
+            users = [entry for entry in data["input"] if entry.get("role") == "user"]
+            assert users[-1]["content"][0]["text"] == PROMPT
             entries = [(m["call_id"], m["output"]) for m in data["input"] if m.get("type") == "function_call_output"]
         assert [i for i, _ in entries] == [f"call_{i}" for i in range(len(sends) - 1)]
         decision = _decide([value for _, value in entries])

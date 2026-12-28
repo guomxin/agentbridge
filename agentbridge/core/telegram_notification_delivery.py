@@ -5,6 +5,7 @@ Trusted interactions keep their existing presentation and authorization services
 """
 from datetime import timedelta
 import json
+import time
 from uuid import uuid4
 
 from agentbridge.workspace.telegram_pair_migration import grant_generation, permits_delivery
@@ -134,7 +135,7 @@ def activate(service, subject, host, instance, endpoint_key, token, *, pairing_p
             (subject,host,scope[1],endpoint_id,source,token,proof,binding_hash,MODE,actions._now().isoformat()))
 
 
-def enqueue(db, *, subject, source, endpoint, event, ownership, created_at):
+def enqueue(db, *, subject, source, endpoint, event, ownership, created_at, item=None):
     """Called in the event transaction. A new event gets a new immutable identity."""
     event_type = event["eventType"]
     closed = closures.observation(event)
@@ -182,6 +183,12 @@ def enqueue(db, *, subject, source, endpoint, event, ownership, created_at):
          closures.text(closed[1],closed[2]) if closed else PUBLIC.get(event_type),created_at,
          (actions._date(created_at)+timedelta(hours=24)).isoformat(),MODE,
          "awaiting_card_receipt" if card and card["state"] != "sent" else "pending",created_at,observation_hash)).rowcount
+    if item and inserted:
+        if not db.execute("""UPDATE conversation_item_receipts SET delivery_id=?,updated=?
+                WHERE action_id=? AND revision=? AND turn=? AND endpoint=? AND proof=?
+                AND state='pending' AND delivery_id IS NULL""",
+                (delivery_id, time.time(), item["action_id"], item["revision"], item["id"], endpoint, item["proof"])).rowcount:
+            raise PermissionError("Card delivery changed")
     if closed and inserted:
         closures.attach(db,delivery_id,card,closed)
     if inserted:
@@ -308,6 +315,24 @@ def _mark_covered(service,db,row):
 SENDING_GRACE_SECONDS = 120
 
 
+def _receipt(db, row, state, message=None):
+    if row["kind"] == "trusted_interaction" and managed(db, row["subject"], row["task_id"]):
+        db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=? WHERE delivery_id=?""",
+                   (state, message, time.time(), row["delivery_id"]))
+
+
+def _message_available(db, row, message):
+    item = db.execute("SELECT * FROM conversation_item_receipts WHERE delivery_id=?", (row["delivery_id"],)).fetchone()
+    if not item:
+        return True  # A legacy or erased task can only reconcile its original ledger.
+    last = db.execute("SELECT max(message_id) FROM conversation_presentations WHERE turn=?", (item["turn"],)).fetchone()[0]
+    return bool(type(message) is int and last and last < message < 2**53 and not db.execute("""
+        SELECT 1 FROM conversation_presentations WHERE surface=? AND generation=? AND message_id=?
+        UNION ALL SELECT 1 FROM conversation_item_receipts WHERE endpoint=? AND generation=?
+            AND message_id=? AND delivery_id IS NOT ?""",
+        (item["endpoint"], item["generation"], message) * 2 + (row["delivery_id"],)).fetchone())
+
+
 def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pairing_protocol=None):
     closures.poll(service,subject=subject,host=host,instance=instance,endpoint=endpoint,
                   token=token,pairing_protocol=pairing_protocol)
@@ -334,10 +359,12 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
             return []
         if not registered(db, subject, host, scope, token):
             return []
-        db.execute("""UPDATE telegram_notification_deliveries SET state='unknown',outcome='sending_timeout'
+        timed_out = db.execute("""UPDATE telegram_notification_deliveries SET state='unknown',outcome='sending_timeout'
             WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=? AND protocol=?
-              AND state='sending' AND due<=?""",
-            (subject, host, scope[1], endpoint, token, MODE, now_iso))
+              AND state='sending' AND due<=? RETURNING delivery_id,kind,subject,task_id""",
+            (subject, host, scope[1], endpoint, token, MODE, now_iso)).fetchall()
+        for row in timed_out:
+            _receipt(db, row, "unknown")
         rows = db.execute("""SELECT * FROM telegram_notification_deliveries WHERE subject=? AND host=? AND instance=?
             AND endpoint_key=? AND token_id=? AND protocol=? AND state IN ('pending','leased','retry_wait')
             AND due<=? ORDER BY created_at,rowid LIMIT ?""",
@@ -354,6 +381,7 @@ def claim(service, subject, host, instance, endpoint, token, limit, lease, *, pa
                 None if _current(service,db,row) else "revoked")
             if state:
                 db.execute("UPDATE telegram_notification_deliveries SET state=? WHERE delivery_id=?",(state,row["delivery_id"]))
+                _receipt(db, row, state)
                 continue
             if _mark_covered(service,db,row):
                 continue
@@ -386,8 +414,14 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
             if row["state"] == "covered":
                 return {"recorded":outcome in {"unavailable","delivery_unknown"} and receipt is None and retry_after_seconds is None}
             # Exact original credentials can reconcile after revocation; this never grants a send.
+            if (outcome == "sent" and row["kind"] == "trusted_interaction" and managed(db, subject, row["task_id"])
+                    and not _message_available(db, row, receipt)):
+                return denied
             recorded = settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)
             if recorded and row["kind"] == "trusted_interaction":
+                state = db.execute("SELECT state FROM telegram_notification_deliveries WHERE delivery_id=?",
+                                   (delivery_id,)).fetchone()[0]
+                _receipt(db, row, {"sent": "presented", "retry_wait": "pending"}.get(state, state), receipt)
                 closures.receipt_recorded(db,row)
             return {"recorded":recorded}
         if any(x is not None for x in (outcome,receipt,retry_after_seconds)) or not _eligible(service,db,row,pairing_protocol):
@@ -433,6 +467,7 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
                 return denied
             due = max(actions._date(current["due"]), actions._now() + timedelta(seconds=SENDING_GRACE_SECONDS)).isoformat()
             db.execute("UPDATE telegram_notification_deliveries SET state='sending', due=? WHERE delivery_id=?",(due,delivery_id))
+            _receipt(db, current, "sending")
             if current["kind"] == "trusted_interaction" and not shared:
                 closures.arm(db,current)
             return {"allowed":True}

@@ -42,7 +42,8 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_material_selection.py',
     'tests/test_native_refactor_chain.py', 'tests/test_native_execution_constraints.py',
     'tests/test_native_intake.py', 'tests/test_native_effect_plans.py',
-    'tests/test_native_effect_fields.py',
+    'tests/test_native_effect_fields.py', 'tests/test_native_private_items.py',
+    'tests/test_conversation_web_items.py', 'tests/test_native_actions.py',
 )
 NANOBOT_TOOL_TESTS = (
     'tests/test_native_nanobot_tools.py', 'tests/test_native_nanobot_yuque.py',
@@ -85,7 +86,14 @@ NATIVE_TESTS = {
     'tests/support/native_autonomy_cases.py': ('tests/test_native_evidence_trials.py', 'tests/test_native_refactor_chain.py'),
     'agentbridge/core/conversation_tool_resources.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_plan_log.py': SHARED_TOOL_TESTS,
-    'agentbridge/core/conversation_tool_effect_scope.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_actions.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/write_authorizations.py': ('tests/test_write_authorizations.py', 'tests/test_native_form_proposals.py'),
+    'tests/support/native_actions.py': SHARED_TOOL_TESTS,
+    'tests/support/web_items.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/telegram_notification_delivery.py': (
+        'tests/test_telegram_notification_delivery_v2.py', 'tests/test_host_notification_isolation.py',
+        'tests/test_native_private_items.py', 'tests/test_business_watch_notifications.py',
+    ),
     'agentbridge/core/conversation_tool_skill_choices.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_compaction.py': (
         'tests/test_conversation_compaction.py', 'tests/test_native_choices.py', 'tests/test_native_progress.py',
@@ -102,12 +110,11 @@ NATIVE_TESTS = {
     'agentbridge/workspace/formatting.py': (
         'tests/test_native_xlsx.py', 'tests/test_workspace.py', 'tests/test_workspace_attachment_text_delivery.py',
     ),
-    'agentbridge/core/conversation_tool_form_evidence.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_web_items.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_evidence.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_revalidation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_proposal.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_targets.py': SHARED_TOOL_TESTS,
-    'agentbridge/core/conversation_tool_time.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_media_tables.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_progress.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_analysis.py': SHARED_TOOL_TESTS,

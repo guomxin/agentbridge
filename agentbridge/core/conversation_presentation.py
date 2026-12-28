@@ -26,37 +26,87 @@ def _hash(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def _fragments(text):
-    # Same UTF-16 limit as Pi and NanoBot's plain-text sender. A surrogate
-    # pair at the boundary moves to the next fragment in its entirety.
+def _fragments(text, *, html=False):
+    # OpenClaw escapes each code point before splitting. Never split an
+    # entity or UTF-16 surrogate pair across two Telegram messages.
     total, size = 1, 0
+    limit = 3500 if html else 4096
     for char in text:
         units = 1 if ord(char) <= 65535 else 2
-        if units + size > 4096:
+        if html and char in "&<>":
+            units = 5 if char == "&" else 4
+        if units + size > limit:
             total += 1
             size = 0
         size += units
     return total
 
 
-def negotiate(row, data):
-    """OpenClaw can post a navigation hint; only a body delivery earns a receipt."""
-    if row["channel"] != "telegram" or data["presentationVersion"] != 2:
+_TAILS = {
+    "confirm": "请回到工作台原会话核对并确认或拒绝，生成的文件可在那里领取。",
+    "cancellation": "请回到工作台原会话核对是否取消，尚未执行。",
+    "login": "需要本人登录，请回到工作台原会话继续。",
+    "notice": "请回到工作台原会话查看提示。",
+}
+
+
+def freeze(db, turn, items):
+    # Only trusted, static copy enters the private reply. Even if an action
+    # changes between parts, a receipt can only refer to its original revision.
+    manifest = [[a["position"], a["revision"], None if a["kind"] == "login" and a["interaction_id"] else a["kind"]]
+                for a in items]
+    db.execute("""UPDATE conversation_turn_contexts
+        SET options=json_insert(options,'$.telegramItems',json(?)) WHERE turn=?""",
+        (json.dumps(manifest), turn))
+
+
+def _manifest(db, turn):
+    row = db.execute("SELECT json_extract(options,'$.telegramItems') FROM conversation_turn_contexts WHERE turn=?",
+                     (turn,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else []
+
+
+def negotiate(db, row, data):
+    if row["channel"] != "telegram" or _hash(row["answer"]) != data.get("answerHash"):
         return {"allowed": False}
+    items = _manifest(db, row["id"])
+    tails = [f"第{i}项：{_TAILS[kind]}" for i, (_, _, kind) in enumerate(items, 1) if kind in _TAILS]
+    version = data.get("presentationVersion")
+    if "presentationVersion" in data and type(version) is not int:
+        return {"allowed": False}
+    if version == 3:
+        if "partCount" in data:
+            return {"allowed": False}
+        text = "\n\n".join([row["answer"], *tails])
+        return dict(allowed=True, presentationVersion=3, tails=tails,
+                    displayHash=hashlib.sha256(text.encode()).hexdigest(),
+                    partCount=_fragments(text, html=row["host"] == "openclaw"))
+    if tails or len(items) > 1:
+        return {"allowed": False}
+    if "presentationVersion" not in data:
+        return {"allowed": True}
     parts = 1 if row["host"] == "openclaw" else _fragments(row["answer"])
-    if type(data.get("partCount")) is not int or data["partCount"] != parts:
+    if version != 2 or type(data.get("partCount")) is not int or data["partCount"] != parts:
         return {"allowed": False}
     return dict(allowed=True, presentationVersion=2, partCount=parts)
+
+
+def _matches(db, row, data):
+    if data.get("presentationVersion") != 3:
+        return "displayHash" not in data and negotiate(db, row, data)["allowed"]
+    shown = negotiate(db, row, {"presentationVersion": data["presentationVersion"], "answerHash": data.get("answerHash")})
+    return (shown["allowed"] and data.get("displayHash") == shown["displayHash"]
+            and type(data.get("partCount")) is int and data["partCount"] == shown["partCount"])
 
 
 def observe_incomplete(db, row, data):
     """Save the first proven shortfall, never a source, rendering or delivery grant."""
     ids = data.get("messageIds")
     state = data.get("deliveryState")
-    if (data.get("complete") is not False or data.get("presentationVersion") != 2
+    if (data.get("complete") is not False or data.get("presentationVersion") not in (2, 3)
             or row["state"] != "answered" or row["run"] != data.get("runId")
             or not row["answer"] or _hash(row["answer"]) != data.get("answerHash")
-            or not negotiate(row, data)["allowed"] or not isinstance(ids, list)
+            or not _matches(db, row, data) or not isinstance(ids, list)
             or len(ids) >= data["partCount"] or state != ("partial" if ids else "failed")
             or any(type(n) is not int or not 0 < n < 2**63 for n in ids)
             or ids != sorted(set(ids)) or ids and ids[0] <= int(row["request_key"].rsplit(":", 1)[1])):
@@ -71,13 +121,14 @@ def observe_incomplete(db, row, data):
         (row["endpoint"], row["conversation"], row["id"], json.dumps(ids))).fetchone()
     if not evidence:
         return False
-    # Keep a digest of the first confirmed part, never the native ID. A longer
-    # prefix and duplicate reports cannot move the historical cutoff forward.
-    proof = conv.digest(row["id"], evidence["generation"], data["answerHash"], data["partCount"], ids[:1])
-    if evidence["prior"]:
-        prior = json.loads(evidence["prior"])
-        return prior["state"] == state and prior["proof"] == proof
-    note = dict(state=state, proof=proof, at=time.time())
+    # Retain only a digest of the confirmed prefix. A later report cannot
+    # replace a confirmed part or move the historical cutoff forward.
+    prior = json.loads(evidence["prior"] or "{}")
+    def prefix(count):
+        return conv.digest(row["id"], evidence["generation"], data["answerHash"], data["partCount"], ids[:count])
+    if prior and (prior["state"] != state or prior["proof"] != prefix(prior.get("count", 1))):
+        return False
+    note = dict(state=state, proof=prefix(len(ids)), count=len(ids), at=prior.get("at", time.time()))
     db.execute("""UPDATE conversation_turn_contexts
         SET options=json_set(options,'$.deliveryDiagnostic',json(?)) WHERE turn=?""",
         (json.dumps(note), row["id"]))
@@ -103,18 +154,17 @@ def receipt(db, row, data):
         return False
     # Legacy clients may split earlier. A long answer can never be attested
     # by a single id, and a negotiated batch must match the exact split.
-    if "presentationVersion" in data and not negotiate(row, data)["allowed"]:
+    if not _matches(db, row, data):
         return False
-    expected = _fragments(row["answer"])
+    modern = data.get("presentationVersion") == 3
+    expected = data["partCount"] if modern else _fragments(row["answer"])
     if len(ids) < expected:
         return False
     if "partCount" in data and (type(data["partCount"]) is not int or data["partCount"] != len(ids)
                                 or len(ids) != expected):
         return False
-    if row["host"] == "openclaw":
-        escaped = row["answer"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        if len(ids) != 1 or len(escaped.encode("utf-16-le")) > 7000:
-            return False
+    if not modern and row["host"] == "openclaw" and (len(ids) != 1 or _fragments(row["answer"], html=True) > 1):
+        return False
     ctx_meta = db.execute(
         """SELECT version, json_extract(options,'$.paired'), json_extract(options,'$.deliveryDiagnostic')
            FROM conversation_turn_contexts WHERE turn=?""",
@@ -133,7 +183,7 @@ def receipt(db, row, data):
             diag = json.loads(ctx_meta[2])
         except (TypeError, ValueError):
             return False
-        expected_proof = conv.digest(row["id"], generation, data["answerHash"], len(ids), ids[:1])
+        expected_proof = conv.digest(row["id"], generation, data["answerHash"], len(ids), ids[:diag.get("count", 1)])
         if diag.get("state") != "partial" or diag.get("proof") != expected_proof:
             return False
     prior = db.execute("SELECT * FROM conversation_delivery_groups WHERE turn=?", (row["id"],)).fetchone()
@@ -143,11 +193,20 @@ def receipt(db, row, data):
                      WHERE surface=? AND generation=? AND (turn=? OR message_id IN (SELECT value FROM json_each(?)))""",
                   (endpoint, generation, row["id"], json.dumps(ids))).fetchone():
         return False
+    if db.execute("""SELECT 1 FROM conversation_item_receipts WHERE endpoint=? AND generation=?
+                     AND message_id IN (SELECT value FROM json_each(?))""",
+                  (endpoint, generation, json.dumps(ids))).fetchone():
+        return False
     when = time.time()
     db.executemany("INSERT INTO conversation_presentations VALUES(?,?,?,?,?,?)",
                    [(row["id"], endpoint, generation, n, when, ctx_meta[0]) for n in ids])
     db.execute("INSERT INTO conversation_delivery_groups VALUES(?,?,?,?,?,?,?)",
                (row["id"], endpoint, generation, ctx_meta[0], json.dumps(ids), data["answerHash"], when))
+    if modern:
+        db.executemany("""UPDATE conversation_item_receipts SET state='presented',updated=?
+            WHERE turn=? AND endpoint=? AND generation=? AND position=? AND revision=? AND kind=? AND state='pending'""",
+            [(when, row["id"], endpoint, generation, pos, rev, kind)
+             for pos, rev, kind in _manifest(db, row["id"]) if kind in _TAILS])
     return True
 
 

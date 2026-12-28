@@ -52,10 +52,7 @@ def stage(service, row, state, *, kind, payload, reference):
     # Independent deliveries can continue after a lost acknowledgement for
     # a different request. A batch, an ordered request and all legacy files
     # keep strict ordering. No transport handle leaves the sealed envelope.
-    prompt = row.get("prompt", "")
-    independent = (state.get("route", {}).get("autonomy")
-                   and re.search(r"分别|同时|并行|独立|各自|分开", prompt)
-                   and not re.search(r"依次|先后|按序|按顺序|先发|之后|然后|接着|再发", prompt))
+    independent = state.get("actionId")
     for item in batch:
         raw = _load(service, row["subject"], item)
         name = raw["filename"]
@@ -67,13 +64,13 @@ def stage(service, row, state, *, kind, payload, reference):
             raise PermissionError
         item.update(filename=name, digest=fingerprint, size=len(raw["body"]))
         if independent:
-            item["fileGroup"] = catalog.digest([row["id"], kind, reference])
+            item["fileGroup"] = independent
         key = catalog.digest([kind, item["ref"]])
         if key in files and files[key]["digest"] != fingerprint:
             raise PermissionError
         files[key] = item
     message = "文件已备妥，须在原渠道核验领取。尚未确认送达。"
-    if row.get("channel") == "telegram":
+    if row.get("channel") == "telegram" and not state.get("actionId"):
         state["private"]["telegramFiles"] = True
         message = _TELEGRAM_NOTICE
     return dict(fileCount=len(batch), delivery="pending", message=message)
@@ -141,14 +138,32 @@ def save(db, service, row, state):
     tid = row["id"]
     if state["private"].get("delivery") and not can_send(db, tid, file=True):
         raise PermissionError
-    for i, entry in enumerate(state["private"].get("delivery", {}).values()):
+    files = state["private"].get("delivery")
+    if not files:
+        return
+    from . import conversation_actions as actions, conversations as conv
+    origin = db.execute("SELECT * FROM conversation_actions WHERE action_id=?", (state.get("actionId"),)).fetchone()
+    if origin:
+        endpoint, gen = ("web", conv.cursor(db, row["subject"])["revision"]) if row["channel"] == "web" else (
+            row["endpoint"], conv.turn_generation(db, tid, conv.endpoints(db, row["subject"])[row["endpoint"]]))
+    start = db.execute("SELECT coalesce(max(ordinal),-1)+1 FROM conversation_tool_files WHERE turn=?", (tid,)).fetchone()[0]
+    for i, entry in enumerate(files.values()):
         fid = uuid4().hex
         value = dict(entry, host=state["binding"], channel=row["channel"])
         if entry["kind"] == "database" and state["private"].get("reportOrigins"):
             value["reportOrigins"] = state["private"]["reportOrigins"]
         blob = store.seal(service, f"file/{tid}/{fid}", value)
         db.execute("INSERT INTO conversation_tool_files VALUES(?,?,?,?,?,'ready',NULL)",
-                   (fid, tid, i, blob, entry["expires"]))
+                   (fid, tid, start+i, blob, entry["expires"]))
+        if origin:
+            aid = actions._new(db, row, origin["call_id"], "file", "ready", entry["digest"],
+                               item=i+1, expires=entry["expires"])
+            item = next(a for a in actions.rows(db, tid) if a["action_id"] == aid)
+            actions.ensure_receipt(db, item, endpoint, gen, file_id=fid)
+    if origin:
+        proof = store.evidence(db, store.run(db, tid), row["answer"])
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
+                   WHERE turn=?""", (proof, tid))
 
 
 def _entry(service, row, item):
@@ -159,12 +174,19 @@ def _entry(service, row, item):
     return value
 
 
-def buttons(db, service, row):
-    if not service or row["channel"] != "web":
+def buttons(db, service, row, *, action=None):
+    if not service or not action and row["channel"] != "web":
         return {}
     result = []
-    for f in db.execute("""SELECT * FROM conversation_tool_files WHERE turn=? AND expires>?
-                           ORDER BY ordinal""", (row["id"], time.time())):
+    sql = "SELECT * FROM conversation_tool_files WHERE turn=? AND expires>?"
+    params = [row["id"], time.time()]
+    if not action:
+        sql += " AND id NOT IN (SELECT file_id FROM conversation_item_receipts WHERE file_id IS NOT NULL)"
+    if action:
+        sql += """ AND id IN (SELECT file_id FROM conversation_item_receipts
+                  WHERE action_id=? AND revision=? AND file_id IS NOT NULL)"""
+        params.extend((action["action_id"], action["revision"]))
+    for f in db.execute(sql + " ORDER BY ordinal", params):
         try:
             item = _entry(service, row, f)
         except Exception:
@@ -223,11 +245,21 @@ def _next_claim(db, service, row):
 def telegram(db, service, row, host, action, data):
     denied = {"allowed": False}
     if (row["channel"] != "telegram" or row["state"] != "answered" or data.get("runId") != row["run"]
-            or data.get("answerHash") != sha256(row["answer"].encode()).hexdigest()):
+            or data.get("answerHash") != sha256(row["answer"].strip().encode()).hexdigest()):
         return denied
     from .conversation_presentation import origin_status
     if origin_status(db, row) != "complete":
         return denied
+    from .conversation_context import options_for
+    paired = options_for(db, row).get("paired")
+    def receipt(file):
+        if not db.execute("SELECT 1 FROM conversation_actions WHERE turn=?", (row["id"],)).fetchone():
+            return True
+        return db.execute("""SELECT 1 FROM conversation_item_receipts r JOIN conversation_actions a
+            USING(action_id,turn,revision) WHERE r.turn=? AND r.endpoint=? AND r.generation=? AND r.file_id=?
+            AND r.kind='file' AND r.expires>? AND r.state IN ('pending','issued','received')""",
+            (row["id"], row["endpoint"], paired, file["id"], time.time())).fetchone()
+
     if action == "fileAck":
         message = str(data.get("messageId"))
         if not re.fullmatch("[1-9][0-9]{0,18}", message) or not isinstance(data.get("fileId"), str):
@@ -244,7 +276,7 @@ def telegram(db, service, row, host, action, data):
             return denied
         f = db.execute("SELECT * FROM conversation_tool_files WHERE id=? AND turn=?",
                        (data["fileId"], row["id"])).fetchone()
-        if not f or f["state"] not in ("claimed", "sent"):
+        if not f or f["state"] not in ("claimed", "sent") or not receipt(f):
             return denied
         try:
             value = _entry(service, row, f)
@@ -254,15 +286,22 @@ def telegram(db, service, row, host, action, data):
             return denied
         if f["state"] == "sent":
             return {"allowed": f["receipt"] == message}
+        if db.execute("""SELECT 1 FROM conversation_item_receipts
+                WHERE endpoint=? AND generation=? AND message_id=?""", (row["endpoint"], paired, int(message))).fetchone():
+            return denied
         ok = db.execute("""UPDATE OR IGNORE conversation_tool_files SET state='sent',receipt=?
                          WHERE id=? AND state='claimed'""", (message, f["id"])).rowcount
+        if ok:
+            db.execute("""UPDATE conversation_item_receipts SET state='received',updated=?,message_id=?
+                          WHERE file_id=? AND endpoint=? AND generation=?""",
+                       (time.time(), int(message), f["id"], row["endpoint"], paired))
         return {"allowed": ok == 1}
     # No automatic retries after an ambiguous send, including for a later batch member.
     if action != "fileClaim":
         return denied
     try:
         f = _next_claim(db, service, row)
-        if not f:
+        if not f or not receipt(f):
             return denied
         payload = _materialize(db, service, row, f, host)
     except Exception:
@@ -270,6 +309,8 @@ def telegram(db, service, row, host, action, data):
     if db.execute("UPDATE conversation_tool_files SET state='claimed' WHERE id=? AND state='ready'",
                   (f["id"],)).rowcount != 1:
         return denied
+    db.execute("""UPDATE conversation_item_receipts SET state='issued',updated=? WHERE
+                  file_id=? AND endpoint=? AND generation=?""", (time.time(), f["id"], row["endpoint"], paired))
     return {"allowed": True, "file": payload}
 
 
@@ -282,22 +323,39 @@ def workspace(db, service, subject, routes, body):
     try:
         f = db.execute("SELECT * FROM conversation_tool_files WHERE id=?", (body["id"],)).fetchone()
         row = db.execute("""SELECT * FROM conversation_turns WHERE id=? AND subject=?
-                         AND conversation=? AND state='answered' AND channel='web'""",
+                         AND conversation=? AND state='answered'""",
                          (f["turn"], subject, cursor["active"])).fetchone()
         if not row or not turns._current(db, row, routes, service=service):
+            conv.changed()
+        receipt = None
+        if db.execute("SELECT 1 FROM conversation_actions WHERE turn=?", (row["id"],)).fetchone():
+            from . import conversation_actions, conversation_web_items
+            action = conversation_web_items.verify(db, service, subject, body)
+            receipt = conversation_actions.ensure_receipt(db, action, "web", str(cursor["revision"]))
+            if receipt["file_id"] != f["id"] or receipt["turn"] != row["id"]:
+                conv.changed()
+        elif row["channel"] != "web":
             conv.changed()
         route = routes[row["endpoint"]]
         host = _entry(service, row, f)["host"]
         catalog.verify(service, subject, host, route["credential"])
-        if body.get("action") == "toolFileAck":
-            if f["state"] not in ("issued", "received") or body.get("sha256") != _entry(service, row, f)["digest"]:
+        ack = body.get("action") == "toolFileAck"
+        if ack:
+            if ((receipt or f)["state"] not in ("issued", "received")
+                    or body.get("sha256") != _entry(service, row, f)["digest"]):
                 conv.changed()
-            db.execute("UPDATE conversation_tool_files SET state='received' WHERE id=?", (f["id"],))
-            return {"received": True}
-        payload = _materialize(db, service, row, f, host)
-        if not turns._current(db, row, routes, service=service):
-            conv.changed()
-        db.execute("UPDATE conversation_tool_files SET state='issued' WHERE id=? AND state='ready'", (f["id"],))
+            payload = {"received": True}
+        else:
+            payload = _materialize(db, service, row, f, host)
+            if not turns._current(db, row, routes, service=service):
+                conv.changed()
+        state = "received" if ack else "issued"
+        if receipt:
+            db.execute("""UPDATE conversation_item_receipts SET state=?,updated=? WHERE action_id=? AND turn=?
+                AND revision=? AND endpoint='web' AND generation=? AND state!='received'""",
+                (state, time.time(), action["action_id"], row["id"], action["revision"], str(cursor["revision"])))
+        if row["channel"] == "web":
+            db.execute("UPDATE conversation_tool_files SET state=? WHERE id=? AND state!='received'", (state, f["id"]))
         return payload
     except Exception:
         conv.changed()

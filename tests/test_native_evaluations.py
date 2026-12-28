@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.support.native_actions import confirm, decide
+
 from agentbridge.core import conversation_tool_authoring as drafts
 from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_evaluations as tools
@@ -19,7 +21,12 @@ MATERIAL = "先核对合成输入，再汇总，最后标明不确定项。"
 GENERATE = "请生成助手草稿，材料为「" + MATERIAL + "」"
 
 
-def denied(c, key, args):
+def denied(c, key, args, *, decline=False):
+    if decline:
+        proposed, = c.call((key, args))
+        assert proposed["status"] == "confirmation_required"
+        assert decide(c, decision="reject")["state"] == "rejected"
+        return
     c.check()
     assert c.op("toolStep", **c.batch((key, args)))["mode"] == "stop"
 
@@ -37,8 +44,7 @@ def job(c, jid):
 def generate(c, monkeypatch):
     monkeypatch.setattr(c.service.skill_authoring.workbench, "_bound_completion", lambda *_: None)
     c.open(GENERATE)
-    result, = c.call((tools.GENERATE, dict(material=MATERIAL)))
-    c.finish("草稿生成任务已排队。")
+    result = confirm(c, (tools.GENERATE, dict(material=MATERIAL)))
     assert result["result"]["state"] == "queued" and "model_route" not in json.dumps(result)
     return result["result"]["job_id"]
 
@@ -47,9 +53,8 @@ def test_pending_cases_hold_version_and_original_unfinished_assertions(client):
     mine = seed(client)
     client.open(SAVE)
     assert pending(client, mine)["expected_version"] == 0
-    result, = client.call((tools.SAVE, dict(**mine, expected_version=0, value=VALUE)))
+    result = confirm(client, (tools.SAVE, dict(**mine, expected_version=0, value=VALUE)))
     assert result["result"]["version"] == 1 and result["result"]["count"] == 1
-    client.finish("已保存一题，尚未评测。")
     client.open("查看助手草稿“汇总演练”的待测题")
     saved = pending(client, mine)
     assert saved["cases"][0]["prompt"] == VALUE["cases"][0]["prompt"]
@@ -74,7 +79,7 @@ def test_pending_cases_never_accept_implied_or_raced_changes(client, monkeypatch
         assert client.op("check", **client.proof())["allowed"] is False
         return
     value = dict(VALUE, cases=[dict(VALUE["cases"][0], prompt="杜撰问题")]) if fault == "invented" else VALUE
-    denied(client, tools.SAVE, dict(**mine, expected_version=0, value=value))
+    denied(client, tools.SAVE, dict(**mine, expected_version=0, value=value), decline=fault not in ("stale", "unseen"))
     assert len(client.rows("SELECT * FROM skill_pending_cases")) == int(fault == "stale")
 
 
@@ -96,8 +101,7 @@ def test_set_and_remove_only_the_original_completed_evaluation(client, monkeypat
         return {"execution": "tool_free_completion", "text": "合计三。"}
     monkeypatch.setattr(bench, "_bound_completion", complete)
     client.open("请评测助手草稿“汇总演练”")
-    result, = client.call((drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="合成输入", contains=["合计"])])))
-    client.finish("评测已排队。")
+    result = confirm(client, (drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="合成输入", contains=["合计"])])))
     jid = result["result"]["job_id"]
     for _ in range(8):
         if not bench.run_once(None, bound_completion=complete):
@@ -107,10 +111,9 @@ def test_set_and_remove_only_the_original_completed_evaluation(client, monkeypat
         client.open("请清除助手草稿“汇总演练”的回归基线" if clear else "请设置助手草稿“汇总演练”的回归基线 " + jid)
         assert pending(client, mine)["regression_job_id"] == (jid if clear else None)
         assert job(client, jid)["state"] == "succeeded"
-        answer, = client.call((tools.REGRESSION, dict(**mine, job_id=None if clear else jid)))
+        answer = confirm(client, (tools.REGRESSION, dict(**mine, job_id=None if clear else jid)))
         assert answer["result"]["regression_job_id"] == (None if clear else jid)
         assert bool(bench.regression(OWNER, mine["draft_id"])) is not clear
-        client.finish("回归基线已更新。")
 
 
 @pytest.mark.parametrize("fault", ["material", "quote", "implicit", "disabled"])
@@ -120,7 +123,7 @@ def test_generation_requires_user_material_and_bound_executor(client, monkeypatc
     prompt = {"quote": "转述“请生成助手草稿”，材料为「" + MATERIAL + "」",
               "implicit": "是否" + GENERATE}.get(fault, GENERATE)
     client.open(prompt)
-    denied(client, tools.GENERATE, dict(material="不是原材料" if fault == "material" else MATERIAL))
+    denied(client, tools.GENERATE, dict(material="不是原材料" if fault == "material" else MATERIAL), decline=fault != "disabled")
     assert not client.rows("SELECT * FROM skill_jobs")
 
 
@@ -155,6 +158,9 @@ def test_generation_is_pinned_and_queued_job_cancel_is_idempotent(client, monkey
     batch = client.batch((tools.CANCEL, {"job_id": jid}))
     answer = client.op("toolStep", **batch)
     assert answer["mode"] == "continue" and client.op("toolStatus", **batch) == answer
+    assert client.rows("SELECT state FROM skill_jobs") == [{"state":"queued"}]
+    client.reply = answer
+    assert decide(client)["state"] == "completed"
     assert client.rows("SELECT state FROM skill_jobs") == [{"state":"canceled"}]
     assert len(client.rows("SELECT * FROM skill_authoring_events WHERE kind='job.canceled'")) == 1
 
@@ -170,7 +176,7 @@ def test_cancel_requires_exact_fresh_job_snapshot(client, monkeypatch, fault):
     if fault == "forged_origin":
         with store_transaction(client.store) as db:
             db.execute("UPDATE skill_jobs SET payload_json=json_remove(payload_json,'$.model_route')")
-    denied(client, tools.CANCEL, {"job_id": jid})
+    denied(client, tools.CANCEL, {"job_id": jid}, decline=fault == "wrong")
     assert not client.rows("SELECT * FROM skill_jobs WHERE state='canceled'")
 
 
@@ -180,9 +186,8 @@ def test_retry_requires_verifiable_response_on_this_attempt_and_original_route(c
     assert bench.run_once(None, bound_completion=lambda *_: {"text": "malformed"})
     client.open("请重试助手后台任务 " + jid)
     assert job(client, jid)["state"] == "failed"
-    result, = client.call((tools.RETRY, dict(job_id=jid)))
+    result = confirm(client, (tools.RETRY, dict(job_id=jid)))
     assert result["result"]["state"] == "queued"
-    client.finish("正在重试。")
     def timeout(*_):
         raise TimeoutError
     assert bench.run_once(None, bound_completion=timeout)
@@ -224,8 +229,7 @@ def test_generate_new_revision_uses_only_explicit_material_and_preserves_draft_i
     monkeypatch.setattr(bench, "_bound_completion", complete)
     client.open("请重新生成助手草稿“汇总演练”，材料为「" + MATERIAL + "」")
     client.call((drafts.GET, dict(draft_id=mine["draft_id"])))
-    answer, = client.call((tools.GENERATE, dict(**mine, material=MATERIAL)))
-    client.finish("已排队生成修订。")
+    answer = confirm(client, (tools.GENERATE, dict(**mine, material=MATERIAL)))
     assert bench.run_once(None, bound_completion=complete)
     assert seen == ["workspace"]
     assert bench.jobs(OWNER, answer["result"]["job_id"])["state"] == "succeeded"
@@ -248,7 +252,7 @@ def test_generate_cannot_silently_replace_a_draft(client, monkeypatch, fault):
         client.call((drafts.GET, dict(draft_id=mine["draft_id"])))
     if fault == "stale":
         mine["expected_revision"] = 2
-    denied(client, tools.GENERATE, dict(**mine, material=MATERIAL))
+    denied(client, tools.GENERATE, dict(**mine, material=MATERIAL), decline=fault not in ("stale","unseen"))
     assert not client.rows("SELECT * FROM skill_jobs")
 
 
@@ -257,5 +261,5 @@ def test_pending_trigger_negative_case_is_data_not_negative_management_intent(cl
     client.open("请保存助手草稿“汇总演练”的待测题「展示图像」，不应触发")
     pending(client, mine)
     negative = dict(prompt="展示图像", profile="use", kind="trigger_false", contains="", excludes="")
-    result, = client.call((tools.SAVE, dict(**mine, expected_version=0, value=dict(cases=[negative], repeats="1"))))
+    result = confirm(client, (tools.SAVE, dict(**mine, expected_version=0, value=dict(cases=[negative], repeats="1"))))
     assert result["result"]["count"] == 1

@@ -254,28 +254,21 @@ def open_card(store, service, account, body):
             ).fetchone()
             if not row or not conversation_decisions.permitted(db, service, row, {"audience": "web"}):
                 conv.changed()
-            view = body.get("context")
-            seen = dict(
-                conversation_context._validate(db, subject, cid, row["epoch"], status["revision"], view)
-            )
-            task = conversation_tasks.describe(db, service, row)
-            if (
-                not task
-                or (task.get("card") or {}).get("action") != "open"
-                or seen.get(ticket) != conversation_context._version(db, row, task["taskId"])
-                or not db.execute(
-                    """SELECT 1 FROM conversation_renderings WHERE turn=? AND version=?
-                        AND generation=? AND page=? AND window=? AND sequence<=?""",
-                    (
-                        row["id"],
-                        seen[ticket],
-                        str(status["revision"]),
-                        view.get("page", ""),
-                        view["window"],
-                        view.get("sequence", 0),
-                    ),
-                ).fetchone()
-            ):
+            if "actionId" in body:
+                from . import conversation_web_items
+                action = conversation_web_items.verify(db, service, subject, body)
+                task = conversation_tasks.describe(db, service, row, task_id=action["task_id"])
+            else:
+                view = body.get("context")
+                seen = dict(conversation_context._validate(db, subject, cid, row["epoch"], status["revision"], view))
+                task = conversation_tasks.describe(db, service, row)
+                if (not task or seen.get(ticket) != conversation_context._version(db, row, task["taskId"])
+                        or not db.execute("""SELECT 1 FROM conversation_renderings WHERE turn=? AND version=?
+                            AND generation=? AND page=? AND window=? AND sequence<=?""",
+                            (row["id"], seen[ticket], str(status["revision"]), view.get("page", ""),
+                             view["window"], view.get("sequence", 0))).fetchone()):
+                    conv.changed()
+            if not task or (task.get("card") or {}).get("action") != "open":
                 conv.changed()
             host = store._task_host(db, account["account_id"], subject, task["taskId"])
             iid = db.execute(

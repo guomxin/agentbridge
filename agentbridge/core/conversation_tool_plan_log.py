@@ -1,6 +1,5 @@
 """Bridge a verified OA → draft → Taihua terminal into the existing task coordinator."""
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 from . import conversation_tool_prepare as forms, conversation_worklog as log
 from .conversation_controls import enabled
@@ -32,16 +31,19 @@ def validate(service, owner, token, row, state, args, catalog):
     Never dispatch an arbitrary graph to a writer. The established task service
     retains its task binding, daily reservation, refresh and approval contract.
     """
-    if ("windows" in args or "sourceText" in args or not permitted(service, owner, token, state["route"])
+    if ("windows" in args or not permitted(service, owner, token, state["route"])
             or state.get("analysisTools")):
         raise PermissionError
     from .planning_catalog import discover_planning_catalog
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
         raise ValueError
-    today = datetime.fromtimestamp(row["created"], ZoneInfo("Asia/Shanghai")).date()
-    request = log.parse(state["view"]["prompt"], today=today)
-    if not request or request["profile"] != "fill":
+    sources = [step["stepKey"] for step in args["steps"][:-3]]
+    fields = args["steps"][-1].get("arguments", {})
+    if not sources or not set(sources) <= {"done", "sent"} or len(sources) != len(set(sources)):
         raise ValueError
+    if not fields.get("log_date") or set(fields) - {"log_date", "hours", "project"}:
+        raise ValueError
+    request = dict(profile="fill", collections=tuple(sources), **fields)
     expected = log.proposal_for(request)
     if args.get("schema_version", expected["schemaVersion"]) != expected["schemaVersion"]:
         raise ValueError
@@ -67,19 +69,17 @@ def validate(service, owner, token, row, state, args, catalog):
 def start(service, host, token, row, state, request):
     from . import conversation_media as media, conversation_pending as pending
     from . import conversation_tool_proposal as proposals, conversation_tool_trusted as trusted
-    from . import conversation_tools as native, conversation_task_views as views
+    from . import conversation_tools as native
 
     owner = row["subject"]
     group = native.Claim(row["id"], state["view"]["step"], [], row["snapshot"])
     with store_transaction(service.tasks) as db:
         accepted = proposals._claim(db, row)
-        claim = native.NativeEffect(accepted.row, service, host, token, group, accepted.message, accepted.run)
+        claim = native.NativeEffect(accepted.row, service, host, token, group, accepted.message, accepted.run,
+                                    state["actionId"])
         _require(claim.live(db) and not media.restricted(db, row["id"]))
-        ctx = claim.row["context"]
-        _require(ctx["selection"] in (None, "reply", "switch") and not ctx["selected"]
-                 and not any(ctx["options"].get(k) for k in ("businessOrigins", "listConflict", "digestSelection")))
         pending._workspace(db, owner, host, claim.row)
-        checked, item, day, authority = trusted._log(db, service, token, claim)
+        checked, item, day, authority = trusted._log(db, service, token, claim, request)
         _require(checked == request)
 
     def active():
@@ -88,16 +88,9 @@ def start(service, host, token, row, state, request):
             _require(claim.live(db) and pending._authority(service, db, owner) == authority)
             return True
 
-    state["private"]["planCommand"] = forms.LOG
     try:
-        decision = tasks._new_log(service, owner, host, token, claim, checked, item,
-                                  datetime.fromisoformat(day).date(), active)
-        if decision.get("requestedCard"):
-            with store_transaction(service.tasks) as db:
-                _require(claim.live(db))
-                views.request(db, service, row, decision["requestedCard"])
+        return tasks._new_log(service, owner, host, token, claim, checked, item,
+                              datetime.fromisoformat(day).date(), active)
     except ValueError as exc:
         # The task may already own the day. Never turn uncertainty into an argument retry.
         raise PermissionError from exc
-    state["private"]["preparationReply"] = decision["reply"]
-    return dict(status="succeeded", result=dict(submitted=False))

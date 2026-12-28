@@ -4,10 +4,11 @@ import json
 
 import pytest
 
+from tests.support.native_actions import confirm, decide
+from tests.support.web_items import present, post
+
 from agentbridge.core import conversation_tool_authoring as authoring
-from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_delivery as delivery
-from agentbridge.core import conversation_tool_drafts as drafts, conversations
-from agentbridge.core.store_transactions import store_transaction
+from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_drafts as drafts
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.test_native_authoring import OWNER, PROPOSAL, client, seed
 
@@ -33,7 +34,7 @@ def test_restore_is_new_revision(client):
     assert {t["name"] for t in reply["toolSession"]["tools"]} == {
         drafts.RESTORE, authoring.GET, authoring.LIST, authoring.INSPECT, "read_result"}
     inspect(client, item)
-    response, = client.call((drafts.RESTORE, dict(item, target_revision=1)))
+    response = confirm(client, (drafts.RESTORE, dict(item, target_revision=1)))
     assert response["result"]["revision"] == 3 and not response["result"]["published"]
     actual = store.get(OWNER, item["draft_id"])
     assert actual["bundle"]["resources"]["SKILL.md"] == PROPOSAL["instructions"]
@@ -44,7 +45,7 @@ def test_archive_only_the_intended_draft(client):
     item = seed(client)
     client.open("请归档" + TITLE)
     inspect(client, item)
-    response, = client.call((drafts.ARCHIVE, item))
+    response = confirm(client, (drafts.ARCHIVE, item))
     assert response["result"] == dict(status="archived", published_versions_unchanged=True)
     assert client.service.skill_authoring.get(OWNER, item["draft_id"])["state"] == "archived"
 
@@ -63,25 +64,24 @@ def test_export_delivers_only_to_owner_at_original_revision(client, monkeypatch,
     opened, = client.call((authoring.GET, {"draft_id": item["draft_id"]}))
     assert set(opened["result"]) == {"draft_id", "revision", "state", "name"}
     inspect(client, target)
-    response, = client.call((key, target))
+    response = confirm(client, (key, target))
     assert response["result"]["delivery"] == "pending"
     assert secret_marker not in repr(client.reply) and PROPOSAL["instructions"] not in repr(client.reply)
-    client.finish("本人草稿包已备妥，待领取。")
     if stale:
         store.save(OWNER, proposal=PROPOSAL, request_key="fixture:replacement", **target)
-    with store_transaction(client.store) as db:
-        routes = conversations.endpoints(db, OWNER)
-        page = conversations.view(db, OWNER, routes, service=client.service)
-        file, = page["messages"][-1]["toolFiles"]
-        body = dict(action="toolFile", id=file["id"], conversationId=page["activeId"], expectedRevision=page["revision"])
-        if stale:
-            with pytest.raises(WorkspaceConflictError):
-                delivery.workspace(db, client.service, OWNER, routes, body)
-            return
-        payload = delivery.workspace(db, client.service, OWNER, routes, body)
-        value = json.loads(base64.b64decode(payload["contentBase64"]))
-        assert value["format"] == ("agentskills.files.v1" if standard else "agentbridge.skill-draft.v1")
-        assert secret_marker in repr(value) and payload["contentType"] == "application/json"
+    row, body = next(pair for pair in present(client.service, OWNER) if pair[0]["kind"] == "file")
+    file, = row["toolFiles"]
+    if stale:
+        with pytest.raises(WorkspaceConflictError):
+            post(client.service, OWNER, body, action="toolFile", id=file["id"])
+        return
+    payload = post(client.service, OWNER, body, action="toolFile", id=file["id"])
+    value = json.loads(base64.b64decode(payload["contentBase64"]))
+    assert value["format"] == ("agentskills.files.v1" if standard else "agentbridge.skill-draft.v1")
+    assert secret_marker in repr(value) and payload["contentType"] == "application/json"
+    with pytest.raises(WorkspaceConflictError):
+        post(client.service, OWNER, body, action="toolFileAck", id=file["id"], sha256="bad")
+    assert post(client.service, OWNER, body, action="toolFileAck", id=file["id"], sha256=payload["sha256"])["received"]
 
 
 PACKAGE = {"format": "agentskills.files.v1", "files": {
@@ -94,7 +94,7 @@ def test_import_only_the_literal_user_package(client):
     client.open("请导入标准助手草稿\n```json\n" + json.dumps(PACKAGE, ensure_ascii=False) + "\n```")
     assert "toolSession" in client.reply, (client.reply.get("mode"), client.reply.get("directReply"))
     assert [t["name"] for t in client.reply["toolSession"]["tools"]] == [drafts.IMPORT_STANDARD]
-    receipt, = client.call((drafts.IMPORT_STANDARD, {"package_name": "helper-demo"}))
+    receipt = confirm(client, (drafts.IMPORT_STANDARD, {"package_name": "helper-demo"}))
     assert receipt["result"]["published"] is False
     actual = client.service.skill_authoring.get(OWNER, receipt["result"]["draft_id"])
     assert actual["bundle"]["resources"]["references/example.md"] == "独立参考材料"
@@ -126,10 +126,9 @@ def test_adopt_exact_successful_candidate_once(client, update):
     job, = client.call((authoring.JOBS, {"job_id": jid}))
     assert "candidate" not in job["result"]
     data = dict(draft, job_id=jid) if update else dict(job_id=jid)
-    receipt, = client.call((drafts.ADOPT, data))
+    receipt = confirm(client, (drafts.ADOPT, data))
     assert receipt["result"]["revision"] == (2 if update else 1)
     assert (receipt["result"]["draft_id"] == draft["draft_id"]) == update
-    client.finish("草稿已保存，尚未发布。")
     client.open("请采纳助手生成任务 " + jid + " 的候选为新草稿")
     client.call((authoring.JOBS, {"job_id": jid}))
     denied(client, drafts.ADOPT, {"job_id": jid})
@@ -156,7 +155,12 @@ def test_archive_requires_an_exact_owner_choice(client, fault):
         target = seed(client, "other")
     if fault == "stale":
         client.service.skill_authoring.save(OWNER, proposal=PROPOSAL, request_key="fixture:next", **item)
-    denied(client, drafts.ARCHIVE, target)
+    if fault in ("missing", "stale", "foreign"):
+        denied(client, drafts.ARCHIVE, target)
+    else:
+        proposed, = client.call((drafts.ARCHIVE, target))
+        assert proposed["status"] == "confirmation_required"
+        assert decide(client, decision="reject")["state"] == "rejected"
     assert client.service.skill_authoring.get(OWNER, item["draft_id"])["state"] == "editing"
 
 
@@ -198,5 +202,29 @@ def test_restore_cannot_substitute_revision(client):
             draft_id=item["draft_id"], expected_revision=revision, request_key="revision:" + str(revision))
     client.open("请恢复" + TITLE + "到第1版")
     inspect(client, item)
-    denied(client, drafts.RESTORE, dict(item, expected_revision=3, target_revision=2))
+    request, = client.call((drafts.RESTORE, dict(item, expected_revision=3, target_revision=2)))
+    assert request["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
     assert client.service.skill_authoring.get(OWNER, item["draft_id"])["revision"] == 3
+
+
+@pytest.mark.parametrize("key", [drafts.EXPORT, drafts.EXPORT_STANDARD])
+def test_generated_identity_is_not_user_contact_data(client, monkeypatch, key):
+    from uuid import UUID, uuid4
+
+    # A valid random v4 identifier can contain eleven consecutive decimal digits.
+    generated = UUID("afabcdef-bbbb-4bbb-8bbb-a13800000000")
+    ids = iter([uuid4(), generated])
+    monkeypatch.setattr("agentbridge.core.skill_authoring.uuid4", lambda: next(ids, uuid4()))
+    row = seed(client)
+    entry = dict(kind="authoring", key=key, ref=row["draft_id"], revision=1)
+    payload = drafts.payload(client.service, OWNER, entry)
+    assert "usr-" + generated.hex in payload["body"].decode()
+    client.service.skill_authoring.save(OWNER, **row, request_key="fixture:marker",
+        proposal=dict(PROPOSAL, instructions="内容中出现 usr-" + generated.hex))
+    with pytest.raises(PermissionError):
+        drafts.payload(client.service, OWNER, dict(entry, revision=2))
+    client.service.skill_authoring.save(OWNER, draft_id=row["draft_id"], expected_revision=2,
+        request_key="fixture:metadata", proposal=dict(PROPOSAL, standard_metadata=dict(name="usr-" + generated.hex)))
+    with pytest.raises(PermissionError):
+        drafts.payload(client.service, OWNER, dict(entry, revision=3))

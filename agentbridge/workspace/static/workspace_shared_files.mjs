@@ -10,7 +10,7 @@ function enabledEntry(state, feature) {
 export const sheetEntry = state => enabledEntry(state, "xlsxLookup");
 export const webpEntry = state => enabledEntry(state, "sharedWebp");
 
-export function sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage}) {
+export function sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage,control}) {
   const source = state.conversation;
   const used = message.role === "assistant" && message.contextUsage?.media;
   const current = file => state.conversation?.activeId === source.activeId
@@ -45,12 +45,13 @@ export function sharedFiles({node,message,document,state,api,getScope,refresh,to
       const scope = getScope();
       const live = () => scope.current() && !state.conversationBlocked &&
         state.conversation?.activeId === source.activeId && state.conversation.revision === source.revision &&
-        state.conversation.messages.some(m => m.seq === message.seq &&
-          m.toolFiles?.some(f => f.id === file.id && f.name === file.name && f.bytes === file.bytes));
+        (control ? control.current() : state.conversation.messages.some(m => m.seq === message.seq &&
+          m.toolFiles?.some(f => f.id === file.id && f.name === file.name && f.bytes === file.bytes)));
       if (!live()) return toast("文件所在会话已变化，请刷新。",true);
       download.disabled = true;
       try {
-        const body = {action:"toolFile",id:file.id,conversationId:source.activeId,expectedRevision:source.revision};
+        const body = {action:"toolFile",id:file.id,conversationId:source.activeId,expectedRevision:source.revision,
+          ...(control ? await control.fields() : {})};
         const result = await api("/api/conversations",{scope,method:"POST",csrf:true,timeoutMs:30000,body});
         if (!live()) return;
         if (result.id !== file.id || result.filename !== file.name)

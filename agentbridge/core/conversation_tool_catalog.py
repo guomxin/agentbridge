@@ -94,7 +94,7 @@ def domain(key):
         return "plans"
     if key in WATCH_KEYS:
         return "oa"
-    if key.startswith("agentbridge_operation_"):
+    if key.startswith("agentbridge_operation_") or key in {"agentbridge_interaction_get", "agentbridge_task_cancel"}:
         return "operations"
     prefix = key.partition("_")[0]
     return prefix if prefix in LABELS else "platform"
@@ -258,7 +258,7 @@ def _available(key, limits):
         return True
     from . import conversation_tool_oa as oa, conversation_tool_proposal as proposal
     local, preview, no_send = (limits.get(k) for k in ("noFetch", "previewOnly", "noSend"))
-    if limits.get("noHistory") and key in {"search_context", "read_context"}:
+    if limits.get("noHistory") and key in {"search_context", "read_context", "agentbridge_interaction_get", "agentbridge_task_cancel"}:
         return False
     if key in proposal.KEYS:
         return True  # Local preview still works without business access.
@@ -271,7 +271,7 @@ def _available(key, limits):
         if key == "agentbridge_task_plan_prepare":
             return False
         if local or preview:
-            if key in authoring.SINGLE_ONLY or key == "agentbridge_task_plan_cancel":
+            if key in authoring.SINGLE_ONLY or key in {"agentbridge_task_cancel", "agentbridge_task_plan_cancel"}:
                 return False
             if key in oa._MAY_MARK_READ or key.endswith("_session_status"):
                 return False
@@ -301,6 +301,10 @@ def definitions(service, subject, token, route, *, limits=None):
             for tool in _adapter(name).definitions(service, subject, token, route):
                 if not route.get(domain(tool["name"])):
                     raise PermissionError
+                if tool["name"] == "agentbridge_interaction_get" and (limits.get("noFetch") or limits.get("previewOnly")):
+                    fields = tool["parameters"]["properties"]
+                    tool = dict(tool, description="只读本人交互状态。", parameters=dict(
+                        tool["parameters"], properties={"taskRef": fields["taskRef"]}))
                 tools.append(tool)
     for switch, keys in (("files", FILE_KEYS), ("watches", WATCH_KEYS)):
         if route.get(switch) and any(route.get(domain(k)) for k in keys):
@@ -448,6 +452,10 @@ def validate(tools, key, args):
     if key in ("search_context", "read_context"):
         from . import conversation_tool_context
         return conversation_tool_context.validate(key, args)
+    if key == "agentbridge_interaction_get":
+        fields = tools[key]["parameters"]["properties"]
+        if args.keys() - fields.keys() or "action" in args and args["action"] not in fields["action"]["enum"]:
+            raise ValueError
     if domain(key) != "platform":
         _adapter_for_key(key).validate(key, args)
         return
@@ -555,7 +563,8 @@ def execute(service, host, token, row, state, key, args, call_id, check_current)
     if domain(key) == "database":
         return _adapter("database").execute(service, host, token, row, state, key, args, call_id,
                                             before_query=check_current)
-    if domain(key) in ASSISTANT_DOMAINS:
+    from . import conversation_tool_proposal
+    if domain(key) in ASSISTANT_DOMAINS or domain(key) == "operations" or key in conversation_tool_proposal.KEYS:
         return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id,
                                              check_current=check_current)
     if domain(key) != "platform":

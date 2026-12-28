@@ -52,10 +52,11 @@ def test_book_numbered_room_rechecks_availability_without_creating_a_meeting(lab
     day = datetime.fromtimestamp(created, ZoneInfo("Asia/Shanghai")).date().isoformat()
     assert fields["start_time"]["value"] == day + " 17:00"
     assert fields["end_time"]["value"] == day + " 18:00"
-    # The same reservation expressed another way must not open a second task.
+    # A distinct draft gets its own task and live room check.
     repeat = f"预约3号会议室，{day} 17:00 至 18:00"
     response, other = finish(lab, *propose(start, repeat, ROOM_TOOL))
-    assert not other and "未重复准备" in response
+    assert other and other != tid and "尚未提交" in response
+    assert checked == [("room-a", not busy)] * 2
 
 
 @pytest.mark.parametrize("text", ["请帮我预订一间会议室", "请预订明天下午的三号会议室"])

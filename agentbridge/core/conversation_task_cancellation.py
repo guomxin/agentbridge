@@ -71,9 +71,14 @@ def decide(db, subject, routes, body, service):
     """The Workspace POST is authenticated, CSRF-protected and already holds BEGIN IMMEDIATE."""
     from . import conversation_lifecycle as cards
 
+    action = None
+    if body.get("action") == "cancelItem":
+        from . import conversation_web_items
+        action = conversation_web_items.verify(db, service, subject, body)
     status = conv.cursor(db, subject)
     cid, ticket = status["active"], body.get("ticket")
-    proof, accept = body.get("proof"), body.get("confirm")
+    proof = body.get("proof")
+    accept = body["decision"] == "confirm" if action else body.get("confirm")
     if (not controls.enabled("task-actions") or not cid or cid != body.get("conversationId")
             or status["revision"] != body.get("expectedRevision") or not conv.available(db, cid, routes)
             or type(ticket) is not int or not 0 < ticket < 2**63 or type(accept) is not bool
@@ -83,21 +88,24 @@ def decide(db, subject, routes, body, service):
         ON t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
         WHERE t.subject=? AND t.conversation=? AND t.ticket=? AND t.state='answered'""",
         (subject, cid, ticket)).fetchone()
-    record = turn and _pending(db, turn["id"])
-    if not record or not hmac.compare_digest(proof, _proof(db, record, status["revision"])):
+    record = action or (turn and _pending(db, turn["id"]))
+    if not record or not action and not hmac.compare_digest(proof, _proof(db, record, status["revision"])):
         conv.changed()
     tid = record["task_id"]
     task = db.execute(tasks._JOIN + """ WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?""",
                       (tid, subject, cid, turn["epoch"])).fetchone()
-    if (not task or context._link(db, turn["id"]) != tid
+    if not task or not action and (context._link(db, turn["id"]) != tid
             or record["generation"] != _generation(routes, turn, task)):
         conv.changed()
     if accept:
         try:
             tasks._check(db, service, task)
             checked = cards._card(db, task)
-            source = _source(db, tid, record)
-            if not checked or checked[1] or not source or checked[0]["submission_id"] != source["submission_id"]:
+            if not checked or checked[1]:
+                conv.changed()
+            source = (service.field_submissions._select(db, checked[0]["submission_id"])
+                      if action else _source(db, tid, record))
+            if not source or checked[0]["submission_id"] != source["submission_id"]:
                 conv.changed()
             service.field_submissions._verify_integrity(source, include_values=False)
             card = _submission_from_row(source, include_values=False)
@@ -117,9 +125,19 @@ def decide(db, subject, routes, body, service):
                 host_instance_id=task["instance"], host_version=registration["host_version"], minimum_level="L3")
         except (ValueError, KeyError, PermissionError):
             conv.changed()
-    if db.execute("""UPDATE conversation_task_cancellations SET state=?
-        WHERE turn=? AND state='pending' AND expires>?""",
-        ("confirmed" if accept else "declined", turn["id"], time.time())).rowcount != 1:
+    if action:
+        now = time.time()
+        if db.execute("""UPDATE conversation_actions SET state=?,revision=revision+1,sealed=NULL,updated=?
+                WHERE action_id=? AND revision=? AND state='waiting' AND expires>?""",
+                ("canceled" if accept else "rejected", now, action["action_id"], action["revision"], now)).rowcount != 1:
+            conv.changed()
+        if accept:
+            db.execute("""UPDATE conversation_actions SET state='canceled',revision=revision+1,sealed=NULL,updated=?
+                WHERE task_id=? AND interaction_id=? AND kind IN ('card','cancellation') AND state='waiting'""",
+                (now, tid, task["current_interaction_id"]))
+    elif db.execute("""UPDATE conversation_task_cancellations SET state=?
+            WHERE turn=? AND state='pending' AND expires>?""",
+            ("confirmed" if accept else "declined", turn["id"], time.time())).rowcount != 1:
         conv.changed()
     if accept:
         if plan:
@@ -128,4 +146,9 @@ def decide(db, subject, routes, body, service):
                                             pending_only=True, connection=db)
         service.tasks.cancel_task(task_id=tid, user_subject=subject, reason="user_canceled_unsubmitted_task",
                                   causation_ref=task["current_interaction_id"], connection=db)
+        if action:
+            from .conversation_actions import record_effect
+            target = conv.digest(tid, task["current_interaction_id"])
+            record_effect(db, subject, action["action_id"], target, "agentbridge_task_cancel",
+                          action["request_hash"], state="completed")
     return {"canceled": accept}

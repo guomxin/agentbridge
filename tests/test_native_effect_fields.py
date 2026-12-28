@@ -5,6 +5,7 @@ import pytest
 
 from agentbridge.core import conversation_tool_authoring as author, conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_preferences as prefs, conversation_tool_proposal as forms
+from tests.support.native_actions import confirm
 from tests.support.native_tool_scenarios import OWNER
 from tests.test_native_authoring import client as editor, PROPOSAL, seed
 from tests.test_native_form_proposals import lab, shared_oa, start, open_proposals, ephemeral_key, _request, finish, current
@@ -43,36 +44,33 @@ def test_boolean_is_not_default_or_inferred_from_material():
     for value in ("false", 0, 1, None):
         with pytest.raises(ValueError):
             forms.validate(forms.prepare.KEYS[forms.TRIP], dict(mode="preview", has_direct_supervisor=value))
-    for prompt, args in [("请假申请，事由是没有直接上级", dict(reason="没有直接上级", has_direct_supervisor=False)),
-                         ("我没有直接上级，我有直接上级", dict(has_direct_supervisor=False)),
-                         ("是否有直接上级：否", {}), ("请假申请", dict(has_direct_supervisor=False))]:
-        with pytest.raises(forms.evidence.UnverifiedFields):
-            forms._form(forms.LEAVE, {}, args, prompt, 0)
-    form = forms._form(forms.LEAVE, {}, {}, "准备请假申请草稿", 0)
+    for value in (True, False):
+        candidate = forms._form(forms.LEAVE, {}, dict(has_direct_supervisor=value))
+        assert dict(candidate.ordinary)["has_direct_supervisor"] is value
+    form = forms._form(forms.LEAVE, {}, {})
     assert not form.ordinary
     preview = forms._preview(forms.LEAVE, {})["result"]
     assert "has_direct_supervisor" in preview["missingOnCard"]
 
 
-def test_multiple_slots_cannot_clip_or_misattribute_a_command():
-    a = "预览明天上午九点到十点的会议室"
-    b = "请预订后天上午九点到十点的会议室"
-    prompt = a + "；" + b
-    first = forms._form(forms.prepare.ROOM, {}, dict(mode="preview", sourceText=a), prompt, 0)
-    second = forms._form(forms.prepare.ROOM, {}, dict(mode="prepare", sourceText=b), prompt, 0)
+def test_multiple_slots_derive_only_from_typed_arguments():
+    args = dict(start_time="2026-10-21 09:00", end_time="2026-10-21 10:00")
+    first = forms._form(forms.prepare.ROOM, {}, dict(mode="preview", **args))
+    second = forms._form(forms.prepare.ROOM, {}, dict(args, mode="prepare", end_time="2026-10-21 11:00"))
     assert first.schedule != second.schedule
-    for text in ("不要" + b, "材料是“" + b + "”", "不要建卡；" + b, "翻译下面内容；" + b):
+    for extra in ({"sourceText": "准备会议"}, {"confirmed": True}, {"actionId": "fake"}, {"submitted": False}):
         with pytest.raises(ValueError):
-            forms._form(forms.prepare.ROOM, {}, dict(mode="prepare", sourceText=b), text, 0)
+            forms.validate(forms.prepare.KEYS[forms.prepare.ROOM], dict(mode="prepare", **args, **extra))
 
 
-def test_history_requires_original_turn_and_position():
+def test_history_requires_exact_typed_reference():
     item = dict(title="合成流程", kind="rowRef", position=2, ticket=1, historical=True, target="A")
     state = dict(private=dict(proposalRows=dict(a=item, b=dict(item, ticket=2, target="B"))))
-    assert forms.targets.target(state, "a", "rowRef", "撤回第一轮第二项流程") == "A"
-    for text in ("撤回第二轮第二项流程", "撤回第二项流程", "撤回第一轮第一项流程"):
+    assert forms.targets.target(state, "a", "rowRef") == "A"
+    assert forms.targets.target(state, "b", "rowRef") == "B"
+    for ref, kind in (("a", "applicationRef"), ("c", "rowRef"), ("", "rowRef")):
         with pytest.raises(ValueError):
-            forms.targets.target(state, "a", "rowRef", text)
+            forms.targets.target(state, ref, kind)
 
 
 def test_compare_original_draft_without_save(editor, monkeypatch):
@@ -101,7 +99,7 @@ def test_feedback_for_original_sample_after_revision(editor, monkeypatch):
     assert original["version"] == "draft:1"
     feedback = dict(skill_id=skill_id, profile="use", version=original["version"], rating="useful",
                     sampleRef=original["sampleRef"])
-    recorded, = c.call((prefs.FEEDBACK, feedback))
+    recorded = confirm(c, (prefs.FEEDBACK, feedback))
     assert recorded["result"]["version"] == "draft:1"
     with pytest.raises(ValueError):
         prefs.validate(prefs.FEEDBACK, dict(feedback, taskRef="e" * 32))
@@ -121,7 +119,7 @@ def test_shared_review_uses_named_opaque_recipient_and_never_grants(editor, monk
     person, = [item for item in result["result"]["items"] if item["name"] == "secondreader"]
     assert set(person) == {"name", "recipientRef"}
     c.call((author.INSPECT, dict(draft_id=target["draft_id"])))
-    reviewed, = c.call((author.SUBMIT, dict(**target, audienceRefs=[person["recipientRef"]],
+    reviewed = confirm(c, (author.SUBMIT, dict(**target, audienceRefs=[person["recipientRef"]],
                                            reason="合成送审", expected_report_job_id=None)))
     assert not reviewed["result"]["published"]
     entry, = c.rows("SELECT audience_json FROM skill_review_requests WHERE reason='合成送审'")
@@ -134,13 +132,14 @@ def test_legacy_catalog_never_advertises_unavailable_effect_arguments(editor, mo
     monkeypatch.setattr(plans, "_identity", lambda *a: {"scopes": ["oa:read"]})
     expected = {author.LIST: {"taskCode"}, author.SAVE: {"taskRef"}, author.SUBMIT: {"audienceRefs"},
                 author.INSPECT: {"proposal", "expected_revision"}, prefs.FEEDBACK: {"taskRef", "sampleRef"},
-                plans.PREPARE: {"windows", "previewRef", "sourceText"}}
+                plans.PREPARE: {"windows", "previewRef"}}
     for autonomous in (False, True, False):
         route = dict(editor.rule, autonomy=autonomous, plans=True, planManage=True, oa=True)
         tools = {item["name"]: item for adapter in (author, plans)
                  for item in adapter.definitions(editor.service, OWNER, editor.token, route)}
         for key, extras in expected.items():
             available = tools[key]["parameters"]["properties"].keys()
+            assert "sourceText" not in available
             assert extras & available == (extras if autonomous else set())
         assert ("$defs" in tools[author.INSPECT]["parameters"]) == autonomous
         if not autonomous:

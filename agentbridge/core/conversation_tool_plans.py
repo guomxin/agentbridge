@@ -6,12 +6,10 @@ from copy import deepcopy
 from pydantic import TypeAdapter
 
 from .chat_mirror import public_mirror_text
-from . import conversation_tool_plan_log as log, conversation_tool_effect_scope as scope
-from .conversation_oa_selection import ordinal
-from .conversation_tool_catalog import _tool, digest, unquoted
-from .conversation_tool_oa import _CONSENT, _consented, pin as oa_pin
+from . import conversation_tool_plan_log as log
+from .conversation_tool_catalog import _tool, digest
+from .conversation_tool_oa import pin as oa_pin
 from .conversation_worklog import _authority as plan_authority
-from .oa_query_temporal import normalize_oa_query_temporal
 from .planning_catalog import discover_planning_catalog, filter_planning_examples
 from .planning_policy import compile_temporal_constraints
 from .store_transactions import store_transaction
@@ -36,24 +34,6 @@ _HISTORY, _REPORT = "oa.workflow.history.query", "oa_history_report.v1"
 _LEGACY = "work_items_to_log_draft.v1"
 _SOURCES = {"oa.workflow.sent.list": "已发", "oa.workflow.done.list": "已办", _HISTORY: "历史"}
 _TRANSFORMS = {"merge_work_items.v1", "work_items_to_log_draft.v2", _LEGACY, _REPORT}
-_PERIODS = {"今天": "current_day", "今日": "current_day", "昨天": "previous_day", "昨日": "previous_day",
-            "前天": "day_before_yesterday", "上周": "previous_calendar_week", "上星期": "previous_calendar_week",
-            "本周": "current_calendar_week", "这周": "current_calendar_week",
-            "上月": "previous_calendar_month", "上个月": "previous_calendar_month",
-            "本月": "current_calendar_month", "这个月": "current_calendar_month"}
-_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
-_DATE_BASIS = re.compile(r"(处理|办理|发起|发出)(?:时间|日期)")
-_RANGE = re.compile(
-    r"(?P<period>" + "|".join(_PERIODS) + r")|(?:最近|近|过去)\s*(?P<days>[0-9一二三四五六七八九十百两]+)\s*天"
-    rf"|(?P<start>{_DATE})(?:\s*(?:至|到|~|～|—|-)\s*(?P<end>{_DATE}))?"
-)
-# Only the supported operation and source words may surround a date. A leftover
-# weekday, qualifier or filter could otherwise widen the range of a mark-read query.
-_PLAN_WORDS = re.compile(
-    r"请|帮我|为我|现在|直接|我要|我想|创建|生成|新建|启动|执行|运行|任务计划|持久计划|编排计划|只读计划|"
-    r"只读|一个|一次|一份|本人|我的|全部|所有|查询|查看|统计|汇总|整理|合并|预览|转换为|形成|"
-    r"OA|致远|系统|已办|已发|历史|事项|申请|流程|记录|列表|报告|工作日志|草稿|"
-    r"根据|按照|依据|基于|使用|以及|然后|[按的在将把并和与及为用以]|[\s,，。!！、:：；;]+", re.I)
 _ID = dict(type="string", minLength=16, maxLength=128)
 _V1 = "agentbridge.task-plan.proposal.v1"
 _VERSION = "agentbridge.task-plan.proposal.v2"
@@ -96,7 +76,7 @@ _TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
 _SINGLE = deepcopy(_TOOLS[PREPARE])
 _TOOLS[PREPARE]["parameters"]["properties"].update(
     windows=_TOOLS[PREVIEW]["parameters"]["properties"]["windows"],
-    previewRef=dict(type="string", pattern=r"^[a-f0-9]{64}$"), sourceText=scope.SOURCE)
+    previewRef=dict(type="string", pattern=r"^[a-f0-9]{64}$"))
 _TOOLS[PREPARE]["description"] += ("本人明确要求按多个时窗分别启动只读列表计划时，先 preview，"
                                    "再原样传 windows、同一方案和 previewRef。禁止跨窗复用已读同意。"
                                    "若目录允许且本人明确要求，可把单日日志填写卡作为末步，须按目录的完整依赖准备，不能提交。")
@@ -188,60 +168,7 @@ def validate(key, args):
             raise ValueError
 
 
-def _requested_range(prompt, accepted):
-    consent = _CONSENT.fullmatch(prompt.strip())
-    request = consent["request"] if consent else prompt
-    request = _DATE_BASIS.sub(" ", request)
-    matches = list(_RANGE.finditer(request))
-    if len(matches) != 1:
-        raise ValueError
-    match, = matches
-    prefix, suffix = request[:match.start()], request[match.end():]
-    if match["end"]:
-        prefix = prefix.rstrip().removesuffix("从")
-    if _PLAN_WORDS.sub("", prefix) or _PLAN_WORDS.sub("", suffix):
-        raise ValueError
-    if match["period"]:
-        temporal = {"kind": _PERIODS[match["period"]]}
-    elif length := match["days"]:
-        days = int(length) if length.isascii() else ordinal(length.replace("两", "二"))
-        temporal = {"kind": "rolling_days", "days": days}
-    else:
-        temporal = {"kind": "absolute_range", "start": match["start"], "end": match["end"] or match["start"]}
-    return normalize_oa_query_temporal(temporal, accepted_at=accepted)["absoluteRange"]
-
-
-_LAUNCH = re.compile(r"(?:请|帮我|为我|现在|直接|我要|我想|\s)*(?:创建并|生成并|新建并)?(?:启动|执行|运行)")
-_PLAN = re.compile(r"任务计划|持久计划|编排计划|只读计划")
-_MODIFIERS = re.compile(r"OA|致远|本人|我的|全部|所有|历史|已办|已发|事项|流程|列表|报告|"
-                        r"分别|逐窗|独立|分开|一个|一份|一次|只读|汇总|整理|统计|合并|"
-                        r"按照|从|[按的和与及、\s]", re.I)
-
-
-def _launch_authority(prompt):
-    """Bind a command to one plan; source/date modifiers may precede or follow it."""
-    stripped = _DATE_BASIS.sub("", _RANGE.sub("", prompt))
-    actions = list(_LAUNCH.finditer(stripped))
-    targets = list(_PLAN.finditer(stripped))
-    if (len(actions) != 1 or len(targets) != 1
-            or re.search(r"预览|不|(?<!分)别|未|禁止|取消|撤回|如果|假设|如何|是否|[?？]|吗", prompt)):
-        return False
-    action, target = actions[0], targets[0]
-    if action.start() >= target.end():
-        # The user may name a plan before requesting its launch. A mention
-        # of running history, preview, diagnostics etc. is never a launch.
-        prefix, suffix = stripped[:action.start()], stripped[action.end():]
-        return (not _MODIFIERS.sub("", _PLAN.sub("", prefix).strip("，,；; "))
-                and not suffix.strip("。,.，！! "))
-    # No other command, quote or query may supply the operative verb.
-    prefix = stripped[:action.start()].rstrip("，,；; ")
-    return not _MODIFIERS.sub("", prefix) and not _MODIFIERS.sub("", stripped[action.end():target.start()])
-
-
-def _proposal(service, owner, credential, row, state, args, *, wanted=None):
-    prompt = unquoted(state["view"]["prompt"]).strip()
-    if not _launch_authority(prompt):
-        raise ValueError
+def _proposal(service, owner, credential, row, state, args):
     catalog = _catalog(service, owner, credential, state["route"])
     revision = args["expected_revision"]
     if discover_planning_catalog(catalog)["catalogRevision"] != revision:
@@ -249,11 +176,6 @@ def _proposal(service, owner, credential, row, state, args, *, wanted=None):
     steps = serialize_task_plan_steps(_STEPS.validate_python(args["steps"], strict=True))
     seen = state["private"].get("contracts", {})
     selected = set()
-    bases = _DATE_BASIS.findall(prompt)
-    if len(bases) > 1:
-        raise ValueError
-    requested_basis = ("processed_at" if bases[0] in ("处理", "办理") else "initiated_at") if bases else None
-    step_bases = {}
     version = args.get("schema_version", _VERSION)
     history = any(s.get("capabilityName") == _HISTORY for s in steps)
     if version == _V1 or history:
@@ -282,8 +204,7 @@ def _proposal(service, owner, credential, row, state, args, *, wanted=None):
             selection = name
             if history:
                 allowed.update({"collection", "temporal"})
-                if (fields.get("collection") not in ("done", "sent") or "历史" not in prompt
-                        or not _consented(state["view"]["prompt"], state, fields)):
+                if fields.get("collection") not in ("done", "sent"):
                     raise ValueError
                 selection = "oa.workflow." + fields["collection"] + ".list"
             elif version == _V1:
@@ -291,32 +212,23 @@ def _proposal(service, owner, credential, row, state, args, *, wanted=None):
             if selection in selected or step.get("bindings") or set(fields) - allowed:
                 raise ValueError
             selected.add(selection)
-            default_basis = "processed_at" if selection == "oa.workflow.done.list" else "initiated_at"
-            if requested_basis and requested_basis != default_basis and not history:
-                raise ValueError
-            step_bases[step["stepKey"]] = requested_basis or default_basis
             if "limit" in fields and (type(fields["limit"]) is not int or not 1 <= fields["limit"] <= 1000):
                 raise ValueError
             service.user_grants.require_capability(owner, name, fields)
         elif fields:
             raise ValueError
-    if not selected or selected != {name for name, label in _SOURCES.items() if name != _HISTORY and label in prompt}:
+    if not selected:
         raise ValueError
     proposal = dict(schemaVersion=version, goal=args["goal"], steps=steps)
     accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    if wanted is None:
-        wanted = _requested_range(state["view"]["prompt"], accepted)
     if version == _V1:
-        fields = steps[0].get("arguments", {})
-        if (fields.get("start_date"), fields.get("end_date")) != (wanted["start"], wanted["end"]):
-            raise ValueError
         return proposal, _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
     proposal["constraints"] = args["constraints"]
     compiled, context = compile_temporal_constraints(proposal, accepted_at=accepted)
-    if not context or context["absoluteRange"] != wanted or context["stepDateBasis"] != step_bases:
+    if not context:
         raise ValueError
     # Preserve the accepted dates when a turn crosses local midnight before task creation.
-    compiled["constraints"] = {"temporal": {"kind": "absolute_range", **wanted}}
+    compiled["constraints"] = {"temporal": {"kind": "absolute_range", **context["absoluteRange"]}}
     if context["constraint"].get("date_basis"):
         compiled["constraints"]["temporal"]["date_basis"] = context["constraint"]["date_basis"]
     scopes = service.task_plan_required_scopes(compiled)
@@ -381,20 +293,9 @@ def _windows(service, owner, credential, row, state, args):
             or ref != digest([owner, row["id"], proposal])
             or any(step.get("capabilityName") == _HISTORY for step in proposal["steps"])):
         raise ValueError
-    request = _DATE_BASIS.sub(" ", state["view"]["prompt"])
-    request, separate = re.subn(r"分别|逐窗|分开|独立", " ", request)
-    matches = list(_RANGE.finditer(request))
     windows = proposal.pop("windows")
-    if (not separate or len(matches) != len(windows) or len(matches) < 2
-            or _PLAN_WORDS.sub("", _RANGE.sub(" ", request))):
-        raise ValueError
-    accepted = datetime.fromtimestamp(row["created"], timezone.utc).isoformat()
-    ranges = [_requested_range(match[0], accepted) for match in matches]
-    ordered = sorted(ranges, key=lambda r: r["start"])
-    if any(a["end"] >= b["start"] for a, b in zip(ordered, ordered[1:])):
-        raise ValueError
-    return [_proposal(service, owner, credential, row, state, dict(proposal, constraints=window), wanted=wanted)
-            for window, wanted in zip(windows, ranges, strict=True)]
+    return [_proposal(service, owner, credential, row, state, dict(proposal, constraints=window))
+            for window in windows]
 
 
 def preflight(service, subject, credential, row, state, key, args):
@@ -405,7 +306,7 @@ def preflight(service, subject, credential, row, state, key, args):
             or not state["route"].get("autonomy") and not topic(prompt) and state.get("domain") != "plans"):
         raise PermissionError
     _identity(service, subject, credential)
-    if key in SINGLE_ONLY and (state["route"].get("planManage") is not True or state["private"].get("planCommand")):
+    if key in SINGLE_ONLY and state["route"].get("planManage") is not True:
         raise PermissionError
     if key == PREVIEW:
         return _preview(service, subject, credential, row, state, args)
@@ -413,25 +314,17 @@ def preflight(service, subject, credential, row, state, key, args):
         if log.requested(args):
             return log.validate(service, subject, credential, row, state, args,
                                 _catalog(service, subject, credential, state["route"]))
-        if "sourceText" in args:
-            if "windows" in args or not state["route"].get("autonomy"):
-                raise ValueError
-            state = dict(state, view=dict(state["view"], prompt=scope.select(prompt, args["sourceText"])))
         if "windows" in args:
             return _windows(service, subject, credential, row, state, args)
         return _proposal(service, subject, credential, row, state, args)
-    if key == CANCEL:
-        if not re.fullmatch(r"(?:请|帮我|为我|现在|\s)*(?:取消|停止|终止)\s*(?:我的|这个|该)?(?:任务|持久)?计划"
-                            r"(?:编号)?[\s:：]*" + re.escape(args["plan_id"]) + r"[。！!\s]*", prompt):
-            raise ValueError
     if key == GET and args["plan_id"] not in state["private"].get("planIds", ()) and args["plan_id"] != state["private"].get("planId"):
         if not re.search(r"(?<![a-zA-Z0-9_-])" + re.escape(args["plan_id"]) + r"(?![a-zA-Z0-9_-])", prompt):
             raise ValueError
 
 
-def _start(service, host, row, proposal, identity, check_current, *, suffix=""):
+def _start(service, host, row, proposal, identity, check_current, action_id):
     subject = row["subject"]
-    key = "shared-plan:" + row["id"] + suffix
+    key = "shared-plan:" + action_id
     check_current()
     with store_transaction(service.tasks) as db:
         endpoint = db.execute("""SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=?
@@ -506,6 +399,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if state["binding"] != {k: host[k] for k in state["binding"]}:
         raise PermissionError
     validated = preflight(service, owner, credential, row, state, key, args)
+    if key in SINGLE_ONLY and not state.get("confirmed"):
+        raise PermissionError
     private = state["private"]
     if key == PREVIEW:
         if ("windows" in args and validated["compiled"] and state["route"].get("planManage")
@@ -530,23 +425,21 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             if log.requested(args):
                 check_current()
                 return log.start(service, host, credential, row, state, validated)
-            private["planCommand"] = key
             if "windows" in args:
                 ids = private["planIds"] = []
                 plans = []
                 for index, pair in enumerate(validated):
-                    pid = _start(service, host, row, *pair, check_current, suffix=f":{index}")
+                    pid = _start(service, host, row, *pair, check_current, state["actionId"] + f":{index}")
                     ids.append(pid)
                     plans.append(_status(_get(service, owner, credential, pid)))
                 return dict(status="succeeded", result=dict(independent=True, plans=plans))
-            pid = _start(service, host, row, *validated, check_current)
+            pid = _start(service, host, row, *validated, check_current, state["actionId"])
             private["planId"] = pid
         else:
             pid = args["plan_id"]
         plan = _get(service, owner, credential, pid)
         if key == CANCEL and plan["state"] in ACTIVE_PLAN_STATES:
             check_current()
-            private["planCommand"] = key
             service.cancel_task_plan(user_subject=owner, plan_id=pid)
             plan = _get(service, owner, credential, pid)
         return {"status": "succeeded", "result": {"plan": _status(plan)}}

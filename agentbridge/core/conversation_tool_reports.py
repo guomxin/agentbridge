@@ -3,7 +3,6 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
-import re
 import time
 from uuid import uuid4
 
@@ -24,7 +23,6 @@ MESSAGES = {
     "DATABASE_REPORT_INTENT_REQUIRED": "仅在本人明确要求导出或领取 CSV 时操作。本次请求未执行。",
     "DATABASE_REPORT_REFERENCE_REQUIRED": "请明确本次要导出的查询结果或要领取的报告。",
     "DATABASE_REPORT_UNAVAILABLE": "原查询引用或报告已失效。若要重新查询并导出，请明确说明。",
-    "DATABASE_REPORT_SCOPE_REQUIRED": "原查询仅返回部分数据。请确认是否按原条件导出全部匹配行。",
 }
 _KEYS = {EXPORT: ("queries", "queryRef"), DOWNLOAD: ("reports", "reportRef")}
 SCHEMAS = {cap: dict(type="object", required=[field], additionalProperties=False,
@@ -105,70 +103,21 @@ def original_sql(state, item):
     return item.get("arguments", {}).get("sql", "")
 
 
-def _request(prompt):
-    # Ignore quoted examples, pasted instructions and SQL literals. A request
-    # to retrieve an existing file does not authorize another database query.
-    from .conversation_tool_catalog import statement, unquoted
-    text = unquoted(prompt)
-    if sql := statement(text):
-        text = text.partition(sql)[0]
-    return re.sub(r"\s+", "", text)
-
-
-def requires_reference(prompt):
-    """An unspecified previous query is never authority to invent a new one."""
-    from .conversation_tool_catalog import statement
-    if statement(prompt):
-        return False
-    text = _request(prompt)
-    if not re.search("导出|生成|领取|下载|取回", text):
-        return False
-    if re.fullmatch(r"(?:请|帮我|麻烦|把|将)*(?:导出|生成|领取|下载|取回)?(?:数据库)?的?(?:查询)?的?(?:结果)?"
-                    r"(?:导出|生成)?(?:为|成|到)?(?:CSV)?(?:文件)?[。！!]*", text, re.I):
-        return True
-    if re.search("(?:不|别|勿|无需|禁止).{0,4}重(?:新)?查", text):
-        return True
-    return bool(re.search("刚才|刚刚|上次|上一轮|之前|此前|上一个|那份|原文件", text)
-                and not re.search("重新查|再查|重查", text))
-
-
-def _intent(prompt, cap):
-    text = _request(prompt)
-    if re.search(r"(?:只|仅)(?:查|读(?!SQL|数据库)|看|预检)|(?:不|别|勿|禁止|无需|取消|拒绝|暂缓|停止)[^，。,！!]{0,8}(?:导出|生成|制作|文件|CSV)"
-                 r"|如何|怎么|能否|是否|可否|如果|假设|解释|引用|转述|复述|示例|翻译|提示词|提到|原话|[?？吗]"
-                 r"|转发|转交|(?:发给|发送到|发送给)(?!我)", text, re.I):
-        return False
-    export = re.search(r"导出|(?:生成|制作).{0,10}CSV", text, re.I)
-    if cap == EXPORT:
-        return bool(export and not re.search(r"(?:不|勿|禁止|无需|别).{0,4}(?:重查|重新查)", text))
-    return bool((export or re.search("下载|领取|取回|取件|发给我|重发", text)) and not re.search(
-        r"(?:只|仅)(?:生成|导出)|(?:不|别|禁止|无需|勿).{0,5}(?:发|交付|领取|下载)", text))
-
-
 def require_original(state, row, args):
     if state["route"].get("reports") is not True:
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
-    cap = args["capability"]
-    prompt = state["view"]["prompt"]
-    if not _intent(prompt, cap):
-        raise DatabaseRejected("DATABASE_REPORT_INTENT_REQUIRED")
     item = original(state, args)
-    if not item or cap == EXPORT and item["turn"] == row.get("id") and requires_reference(prompt):
+    if not item:
         raise DatabaseRejected("DATABASE_REPORT_REFERENCE_REQUIRED")
     if time.time() >= item["expires"]:
         raise DatabaseRejected("DATABASE_REPORT_UNAVAILABLE")
-    if item["turn"] != row.get("id"):
-        kind, field = _KEYS[cap]
-        siblings = _resume(state)[kind]
-        if len(siblings) > 1 and args["arguments"][field] not in prompt:
-            raise DatabaseRejected("DATABASE_REPORT_REFERENCE_REQUIRED")
-    if cap == EXPORT and item["public"]["partial"] and not re.search("全部|所有|完整|全量|按原条件", _request(prompt)):
-        raise DatabaseRejected("DATABASE_REPORT_SCOPE_REQUIRED")
     return item
 
 
 def execute(service, row, state, db, args, grant, record, recheck):
     cap = args["capability"]
+    if not state.get("confirmed"):
+        raise DatabaseRejected("DATABASE_REPORT_INTENT_REQUIRED")
     item = require_original(state, row, args)
     owner, sid, query = row["subject"], item["source_id"], item["query_capability"]
     if (item["binding"] != _binding(row, sid, grant, record["revision"])

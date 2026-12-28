@@ -13,6 +13,7 @@ from agentbridge.core import conversation_tool_links as links
 from agentbridge.core import conversation_tool_analysis as analysis
 from agentbridge.database.independent import DatabaseRejected, IndependentDatabase
 from tests.database_fixtures import configured_source
+from tests.support.native_actions import confirm, decide
 from tests.test_native_cross_endpoint import ENDS, conversation
 from tests.test_native_multisource import shared, _group, ASSET, LINK, SEARCH, ALARM, OA, _result
 from tests.test_native_context_decisions import client, _new_document, _project
@@ -303,7 +304,9 @@ def test_export_uses_unique_visible_hierarchy(reports, words, allowed):
     ref = tree["result"]["items"][2]["departmentRef"]
     with patch.object(reports.service, "invoke", side_effect=lambda **kw: _report(reports, **kw)) as invoke:
         answer, = reports.call((files.ADDRESS, dict(source="department_members", departmentRef=ref)))
+        assert answer["status"] == "confirmation_required" and not invoke.called
         if allowed:
+            answer = decide(reports)["result"]
             assert answer["status"] == "succeeded" and invoke.call_args.kwargs["arguments"]["department_id"] == "3"
         else:
             assert answer["status"] == "confirmation_required" and not invoke.called
@@ -313,7 +316,7 @@ def test_export_uses_unique_visible_hierarchy(reports, words, allowed):
 def test_asset_alias_has_one_consistent_interpretation(reports, name, kind):
     reports.open("请导出智慧照明" + name + "为 CSV")
     with patch.object(reports.service, "invoke", side_effect=lambda **kw: _report(reports, **kw)) as invoke:
-        answer, = reports.call((files.REPORT, dict(report_type="asset_inventory", asset_type=kind)))
+        answer = confirm(reports, (files.REPORT, dict(report_type="asset_inventory", asset_type=kind)))
         assert answer["status"] == "succeeded" and invoke.call_args.kwargs["arguments"]["asset_type"] == kind
 
 
@@ -500,9 +503,11 @@ def test_platform_inspection_does_not_block_a_multisource_first_group(shared, mo
 def test_reviewed_platform_metadata_complete_and_separate_from_side_effects():
     from agentbridge.core import conversation_tool_proposal as proposal
 
-    assert {spec["name"] for spec in catalog._BASE} <= scope._PLATFORM_READS
-    assert not (catalog.FILE_KEYS | catalog.WATCH_KEYS | oa.SINGLE_ONLY | set(proposal.KEYS)) & scope._PLATFORM_READS
-    assert "inspect_material" not in scope._PLATFORM_READS
+    platform = {spec["name"] for spec in catalog._BASE}
+    assert all(catalog.domain(key) == "platform" for key in platform)
+    effects = catalog.FILE_KEYS | catalog.WATCH_KEYS | oa.SINGLE_ONLY | set(proposal.KEYS)
+    assert not effects & platform
+    assert all(not scope.independent(dict(key=key, args={})) for key in effects | {"inspect_material"})
 
 
 def test_search_whole_phrases_segmented_and_new_terms(shared, monkeypatch):

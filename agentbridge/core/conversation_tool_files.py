@@ -11,7 +11,6 @@ from agentbridge.adapters.seeyon_documents import _certificate_title
 from agentbridge.adapters.smartlight import SMARTLIGHT_REPORT_EXPORT_CAPABILITY
 
 from . import conversation_tool_field as field, conversation_tool_oa as oa
-from .conversation_oa_selection import ordinal
 from .conversation_tasks import _authorize
 from .conversation_tool_catalog import _tool, digest, domain
 from .conversation_tool_oa_results import resolve
@@ -29,18 +28,18 @@ _CAPABILITIES = {ADDRESS: ADDRESSBOOK_EXPORT_CAPABILITY, REPORT: SMARTLIGHT_REPO
 _CERT_TYPES = {"software_copyright_certificate", "patent_certificate"}
 _REF = dict(type="string", minLength=32, maxLength=32, pattern="^[a-f0-9]{32}$")
 _REPORTS = {
-    "alarm_analysis": ("smartlight_alarm_analysis", "告警|报警"),
-    "lamp_alarm_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
-    "leakage_analysis": ("smartlight_lamp_alarm_analysis", "单灯"),
-    "asset_inventory": ("smartlight_asset_search", "资产|设施|清单|台账"),
-    "inspection_progress": ("smartlight_inspection_task_detail", "巡检"),
-    "energy_records": ("smartlight_energy_record_list", "能耗|用电"),
-    "energy_analysis": ("smartlight_energy_analysis", "能耗|用电"),
-    "lamp_survey_records": ("smartlight_lamp_survey_records", "单灯|灯杆"),
-    "rtu_leakage_alarms": ("smartlight_rtu_leakage_alarm_list", "漏电"),
-    "rtu_leakage_analysis": ("smartlight_rtu_leakage_analysis", "漏电"),
-    "inspection_logs": ("smartlight_inspection_log_list", "巡检日志|巡检统计"),
-    "maintenance_records": ("smartlight_maintenance_record_list", "检修|维修"),
+    "alarm_analysis": "smartlight_alarm_analysis",
+    "lamp_alarm_analysis": "smartlight_lamp_alarm_analysis",
+    "leakage_analysis": "smartlight_lamp_alarm_analysis",
+    "asset_inventory": "smartlight_asset_search",
+    "inspection_progress": "smartlight_inspection_task_detail",
+    "energy_records": "smartlight_energy_record_list",
+    "energy_analysis": "smartlight_energy_analysis",
+    "lamp_survey_records": "smartlight_lamp_survey_records",
+    "rtu_leakage_alarms": "smartlight_rtu_leakage_alarm_list",
+    "rtu_leakage_analysis": "smartlight_rtu_leakage_analysis",
+    "inspection_logs": "smartlight_inspection_log_list",
+    "maintenance_records": "smartlight_maintenance_record_list",
 }
 _ADDRESS_FIELDS = {
     "person_search": {"query"},
@@ -140,7 +139,7 @@ def validate(key, args):
         kind = args["report_type"]
         if kind not in _REPORTS:
             raise ValueError
-        field.validate(_REPORTS[kind][0], {k: v for k, v in args.items() if k != "report_type"})
+        field.validate(_REPORTS[kind], {k: v for k, v in args.items() if k != "report_type"})
         if kind == "inspection_progress" and {"clockin_user", "has_issues"} & args.keys() and not args.get("detail_date"):
             raise ValueError
     else:
@@ -190,18 +189,6 @@ def preflight(service, subject, credential, row, state, key, args):
         _certificates(state, key, args)
     _require(service, subject, credential, key, data)
     return data
-
-
-# A request to explain, quote, defer or forbid delivery is never consent.
-_UNCLEAR = re.compile(
-    r"不|别|勿|禁止|拒绝|无需|取消|停止|暂缓|只查|仅查|只看|仅看|如果|假如|能否|是否|怎么|如何|"
-    r"可否|吗|举例|例如|示例|引用|原话|翻译|复述|提示词|说明一下|解释|为什么|什么是|转发|转交|"
-    r"发给(?!我)|发送给(?!我)|[?？“”‘’「」『』`'\"\n]"
-)
-
-
-def _text(value):
-    return "".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 def named_certificates(text, candidates):
@@ -254,159 +241,6 @@ def certificate_positions(answer, candidates):
             return {}
         positions[ref] = int(match[1])
     return positions if positions.keys() == named_certificates(answer, candidates) else {}
-
-
-def _shown_selection(prompt, shown):
-    """Verify the host's selection against sealed display positions, never search ranks."""
-    if not shown or re.search(r"[0-9]\s+[0-9]", prompt):
-        return []
-    text = _text(prompt).rstrip("。!")
-    command = r"(?:请|麻烦)?(?:帮我)?(?:下载|取件|发给我|发送给我)"
-    target = r"(?:刚才|上次|上面|上一轮)?的?(?:oa)?(?:证照|专利|软著|证书)?(?:清单|列表)?(?:中|里)?的?"
-    match = re.fullmatch(command + target + r"(.+)", text)
-    if not match:
-        return []
-    choice = match[1]
-    # Match version tokens as whole tokens, with a single candidate only.
-    if re.fullmatch(r"v\d+(?:\.\d+){0,5}", choice):
-        version = re.compile(r"(?<![a-z0-9])" + re.escape(choice) + r"(?![a-z0-9]|\.\d)")
-        matches = [ref for ref, item in shown.items() if version.search(_text(item["title"]))]
-        return matches if len(matches) == 1 else []
-    if fragment := re.fullmatch(r"(?:文件名|标题)?(?:包含|含有|含)(.{2,120}?)的(?:那|这)?(?:一)?份", choice):
-        matches = [ref for ref, item in shown.items()
-                   if any(fragment[1] in _text(item[k]) for k in ("title", "filename"))]
-        return matches if len(matches) == 1 else []
-    positions = {source.get("displayPosition"): ref for ref, source in shown.items()}
-    if len(positions) != len(shown) or positions.keys() != set(range(1, len(shown) + 1)):
-        return []
-    excepted = re.fullmatch(r"除了?(.+?)以?外,?(?:其余|其他|剩余)?(?:的)?(?:全部|所有|都要)?", choice)
-    group = excepted[1] if excepted else choice
-    number = r"[0-9一二三四五六七八九十百]+"
-    if not re.fullmatch(rf"第{number}(?:[份个项件]?[、,和及]第?{number})*[份个项件]", group):
-        return []
-    try:
-        refs = [positions[ordinal(n)] for n in re.findall(number, group)]
-    except (KeyError, ValueError):
-        return []
-    if len(set(refs)) != len(refs):
-        return []
-    return ([positions[p] for p in sorted(positions) if positions[p] not in refs] if excepted else refs)
-
-
-def _named_entry(prompt, state, kind, ref):
-    """Only a unique named path in the returned hierarchy can resolve a tie."""
-    source = resolve(state, ref, kind)
-    name = _text(source.get("name") or "")
-    if not name or name not in prompt:
-        return False
-    entries = state["private"]["oa"]
-    candidates = {key: value for key, value in entries.items() if value["kind"] == kind
-                  and name == _text(value.get("name") or "")}
-    if len(candidates) == 1:
-        return True
-    scores = {}
-    for key, entry in candidates.items():
-        depth, seen = 0, {key}
-        prefix = prompt[:prompt.find(name)]
-        while parent := entry.get("parentRef"):
-            if parent in seen:
-                return False
-            seen.add(parent)
-            entry = resolve(state, parent, kind)
-            label = _text(entry.get("name") or "")
-            if not label:
-                break
-            match = re.search(re.escape(label) + r"(?:下属|下级|旗下|的|/|>|-|·)*$", prefix)
-            if not match:
-                break
-            depth += 1
-            prefix = prefix[:match.start()]
-        scores[key] = depth
-    return (prompt.count(name) == 1 and scores[ref] > 0
-            and all(score < scores[ref] for key, score in scores.items() if key != ref))
-
-
-def _address_intent(prompt, args, state):
-    source = args["source"]
-    private = source == "private_contacts" or args.get("group_type") == "private"
-    if private != bool(re.search("私人|私有|私密", prompt)):
-        return False
-    if not re.search("通讯录|联系人|成员|名单", prompt) or _text(args.get("query", "")) not in prompt:
-        return False
-    if args.get("search_type") == "all" and not re.search("综合|全部字段|全字段", prompt):
-        return False
-    if args.get("include_descendants") and not re.search("下属|下级|子部门", prompt):
-        return False
-    if source == "private_contacts" and not args.get("query") and not args.get("groupRef"):
-        return bool(re.search("全部|所有|完整", prompt))
-    for ref in ("departmentRef", "groupRef"):
-        if ref in args and not _named_entry(prompt, state, ref, args[ref]):
-            return False
-    return True
-
-
-def _report_intent(prompt, args):
-    kind = args["report_type"]
-    if kind == "asset_inventory":
-        types = {key for key, labels in field.ASSET_LABELS.items() if re.search(labels, prompt, re.I)}
-        if (types != {args["asset_type"]} or re.search("告警|报警|漏电|检修|维修|能耗|巡检|电测", prompt)):
-            return False
-    elif not re.search(_REPORTS[kind][1], prompt, re.I):
-        return False
-    if kind in ("lamp_alarm_analysis", "leakage_analysis") and (
-            not re.search("告警|报警", prompt) or "漏电" in prompt):
-        return False
-    if kind == "alarm_analysis" and re.search("单灯|漏电", prompt):
-        return False
-    for name in ("keyword", "group", "overhaul_user", "clockin_user", "alarm_type"):
-        if name in args and _text(args[name]) not in prompt:
-            return False
-    days = re.search(r"(?:最近|近|过去)([0-9一二三四五六七八九十百]+)天", prompt)
-    if days:
-        try:
-            length = int(days[1]) if days[1].isascii() else ordinal(days[1])
-        except ValueError:
-            return False
-        if args.get("last_days") != length:
-            return False
-    return True
-
-
-def _requested(text, state, key, args):
-    prompt = _text(text)
-    if _UNCLEAR.search(text) or _UNCLEAR.search(prompt) or len(prompt) > 4096:
-        return False
-    command = r"(?:^|请|帮我|麻烦|我要|我想|需要|直接|并|然后|顺便|同时|准备|[,。!])"
-    if key in (ONE, MANY):
-        if not re.search(command + r"(?:下载|取件|发给我|发送给我|(?:把|将).+(?:下载|发给我|发送给我))", prompt):
-            return False
-        candidates, _ = _certificates(state, key, args)
-        refs = [args["candidateRef"]] if key == ONE else args["candidateRefs"]
-        if state["route"].get("autonomy"):
-            shown = state["private"].get("resume", {}).get("oa", {}).get("certificates", {})
-            if selected := _shown_selection(text, shown):
-                return refs == selected
-        return set(refs) == named_certificates(text, candidates)
-    if not re.search(command + r"(?:导出|(?:把|将).+导出)", prompt):
-        return False
-    return _address_intent(prompt, args, state) if key == ADDRESS else _report_intent(prompt, args)
-
-
-def _effect_slot(row, state, key, args):
-    """A separate effect needs a separate request. Filters cannot mint extra files."""
-    text = row["prompt"]
-    if not state["route"].get("autonomy") or key in (ONE, MANY):
-        return 0 if _requested(text, state, key, args) else None
-    if (_UNCLEAR.search(text) or _UNCLEAR.search(_text(text)) or len(text) > 4096
-            or re.search(r"取消|或者|还是|改为|作废|假设|以下|如下|示范|二选一|转述", text)):
-        return None
-    # Keep each request's parameters together. Never pair the subject of
-    # the first export with e.g. the date of a second export.
-    parts = re.split(r"[。;；]|(?:[,，]?(?:然后|同时|顺便|再|另|并)|[,，])(?=(?:请)?导出)", text)
-    for slot, part in enumerate(parts):
-        if _requested(part.strip(), state, key, args):
-            return slot
-    return None
 
 
 def _prepare(service, subject, key, state, args):
@@ -474,27 +308,13 @@ def execute(service, host, credential, row, state, key, args, call_id):
     if route["host"] != host["agentHost"]:
         raise PermissionError
     data = preflight(service, subject, credential, row, state, key, args)
-    slot = _effect_slot(row, state, key, args)
-    if slot is None:
-        return {"status": "confirmation_required",
-                "nextStep": "请本人明确要求导出并指定来源和筛选条件，或从已显示的清单中明确选择证照。"}
+    if not state.get("confirmed"):
+        raise PermissionError
     pin = oa.pin if system == "oa" else field.pin
     before = pin(service, subject, credential, {system: True})
     family = key if key in _CAPABILITIES else "certificates"
     target = data if key in _CAPABILITIES else sorted(s["download_id"] for s in _certificates(state, key, args)[1])
-    reference = digest([row["subject"], row["id"], row["endpoint"], family, target])
-    receipts = state["private"].setdefault("fileReceipts", {})
-    # Older in-flight turns used one slot per family. Keep those frozen.
-    receipt_key = family if not route.get("autonomy") or family in receipts else f"{family}/{slot}"
-    previous = next((r for r in receipts.values() if r["reference"] == reference), None)
-    if previous:
-        if previous["authority"] != before:
-            raise PermissionError
-        return previous["result"]
-    if receipt_key in receipts:
-        if not route.get("autonomy"):
-            raise PermissionError
-        return {"status": "confirmation_required", "nextStep": "该项已按原条件处理。请明确另一份文件的条件。"}
+    reference = digest([subject, state["actionId"], row["endpoint"], family, target])
     try:
         payload = (_export(service, host, row, key, data, reference) if key in _CAPABILITIES
                    else _prepare(service, subject, key, state, args))
@@ -524,5 +344,4 @@ def execute(service, host, credential, row, state, key, args, call_id):
         # Once the call has started a validation error can no longer be treated
         # as a correctable model argument that invites another execution.
         raise RuntimeError("Unconfirmed file preparation outcome") from exc
-    receipts[receipt_key] = dict(reference=reference, authority=before, result=result)
     return result

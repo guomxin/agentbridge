@@ -203,54 +203,66 @@ export class TelegramReferenceReply {
         source.route.accountId, source.route.to) === source.botRouteRef;
     if (!current()) return null;
     let used = false;
-    return async (answer, active, onConfirmed, onRejected, files) => {
+    return async (answer, active, onConfirmed, onRejected, files, parts) => {
       if (used || !answer || !current() || !active()) return false;
       used = true;
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
       if (!adapter?.sendPayload || !current() || !active()) return false;
-      const escaped = answer.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-      const complete = escaped.length <= 3500;
-      const text = complete ? telegramText(escaped) : '回复较长，请在网页端的原共享会话中查看完整内容。';
-      let receipt;
-      const capture = result => {
-        const id = checkedReceipt(result, source.route);
-        if (!id || receipt && receipt !== id) throw Error('SHARED_REPLY_UNCONFIRMED');
-        receipt = id;
-      };
-      try {
-        const result = await this.coordinator.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
-          cfg: singleAttemptConfig(this.api.config), ...source.route, replyToId: sourceId,
-          text, payload: { text }, formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
-        }));
-        if (!receipt) capture(result);
-      } catch (error) {
-        // Only a structured Bot API refusal proves the single send failed.
-        // A confirmed callback outranks a later SDK error. Never retry a send.
-        if (!receipt && onRejected && current() && active() &&
-            ["rejected", "retry_after"].includes(sendFailure(error).outcome)) {
-          try { await onRejected(); } catch { /* A lost diagnostic stays unknown. */ }
-        }
+      let navigation = false;
+      if (!parts) {
+        const escaped = answer.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        navigation = escaped.length > 3500;
+        parts = [navigation ? '回复较长，请在网页端的原共享会话中查看完整内容。' : escaped];
       }
-      if (receipt && complete && current() && active() && onConfirmed) {
-        // The send is final. Reconcile only the exact confirmed presentation
-        // after a transport failure, while both original bindings still hold.
-        for (let attempt = 0; attempt < 2 && current() && active(); attempt++) {
-          try {
-            const result = await onConfirmed(receipt);
-            if (result?.allowed === false) this.api.logger.warn("AgentBridge shared presentation declined");
-            break;
-          } catch {
-            if (attempt === 1) this.api.logger.warn("AgentBridge shared presentation unconfirmed");
+      const ids = [];
+      for (const part of parts) {
+        if (!current() || !active()) return false;
+        const text = telegramText(part);
+        let receipt, invalid = false;
+        const capture = result => {
+          const id = checkedReceipt(result, source.route);
+          if (!id || id <= (ids.at(-1) ?? Number(sourceId)) || receipt && receipt !== id) invalid = true;
+          else receipt = id;
+        };
+        try {
+          const result = await this.coordinator.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
+            cfg: singleAttemptConfig(this.api.config), ...source.route, replyToId: sourceId,
+            text, payload: { text }, formatting: { parseMode: 'HTML' }, onDeliveryResult: capture,
+          }));
+          if (!receipt || result?.messageId != null) capture(result);
+        } catch (error) {
+          // Missing receipts never permit replay. Only a structured refusal
+          // proves failure before the first part.
+          if (!receipt && !ids.length && current() && active() &&
+              ["rejected", "retry_after"].includes(sendFailure(error).outcome)) {
+            await onRejected([]).catch(() => {});
           }
         }
+        if (invalid || !receipt) return false;
+        ids.push(receipt);
+        if (ids.length === 1 && parts.length > 1 && current() && active()) {
+          await onRejected([...ids]).catch(() => {}); // Diagnostic only.
+        }
       }
-      if (receipt && files) {
+      if (navigation) return true;
+      // A lost ACK may replay only the exact receipt, never the Telegram send.
+      for (let attempt = 0; attempt < 2 && current() && active(); attempt++) {
         try {
-          await sendSharedFiles({files, source, sourceId, textReceipt:receipt, current:() => current() && active(),
-            adapter, coordinator:this.coordinator, api:this.api});
-        } catch { /* A file claim or send failure cannot reopen the text delivery. */ }
+          const result = await onConfirmed(ids);
+          if (result?.allowed !== true) {
+            this.api.logger.warn("AgentBridge shared presentation declined");
+            return true;
+          }
+          if (files) {
+            await sendSharedFiles({files, source, sourceId, textReceipt:ids.at(-1), current:() => current() && active(),
+              adapter, coordinator:this.coordinator, api:this.api}).catch(() => {});
+          }
+          break;
+        } catch {
+          if (attempt === 1) this.api.logger.warn("AgentBridge shared presentation unconfirmed");
+        }
       }
-      return Boolean(receipt);
+      return true;
     };
   }
   fallback(event, context) {

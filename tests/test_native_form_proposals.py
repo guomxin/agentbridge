@@ -1,4 +1,4 @@
-"""Ordinary, multi-read native proposals and verified, no-commit handoffs."""
+"""Native proposals, trusted handoffs and synthetic one-shot authorization."""
 import json
 import os
 from uuid import uuid4
@@ -7,12 +7,17 @@ import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_proposal as proposals
 from agentbridge.core import conversation_tool_prepare as forms
+from tests.support.web_items import present, post
 from tests.test_native_cross_endpoint import _checked, _step, _finish
-from tests.test_native_trusted_routes import lab, shared_oa, start, finish, current, OWNER, ephemeral_key
+from tests.test_native_trusted_routes import lab, shared_oa, start, make_start, current, OWNER, ephemeral_key
 
 
 @pytest.fixture
 def open_proposals(lab, start, monkeypatch, ephemeral_key):
+    return _autonomy(lab, start, monkeypatch)
+
+
+def _autonomy(lab, start, monkeypatch):
     from agentbridge.core import conversations, conversation_heads
     from agentbridge.core.store_transactions import store_transaction
     with store_transaction(lab.service.tasks) as db:
@@ -29,6 +34,76 @@ def _request(op, view, key, **args):
     assert key in {s["name"] for s in view["toolSession"]["tools"]}
     call = dict(key=key, args=args, nativeId=uuid4().hex, callId=uuid4().hex)
     return dict(**_checked(op, view), calls=[call], batchId=uuid4().hex)
+
+
+SLOT = dict(start_time="2026-10-21 10:00", end_time="2026-10-21 11:00")
+
+
+def finish(lab, op, data, *, owner=OWNER):
+    service = lab.service
+    reply = op("toolStep", **data)
+    assert reply["mode"] == "continue"
+    assert reply == op("toolStep", **data)
+    result, = reply["toolSession"]["groups"][-1]["results"]
+    assert set(result) == {"nativeId", "content"}
+    output = json.loads(result["content"])
+    question = output["status"] == "confirmation_required"
+    answer = "请本人在工作台核对操作，尚未提交。" if question else "请核对卡片，尚未提交。"
+    _finish(op, reply, answer)
+    if question:
+        with service.tasks._connect() as db:
+            assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()
+        (item, body), = present(service, owner)
+        assert item["kind"] == "confirm"
+        decision = post(service, owner, body, decision="confirm")
+        assert decision["state"] == "completed", decision
+        output = decision["result"]
+    assert output["status"] == "succeeded" and output["result"] == dict(cardPrepared=True, submitted=False)
+    with service.tasks._connect() as db:
+        task, = db.execute("""SELECT task_id FROM conversation_actions WHERE turn=? AND kind='card'
+                          AND state='waiting' AND interaction_id IS NOT NULL""", (reply["turnId"],)).fetchone()
+        for table in ("conversation_task_turns", "conversation_task_views"):
+            assert not db.execute(f"SELECT 1 FROM {table} WHERE task_id=?", (task,)).fetchone()
+    assert task not in str(reply)
+    return answer, task
+
+
+@pytest.mark.parametrize("form", [proposals.DISPOSE, proposals.REMARK])
+@pytest.mark.parametrize("lost", [False, True])
+def test_original_card_single_commit(lab, shared_oa, monkeypatch, ephemeral_key, form, lost):
+    from agentbridge.core import conversation_execution
+    from tests.test_conversation_controlled_actions import decide
+
+    service = lab.service
+    begin = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    lab.smartlight.add_alarm("a123")
+    op, view = begin("核对这条合成告警。")
+    fields = {"remark": "合成备注"} if form == proposals.REMARK else {}
+    _, task = finish(lab, op, _request(op, view, forms.KEYS[form], mode="prepare", alarm_id="a123", **fields))
+    (item, body), = present(service, OWNER)
+    presentation = post(service, OWNER, body, action="openCard")["url"].rsplit("/", 1)[-1]
+    iid = service.tasks.get_task(task, user_subject=OWNER)["current_interaction_id"]
+    record = service.interactions.get(iid, user_subject=OWNER)
+    key = "input_id" if form == proposals.REMARK else "authorization_id"
+    aid = decide(service, {key: record["resource_id"]}, presentation)
+    assert not lab.smartlight.data["writes"]
+    if lost:
+        lab.smartlight.data["fault"] = "lost_reply"
+    conversation_execution.cycle(service)
+    conversation_execution.cycle(service)
+    assert len(lab.smartlight.data["writes"]) == 1
+    auth = service.write_authorizations.get(aid)
+    assert auth["state"] == "consumed"
+    operation = auth["commit_operation_id"]
+    assert service.operations.get(operation)["status"] == ("unknown" if lost else "succeeded")
+    with service.tasks._connect() as db:
+        effect, = db.execute("SELECT * FROM conversation_effects").fetchall()
+        assert effect["action_id"] == item["actionId"] and effect["subject"] == OWNER
+        assert effect["operation_id"] == operation and effect["plan_hash"] == auth["plan_hash"]
+        assert effect["state"] == ("unknown" if lost else "completed")
+        for table in ("conversation_task_turns", "conversation_task_views", "conversation_task_cancellations"):
+            assert not db.execute(f"SELECT 1 FROM {table} WHERE task_id=?", (task,)).fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE task=?", (task,)).fetchone()
 
 
 @pytest.mark.parametrize("limits", [{}, {"noSend": True}, {"noHistory": True}, {"noSend": True, "noHistory": True}])
@@ -50,7 +125,7 @@ def test_preview_then_prepare_meeting(lab, open_proposals, monkeypatch, limits):
         return real(**kwargs)
 
     monkeypatch.setattr(lab.service, "invoke", invoke)
-    data = _request(op, view, key, mode="prepare", subject="周报")
+    data = _request(op, view, key, mode="prepare", subject="周报", **SLOT)
     answer, task = finish(lab, op, data)
     assert task and "尚未提交" in answer
     assert current(lab.service, task)[1]["canCancel"]
@@ -65,8 +140,8 @@ def test_preview_then_prepare_meeting(lab, open_proposals, monkeypatch, limits):
     (proposals.LEAVE, "请帮我准备请假申请草稿，明天上午请事假", dict(leave_type="事假")),
     (proposals.LEAVE_SUBMIT, "准备请假申请正式提交核对卡，明天上午请事假", dict(leave_type="事假")),
     (proposals.PUNCH, "请帮我准备补签申请草稿，原因是忘记打卡", dict(reason_type="忘记打卡")),
-    (forms.ROOM, "帮我预订明天上午9点到10点的会议室，用途是周会", dict(purpose="周会")),
-    (forms.LOG, "帮我新建泰华昨天的工作日志，工时8小时", dict(hours=8)),
+    (forms.ROOM, "帮我预订明天上午9点到10点的会议室，用途是周会", dict(purpose="周会", **SLOT)),
+    (forms.LOG, "帮我新建泰华昨天的工作日志，工时8小时", dict(hours=8, log_date="2026-10-21")),
     (proposals.REMARK, "准备修改RTU告警备注编号a123核对卡，备注是已派员核查", dict(alarm_id="a123", remark="已派员核查")),
 ])
 def test_ordinary_fields_can_seed_real_adapter_without_commit(lab, open_proposals, monkeypatch, form, prompt, fields):
@@ -159,9 +234,9 @@ def test_model_proposes_room_from_its_own_availability_read(lab, open_proposals,
     times = dict(start_time="2026-10-21 09:00", end_time="2026-10-21 10:00")
     view, result = _step(op, view, "oa_meeting_room_availability_list", times)
     room, = result["rooms"]
-    call = _request(op, view, forms.KEYS[forms.ROOM], mode="prepare", roomRef=room["roomRef"], purpose="周会")
+    call = _request(op, view, forms.KEYS[forms.ROOM], mode="prepare", roomRef=room["roomRef"], purpose="周会", **times)
     text, task = finish(lab, op, call)
-    assert task and "尚未提交" in text and "亲自选择" in text
+    assert task and "尚未提交" in text
     assert sent == [dict(times, room=room["room_name"], purpose="周会")]
 
 
@@ -171,14 +246,14 @@ def test_relative_day_with_duration_and_nonliteral_model_suggestion(lab, open_pr
     key = forms.KEYS[forms.MEETING]
     view, suggestion = _step(op, view, key, dict(mode="preview", subject="季度复盘会"))
     assert not suggestion["verified"] and suggestion["proposed"] == {"subject": "季度复盘会"}
-    text, task = finish(lab, op, _request(op, view, key, mode="prepare", subject="周报会"))
+    text, task = finish(lab, op, _request(op, view, key, mode="prepare", subject="季度复盘会", **SLOT))
     assert task and "尚未提交" in text
 
 
 @pytest.mark.parametrize("changed", ["date", "session", "grant", "prompt", "route"])
 def test_frozen_request_and_identity_cannot_drift(lab, open_proposals, changed):
     op, view = open_proposals("新建 OA 会议，明早九点开一小时，主题是周报")
-    call = _request(op, view, forms.KEYS[forms.MEETING], mode="prepare", subject="周报")
+    call = _request(op, view, forms.KEYS[forms.MEETING], mode="prepare", subject="周报", **SLOT)
     with lab.service.tasks._connect() as db:
         if changed == "date":
             db.execute("UPDATE conversation_turns SET created=created-86400 WHERE id=?", (view["turnId"],))
@@ -202,10 +277,10 @@ def test_frozen_request_and_identity_cannot_drift(lab, open_proposals, changed):
     "拟个方案，明早九点到十点开会，先不建卡",
     "新建 OA 会议，明早九点到十点，仅分析，别操作",
 ])
-def test_analysis_cannot_create_a_card_even_on_a_bad_model_call(lab, open_proposals, prompt):
-    op, view = open_proposals(prompt)
+def test_preview_only_switch_prevents_card_for_any_wording(lab, open_proposals, prompt):
+    op, view = open_proposals(prompt, turn_limits=dict(previewOnly=True))
     key = forms.KEYS[forms.MEETING]
-    req = _request(op, view, key, mode="prepare")
+    req = _request(op, view, key, mode="prepare", **SLOT)
     result = op("toolStep", **req)
     assert result["mode"] == "continue"
     value = json.loads(result["toolSession"]["groups"][-1]["results"][0]["content"])
@@ -216,11 +291,11 @@ def test_analysis_cannot_create_a_card_even_on_a_bad_model_call(lab, open_propos
 
 
 @pytest.mark.parametrize("cap", [proposals.DISPOSE, proposals.REPORT, proposals.RETRACT])
-def test_direct_authorization_card_needs_an_explicit_request(lab, open_proposals, cap):
+def test_direct_authorization_card_requires_review_before_commit(lab, open_proposals, cap):
     lab.smartlight.add_alarm("a123", submitted=cap == proposals.RETRACT)
     prompt = f"准备{forms._TARGETS[cap][0]}编号a123核对卡"
     key = forms.KEYS[cap]
-    op, view = open_proposals("只讨论这句话，不建卡。" + prompt)
+    op, view = open_proposals("只讨论这句话，不建卡。" + prompt, turn_limits=dict(previewOnly=True))
     view, candidate = _step(op, view, key, dict(mode="prepare", alarm_id="a123"))
     assert candidate["preview"] and not candidate["created"]
     with lab.service.tasks._connect() as db:
@@ -234,37 +309,28 @@ def test_direct_authorization_card_needs_an_explicit_request(lab, open_proposals
         assert db.execute("SELECT count(*) FROM write_authorizations WHERE state='pending'").fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("prompt", [
-    "取消刚才第1和第2条会议室申请",
-    "取消刚才第二条会议室申请",
-    "取消刚才第一条会议室申请，即会议室乙",
-])
-def test_refuse_inconsistent_target_or_multiple_ordinals(prompt):
-    rows = {"r1": dict(kind="applicationRef", title="会议室甲", position=1, target="a", unique=False),
-            "r2": dict(kind="applicationRef", title="会议室乙", position=2, target="b", unique=False)}
+@pytest.mark.parametrize("ref,kind", [("unknown", "applicationRef"), ("a", "rowRef"), ("b", "applicationRef")])
+def test_refuse_missing_or_wrong_reference_type(ref, kind):
+    rows = {"a": dict(kind="applicationRef", title="会议室甲", position=1, target="a"),
+            "b": dict(kind="rowRef", title="会议室乙", position=2, target="b")}
     with pytest.raises(ValueError):
-        proposals.targets.target(dict(private=dict(proposalRows=rows)), "r1", "applicationRef", prompt)
+        proposals.targets.target(dict(private=dict(proposalRows=rows)), ref, kind)
 
 
-@pytest.mark.parametrize("prompt", [
-    "准备撤回已发流程编号a123及a124核对卡",
-    "准备撤回已发流程编号a123，编号a124核对卡",
-    "准备撤回已发流程编号a123 ABC核对卡",
-])
-def test_reject_multiple_identifiers(prompt):
+@pytest.mark.parametrize("args", [{}, dict(affair_id="a123", rowRef="r1"), dict(affair_id="a123 ABC")])
+def test_reject_conflicting_or_missing_identifiers(args):
     with pytest.raises(ValueError):
-        proposals._form(proposals.REVOKE, {}, dict(affair_id="a123"), prompt, 0)
+        proposals._form(proposals.REVOKE, {}, args)
 
 
-def test_numbered_room_without_a_model_preference_and_with_a_conflicting_reference():
-    prompt = "预订明早九点到十点的三号会议室"
-    proposed = proposals._form(forms.ROOM, {}, {}, prompt, 0)
+def test_room_preference_cannot_override_or_rebind_another_slot():
+    proposed = proposals._form(forms.ROOM, {}, dict(room="三号会议室", **SLOT))
     assert proposed.room == "三号会议室"
-    start_time, end_time = proposed.schedule
-    state = dict(private=dict(oa=dict(r1=dict(
-        kind="roomRef", room="2号会议室", start=start_time, end=end_time))))
-    with pytest.raises(ValueError):
-        proposals._form(forms.ROOM, state, dict(roomRef="r1"), prompt, 0)
+    state = dict(private=dict(oa=dict(r1=dict(kind="roomRef", room="2号会议室",
+                 start=SLOT["start_time"], end=SLOT["end_time"]))))
+    for args in (dict(roomRef="r1", room="三号会议室", **SLOT), dict(SLOT, roomRef="r1", end_time="2026-10-21 12:00")):
+        with pytest.raises(ValueError):
+            proposals._form(forms.ROOM, state, args)
 
 
 @pytest.mark.parametrize("mode", ["prepare", "preview"])
@@ -290,8 +356,89 @@ def test_explicit_local_check_never_offers_unsafe_reads_or_persists(lab, open_pr
 
 def test_local_worklog_preview_does_not_require_a_prior_log_review(lab, open_proposals):
     op, view = open_proposals("只做预检，不建卡，不执行。帮我新建泰华昨天的工作日志，工时7.5小时")
-    view, result = _step(op, view, forms.KEYS[forms.LOG], dict(mode="preview", hours=7.5))
+    view, result = _step(op, view, forms.KEYS[forms.LOG], dict(mode="preview", hours=7.5, log_date="2026-10-21"))
     assert result["preview"] and result["verified"] and not result["created"]
     _finish(op, view, "仅核对了日期和工时，没有填写日志。")
     with lab.service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()
+
+
+@pytest.mark.parametrize("decision", ["confirm", "reject"])
+def test_two_drafts_task_read_and_single_cancellation(lab, open_proposals, monkeypatch, decision):
+    from agentbridge.core import conversation_tool_operations as operations
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    op, view = open_proposals("同一时段的两个候选主题，留给我挑选")
+    key = forms.KEYS[forms.MEETING]
+    request = _request(op, view, key, mode="prepare", subject="排产", **SLOT)
+    request["calls"].append(dict(key=key, args=dict(mode="prepare", subject="复盘", **SLOT),
+                                 nativeId=uuid4().hex, callId=uuid4().hex))
+    view = op("toolStep", **request)
+    assert view["mode"] == "continue" and view == op("toolStep", **request)
+    results = view["toolSession"]["groups"][-1]["results"]
+    assert [r["nativeId"] for r in results] == [c["nativeId"] for c in request["calls"]]
+    assert all(json.loads(r["content"])["result"]["cardPrepared"] for r in results)
+    view, listing = _step(op, view, operations.INTERACTION, {})
+    target, other = sorted(listing["items"], key=lambda item: item["displayPosition"])
+    assert [target["displayPosition"], other["displayPosition"]] == [1, 2]
+    assert target["originTicket"] == other["originTicket"] == 1
+    assert target["taskRef"] != other["taskRef"] and target["canCancel"] and other["canCancel"]
+    view, selected = _step(op, view, operations.INTERACTION, dict(taskRef=target["taskRef"]))
+    assert selected["items"] == [target]
+    proposal = _request(op, view, operations.CANCEL, taskRef=target["taskRef"])
+    view = op("toolStep", **proposal)
+    assert json.loads(view["toolSession"]["groups"][-1]["results"][0]["content"])["status"] == "confirmation_required"
+    _finish(op, view, "已准备两张核对卡，尚未提交。请确认是否取消所选卡。")
+    first, second, challenge = present(lab.service, OWNER)
+    assert [entry[0]["kind"] for entry in (first, second, challenge)] == ["card", "card", "cancellation"]
+    assert target["revision"] == first[0]["revision"]
+    assert "第 1 轮第 1 张" in challenge[0]["summary"]
+    with lab.service.tasks._connect() as db:
+        rows = list(db.execute("SELECT kind, task_id, interaction_id FROM conversation_actions"))
+        assert len(rows) == 3 and len({r[1] for r in rows}) == 2
+        assert all(tid not in str(view) and iid not in str(view) for _, tid, iid in rows)
+        assert not db.execute("SELECT 1 FROM conversation_task_cancellations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_task_turns").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_task_views").fetchone()
+    chosen = next(task for kind, task, _ in rows if kind == "cancellation")
+    with lab.service.tasks._connect() as db:
+        assert chosen == db.execute("SELECT task_id FROM conversation_actions WHERE action_id=?",
+                                    (first[0]["actionId"],)).fetchone()[0]
+    remaining = next(task for _, task, _ in rows if task != chosen)
+    post(lab.service, OWNER, challenge[1], action="cancelItem", decision=decision)
+    assert current(lab.service, chosen)[0]["status"] == ("canceled" if decision == "confirm" else "waiting_user")
+    assert current(lab.service, remaining)[1]["canCancel"]
+    with pytest.raises(WorkspaceConflictError):
+        post(lab.service, OWNER, challenge[1], action="cancelItem", decision="confirm")
+
+
+def test_coordinator_failure_does_not_discard_sibling_card(lab, open_proposals, monkeypatch):
+    service = lab.service
+    invoke = service.invoke
+    observed = []
+
+    def invoke_once(**kwargs):
+        observed.append(kwargs["task_id"])
+        if len(observed) == 1:
+            service.tasks.fail_task(task_id=observed[0], user_subject=OWNER, error_code="NOT_AVAILABLE",
+                                    message="synthetic downstream refusal")
+            return dict(status="failed")
+        return invoke(**kwargs)
+
+    monkeypatch.setattr(service, "invoke", invoke_once)
+    op, view = open_proposals("拟两份会议安排")
+    key = forms.KEYS[forms.MEETING]
+    data = _request(op, view, key, mode="prepare", subject="第一份", **SLOT)
+    data["calls"].append(dict(key=key, nativeId=uuid4().hex, callId=uuid4().hex,
+                              args=dict(mode="prepare", subject="第二份", **SLOT)))
+    reply = op("toolStep", **data)
+    assert reply["mode"] == "continue" and reply == op("toolStep", **data)
+    first, second = [json.loads(r["content"]) for r in reply["toolSession"]["groups"][-1]["results"]]
+    assert first["status"] == "unavailable" and not first["result"]["cardPrepared"]
+    assert second["result"]["cardPrepared"] and "synthetic downstream" not in str(reply)
+    _finish(op, reply, "第一份未建卡，第二份待核对。")
+    assert [i["kind"] for i, _ in present(service, OWNER)] == ["notice", "card"]
+    assert len(observed) == len(set(observed)) == 2

@@ -121,6 +121,19 @@ def _pending_scopes(service, command=None):
     return scopes
 
 
+def reserve(db, row, action_id, tid):
+    """Bind ownership atomically with task creation, before invoking the coordinator."""
+    _require(db.execute("""UPDATE conversation_actions SET task_id=?
+        WHERE turn=? AND action_id=? AND task_id IS NULL""", (tid, row["id"], action_id)).rowcount == 1)
+
+
+def bind_card(db, action_id, tid):
+    from .conversation_actions import bind_task
+    current = db.execute("SELECT current_interaction_id FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()
+    _require(current and current[0])
+    bind_task(db, action_id, tid, current[0])
+
+
 def _attach(db, service, host, claim, tid, kind, log_date=None, request_hash=None):
     row = claim.row
     subject = row["subject"]
@@ -165,7 +178,10 @@ def _attach(db, service, host, claim, tid, kind, log_date=None, request_hash=Non
             request_hash,
         ),
     )
-    db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
+    if action_id := getattr(claim, "action_id", None):
+        reserve(db, row, action_id, tid)
+    else:
+        db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (row["id"], tid))
     # Suppress the private chat fanout in the same transaction as task.created.
     db.execute("DELETE FROM user_timeline WHERE task_id=? AND entry_type='task_event'", (tid,))
     db.execute("UPDATE task_subscriptions SET state='inactive' WHERE task_id=?", (tid,))
@@ -198,11 +214,12 @@ def _check(db, service, task):
     return binding
 
 
-def describe(db, service, row, cache=None):
-    key = ("task", row["id"])
+def describe(db, service, row, cache=None, *, task_id=None):
+    key = ("task", row["id"], task_id)
     if cache is not None and key in cache:
         return cache[key]
-    link = db.execute("SELECT task_id FROM conversation_task_turns WHERE turn=?", (row["id"],)).fetchone()
+    link = (task_id,) if task_id else db.execute(
+        "SELECT task_id FROM conversation_task_turns WHERE turn=?", (row["id"],)).fetchone()
     result = None
     if not link:
         choices.validate_projection(db, service, row)
@@ -417,6 +434,7 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     from .conversations import digest
 
     profile, day = request["profile"], request["log_date"]
+    action_id = getattr(claim, "action_id", None)
     signature = digest(day, request["collections"], request.get("hours"), request.get("project"))
     _authorize(
         service,
@@ -426,8 +444,10 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     )
     with store_transaction(service.tasks) as db:
         _active(db, claim)
-        prior = _existing_log(db, service, row, request, signature)
-        if prior:
+        if action_id:
+            if work_log_guard.conflict(db, subject, day):
+                return dict(status="conflict", result=dict(cardPrepared=False, submitted=False))
+        elif prior := _existing_log(db, service, row, request, signature):
             return prior
         endpoint = db.execute(
             "SELECT conversation_ref FROM client_endpoints WHERE endpoint_id=? AND user_subject=?",
@@ -443,7 +463,7 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
         task, reused = service.tasks.ensure_task(
             user_subject=subject,
             agent_host=host["agentHost"],
-            host_task_key="shared-worklog:" + row["id"],
+            host_task_key="shared-worklog:" + (action_id or row["id"]),
             origin_endpoint_id=row["endpoint"],
             active_conversation_ref=endpoint[0],
             title=("工作日志填报 " if profile == "fill" else "工作日志草稿 ") + day,
@@ -493,6 +513,7 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
             task,
             binding,
             claim.message,
+            request=request if action_id else None,
             still_active=still_active,
             token=token,
             lease_version=lease["version"],
@@ -518,6 +539,11 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
                     connection=db,
                 )
         raise
+    if action_id:
+        with store_transaction(service.tasks) as db:
+            _active(db, claim)
+            bind_card(db, action_id, tid)
+        return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
     return _reply(service, claim, tid)
 
 

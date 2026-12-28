@@ -27,12 +27,10 @@ def _card(db, task):
         # edited, expired, dispatched or authorized work stays on its original path.
         card = unsubmitted_input(db, task)
         if (card and not card[1] and not card[0]["edited"] and not card[0]["batch_id"] and not card[0]["plan_id"]
-                and db.execute("""SELECT 1 FROM agent_tasks t
-                     JOIN conversation_task_turns l ON l.task_id=t.task_id
-                     JOIN conversation_tool_calls c ON c.turn=l.turn AND c.state IN ('running','done')
-                     WHERE t.task_id=? AND t.user_subject=? AND t.host_task_key='shared-prepare:' || l.turn
-                     AND json_extract(t.summary_json,'$.sharedPreparation') IS NOT NULL""",
-                     (task["task_id"], task["subject"])).fetchone()):
+                and db.execute("""SELECT 1 FROM conversation_actions WHERE task_id=? AND kind='card'
+                     UNION ALL SELECT 1 FROM conversation_task_turns l JOIN conversation_tool_calls c ON c.turn=l.turn
+                     WHERE l.task_id=? AND c.state IN ('running','done')""",
+                     (task["task_id"], task["task_id"])).fetchone()):
             return card
         return None
     if task["kind"] in ("single", "batch", "fill"):
@@ -370,8 +368,12 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
                 )
             )
         )
-        from .conversation_context import selected_task
-        selected_task(db, claim.row, task, action, record=False)
+        if getattr(claim, "action_id", ""):
+            from .conversation_tool_operations import verify_refresh
+            verify_refresh(db, service, claim.action_id, task["task_id"], hours)
+        else:
+            from .conversation_context import selected_task
+            selected_task(db, claim.row, task, action, record=False)
         _require(original == _verify(db, service, task, source, profile, token, scopes, plan))
         if action == "取消":
             from .conversation_task_cancellation import issue

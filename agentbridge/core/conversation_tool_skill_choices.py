@@ -42,11 +42,8 @@ def recipients(service, owner, state):
 
 def audience(service, owner, state, args):
     """A directory read never authorizes sharing. Rebind each name at dispatch."""
-    text = state["view"]["prompt"]
     selected = args.get("audienceRefs")
     if not selected:
-        if re.search(r"共享|分享|分配|接收人|所有人|全员", unquoted(text)):
-            raise ValueError
         return [owner]
     if not state["route"].get("autonomy") or len(set(selected)) != len(selected):
         raise PermissionError
@@ -55,15 +52,6 @@ def audience(service, owner, state, args):
     people = [choices.get(ref) for ref in selected]
     if any(item not in directory or [e for e in directory if e["name"] == item["name"]] != [item]
            for item in people):
-        raise ValueError
-    # The entire audience clause must be present once and in the user's own
-    # instruction, never inside the draft, reason, an example or a quote.
-    labels = [p["name"] for p in people]
-    match = re.fullmatch(r"([^，,；;。\n]+)[，,；;]\s*(?:并)?(?:共享给|分享给|接收人[：:])\s*"
-                         r"(?:本人[、和及])?([^。；;\n]+)[。!]?", text.strip())
-    if (not match or not re.search(r"送审|提请审核|提交审核|提交审批", unquoted(match[1]))
-            or re.search(r"仅自己|仅本人|所有人|全员|示例|材料|假设", unquoted(match[1]))
-            or re.split(r"\s*[、,，]\s*", match[2].rstrip("!").strip()) != labels):
         raise ValueError
     return [owner, *(item["subject"] for item in people)]
 

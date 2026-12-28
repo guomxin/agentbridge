@@ -158,7 +158,7 @@ def pin(service, subject, credential, route):
 
 
 class ReadExpired(PermissionError):
-    """Only a terminal login notice may cross this transition."""
+    """Proof of a first read expiring without changing the owner or session."""
 
     def __init__(self, before, after):
         super().__init__()

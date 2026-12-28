@@ -14,12 +14,64 @@ from agentbridge.core import conversations as conv
 from agentbridge.core.store_transactions import store_transaction
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.support.native_tool_scenarios import OWNER, grant_permissions
-from tests.test_native_cross_endpoint import ENDS, _checked, _step, _finish, conversation, _hash
+from tests.test_native_cross_endpoint import ENDS, _checked, conversation, _hash
+from tests.support.web_items import present, post
 from tests.test_native_files import _report, ADDRESS, PERSON, REPORT, ALARM
 
-ANSWER = "已生成一份文件，等待本人领取。"
-TELEGRAM = "OA 通讯录已导出 1 行。本次导出已截断，仅包含部分结果。\n文件将在本条回复后单独发送到本私聊，请以实际收到的附件为准。"
+ANSWER = "已拟好导出提议，请在工作台核对。"
+TELEGRAM = "请在工作台核对导出提议，确认后可回原会话领取。"
 PROMPT = "请导出 OA 通讯录中姓名包含王的人员"
+
+
+def _propose(op, view, key, args):
+    proof = _checked(op, view)
+    batch = dict(**proof, batchId=uuid4().hex, calls=[
+        dict(key=key, args=args, nativeId=uuid4().hex, callId=uuid4().hex)])
+    reply = op("toolStep", **batch)
+    assert reply["mode"] == "continue" and "directReply" not in reply
+    assert op("toolStatus", **batch) == reply
+    assert op("toolStep", **batch) == reply
+    result, = reply["toolSession"]["groups"][-1]["results"]
+    assert set(result) == {"nativeId", "content"}
+    proposal = json.loads(result["content"])
+    assert proposal["status"] == "confirmation_required" and not proposal["executed"]
+    return reply
+
+
+def _authorize(service, op, view, answer, count=1):
+    assert op("finish", **_checked(op, view), answer=answer)["allowed"]
+    assert not op("fileClaim", answerHash=_hash(answer)).get("allowed")
+    with service.workspace._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_tool_files WHERE turn=?", (view["turnId"],)).fetchone()
+    items = [body for a, body in present(service, OWNER) if a["kind"] == "confirm" and a["state"] == "waiting"]
+    assert len(items) == count
+    results = []
+    for item in items:
+        outcome = post(service, OWNER, item, decision="confirm")
+        assert outcome["state"] == "completed", outcome
+        results.append(outcome["result"]["result"])
+    return results
+
+
+def _private_receipt(op, answer, message, *, count=1, tails=1):
+    proof = dict(answerHash=_hash(answer), presentationVersion=3)
+    assert not op("deliver", answerHash=proof["answerHash"], presentationVersion=2, partCount=1)["allowed"]
+    display = op("deliver", **proof)
+    assert display["allowed"] and display.get("fileCount", 0) == count
+    assert len(display["tails"]) == tails and all("工作台" in t and "http" not in t for t in display["tails"])
+    digest = _hash("\n\n".join([answer, *display["tails"]]))
+    assert display["displayHash"] == digest and display["partCount"] == 1
+    receipt = dict(**proof, partCount=1, messageIds=[message], complete=True)
+    assert not op("present", **receipt, displayHash=proof["answerHash"])["allowed"]
+    assert op("present", **receipt, displayHash=digest)["allowed"]
+    assert op("present", **receipt, displayHash=digest)["allowed"]
+
+
+def _file_control(service):
+    (item, body), = [(a, b) for a, b in present(service, OWNER) if a["kind"] == "file"]
+    desc, = item["toolFiles"]
+    assert "sha256" not in desc
+    return dict(body, action="toolFile", id=desc["id"])
 
 
 def prepare(service, start, monkeypatch, endpoint, prompt=PROMPT):
@@ -30,23 +82,10 @@ def prepare(service, start, monkeypatch, endpoint, prompt=PROMPT):
         session["session_id"], observed_principal_ref=OWNER)})
     monkeypatch.setattr(service, "invoke", lambda **kw: _report(fake, **kw))
     op, view = start(endpoint, prompt)
-    if endpoint.endswith("-web"):
-        reply, output = _step(op, view, ADDRESS, PERSON)
-        assert output["delivery"] == "pending"
-        _finish(op, reply, ANSWER)
-    else:
-        proof = _checked(op, view)
-        batch = dict(**proof, batchId=uuid4().hex, calls=[
-            dict(key=ADDRESS, args=PERSON, nativeId=uuid4().hex, callId=uuid4().hex)])
-        reply = op("toolStep", **batch)
-        assert reply["mode"] == "direct" and reply["directReply"] == TELEGRAM
-        assert op("toolStatus", **batch) == reply
-        assert op("toolStep", **batch) == reply
-        proof["snapshotId"] = reply["snapshotId"]
-        assert not op("finish", **proof, answer=ANSWER)["allowed"]
-        assert not op("finish", **proof, answer="已送达")["allowed"]
-        assert not op("fileClaim", answerHash=_hash(TELEGRAM)).get("allowed")
-        assert op("finish", **proof, answer=TELEGRAM)["allowed"]
+    reply = _propose(op, view, ADDRESS, PERSON)
+    answer = ANSWER if endpoint.endswith("-web") else TELEGRAM
+    result, = _authorize(service, op, reply, answer)
+    assert result["delivery"] == "pending"
     assert "fixture-body" not in str(reply)
     assert "mediaUrl" not in str(reply) and "downloadId" not in str(reply)
     assert not op("fileClaim", answerHash=_hash(ANSWER)).get("allowed")
@@ -67,23 +106,20 @@ def test_prepared_and_received_are_distinct(conversation, monkeypatch, endpoint,
     answer = ANSWER if endpoint.endswith("-web") else TELEGRAM
     assert visible() == [prompt, answer]
     proof = {"answerHash": _hash(answer)}
+    body = _file_control(service)
     with store_transaction(service.workspace) as db:
         routes = conv.endpoints(db, OWNER)
         result = conv.view(db, OWNER, routes, service=service)
         assert "fixture-body" not in str(result)
-        buttons = result["messages"][-1].get("toolFiles")
+        assert not result["messages"][-1].get("toolFiles")
         assert db.execute("SELECT state FROM conversation_tool_files").fetchone()[0] == "ready"
         if endpoint.endswith("-web"):
-            descriptor, = buttons
-            body = dict(action="toolFile", id=descriptor["id"], conversationId=result["activeId"],
-                        expectedRevision=result["revision"])
             def web(**overrides):
                 return delivery.workspace(db, service, OWNER, routes, {**body, **overrides})
             with pytest.raises(WorkspaceConflictError):
                 web(expectedRevision=-1)
             with pytest.raises(WorkspaceConflictError):
                 web(action="toolFileAck", sha256="wrong")
-            assert "sha256" not in descriptor
             payload = web()
             _check_file(payload)
             with pytest.raises(WorkspaceConflictError):
@@ -91,13 +127,18 @@ def test_prepared_and_received_are_distinct(conversation, monkeypatch, endpoint,
             assert web(action="toolFileAck", sha256=payload["sha256"])["received"]
             assert db.execute("SELECT state FROM conversation_tool_files").fetchone()[0] == "received"
         else:
-            assert not buttons
+            with pytest.raises(WorkspaceConflictError):
+                delivery.workspace(db, service, OWNER, routes, {**body, "proof": "stale"})
+            payload = delivery.workspace(db, service, OWNER, routes, body)
+            _check_file(payload)
+            ack = dict(body, action="toolFileAck", sha256=payload["sha256"])
+            assert delivery.workspace(db, service, OWNER, routes, ack)["received"]
+            assert db.execute("SELECT state FROM conversation_tool_files").fetchone()[0] == "ready"
     if endpoint.endswith("-web"):
         assert not op("fileClaim", **proof).get("allowed")
         return
-    assert op("deliver", **proof)["fileCount"] == 1
     assert not op("fileClaim", **proof).get("allowed")
-    assert op("present", **proof, messageIds=[200], complete=True, presentationVersion=2, partCount=1)["allowed"]
+    _private_receipt(op, answer, 200)
     assert not op("fileClaim", answerHash=_hash("wrong")).get("allowed")
     file = op("fileClaim", **proof)["file"]
     _check_file(file)
@@ -115,8 +156,7 @@ def test_prepared_and_received_are_distinct(conversation, monkeypatch, endpoint,
 def test_no_telegram_delivery_after_revocation(conversation, monkeypatch, failure):
     service, start, _ = conversation
     op = prepare(service, start, monkeypatch, "openclaw-telegram")
-    assert op("present", answerHash=_hash(TELEGRAM), messageIds=[200], complete=True,
-              presentationVersion=2, partCount=1)["allowed"]
+    _private_receipt(op, TELEGRAM, 200)
     if failure == "revoke":
         grant_permissions(service.user_grants, OWNER, [])
     elif failure == "route":
@@ -129,8 +169,8 @@ def test_no_telegram_delivery_after_revocation(conversation, monkeypatch, failur
     assert not op("fileClaim", answerHash=_hash(TELEGRAM)).get("allowed")
 
 
-@pytest.mark.parametrize("connect,independent", [("同时", True), ("然后", False)])
-def test_unknown_file_is_never_replayed_or_bypassed_in_ordered_batch(conversation, monkeypatch, connect, independent):
+@pytest.mark.parametrize("independent", [True, False])
+def test_unknown_file_is_never_replayed_or_bypassed_in_ordered_batch(conversation, monkeypatch, independent):
     service, start, _ = conversation
     rules = [dict(r, smartlight=True, files=True, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -138,15 +178,22 @@ def test_unknown_file_is_never_replayed_or_bypassed_in_ordered_batch(conversatio
     fake = SimpleNamespace(service=service, sessions={"smartlight": service.sessions.activate(
         session["session_id"], observed_principal_ref=OWNER)})
     monkeypatch.setattr(service, "invoke", lambda **kw: _report(fake, **kw))
-    op, view = start("pi-telegram", f"请导出最近三天的照明告警，{connect}导出最近五天的照明告警")
+    op, view = start("pi-telegram", "请导出最近三天的照明告警，然后导出最近五天的照明告警")
     for period in (3, 5):
-        view, result = _step(op, view, REPORT, dict(ALARM, last_days=period))
-        assert result["delivery"] == "pending"
-    answer = "两份文件已备妥，以收到的附件为准。"
-    _finish(op, view, answer)
+        view = _propose(op, view, REPORT, dict(ALARM, last_days=period))
+    if not independent:
+        # Historical ordered batches predate per-action groups.
+        save = delivery.save
+        def legacy_save(db, service, row, state):
+            for item in state["private"].get("delivery", {}).values():
+                item.pop("fileGroup")
+            save(db, service, row, state)
+        monkeypatch.setattr(delivery, "save", legacy_save)
+    answer = "请核对两项提议。"
+    results = _authorize(service, op, view, answer, 2)
+    assert all(r["delivery"] == "pending" for r in results)
     proof = dict(answerHash=_hash(answer))
-    assert op("deliver", **proof)["fileCount"] == 2
-    assert op("present", **proof, messageIds=[200], complete=True, presentationVersion=2, partCount=1)["allowed"]
+    _private_receipt(op, answer, 200, count=2, tails=2)
     first = op("fileClaim", **proof)["file"]
     second = op("fileClaim", **proof)
     assert second["allowed"] is independent

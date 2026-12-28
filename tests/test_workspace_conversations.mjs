@@ -1786,3 +1786,59 @@ test("an isolated last page, nonempty read or comment cannot offer an empty-log 
     assert.equal(taskButton(f,"修改条件后再查"), undefined, key);
   }
 });
+
+test("the model answer and each independently rendered action keep their own position, receipt and proof", async t => {
+  const items = ["card", "card", "login", "file", "confirm", "confirm"].map((kind, i) => ({
+    actionId:"action-"+i, kind, proof:"proof-"+i, position:i * 1000, revision:i+1, expires:Date.now()/1000+120,
+    state:"waiting", title:"操作"+i, summary:"范围"+i,
+    ...(kind === "card" ? {task:{taskId:"task-"+i, title:"同名申请", code:"ABCDEF0"+i, canCancel:true,
+      card:{action:"open", label:"填写并核对"}}} : {}),
+    ...(kind === "file" ? {toolFiles:[{id:"file", name:"合成.csv", bytes:1}]} : {}),
+  }));
+  const refs = items.map(a=>[1, a.actionId, a.position, a.revision, a.proof]);
+  const message = {...active.messages[1], items};
+  const context = {viewProtocol:2, window:0, taskRevision:1, viewId:"signed", seen:[[1,"version"]], items:refs};
+  const f = await fixture({...active,messages:[message],context});
+  const opened = [], original = globalThis.open;
+  t.after(() => {globalThis.open=original;});
+  globalThis.open = () => ({location:{replace:value=>opened.push(value)},close(){}});
+  const downloads = [], create = f.document.createElement;
+  f.document.createElement = tag => {
+    const el = create(tag);
+    if (tag === "a") el.click = () => downloads.push(el.download);
+    return el;
+  };
+  const digest = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d";
+  f.respond = body => {
+    if (body.action === "present") return {recorded:true, rendered:{...context, viewId:"presented",
+      page:body.render.page, sequence:body.render.sequence}};
+    if (body.action === "openCard") return {url:"https://fixture.invalid/open"};
+    if (body.action === "toolFile") return {id:"file", filename:"合成.csv", sha256:digest, contentBase64:"AA=="};
+    if (body.action === "toolFileAck") return {received:true};
+    return {state:"rejected"};
+  };
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  assert.match(chat.textContent,/跨端回答.*同名申请.*同名申请.*范围2.*下载 合成.csv.*范围4.*范围5/);
+  assert.doesNotMatch(chat.textContent,/proof-|task-|action-/);
+  assert.deepEqual(f.posts[0].render.items,refs);
+  await taskButton(f,"填写并核对",1).events.click();
+  assert.equal(f.posts[1].actionId,"action-1");
+  assert.equal(f.posts[1].context.viewId,"presented");
+  assert.equal(opened.length,1);
+  const timeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => ms === 30000 ? fn() : timeout(fn, ms));
+  await taskButton(f,"下载 合成.csv").events.click();
+  assert.deepEqual(downloads, ["合成.csv"]);
+  assert.equal(f.posts[2].action, "toolFile");
+  assert.equal(f.posts[2].proof, items[3].proof);
+  assert.deepEqual(f.posts[3], {...f.posts[2], action:"toolFileAck", sha256:digest});
+  const refuse = taskButton(f,"拒绝",1);
+  await Promise.all([refuse.events.click(),refuse.events.click()]);
+  const post = f.posts.filter(p=>p.action==="decideAction");
+  assert.equal(post.length,1);
+  assert.equal(post[0].decision,"reject");
+  assert.deepEqual([post[0].ticket,post[0].actionId,post[0].position,post[0].revision,post[0].proof],refs[5]);
+  assert.equal(post[0].context.viewId,"presented");
+  assert.deepEqual(f.sends,[]);
+});

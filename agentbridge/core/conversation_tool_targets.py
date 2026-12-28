@@ -7,7 +7,6 @@ from . import conversation_compaction as compact, conversation_tool_catalog as c
 from . import conversation_tool_continuation as prior, conversation_tool_resume as resume
 from . import conversation_tool_store as store
 from .conversation_controls import enabled
-from .conversation_oa_selection import ordinal, proposed_ordinals
 
 _ALLOWED = {"rowRef": ("oa_workflow_sent_list", "oa_workflow_revoke_prepare", "affair_id"),
             "applicationRef": ("oa_meeting_room_my_applications_list",
@@ -154,39 +153,13 @@ def historical(db, service, row, state, parent, audience):
     return hints
 
 
-_TICKET = re.compile(r"第\s*([0-9一二三四五六七八九十百]+)\s*轮")
-
-
-def target(state, ref, kind, prompt):
-    shown = state["private"].get("proposalRows", {})
-    item = shown.get(ref)
+def target(state, ref, kind):
+    """Use the exact typed owner-scoped reference, including a same-turn list result."""
+    private = state["private"]
+    item = private.get("proposalRows", {}).get(ref) or private.get("oa", {}).get(ref)
     if not item or item["kind"] != kind:
         raise ValueError
-    tickets = [ordinal(raw) for raw in _TICKET.findall(prompt)]
-    if tickets:
-        if tickets != [item.get("ticket")]:
-            raise ValueError
-        prompt = _TICKET.sub(" ", prompt)
-    elif item.get("historical"):
-        # A model-selected history entry can never rebind "the second one".
-        # Require an explicit source for old lists, even if only one was read.
+    value = item.get("target") or item.get(_ALLOWED[kind][2])
+    if not value:
         raise ValueError
-    peers = [v for v in shown.values() if v.get("ticket") == item.get("ticket")]
-    if any(other["title"] != item["title"] and other["title"] in prompt for other in peers):
-        raise ValueError
-    dates = _DAY.findall(prompt)
-    if dates and dates != [_day(item)]:
-        raise ValueError
-    numbers = proposed_ordinals(re.sub(r"(第\s*[一二三四五六七八九十百0-9]+\s*)份", r"\1条", prompt))
-    if numbers:
-        if numbers != [item["position"]]:
-            raise ValueError
-    elif item.get("repeated") and (not dates or item["title"] not in prompt):
-        raise ValueError
-    elif item["title"] not in prompt:
-        # Only an unqualified deictic may point to the sole result. A
-        # different named application must never match just by recency.
-        pointer = r"(?:刚才|刚提交|刚发起|刚发|这)(?:的)?(?:这|那)?[条份项个]?(?:已发流程|流程|会议室申请|申请)"
-        if not (item["unique"] and re.search(pointer, prompt)):
-            raise ValueError
-    return item["target"]
+    return value

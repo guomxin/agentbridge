@@ -17,8 +17,7 @@ from tests.test_native_cross_endpoint import _checked
 from tests.test_native_six_endpoints import ROUTE
 
 
-@pytest.fixture
-def start(lab, shared_oa, monkeypatch):
+def make_start(lab, monkeypatch):
     service = lab.service
     host = lab.host
 
@@ -54,7 +53,13 @@ def start(lab, shared_oa, monkeypatch):
         return op, reply
 
     begin.route = route
-    yield begin
+    return begin
+
+
+@pytest.fixture
+def start(lab, shared_oa, monkeypatch):
+    service = lab.service
+    yield make_start(lab, monkeypatch)
     assert not lab.oa.writes and not lab.smartlight.data["writes"] and not lab.matrix["effects"]
     with service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM write_authorizations WHERE state NOT IN ('pending','expired')").fetchone()
@@ -112,7 +117,7 @@ def test_meeting_get_cancel(lab, start):
     ("准备请假申请正式提交核对卡", "oa.leave.submit.prepare"),
     ("新建补签申请草稿", "oa.missed_punch.prepare"),
 ])
-def test_only_verified_template_and_never_submit(lab, start, monkeypatch, prompt, name):
+def test_legacy_selection_cannot_authorize_cap4(lab, start, monkeypatch, prompt, name):
     from agentbridge.adapters import seeyon_business_trip, seeyon_leave, seeyon_missed_punch
 
     service, calls = lab.service, []
@@ -131,11 +136,10 @@ def test_only_verified_template_and_never_submit(lab, start, monkeypatch, prompt
 
     monkeypatch.setattr(service, "invoke", invoke)
     text, tid = finish(lab, *propose(start, prompt, forms.KEYS[name]))
-    assert "尚未提交" in text and tid
-    assert calls == [("oa.template.list", {}), (name, {})]
-    assert current(service, tid)[1]["canCancel"]
-    assert finish(lab, *propose(start, prompt, forms.KEYS[name]))[1] is None
-    assert calls.count((name, {})) == 1
+    assert "需本人先确认" in text and not tid
+    assert calls == []
+    assert not finish(lab, *propose(start, prompt, forms.KEYS[name]))[1]
+    assert calls == []
 
 
 def test_unknown_template(lab, start):
@@ -144,39 +148,33 @@ def test_unknown_template(lab, start):
 
 
 @pytest.mark.parametrize("profile", ALL_OA_PROFILES)
-def test_single_from_rendered_source(lab, start, shared_oa, profile):
+def test_legacy_rendered_source_is_not_first_read_consent(lab, start, shared_oa, profile):
     lab.oa.data["affairs"].clear()
     affair = lab.meeting_affair("native") if profile == "meeting_reply" else "synthetic-one"
     lab.oa.add_affair(affair, profile=profile)
     _, previous = shared_oa(QUERY)
     capability = PROFILE_BY_REVIEW[profile].prepare
     text, task = finish(lab, *propose(start, "办理第 1 项待办", forms.KEYS[capability]))
-    assert task and "尚未提交" in text
-    original, state, sid = current(lab.service, task)
-    assert original["status"] == "waiting_user" and state["canCancel"]
-    assert lab.service.field_submissions.get(sid)["state"] == "pending"
-    command = lab.service.tasks.get_task(task, user_subject=OWNER)["summary"]["command"]
-    assert command["capabilityName"] == capability
-    assert command["sourceTaskId"] == previous and command["affairIds"] == [affair]
+    assert not task and "需本人先确认" in text
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM operations WHERE capability_name=?", (capability,)).fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_business_tasks WHERE task_id!=?", (previous,)).fetchone()
 
 
 @pytest.mark.parametrize(("profiles", "capability"), [
     (["missed_punch", "missed_punch"], forms.MISSED),
     (["leave", "missed_punch"], forms.BATCH),
 ])
-def test_batch_preserves_each_original(lab, start, shared_oa, profiles, capability):
+def test_legacy_batch_cannot_prefetch_unconfirmed_details(lab, start, shared_oa, profiles, capability):
     lab.oa.data["affairs"].clear()
     for pos, profile in enumerate(profiles):
         lab.oa.add_affair("synthetic-" + str(pos), profile=profile)
     _, previous = shared_oa(QUERY)
     text, task = finish(lab, *propose(start, "办理第1、2项待办", forms.KEYS[capability]))
-    assert "逐项" in text
-    original, state, sid = current(lab.service, task)
-    assert original["status"] == "waiting_user" and state["canCancel"]
-    assert lab.service.field_submissions.get(sid)["state"] == "pending"
-    command = lab.service.tasks.get_task(task, user_subject=OWNER)["summary"]["command"]
-    assert command["capabilityName"] == forms.BATCH
-    assert command["sourceTaskId"] == previous and command["affairIds"] == ["synthetic-0", "synthetic-1"]
+    assert not task and "需本人先确认" in text
+    with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM operations WHERE capability_name LIKE '%.prepare'").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_business_tasks WHERE task_id!=?", (previous,)).fetchone()
 
 
 @pytest.mark.parametrize(("text", "capability"), [
@@ -224,7 +222,7 @@ def ephemeral_key(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTBRIDGE_SESSION_KEY_FILE", str(path))
 
 
-def test_log_uses_existing_plan(ephemeral_key, shared, monkeypatch):
+def test_legacy_log_cannot_start_persistent_plan(ephemeral_key, shared, monkeypatch):
     service = shared.service
     approved = dict(ROUTE, host=HOST["agentHost"], instance=HOST["hostInstanceId"], version=HOST["hostVersion"],
                     channel="web", subject=LOG_OWNER, trustedPrepare=True, oa=True, taihua=True)
@@ -246,8 +244,9 @@ def test_log_uses_existing_plan(ephemeral_key, shared, monkeypatch):
         return op, op("open", message=text, skillProtocol=1, hasExtras=False, toolProtocol=1, toolRoute=ROUTE)
 
     text, tid = finish(shared, *propose(begin, FILL, forms.KEYS[forms.LOG]))
-    assert tid and "核对" in text and not shared.write.created_payload
-    assert current(shared.service, tid)[1]["canCancel"]
+    assert not tid and "需本人先确认" in text and not shared.write.created_payload
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM task_plans").fetchone()
 
 
 def test_independent_taihua_form_reserves_day_without_reading_oa(lab, start):

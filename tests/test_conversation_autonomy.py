@@ -136,22 +136,33 @@ def test_compiler_preview_without_creation(tmp_path, monkeypatch):
         assert not c.rows("SELECT * FROM operations")
 
 
-def test_actions_only_chain_the_exact_authorized_revision(monkeypatch):
-    from agentbridge.core import conversation_tool_authoring as a
-    from types import SimpleNamespace
-    service = SimpleNamespace(get=lambda o, k: dict(state="draft", revision=2))
-    state = dict(route=dict(autonomy=True), private={}, view=dict(prompt="请保存助手草稿“周报”，再试用并评测"))
-    a._authorize_step(service, "a", state, a.SAVE, dict(proposal={"name": "周报"}))
-    state["private"].update(draftCommand=a.SAVE, completedDraftActions=[a.SAVE], draftTarget=["id", 2])
-    args = dict(draft_id="id", expected_revision=2)
-    a._authorize_step(service, "a", state, a.SAMPLE, args)
-    for key, data in ((a.SUBMIT, args), (a.EVALUATE, args), (a.SAMPLE, dict(args, draft_id="other")),
-                      (a.SAMPLE, dict(args, expected_revision=3))):
-        with pytest.raises((ValueError, PermissionError)):
-            a._authorize_step(service, "a", state, key, data)
-    state["view"]["prompt"] = "请保存助手草稿“周报”，不要试用"
-    with pytest.raises(PermissionError):
-        a._authorize_step(service, "a", state, a.SAMPLE, args)
+def test_actions_only_chain_the_exact_authorized_revision(tmp_path, monkeypatch):
+    from agentbridge.core import conversation_tool_authoring as author
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.support.native_tool_scenarios import workspace, OWNER
+    from tests.support.web_items import present, post
+    from tests.test_native_authoring import PROPOSAL, seed
+    from tests.test_native_tool_protocol import Host
+
+    with workspace(tmp_path, grants=[]) as lab:
+        client = Host(lab, monkeypatch)
+        client.rule.update(autonomy=True, authoring=True, authoringManage=True)
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([client.rule]))
+        draft = seed(client)
+        client.open("请试用助手草稿“汇总演练”，再进行评测")
+        sample = dict(profile="use", prompt="合成输入")
+        trial, = client.call((author.SAMPLE, dict(draft, **sample)))
+        evaluation, = client.call((author.EVALUATE, dict(draft, cases=[dict(sample, contains=["合成"])])))
+        assert trial["status"] == evaluation["status"] == "confirmation_required"
+        client.finish("两项操作需要分别确认。")
+        (_, first), (_, second) = present(client.service, OWNER)
+        client.service.skill_authoring.save(OWNER, **draft, request_key="fixture:update",
+                                            proposal=dict(PROPOSAL, instructions="改为仅汇总已核验数字。"))
+        for body in (first, second):
+            with pytest.raises(WorkspaceConflictError):
+                post(client.service, OWNER, body, decision="confirm")
+        assert not client.rows("SELECT * FROM conversation_effects")
+        assert not client.rows("SELECT * FROM skill_jobs")
 
 
 def test_watch_ordinals_follow_presented_order_not_retrieval_order():
@@ -162,8 +173,7 @@ def test_watch_ordinals_follow_presented_order_not_retrieval_order():
     resume._positions(private, "1. 《现场核验》\n2. 《资产核对》")
     assert rows["ref1"]["displayPosition"] == 2
     for ref in rows:
-        row = {"prompt": "停止关注刚才第二条"}
-        selected = watch._display_selection(row, state, watch.UPDATE, {"watchRef": ref}, rows[ref])
-        assert (selected["prompt"] == "停止关注《资产核对》") == (ref == "ref1")
+        candidate = watch.summary(state, {"watchRef": ref, "action": "stop"})
+        assert candidate["watchRef"] == ref and candidate["action"] == "stop"
     resume._positions(private, "1. 《现场核验》\n1. 《资产核对》")
     assert all("displayPosition" not in entry for entry in rows.values())

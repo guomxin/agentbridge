@@ -109,6 +109,8 @@ def test_existing_controlled_action(lab, other, chats, capability, scenario, mon
     authorization = service.write_authorizations.get(aid)
     assert authorization["state"] == "consumed"
     assert service.operations.get(authorization["commit_operation_id"])["status"] == "succeeded"
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_effects").fetchone()
     assert view(lab)["messages"][-1]["task"]["card"]["action"] is None
 
 

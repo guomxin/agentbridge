@@ -413,15 +413,17 @@ test("invalid or revoked file claims never reach staging or Telegram", async t =
   }
 });
 
-test("file transfer needs a text receipt, not a complete text presentation", async t => {
+test("navigation and unconfirmed text never release a file", async t => {
   const missing = await documentFixture(t,{runtime:{send:() => ({})}});
   await intake(missing.plugin).dispatch();
   assert.equal(missing.calls.at(-1).action,"deliver");
   assert.equal(missing.native.length,1);
   const brief = await documentFixture(t,{runtime:{open:{...SHARED,history:[],directReply:"长".repeat(3501)}}});
   await intake(brief.plugin).dispatch();
-  assert.deepEqual(brief.calls.slice(-5).map(c=>c.action),["deliver","fileClaim","fileAck","fileClaim","fileAck"]);
-  assert.equal(brief.native.length,3);
+  assert.equal(brief.calls.at(-1).action,"deliver");
+  assert.equal(brief.native.length,1);
+  assert.match(brief.native[0].text,/网页端/);
+  assert.equal(brief.reads.length,0);
 });
 
 test("a confirmed file callback survives a later error without repeating an upload", async t => {
@@ -491,10 +493,11 @@ test("runtime Telegram uses one receipt-bound private reply in automatic and exp
       const presented = f.calls.at(-1).data;
       assert.deepEqual(presented.messageIds,[456]);
       assert.equal(presented.complete,true);
-      for (const data of [presented, f.calls.at(-2).data]) {
-        assert.equal(data.presentationVersion,2);
-        assert.equal(data.partCount,1);
-      }
+      assert.equal(f.calls.at(-2).data.presentationVersion,3);
+      assert.equal("partCount" in f.calls.at(-2).data,false);
+      // A legacy central response carries no display proof.
+      assert.equal(presented.presentationVersion,2);
+      assert.equal(presented.partCount,1);
       assert.equal(presented.answerHash, f.calls.at(-2).data.answerHash);
     }
     assert.equal(turn.resumed(),0);
@@ -849,5 +852,49 @@ test("Telegram reconciles a lost finish only with the original versioned answer 
     assert.ok(entries.every(e=>Number.isInteger(e.elapsedMs) && e.elapsedMs >= 0));
     assert.ok(!JSON.stringify(entries).includes("pending"));
     assert.equal(entries.at(-1).status, mode === "present" ? "unconfirmed" : success ? "confirmed" : "notice");
+  }
+});
+
+test("private display binds escaped fragments, tails, and every receipt; no send retry", async () => {
+  const answer = "&".repeat(699) + "1234😀<>";
+  const tails = ["第2项：需要本人登录。", "第3项：请到工作台确认。"];
+  const displayHash = digest([answer, ...tails].join("\n\n"));
+  for (const fault of [null, "hash", "count", "lost", "duplicate", "declined"]) {
+    let n = 0;
+    const f = runtimeTelegram({
+      open:{...SHARED,history:[],directReply:answer},
+      delivery({action,data}) {
+        assert.equal(action,"deliver");
+        assert.equal(data.answerHash,digest(answer));
+        assert.equal(data.presentationVersion,3);
+        assert.equal("partCount" in data,false);
+        return {allowed:true, presentationVersion:3, tails, partCount:fault === "count" ? 1 : 2,
+          displayHash:fault === "hash" ? digest(answer) : displayHash};
+      },
+      send() {
+        n++;
+        if (n === 2 && fault === "lost") throw Error("unknown");
+        return {messageId:fault === "duplicate" ? 456 : 455+n,chatId:501};
+      },
+      present: () => ({allowed:fault !== "declined"}),
+    });
+    await intake(f.plugin).dispatch();
+    const proofs = f.calls.filter(c=>c.action==="present").map(c=>c.data);
+    if (fault === "count" || fault === "hash") {
+      assert.deepEqual(f.native.map(p=>p.text),[UNAVAILABLE]);
+      assert.equal(proofs.length,0);
+      continue;
+    }
+    assert.deepEqual(f.native.map(p=>p.text),["&amp;".repeat(699)+"1234",["😀&lt;&gt;",...tails].join("\n\n")]);
+    assert.equal(proofs[0].deliveryState,"partial");
+    assert.deepEqual(proofs[0].messageIds,[456]);
+    assert.equal(proofs.length,["lost","duplicate"].includes(fault) ? 1 : 2);
+    for (const p of proofs) {
+      assert.equal(p.answerHash,digest(answer));
+      assert.equal(p.displayHash,displayHash);
+      assert.equal(p.presentationVersion,3);
+      assert.equal(p.partCount,2);
+      if (p.complete) assert.deepEqual(p.messageIds,[456,457]);
+    }
   }
 });

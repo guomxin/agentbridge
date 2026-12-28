@@ -85,6 +85,8 @@ def settle(db, service, row, state, token, call, output):
     from .conversation_tool_scope import adapter_args
 
     key, tid, call_id = call["key"], row["id"], catalog.digest(call["callId"])
+    from . import conversation_actions
+    conversation_actions.settle(db, service, row, state, call, output)
     stamp = catalog.digest(output)
     changed = db.execute("""UPDATE conversation_tool_calls SET state='done',result_hash=?
         WHERE turn=? AND call_id=? AND name=? AND state='running'""", (stamp, tid, call_id, key))

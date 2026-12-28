@@ -1,20 +1,18 @@
-"""Read-only comparison of presented approvals and single-card suggestions.
-
-Only the short-lived trusted editor receives the suggestion. A direct turn stores
-a digest of the revision it edited, never the review, opinion or a card URL.
-"""
+"""Read presented approval material locally. Owner adoption edits only the original draft."""
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 
 from . import business_draft_confirmation as confirmation
+from . import conversation_context as context
 from . import conversation_lifecycle as lifecycle
 from . import conversation_memory as memory
 from . import conversation_opinion_facts as facts
 from . import conversation_opinion_text as wording
 from . import conversations
-from .business_draft_profiles import profile_for_source
+from .business_draft_profiles import BusinessDraftProfile, profile_for_source
 from .business_drafts import BusinessDraftError, BusinessDraftService
 from .capability_runtime import CapabilityRejected
 from .conversation_controls import enabled
@@ -27,6 +25,8 @@ from .field_submissions import FieldSubmissionIntegrityError, FieldSubmissionSta
 _UNVERIFIED = "无法核实原审批材料或核对卡状态，未修改意见。请在原任务核对。"
 _PROTECTED = "卡上已有个人修改或草稿版本已变化，未覆盖原意见。请在原核对卡调整。"
 _STYLES = facts.STYLES
+_UNAVAILABLE = (BusinessDraftError, PermissionError, FieldSubmissionIntegrityError,
+                FieldSubmissionStateError, CapabilityRejected, ValueError)
 
 
 @dataclass(frozen=True, repr=False)
@@ -128,9 +128,20 @@ def context_request(row, question):
                                   r"(?:再|去|向模型)?(?:读取|读|看|查|发|使用|参考|分析|核对|提供)", question))
 
 
+@dataclass(frozen=True, repr=False)
+class _Card:
+    stamp: str
+    receipt: sqlite3.Row
+    task: sqlite3.Row
+    profile: BusinessDraftProfile
+    source: dict
+    interaction: dict
+    draft: sqlite3.Row | None
+
+
 def _card_review(db, service, row, token):
     """Recheck the original, delivered single-task receipt and its exact live revision."""
-    from . import conversation_context as context, conversation_followups as followups
+    from . import conversation_followups as followups
     from . import conversation_tasks as tasks
 
     prior = followups.last_reference(db, row)
@@ -153,14 +164,14 @@ def _card_review(db, service, row, token):
     _require(not plan and enabled("opinion", kind=profile.review_kind))
     lifecycle._verify(db, service, task, source, profile, token, scopes, None)
     app._authority(db, source, interaction, tid)
-    _editor(db, source, task)  # Reject a refreshed review on the same submission.
+    draft = _editor(db, source, task)  # Reject a refreshed review on the same submission.
     stamp = digest(row["id"], receipt["id"], tid, task["current_interaction_id"],
                    source["schema_hash"], context._task_version(db, tid))
-    return stamp, profile, source["form_schema"]["review"]
+    return _Card(stamp, receipt, task, profile, source, interaction, draft)
 
 
-def _inspect(db, service, row, token):
-    """Reconstruct the exact requested set in user-visible order at each check."""
+def _legacy_count(row):
+    """Only old single-digest receipts were tied to the original phrasing."""
     from .conversation_oa_selection import ordinal
     from .conversation_tool_catalog import unquoted
     question = re.sub(r"\s+", "", unquoted(row["prompt"]))
@@ -170,11 +181,17 @@ def _inspect(db, service, row, token):
         # Never substitute a single card for an ambiguous group.
         _require(not re.search(r"[\d几两二三四五六七八九十百多][张份个](?:原|审批|办理)?核对卡|"
                                r"(?:逐[张单份]|每[张份]|所有|全部|这批|这些)", question))
+        return 0
+    _require(len(count) == 1)
+    return ordinal(count[0].replace("两", "二"))
+
+
+def _inspect(db, service, row, token, size):
+    if not size:
         value = _card_review(db, service, row, token)
-        return value[0], [value]
+        return value.stamp, [value]
     ctx = row["context"]
-    _require(len(count) == 1 and not ctx["selected"] and ctx["selection"] in (None, "switch"))
-    size = ordinal(count[0].replace("两", "二"))
+    _require(not ctx["selected"] and ctx["selection"] in (None, "switch"))
     _require(1 <= size <= len(ctx["seen"]))
     # Select before checking delivery, state and revision. A stale source
     # invalidates this comparison instead of silently shifting the window.
@@ -188,33 +205,104 @@ def _inspect(db, service, row, token):
     _require(len(tickets) == size and all(t[0] in ctx["seen"] for t in tickets))
     reviews = [_card_review(db, service, dict(row, context=dict(ctx, selected=t[0])), token)
                for t in reversed(tickets)]
-    return digest(*(v[0] for v in reviews)), reviews
+    return digest(*(v.stamp for v in reviews)), reviews
 
 
-def inspect(db, service, row, token):
+def inspect(db, service, row, token, size):
     try:
-        stamp, reviews = _inspect(db, service, row, token)
-        result = [facts.projection(profile, review) for _, profile, review in reviews]
-    except (BusinessDraftError, PermissionError, FieldSubmissionIntegrityError,
-            FieldSubmissionStateError, CapabilityRejected, ValueError):
+        stamp, reviews = _inspect(db, service, row, token, size)
+        result = [facts.projection(card.profile, card.source["form_schema"]["review"]) for card in reviews]
+    except _UNAVAILABLE:
         # A missing card is a local gap. Do not disclose why it was inaccessible.
         raise ValueError from None
     db.execute("""UPDATE conversation_turn_contexts SET
-               options=json_set(options,'$.approvalObservation',?),
+               options=json_set(options,?,?),
                usage=json_set(COALESCE(usage,'{}'),'$.approvalRead',json('true'))
-               WHERE turn=?""", (stamp, row["id"]))
+               WHERE turn=?""", (f'$.approvalObservation."{size}"', stamp, row["id"]))
     return result
+
+
+def _observations(db, service, row, token, expected):
+    event = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
+    options = context.checked_options(row, event["options"])
+    _require(expected and enabled("derived-read") and json.loads(event["usage"] or "{}").get("approvalRead"))
+    seen = dict(json.loads(event["sources"]))
+    for ticket, version in options.get("approvalRevisions", {}).items():
+        _require(int(ticket) in seen)
+        seen[int(ticket)] = version
+    scope = dict(seen=seen, selected=event["selected"], selection=event["selection"], options=options)
+    observed = {}
+    for size, stamp in expected.items():
+        current, cards = _inspect(db, service, dict(row, context=scope), token, int(size))
+        _require(current == stamp)
+        observed[size] = cards
+    return scope, observed
 
 
 def valid_observation(db, service, row, expected):
     try:
-        ctx = db.execute("SELECT * FROM conversation_turn_contexts WHERE turn=?", (row["id"],)).fetchone()
-        scope = dict(seen=dict(json.loads(ctx["sources"])), selected=ctx["selected"], selection=ctx["selection"])
         token = conversations.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
-        stamp, _ = _inspect(db, service, dict(row, context=scope), token)
-        return bool(expected and expected == stamp and enabled("derived-read"))
+        if isinstance(expected, str):
+            expected = {str(_legacy_count(row)): expected}
+        _observations(db, service, row, token, expected)
+        return True
     except Exception:
         return False
+
+
+def _candidate(db, service, row, token, task_id, opinion):
+    options = context.options_for(db, row)
+    limits = options.get("turnLimits", {})
+    _require(not limits.get("noHistory") and not limits.get("previewOnly"))
+    scope, observed = _observations(db, service, row, token, options.get("approvalObservation"))
+    card = next((c for cards in observed.values() for c in cards if c.task["task_id"] == task_id), None)
+    _require(card and card.profile.action_kind == "approval"
+             and (row["channel"] != "web" or card.receipt["ticket"] in options.get("webRendered", ()))
+             and not _can_edit(db, row, card.task, card.source, "拟写", card.draft))
+    _require(isinstance(opinion, str) and opinion.strip() and
+             BusinessDraftService._schema_values(card.source, {"opinion": opinion}) == {"opinion": opinion})
+    summary = f"第 {card.receipt['ticket']} 轮 · {card.task['code']} · {card.task['title']}"
+    before = _revision(card.draft) if card.draft and card.draft["revision"] > 1 else None
+    proof = dict(summary=summary, stamp=digest(card.stamp, before, opinion))
+    return proof, card, scope, observed
+
+
+def proposal(db, service, row, token, task_id, opinion):
+    """Freeze only a proposal. No OA fetch, editor creation or authority to submit."""
+    try:
+        return _candidate(db, service, row, token, task_id, opinion)[0]
+    except _UNAVAILABLE:
+        raise ValueError from None
+
+
+def _initial_editor(db, app, source, interaction, task_id):
+    draft = app._ensure_draft(db, source, interaction, task_id)
+    _require(json.loads(draft["values_json"]) == {"opinion": ""})
+    confirmation.ensure_initial(db, source, draft, app.store.clock())
+    return draft
+
+
+def adopt(db, service, row, token, task_id, opinion, proposal):
+    """Called inside the signed owner's decision transaction. Never saves reusable content."""
+    expected, card, scope, observed = _candidate(db, service, row, token, task_id, opinion)
+    _require(proposal == expected)
+    app = BusinessDraftService(service)
+    draft = card.draft or _initial_editor(db, app, card.source, card.interaction, task_id)
+    app._replace_values(db, draft, {"opinion": opinion})
+
+    # Keep intake immutable. Only this opinion's observations follow this exact edit.
+    versions = scope["options"].get("approvalRevisions", {})
+    stamps = scope["options"]["approvalObservation"]
+    for size, cards in observed.items():
+        match = next((c for c in cards if c.task["task_id"] == task_id), None)
+        if not match:
+            continue
+        ticket = match.receipt["ticket"]
+        versions[str(ticket)] = scope["seen"][ticket] = context._version(db, match.receipt, task_id)
+        stamps[size] = _inspect(db, service, dict(row, context=scope), token, int(size))[0]
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,
+        '$.approvalRevisions',json(?),'$.approvalObservation',json(?)) WHERE turn=?""",
+        (json.dumps(versions), json.dumps(stamps), row["id"]))
 
 
 def _can_edit(db, row, task, source, action, draft):
@@ -391,9 +479,7 @@ def apply(db, service, claim, edit):
     if _revision(draft) != edit.before:
         return None
     if draft is None:
-        draft = app._ensure_draft(db, source, interaction, tid)
-        _require(json.loads(draft["values_json"]) == {"opinion": ""})
-        confirmation.ensure_initial(db, source, draft, app.store.clock())
+        draft = _initial_editor(db, app, source, interaction, tid)
     # The suggested value belongs only to this card. Cross-card retention is
     # reserved for the owner's authenticated, manual save on the trusted page.
     review = confirmation.latest(db, draft)

@@ -187,6 +187,7 @@ def test_b01_frozen_month_read_consent_and_detail_source(lab):
         assert read.call_count == 1
         read.return_value = _ok(collection="sent", source_item=ITEM, detail=dict(text="首段", textOffset=0,
             textRevision="secret-revision", nextTextOffset=2, fields=[dict(name="备注", value="https://example.invalid/secret")]))
+        state["confirmed"] = True  # Adapter contract after an authenticated decision.
         public = call(DETAIL, rowRef=ref, text_limit=2)["result"]
         assert public["detail"]["text"] == "首段" and "secret" not in json.dumps(public)
         read.return_value["result"]["detail"].update(text="尾段", textOffset=2, nextTextOffset=None)
@@ -209,14 +210,24 @@ def _pages():
 
 
 def test_l11_bound_history_cursor_and_state_without_watch(lab):
+    from agentbridge.core.conversation_actions import _summary
+
     service = lab[0]
-    call, _, _ = _new(lab)
+    call, row, state = _new(lab)
+    state["confirmed"] = True
     responses = [_ok(**page) for page in _pages()] + [_ok(workflow_state="ended", completeness="complete")]
+    responses[0]["result"].update(delivery=dict(offset=10, complete=False), selection=dict(kind="latest", count=50))
     with patch.object(service, "invoke", side_effect=responses) as read:
-        page = call(QUERY, **TEMPORAL)["result"]
+        page = call(QUERY, **TEMPORAL, keyword="合成筛选", limit=10)["result"]
         assert read.call_args.kwargs["arguments"]["temporal"] == dict(kind="absolute_range",
             start="2026-11-01", end="2026-11-30", date_basis="initiated_at")
         assert "secret" not in json.dumps(page)
+        summary = _summary(row, NEXT, dict(cursorRef=page["cursorRef"]), state)
+        assert "secret" not in summary and page["cursorRef"] not in summary
+        scope = json.loads(summary)[0]
+        assert (scope["keyword"], scope["limit"]) == ("合成筛选", 10)
+        assert scope["temporal"] == dict(dateBasis="initiated_at", absoluteRange=dict(start="2026-11-01", end="2026-11-30"))
+        assert scope["delivery"]["offset"] == 10 and scope["selection"]["count"] == 50
         last = call(NEXT, cursorRef=page["cursorRef"])["result"]
         assert read.call_args.kwargs["arguments"] == dict(cursor="secret-cursor")
         assert "secret" not in json.dumps(last)
@@ -240,7 +251,8 @@ def test_pi_original_task_lease_and_current_cursor(pi):
     links.confirm(*target, challenge["challenge_id"], confirmation)
     endpoint = links.ensure_endpoint(subject, token, "pi-office", "8801", "501")["endpointId"]
     host = dict(agentHost="pi", hostInstanceId="pi-office")
-    call, row, _ = _new((service, None, endpoint, None, host, token))
+    call, row, state = _new((service, None, endpoint, None, host, token))
+    state["confirmed"] = True
     row.update(subject=subject)
     with patch.object(service, "_invoke_adapter", side_effect=_pages()) as downstream:
         first = call(QUERY, **TEMPORAL)
@@ -337,7 +349,7 @@ def test_same_title_different_rows_cannot_mark_an_arbitrary_one_read(lab):
             ITEM, dict(ITEM, affair_id="secret-other", date="2026-11-03")])) as read:
         first = call(SENT, temporal=dict(kind="previous_calendar_month"))["result"]["items"]
         assert first == call(SENT)["result"]["items"]
-        assert call(DETAIL, rowRef=first[0]["rowRef"])["status"] == "clarification_required"
+        assert call(DETAIL, rowRef=first[0]["rowRef"])["status"] == "confirmation_required"
         row.update(prompt="查已办流程" + CONSENT)
         assert call(QUERY, **TEMPORAL)["status"] == "confirmation_required"
         assert read.call_count == 2

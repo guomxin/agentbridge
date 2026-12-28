@@ -846,55 +846,82 @@ class TelegramPilot:
             self.diagnostics.record(self.diagnostics.message_key(self.bot_id, chat, message),
                 1, "reply", timing, reason)
 
+    @staticmethod
+    def _display_parts(answer, result):
+        if result.get("allowed") is not True:
+            return
+        version = result.get("presentationVersion")
+        display_digest = None
+        if version == 3:
+            tails = result.get("tails")
+            if not isinstance(tails, list) or not all(isinstance(t, str) and 0 < len(t) <= 256 for t in tails):
+                return
+            answer = "\n\n".join([answer, *tails])
+            display_digest = hashlib.sha256(answer.encode()).hexdigest()
+            if display_digest != result.get("displayHash"):
+                return
+        parts = list(split_telegram_text(answer))
+        if version is not None or len(parts) > 1:
+            if (type(version) is not int or version not in (2, 3)
+                    or type(result.get("partCount")) is not int or result["partCount"] != len(parts)):
+                return
+        return parts, display_digest
+
     def _send_public_reply_parts(self, chat, message, answer, binding_digest):
         if self.direct_replies.send(chat, message, answer, binding_digest):
             return
         key = (self.bot_id, chat, message)
-        parts = list(split_telegram_text(answer))
-        content_digest = hashlib.sha256(answer.encode()).hexdigest()
-        for index, text in enumerate(parts):
-            prior = self.db.execute("""SELECT answer_digest FROM telegram_reply_parts
-                                    WHERE bot=? AND chat=? AND message=? AND part=?""", (*key, index)).fetchone()
-            if prior:
-                if prior[0] != content_digest:
-                    self._state(chat, message, "delivery_unknown")
-                    return
-                continue
-            if index:
+        shared = self._shared(chat, message)
+        row = self._record(chat, message)
+        if shared and row["state"] != "working":
+            return
+        prior = self.db.execute("""SELECT part,answer_digest,receipt FROM telegram_reply_parts
+            WHERE bot=? AND chat=? AND message=? ORDER BY part""", key).fetchall()
+        index = len(prior)
+        receipt = prior[-1][2] if prior else message
+        parts = None if shared else list(split_telegram_text(answer))
+        content_digest = hashlib.sha256((answer.strip() if shared else answer).encode()).hexdigest()
+        display_digest = None
+        while parts is None or index < len(parts):
+            if shared or index:
                 try:
                     binding, digest = self._binding(chat)
                 except TelegramUnavailable:
-                    return  # Previous segments are known; a later poll can check this unsent segment.
+                    return
                 if not binding or digest != binding_digest:
                     self._state(chat, message, "binding_changed")
                     return
-            shared = self._shared(chat, message)
             if shared:
                 try:
-                    binding, digest = self._binding(chat)
-                    if not binding or digest != binding_digest:
-                        self._state(chat, message, "binding_changed")
-                        return
                     result = self.gateway._request("telegram-received-source", {
                         "binding": binding, "messageId": message,
-                        "conversation": {"kind": "deliver", "runId": self._record(chat, message)["run_id"],
-                                         "answerHash": content_digest, "presentationVersion": 2, "partCount": len(parts)},
+                        "conversation": {"kind": "deliver", "runId": row["run_id"],
+                                         "answerHash": content_digest, "presentationVersion": 3},
                     })
                 except (TelegramUnavailable, GatewayRequestError):
                     return
                 if result.get("stopped") is True and not index:
                     self._send(chat, message, "共享会话本轮已停止，未保存回答。请检查会话状态。")
                     return
-                negotiated = result.get("presentationVersion")
-                if (result.get("allowed") is not True or
-                        (negotiated is not None or len(parts) > 1)
-                        and (negotiated != 2 or result.get("partCount") != len(parts))):
+                shown = self._display_parts(answer, result)
+                if not shown or parts and shown != (parts, display_digest):
                     self._state(chat, message, "binding_changed")
                     return
-            formatted = format_ordinary_telegram_message(text)
+                parts, display_digest = shown
+            # Only the previously confirmed prefix may be skipped after restart.
+            if prior:
+                if index > len(parts) or any(i != n or d != (display_digest or content_digest)
+                                             for n, (i, d, _) in enumerate(prior)):
+                    self._state(chat, message, "delivery_unknown")
+                    return
+                prior = []
+                if index == len(parts):
+                    break
+            formatted = format_ordinary_telegram_message(parts[index])
             self._state(chat, message, "sending")
             self._trace(chat, message, last_confirmed_stage="delivery_sending", delivery_state="sending")
             try:
+                previous = receipt
                 receipt = self._confirmed_send(
                     chat, message, formatted["text"], parse_mode=formatted.get("parse_mode"),
                     preserve_rejections=shared,
@@ -903,39 +930,47 @@ class TelegramPilot:
                 self._state(chat, message, "rejected")
                 self._trace(chat, message, failure_stage="delivery_sending", failure_category="rejected",
                             terminal_state="rejected", delivery_state="rejected", recovery_allowed="none")
-                self._shared_receipt(binding, key, content_digest, len(parts), index)
+                self._shared_receipt(binding, key, content_digest, display_digest, len(parts), index)
                 return
-            if not receipt or self.db.execute("SELECT 1 FROM telegram_reply_parts WHERE bot=? AND chat=? AND receipt=?",
-                                              (self.bot_id, chat, receipt)).fetchone():
+            if not receipt or shared and receipt <= previous or self.db.execute(
+                    "SELECT 1 FROM telegram_reply_parts WHERE bot=? AND chat=? AND receipt=?",
+                    (self.bot_id, chat, receipt)).fetchone():
                 self._state(chat, message, "delivery_unknown")
                 self._trace(chat, message, failure_stage="delivery_sending", failure_category="delivery_unknown",
                             terminal_state="delivery_unknown", delivery_state="delivery_unknown", recovery_allowed="none")
                 return
-            final = index == len(parts) - 1
-            self._state(chat, message, "delivered" if final else "working", receipt=receipt if final else None,
-                        confirmed_part=(index, content_digest, receipt), public_answer=answer if final else None)
-            if final:
-                self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
-                            delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
+            final = index + 1 == len(parts)
+            self._state(chat, message, "delivered" if final and not shared else "working",
+                        receipt=receipt if final else None, confirmed_part=(index, display_digest or content_digest, receipt),
+                        public_answer=answer if final else None)
+            index += 1
+            if shared and index == 1 and not final:
+                self._shared_receipt(binding, key, content_digest, display_digest, len(parts), index)
+        if shared:
+            # The final fragment is durable. After interruption reconcile the
+            # same ids only; never submit the Telegram send a second time.
+            presented = self._shared_receipt(binding, key, content_digest, display_digest, len(parts), index)
+            if presented is None:
+                return
+            self._state(chat, message, "delivered", receipt=receipt)
+            if presented and result.get("fileCount"):
+                from .telegram_files import deliver_shared_files
+                deliver_shared_files(self, chat, message, binding, digest, content_digest, result["fileCount"])
+        self._trace(chat, message, last_confirmed_stage="delivery_confirmed", terminal_state="delivered",
+                    delivery_state="delivered", delivery_receipt=receipt, recovery_allowed="none")
 
-            if shared and (final or not index):
-                # The first confirmed part is diagnostic only. Only the final
-                # receipt with all part identities may establish visibility.
-                presented = self._shared_receipt(binding, key, content_digest, len(parts), index + 1)
-                if final and presented and result.get("fileCount"):
-                    from .telegram_files import deliver_shared_files
-                    deliver_shared_files(self, chat, message, binding, digest, content_digest, result["fileCount"])
-
-    def _shared_receipt(self, binding, key, digest, count, confirmed):
+    def _shared_receipt(self, binding, key, digest, display_digest, count, confirmed):
         _, chat, message = key
         ids = [row[0] for row in self.db.execute(
             """SELECT receipt FROM telegram_reply_parts
-               WHERE bot=? AND chat=? AND message=? AND answer_digest=? ORDER BY part""", (*key, digest))]
+               WHERE bot=? AND chat=? AND message=? AND answer_digest=? ORDER BY part""", (*key, display_digest or digest))]
         if len(ids) != confirmed:
             return
         report = {"kind": "present", "runId": self._record(chat, message)["run_id"],
                   "answerHash": digest, "messageIds": ids, "complete": confirmed == count,
-                  "presentationVersion": 2, "partCount": count}
+                  "presentationVersion": 3 if display_digest else 2, "partCount": count}
+        if display_digest:
+            report["displayHash"] = display_digest
         if confirmed < count:
             report["deliveryState"] = "partial" if confirmed else "failed"
         try:
@@ -944,7 +979,7 @@ class TelegramPilot:
             })
             return result.get("allowed") is True
         except (TelegramUnavailable, GatewayRequestError):
-            return False  # A lost acknowledgement must never cause a second send.
+            return None  # Only the read-only proof and exact receipt may be repeated.
 
     def _deliver_active_card(self, chat, message, binding, digest, key, run_id, *, revision=0):
         self.native_cards.request(chat, message, binding, digest, key, run_id, revision=revision)

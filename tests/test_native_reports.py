@@ -21,6 +21,8 @@ from agentbridge.database.registry import EXPORTABLE_CAPABILITIES
 from agentbridge.database.reports import Reports
 from tests.database_fixtures import configured_source
 from tests.support.native_tool_scenarios import OWNER, base, mark_rendered
+from tests.support.native_actions import decide
+from tests.support.web_items import present, post
 from tests.test_native_cross_endpoint import conversation  # noqa: F401
 from tests.test_native_read_routes import client  # noqa: F401
 from tests.test_native_database_tools import (
@@ -41,6 +43,7 @@ CASES = {
 @pytest.fixture
 def csv_lab(lab, monkeypatch):
     lab.state["route"]["reports"] = True
+    lab.state["confirmed"] = True  # Adapter unit tests after consumption. Native tests below use real POSTs.
     lab.state["view"]["prompt"] = PROMPT
     lab.stage = Mock(return_value={"status": "staged"})
     monkeypatch.setattr(conversation_tool_delivery, "stage", lab.stage)
@@ -142,6 +145,7 @@ def test_no_implicit_or_forbidden_generation(csv_lab, text):
     case.grant(FREE, EXPORT)
     ref = _query(case)
     case.state["view"]["prompt"] = text
+    case.state["confirmed"] = False
     assert case.run(EXPORT, {"queryRef": ref})["code"] == "DATABASE_REPORT_INTENT_REQUIRED"
     assert len(case.sql.queries) == 1 and not case.stage.called
 
@@ -151,7 +155,9 @@ def test_only_export_no_automatic_download_and_expiry(csv_lab):
     case.grant(FREE, EXPORT)
     case.state["view"]["prompt"] = "按数据库查工时，只导出 CSV，不要发送"
     report = _export(case, _query(case))
+    case.state["confirmed"] = False  # Generation does not also authorize delivery.
     assert _download(case, report)["code"] == "DATABASE_REPORT_INTENT_REQUIRED"
+    case.state["confirmed"] = True
     with closing(sqlite3.connect(Reports(case.db).path)) as db, db:
         db.execute("UPDATE reports SET expires='2000-01-01'")
     case.state["view"]["prompt"] = "领取原 CSV"
@@ -184,6 +190,7 @@ def test_an_authorized_read_does_not_supply_a_missing_prior_file(csv_lab, prompt
     case = csv_lab
     case.grant(FREE, EXPORT)
     case.state["view"]["prompt"] = prompt
+    case.state["confirmed"] = False
     ref = _query(case)
     assert ref and len(case.sql.queries) == len(case.sql.previews) == 1
     assert case.run(EXPORT, {"queryRef": ref})["code"] in {
@@ -238,7 +245,9 @@ def test_partial_read_requires_explicit_scope_and_never_claims_equal(csv_lab):
     case = csv_lab
     case.grant(QUERY, EXPORT)
     ref = _query(case, QUERY, dict(**WINDOW, page_size=1))
-    assert case.run(EXPORT, {"queryRef": ref})["code"] == "DATABASE_REPORT_SCOPE_REQUIRED"
+    case.state["confirmed"] = False
+    assert case.run(EXPORT, {"queryRef": ref})["code"] == "DATABASE_REPORT_INTENT_REQUIRED"
+    case.state["confirmed"] = True
     case.state["view"]["prompt"] = "按原条件导出全部匹配数据"
     result = _export(case, ref)
     assert result["comparison"] == "partial" and result["row_count"] > result["original_row_count"] == 1
@@ -271,50 +280,55 @@ def test_resume_presented_read_then_generate_and_collect_in_separate_turns(clien
             assert generated["code"] == "DATABASE_REPORT_REFERENCE_REQUIRED"
             assert len(fixture.queries) == 1
             return
-        report = generated["result"]
+        assert generated["status"] == "confirmation_required" and len(fixture.queries) == 1
+        report = decide(client)["result"]["result"]
         assert report["comparison"] == "unchanged" and len(fixture.queries) == 2
-        client.finish("按原条件重查生成了两行 CSV，两次结果一致。")
-        mark_rendered(client)
+        present(client.service, OWNER)
         last = client.open("领取上次生成的 CSV")
         assert report["reportRef"] in last["toolSession"]["system"] and SQL not in str(last)
         received = invoke(DOWNLOAD, reportRef=report["reportRef"])
-        assert received["result"]["delivery"] == "pending" and len(fixture.queries) == 2
+        assert received["status"] == "confirmation_required"
+        assert decide(client)["result"]["result"]["delivery"] == "pending" and len(fixture.queries) == 2
         assert not any(k in str(client.reply) for k in ("content_base64", "report_id", "download_expires_at", SQL))
-        client.finish("文件已备妥，可在当前渠道领取。")
         assert len(client.rows("SELECT id FROM conversation_tool_files WHERE state='ready'")) == 1
 
 
-def _decision(results):
-    if results:
-        value = json.loads(results[-1])
-        assert value["status"] == "succeeded"
-        result = value["result"]
+def _decision(results, report=None):
     if not results:
-        action, arguments = STATS, CASES[STATS]
-    elif len(results) == 1:
-        action, arguments = EXPORT, {"queryRef": result["queryRef"]}
-    elif len(results) == 2:
-        assert result["comparison"] == "unchanged"
-        action, arguments = DOWNLOAD, {"reportRef": result["reportRef"]}
+        action, arguments = (DOWNLOAD, {"reportRef": report}) if report else (STATS, CASES[STATS])
+    elif len(results) == 1 and not report:
+        value = json.loads(results[0])
+        assert value["status"] == "succeeded"
+        action, arguments = EXPORT, {"queryRef": value["result"]["queryRef"]}
     else:
-        assert result["delivery"] == "pending"
-        return "按原条件重查并生成 CSV，结果一致。文件待领取。"
+        assert json.loads(results[-1])["status"] == "confirmation_required"
+        return "已提交领取提议，请本人确认。" if report else "按原条件重查前请核对导出范围。"
     return [dict(nativeId=f"call_{len(results)}", key=EXECUTE,
                  args=dict(source_id=SID, capability=action, arguments=arguments))]
 
 
-def _finish_telegram_csv(op, proof, reply):
+def _confirm_csv(service, op, private, answer, *, download=False):
+    from tests.test_native_delivery import _private_receipt
     from tests.test_native_cross_endpoint import _hash
 
-    assert reply["mode"] == "direct" and "toolSession" not in reply
-    text = reply["directReply"]
-    assert SID in text and "返回 2 行" in text and "导出 2 行" in text
-    assert "两次结果一致" in text and "单独发送" in text and "实际收到的附件" in text
-    assert not any(k in text for k in ("待领取", "pending", "已送达", "尚未确认", "reportRef", "report_id", SQL))
-    proof = {**proof, "snapshotId": reply["snapshotId"]}
-    assert not op("finish", **proof, answer="已发送")["allowed"]
-    assert op("finish", **proof, answer=text)["allowed"]
-    assert op("deliver", answerHash=_hash(text))["fileCount"] == 1
+    if private:
+        _private_receipt(op, answer, 121 if download else 120, count=0)
+    else:
+        assert op("deliver", answerHash=_hash(answer))["allowed"]
+    (item, body), = present(service, OWNER)
+    assert item["state"] == "waiting" and SID in item["summary"] and SQL not in str(item)
+    accepted = post(service, OWNER, body, decision="confirm")
+    assert accepted["state"] == "completed"
+    result = accepted["result"]["result"]
+    visible = present(service, OWNER)[0][0]["summary"]
+    if download:
+        assert result["delivery"] == "pending"
+        if private:
+            assert op("deliver", answerHash=_hash(answer), presentationVersion=3)["fileCount"] == 1
+    else:
+        assert result["comparison"] == "unchanged" and result["original_row_count"] == result["row_count"] == 2
+        assert "unchanged" in visible and not any(x in visible for x in ("reportRef","report_id",SQL))
+        return result["reportRef"]
 
 
 @pytest.mark.parametrize("host", ["openclaw", "pi", "nanobot"])
@@ -329,14 +343,22 @@ def test_telegram_csv_uses_sealed_report_not_predicted_delivery(conversation, mo
     with closing(sqlite3.connect(":memory:")) as conn:
         fixture = _Logs(conn)
         monkeypatch.setattr("agentbridge.database.sources.connect", fixture.connect)
-        op, reply = start(host + "-telegram", "查合成日志库 2026 年 8 月 30 日项目工时前十，导出 CSV 然后立即领取")
-        for _ in range(3):
-            proof = _checked(op, reply)
-            call, = _decision([r["content"] for group in reply["toolSession"]["groups"] for r in group["results"]])
-            batch = dict(**proof, batchId=uuid4().hex, calls=[dict(call, callId=uuid4().hex)])
-            reply = op("toolStep", **batch)
-        assert op("toolStatus", **batch) == reply
-        _finish_telegram_csv(op, proof, reply)
+        report = None
+        for prompt in ("查合成日志库项目工时前十，导出 CSV", "领取刚才数据库生成的 CSV"):
+            op, reply = start(host + "-telegram", prompt)
+            if report:
+                assert report in reply["toolSession"]["system"]
+            for _ in range(2 if report else 3):
+                proof = _checked(op, reply)
+                choice = _decision([r["content"] for group in reply["toolSession"]["groups"] for r in group["results"]], report)
+                if isinstance(choice, str):
+                    assert op("finish", **proof, answer=choice)["allowed"]
+                    assert len(fixture.queries) == (2 if report else 1)
+                    report = _confirm_csv(service, op, True, choice, download=bool(report))
+                    break
+                batch = dict(**proof, batchId=uuid4().hex, calls=[dict(choice[0], callId=uuid4().hex)])
+                reply = op("toolStep", **batch)
+                assert op("toolStatus", **batch) == reply
         assert len(fixture.queries) == 2
 
 
@@ -349,6 +371,7 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
 
     service, start, _ = conversation
     message = "查合成日志库 2026 年 8 月 30 日项目工时前十，导出 CSV 并领取"
+    report, sends = None, []
     if endpoint.startswith("pi"):
         if not pi.NODE or not (pi.SDK / "dist/index.js").is_file():
             pytest.skip("Pi 1.6.0 unavailable")
@@ -359,7 +382,7 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
 
         def generate(view, check):
             results = [r["content"] for group in view["groups"] for r in group["results"]]
-            choice = _decision(results)
+            choice = _decision(results, report)
             frames = (pi.packets("responses", [], answer=choice) if isinstance(choice, str) else
                       pi.packets("responses", [json.dumps(choice[0]["args"])], key=EXECUTE, offset=len(results)))
             pi.write_private(folder / "reply", frames)
@@ -371,8 +394,8 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
         pytest.importorskip("nanobot")
         route = dict(model=nano.MODELS["responses"], mode="nativeStep", protocol="responses")
         monkeypatch.setattr(nano, "PROMPT", message)
-        monkeypatch.setattr(nano, "_decide", _decision)
-        ask = nano._sdk(monkeypatch, route, [])
+        monkeypatch.setattr(nano, "_decide", lambda items: _decision(items, report))
+        ask = nano._sdk(monkeypatch, route, sends)
 
         def generate(view, check):
             return asyncio.run(ask(view["system"], view["history"], check, native=view))
@@ -385,23 +408,23 @@ def test_pinned_responses_sdks_on_synthetic_web_and_telegram(conversation, endpo
     with closing(sqlite3.connect(":memory:")) as conn:
         fixture = _Logs(conn)
         monkeypatch.setattr("agentbridge.database.sources.connect", fixture.connect)
-        op, reply = start(endpoint, message)
-        for i in range(4):
-            proof = {}
-            check = AsyncMock(side_effect=lambda: proof.update(cross._checked(op, reply)))
-            choice = generate(reply["toolSession"], check)
-            check.assert_awaited_once()
-            if i == 3:
-                assert isinstance(choice, str) and "待领取" in choice
-                assert op("finish", **proof, answer=choice)["allowed"]
-                assert op("deliver", answerHash=cross._hash(choice))["allowed"]
-                break
-            call, = choice
-            reply = op("toolStep", **proof, batchId=uuid4().hex, calls=[dict(call, callId=uuid4().hex)])
-            if i == 2 and endpoint.endswith("-telegram"):
-                _finish_telegram_csv(op, proof, reply)
-                break
-            assert reply["mode"] == "continue"
+        for prompt in (message, "领取刚才数据库生成的 CSV"):
+            sends.clear()
+            monkeypatch.setattr(nano, "PROMPT", prompt)
+            op, reply = start(endpoint, prompt)
+            for i in range(2 if report else 3):
+                proof = {}
+                check = AsyncMock(side_effect=lambda: proof.update(cross._checked(op, reply)))
+                choice = generate(reply["toolSession"], check)
+                check.assert_awaited_once()
+                if isinstance(choice, str):
+                    assert i == (1 if report else 2)
+                    assert op("finish", **proof, answer=choice)["allowed"]
+                    report = _confirm_csv(service, op, endpoint.endswith("-telegram"), choice, download=bool(report))
+                    break
+                call, = choice
+                reply = op("toolStep", **proof, batchId=uuid4().hex, calls=[dict(call, callId=uuid4().hex)])
+                assert reply["mode"] == "continue"
         assert len(fixture.queries) == 2 and fixture.queries[0] == fixture.queries[1]
 
 

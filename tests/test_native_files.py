@@ -10,6 +10,19 @@ from agentbridge.core import conversation_tool_catalog as catalog, conversation_
 from agentbridge.core.conversation_tool_files import ADDRESS, MANY, ONE, REPORT
 from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
 from tests.test_native_tool_protocol import Host
+from tests.support.native_actions import confirm
+from tests.support.web_items import present, post
+
+
+def _choose(client, call):
+    proposal, = client.call(call)
+    assert proposal["status"] == "confirmation_required"
+    client.finish("请核对文件版本。")
+    first, second = present(client.service, OWNER)
+    assert first[0]["summary"] != second[0]["summary"]
+    assert post(client.service, OWNER, first[1], decision="reject")["state"] == "rejected"
+    _, second = present(client.service, OWNER)
+    return post(client.service, OWNER, second[1], decision="confirm")["result"]
 
 CERT = "oa_certificate_search"
 SETTINGS = dict(oa=True, smartlight=True, files=True)
@@ -142,12 +155,12 @@ def test_export_uses_real_bounded_csv_and_never_repeats(client, key, args, promp
     with patch.object(client.service, "invoke", side_effect=lambda **kw: _report(client, **kw)) as invoke:
         _deny(client, (catalog.PROFILE, {}), (key, args))
         invoke.assert_not_called()
-        output, = client.call((key, args))
+        output = confirm(client, (key, args))
         assert output["status"] == "succeeded"
         details = output["result"]
         assert details["delivery"] == "pending" and details["fileCount"] == 1
         assert details["rowCount"] == 1 and details["truncated"] is True
-        assert client.call((key, args)) == [output]
+        assert len(client.rows("SELECT * FROM conversation_effects")) == 1
         assert invoke.call_count == 1 and invoke.call_args.kwargs["arguments"] == args
         assert invoke.call_args.kwargs["idempotency_key"]
         assert all(k not in str(client.reply) for k in ("fixture-body", "mediaUrl", "downloadId", "/download/"))
@@ -163,7 +176,7 @@ def test_bound_department_and_group_refs(client):
         _deny(client, (ADDRESS, dict(source="group_members", group_type="system", groupRef=ref)))
         _deny(client, (ADDRESS, dict(source="department_members", departmentRef=uuid4().hex)))
         invoke.assert_not_called()
-        output, = client.call((ADDRESS, dict(source="department_members", departmentRef=ref)))
+        output = confirm(client, (ADDRESS, dict(source="department_members", departmentRef=ref)))
         assert output["status"] == "succeeded"
         assert invoke.call_args.kwargs["arguments"] == dict(source="department_members", department_id="1234")
 
@@ -185,14 +198,14 @@ def test_one_to_twenty_scans_with_partial_result_and_no_duplicate_fetch(client, 
         _deny(client, (MANY, args), (CERT, dict(name=titles[0])))
         _deny(client, (MANY, dict(candidateRefs=[*refs[:-1], uuid4().hex])))
         fetch.assert_not_called()
-        output, = client.call((MANY, args))
+        output = confirm(client, (MANY, args))
         details = output["result"]
         assert details["fileCount"] == count - int(has_failure)
         assert details["failedCount"] == int(has_failure)
         assert output["status"] == ("partial" if has_failure else "succeeded")
         failed = [item["candidateRef"] for item in details["items"] if not item["prepared"]]
         assert failed == (refs[3:4] if has_failure else [])
-        assert client.call((MANY, args)) == [output]
+        assert len(client.rows("SELECT * FROM conversation_actions WHERE kind='file'")) == count - int(has_failure)
         assert fetch.call_count == 1
         assert all(k not in str(client.reply) for k in ("private error", "fixture-body", "mediaUrl", "/download/"))
 
@@ -208,7 +221,7 @@ def test_explicit_version_and_shown_candidate_on_followup(client):
         wrong, = client.call((ONE, {"candidateRef": first}))
         assert wrong["status"] == "confirmation_required"
         fetch.assert_not_called()
-        good, = client.call((ONE, {"candidateRef": second}))
+        good = _choose(client, (ONE, {"candidateRef": second}))
         assert good["result"]["fileCount"] == 1
         assert fetch.call_args.args[0][0]["filename"] == "合成设备证书V10.0.pdf"
         assert "fixture-body" not in str(client.reply)
@@ -231,10 +244,10 @@ def test_failed_batch_returns_only_safe_outcomes_and_does_not_retry(client):
     ref, = _search(client, TITLE)
     tool = (MANY, dict(candidateRefs=[ref]))
     with patch.object(client.service, "fetch_document_downloads", side_effect=ValueError("private error")) as fetch:
-        outcome, = client.call(tool)
+        outcome = confirm(client, tool)
         assert outcome == {"status": "unavailable", "result": {
             "fileCount": 0, "failedCount": 1, "items": [{"candidateRef": ref, "prepared": False}]}}
-        assert client.call(tool) == [outcome] and fetch.call_count == 1
+        assert fetch.call_count == len(client.rows("SELECT * FROM conversation_effects")) == 1
         assert "private error" not in str(client.reply)
 
 
@@ -275,7 +288,7 @@ def test_download_uses_only_displayed_order(client, monkeypatch, selection, indi
         wrong, = client.call((MANY, dict(candidateRefs=[refs[2 if indices != [2] else 0]])))
         assert wrong["status"] == "confirmation_required"
         fetch.assert_not_called()
-        good, = client.call((MANY, dict(candidateRefs=[refs[i] for i in indices])))
+        good = _choose(client, (MANY, dict(candidateRefs=[refs[i] for i in indices])))
         assert good["result"]["fileCount"] == len(indices)
         assert [r["filename"] for r in fetch.call_args.args[0]] == [titles[i]+".pdf" for i in indices]
 
@@ -296,11 +309,16 @@ def test_each_export_has_its_own_receipt_and_bound_filters(client, monkeypatch):
         two = (REPORT, dict(ALARM, last_days=5))
         first, = client.call(one)
         second, = client.call(two)
-        assert first["status"] == second["status"] == "succeeded"
-        assert client.call(one) == [first] and client.call(two) == [second]
+        assert first["status"] == second["status"] == "confirmation_required"
+        invoke.assert_not_called()
+        client.finish("请分别核对文件。")
+        for i in (1, 0):
+            items = present(client.service, OWNER)
+            body = [b for a,b in items if a["kind"]=="confirm"][i]
+            assert post(client.service, OWNER, body, decision="confirm")["state"] == "completed"
         assert invoke.call_count == 2
         assert len({c.kwargs["idempotency_key"] for c in invoke.call_args_list}) == 2
-        client.finish("两份文件均已生成，请分别领取。")
+        assert [c.kwargs["arguments"]["last_days"] for c in invoke.call_args_list] == [5, 3]
         assert len(client.rows("SELECT * FROM conversation_tool_files")) == 2
 
 
@@ -324,7 +342,7 @@ def test_revocation_before_staging_never_discloses_files(client):
         return result
 
     with patch.object(client.service, "invoke", side_effect=revoke) as invoke:
-        _deny(client, (REPORT, ALARM))
+        assert confirm(client, (REPORT, ALARM)).get("status") != "succeeded"
         assert invoke.call_count == 1
         assert not client.rows("SELECT * FROM conversation_tool_runs WHERE sealed IS NOT NULL")
 
@@ -337,7 +355,7 @@ def test_mismatched_report_filters_are_never_staged(client, key, asked, actual, 
     client.open(prompt)
     with patch.object(client.service, "invoke", return_value=_report(client, arguments=actual)), \
             patch("agentbridge.core.conversation_tool_delivery.stage") as stage:
-        _deny(client, (key, asked))
+        assert confirm(client, (key, asked)).get("status") != "succeeded"
         stage.assert_not_called()
 
 

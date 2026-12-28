@@ -1,7 +1,8 @@
 import { markWorkspaceTiming, reportClientDiagnostic } from "./workspace_performance.mjs";
 
 // Tab-local draft ownership. The server validates the signed projection again.
-export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage, resetComposer}) {
+export function createTurnContext({state, document, $, getScope, api, toast, executeChatMessage, resetComposer,
+  appendItems, renderedItems}) {
   const input = $("#chat-form textarea[name='message']");
   const bar = $("#composer-context");
   const drafts = new Map();
@@ -20,7 +21,8 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   function projection(view, messages) {
     if (view.viewProtocol !== 2) return {};
     const visible = messages.filter(m => m.role === "assistant" && !m.readOnlyHistory).map(ticket);
-    return {render:{page:tab, sequence:++renderSeq, visible}};
+    const items = view.items && renderedItems(view.window ? page : $("#chat-messages"));
+    return {render:{page:tab, sequence:++renderSeq, visible, ...(items ? {items} : {})}};
   }
   let focus, quote, pinned, owner, receipt, detached = false;
   let retrySeed = null;
@@ -117,12 +119,13 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     // its signature after a cursor change, or when the pinned receipt was
     // disposed (e.g. host switch) and the new view matches the same seen set.
     const receiptDisposed = Boolean(pinned.receipt && !pinned.receipt.scope?.current?.());
+    const {items, ...previous} = old;
     if (!sameRevision) {
       if (!target && !old.detached && JSON.stringify(old.seen) !== JSON.stringify(view.seen)) return false;
-      pin({...old, ...view});
+      pin({...previous, ...view});
     } else if (receiptDisposed && old.viewId !== view.viewId) {
       if (target || old.detached || JSON.stringify(old.seen) === JSON.stringify(view.seen)) {
-        pin({...old, ...view});
+        pin({...previous, ...view});
       }
     }
     return true;
@@ -375,7 +378,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       if (!source && result.earlier) page.append(button("继续向前查看", () => older(result.earlier)));
       const messages = source ? result.messages.filter(m => Math.ceil(m.seq/2) === source) : result.messages;
       if (!messages.length) page.append("此范围内没有可以查看的原文。");
-      const entries = [];
+      const entries = [], displayPage = {};
       for (const m of messages) {
         const item=document.createElement("article");
         const label=document.createElement("strong");
@@ -383,6 +386,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
         const text=document.createElement("p");
         text.textContent=m.text;
         item.append(label,text);
+        if (m.items) appendItems(item, m, displayPage);
         if (m.role==="assistant" && !m.readOnlyHistory) entries.push([item,m]);
         page.append(item);
       }
@@ -397,6 +401,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
       if (!ack?.recorded || ack.rendered?.page !== tab || ack.rendered.sequence !== display.render.sequence) {
         return toast("无法确认历史展示，请重新打开。", true);
       }
+      displayPage.context = ack.rendered;
       for (const [item,m] of entries) item.append(button("引用这条", () => {
         history.close();
         reply(m,ack.rendered);

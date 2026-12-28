@@ -1,0 +1,179 @@
+"""Action fanout inside real native turns. Only synthetic identities and downstream data."""
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog, conversations as conv
+from agentbridge.core import conversation_tool_prepare as forms, conversation_actions as actions
+from agentbridge.core.store_transactions import store_transaction
+from agentbridge.workspace.stores import WorkspaceConflictError
+from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+from tests.support.web_items import present, post
+from tests.test_native_authoring_routes import _start, current_pi, pi, route, OWNER
+from tests.test_native_cross_endpoint import _hash, _checked
+from tests.test_native_files import ADDRESS, PERSON, _report
+from tests.test_native_form_proposals import SLOT
+
+
+def _group(op, opened, *items):
+    calls = [dict(key=k, args=a, nativeId=uuid4().hex, callId=uuid4().hex) for k, a in items]
+    proof = dict(**_checked(op, opened), batchId=uuid4().hex, calls=calls)
+    if len(calls) > 1:
+        broken = [calls[0], dict(calls[1], nativeId=calls[0]["nativeId"])]
+        assert not op("toolStep", **dict(proof, calls=broken))["allowed"]
+    reply = op("toolStep", **proof)
+    assert reply["mode"] == "continue", reply.get("mode")
+    assert op("toolStatus", **proof) == op("toolStep", **proof) == reply
+    results = reply["toolSession"]["groups"][-1]["results"]
+    assert [r["nativeId"] for r in results] == [c["nativeId"] for c in calls]
+    assert all(set(r) == {"nativeId", "content"} for r in results)
+    return reply, [json.loads(r["content"]) for r in results]
+
+
+@pytest.mark.parametrize("channel", ("web", "telegram"))
+def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
+    from tests.support.action_matrix_acceptance import MatrixOaTransport, MatrixOaWorker
+    service = route.service
+    from agentbridge.adapters.seeyon_central import SeeyonCentralAdapter
+    from tests.support.business_draft_acceptance import HTTP_ORIGIN
+    service.adapter = service._adapters_by_system["oa"] = SeeyonCentralAdapter(base_url=HTTP_ORIGIN)
+    fixture = MatrixOaTransport(service.home / "synthetic-oa-views.json")
+    monkeypatch.setitem(service._worker_factories_by_system, "oa", lambda *_: MatrixOaWorker(fixture))
+    grant_permissions(service.user_grants, OWNER, PERMISSIONS)
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
+    oa = service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+    service.session_states.save(session["session_id"], {"cookies": []})
+    file_lab = SimpleNamespace(service=service, sessions={"oa": oa})
+    invoke, events = service.invoke, []
+
+    def synthetic(**kw):
+        name = kw["capability_name"]
+        events.append(name)
+        if name in (forms.MEETING, forms.ROOM):
+            response = invoke(**kw)
+            assert response.get("status") == "requires_user_action", (response.get("status"), response.get("error", {}).get("code"))
+            return response
+        assert name == "oa.addressbook.export"
+        return _report(file_lab, **kw)
+
+    monkeypatch.setattr(service, "invoke", synthetic)
+    op, opened = _start(route, channel, monkeypatch, "准备会议及用室，查询登录，另导出联系人。",
+                        oa=True, files=True, trustedCards=True, trustedPrepare=True, links=True)
+    meeting, room = forms.KEYS[forms.MEETING], forms.KEYS[forms.ROOM]
+    wanted = [meeting, room, "oa_session_login", ADDRESS, catalog.PROFILE]
+    if not set(wanted) <= {t["name"] for t in opened["toolSession"]["tools"]}:
+        opened, _ = _group(op, opened, ("describe", dict(keys=wanted)))
+    reply, results = _group(op, opened,
+        (meeting, dict(mode="prepare", **SLOT, subject="周报")),
+        (meeting, dict(mode="prepare", subject=42)),
+        (room, dict(mode="prepare", **SLOT, purpose="周报讨论")),
+        ("oa_session_login", {}), (ADDRESS, PERSON))
+    assert [r.get("status") for r in results] == [
+        "succeeded", "invalid_arguments", "succeeded", "login_required", "confirmation_required"]
+    assert all(results[i]["result"] == dict(cardPrepared=True, submitted=False) for i in (0, 2))
+    assert events == [forms.MEETING, forms.ROOM]
+    reply, _ = _group(op, reply, (catalog.PROFILE, {}))
+    answer = "两张卡片请分别核对，联系人导出仍待确认。"
+    assert op("finish", **_checked(op, reply), answer=answer)["allowed"]
+    proof = dict(answerHash=_hash(answer), presentationVersion=3)
+    if channel == "telegram":
+        result = op("deliver", **proof)
+        assert result["allowed"] and len(result["tails"]) == 2 and not result.get("fileCount")
+        assert op("present", **proof, displayHash=result["displayHash"], partCount=1,
+                  messageIds=[101], complete=True)["allowed"]
+    items = present(service, OWNER)
+    assert [a["kind"] for a, _ in items] == ["card", "card", "login", "confirm"]
+    assert "http" not in str(results) and not any(a["actionId"] in str(reply) for a, _ in items)
+    body = items[-1][1]
+    assert post(service, OWNER, body, decision="confirm")["state"] == "completed"
+    with pytest.raises(WorkspaceConflictError):
+        post(service, OWNER, body, decision="confirm")
+    updated = present(service, OWNER)
+    assert [a["kind"] for a, _ in updated] == ["card", "card", "login", "confirm", "file"]
+    assert [a["position"] for a, _ in updated[:-1]] == [a["position"] for a, _ in items]
+    assert len(events) == 3
+    if channel == "telegram":
+        assert op("deliver", **proof)["fileCount"] == 1
+        f = op("fileClaim", answerHash=proof["answerHash"])["file"]
+        ack = dict(answerHash=proof["answerHash"], fileId=f["id"], sha256=f["sha256"], messageId="102")
+        for _ in range(2):
+            assert op("fileAck", **ack)["allowed"]
+    else:
+        item, binding = updated[-1]
+        fid = item["toolFiles"][0]["id"]
+        payload = post(service, OWNER, binding, action="toolFile", id=fid)
+        assert post(service, OWNER, binding, action="toolFileAck", id=fid, sha256=payload["sha256"])["received"]
+    with store_transaction(service.workspace) as db:
+        rows = actions.rows(db, reply["turnId"])
+        assert len({a["task_id"] for a in rows if a["kind"] == "card"}) == 2
+        assert not any(a["task_id"] in str(reply) for a in rows if a["task_id"])
+        assert not db.execute("SELECT 1 FROM conversation_task_turns").fetchone()
+        assert not db.execute("SELECT 1 FROM auth_challenges").fetchone()
+        assert db.execute("SELECT count(*) FROM conversation_effects WHERE state='completed'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM conversation_item_receipts WHERE state='received'").fetchone()[0] == 1
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+        assert db.execute("SELECT 1 FROM conversation_result_versions WHERE slot=1").fetchone()
+        cursor = conv.cursor(db, OWNER)
+        conv.handle_web(db, OWNER, None, None, conv.endpoints(db, OWNER),
+                        dict(action="clear" if channel == "web" else "close", conversationId=cursor["active"],
+                             expectedRevision=cursor["revision"], epoch=cursor["epoch"], requestKey=uuid4().hex),
+                        service=service)
+        for table in ("actions", "item_receipts", "result_versions", "result_sources", "tool_files", "tool_calls"):
+            assert not db.execute("SELECT 1 FROM conversation_" + table).fetchone()
+        assert db.execute("SELECT 1 FROM conversation_effects WHERE state='completed' AND action_id IS NULL").fetchone()
+        assert db.execute("SELECT 1 FROM conversation_turns WHERE prompt='' AND answer IS NULL AND state='erased'").fetchone()
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    with pytest.raises(WorkspaceConflictError):
+        post(service, OWNER, body, decision="confirm")
+    assert not op("deliver", **proof).get("allowed")
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_risky_first_read_needs_a_real_owner_click(tmp_path, monkeypatch, interrupted):
+    from unittest.mock import patch
+    import time
+
+    from tests.support.native_tool_scenarios import OWNER as owner, workspace
+    from tests.test_native_tool_oa import _client, _ok, ITEM, SENT, DETAIL, OPINIONS, CONSENT
+
+    class Interrupted(BaseException):
+        pass
+
+    with workspace(tmp_path) as lab:
+        client = _client(lab, monkeypatch)
+        service = client.service
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True, oa=True, links=True)]))
+        client.open("读取我的已发事项和意见" + CONSENT)
+        with patch.object(service, "invoke", return_value=_ok(collection="sent", items=[ITEM])) as downstream:
+            listed, = client.call((SENT, {}))
+            ref = dict(rowRef=listed["result"]["items"][0]["rowRef"])
+            proposals = client.call((DETAIL, ref), (OPINIONS, ref))
+            assert [p["status"] for p in proposals] == ["confirmation_required"] * 2
+            client.finish("待确认后再读取。")
+            (item, detail), (_, opinions) = present(service, owner)
+            assert ITEM["title"] in item["summary"] and "已读" in item["title"]
+            downstream.reset_mock()
+            with pytest.raises(WorkspaceConflictError):
+                post(service, owner, dict(detail, position=opinions["position"]), decision="confirm")
+            downstream.assert_not_called()
+            if interrupted:
+                downstream.side_effect = Interrupted()
+                with pytest.raises(Interrupted):
+                    post(service, owner, detail, decision="confirm")
+            else:
+                downstream.return_value = _ok(collection="sent", source_item=ITEM, detail=dict(text="真实读取"))
+                assert post(service, owner, detail, decision="confirm")["state"] == "completed"
+            assert downstream.call_args.kwargs["arguments"]["affair_id"] == ITEM["affair_id"]
+            with pytest.raises(WorkspaceConflictError):
+                post(service, owner, detail, decision="confirm")
+            assert post(service, owner, opinions, decision="reject")["state"] == "rejected"
+            with store_transaction(service.workspace) as db:
+                actions.expire(db, time.time() + 1000)
+                expected = "unknown" if interrupted else "completed"
+                assert [r[0] for r in db.execute("SELECT state FROM conversation_effects")] == [expected]
+            with pytest.raises(WorkspaceConflictError):
+                post(service, owner, detail, decision="confirm")
+            downstream.assert_called_once()

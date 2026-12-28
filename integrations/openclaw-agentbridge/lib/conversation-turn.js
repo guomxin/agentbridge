@@ -14,6 +14,24 @@ export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回�
 export const digest = text => createHash("sha256").update(text).digest("hex");
 const valid = (s, max) => typeof s === "string" && s.trim() && s.length <= max && !s.includes("\0") && s.isWellFormed();
 
+function privateDisplay(answer, result) {
+  if (!Array.isArray(result.tails) || result.tails.some(t => !valid(t, 256))) return;
+  const text = [answer, ...result.tails].join("\n\n");
+  if (digest(text) !== result.displayHash) return;
+  const parts = [];
+  let part = "";
+  for (const char of text) {
+    const escaped = char === "&" ? "&amp;" : char === "<" ? "&lt;" : char === ">" ? "&gt;" : char;
+    if (part.length + escaped.length > 3500) {
+      parts.push(part);
+      part = "";
+    }
+    part += escaped;
+  }
+  parts.push(part);
+  if (parts.length === result.partCount) return {parts, displayHash:result.displayHash};
+}
+
 export function parseOnce(message) {
   const match = /^\/once ([^ ]+) (.+)$/su.exec(message);
   const keys = match?.[1].split(",");
@@ -77,7 +95,7 @@ function validProposals(value) {
   return { version: value.version, toolName: value.toolName, promptHint: value.promptHint, actions };
 }
 
-export async function openConversation({client, scope, message, active, mediaCapability, toolRoute, trace}) {
+export async function openConversation({client, scope, message, active, mediaCapability, toolRoute, trace, privateSender = true}) {
   let projection = {};
   let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
@@ -85,7 +103,8 @@ export async function openConversation({client, scope, message, active, mediaCap
   // Reconcile a missing response only with Central's read-only, run-bound
   // answer hash. Never retry a finish, business call or Telegram send.
   async function deliveryProof(answer, recovery = false) {
-    const data = {answerHash:digest(answer.trim()), presentationVersion:2, partCount:1};
+    const data = {answerHash:digest(answer.trim()), ...(privateSender ? {presentationVersion:3}
+      : {presentationVersion:2, partCount:1})};
     for (let n = 0; n < 2 && active(); n++) {
       const start = performance.now();
       let result;
@@ -95,12 +114,13 @@ export async function openConversation({client, scope, message, active, mediaCap
         trace?.("deliver", error?.name === "TimeoutError" ? "timeout" : "transport", start);
         continue;
       }
-      const mismatch = (recovery || result?.presentationVersion != null) &&
+      const display = result?.presentationVersion === 3 && privateDisplay(answer, result);
+      const mismatch = !display && (recovery || result?.presentationVersion != null) &&
         (result?.presentationVersion !== 2 || result?.partCount !== 1);
       const status = !active() ? "stale" : result?.allowed !== true ? "denied" :
         mismatch ? "version" : "verified";
       trace?.("deliver", status, start);
-      return status === "verified" ? result : null;
+      return status === "verified" ? {...result, display} : null;
     }
     return null;
   }
@@ -256,14 +276,13 @@ export async function openConversation({client, scope, message, active, mediaCap
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
       return {mode:"shared", message, history:reply.history, ...(projection.native ? {nativeReply} : projection), check, propose, finish, stop,
-        async deliver(answer, onFiles) {
+        async deliver(answer, onDisplay) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
           const result = await deliveryProof(answer);
           if (!active() || result?.allowed !== true) return false;
-          if ("fileCount" in result) {
-            if (!Number.isSafeInteger(result.fileCount) || result.fileCount < 1 || !onFiles) return false;
-            onFiles(result.fileCount);
-          }
+          if ("fileCount" in result && (!Number.isSafeInteger(result.fileCount) || result.fileCount < 1)) return false;
+          if ((result.display || result.fileCount) && !onDisplay) return false;
+          onDisplay?.(result.display, result.fileCount);
           return true;
         }};
     }

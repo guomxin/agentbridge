@@ -20,14 +20,16 @@ from agentbridge.database.independent import IndependentDatabase
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.database_fixtures import configured_source
 from tests.support.native_tool_scenarios import OWNER, mark_rendered
+from tests.support.web_items import present
 from tests.test_native_cross_endpoint import ENDS, _checked, _step, _finish, conversation, _hash  # noqa: F401
 from tests.test_native_database_tools import _Logs, EXECUTE, SID, STATS
-from tests.test_native_reports import CASES, DOWNLOAD, EXPORT, _finish_telegram_csv
+from tests.test_native_reports import CASES, DOWNLOAD, EXPORT
+from tests.test_native_delivery import _authorize, _propose, _private_receipt, _file_control
 
 QUERY_PROMPT = "查合成日志库 2026 年 8 月 30 日项目工时前十"
 QUERY_ANSWER = "数据库返回甲项目 12.5 小时，未关联项目 2 小时。"
 EXPORT_PROMPT = "把刚才数据库查询结果按原条件导出为 CSV"
-EXPORT_ANSWER = "按原条件重查生成了两行 CSV，两次结果一致。"
+EXPORT_ANSWER = "请核对导出提议，确认后将按原条件重查生成 CSV。"
 FETCH_PROMPT = "领取刚刚生成的 CSV"
 
 
@@ -71,9 +73,13 @@ def _export(reports, source, ref, shown=True):
     service, start, _, _ = reports
     op, view = start(source, EXPORT_PROMPT)
     assert ref in view["toolSession"]["system"]
-    view, result = _step(op, view, EXECUTE, _args(EXPORT, {"queryRef": ref}))
+    view = _propose(op, view, EXECUTE, _args(EXPORT, {"queryRef": ref}))
+    result, = _authorize(service, op, view, EXPORT_ANSWER)
     assert result["comparison"] == "unchanged"
-    _end(service, source, op, view, EXPORT_ANSWER, shown)
+    if shown and source.endswith("-telegram"):
+        _private_receipt(op, EXPORT_ANSWER, 126, count=0)
+    if shown:
+        present(service, OWNER)  # The report itself must be seen after confirmation.
     return op, result["reportRef"]
 
 
@@ -84,28 +90,22 @@ def _attempt(op, view, cap, args):
 
 
 def _receive(service, op, view, where, ref):
-    args = {"reportRef": ref}
+    answer = "请核对领取提议。"
+    view = _propose(op, view, EXECUTE, _args(DOWNLOAD, {"reportRef": ref}))
+    info, = _authorize(service, op, view, answer)
+    assert info["delivery"] == "pending"
     if where.endswith("-web"):
-        view, delivery_info = _step(op, view, EXECUTE, _args(DOWNLOAD, args))
-        assert delivery_info["delivery"] == "pending"
-        answer = "文件已备妥，可在当前渠道领取。"
-        _end(service, where, op, view, answer)
         assert not op("fileClaim", answerHash=_hash(answer)).get("allowed")
+        body = _file_control(service)
         with store_transaction(service.workspace) as db:
             routes = conv.endpoints(db, OWNER)
-            rendered = conv.view(db, OWNER, routes, service=service)
-            desc, = rendered["messages"][-1]["toolFiles"]
-            body = dict(action="toolFile", id=desc["id"], conversationId=rendered["activeId"],
-                        expectedRevision=rendered["revision"])
             result = delivery.workspace(db, service, OWNER, routes, body)
             body.update(action="toolFileAck", sha256=result["sha256"])
             assert delivery.workspace(db, service, OWNER, routes, body)["received"]
     else:
-        proof, reply = _attempt(op, view, DOWNLOAD, args)
-        _finish_telegram_csv(op, proof, reply)
-        ack = dict(answerHash=_hash(reply["directReply"]))
+        ack = dict(answerHash=_hash(answer))
         assert not op("fileClaim", **ack).get("allowed")
-        assert op("present", **ack, messageIds=[200], complete=True, presentationVersion=2, partCount=1)["allowed"]
+        _private_receipt(op, answer, 200)
         result = op("fileClaim", **ack)["file"]
         with store_transaction(service.workspace) as db:
             routes = conv.endpoints(db, OWNER)
@@ -152,6 +152,7 @@ def test_original_reference_must_be_current_and_visible(reports, stage, change):
     if change == "expired":
         with store_transaction(service.workspace) as tx:
             tx.execute("UPDATE conversation_tool_resume SET expires=0")
+            tx.execute("UPDATE conversation_result_versions SET created=1, expires=2 WHERE slot=1")
     if change == "revoke":
         db.grants.set(OWNER, [STATS], source_id=SID)
     op, view = start("openclaw-web", prompt)
@@ -213,14 +214,11 @@ def test_origin_route_rechecked_before_every_new_use(reports, monkeypatch, phase
         assert "DATABASE_REPORT_REFERENCE_REQUIRED" in str(rejected)
     else:
         op, view = start("openclaw-web", FETCH_PROMPT)
-        view, _ = _step(op, view, EXECUTE, _args(DOWNLOAD, {"reportRef": report}))
-        _end(service, "openclaw-web", op, view, "已准备好文件。")
+        view = _propose(op, view, EXECUTE, _args(DOWNLOAD, {"reportRef": report}))
+        _authorize(service, op, view, "请确认领取。")
+        body = _file_control(service)
         with store_transaction(service.workspace) as db:
             routes = conv.endpoints(db, OWNER)
-            rendered = conv.view(db, OWNER, routes, service=service)
-            desc, = rendered["messages"][-1]["toolFiles"]
-            body = dict(action="toolFile", id=desc["id"], conversationId=rendered["activeId"],
-                        expectedRevision=rendered["revision"])
             _disable_origin(monkeypatch)
             with pytest.raises(WorkspaceConflictError):
                 delivery.workspace(db, service, OWNER, routes, body)
@@ -243,7 +241,8 @@ def test_pre_upgrade_references_stay_local(reports, destination):
     op, view = start(destination, EXPORT_PROMPT)
     if destination == "pi-web":
         assert ref in view["toolSession"]["system"]
-        _, exported = _step(op, view, EXECUTE, _args(EXPORT, {"queryRef": ref}))
+        view = _propose(op, view, EXECUTE, _args(EXPORT, {"queryRef": ref}))
+        exported, = _authorize(service, op, view, EXPORT_ANSWER)
         assert exported["comparison"] == "unchanged" and len(fixture.queries) == 2
     else:
         assert ref not in view["toolSession"]["system"]

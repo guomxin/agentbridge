@@ -296,6 +296,9 @@ def stop_turns(db, condition, params, *, revoke=False):
         (time.time(), *params))
     db.execute(f"""DELETE FROM conversation_result_versions
                    WHERE turn IN (SELECT id FROM conversation_turns WHERE {condition})""", params)
+    db.execute(f"""UPDATE conversation_actions SET sealed=NULL,state='canceled',revision=revision+1,updated=?
+                   WHERE turn IN (SELECT id FROM conversation_turns WHERE {condition})
+                   AND state IN ('waiting','reserved')""", (time.time(), *params))
     clear = ",answer=NULL" if revoke else ""
     db.execute(f"UPDATE conversation_turns SET state='stopped',prompt=''{clear} WHERE {condition}", params)
 
@@ -436,8 +439,19 @@ def view(db, subject, routes, *, service=None, before=None):
         )
         if valid and cid == status["active"]:
             from . import conversation_context, conversation_documents, conversation_document_output, conversation_cards
-            visible = []
+            visible, manifest = [], []
             window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before))
+            # A 128 KiB presentation POST carries the signed and rendered
+            # manifests. Allow 160 bytes per entry per copy, page whole turns.
+            sizes = dict(db.execute("""SELECT turn,count(*) FROM conversation_actions
+                WHERE turn IN (SELECT value FROM json_each(?)) GROUP BY turn""",
+                (json.dumps([t["id"] for t in window]),)))
+            remaining = 384
+            for count, turn in enumerate(reversed(window)):
+                remaining -= sizes.get(turn["id"], 0)
+                if remaining < 0:
+                    window = window[-max(count, 1):]
+                    break
             if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
                                      AND state='answered' AND ticket<? LIMIT 1""",
                                      (cid,row["epoch"],window[0]["ticket"])).fetchone():
@@ -497,8 +511,10 @@ def view(db, subject, routes, *, service=None, before=None):
                 usage = json.loads(turn["usage"]) if turn["usage"] else None
                 document = conversation_documents.describe(db, turn)
                 attachments=decisions.media.describe(db,turn)
-                from . import conversation_tool_delivery
-                prepared = conversation_tool_delivery.buttons(db, service, turn)
+                from . import conversation_tool_delivery, conversation_web_items
+                actions = (conversation_web_items.projection(db, service, turn, status["revision"], manifest)
+                           if turn["id"] in sizes else [])
+                prepared = {"items": actions} if actions else conversation_tool_delivery.buttons(db, service, turn)
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(
@@ -528,7 +544,8 @@ def view(db, subject, routes, *, service=None, before=None):
                             createdAt=datetime.fromtimestamp(turn["created"], timezone.utc).isoformat(),
                         )
                     )
-            context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible, before=before)
+            context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible,
+                                                    before=before, items=manifest)
     from .conversation_directory import active_entry, capabilities, template
     from .conversation_pages import pending as active_turns, surface
     memory = decisions.memory.settings(db,subject)
@@ -717,6 +734,9 @@ def workspace(store, account, body=None, *, service=None):
 
 def _workspace(store,account,body,*,service=None):
     from . import conversation_media, conversation_cards
+    if isinstance(body, dict) and body.get("action") == "decideAction" and service:
+        from . import conversation_actions
+        return conversation_actions.decide(store, service, account["user_subject"], body)
     if isinstance(body, dict) and body.get("action") == "openCard":
         return conversation_cards.open_card(store, service, account, body)
     if isinstance(body,dict) and body.get("action")=="mediaPreview":
@@ -783,7 +803,7 @@ def _workspace(store,account,body,*,service=None):
         if isinstance(body, dict) and body.get("action") == "taskFocus":
             from . import conversation_task_focus
             return conversation_task_focus.workspace(db,subject,routes,body,service)
-        if isinstance(body, dict) and body.get("action") == "taskCancel":
+        if isinstance(body, dict) and body.get("action") in ("taskCancel", "cancelItem"):
             from . import conversation_task_cancellation
             return conversation_task_cancellation.decide(db,subject,routes,body,service)
         if isinstance(body, dict) and body.get("action") in ("toolFile", "toolFileAck") and unified and service:
@@ -906,6 +926,8 @@ def handle_web(db, subject, account, hosts, routes, body, *, service=None):
     conversation_directory.reset(db, cid)
     db.execute("""UPDATE conversation_mirrors SET paused=1,label='' WHERE turn IN
         (SELECT id FROM conversation_turns WHERE conversation=?)""",(cid,))
+    from . import conversation_actions
+    conversation_actions.erase(db, cid)
     decisions.erase(db, cid)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_auto_capture'").fetchone():
         db.execute("""DELETE FROM skill_auto_capture WHERE owner_subject=? AND dispatch_id IN

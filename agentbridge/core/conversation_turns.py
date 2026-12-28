@@ -88,6 +88,8 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     row = conv.require(db, subject, cid, routes, eid)
     route = routes[eid]
     now = time.time()
+    from . import conversation_actions
+    conversation_actions.expire(db, now)
     pointer = conv.cursor(db, subject, "web" if dispatch else eid)
     if pointer["active"] != cid and not (business_reply and incoming and route["channel"] == "telegram"):
         conv.changed()
@@ -657,7 +659,11 @@ def _operate(db, row, action, data, service, host=None, token=None):
     if action == "present":
         if data.get("complete") is False and "deliveryState" in data:
             return dict(allowed=False, recorded=context_store.presentation.observe_incomplete(db, row, data))
-        return dict(allowed=context_store.receipt(db, row, data))
+        accepted = context_store.receipt(db, row, data)
+        if accepted and row["channel"] == "telegram":
+            from . import conversation_notifications
+            conversation_notifications.answered(db, row["id"])
+        return dict(allowed=accepted)
     if action in ("fileClaim", "fileAck"):
         from . import conversation_tool_delivery
         return conversation_tool_delivery.telegram(db, service, row, host, action, data)
@@ -669,8 +675,8 @@ def _operate(db, row, action, data, service, host=None, token=None):
             return dict(allowed=False, stopped=True)
         allowed = (row["state"] == "answered" and row["run"] == run
                    and _hash(row["answer"]) == data.get("answerHash"))
-        result = (context_store.presentation.negotiate(row, data)
-                  if allowed and "presentationVersion" in data else dict(allowed=allowed))
+        result = (context_store.presentation.negotiate(db, row, data)
+                  if allowed and (row["channel"] == "telegram" or "presentationVersion" in data) else dict(allowed=allowed))
         if result.get("allowed") and row["channel"] == "telegram":
             from . import conversation_tool_delivery
             result.update(conversation_tool_delivery.count(db, row))

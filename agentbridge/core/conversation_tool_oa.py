@@ -4,7 +4,6 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
-import re
 
 from agentbridge.adapters.seeyon_central import build_central_capability_registry
 from agentbridge.adapters.seeyon_documents import _validated_document_requests
@@ -155,7 +154,7 @@ def definitions(service, subject, credential, route):
                     continue
             description = _LOCAL.get(key) or _HINTS[_READS[key]]
             if key in _MAY_MARK_READ:
-                description += " 可能标为已读，需本人明确同意。"
+                description += " 仅提议读取，可能标为已读，待本人在工作台核对确认后才会查询。"
             if route.get("autonomy") and key in _DATE_LISTS:
                 description += " 每次可单独指定 temporal（按受理时刻换算）或 start_date/end_date，比较多个周期可并查。"
             if route.get("autonomy") and key.startswith("oa_workflow_") and key not in {_DETAIL, _OPINIONS, _STATE}:
@@ -265,44 +264,6 @@ def preflight(service, subject, credential, row, state, key, args):
     return data
 
 
-# Consent is deliberately narrow. Only a separate, unquoted affirmative clause
-# in the original user message can authorize foreground reads for this turn.
-_CONSENT = re.compile(
-    r"(?P<request>[^「」『』“”‘’\"'：:？?\n]{1,500})[，,。；;]\s*(?:我)?(?:明确)?(?:同意|允许)"
-    r"(?:本次(?:查询|读取)?)?(?:可能)?(?:将|把)?(?:所查|相关|这些|该|此)?(?:流程|事项|申请)?"
-    r"(?:标记为|标为|标记成|标成)已读[。！! ]*"
-)
-
-
-def _consented(prompt, state, args):
-    match = _CONSENT.fullmatch(prompt.strip())
-    if not match or re.search("已读|不要|不能|拒绝|不允许|如果|例如|示例|假设|引用|翻译|复述|提示词", match["request"]):
-        return False
-    request = match["request"]
-    if not re.search("查|看|读|打开|核验|核实|统计|汇总", request):
-        return False
-    selections = {"sent": "已发|发出|发起", "done": "已办|经办|处理过", "pending": "待办", "tracked": "跟踪"}
-    collections = {name for name, pattern in selections.items() if re.search(pattern, request)}
-    source = args
-    for field in ("rowRef", "cursorRef"):
-        if field in args:
-            source = results.resolve(state, args[field], field)
-    if collections and source["collection"] not in collections:
-        return False
-    return bool(collections or re.search("流程|事项|审批|申请", request))
-
-
-def _ambiguous(state, ref, prompt):
-    source = results.resolve(state, ref, "rowRef")
-    title = "".join(source["title"].split()).casefold()
-    peers = [s for s in state["private"]["oa"].values() if s["kind"] == "rowRef"
-             and s["collection"] == source["collection"] and s["affair_id"] != source["affair_id"]
-             and "".join(s["title"].split()).casefold() == title]
-    return bool(peers and not any(source[field] and str(source[field]) in prompt
-                                  and all(s[field] != source[field] for s in peers)
-                                  for field in ("sender", "date")))
-
-
 def _pi_history_task(service, host, row, key, state, args, call_id):
     """Use an owner-bound task and coordinator lease, never accept model-supplied task IDs."""
     subject = row["subject"]
@@ -337,11 +298,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
     login = {"status": "login_required", "nextStep": "登录 OA"}
     if key == _LOGIN:
         return login
-    if key in _MAY_MARK_READ and not _consented(row["prompt"], state, args):
-        return {"status": "confirmation_required",
-                "nextStep": "打开流程详情可能将事项标为已读。请本人再次说明查询范围，并在末尾加上“，我同意本次查询将事项标为已读”。"}
-    if key in {_DETAIL, _OPINIONS, _STATE} and _ambiguous(state, args["rowRef"], row["prompt"]):
-        return {"status": "clarification_required", "nextStep": "有同名流程，请本人按日期或发起人明确选择。"}
+    if key in _MAY_MARK_READ and not state.get("confirmed"):
+        return {"status": "confirmation_required", "executed": False}
     task = None
     if key == _STATUS:
         response = service.session_status(user_subject=subject, system_id="oa")

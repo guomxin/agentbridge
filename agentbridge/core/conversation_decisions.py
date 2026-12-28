@@ -405,9 +405,9 @@ def claim(
 
 def _live(db, claim):
     from .conversation_turns import resolving
-    from .conversation_tools import Login, NativeEffect
+    from .conversation_tools import NativeEffect
 
-    if isinstance(claim, Login) or type(claim) is NativeEffect:
+    if type(claim) is NativeEffect:
         return claim.live(db)
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (claim.row["id"],)).fetchone()
     return resolving(db, row, claim.run)

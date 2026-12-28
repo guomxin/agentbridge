@@ -231,6 +231,8 @@ def restore(db, service, row, state, *, audience=None):
         return
     if active:
         _snapshots(db, service, row, state, original, audience)
+    from . import conversation_actions
+    conversation_actions.restore(db, service, row, state, original)
     record = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (original["id"],)).fetchone()
     if not record:
         return
@@ -274,7 +276,7 @@ def _restore_handles(db, service, row, state, original, value, domain):
             # Prior releases sealed no route information. Keep same-endpoint
             # retrieval, but never promote an old handle to a transferable one.
             state["private"]["localReport"] = True
-    state["private"].setdefault("resume", {})[domain] = saved
-    state["private"].setdefault("hints", {})[domain] = hints
+    state["private"].setdefault("resume", {}).setdefault(domain, {}).update(saved)
+    state["private"].setdefault("hints", {}).setdefault(domain, {}).update(hints)
     state["private"]["resumeExpiry"] = value["expires"]
     state["view"]["system"] += suffix

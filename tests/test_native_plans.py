@@ -7,7 +7,8 @@ import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_plans as plans
 from agentbridge.core.conversation_worklog import proposal_for
-from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
+from tests.support.native_tool_scenarios import OWNER, grant_permissions, workspace
+from tests.support.native_actions import confirm, decide
 from tests.support.skill_host_acceptance import SyntheticWorker
 from tests.support.skill_three_host_scenarios import DAY, DONE
 from tests.test_native_tool_protocol import Host
@@ -79,10 +80,13 @@ def test_approved_plan_executes_real_transform_and_replay_never_restarts(client)
     assert client.reply["mode"] == "continue"
     assert client.op("toolStep", **batch) == client.reply
     result = json.loads(client.reply["toolSession"]["groups"][-1]["results"][0]["content"])
+    assert result["status"] == "confirmation_required" and not client.rows("SELECT * FROM task_plans")
+    result = decide(client)["result"]
     plan = result["result"]["plan"]
     assert plan["state"] == "succeeded" and plan["effectOutcome"] == "preview_ready"
     assert [step["state"] for step in plan["steps"]] == ["succeeded"] * 3
     assert DONE not in json.dumps(plan, ensure_ascii=False) and "resultProjection" not in plan
+    _open(client, "查看我的任务计划 " + plan["planId"])
     same, = client.call((plans.GET, {"plan_id": plan["planId"]}))
     assert same == result
     assert len(client.rows("SELECT * FROM task_plans")) == 1
@@ -123,35 +127,36 @@ def test_rolling_days_are_anchored_and_visible_without_private_projection(client
                         lambda plan_id, *, user_subject: client.service.get_task_plan(
                             user_subject=user_subject, plan_id=plan_id))
     args = _args(client, period="最近 3 天", temporal=dict(kind="rolling_days", days=3))
-    started, = client.call((plans.PREPARE, args))
+    started = confirm(client, (plans.PREPARE, args))
     plan = started["result"]["plan"]
     assert plan["state"] == "validated" and [s["stepKey"] for s in plan["steps"]] == ["done", "merge", "draft"]
     original = client.service.get_task_plan(user_subject=OWNER, plan_id=plan["planId"])["plan"]
     assert plan["temporalContext"]["absoluteRange"] == original["temporalContext"]["absoluteRange"]
     assert plan["temporalContext"]["stepDateBasis"] == {"done": "processed_at"}
     assert not set(plan) & {"taskId", "goal", "resultProjection", "riskSummary"}
-    client.finish("只读计划尚未执行。")
-    mark_rendered(client)
     _open(client, "查一下计划 " + plan["planId"] + " 的进度")
     found, = client.call((plans.GET, dict(plan_id=plan["planId"])))
     assert found == started and not client.rows("SELECT * FROM operations")
 
 
 def test_rolling_range_normalized_at_acceptance_not_execution():
-    for phrase in ("最近三天", "过去 3 天", "近3天"):
-        assert plans._requested_range(phrase, "2026-08-31T16:00:00+00:00") == {
-            "start": "2026-08-30", "end": "2026-09-01"}
-    assert plans._requested_range("请启动任务计划，从 2026-08-30 至 2026-09-01 汇总 OA 已办",
-                                  "2026-08-31T16:00:00+00:00") == {
-        "start": "2026-08-30", "end": "2026-09-01"}
+    for temporal in (dict(kind="rolling_days", days=3),
+                     dict(kind="absolute_range", start="2026-08-30", end="2026-09-01")):
+        proposal = proposal_for(dict(profile="preview", collections=["done"], log_date=DAY))
+        proposal["constraints"]["temporal"] = temporal
+        _, context = plans.compile_temporal_constraints(proposal, accepted_at="2026-08-31T16:00:00+00:00")
+        assert context["absoluteRange"] == {"start": "2026-08-30", "end": "2026-09-01"}
 
 
 @pytest.mark.parametrize("period", ["上星期三", "这周一", "上周末", "上周三到周五", "上周的最后一天",
                                     "上月下旬", "昨天上午", "最近三天中的一天", "近三天的第二天",
                                     "2026-08-28 和 2026-08-30", "昨天（仅上午）", "上周“只要周三”"])
-def test_incomplete_dates_never_expand_to_an_entire_calendar_period(period):
-    with pytest.raises(ValueError):
-        plans._requested_range(f"请启动{period}的OA已办任务计划", "2026-08-31T16:00:00+00:00")
+def test_incomplete_dates_never_authorize_a_calendar_period(client, period):
+    args = _args(client, period=period, temporal=dict(kind="previous_calendar_week"))
+    result, = client.call((plans.PREPARE, args))
+    assert result["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
+    assert not client.rows("SELECT * FROM task_plans")
 
 
 @pytest.mark.parametrize("period,kind,basis,model_basis", [
@@ -169,8 +174,9 @@ def test_history_consent_cannot_widen_dates_or_substitute_a_date_basis(client, p
     if model_basis:
         temporal["date_basis"] = model_basis
     args = _args(client, history=True, period=period, basis=basis, temporal=temporal)
-    client.check()
-    assert not client.op("toolStep", **client.batch((plans.PREPARE, args))).get("allowed")
+    proposal, = client.call((plans.PREPARE, args))
+    assert proposal["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
     assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
 
 
@@ -181,7 +187,7 @@ def test_history_keeps_requested_date_basis_through_both_compilations(client, mo
                             user_subject=user_subject, plan_id=plan_id))
     args = _args(client, history=True, period="昨天", basis=label,
                  temporal={"kind": "previous_day", "date_basis": basis})
-    started, = client.call((plans.PREPARE, args))
+    started = confirm(client, (plans.PREPARE, args))
     plan = started["result"]["plan"]
     assert plan["state"] == "validated"
     assert plan["temporalContext"]["stepDateBasis"] == {"query": basis}
@@ -189,10 +195,11 @@ def test_history_keeps_requested_date_basis_through_both_compilations(client, mo
 
 
 @pytest.mark.parametrize("period", ["最近3天", "最近三天和上周", "昨天和最近两天", "过去3天以前", "近7天和近3天"])
-def test_rolling_plan_blocks_mismatched_or_ambiguous_period_before_admission(client, period):
+def test_rolling_plan_ambiguous_period_requires_owner_confirmation(client, period):
     args = _args(client, period=period, temporal=dict(kind="rolling_days", days=7))
-    client.check()
-    assert not client.op("toolStep", **client.batch((plans.PREPARE, args))).get("allowed")
+    proposal, = client.call((plans.PREPARE, args))
+    assert proposal["status"] == "confirmation_required"
+    assert decide(client, decision="reject")["state"] == "rejected"
     assert not client.rows("SELECT * FROM task_plans")
 
 
@@ -212,18 +219,16 @@ def _pending(client, monkeypatch):
 
     monkeypatch.setattr(client.service.task_plan_runtime, "start", held)
     args = _args(client)
-    result, = client.call((plans.PREPARE, args))
+    result = confirm(client, (plans.PREPARE, args))
     plan = result["result"]["plan"]
     assert plan["state"] == "validated"
-    client.finish("只读计划尚未执行。")
-    mark_rendered(client)
     return plan["planId"]
 
 
 def test_cancel_explicit_personal_plan(client, monkeypatch):
     pid = _pending(client, monkeypatch)
     _open(client, "请取消任务计划 " + pid)
-    result, = client.call((plans.CANCEL, dict(plan_id=pid)))
+    result = confirm(client, (plans.CANCEL, dict(plan_id=pid)))
     assert result["result"]["plan"]["state"] == "canceled"
     assert not client.rows("SELECT * FROM operations")
 
@@ -233,8 +238,9 @@ def test_cancel_requires_single_explicit_target(client, monkeypatch, prompt):
     pid = _pending(client, monkeypatch)
     _open(client, prompt + pid)
     client.check()
-    denied = client.op("toolStep", **client.batch((plans.CANCEL, {"plan_id": pid})))
-    assert denied.get("allowed") is False
+    client.reply = client.op("toolStep", **client.batch((plans.CANCEL, {"plan_id": pid})))
+    assert client.reply["mode"] == "continue"
+    assert decide(client, decision="reject")["state"] == "rejected"
     assert client.service.get_task_plan(user_subject=OWNER, plan_id=pid)["plan"]["state"] == "validated"
 
 
@@ -248,7 +254,7 @@ def test_permission_revoked_between_catalog_and_launch(client):
 @pytest.mark.parametrize("history", [False, True])
 def test_original_read_only_terminal(client, history):
     args = _args(client, history=history, legacy=not history)
-    result, = client.call((plans.PREPARE, args))
+    result = confirm(client, (plans.PREPARE, args))
     plan = result["result"]["plan"]
     assert plan["state"] == "succeeded", plan
     assert plan["steps"][-1]["transformName"] == (plans._REPORT if history else plans._LEGACY)
@@ -265,7 +271,12 @@ def test_history_consent_and_v1_source_pointer_required(client, history):
         args["steps"][1]["bindings"]["items"]["pointer"] = ""
     client.check()
     denied = client.op("toolStep", **client.batch((plans.PREPARE, args)))
-    assert denied.get("allowed") is False and not client.rows("SELECT * FROM task_plans")
+    if history:
+        assert denied["mode"] == "continue"
+        assert "confirmation_required" in denied["toolSession"]["groups"][-1]["results"][0]["content"]
+    else:
+        assert denied.get("allowed") is False
+    assert not client.rows("SELECT * FROM task_plans")
 
 
 def test_compile_independent_windows_without_starting_or_relaxing_prepare(client, monkeypatch):

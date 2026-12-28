@@ -87,7 +87,7 @@ def test_interactions_are_not_groupable_with_reads(client, key):
 
 
 @pytest.mark.parametrize("key,explicit", [(SEARCH, False), (LOGIN, False), (LOGIN, True)])
-def test_terminal_login_is_not_rewritten_or_replayed(client, key, explicit):
+def test_legacy_login_notice_does_not_open_a_challenge_or_replay(client, key, explicit):
     client.open("登录语雀并查询安装手册" if explicit else PROMPT)
     client.check()
     proof = client.proof()
@@ -100,11 +100,7 @@ def test_terminal_login_is_not_rewritten_or_replayed(client, key, explicit):
         assert "登录语雀" in result["directReply"] and "PRIVATE" not in str(result)
         assert client.op("toolStatus", **group) == result
         assert client.op("toolStep", **group) == result
-        assert login.call_count == int(explicit)
-        if explicit:
-            assert login.call_args.kwargs["system_id"] == "yuque"
-            assert login.call_args.kwargs["user_subject"] == OWNER
-            assert login.call_args.kwargs["task_id"]
+        login.assert_not_called()
         proof["snapshotId"] = result["snapshotId"]
         assert not client.op("finish", **proof, answer="登录成功")["allowed"]
         assert client.op("finish", **proof, answer=result["directReply"])["allowed"]
