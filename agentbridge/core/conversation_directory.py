@@ -185,9 +185,11 @@ def _match(db, service, row, query, cache):
         AND d.skill IS NULL
         AND (CASE WHEN json_valid(c.options) THEN json_extract(c.options,'$.decision.reason')='document_no_draft' END) IS NOT 1
         AND NOT EXISTS (SELECT 1 FROM conversation_task_turns tt WHERE tt.turn=t.id)
-        AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
-        AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)
-        AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id)
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u JOIN conversation_media_refs r ON r.id=u.ref
+            WHERE u.turn=t.id AND r.state='revoked')
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_refs r WHERE r.turn=t.id AND r.state='revoked')
+        AND NOT EXISTS (SELECT 1 FROM conversation_provenance cp WHERE cp.turn=t.id
+            AND NOT EXISTS (SELECT 1 FROM conversation_tool_runs tr WHERE tr.turn=cp.source))
         AND NOT EXISTS (SELECT 1 FROM conversation_memory_sources ms WHERE ms.turn=t.id)
         AND NOT EXISTS (SELECT 1 FROM conversation_summary_reads sr WHERE sr.turn=t.id)
         AND NOT EXISTS (SELECT 1 FROM conversation_references cr WHERE cr.turn=t.id)

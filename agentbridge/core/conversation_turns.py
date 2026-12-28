@@ -755,6 +755,8 @@ def _operate(db, row, action, data, service, host=None, token=None):
         db.execute(
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
+        from .conversation_directory import name_first
+        name_first(db, row["conversation"], row["subject"], row["epoch"])
         if native and native["step"] == 1:
             conversation_tool_store.release_plain(db, row["id"])
         context_store.completed(db, row, data["answer"])

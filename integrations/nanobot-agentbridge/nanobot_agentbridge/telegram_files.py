@@ -14,10 +14,12 @@ from .telegram_errors import TelegramUnavailable
 _MAX_BYTES = 32 * 1024 * 1024
 _TYPES = {
     ".csv": ("text/csv", "text/csv; charset=utf-8"),
+    ".json": ("application/json", "application/json; charset=utf-8"),
     ".pdf": ("application/pdf",),
     ".jpg": ("image/jpeg",),
     ".jpeg": ("image/jpeg",),
     ".png": ("image/png",),
+    ".webp": ("image/webp",),
 }
 
 

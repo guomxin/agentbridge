@@ -193,8 +193,18 @@ def preferred_method(service, claim):
     if directory.labels(catalog, choice).get("skillInvalid"):
         return "原默认助手或版本不可用，不能以该助手名义处理。"
     name = choice["skill_id"] + "@" + choice["version"]
+    extras = []
+    if choice.get("profile"):
+        extras.append(f"模式：{choice['profile']}")
+    if choice.get("source_id"):
+        extras.append(f"来源：{choice['source_id']}")
+    suffix = f"（{'，'.join(extras)}）" if extras else ""
     label = "本轮选择助手" if claim.choice else "偏好助手"
-    return f"{label} {name}。仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
+    hint = f"需要遵循该助手方法时，可调用 search_context(kind='method', query='{choice['skill_id']}'"
+    if choice.get("profile"):
+        hint += f", profile='{choice['profile']}'"
+    hint += f", version='{choice['version']}') 读取其规范说明。"
+    return f"{label} {name}{suffix}。{hint}仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
 
 
 def native_choice(claim):
@@ -344,7 +354,7 @@ def revalidate(service, subject, proof, *, db):
             settings["source_id"] and settings["source_id"] != proof["source_id"]
         ):
             return False
-        if proof["source_id"]:
+        if proof["source_id"] and not proof.get("reference_only"):
             conversation_log_evidence.require_verified_read(db, service, subject, proof)
             if "weekly" in proof or "empty_read" in proof:
                 log_followups._window(db, {"subject": subject}, proof)
@@ -418,7 +428,7 @@ def _load(service, subject, host, item, profile, source, read_path):
 
 
 def method_reference(service, subject, agent, turn, sid, *, profile=None, version=None):
-    """Read published text guidance as data. No special tools or delegated execution."""
+    """Read published text or read-only analysis guidance as data. No special tools or delegated execution."""
     from . import conversation_tool_catalog as tools
 
     service.user_grants.require_tool(subject, tools.DETAIL, dict(skill_id=sid))
@@ -426,19 +436,28 @@ def method_reference(service, subject, agent, turn, sid, *, profile=None, versio
     item = next((i for i in entries if i["id"] == sid), None)
     if not item or version is not None and item["version"] != version:
         raise ValueError
-    eligible = [p for p, mode in item["profiles"].items() if (not profile or p == profile) and mode.get("available")
-                and mode["conversation_mode"] == "text" and not mode.get("sources")]
-    if len(eligible) != 1 or item["settings"]["source_id"]:
+    eligible = [p for p, mode in item["profiles"].items()
+                if (not profile or p == profile) and mode.get("available")
+                and mode["conversation_mode"] in ("text", "logs")]
+    if len(eligible) > 1 and profile is None and "use" in eligible:
+        eligible = ["use"]
+    if len(eligible) != 1:
         raise ValueError
     profile, = eligible
-    binding, bundle = _load(service, subject, dict(agentHost=agent), item, profile, "", None)
+    mode_name = item["profiles"][profile]["conversation_mode"]
+    assigned = item["settings"]["source_id"] or ""
+    if mode_name == "text" and (item["profiles"][profile].get("sources") or assigned):
+        raise ValueError
+    source = assigned if mode_name == "logs" else ""
+    binding, bundle = _load(service, subject, dict(agentHost=agent), item, profile, source, None)
     content = public_mirror_text(bundle["content"], maximum=48000)
-    if not content or _mode(service, binding["snapshot"], profile) != "text":
+    if not content or _mode(service, binding["snapshot"], profile) not in ("text", "logs"):
         raise ValueError
     proof = dict(binding_id=binding["binding_id"], turn_id=turn, version=item["version"],
-                 profile=profile, content_hash=item["content_hash"], source_id="", assigned_source="")
+                 profile=profile, content_hash=item["content_hash"], source_id=source,
+                 assigned_source=assigned, reference_only=True)
     return proof, dict(id=sid, version=item["version"], profile=profile,
-                       scope="只参考已分配的文字方法及必读资料，不启动助手，不改变本轮权限。",
+                       scope="只参考已分配的方法及必读资料，不改变本轮业务权限。",
                        content=content)
 
 

@@ -70,7 +70,7 @@ def negotiate(db, row, data):
     if row["channel"] != "telegram" or _hash(row["answer"]) != data.get("answerHash"):
         return {"allowed": False}
     items = _manifest(db, row["id"])
-    tails = [f"第{i}项：{_TAILS[kind]}" for i, (_, _, kind) in enumerate(items, 1) if kind in _TAILS]
+    tails = [f"第{i}项：{_TAILS[kind]}" for i, kind in enumerate([k for _, _, k in items if k in _TAILS], 1)]
     version = data.get("presentationVersion")
     if "presentationVersion" in data and type(version) is not int:
         return {"allowed": False}

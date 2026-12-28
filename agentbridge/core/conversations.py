@@ -350,10 +350,18 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
            ordinary_sources=False, project_scope=None, selected_memory=(), native_route=None):
     # Direct replies and file operations do not consume the recent text window.
     # Filter before LIMIT, otherwise one confirmation disables early summaries.
-    filters = """AND d.reply_hash IS NULL
+    autonomy_media = bool(native_route and native_route.get("autonomy"))
+    filters = ("""AND d.reply_hash IS NULL
+        AND declined_document IS NOT 1
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u JOIN conversation_media_refs r ON r.id=u.ref
+            WHERE u.turn=t.id AND r.state='revoked')
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_refs r WHERE r.turn=t.id AND r.state='revoked')"""
+        if ordinary and autonomy_media else
+        """AND d.reply_hash IS NULL
         AND declined_document IS NOT 1
         AND NOT EXISTS (SELECT 1 FROM conversation_media_uses u WHERE u.turn=t.id)
-        AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)""" if ordinary else ""
+        AND NOT EXISTS (SELECT 1 FROM conversation_media_origins o WHERE o.turn=t.id)"""
+        if ordinary else "")
     params = [cid, epoch, before if before is not None else 2**63-1]
     if ordinary_sources:
         # An unrelated question must not transitively import every earlier

@@ -190,6 +190,14 @@ def project(db, turn):
             WHERE l.turn=? AND b.kind!='query' AND b.endpoint=? AND a.status IN ('active','waiting_user')""",
             (turn, source["endpoint"]),
         )
+        db.execute(
+            """INSERT OR IGNORE INTO conversation_mirror_tasks
+            SELECT a.task_id,act.turn,a.status,0 FROM conversation_actions act
+            JOIN agent_tasks a ON a.task_id=act.task_id JOIN conversation_business_tasks b ON b.task_id=a.task_id
+            WHERE act.turn=? AND act.kind IN ('card','login') AND b.kind!='query'
+              AND b.endpoint=? AND a.status IN ('active','waiting_user')""",
+            (turn, source["endpoint"]),
+        )
         entry = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?", (turn,)).fetchone()
         if entry and "|" not in entry["status"]:
             db.execute("UPDATE conversation_mirror_tasks SET status=? WHERE turn=?",

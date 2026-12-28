@@ -72,7 +72,7 @@ def freeze(db, service, row, private, args):
         lines.append(f"目标：本人 {row['host']} 已配对的 Telegram 私聊。")
     else:
         content = "页面图像与文字" if index["images"] else "页面文字"
-        lines.append(f"目标：{row['host']} · {index['model']}，本会话同入口下次提问一次使用。"
+        lines.append(f"目标：{row['host']} · {index['model']}，本会话同宿主下次提问一次使用。"
                      f"提供原题、{content}或指定表全部单元格，可结合已授权内部只读查询。")
     return "\n".join(lines)
 
@@ -150,24 +150,27 @@ def publish(db, service, row, state, action, result):
 
 def native(db, service, row, limits, tools):
     route = row["tool_route"]
-    if (not route.get("files") or not media.enabled("files") or limits or row.get("media_lookup")
+    limits = limits or {}
+    if (not route.get("files") or not media.enabled("files") or row.get("media_lookup")
             or row.get("draft_action")):
         return {}
     current = [media._source(db, row, ref=i[0], caption=True) for i in db.execute(
         "SELECT id FROM conversation_media_refs WHERE turn=? AND state='ready' ORDER BY ordinal", (row["id"],))]
-    previous = [item for item in media._catalog(db, row) if media._visible(db, row, item)]
+    previous = ([] if limits.get("noHistory") else
+                [item for item in media._catalog(db, row) if media._visible(db, row, item)])
     if not current and media.restricted(db, row["id"]):
         row["uploadRejected"] = True
     if not current and not previous:
         return {}
     files = current + previous
+    can_send = not any(limits.get(k) for k in ("noSend", "previewOnly", "noFetch"))
     index = dict(refs={str(i["slot"]): [i["id"], i["sha"]] for i in files},
-                 paired=row["channel"] == "web" and any(i["mime"] in _IMAGE for i in files))
+                 paired=can_send and row["channel"] == "web" and any(i["mime"] in _IMAGE for i in files))
     cap = row.get("media_capability") or {}
     if media.available(row) and cap.get("model") == route["model"]:
         index.update(model=cap["model"], images=cap["images"], destination=catalog.digest([
-            row["subject"], row["conversation"], row["epoch"], row["endpoint"], row["instance"],
-            row["tool_token"], service.user_grants.get(row["subject"])["revision"], route, cap]))
+            row["subject"], row["conversation"], row["epoch"], row["host"], row["instance"],
+            service.user_grants.get(row["subject"])["revision"], cap["model"], cap["images"], bool(route.get("files"))]))
     private = dict(materials=index)
     extend(tools, private)
     return private
@@ -190,9 +193,9 @@ def present(db, service, row, state):
     offer = db.execute("""SELECT a.* FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
            JOIN conversation_tool_calls c ON c.turn=a.turn AND c.call_id=a.call_id
            WHERE a.kind='confirm' AND a.state='completed' AND a.sealed IS NOT NULL AND a.expires>?
-           AND c.name='inspect_material' AND t.endpoint=? AND t.state='answered'
+           AND c.name='inspect_material' AND t.host=? AND t.instance=? AND t.state='answered'
            AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
-           ORDER BY a.updated,a.action_id LIMIT 1""", (time.time(), row["endpoint"], row["subject"],
+           ORDER BY a.updated,a.action_id LIMIT 1""", (time.time(), row["host"], row["instance"], row["subject"],
                                                       row["conversation"], row["epoch"], row["ticket"])).fetchone()
     if not offer:
         return

@@ -503,7 +503,7 @@ def test_prior_pending_list_retains_exact_rows_and_reject_does_not_touch_oa(lab,
     assert value["status"] == "confirmation_required" and not value["executed"]
     _finish(op, response, "请确认是否打开两份待办。")
     (item, body), = present(lab.service, OWNER)
-    assert len(json.loads(item["summary"])["items"]) == 2
+    assert "synthetic-0" in item["summary"] and "synthetic-1" in item["summary"]
     assert post(lab.service, OWNER, body, decision="reject")["state"] == "rejected"
     with lab.service.tasks._connect() as db:
         assert [r[0] for r in db.execute("SELECT capability_name FROM operations")] == ["oa.workflow.pending.list"]

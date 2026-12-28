@@ -40,6 +40,20 @@ def _destination(db, tid):
         ORDER BY t.ticket LIMIT 1""",
         (tid,),
     ).fetchone()
+    if not origin:
+        origin = db.execute(
+            """SELECT t.*,a.created_at task_created FROM conversation_actions act
+            JOIN conversation_business_tasks b ON act.task_id=b.task_id
+            JOIN agent_tasks a ON a.task_id=b.task_id AND a.user_subject=b.subject
+                AND a.origin_endpoint_id=b.endpoint AND a.agent_host=b.host
+            JOIN conversations c ON c.id=b.conversation AND c.subject=b.subject AND c.epoch=b.epoch
+            JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
+            JOIN conversation_turns t ON t.id=act.turn AND t.subject=c.subject AND t.conversation=c.id AND t.epoch=c.epoch
+            WHERE act.task_id=? AND act.kind IN ('card','login') AND t.channel='web'
+              AND b.kind IN ('single','batch','fill','login','controlled')
+            ORDER BY t.ticket LIMIT 1""",
+            (tid,),
+        ).fetchone()
     if not origin or origin["state"] != "answered":
         return
     subject, eid = origin["subject"], origin["endpoint"]
@@ -176,11 +190,19 @@ def answered(db, turn):
     if items:
         row = db.execute("""SELECT t.*,json_extract(c.options,'$.paired') paired
             FROM conversation_turns t JOIN conversation_turn_contexts c ON c.turn=t.id
-            WHERE t.id=? AND t.channel='telegram' AND t.state='answered'""", (turn,)).fetchone()
-        if not row or not row["paired"]:
+            WHERE t.id=? AND t.state='answered'""", (turn,)).fetchone()
+        if not row:
             return
-        views.pin(db, row, items)
-        if not presentation.origin(db, row):
+        if row["channel"] == "telegram":
+            if not row["paired"]:
+                return
+            views.pin(db, row, items)
+            if not presentation.origin(db, row):
+                return
+        elif row["channel"] == "web":
+            if not enabled("shared-mirror") or not mirrors._source(db, turn):
+                return
+        else:
             return
         tasks = [i["task_id"] for i in items if i["kind"] in ("card","login") and i["interaction_id"]]
     else:

@@ -335,8 +335,8 @@ def test_window_failure_preserves_first_plan_and_never_replays(planner, monkeypa
     assert result["status"] == "confirmation_required"
     planner.finish("请核对时间窗。")
     (item, body), = present(planner.service, OWNER)
-    windows = json.loads(item["summary"])[0]["窗口"]
-    assert len(windows) == 2 and windows[0]["范围"] != windows[1]["范围"]
+    assert "窗口：" in item["summary"] and item["summary"].count("日期口径") == 2
+    assert len(set(part for part in item["summary"].split("、") if "start：" in part)) == 2
     assert not planner.rows("SELECT 1 FROM task_plans")
     start, attempts = plans._start, []
 

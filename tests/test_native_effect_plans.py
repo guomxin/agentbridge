@@ -129,7 +129,7 @@ def _refresh(shared, monkeypatch, *, hours=None, limits=None):
     (item, body), = present(shared.service, LOG_OWNER)
     assert task["taskRef"] not in item["summary"] and task["logDate"] in item["summary"]
     if hours is not None:
-        assert json.loads(item["summary"])["hours"] == hours
+        assert f"hours：{hours}" in item["summary"] or f"工时：{hours}" in item["summary"]
     return body
 
 

@@ -526,9 +526,9 @@ def valid(db, row, cache=None):
                 if not available(row) or not db.execute("""SELECT 1 FROM conversation_actions a
                         JOIN conversation_turns t ON t.id=a.turn WHERE a.action_id=? AND a.state='completed'
                         AND a.sealed IS NULL AND t.state='answered' AND t.conversation=? AND t.epoch=?
-                        AND t.subject=? AND t.endpoint=? AND (a.expires>? OR ?='answered')""",
+                        AND t.subject=? AND t.host=? AND t.instance=? AND (a.expires>? OR ?='answered')""",
                         (proof["action"], row["conversation"], row["epoch"], row["subject"],
-                         row["endpoint"], time.time(), row["state"])).fetchone():
+                         row["host"], row["instance"], time.time(), row["state"])).fetchone():
                     return False
             if use["purpose"] in ("lookup-offer", "lookup"):
                 from . import conversation_media_lookup
