@@ -1,8 +1,14 @@
 {
   "schemaVersion": "agentbridge.release-policy.v1",
-  "dataCompatibility": "no-migration",
+  "dataCompatibility": "reviewed-schema-transition",
   "compatibleFrom": [
-    "cf8cb4865de9"
+    "c68b4e1a9cce"
   ],
-  "reason": "Slice 3 keeps all four schemas and user versions unchanged from slice 2."
+  "schemaTransitions": {
+    "agentbridge.db": {
+      "beforeSha256": "a2803aa00be8976e6763698d7f1e8bd193584837c1339a50f2e0040ea2a3c6a4",
+      "afterSha256": "ab35859a6aea0ec9aef6cd40405b2d1286906893015034a38d0a873f8c717382"
+    }
+  },
+  "reason": "Adds conversation_result_versions, conversation_result_sources, conversation_actions, conversation_effects and conversation_item_receipts with their indexes. Existing objects, user versions and the three independent database schemas are unchanged."
 }
