@@ -13,7 +13,7 @@ export function capability(api, pinned) {
   const config=(api.runtime?.config?.current?.() || api.config)?.models?.providers?.[provider];
   const explicit=config?.models?.find(m=>m.id===model);
   // Only OpenAI's reviewed route and configured local loopback providers.
-  const supported=pinned==="openai/gpt-5.6-sol" || /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+(?:\/|$)/u.test(config?.baseUrl || "");
+  const supported=pinned==="openai/gpt-6.2-sol" || /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+(?:\/|$)/u.test(config?.baseUrl || "");
   if (!supported) return null;
   return {version:1, model:pinned, protocol:"gateway",images:(!explicit || explicit.input?.includes("image")===true)};
 }
@@ -59,7 +59,7 @@ export async function describePage(api,pinned,ticket,active,load=()=>import("ope
     const chat=selected.api==="openai-completions";
     // The embedded SDK names its OAuth transport separately from the API-key
     // transport. Accept that route only for the reviewed model and origin.
-    const oauth=selected.api==="openai-chatgpt-responses" && pinned==="openai/gpt-5.6-sol" &&
+    const oauth=selected.api==="openai-chatgpt-responses" && pinned==="openai/gpt-6.2-sol" &&
       selected.baseUrl==="https://chatgpt.com/backend-api/codex";
     const responses=oauth || ["openai-responses","openai-codex-responses"].includes(selected.api);
     requireValid(chat || responses);

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-MODEL = "openai-codex/gpt-5.6-sol"
+MODEL = "openai-codex/gpt-6.2-sol"
 HISTORY = [{"prompt": "问题", "answer": "答复"}]
 
 

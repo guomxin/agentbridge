@@ -18,7 +18,7 @@ def main():
     parser.add_argument('--source-config',type=Path)
     parser.add_argument('--source-agent-dir',type=Path)
     parser.add_argument('--case',choices=['latest','paraphrase','unknown'],default='latest')
-    parser.add_argument('--model',default='openai/gpt-5.6-sol')
+    parser.add_argument('--model',default='openai/gpt-6.2-sol')
     parser.add_argument('--timeout',type=int,default=180)
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare',action='store_true')

@@ -71,7 +71,7 @@ def _echo_context(data):
         and type(data["inputBudget"]) is int and data["inputBudget"] == 88_000
         and isinstance(media, dict) and set(media) == {"version", "model", "images", "protocol"}
         and type(media["version"]) is int and media["version"] == 1
-        and media["model"] == "openai-codex/gpt-5.6-sol"
+        and media["model"] == "openai-codex/gpt-6.2-sol"
         and media["images"] is True and media["protocol"] == "responses"
     )
 
@@ -226,7 +226,7 @@ def workspace(home: Path, spec: dict, options):
     config = checked_private_file(spec["modelConfigFile"])
     oauth = checked_private_file(spec["modelOAuthTokenFile"])
     defaults = read(config)["agents"]["defaults"]
-    if (defaults["provider"] != "openai_codex" or defaults["model"] != "openai-codex/gpt-5.6-sol"
+    if (defaults["provider"] != "openai_codex" or defaults["model"] != "openai-codex/gpt-6.2-sol"
             or defaults.get("fallbackModels") or defaults.get("fallback_models")):
         raise ValueError("Expected the reviewed NanoBot model")
     with TemporaryDirectory(dir=home) as tmp, patch.dict(os.environ), ExitStack() as stack:

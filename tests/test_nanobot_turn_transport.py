@@ -135,7 +135,7 @@ async def probe(root):
     listener = await asyncio.start_server(upstream, "127.0.0.1", 0)
     port = listener.sockets[0].getsockname()[1]
     model = root / "config"
-    model.write_text(json.dumps({"agents":{"defaults":{"provider":"openai_codex","model":"openai-codex/gpt-5.6-sol"}}}))
+    model.write_text(json.dumps({"agents":{"defaults":{"provider":"openai_codex","model":"openai-codex/gpt-6.2-sol"}}}))
     model.chmod(0o600)
     worker_library.BOOTSTRAP = BOOT
     worker_library.release_library = lambda _: Path(__file__).resolve()

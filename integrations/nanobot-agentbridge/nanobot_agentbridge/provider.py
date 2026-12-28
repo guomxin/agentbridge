@@ -196,7 +196,7 @@ async def conversation_completion(
         from nanobot.providers.openai_codex_provider import OpenAICodexProvider
 
         if (type(provider) is not OpenAICodexProvider or provider.provider_name != "openai_codex"
-                or model != "openai-codex/gpt-5.6-sol" or provider.get_default_model() != model):
+                or model != "openai-codex/gpt-6.2-sol" or provider.get_default_model() != model):
             raise ValueError("Unsupported shared conversation provider")
         options["tool_choice"] = "auto" if expected_tools is not None else "none"
     elif expected_tools is not None:

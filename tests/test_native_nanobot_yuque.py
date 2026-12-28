@@ -23,7 +23,7 @@ from tests.test_native_six_endpoints import _deploy_pi, _enqueue_web, _register
 
 
 PROMPT = dict(QUESTIONS)["B08"]
-MODELS = {"chat": "custom/agentbridge-sdk-probe", "responses": "openai-codex/gpt-5.6-sol"}
+MODELS = {"chat": "custom/agentbridge-sdk-probe", "responses": "openai-codex/gpt-6.2-sol"}
 
 
 def _decide(results):

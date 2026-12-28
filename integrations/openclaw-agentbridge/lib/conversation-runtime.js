@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { readResponses } from './conversation-responses.js';
 
-export const RUNTIME_MODEL = 'openai/gpt-5.6-sol';
+export const RUNTIME_MODEL = 'openai/gpt-6.2-sol';
 const BASE = 'https://chatgpt.com/backend-api/codex';
 const URL = BASE + '/responses';
 const MODEL = RUNTIME_MODEL.split('/')[1];

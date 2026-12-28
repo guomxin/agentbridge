@@ -18,7 +18,7 @@ CALLS = [{"nativeId": f"call_{i}", "key": TOOL["name"], "args": {"query": query}
          for i, query in enumerate(("alpha", "beta"))]
 RESULTS = [{"nativeId": call["nativeId"], "content": "matched " + call["args"]["query"]}
            for call in CALLS]
-MODEL = "openai-codex/gpt-5.6-sol"
+MODEL = "openai-codex/gpt-6.2-sol"
 
 
 async def _sdk_baseline():
@@ -49,7 +49,7 @@ async def _sdk_baseline():
     chunks[0]["choices"][0]["delta"]["tool_calls"][1]["id"] = "call_0"
     assert Chat._parse_chunks(chunks).tool_calls[1].id != "call_0"
     oauth = Responses(default_model=MODEL)
-    args = dict(state=None, provider=oauth._responses_state_provider(), model="gpt-5.6-sol",
+    args = dict(state=None, provider=oauth._responses_state_provider(), model="gpt-6.2-sol",
                 tools=tools, tool_choice="auto")
     body = oauth._responses.prepare(messages, **args).body
     assert body["store"] is False and "previous_response_id" not in body

@@ -219,7 +219,7 @@ def checked_profile(path, environment, host_profile, units, remote_root):
     defaults = config.get("agents", {}).get("defaults", {})
     if (
         defaults.get("provider") != "openai_codex"
-        or defaults.get("model") != "openai-codex/gpt-5.6-sol"
+        or defaults.get("model") != "openai-codex/gpt-6.2-sol"
     ):
         raise ValueError("Pilot model configuration differs from reviewed OAuth canary")
     remote_file = remote_root + "/config/nanobot-" + spec["instanceId"] + "/routes.json"

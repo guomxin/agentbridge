@@ -27,7 +27,7 @@ from tests.test_native_six_endpoints import _enqueue_web
 PROMPT = dict(QUESTIONS)["B08"]
 BOOKS = "yuque_public_books_list"
 PROBE = Path(__file__).parent / "support" / "native_openclaw_yuque.mjs"
-RUNTIME_MODEL = "openai/gpt-5.6-sol"
+RUNTIME_MODEL = "openai/gpt-6.2-sol"
 SDK_MODULE = "AGENTBRIDGE_TEST_OPENCLAW_SSRF_MODULE"
 
 

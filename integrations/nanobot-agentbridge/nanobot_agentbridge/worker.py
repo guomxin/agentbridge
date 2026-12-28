@@ -210,7 +210,7 @@ async def run(request: dict) -> None:
         if session_request.get("conversationVersion")==1 and hasattr(config,"resolve_preset"):
             chosen=config.resolve_preset().model
             target=chosen if "/" in chosen else "custom/"+chosen
-            if target in {"openai-codex/gpt-5.6-sol", "custom/agentbridge-sdk-probe"}:
+            if target in {"openai-codex/gpt-6.2-sol", "custom/agentbridge-sdk-probe"}:
                 capability={"version":1,"model":target,"images":True,
                             "protocol":"responses" if target.startswith("openai-codex/") else "chat"}
                 if type(session_request.get("toolProtocol")) is int and session_request["toolProtocol"] == 1:

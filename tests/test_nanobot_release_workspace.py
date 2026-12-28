@@ -46,7 +46,7 @@ def runtime(tmp_path, monkeypatch):
     pilot.mkdir(mode=0o700)
     config = pilot / "model.json"
     release.private_file(config, json.dumps({"agents": {"defaults": {
-        "provider": "openai_codex", "model": "openai-codex/gpt-5.6-sol"}}}).encode())
+        "provider": "openai_codex", "model": "openai-codex/gpt-6.2-sol"}}}).encode())
     release.private_file(pilot / "oauth", b"synthetic")
     wheel = tmp_path / "full.whl"
     wheel.write_bytes(b"test wheel")
@@ -82,7 +82,7 @@ def test_isolated_workspace_and_worker(runtime, level):
         del spec["coordinatorPython"]
     original = deepcopy(spec)
     with release.workspace(home, spec, options) as (app, accounts, model):
-        assert model == "openai-codex/gpt-5.6-sol" and app.service.text_only
+        assert model == "openai-codex/gpt-6.2-sol" and app.service.text_only
         assert all(len({a[field] for a in accounts}) == 2 for field in ("username", "account_id", "user_subject"))
         root = Path(os.environ["AGENTBRIDGE_NANOBOT_ROUTES_FILE"]).parent
         host = json.loads((root / "current/host.json").read_text())
@@ -146,7 +146,7 @@ def _worker_probe(binding, marker, meta):
         session, meta, level="L3", version=1, endpoint=binding["endpoint_key"],
         key=f"web-{marker}", run=f"run-{marker}", message=release._PROMPT + "AB-" + str(marker) * 32,
         extras=False, generate=None,
-        media_capability={"version": 1, "model": "openai-codex/gpt-5.6-sol", "images": True, "protocol": "responses"},
+        media_capability={"version": 1, "model": "openai-codex/gpt-6.2-sol", "images": True, "protocol": "responses"},
     ))
     assert result is None
     session.call_tool.assert_awaited_once()

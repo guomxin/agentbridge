@@ -423,7 +423,7 @@ def main():
     parser.add_argument('--source-config', type=Path)
     parser.add_argument('--source-agent-dir', type=Path)
     parser.add_argument('--ca', type=Path)
-    parser.add_argument('--model', default='openai/gpt-5.6-sol')
+    parser.add_argument('--model', default='openai/gpt-6.2-sol')
     parser.add_argument('--label', choices=('baseline', 'candidate'), default='baseline')
     parser.add_argument('--skill-root', type=Path, help='Frozen built-in skill directory; never a production draft')
     parser.add_argument('--cases', type=parse_case_ids, default=CASE_IDS,

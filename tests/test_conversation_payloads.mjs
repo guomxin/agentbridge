@@ -16,7 +16,7 @@ const make = (model,protocol) => ({
 const expected = [{type:"input_text",text:prompt},{type:"input_image",image_url:url,detail:"auto"}];
 
 test("Pi Responses sends just the selected page and rejects substituted transport, history and content",()=>{
-  const model={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-5.6-sol",input:["text","image"]};
+  const model={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-6.2-sol",input:["text","image"]};
   const request={history:[],message:"DO NOT SEND",system,page:make(model.provider+"/"+model.id,"responses")};
   const candidate={model:model.id,stream:true,store:false,input:[{role:"user",content:"previous prompt"}]};
   const projected=sharedPayload(request,model,candidate);
@@ -39,7 +39,7 @@ test("Pi sharedPayload allows only the single virtual proposal tool and rejects 
     description:"受控单步提案",
     parameters:{type:"object",required:["action","arguments"],properties:{action:{type:"string"},arguments:{type:"object"}}},
   };
-  const codex={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-5.6-sol"};
+  const codex={api:"openai-codex-responses",provider:"openai-codex",id:"gpt-6.2-sol"};
   const reqCodex={history:[],message:"查一下验收样本甲",system,proposalTool};
   const candCodex={
     model:codex.id,stream:true,store:false,input:[{role:"user",content:"x"}],
@@ -97,11 +97,11 @@ test("Pi sharedPayload allows only the single virtual proposal tool and rejects 
   assert.throws(()=>sharedPayload(reqCodex,codex,{...candAdditional,input:[{type:"additional_tools",role:"developer",tools:[{type:"function",name:"other"}]}]}));
   assert.throws(()=>sharedPayload({system,history:[],message:"普通聊天"},codex,candAdditional));
   assert.throws(()=>sharedPayload({...reqCodex,proposalTool:{...proposalTool,name:"other"}},codex,candCodex));
-  assert.throws(()=>sharedPayload({...reqCodex,page:make("openai-codex/gpt-5.6-sol","responses")},codex,candCodex));
+  assert.throws(()=>sharedPayload({...reqCodex,page:make("openai-codex/gpt-6.2-sol","responses")},codex,candCodex));
 });
 
 test("OpenClaw standard media SDK verifies the selected model and transforms exactly once", async ()=>{
-  const model="gpt-5.6-sol", pinned="openai/"+model, api={config:{}};
+  const model="gpt-6.2-sol", pinned="openai/"+model, api={config:{}};
   const selected={provider:"openai",id:model,input:["text","image"],api:"openai-responses"};
   const media=make(pinned,"gateway"), checks=[];
   const ticket={media,history:[],skillSystem:system,check:async(...args)=>{checks.push(args);return true;}};
@@ -134,7 +134,7 @@ test("OpenClaw standard media SDK verifies the selected model and transforms exa
 
 
 test("OpenClaw OAuth media uses the pinned ChatGPT Responses route with exactly the approved image", async () => {
-  const model = "gpt-5.6-sol";
+  const model = "gpt-6.2-sol";
   const pinned = "openai/" + model;
   const selection = {
     provider: "openai", id: model, input: ["text", "image"],

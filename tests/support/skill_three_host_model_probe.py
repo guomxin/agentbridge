@@ -474,7 +474,7 @@ def main():
         "source-agent-dir",
     ]:
         parser.add_argument("--" + flag, type=Path)
-    parser.add_argument("--model", default="openai/gpt-5.6-sol")
+    parser.add_argument("--model", default="openai/gpt-6.2-sol")
     args = parser.parse_args()
     args.questions = EXPANDED if args.suite == "expanded" else CLASSIC
     if args.continuous:

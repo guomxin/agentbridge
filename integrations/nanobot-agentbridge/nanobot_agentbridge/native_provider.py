@@ -198,7 +198,7 @@ async def native_completion(config, route, view, check):
             client._client.event_hooks["request"].append(check_wire)
         else:
             _require(type(provider) is OpenAICodexProvider and provider.provider_name == "openai_codex"
-                     and model == "openai-codex/gpt-5.6-sol")
+                     and model == "openai-codex/gpt-6.2-sol")
         provider.chat_stream = checked_attempt
         result = await provider.chat_stream_with_retry(
             messages=deepcopy(messages), tools=deepcopy(tools), model=model,

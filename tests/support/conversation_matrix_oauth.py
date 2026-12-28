@@ -18,7 +18,7 @@ from nanobot_agentbridge.shared_conversation import checked_media
 
 
 async def exercise():
-    model = "openai-codex/gpt-5.6-sol"
+    model = "openai-codex/gpt-6.2-sol"
     chosen = SimpleNamespace(model=model, fallback_models=[])
     config = SimpleNamespace(resolve_preset=lambda: chosen, agents=SimpleNamespace(defaults=chosen))
     system = "仅按指定原文概括"
@@ -72,7 +72,7 @@ async def exercise():
             )
         assert response == "完成" and len(events) == 2 and events[0] == "checked"
         body = events[1]
-        assert body["model"] == "gpt-5.6-sol" and body["instructions"] == system
+        assert body["model"] == "gpt-6.2-sol" and body["instructions"] == system
         assert not body.get("store") and not body.get("tools") and body["tool_choice"] == "none"
         assert not any(k in body for k in ("previous_response_id", "conversation", "prompt_cache_key"))
         (user,) = body["input"]
