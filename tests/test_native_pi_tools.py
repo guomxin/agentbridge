@@ -134,8 +134,11 @@ globalThis.fetch = async (_url, options) => {
   const sent = new URL("../sent", import.meta.url);
   fs.appendFileSync(sent, JSON.stringify(JSON.parse(raw))+"\n");
   const data = JSON.parse(fs.readFileSync(new URL("../reply", import.meta.url)));
+  if ("exitCode" in data) process.exit(data.exitCode);
+  if (data.delay) await new Promise(resolve => setTimeout(resolve, data.delay));
+  if (data.networkError) throw new Error("synthetic-private-network");
   if (data.status) return new Response("Failed", {status:data.status});
-  const body = data.map(event => "data: "+JSON.stringify(event)+"\n\n").join("")+"data: [DONE]\n\n";
+  const body = (data.events ?? data).map(event => "data: "+JSON.stringify(event)+"\n\n").join("")+"data: [DONE]\n\n";
   return new Response(body, {headers:{"Content-Type":"text/event-stream"}});
 };
 export const {ModelRuntime} = await import(sdk);
@@ -245,6 +248,130 @@ def test_pi_worker_refuses_repairs_collisions_incomplete_or_retried_calls(tmp_pa
             invoke(runtime, snapshot(), check)
     assert check.await_count == len(replies)
     assert len((tmp_path / "sent").read_text().splitlines()) == len(replies)
+
+
+def _after_two():
+    groups = [{"calls": [{"nativeId": str(i), "key": TOOL["name"], "args": {"query": str(i)}}],
+               "results": [{"nativeId": str(i), "content": "synthetic-private-result"}]} for i in range(2)]
+    return dict(snapshot(), step=3, groups=groups)
+
+
+def _streamed_call(key, index, raw):
+    added, done, complete = packets("responses", [raw], key=key, offset=index)
+    del added["item"]["arguments"]
+    delta = dict(type="response.function_call_arguments.delta", output_index=0, item_id=f"fc_{index}", delta=raw)
+    end = dict(type="response.function_call_arguments.done", output_index=0, item_id=f"fc_{index}", arguments=raw)
+    return [added, delta, end, done, complete]
+
+
+@pytest.mark.skipif(not (SDK / "dist/index.js").is_file(), reason="Optional pinned Pi SDK unavailable")
+def test_pi_after_two_tools_checks_streamed_arguments_even_when_added_has_no_prefix(tmp_path):
+    runtime = recorded_runtime(tmp_path, "responses")
+    check = AsyncMock()
+    raw = '{"query":"C"}'
+    added, delta, end, done, complete = _streamed_call(TOOL["name"], 2, raw)
+    write_private(tmp_path / "reply", [added, delta, end, done, complete])
+    assert invoke(runtime, _after_two(), check)["nativeCalls"] == [
+        {"nativeId": "call_2", "key": TOOL["name"], "args": {"query": "C"}}]
+    for events, category in (([added, dict(delta, delta="{}"), end, done, complete], "invalid_data"),
+                             ([added, delta, end, complete], "model_incomplete"),
+                             ([added, delta, end, done], "model_incomplete")):
+        write_private(tmp_path / "reply", events)
+        with pytest.raises(WorkerFailure) as failure:
+            invoke(runtime, _after_two(), check)
+        assert failure.value.category == category
+    assert check.await_count == len((tmp_path / "sent").read_text().splitlines()) == 4
+
+
+@pytest.mark.skipif(not (SDK / "dist/index.js").is_file(), reason="Optional pinned Pi SDK unavailable")
+@pytest.mark.parametrize("reply,category,diagnostic", [
+    ({"exitCode": 0}, "model_incomplete", "terminal=missing exit=0"),
+    ({"exitCode": 17}, "process_exit", "terminal=missing exit=17"),
+    (packets("responses", [])[:-1], "model_incomplete", "terminal=failed exit=1"),
+    ([{"type": "response.failed", "response": {"error": {"message": "synthetic-private-provider"}}}],
+     "model_provider", "terminal=failed exit=1 provider_frames=1 http=200"),
+    ({"networkError": True}, "transport", "terminal=failed exit=1"),
+    ({"status": 429}, "rate_limited", "terminal=failed exit=1"),
+    ({"delay": 10000, "events": packets("responses", [])}, "timeout", "terminal=missing exit=-9"),
+])
+def test_pi_after_two_tools_no_replay_on_fault(tmp_path, monkeypatch, caplog, reply, category, diagnostic):
+    runtime = recorded_runtime(tmp_path, "responses")
+    check = AsyncMock()
+    write_private(tmp_path / "reply", reply)
+    if category == "timeout":
+        # Expire the existing outer budget only after the physical send.
+        timeout = asyncio.timeout
+        budget = None
+        def shortened(seconds):
+            nonlocal budget
+            budget = timeout(seconds)
+            return budget
+        async def expire():
+            budget.reschedule(asyncio.get_running_loop().time() + 0.3)
+        check.side_effect = expire
+        monkeypatch.setattr(asyncio, "timeout", shortened)
+    with pytest.raises(WorkerFailure) as failure:
+        invoke(runtime, _after_two(), check)
+    assert (failure.value.stage, failure.value.category) == ("model_after_tool", category)
+    assert check.await_count == len((tmp_path / "sent").read_text().splitlines()) == 1
+    assert diagnostic in caplog.text and "step=3" in caplog.text and "elapsed_ms=" in caplog.text
+    assert "synthetic-private" not in caplog.text
+
+
+@pytest.mark.skipif(not (SDK / "dist/index.js").is_file(), reason="Optional pinned Pi SDK unavailable")
+@pytest.mark.parametrize("trial", range(3))
+def test_pi_web_two_tools_then_delayed_final(tmp_path, trial):
+    """Fresh Web host path and SDK. Only central service and model transport are simulated."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from pi_agentbridge.server import Host
+
+    runtime = recorded_runtime(tmp_path, "responses")
+    tools = [TOOL, dict(TOOL, name="yuque_document_get")]
+    groups, receipts = [], []
+    answer = f"完整答复 {trial}"
+
+    async def central(name, args, **kwargs):
+        action, data = args["action"], args["data"]
+        receipts.append(action)
+        index = len(groups)
+        if action in ("open", "toolStep"):
+            if action == "toolStep":
+                call, = data["calls"]
+                assert call["key"] == tools[index]["name"] and call["nativeId"] == f"call_{index}"
+                assert call["args"] == {"query": str(index)}
+                groups.append({"calls": [{k: call[k] for k in ("key", "nativeId", "args")}],
+                               "results": [{"nativeId": call["nativeId"], "content": f"回包 {index}"}]})
+            view = dict(snapshot(), step=len(groups)+1, groups=list(groups), tools=tools)
+            result = dict(mode="shared" if action == "open" else "continue", history=[], streamable=False,
+                          turnId="turn", snapshotId=f"snapshot-{len(groups)}", toolSession=view)
+        else:
+            if action == "check":
+                reply = (_streamed_call(tools[index]["name"], index, json.dumps({"query": str(index)}))
+                         if index < 2 else {"delay": 50, "events": packets("responses", [], answer=answer)})
+                write_private(tmp_path / "reply", reply)
+            else:
+                assert action == "finish" and data["answer"] == answer and data["attempt"] == 3
+            result = {"allowed": True}
+        return SimpleNamespace(isError=False, structuredContent=result)
+
+    @asynccontextmanager
+    async def bound(_):
+        yield SimpleNamespace(session=SimpleNamespace(call_tool=central), meta={}, level="L3",
+                              conversation_version=1, tool_protocol=1)
+
+    host = SimpleNamespace(bound_session=bound, ledger=Mock(), runtime=runtime, invoke_model=runtime.invoke)
+    emit = Mock()
+    record = dict(user_subject="owner", endpoint_key="workspace:test:owner")
+    assert asyncio.run(Host.execute(host, record, f"run-{trial}", [], emit, "比较", [],
+                                    request_key=f"shared:web-{trial}")) == answer
+    emit.assert_called_once_with("delta", answer)
+    assert receipts == ["open", "check", "toolStep", "check", "toolStep", "check", "finish"]
+    sent = (tmp_path / "sent").read_text().splitlines()
+    assert len(sent) == 3
+    assert [(m["call_id"], m["output"]) for m in json.loads(sent[-1])["input"]
+            if m.get("type") == "function_call_output"] == [("call_0", "回包 0"), ("call_1", "回包 1")]
 
 
 def test_pi_payload_has_one_source_of_declarations_and_no_foreign_state():

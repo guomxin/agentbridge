@@ -124,7 +124,7 @@ async def _call(session, meta, action, data):
 
 
 async def shared_turn(session, meta, *, level, version, endpoint, key, run, message, extras, generate,
-                      require_shared=False, media_capability=None, on_delta=None, native_route=None):
+                      require_shared=False, media_capability=None, on_delta=None, native_route=None, report_timeout=False):
     """Return None only for an isolated legacy request. Never stream unverified output."""
     explicit = require_shared or (isinstance(key, str) and key.startswith("shared:"))
     if version is None and not explicit:
@@ -316,7 +316,13 @@ async def shared_turn(session, meta, *, level, version, endpoint, key, run, mess
             return STOPPED
         completed = True
         return answer
-    except Exception:
+    except Exception as exc:
+        # Workspace workers have a separate failure channel. A timeout must not
+        # become a completed answer containing the generic stop notice.
+        if report_timeout:
+            from .turn_transport import category
+            if category(exc) == "timeout":
+                raise
         # Never expose SDK exceptions, MCP responses or partial model output to the user.
         return STOPPED
     finally:

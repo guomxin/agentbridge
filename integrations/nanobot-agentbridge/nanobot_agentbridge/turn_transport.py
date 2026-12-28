@@ -55,7 +55,9 @@ STAGES = frozenset({
     "mcp_connect",
     "mcp_init",
     "tools_list",
-    "startup",
+    "queued", "subject_lock", "startup", "worker_drain", "worker_exit",
+    "central_open", "central_check", "central_checked", "central_finish",
+    "model_prepare", "model_request", "model_sent", "model_headers", "model_first_packet", "model_finished",
     "model",
     "model_error",
     "model_after_tool",
@@ -306,11 +308,36 @@ class TracedSession:
     async def call_tool(self, name, *args, **kwargs):
         start = monotonic()
         stage = PHASES.get(name, "tool")
+        if stage == "conversation" and self.host == "NanoBot":
+            data = args[0] if args else kwargs.get("arguments")
+            action = data.get("action") if isinstance(data, dict) else None
+            if action == "stop":
+                # Best-effort cleanup must not overwrite the phase that failed.
+                return await self.session.call_tool(name, *args, **kwargs)
+            stage = {"open": "central_open", "check": "central_check", "finish": "central_finish",
+                     "toolStep": "tool_started", "toolStatus": "tool_wait"}.get(action, stage)
+            if stage != "tool_wait":
+                self._trace(stage)
         try:
             result = await self.session.call_tool(name, *args, **kwargs)
-            self._trace(stage, tool=sanitize_tool_name(name))
+            if stage in {"tool_started", "tool_wait"}:
+                data = getattr(result, "structuredContent", None)
+                mode = data.get("mode") if isinstance(data, dict) and not result.isError else None
+                if mode == "waiting":
+                    if stage == "tool_started":
+                        self._trace("tool_wait")  # Don't fill the receipt with status polls.
+                elif mode in ("direct", "continue", "final_only"):
+                    self._trace("tool_finished", tool=sanitize_tool_name(name))
+                else:
+                    self._trace("tool_error", reason="invalid_data")
+                return result
+            done = {"central_check": "central_checked", "central_open": "conversation"}.get(stage, stage)
+            if done != "central_finish":
+                self._trace(done, tool=sanitize_tool_name(name))
             return result
         except BaseException as exc:
+            if stage == "tool_started" and isinstance(exc, (TimeoutError, ConnectionError)):
+                self._trace("tool_wait")  # native_turn reconciles a lost receipt via toolStatus.
             exc._bridge_phase = stage
             logging.getLogger(__name__).warning(
                 "%s MCP stage=%s category=%s elapsed_ms=%d", self.host, stage,

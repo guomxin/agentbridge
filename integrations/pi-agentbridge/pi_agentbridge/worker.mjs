@@ -10,6 +10,8 @@ import * as zlib from "node:zlib";
 let runId;
 let currentStage = "startup";
 let lastModelError = null;
+let providerFrames = 0;
+let httpStatus = 0;
 function send(kind, values = {}) {
   process.stdout.write(JSON.stringify({ runId, kind, ...values }) + "\n");
 }
@@ -257,12 +259,15 @@ function nativeCollector(responses) {
       }
       const row = rows.get(index);
       const complete = type === "response.output_item.done";
+      // An added item need not carry a prefix. Never concatenate "undefined"
+      // onto the first delta or synthesize arguments for a completed call.
+      const raw = !complete && item.arguments === undefined ? "" : item.arguments;
       if (!Number.isSafeInteger(index) || index < 0 || !nonempty(item.call_id) || !nonempty(item.id) ||
-          item.call_id.includes("|") || item.id.includes("|") || item.namespace != null ||
+          typeof raw !== "string" || item.call_id.includes("|") || item.id.includes("|") || item.namespace != null ||
           (row && (row.complete || !complete || row.nativeId !== item.call_id || row.itemId !== item.id ||
             row.key !== item.name || (row.raw && row.raw !== item.arguments)))) invalid();
       rows.set(index, {
-        nativeId: item.call_id, itemId: item.id, key: item.name, raw: item.arguments, complete,
+        nativeId: item.call_id, itemId: item.id, key: item.name, raw, complete,
       });
     }
   }
@@ -306,7 +311,7 @@ function nativeCollector(responses) {
       return { nativeId, key, args: block.arguments, arguments: raw };
     });
   }
-  return { observe, finish };
+  return { observe, finish, complete: () => !!end && (!responses || [...rows.values()].every(row => row.complete)) };
 }
 
 // A fresh Pi ModelRuntime performs one native generation only. Deliberately
@@ -316,13 +321,20 @@ async function nativeStep(request, model, runtime, input) {
       !request.shared || request.native.protocol !== nativeProtocol(model)) invalid();
   const collector = nativeCollector(request.native.protocol === "responses");
   let bodyJson, sent = false;
-  currentStage = "model";
+  currentStage = request.native.groups.length ? "model_after_tool" : "model";
   const result = await runtime.completeSimple(model, {
     systemPrompt: request.system, tools: structuredClone(request.native.tools),
     messages: [{role:"user",content:request.message,timestamp:Date.now()}],
   }, {
     transport: "sse", cacheRetention: "none", disableContinuation: true, maxRetries: 0,
-    onProviderStreamEvent: collector.observe,
+    onProviderStreamEvent(event) {
+      providerFrames++;
+      if (event.type === "error" || event.type === "response.failed") lastModelError = "model_provider";
+      if (event.type === "response.incomplete") lastModelError = "model_incomplete";
+      // The SDK wraps callback exceptions into an opaque stopReason=error.
+      try { collector.observe(event); }
+      catch (error) { lastModelError = "invalid_data"; throw error; }
+    },
     onPayload(candidate, selected) {
       if (bodyJson || selected.api !== model.api || selected.provider !== model.provider ||
           selected.id !== model.id || selected.baseUrl !== model.baseUrl) invalid();
@@ -344,10 +356,22 @@ async function nativeStep(request, model, runtime, input) {
       if (next.done) invalid();
       const reply = JSON.parse(next.value);
       if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== 1) invalid();
-      return globalThis.fetch(url, {...options, redirect:"error"});
+      try {
+        const response = await globalThis.fetch(url, {...options, redirect:"error"});
+        httpStatus = response.status;
+        return response;
+      } catch (error) {
+        lastModelError = error?.name === "TimeoutError" ? "timeout" : "transport";
+        throw error;
+      }
     },
   });
-  if (!sent || result.stopReason === "error") throw failWith("model_provider");
+  if (lastModelError) throw failWith(lastModelError);
+  if (!sent || result.stopReason === "error") {
+    if (httpStatus === 429) throw failWith("rate_limited");
+    if (httpStatus === 200 && !collector.complete()) throw failWith("model_incomplete");
+    throw failWith("model_provider");
+  }
   const nativeCalls = collector.finish(result);
   if (nativeCalls.length) send("native_calls", {nativeCalls, usage:result.usage});
   else {
@@ -648,7 +672,7 @@ if (import.meta.main !== false) try {
 } catch (err) {
   // SDK, tools, and provider exceptions may contain private input.
   const allowedCategories = new Set([
-    "timeout", "transport", "model_overload", "model_provider", "model_incomplete",
+    "timeout", "transport", "rate_limited", "model_overload", "model_provider", "model_incomplete",
     "model_aborted", "tool_closed", "invalid_tool_result", "invalid_data", "runtime", "other",
   ]);
   const allowedStages = new Set(["startup", "model", "tool_wait", "model_after_tool", "finalizing"]);
@@ -660,7 +684,7 @@ if (import.meta.main !== false) try {
   }
   const stage = allowedStages.has(err?.bridgeStage) ? err.bridgeStage
     : allowedStages.has(currentStage) ? currentStage : "worker";
-  send("failed", { stage, category });
+  send("failed", { stage, category, providerFrames, httpStatus });
   process.exitCode = 1;
 } finally {
   process.stdin.destroy();

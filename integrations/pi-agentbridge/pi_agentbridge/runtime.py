@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import stat
+from time import monotonic
 from uuid import uuid4
 
 from . import SDK_VERSION
@@ -141,23 +142,36 @@ class PiRuntime:
         elif central and central.skill and central.skill.preloaded:
             payload["tools"] = [central.definitions[name] for name in central.visible_tools()]
         worker = Path(__file__).with_name("worker.mjs")
+        started = monotonic()
         proc = await asyncio.create_subprocess_exec(str(self.node), str(worker), str(self.sdk),
                 cwd=directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=2_097_152)
         last_stage = "model" if mode != "ready" else "startup"
+        if native is not None and native["groups"]:
+            last_stage = "model_after_tool"
+        frames = attempts = 0
+        first_ms = last_ms = None
+        failure = None
+        completed = False
+        terminal = "missing"
+        provider_frames = http_status = None
         try:
             async with asyncio.timeout(100 if mode == "completion" else 10 if mode == "ready" else 240):
                 async def write(value):
                     proc.stdin.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
                     await proc.stdin.drain()
                 if trace is not None and mode != "ready":
-                    trace("model")
+                    trace(last_stage)
                 await write(payload)
                 final, total, tool_ids = None, 0, set()
-                attempts = 0
                 async for line in proc.stdout:
+                    frames += 1
+                    if native is not None:
+                        last_ms = round((monotonic() - started) * 1000)
+                        if frames == 1:
+                            first_ms = last_ms
                     event = json.loads(line)
-                    if event.get("runId") != run or final is not None:
+                    if event.get("runId") != run or final is not None or failure is not None:
                         raise RuntimeError("Invalid Pi worker frame")
                     kind = event.get("kind")
                     if native is not None and kind not in ("conversation_check", "native_calls", "final", "failed"):
@@ -174,6 +188,7 @@ class PiRuntime:
                         await write({"runId": run, "kind": "conversation_allowed", "attempt": attempts})
                     elif kind == "native_calls" and native is not None and attempts == 1:
                         final = {"nativeCalls": _native_calls(event, native), "usage": event.get("usage")}
+                        terminal = "native_calls"
                     elif kind == "final" and mode != "ready" and isinstance(event.get("text"), str) and len(event["text"]) <= 200_000:
                         if native is not None and (attempts != 1 or "nativeCalls" in event):
                             raise RuntimeError("Invalid Pi terminal frame")
@@ -181,6 +196,7 @@ class PiRuntime:
                         if trace is not None:
                             trace("answer_generated")
                         final = event
+                        terminal = "final"
                     elif kind == "proposal" and conversation_check is not None and proposal_tool is not None:
                         prop = event.get("proposal")
                         if (
@@ -239,21 +255,47 @@ class PiRuntime:
                                      "visibleTools": central.visible_tools()})
                     elif kind == "failed":
                         from nanobot_agentbridge.turn_transport import WorkerFailure
-                        raise WorkerFailure(event.get("category") or "runtime", event.get("stage") or last_stage, last_stage=last_stage)
+                        # Drain to EOF under the original deadline. Killing on this
+                        # frame races Node's exit and discards the real exit code.
+                        terminal = "failed"
+                        failure = WorkerFailure(event.get("category") or "runtime", event.get("stage") or last_stage,
+                                                last_stage=last_stage)
+                        if native is None:
+                            raise failure
+                        if type(event.get("providerFrames")) is int:
+                            provider_frames = event["providerFrames"]
+                        if type(event.get("httpStatus")) is int:
+                            http_status = event["httpStatus"]
                     else:
                         raise RuntimeError("Pi worker failed")
-                if await proc.wait() or final is None:
+                code = await proc.wait()
+                if failure is not None:
+                    raise failure
+                if code or final is None:
                     from nanobot_agentbridge.turn_transport import WorkerFailure
-                    raise WorkerFailure("process_exit", last_stage)
+                    failure = WorkerFailure("model_incomplete" if not code and native is not None else "process_exit",
+                                            last_stage)
+                    raise failure
+                completed = True
                 return final
         except TimeoutError:
             from nanobot_agentbridge.turn_transport import WorkerFailure
-            raise WorkerFailure("timeout", last_stage) from None
+            failure = WorkerFailure("timeout", last_stage)
+            raise failure from None
         finally:
             if proc.returncode is None:
                 proc.kill()
             await proc.wait()
             proc.stdin.close()
+            if native is not None:
+                category = failure.category if failure else ("ok" if completed else "interrupted")
+                logging.getLogger(__name__).log(
+                    logging.INFO if completed else logging.WARNING,
+                    "Pi native run_hash=%s step=%d attempts=%d stage=%s category=%s frames=%d "
+                    "terminal=%s exit=%d provider_frames=%s http=%s first_ms=%s last_ms=%s elapsed_ms=%d",
+                    hashlib.sha256(run.encode()).hexdigest()[:16], native.get("step", 0), attempts,
+                    failure.stage if failure else last_stage, category, frames, terminal, proc.returncode,
+                    provider_frames, http_status, first_ms, last_ms, round((monotonic() - started) * 1000))
 
     async def check(self):
         checked = await self.invoke("ready")

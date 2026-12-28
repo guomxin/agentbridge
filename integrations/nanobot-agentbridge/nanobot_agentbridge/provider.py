@@ -1,12 +1,49 @@
 """Keep provider diagnostics outside SDK text, history and Workspace events."""
 import asyncio
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import replace
 import inspect
 import json
 import time
 
+import httpx
 from nanobot.providers.factory import make_provider
+
+
+# Only the isolated worker installs an observer. Never forward packets or SDK error text.
+_wire = ContextVar("nanobot_model_attempt", default=None)
+_model_trace = ContextVar("nanobot_model_trace", default=None)
+
+
+async def model_attempt(send, *, before_send=None, **kwargs):
+    trace = _model_trace.get()
+    token = _wire.set(None)
+    try:
+        if before_send is not None:
+            await before_send()
+        if trace:
+            trace("model_request")
+        _wire.set(set())
+        result = await send(**kwargs)
+    except (TimeoutError, httpx.TimeoutException):
+        # Otherwise the SDK converts a raised timeout (including check) to a retry.
+        from nanobot.providers.base import LLMResponse
+        return LLMResponse(content=None, finish_reason="error", error_kind="timeout", error_should_retry=False)
+    finally:
+        _wire.reset(token)
+    # NanoBot 0.4.2 otherwise retries idle timeouts (up to four 90s waits under
+    # a single 300s parent deadline). Preserve the first failure and its phase.
+    if getattr(result, "error_kind", None) == "timeout":
+        result.error_should_retry = False
+    elif trace and getattr(result, "finish_reason", None) != "error":
+        trace("model_finished")
+    return result
+
+
+def check_timeout(response):
+    if getattr(response, "error_kind", None) == "timeout":
+        raise TimeoutError("Model stream timeout")
 
 
 _STREAM_FLUSH_INTERVAL = 0.065
@@ -201,14 +238,14 @@ async def conversation_completion(
                 or kwargs.get("on_thinking_delta") is not None
                 or kwargs.get("on_tool_call_delta") is not None):
             raise ValueError("Unexpected shared conversation input")
-        await check()
-        return await attempt(**kwargs)
+        return await model_attempt(attempt, before_send=check, **kwargs)
 
     provider.chat_stream = checked_attempt
     from copy import deepcopy
     send = checked_attempt if page else provider.chat_stream_with_retry
     try:
         result = await send(messages=deepcopy(messages), tools=deepcopy(expected_tools), model=model, **options)
+        check_timeout(result)
     except BaseException:
         if coalescer is not None:
             await coalescer.close(flush=False)
@@ -256,6 +293,12 @@ async def conversation_completion(
 class CheckedProvider:
     def __init__(self, config):
         self.provider = make_provider(config)
+        send = self.provider.chat_stream
+
+        async def attempt(**kwargs):
+            return await model_attempt(send, **kwargs)
+
+        self.provider.chat_stream = attempt
         self.failed = False
         self.read_task = None
         self.skill_context = ""
@@ -303,6 +346,7 @@ class CheckedProvider:
                         context, conversation_state=None, compaction=None, on_native_compaction=None
                     )
             response = await self.provider.chat_stream_with_retry(**kwargs)
+            check_timeout(response)
             if self.turn_material:
                 # Do not checkpoint the injected source body into future model turns.
                 response = replace(response, provider_state=None, provider_compaction_state=None)

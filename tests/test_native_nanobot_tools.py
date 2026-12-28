@@ -130,7 +130,11 @@ async def _sdk_adapter(chat):
             events(), on_tool_call_delta=kwargs["on_tool_call_delta"])
         return codex.LLMResponse(content=content, tool_calls=calls, finish_reason=reason)
 
-    for step in (1, 2, 3):
+    async def stalled_check():
+        trace.append("stalled")
+        raise TimeoutError
+
+    for step in (1, 2, 3, 4):
         if chat:
             provider = native.OpenAICompatProvider(default_model=model, provider_name="custom")
             provider._client = AsyncOpenAI(api_key="fixture", max_retries=0, base_url="http://127.0.0.1/v1",
@@ -143,6 +147,13 @@ async def _sdk_adapter(chat):
             patch.object(codex, "get_codex_token", return_value=SimpleNamespace(account_id="fixture", access="fixture")),
             patch.object(codex, "_request_codex", responses_transport),
         ):
+            if step == 4:
+                try:
+                    await native.native_completion(config, route, _view(), stalled_check)
+                except TimeoutError:
+                    assert trace.pop() == "stalled" and "stalled" not in trace
+                    continue
+                raise AssertionError("Central timeout was lost at the SDK retry boundary")
             view = _view(step)
             if step == 3:
                 view["tools"] = []

@@ -107,6 +107,48 @@ async def authenticated_session(request):
 _ORIGINAL_AUTHENTICATED_SESSION = authenticated_session
 
 
+def _observe_model_wire(trace):
+    """Process-local timing only. The pinned SDK creates its own HTTP/WS clients.
+
+    Watch only transport completions inside model_attempt, never inspect frame
+    contents, headers or identities. MCP and the coordinator use other contexts.
+    """
+    from .provider import _model_trace, _wire
+    _model_trace.set(trace)
+    try:
+        import h11
+        from httpcore._async.http11 import AsyncHTTP11Connection
+        from websockets.asyncio.connection import Connection
+        phases = {AsyncHTTP11Connection._send_request_body.__code__: "model_sent",
+                  AsyncHTTP11Connection._receive_response_headers.__code__: "model_headers",
+                  AsyncHTTP11Connection._receive_event.__code__: "model_first_packet",
+                  Connection.send.__code__: "model_sent", Connection.recv.__code__: "model_first_packet"}
+        monitor = sys.monitoring
+        tool = monitor.PROFILER_ID
+        monitor.use_tool_id(tool, "nanobot-wire-timing")
+    except (ImportError, AttributeError, ValueError):
+        # No guessed wire milestones on a different runtime or an occupied slot.
+        return
+
+    def completed(code, offset, result):
+        seen = _wire.get()
+        if seen is None:
+            return
+        stage = phases[code]
+        if code is AsyncHTTP11Connection._receive_event.__code__ and not isinstance(result, h11.Data):
+            return
+        if stage == "model_sent":
+            seen.clear()
+        if stage not in seen:
+            seen.add(stage)
+            trace(stage)
+
+    # The isolated process handles exactly one run and exits.
+    monitor.register_callback(tool, monitor.events.PY_RETURN, completed)
+    for code in phases:
+        monitor.set_local_events(tool, code, monitor.events.PY_RETURN)
+
+
 async def run(request: dict) -> None:
     run_started = time.monotonic()
     raw_budget = request.get("runBudgetSeconds")
@@ -127,9 +169,11 @@ async def run(request: dict) -> None:
     channel = channel_for(request["endpointKey"])
 
     context = None
+
     def trace(stage: str, *, tool: str | None = None, task_id: str | None = None, reason: str | None = None) -> None:
         from nanobot_agentbridge.turn_transport import sanitize_category, sanitize_stage, sanitize_task_id, sanitize_tool_name
-        frame = {"kind": "trace", "stage": sanitize_stage(stage)}
+        # run_readonly signals "model" before AgentLoop construction.
+        frame = {"kind": "trace", "stage": sanitize_stage("model_prepare" if stage == "model" else stage)}
         safe_tool = sanitize_tool_name(tool)
         safe_task = sanitize_task_id(task_id)
         if safe_tool:
@@ -144,6 +188,9 @@ async def run(request: dict) -> None:
         if getattr(context, "input_monitor", None):
             return
         print(json.dumps({"kind":"delta","text":delta},ensure_ascii=False),flush=True)
+    if __name__ == "__main__":
+        _observe_model_wire(trace)
+        trace("mcp_connect")
     session_request = {**request, "_on_trace": trace}
     async with authenticated_session(session_request) as (session,meta,level):
         for copied in ("controlledPrepares", "allowedToolNames", "telegramIdentityVerified"):
@@ -196,7 +243,7 @@ async def run(request: dict) -> None:
             endpoint=request["endpointKey"], key=request.get("requestKey"), run=request["runId"],
             message=request["message"], extras=bool(request.get("media")) or request.get("trial") is not None,
             generate=generate, require_shared=request.get("requireShared", False), media_capability=capability,
-            on_delta=emit_shared_delta, native_route=native_route,
+            on_delta=emit_shared_delta, native_route=native_route, report_timeout=channel == "workspace",
         )
         if answer is not None:
             if not streamed_shared:

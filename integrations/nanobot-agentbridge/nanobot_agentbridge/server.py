@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -20,12 +22,13 @@ from aiohttp import web
 
 from . import COORDINATOR_VERSION, VERSION
 from .private_files import private_directory, private_file, private_text
-from .cards import CredentialCards, coordinated_waiting, present_coordinated, present_credential
+from .cards import RUN_BUDGET_SECONDS, CredentialCards, coordinated_waiting, present_coordinated, present_credential
 from .media import clear_stale_images, staged_attachments, validate_attachments
 from .pending_input import PENDING_TEXT, original_input, input_proof
 from .runs import RunCoordinator
 from .session_pool import McpSessionPool, open_host_session
 from .worker import channel_for
+from .turn_transport import WorkerFailure, sanitize_stage
 
 
 BINDING_KEYS = (
@@ -194,15 +197,51 @@ class Host:
         return env
 
     async def execute(self, record, run_id, message, emit, *, trial=None, request_key=None, images=(),
-                      require_shared=False) -> str:
+                      require_shared=False, queued_at=None) -> str:
+        if queued_at is None:
+            queued_at = time.monotonic()
         directory = Path(self.worker_payload(record, run_id)["userDir"])
         with staged_attachments(directory, images) as media:
             return await self._execute_worker(record, run_id, message, emit, trial=trial,
-                                              request_key=request_key, media=media, require_shared=require_shared)
+                                              request_key=request_key, media=media, require_shared=require_shared,
+                                              queued_at=queued_at)
 
     async def _execute_worker(self, record, run_id, message, emit, *, trial, request_key, media,
-                              require_shared=False) -> str:
-        queued_at = time.monotonic()
+                              require_shared=False, queued_at=None) -> str:
+        started = time.monotonic() if queued_at is None else queued_at
+        sampled = deque(maxlen=64)
+        worker = {}
+        stage = "queued"
+
+        def mark(label, **metadata):
+            nonlocal stage
+            label = sanitize_stage(label)
+            if label not in {"model_error", "tool_error"}:
+                stage = label
+            sampled.append((label, round((time.monotonic() - started) * 1000)))
+            self.runs.record_step(run_id, label, **metadata)
+
+        mark(stage)
+        budget = asyncio.timeout(RUN_BUDGET_SECONDS - (time.monotonic() - started))
+        try:
+            async with budget:
+                return await self._run_bound(record, run_id, message, emit, trial, request_key, media,
+                                             require_shared, mark, budget, worker)
+        except TimeoutError:
+            raise WorkerFailure("timeout", stage) from None
+        except WorkerFailure as exc:
+            failed_at = stage if exc.category in {"timeout", "process_exit"} else exc.stage
+            raise WorkerFailure(exc.category, failed_at, last_stage=stage) from None
+        finally:
+            # Timings are relative to acceptance. Never log payloads, endpoints or raw frames.
+            logging.getLogger(__name__).log(
+                logging.INFO if stage == "worker_exit" or run_id in self.input_monitors else logging.WARNING,
+                "NanoBot attempt=%s elapsed_ms=%d worker=%s stages_ms=%s",
+                hashlib.sha256(run_id.encode()).hexdigest()[:12], round((time.monotonic() - started) * 1000),
+                worker, list(sampled))
+
+    async def _run_bound(self, record, run_id, message, emit, trial, request_key, media,
+                         require_shared, mark, budget, worker):
         payload = self.worker_payload(record,run_id)
         payload.update(message=message, trial=trial, requestKey=request_key, media=media, requireShared=require_shared,
                        privateInputHandoff=bool(self.coordinator and self.skills and trial is None))
@@ -214,9 +253,13 @@ class Host:
         release = Path(__file__).resolve().parents[1]
         wheel = release_library(release)
         env = self.worker_environment(directory)
+        loop = asyncio.get_running_loop()
+        accepted = budget.when() - RUN_BUDGET_SECONDS
+        mark("subject_lock")
         async with self.subject_locks[subject]:
-            waited = max(0.0, time.monotonic() - queued_at)
-            payload["runBudgetSeconds"] = max(0.0, 300.0 - waited)
+            if budget.when() <= loop.time():
+                raise TimeoutError
+            mark("startup")
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",
@@ -233,59 +276,56 @@ class Host:
                 limit=1_048_576,
             )
             final = None
-            last_stage = "accepted"
             try:
-                async with asyncio.timeout(300):
-                    process.stdin.write(json.dumps(payload).encode())
-                    await process.stdin.drain()
-                    process.stdin.close()
-                    async for line in process.stdout:
-                        event = json.loads(line)
-                        if event.get("kind") == "trace" and final is None:
-                            stage = event.get("stage")
-                            if isinstance(stage, str):
-                                if stage not in {"tool_error", "model_error"}:
-                                    last_stage = stage
-                                self.runs.record_step(
-                                    run_id, stage, tool=event.get("tool"),
-                                    task_id=event.get("taskId"), reason=event.get("category"),
-                                )
-                            continue
-                        if event.get("kind") == "failed" and final is None:
-                            from .turn_transport import WorkerFailure
-                            raise WorkerFailure(event.get("category"), event.get("stage"), last_stage=last_stage)
-                        if event.get("kind") == "pending_input" and final is None and payload["privateInputHandoff"]:
-                            item = await asyncio.to_thread(original_input, payload)
-                            if not item or event.get("proof") != input_proof(payload, item):
-                                raise RuntimeError("Private input no longer confirmed")
-                            job = asyncio.create_task(self._monitor_input(process))
-                            self.input_monitors[run_id] = job
-                            job.add_done_callback(lambda _: self.input_monitors.pop(run_id, None))
-                            return PENDING_TEXT
-                        text = event.get("text")
-                        if (
-                            not isinstance(text, str)
-                            or event.get("kind") not in {"delta", "final"}
-                            or final is not None
-                        ):
-                            raise ValueError("Invalid worker output")
-                        if event["kind"] == "delta":
-                            emit(text)
-                        else:
-                            final = text
-                    status = await process.wait()
+                remaining = budget.when() - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                payload["runBudgetSeconds"] = remaining
+                worker["budget_ms"] = round(remaining * 1000)
+                process.stdin.write(json.dumps(payload).encode())
+                await process.stdin.drain()
+                process.stdin.close()
+                async for line in process.stdout:
+                    worker["last_ms"] = round((loop.time() - accepted) * 1000)
+                    worker.setdefault("first_ms", worker["last_ms"])
+                    event = json.loads(line)
+                    if event.get("kind") == "trace" and final is None:
+                        mark(event.get("stage"), tool=event.get("tool"), task_id=event.get("taskId"),
+                             reason=event.get("category"))
+                        continue
+                    if event.get("kind") == "failed" and final is None:
+                        raise WorkerFailure(event.get("category"), event.get("stage"))
+                    if event.get("kind") == "pending_input" and final is None and payload["privateInputHandoff"]:
+                        item = await asyncio.to_thread(original_input, payload)
+                        if not item or event.get("proof") != input_proof(payload, item):
+                            raise RuntimeError("Private input no longer confirmed")
+                        job = asyncio.create_task(self._monitor_input(process))
+                        self.input_monitors[run_id] = job
+                        job.add_done_callback(lambda _: self.input_monitors.pop(run_id, None))
+                        return PENDING_TEXT
+                    text = event.get("text")
+                    if (
+                        not isinstance(text, str)
+                        or event.get("kind") not in {"delta", "final"}
+                        or final is not None
+                    ):
+                        raise ValueError("Invalid worker output")
+                    if event["kind"] == "delta":
+                        emit(text)
+                    else:
+                        final = text
+                        mark("worker_drain")
+                status = await process.wait()
                 if status or final is None:
-                    from .turn_transport import WorkerFailure
-                    raise WorkerFailure("process_exit", last_stage)
+                    raise WorkerFailure("process_exit")
+                mark("worker_exit")
                 return final
-            except TimeoutError:
-                from .turn_transport import WorkerFailure
-                raise WorkerFailure("timeout", last_stage) from None
             finally:
                 if run_id not in self.input_monitors:
                     if process.returncode is None:
+                        worker["forced"] = True
                         process.kill()
-                    await process.wait()
+                    worker["exit"] = await process.wait()
 
     @staticmethod
     async def _monitor_input(process):
@@ -458,13 +498,15 @@ class Host:
             if require_shared:
                 digest = "shared:" + digest
             try:
+                queued_at = time.monotonic()
                 entry = self.runs.accept(
                     **binding,
                     request_key=request_key,
                     payload_digest=digest,
                     public_prompt=message,
                     execute=lambda run_id, emit: self.execute(record, run_id, message, emit, trial=trial,
-                        request_key=request_key, images=images, require_shared=require_shared),
+                        request_key=request_key, images=images, require_shared=require_shared,
+                        queued_at=queued_at),
                 )
             except ValueError:
                 raise web.HTTPConflict() from None

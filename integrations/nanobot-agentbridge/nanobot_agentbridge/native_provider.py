@@ -9,6 +9,8 @@ from nanobot.providers.openai_codex_provider import OpenAICodexProvider
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 
 from .native_turn import _encoded, _require
+from .provider import _wire, check_timeout, model_attempt
+from .turn_transport import category
 
 
 def _unique(pairs):
@@ -121,12 +123,24 @@ async def native_completion(config, route, view, check):
     choice = "auto" if tools else (None if chat else "none")
     deltas = []
     sent = False
+    check_timed_out = False
 
     async def capture(event):
         deltas.append(event)
 
+    async def authorize():
+        nonlocal sent, check_timed_out
+        token = _wire.set(None)  # A chat request hook can itself make a central RPC.
+        try:
+            await check()
+            sent = True
+        except Exception as exc:
+            check_timed_out = category(exc) == "timeout"
+            raise
+        finally:
+            _wire.reset(token)
+
     async def check_wire(request):
-        nonlocal sent
         # Also catches unexpected SDK-level retries and redirects.
         _require(not sent and request.method == "POST" and request.url.path.endswith("/chat/completions"))
         body = json.loads(request.content, object_pairs_hook=_unique)
@@ -136,10 +150,16 @@ async def native_completion(config, route, view, check):
                  and set(body) <= {"messages", "model", "tools", "tool_choice", "store", "stream",
                                     "temperature", "stream_options", "max_tokens", "max_completion_tokens",
                                     "reasoning_effort", "parallel_tool_calls"})
-        await check()
-        sent = True
+        await authorize()
 
     send = provider.chat_stream
+
+    async def send_chat(**kwargs):
+        result = await send(**kwargs)
+        # OpenAI may have wrapped a failed request hook as a connection error.
+        if check_timed_out:
+            raise TimeoutError
+        return result
 
     async def checked_attempt(**kwargs):
         nonlocal sent
@@ -152,11 +172,9 @@ async def native_completion(config, route, view, check):
         if chat:
             api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
             _require(api.preferred_api == "chat_completions" and not provider._hosted_web_search_enabled())
-        else:
-            _check_responses(provider, model, messages, tools, choice)
-            await check()
-            sent = True
-        return await send(**kwargs)
+            return await model_attempt(send_chat, **kwargs)
+        _check_responses(provider, model, messages, tools, choice)
+        return await model_attempt(send, before_send=authorize, **kwargs)
 
     try:
         _require(provider.get_default_model() == model and not provider._extra_body)
@@ -174,6 +192,7 @@ async def native_completion(config, route, view, check):
             messages=deepcopy(messages), tools=deepcopy(tools), model=model,
             tool_choice=choice, on_tool_call_delta=capture,
         )
+        check_timeout(result)
         _require(sent and result.finish_reason in ("tool_calls", "stop"))
         if result.tool_calls:
             return _read_calls(deltas, result.tool_calls, chat)
