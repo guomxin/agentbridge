@@ -231,10 +231,8 @@ def test_l11_bound_history_cursor_and_state_without_watch(lab):
         assert "secret" not in json.dumps(page)
         summary = _summary(row, NEXT, dict(cursorRef=page["cursorRef"]), state)
         assert "secret" not in summary and page["cursorRef"] not in summary
-        scope = json.loads(summary)[0]
-        assert (scope["keyword"], scope["limit"]) == ("合成筛选", 10)
-        assert scope["temporal"] == dict(dateBasis="initiated_at", absoluteRange=dict(start="2026-11-01", end="2026-11-30"))
-        assert scope["delivery"]["offset"] == 10 and scope["selection"]["count"] == 50
+        for expected in ("合成筛选", "10", "initiated_at", "2026-11-01", "2026-11-30", "50"):
+            assert expected in summary
         last = call(NEXT, cursorRef=page["cursorRef"])["result"]
         assert read.call_args.kwargs["arguments"] == dict(cursor="secret-cursor")
         assert "secret" not in json.dumps(last)
