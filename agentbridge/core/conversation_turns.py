@@ -198,6 +198,10 @@ def terminal(db, dispatch, event):
         text = ""
     elif notice:
         text = notice
+    elif event["state"] == "aborted" and db.execute(
+            "SELECT 1 FROM agent_host_dispatches WHERE dispatch_id=? AND state='stopped'",
+            (dispatch,)).fetchone():
+        text = "已停止生成回复。停止生成不代表撤销已发起的业务操作，请在原任务中核对业务状态。"
     elif timed_out:
         text = "本轮执行超时未完成，请缩小单次查询范围或分步提问后重试。"
     else:

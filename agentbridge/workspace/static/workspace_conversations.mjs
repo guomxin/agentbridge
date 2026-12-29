@@ -137,6 +137,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
   }
   let inputs = [];
   let saving = false, polling = false;
+  // The foreground and every connected tab can announce the same decision.
+  // A background read must not abort the read acquiring its signed receipt.
+  let receiptReads = 0;
   const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
   const currentWeb = () => state.conversation?.endpoints.find(endpoint =>
     endpoint.channel === "web" && endpoint.instanceId === state.hostChoices?.default_instance_id);
@@ -575,10 +578,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
         if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
         choices.forEach(b => { b.disabled = true; });
         const scope = getScope();
-        const epoch = state.conversation.epoch;
+        const epoch = selected()?.epoch;
         const host = state.hostChoices?.default_instance_id;
         let completed = null;
-        const ready = ctx => state.conversation?.activeId === activeId && state.conversation.epoch === epoch
+        const ready = ctx => state.conversation?.activeId === activeId && selected()?.epoch === epoch
           && state.conversation.revision === expectedRevision && state.hostChoices?.default_instance_id === host
           && ctx?.seen?.some(pair => pair[0] === ticket)
           && ctx.items?.some(entry => entry[0] === ticket && entry[1] === actionId
@@ -603,26 +606,36 @@ export function createConversations({document, $, state, api, getScope, reload, 
           // A concurrent invalidation may replace the signed view while its
           // presentation is pending. Reacquire only that receipt, never the
           // decision or a continuation that has already been submitted.
-          for (let attempt = 0; attempt < 3 && scope.current(); attempt++) {
-            const refreshed = await refresh();
-            if (!completed || !scope.current()) return;
-            const ctx = state.conversation?.context;
-            if (!refreshed || !ready(ctx)) continue;
-            if (!selected()?.available || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
-            try {
-              if (!ready(await turn.prepare(ctx))) continue;
-            } catch {
-              continue;
+          if (!completed) return refresh();
+          let autoContext;
+          receiptReads++;
+          try {
+            for (let attempt = 0; attempt < 3 && scope.current(); attempt++) {
+              const refreshed = await refresh({priority:true});
+              if (!scope.current()) return;
+              const ctx = state.conversation?.context;
+              if (!refreshed || !ready(ctx)) continue;
+              if (!selected()?.available || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
+              try {
+                if (!ready(await turn.prepare(ctx))) continue;
+              } catch {
+                continue;
+              }
+              if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked
+                  || !selected()?.available || state.hostChanging || state.conversationSwitching) return;
+              const latest = state.conversation?.context;
+              if (latest?.viewId !== ctx.viewId || !ready(latest)) continue;
+              autoContext = {...latest, reply: ticket, confirmedItem: [actionId, completed]};
+              break;
             }
-            if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked
-                || !selected()?.available || state.hostChanging || state.conversationSwitching) return;
-            if (state.conversation?.context !== ctx || !ready(ctx)) continue;
-            const autoContext = {...ctx, reply: ticket, confirmedItem: [actionId, completed]};
-            await executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
-              undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
-            return;
+          } finally {
+            receiptReads--;
           }
-          if (completed && scope.current() && state.conversation?.activeId === activeId)
+          if (autoContext) {
+            return executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
+              undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
+          }
+          if (scope.current() && state.conversation?.activeId === activeId)
             toast("已确认，但未取得最新展示回执。请核对结果后在原会话继续提问。", true);
         }
       }
@@ -893,7 +906,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       return;
     }
-    await refresh();
+    await refresh({priority: !sameSelection});
   }
 
   // A change notification only invalidates our view. Never accept messages,
@@ -949,7 +962,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (switched) restoreReading ? restoreReading() : scrollChat(true);
   }
 
-  async function refresh({switchingHost = false, detach = false, reconcile = false} = {}) {
+  async function refresh({switchingHost = false, detach = false, reconcile = false, priority = false} = {}) {
+    if (receiptReads && !priority && !switchingHost && !detach && !reconcile) {
+      if (canFollow()) deferSelection();
+      return false;
+    }
     // Do not tear down a reader before the central service has accepted the send.
     const busy = () => saving || (state.conversationSwitching && !reconcile) ||
       (state.hostChanging && !switchingHost) || (state.activeStreams.size &&

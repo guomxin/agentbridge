@@ -255,6 +255,26 @@ def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversa
         assert normal_ev["text"] == "共享会话已停止，请检查会话和入口后重试。"
 
 
+def test_explicit_stop_reports_cancelled_generation_without_inviting_retry(conversation, monkeypatch):
+    service, start, visible = conversation
+    _enable_all_routes(monkeypatch)
+    before = visible()
+    _, opened = start("nanobot-web", "取消测试", capture_open=True)
+    with store_transaction(service.workspace) as db:
+        row = db.execute("""SELECT d.* FROM agent_host_dispatches d JOIN conversation_turns t
+            ON t.dispatch=d.dispatch_id WHERE t.id=?""", (opened["turnId"],)).fetchone()
+        service.workspace._finish_host_dispatch_in_connection(
+            db, row=row, state="stopped", error_code=None,
+            event={"runId": row["accepted_run_id"], "state": "aborted", "text": "partial-response"},
+            now=datetime.now(timezone.utc).isoformat())
+        ev = json.loads(db.execute("""SELECT payload_json FROM agent_host_dispatch_events
+            WHERE dispatch_id=? AND event_name='host_dispatch_stopped'""", (row["dispatch_id"],)).fetchone()[0])
+        assert "已停止生成回复" in ev["text"] and "不代表撤销" in ev["text"]
+        assert "重试" not in ev["text"] and "partial-response" not in ev["text"]
+        assert ev["safeToRetry"] is False
+    assert visible() == before
+
+
 def test_timeout_is_visible_after_refresh_but_never_becomes_model_history(conversation, monkeypatch):
     from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
     service, start, visible = conversation

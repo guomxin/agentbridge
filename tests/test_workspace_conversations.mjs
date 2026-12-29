@@ -69,7 +69,10 @@ async function fixture(data = active) {
         f.posts.push(options.body);
         if (f.postError) throw f.postError;
         if (f.respond) return f.respond(options.body);
-      } else f.reads++;
+      } else {
+        f.reads++;
+        f.onRead?.();
+      }
       return f.data;
     },
     reload:switching => f.reloads.push(switching),
@@ -1897,7 +1900,7 @@ test("native action items render submit/continue/restore/detail buttons, link it
   assert.equal(f.input.value, "需要自动回填");
 });
 
-for (const phase of ["stale", "missing", "presented", "repaint"])
+for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed"])
 test("autoContinue requires the presented completion revision, " + phase, async () => {
   const items = [{
     actionId: "a-detail", kind: "confirm", proof: "p-detail", position: 0, revision: 1,
@@ -1920,9 +1923,29 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.equal(composerSynced, 1);
 
   const presentedViewIds = [];
+  let competing = 0;
+  if (phase === "invalidation-burst") {
+    // A foreground refresh and the other tabs' head events can supersede
+    // every read requested immediately after the decision.
+    f.onRead = () => {
+      if (!competing && f.reads < 10) {
+        competing++;
+        void f.ui.refresh();
+        competing--;
+      }
+    };
+  }
   f.respond = body => {
     if (body.action === "present") {
       presentedViewIds.push(body.context.viewId);
+      if (phase === "host-changed" && body.context.viewId === "signed-v3")
+        f.state.hostChoices.default_instance_id = "nano1";
+      if (phase === "same-view" && body.context.viewId === "signed-v3") {
+        queueMicrotask(() => {
+          f.state.conversation = {...f.data, context:{...f.data.context}};
+          f.ui.render();
+        });
+      }
       if (phase === "repaint" && body.context.viewId === "signed-v3") {
         // A second workspace invalidation renders a fresh signed view during the receipt.
         queueMicrotask(() => queueMicrotask(() => {
@@ -1948,7 +1971,8 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   };
   f.ui.render();
   await taskButton(f, "确认执行").events.click();
-  if (["stale","missing"].includes(phase)) return assert.equal(f.sends.length, 0);
+  assert.equal(f.posts.filter(p => p.action === "decideAction").length, 1);
+  if (["stale","missing","host-changed"].includes(phase)) return assert.equal(f.sends.length, 0);
   assert.deepEqual(f.sends[0]?.[8]?.confirmedItem, ["a-detail", 3]);
   assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3", ...(phase === "repaint" ? ["repainted-v3"] : [])]);
   assert.equal(f.sends.length, 1);
