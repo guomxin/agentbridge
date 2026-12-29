@@ -294,13 +294,6 @@
           <p id="conversation-error" role="alert" hidden></p>
           <form id="chat-form" class="composer">
             <div id="composer-drop-zone" class="composer-panel">
-              <div id="turn-limits" role="group" aria-label="仅本轮生效" hidden>
-                仅本轮
-                <label><input type="checkbox" id="noHistory" autocomplete="off">禁历史</label>
-                <label><input type="checkbox" id="noFetch" autocomplete="off">禁回源</label>
-                <label><input type="checkbox" id="noSend" autocomplete="off">禁外发</label>
-                <label><input type="checkbox" id="previewOnly" autocomplete="off">仅预览</label>
-              </div>
               <label id="memory-skip" hidden><input type="checkbox" id="skip-memory"> 本轮不用记忆</label>
               <div id="composer-context" aria-live="polite" hidden></div>
               <div id="composer-skill-trial" class="composer-skill-trial" aria-live="polite" hidden></div>
@@ -322,6 +315,20 @@
                 </div>
                 <span id="composer-skill-notice" role="status"></span>
               </div>
+              <details id="turn-limits" class="turn-limits-menu" hidden>
+                <summary id="turn-limits-open" class="secondary">本轮限制</summary>
+                <div id="turn-limits-options" class="turn-limits-panel" role="group" aria-label="仅本轮生效">
+                  <p class="turn-limits-hint">仅对本次发送生效，发完自动复位</p>
+                  <label title="不查询 OA、语雀、泰华、照明或数据库，仅整理当前会话已有结果">
+                    <input type="checkbox" id="noFetch" autocomplete="off">
+                    <span><strong>仅用已有结果</strong><small>不重查业务系统</small></span>
+                  </label>
+                  <label title="不发核对卡、不标已读、不外发导出或新建关注，仅预览方案与草稿">
+                    <input type="checkbox" id="previewOnly" autocomplete="off">
+                    <span><strong>仅预览</strong><small>不发卡、不标已读、不外发</small></span>
+                  </label>
+                </div>
+              </details>
               <span class="composer-shortcuts">Enter 发送 · Shift+Enter 换行</span>
               <button class="primary send-button" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 18-8-6 18-3.5-7.5L3 11Zm8.5 2.5L21 3"/></svg>发送</button>
             </div>

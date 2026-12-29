@@ -472,10 +472,18 @@ def describe(service, action):
         return dict(title=f"原件 {action['item']}", summary=status[action["state"]])
     labels = dict(card="核对卡片", login="安全登录", file="领取文件", confirm="本人确认", cancellation="确认取消")
     title = labels.get(action["kind"], "操作提示")
+    if action["kind"] == "login" and action["task_id"]:
+        if action["state"] == "completed":
+            return dict(title=title, summary="已完成登录")
+        if action["state"] == "canceled":
+            return dict(title=title, summary="已取消")
+        if action["state"] == "failed":
+            return dict(title=title, summary="登录未完成，请重新发起。")
+        if action["expires"] <= time.time() or action["state"] == "expired":
+            return dict(title=title, summary="已过期，请重新发起。")
+        return dict(title=title, summary="")
     if action["expires"] <= time.time():
         return dict(title=title, summary="已过期，请重新发起。")
-    if action["kind"] == "login" and action["task_id"]:
-        return dict(title=title, summary="")
     if action["output"]:
         from .conversation_tool_resume import projection
         result = _result(service, action)["result"]

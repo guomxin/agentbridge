@@ -88,7 +88,9 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   function renderComposerTrial() {
     const trial = state.composerSkillTrial;
     const shared = Boolean(state.conversation?.activeId);
-    $("#turn-limits").hidden = !shared || Boolean(trial || state.conversationBlocked);
+    const limitsMenu = $("#turn-limits");
+    limitsMenu.hidden = !shared || Boolean(trial || state.conversationBlocked);
+    if (limitsMenu.hidden) limitsMenu.open = false;
     const card = $("#composer-skill-trial");
     if (skillPicker) $("#composer-skill-picker").hidden = Boolean(trial);
     card.replaceChildren();

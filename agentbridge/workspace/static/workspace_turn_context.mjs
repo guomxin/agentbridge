@@ -7,12 +7,23 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   const bar = $("#composer-context");
   const drafts = new Map();
   const skip = $("#skip-memory");
-  const controls = ["noHistory", "noFetch", "noSend", "previewOnly"];
-  const limits = () => Object.fromEntries(controls.filter(k => $("#" + k).checked).map(k => [k, true]));
-  const hasControls = () => skip.checked || controls.some(k => $("#" + k).checked);
+  const controls = ["noFetch", "previewOnly"];
+  const limits = () => Object.fromEntries(controls.filter(k => $("#" + k)?.checked).map(k => [k, true]));
+  const hasControls = () => skip.checked || controls.some(k => $("#" + k)?.checked);
+  function syncLimitsSummary() {
+    const count = controls.filter(k => $("#" + k)?.checked).length;
+    const summary = $("#turn-limits-open");
+    if (summary) summary.textContent = count ? `本轮限制 · ${count}` : "本轮限制";
+    const menu = $("#turn-limits");
+    if (menu?.classList?.toggle) menu.classList.toggle("has-active", count > 0);
+  }
   function restoreControls(saved) {
     skip.checked = Boolean(saved?.skip);
-    for (const key of controls) $("#" + key).checked = saved?.limits?.[key] === true;
+    for (const key of controls) {
+      const box = $("#" + key);
+      if (box) box.checked = saved?.limits?.[key] === true;
+    }
+    syncLimitsSummary();
   }
   const history = $("#conversation-history");
   const page = $("#history-page");
@@ -76,7 +87,9 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     receipt?.scope.dispose();
     receipt = null;
     $("#memory-skip").hidden=true;
-    $("#turn-limits").hidden=true;
+    const limitsMenu = $("#turn-limits");
+    limitsMenu.hidden = true;
+    limitsMenu.open = false;
     if (history.open) history.close();
     page.replaceChildren();
     bar.hidden = true;
@@ -259,7 +272,10 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
     bar.replaceChildren();
     bar.hidden = true;
     const conversation = latest();
-    $("#turn-limits").hidden = !conversation?.activeId || Boolean(state.composerSkillTrial || state.conversationBlocked);
+    const limitsMenu = $("#turn-limits");
+    limitsMenu.hidden = !conversation?.activeId || Boolean(state.composerSkillTrial || state.conversationBlocked);
+    if (limitsMenu.hidden) limitsMenu.open = false;
+    syncLimitsSummary();
     if (!conversation?.activeId || !conversation.context || state.conversationBlocked) return;
     adopt(conversation);
     if (retrySeed && !isRetrySeed()) retrySeed = null;
@@ -538,7 +554,19 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   }
   function bind() {
     skip.addEventListener("change", render);
-    $("#turn-limits").addEventListener("change", render);
+    const limitsMenu = $("#turn-limits");
+    limitsMenu.addEventListener("change", render);
+    limitsMenu.addEventListener("keydown", event => {
+      if (event.key === "Escape" && limitsMenu.open) {
+        limitsMenu.open = false;
+        $("#turn-limits-open")?.focus?.();
+      }
+    });
+    document.addEventListener?.("click", event => {
+      if (limitsMenu.open && event?.target && !limitsMenu.contains?.(event.target)) {
+        limitsMenu.open = false;
+      }
+    });
     $("#history-close").addEventListener("click", () => history.close());
     history.addEventListener("close", () => page.replaceChildren());
     input.addEventListener("input", () => {
@@ -554,6 +582,7 @@ export function createTurnContext({state, document, $, getScope, api, toast, exe
   async function sent(key) {
     drafts.delete(pinned?.taskId || scopeKey());
     restoreControls();
+    $("#turn-limits").open = false;
     pinned = quote = null;
     if (focus && key && globalThis.crypto.subtle) {
       const scope = getScope();

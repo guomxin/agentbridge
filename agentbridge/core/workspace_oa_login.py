@@ -151,6 +151,11 @@ def reconcile(service, identities):
                                    message="原查询的身份或权限已变化，请重新发起查询。", causation_ref=interaction_id)
         except Exception as exc:
             logging.getLogger(__name__).warning("Workspace login observation deferred (%s)", type(exc).__name__)
+    try:
+        from . import conversation_login
+        conversation_login.reconcile_native_actions(service)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Native login action reconciliation deferred (%s)", type(exc).__name__)
 
 
 def observe_until_stopped(service, identities, stop: threading.Event):

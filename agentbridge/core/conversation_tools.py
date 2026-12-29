@@ -601,6 +601,24 @@ def _advance(db, service, state, claim, outputs):
     needs_login = next((o for o in outputs if o.get("status") == "login_required"), None)
     autonomous = reads.enabled(state)
     if autonomous:
+        read_domains = set(state["private"].get("readDomains", ()))
+        for call, output in zip(claim.calls, outputs, strict=True):
+            domain = catalog.domain(call["key"])
+            if domain in ("oa", "smartlight", "taihua", "yuque") and output.get("status") not in (
+                "login_required", "invalid_arguments", "rejected", "unavailable",
+            ):
+                read_domains.add(domain)
+        state["private"]["readDomains"] = sorted(read_domains)
+        unbound = False
+        for call, output in zip(claim.calls, outputs, strict=True):
+            domain = catalog.domain(call["key"])
+            if (output.get("status") == "login_required"
+                    and domain in ("oa", "smartlight", "taihua", "yuque")
+                    and domain not in read_domains):
+                if receipts.unbind_unread(db, tid, domain):
+                    unbound = True
+        if unbound:
+            state["dependencyHash"] = reads.stamp(db, tid)
         state["domains"] = sorted(receipts.domains(db, tid))
     if needs_login and not state["route"].get("autonomy"):
         from .conversation_login import SYSTEMS

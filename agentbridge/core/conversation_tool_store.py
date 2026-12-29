@@ -166,6 +166,29 @@ def bind_read(db, service, row, token, host, scope, key):
     db.execute("INSERT OR IGNORE INTO conversation_tool_links VALUES(?,?,?,?)", (row["id"], scope, key, stamp))
 
 
+def unbind_unread(db, tid, domain):
+    """Drop dependency pins for a domain that returned login_required with zero data read."""
+    changed = bool(db.execute(
+        "DELETE FROM conversation_tool_links WHERE turn=? AND domain=?",
+        (tid, domain),
+    ).rowcount)
+    record = run(db, tid)
+    if record and scope_of(record["session_pin"]) == domain:
+        nxt = db.execute(
+            "SELECT domain, tool, stamp FROM conversation_tool_links WHERE turn=? ORDER BY domain, tool LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if nxt:
+            db.execute("UPDATE conversation_tool_runs SET session_pin=? WHERE turn=?",
+                       (nxt["domain"] + ":" + nxt["stamp"], tid))
+            db.execute("DELETE FROM conversation_tool_links WHERE turn=? AND domain=? AND tool=?",
+                       (tid, nxt["domain"], nxt["tool"]))
+        else:
+            db.execute("UPDATE conversation_tool_runs SET session_pin=NULL WHERE turn=?", (tid,))
+        changed = True
+    return changed
+
+
 def release_plain(db, tid):
     # A successful tool-free answer with no native inputs retains the same
     # history and indexing behavior as ordinary shared chat on older clients.

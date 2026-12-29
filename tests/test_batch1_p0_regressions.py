@@ -427,3 +427,49 @@ def test_nanobot_and_pi_server_slash_and_once_admission_rules(monkeypatch, nanob
             tr.validate = orig
 
     asyncio.run(exercise_pi())
+
+
+def test_native_login_card_reconciles_completed_state_and_survives_expiry(route, monkeypatch):
+    if route.host != "openclaw":
+        pytest.skip("login card reconciliation is host-independent")
+    import time
+    from agentbridge.core import conversation_login, workspace_oa_login
+
+    service = route.service
+    sid, _ = _setup_system(service, monkeypatch, "smartlight", active=False)
+    op, opened = _start(route, "web", monkeypatch, "登录照明系统", smartlight=True)
+    if "smartlight_session_login" not in {t["name"] for t in opened["toolSession"]["tools"]}:
+        opened, _ = _group(op, opened, ("describe", {"keys": ["smartlight_session_login"]}))
+    reply, (res,) = _group(op, opened, ("smartlight_session_login", {}))
+    assert res["status"] == "login_card_prepared" and res["cardPrepared"] is True
+    assert op("finish", **_checked(op, reply), answer="请点击安全登录卡片完成照明登录。")["allowed"]
+
+    # Before completing login: waiting with openable login button.
+    items = present(service, OWNER)
+    assert len(items) == 1 and items[0][0]["state"] == "waiting"
+    action_id = items[0][0]["actionId"]
+    task_id = items[0][0]["task"]["taskId"]
+
+    # Simulate user completing the credential challenge on the trusted auth page.
+    service.sessions.activate(sid, observed_principal_ref=OWNER)
+    with store_transaction(service.tasks) as db:
+        cid = db.execute("SELECT challenge_id FROM auth_challenges WHERE system_id='smartlight'").fetchone()[0]
+        db.execute("UPDATE auth_challenges SET state='succeeded', completed_at=datetime('now') WHERE challenge_id=?", (cid,))
+
+    # 1. Read-time projection immediately reflects completed state even before background reconcile runs.
+    immediate = present(service, OWNER)
+    assert immediate[0][0]["state"] == "completed"
+    assert immediate[0][0]["summary"] == "已完成登录"
+
+    # 2. Background reconciler settles agent_tasks + conversation_actions to completed.
+    workspace_oa_login.reconcile(service, None)
+    with store_transaction(service.tasks) as db:
+        row = db.execute("SELECT state FROM conversation_actions WHERE action_id=?", (action_id,)).fetchone()
+        task_row = db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (task_id,)).fetchone()
+        assert row["state"] == "completed"
+        assert task_row["status"] == "succeeded"
+        # Even after the card TTL elapses, a completed login card must stay "已完成登录", never "已过期".
+        db.execute("UPDATE conversation_actions SET expires=? WHERE action_id=?", (time.time() - 60, action_id))
+        expired_row = db.execute("SELECT * FROM conversation_actions WHERE action_id=?", (action_id,)).fetchone()
+    assert actions.describe(service, expired_row) == {"title": "安全登录", "summary": "已完成登录"}
+    assert conversation_login.reconcile_native_actions(service) == 0

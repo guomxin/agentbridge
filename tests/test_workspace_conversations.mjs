@@ -801,17 +801,27 @@ test("skip memory applies to the pending text once and never mutates the signed 
   f.input.value="今天的问题";
   f.input.events.input();
   f.$("#skip-memory").checked=true;
-  const limits = {noSend:true, noHistory:true, noFetch:true, previewOnly:true};
+  const limits = {noFetch:true, previewOnly:true};
+  f.$("#turn-limits").open = true;
   for (const key of Object.keys(limits)) f.$("#"+key).checked=true;
+  f.$("#turn-limits").events.change();
+  assert.equal(f.$("#turn-limits-open").textContent, "本轮限制 · 2");
   await f.ui.refresh({switchingHost:true});
   assert.deepEqual(f.ui.turn.limits(),limits);
   assert.deepEqual(f.ui.turn.selection(),{...context,skipMemory:true});
   assert.equal(context.skipMemory,undefined);
   f.ui.turn.sent();
   assert.deepEqual(f.ui.turn.limits(),{});
+  assert.equal(f.$("#turn-limits").open, false);
+  assert.equal(f.$("#turn-limits-open").textContent, "本轮限制");
   assert.equal(f.ui.turn.selection().skipMemory,undefined);
   f.ui.reset();
   assert.equal(f.$("#memory-skip").hidden,true);
+  const html = readFileSync(new URL("../agentbridge/workspace/static/index.html", import.meta.url), "utf8");
+  assert.match(html, /<details id="turn-limits"[^>]*>/);
+  assert.match(html, /id="noFetch"/);
+  assert.match(html, /id="previewOnly"/);
+  assert.doesNotMatch(html, /id="noHistory"|id="noSend"/);
 });
 
 test("local number checks select one page and never request model consent", async () => {

@@ -299,6 +299,56 @@ def start_native(service, host, token, row, state, system, check_current, *, act
     return unavailable
 
 
+def reconcile_native_actions(service) -> int:
+    """Sync completed/terminal native login cards so Workspace buttons clear immediately."""
+    from .commit_notifications import mark_transaction_change
+
+    with service.tasks._connect() as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_actions'"
+        ).fetchone():
+            return 0
+        rows = db.execute(
+            """SELECT a.action_id, t.user_subject, t.task_id, i.interaction_id
+            FROM conversation_actions a
+            JOIN agent_tasks t ON t.task_id=a.task_id AND t.current_interaction_id=a.interaction_id
+            JOIN interactions i ON i.interaction_id=a.interaction_id AND i.user_subject=t.user_subject
+            JOIN auth_challenges c ON c.challenge_id=json_extract(i.resume_json,'$.challengeId')
+                AND c.user_subject=i.user_subject AND c.session_id=i.session_id AND c.system_id=i.system_id
+            WHERE a.kind='login' AND a.state='waiting' AND i.interaction_type='credential'
+                AND (c.state NOT IN ('pending','processing') OR julianday(c.expires_at)<=julianday('now'))
+            ORDER BY c.updated_at, a.action_id"""
+        ).fetchall()
+    updated = 0
+    state_map = {
+        "completed": "completed",
+        "expired": "expired",
+        "declined": "canceled",
+        "superseded": "canceled",
+        "failed": "failed",
+    }
+    for action_id, subject, task_id, interaction_id in rows:
+        try:
+            with service._task_call_lock(task_id):
+                card = service.get_interaction(user_subject=subject, interaction_id=interaction_id)["interaction"]
+                target = state_map.get(card.get("state"))
+                if not target:
+                    continue
+                with store_transaction(service.tasks) as db:
+                    cur = db.execute(
+                        """UPDATE conversation_actions
+                           SET state=?, revision=revision+1, updated=?
+                           WHERE action_id=? AND state='waiting'""",
+                        (target, time.time(), action_id),
+                    )
+                    if cur.rowcount == 1:
+                        mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
+                        updated += 1
+        except Exception:
+            continue
+    return updated
+
+
 def _origin(service, db, subject, tid, record, pin):
     origin = db.execute(
         """SELECT t.*,a.status,a.current_interaction_id FROM conversation_turns t

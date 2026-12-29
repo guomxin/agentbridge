@@ -184,3 +184,30 @@ def test_first_expiry_preserves_other_actions_and_final_text(lab, monkeypatch, k
     assert len(called) == 2
     with service.workspace._connect() as db:
         assert [r[0] for r in db.execute("SELECT kind FROM conversation_actions")] == ["login"]
+        assert not db.execute("SELECT 1 FROM conversation_tool_links WHERE domain='smartlight'").fetchone()
+        pin_row = db.execute("SELECT session_pin FROM conversation_tool_runs").fetchone()
+        assert pin_row and pin_row[0].startswith("oa:")
+    # Completing Smartlight login (bumping authority_generation) must NOT hide turns that read zero Smartlight data.
+    service.sessions.activate(sid, observed_principal_ref=OWNER)
+    assert "有一条待办。照明登录已过期。" in lab[2]()
+
+
+def test_autonomous_login_only_expiry_stays_visible_after_relogin(lab, monkeypatch):
+    service, start, visible, sid, _ = lab
+    routes = [dict(r, autonomy=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+
+    def read(**kwargs):
+        service.sessions.mark_expired(sid)
+        return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED"))
+
+    monkeypatch.setattr(service, "invoke", read)
+    op, view = start("pi-web", PROMPT)
+    result = op("toolStep", **_request(op, view, RTU))
+    assert result["mode"] == "continue"
+    _finish(op, result, "照明登录已过期，请点击安全登录卡。")
+    with service.workspace._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_tool_links WHERE domain='smartlight'").fetchone()
+        assert db.execute("SELECT session_pin FROM conversation_tool_runs").fetchone()[0] is None
+    service.sessions.activate(sid, observed_principal_ref=OWNER)
+    assert "照明登录已过期，请点击安全登录卡。" in visible()

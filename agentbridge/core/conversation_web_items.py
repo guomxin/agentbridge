@@ -29,6 +29,22 @@ def projection(db, service, turn, revision, manifest):
                 item["task"] = conversation_tasks.describe(db, service, turn, task_id=a["task_id"])
             except PermissionError:
                 item.update(title="原任务不可用", summary="请核对原任务权限。")
+        if a["kind"] == "login" and a["state"] == "waiting" and a["interaction_id"]:
+            challenge = db.execute(
+                """SELECT c.state FROM interactions i
+                JOIN auth_challenges c ON c.challenge_id=json_extract(i.resume_json,'$.challengeId')
+                    AND c.user_subject=i.user_subject AND c.session_id=i.session_id AND c.system_id=i.system_id
+                WHERE i.interaction_id=? AND i.user_subject=? AND i.interaction_type='credential'""",
+                (a["interaction_id"], turn["subject"]),
+            ).fetchone()
+            if challenge:
+                cstate = challenge[0]
+                if cstate == "succeeded":
+                    item.update(state="completed", summary="已完成登录")
+                elif cstate == "expired":
+                    item.update(state="expired", summary="已过期，请重新发起。")
+                elif cstate in ("failed", "canceled", "rejected"):
+                    item.update(state="failed", summary="登录未完成，请重新发起。")
         if a["kind"] == "file":
             item.update(conversation_tool_delivery.buttons(db, service, turn, action=a))
         manifest.append([turn["ticket"], item["actionId"], item["position"], item["revision"], item["proof"]])
