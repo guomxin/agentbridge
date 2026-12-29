@@ -315,6 +315,12 @@ def handle(service, *, subject, instance, host, endpoint_key, token_id, pairing_
                 return {key:False}
             due = max(actions._date(row["due"]), actions._now() + timedelta(seconds=SENDING_GRACE_SECONDS)).isoformat()
             db.execute("UPDATE workspace_text_deliveries SET state='sending', due=? WHERE delivery_id=?", (due, delivery_id))
+            if row["kind"] == "update" and row["part_index"] == row["part_count"]:
+                from .telegram_notification_delivery import closed_cards
+                task = db.execute("SELECT task FROM conversation_mirror_tasks WHERE turn=? AND revision=?",
+                                  (row["question_id"], row["entry_id"])).fetchone()
+                if task:
+                    return {key:True, **closed_cards(db, row, task[0])}
             return {key:True}
         db.execute("UPDATE workspace_text_deliveries SET issued=1 WHERE delivery_id=?", (delivery_id,))
         return {key:True, "leaseExpiresAt":row["due"], "publicText":text}

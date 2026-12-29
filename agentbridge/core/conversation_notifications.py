@@ -101,19 +101,20 @@ def _destination(db, tid):
     return origin, consumer
 
 
-def _target(db, tid, endpoint, *, interaction=None, terminal=False):
+def _target(db, tid, endpoint, *, interaction=None, terminal=False, read_result=False):
     if not enabled("presentation-use") or not enabled("task-actions"):
         return
     original = _destination(db, tid)
     if original and original[1]["endpoint_id"] == endpoint:
         return original
-    return next(views.destinations(db, tid, endpoint=endpoint, interaction=interaction, terminal=terminal), None)
+    return next(views.destinations(db, tid, endpoint=endpoint, interaction=interaction, terminal=terminal,
+                                   read_result=read_result), None)
 
 
-def live_chat(db, subject, tid, endpoint, *, web=None, interaction=None, decision=False):
+def live_chat(db, subject, tid, endpoint, *, web=None, interaction=None, decision=False, read_result=False):
     if decision and interaction and heads.enabled(db, subject):
         interaction = views.decision_source(db, subject, tid, endpoint, interaction)
-    destination = _target(db, tid, endpoint, interaction=interaction)
+    destination = _target(db, tid, endpoint, interaction=interaction, read_result=read_result)
     if not destination:
         return False
     origin, consumer = destination
@@ -230,7 +231,7 @@ def publish(db, tid, event_id, kind, payload, created_at, *, turn=None):
     elif kind in TERMINAL:
         db.execute("""UPDATE conversation_actions SET state=(SELECT status FROM agent_tasks WHERE task_id=?),updated=?
             WHERE task_id=? AND kind IN ('card','login') AND state='waiting' AND EXISTS
-            (SELECT 1 FROM agent_tasks WHERE task_id=? AND status IN ('succeeded','failed','canceled','outcome_unknown'))""",
+            (SELECT 1 FROM agent_tasks WHERE task_id=? AND status IN ('succeeded','failed','canceled','outcome_unknown','expired'))""",
             (tid, time.time(), tid, tid))
     destinations = list(views.destinations(db, tid, interaction=(payload or {}).get("interactionId"),
                                            terminal=kind in TERMINAL))

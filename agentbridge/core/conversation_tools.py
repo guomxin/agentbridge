@@ -398,6 +398,9 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
         budget += sum(len(p["image"]) for p in view.get("materials", ()))
     if autonomy:
         state.update(domains=sorted(domains), reference=bool(row.get("tool_context_source")))
+        if row["channel"] == "telegram" and route.get("trustedPrepare"):
+            view["system"] += ("\n本轮准备核对卡成功时，请提示本人在当前 Telegram 私聊收到的核对卡中逐项确认，"
+                               "不要要求返回工作台。准备卡片不等于提交，也不要声称卡片已送达。")
         # Prior database receipts establish authority, not shared source identity.
         if "database" in domains:
             state["private"]["databaseHistory"] = True

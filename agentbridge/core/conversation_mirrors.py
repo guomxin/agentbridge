@@ -131,11 +131,14 @@ def _stamp(db, tid, status):
     return status + "|" + conv.digest(*row)
 
 
-def _content(db, source, kind):
+def _content(db, source, kind, *, task_id=None):
     from . import conversation_media as media
 
     if kind == "status":
-        return text.STATUS["stopped"] if source["state"] == "stopped" else None
+        from .conversation_turns import failure_notice
+        if source["state"] == "stopped":
+            return failure_notice(db, source) or text.STATUS["stopped"]
+        return None
     if kind == "update":
         from .conversation_tasks import _STATUS
 
@@ -143,8 +146,8 @@ def _content(db, source, kind):
             """SELECT w.status AS stamp,a.status,w.task FROM conversation_mirror_tasks w
             JOIN agent_tasks a ON a.task_id=w.task
             JOIN conversation_business_tasks b ON b.task_id=w.task AND b.subject=? AND b.conversation=?
-            WHERE w.turn=?""",
-            (source["subject"], source["conversation"], source["id"]),
+            WHERE w.turn=? AND w.task=?""",
+            (source["subject"], source["conversation"], source["id"], task_id),
         ).fetchone()
         if task and task["status"] in _STATUS and task["stamp"] == _stamp(db, task["task"], task["status"]):
             from . import conversation_cards
@@ -198,10 +201,10 @@ def project(db, turn):
               AND b.endpoint=? AND a.status IN ('active','waiting_user')""",
             (turn, source["endpoint"]),
         )
-        entry = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?", (turn,)).fetchone()
-        if entry and "|" not in entry["status"]:
-            db.execute("UPDATE conversation_mirror_tasks SET status=? WHERE turn=?",
-                       (_stamp(db, entry["task"], entry["status"]), turn))
+        for entry in db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?", (turn,)).fetchall():
+            if "|" not in entry["status"]:
+                db.execute("UPDATE conversation_mirror_tasks SET status=? WHERE turn=? AND task=?",
+                           (_stamp(db, entry["task"], entry["status"]), turn, entry["task"]))
     pin = {"question_id": turn}
     for kind in ("user", "assistant", "status"):
         value = _content(db, source, kind)
@@ -249,27 +252,23 @@ def current(service, db, row):
     ):
         return None
     routes = conv.endpoints(db, row["subject"])
+    # A fixed failure notice contains no model text. Stopped runs cannot
+    # authorize answer content, even when the original pairing is intact.
+    status_only = row["kind"] == "status" and source["state"] == "stopped"
     if (
         not conv.available(db, source["conversation"], routes)
         or conv.members(db, source["conversation"]).get(source["destination"]) != source["generation"]
-        or not decisions.permitted(db, service, source, {"audience": "telegram"})
+        or (not status_only and not decisions.permitted(db, service, source, {"audience": "telegram"}))
     ):
         return None
-    if (
-        row["kind"] == "update"
-        and not db.execute(
-            """SELECT 1 FROM conversation_mirror_tasks
-        WHERE turn=? AND revision=?""",
-            (source["id"], row["entry_id"]),
-        ).fetchone()
-    ):
-        return None
+    task_id = None
     if row["kind"] == "update":
-        task = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=?",
-                          (source["id"],)).fetchone()
+        task = db.execute("SELECT task,status FROM conversation_mirror_tasks WHERE turn=? AND revision=?",
+                          (source["id"], row["entry_id"])).fetchone()
         if not task or _notification_started(db, source, task["task"], task["status"]):
             return None
-    value = _content(db, source, row["kind"])
+        task_id = task["task"]
+    value = _content(db, source, row["kind"], task_id=task_id)
     if not value or sha256(value.encode()).hexdigest() != row["source_hash"]:
         return None
     part = value[row["part_start"] : row["part_end"]]
@@ -440,6 +439,6 @@ def changes(db, subject, endpoint):
             continue
         if not source or _notification_started(db, source, item["task"], item["latest"]):
             continue
-        value = _content(db, source, "update")
+        value = _content(db, source, "update", task_id=item["task"])
         if value:
             text._record(db, {"question_id": item["turn"]}, revision, "update", item["turn"], value)

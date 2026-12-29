@@ -179,6 +179,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     sendError.textContent = reason;
     sendError.hidden = false;
+    if (error.code === "AGENT_RUN_FAILED") void refresh({reconcile:true});
   }
 
   function reset() {

@@ -312,7 +312,7 @@ def test_private_delivery_issue_and_revocation(lab, shared_oa, chats, paired, ch
         if channel == "web":
             mirrors.changes(db, OWNER, endpoint)
             turn = db.execute("SELECT turn FROM conversation_mirror_tasks WHERE task=?", (tid,)).fetchone()[0]
-            update = mirrors._content(db, mirrors._source(db, turn), "update")
+            update = mirrors._content(db, mirrors._source(db, turn), "update", task_id=tid)
             assert "第 2/7 项" in update and code not in update
             db.execute("UPDATE conversation_mirrors SET paused=1 WHERE turn=?", (turn,))
         else:

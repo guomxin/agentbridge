@@ -105,6 +105,13 @@ def bind_task(db, action_id, task_id, interaction_id, *, kind="card"):
 
 
 def expire(db, now):
+    # Bound cards have no sealed proposal. Reconcile older missed expiration
+    # events from the task ledger without creating notifications or commands.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_tasks'").fetchone():
+        db.execute("""UPDATE conversation_actions SET state='expired',updated=?
+            WHERE state='waiting' AND kind IN ('card','login') AND expires<=?
+            AND EXISTS(SELECT 1 FROM agent_tasks t WHERE t.task_id=conversation_actions.task_id
+                       AND t.status='expired')""", (now, now))
     # A crash after consumption cannot reopen a proposal. Keep only reconciliation evidence.
     db.execute("""UPDATE conversation_effects SET state='unknown',updated=? WHERE state='executing'
         AND operation_id IS NULL AND action_id IN (SELECT action_id FROM conversation_actions WHERE expires<=?)""",

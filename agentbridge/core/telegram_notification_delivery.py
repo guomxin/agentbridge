@@ -138,7 +138,11 @@ def activate(service, subject, host, instance, endpoint_key, token, *, pairing_p
 def enqueue(db, *, subject, source, endpoint, event, ownership, created_at, item=None):
     """Called in the event transaction. A new event gets a new immutable identity."""
     event_type = event["eventType"]
+    # Shared tasks have a single terminal sender. Their expiry event must
+    # reach it even though they never opted into the legacy card watcher.
     closed = closures.observation(event)
+    if closed and event_type == "task.interaction.expired" and managed(db, subject, event["taskId"]):
+        closed = None
     if event_type not in PUBLIC and event_type != "task.interaction.waiting" and not closed:
         return False
     consumer = db.execute("SELECT * FROM telegram_notification_consumers WHERE endpoint_id=? AND subject=? AND source=? AND protocol=?",
@@ -321,6 +325,25 @@ def _receipt(db, row, state, message=None):
                    (state, message, time.time(), row["delivery_id"]))
 
 
+def closed_cards(db, row, task_id):
+    """Allow edits only for confirmed original cards at this exact private destination."""
+    cards = db.execute("""SELECT d.delivery_id,d.receipt FROM telegram_notification_deliveries d
+        JOIN agent_tasks t ON t.task_id=d.task_id AND t.user_subject=d.subject
+        JOIN conversation_business_tasks b ON b.task_id=t.task_id AND b.subject=d.subject
+        JOIN task_interactions i ON i.task_id=d.task_id AND i.user_subject=d.subject
+            AND i.interaction_id=d.interaction_id
+        WHERE d.task_id=? AND d.kind='trusted_interaction' AND d.state='sent' AND d.outcome='sent'
+          AND d.subject=? AND d.source=? AND d.endpoint_id=? AND d.host=? AND d.instance=?
+          AND d.token_id=? AND d.pair_proof=? AND d.endpoint_hash=?
+          AND t.status IN ('succeeded','failed','expired','canceled','outcome_unknown')
+          AND d.receipt>0 AND d.receipt<9007199254740992 ORDER BY d.rowid DESC""",
+        (task_id, row["subject"], row["source"], row["endpoint_id"], row["host"], row["instance"],
+         row["token_id"], row["pair_proof"], row["endpoint_hash"])).fetchall()
+    if not cards:
+        return {}
+    return {"closedCards": [dict(deliveryId=card[0], messageId=card[1]) for card in cards]}
+
+
 def _message_available(db, row, message):
     item = db.execute("SELECT * FROM conversation_item_receipts WHERE delivery_id=?", (row["delivery_id"],)).fetchone()
     if not item:
@@ -470,6 +493,8 @@ def handle(service, *, subject, host, instance, endpoint_key, token_id, pairing_
             _receipt(db, current, "sending")
             if current["kind"] == "trusted_interaction" and not shared:
                 closures.arm(db,current)
-            return {"allowed":True}
+            cards = (closed_cards(db, current, current["task_id"])
+                     if shared and current["kind"] == "public_status" else {})
+            return {"allowed":True, **cards}
         db.execute("UPDATE telegram_notification_deliveries SET issued=1 WHERE delivery_id=?",(delivery_id,))
     return reply

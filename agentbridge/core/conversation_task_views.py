@@ -120,10 +120,12 @@ def refresh(db, tid, iid):
         FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
         LEFT JOIN conversation_item_receipts r ON r.action_id=a.action_id AND r.revision=a.revision
             AND r.turn=t.id AND r.endpoint=t.endpoint
-        WHERE a.task_id=? AND a.kind IN ('card','login') AND a.state='waiting' AND a.interaction_id!=?""",
+        WHERE a.task_id=? AND a.kind IN ('card','login') AND a.state IN ('waiting','expired')
+            AND a.interaction_id!=?""",
         (tid, iid)).fetchall()
     for row in previous:
-        db.execute("""UPDATE conversation_actions SET revision=revision+1,interaction_id=?,expires=?,updated=?
+        # Only the task's newly issued current interaction can replace an expired card.
+        db.execute("""UPDATE conversation_actions SET revision=revision+1,state='waiting',interaction_id=?,expires=?,updated=?
             WHERE action_id=?""", (iid, delivery.actions._date(step[0]).timestamp(), time.time(), row["action_id"]))
         db.execute("""UPDATE telegram_notification_deliveries SET state='revoked'
             WHERE delivery_id=? AND state IN ('pending','leased','retry_wait')""", (row["delivery_id"],))
@@ -137,7 +139,7 @@ def refresh(db, tid, iid):
             actions.ensure_receipt(db, item, row["endpoint"], row["generation"], proof=_proof(db, row, consumer, iid))
 
 
-def _bound(db, tid, endpoint, interaction, terminal, as_of):
+def _bound(db, tid, endpoint, interaction, terminal, as_of, *, read_result=False):
     from . import conversation_presentation as presentation
 
     for row in db.execute("""SELECT t.*,r.proof,r.delivery_id,r.action_id,r.revision,a.interaction_id,
@@ -158,12 +160,15 @@ def _bound(db, tid, endpoint, interaction, terminal, as_of):
         AND (? IS NULL OR t.endpoint=?) AND (b.kind IN ('single','batch','fill','controlled')
             AND i.interaction_type IN ('business_input','execution_authorization')
             OR b.kind='login' AND i.interaction_type='credential' AND t.endpoint=b.endpoint)
-        AND (? OR (a.interaction_id=? AND a.state='waiting' AND r.state NOT IN ('revoked','expired','rejected')
+        AND (? OR (a.interaction_id=? AND (a.state='waiting' OR
+            (? AND a.kind='card' AND r.state='presented' AND a.state=q.status
+             AND q.status IN ('succeeded','failed','outcome_unknown','canceled')))
+            AND r.state NOT IN ('revoked','expired','rejected')
             AND r.expires>? AND julianday(i.expires_at)>julianday(COALESCE(?,'now'))
             AND EXISTS(SELECT 1 FROM agent_task_coordinator_leases k WHERE k.task_id=b.task_id
                 AND k.state='active' AND k.agent_host=b.host AND k.host_instance_id=b.instance
                 AND k.user_subject=b.subject AND k.version=b.lease_version)))""",
-        (tid, endpoint, endpoint, terminal, interaction,
+        (tid, endpoint, endpoint, terminal, interaction, read_result,
          delivery.actions._date(as_of).timestamp() if as_of else time.time(), as_of)):
         # Combined approval replaces the pending input with a decided
         # authorization in the same transaction. Only its proven parent
@@ -178,9 +183,9 @@ def _bound(db, tid, endpoint, interaction, terminal, as_of):
             yield row, consumer
 
 
-def destinations(db, tid, *, endpoint=None, interaction=None, terminal=False, as_of=None):
+def destinations(db, tid, *, endpoint=None, interaction=None, terminal=False, as_of=None, read_result=False):
     """Recheck the original membership and the requesting endpoint on every use."""
-    yield from _bound(db, tid, endpoint, interaction, terminal, as_of)
+    yield from _bound(db, tid, endpoint, interaction, terminal, as_of, read_result=read_result)
     for row in db.execute("""SELECT t.*,v.proof,v.interaction
         FROM conversation_task_views v JOIN conversation_task_turns l ON l.turn=v.turn AND l.task_id=v.task_id
         JOIN conversation_business_tasks b ON b.task_id=l.task_id

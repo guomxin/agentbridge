@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSy
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { WorkspaceQueryDelivery, WorkspaceQueryReceiptStore } from "../lib/workspace-query-delivery.js";
+import { WorkspaceQueryDelivery, WorkspaceQueryReceiptStore, closeReceiptedCards } from "../lib/workspace-query-delivery.js";
 import { InteractionCoordinator } from "../lib/coordinator.js";
 import { resolvePluginConfig } from "../lib/config.js";
 
@@ -496,3 +496,25 @@ test("slow delivery logs stage timings without exposing text, card URLs, or cred
   assert.equal(warns[0].includes("SECRET_BODY_SHOULD_NOT_LOG"), false);
 });
 
+
+test("a terminal receipt only closes the original trusted message on this bot and account", async () => {
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const result = {deliveryMode:"host_notification_v2",notificationKind:"public_status",sourceTaskId:"task",
+    endpointKey:"binding",endpointId:"endpoint",credentialRef:"credential",botRouteRef:"bot",chatId:"1001",accountId:"default"};
+  const original = {...result, notificationKind:"trusted_interaction",receipt:52,deliveryId:id,outcome:"sent"};
+  const store = {prior: () => [original]};
+  const card = {messageId:52,deliveryId:id};
+  const edits = [];
+  const editor = async () => async (...args) => edits.push(args);
+  const close = (record, current = true) => closeReceiptedCards(store, record, [{...card,messageId:53},card,card],
+    "周报 · 办理成功。", {}, () => current, editor);
+  for (const key of ["credentialRef","botRouteRef","chatId","endpointId","accountId","sourceTaskId"]) {
+    await close({...result,[key]:"changed"});
+  }
+  await close(result, false);
+  assert.equal(edits.length, 0);
+  await close(result);
+  assert.equal(edits.length, 1);
+  assert.deepEqual(edits[0].slice(0,3), ["1001",52,"周报 · 办理成功。"]);
+  assert.deepEqual(edits[0][3].buttons, []);
+});

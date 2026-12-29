@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { unlink } from "node:fs/promises";
@@ -16,6 +18,35 @@ function deliveryTool(record) {
 }
 const active = new Set();
 const digest = value => createHash("sha256").update(value).digest("hex");
+
+async function telegramEditor() {
+  // Resolve the bundled Telegram runtime from this Gateway, not the workspace.
+  const gateway = createRequire(realpathSync(process.argv[1]));
+  const sdk = gateway.resolve("openclaw/plugin-sdk/telegram-account");
+  return (await import(new URL("../extensions/telegram/runtime-api.js", pathToFileURL(sdk)).href)).editMessageTelegram;
+}
+
+export async function closeReceiptedCards(store, record, cards, text, cfg, current, editor = telegramEditor) {
+  if (!Array.isArray(cards) || !record.botRouteRef || !record.credentialRef ||
+      !(record.deliveryMode === "workspace_text_v2" || record.notificationKind === "public_status")) return;
+  const seen = new Set();
+  for (const card of cards) {
+    if (!Number.isSafeInteger(card?.messageId) || card.messageId <= 0 || seen.has(card.messageId) ||
+        typeof card.deliveryId !== "string" || !/^[a-f0-9-]{36}$/.test(card.deliveryId)) continue;
+    const prior = store.prior({endpointKey:record.endpointKey,deliveryId:card.deliveryId}).filter(r =>
+      r.outcome === "sent" && r.deliveryMode === taskNotificationMode && r.notificationKind === "trusted_interaction" &&
+      r.receipt === card.messageId && r.deliveryId === card.deliveryId && r.endpointId === record.endpointId &&
+      r.credentialRef === record.credentialRef && r.botRouteRef === record.botRouteRef &&
+      r.chatId === record.chatId && sameTelegramAccount(r.accountId, record.accountId) &&
+      (!record.sourceTaskId || record.sourceTaskId === r.sourceTaskId));
+    if (prior.length !== 1) continue;
+    const edit = await editor();
+    if (!current()) return;
+    seen.add(card.messageId);
+    await edit(record.chatId, card.messageId, text, {cfg:singleAttemptConfig(cfg), accountId:record.accountId,
+      editMode:"text", linkPreview:false, buttons:[], retry:{attempts:1}});
+  }
+}
 
 // This journal contains routing evidence and receipts, never message bodies,
 // credentials or short-lived result links. A send boundary survives a restart;
@@ -324,6 +355,14 @@ export class WorkspaceQueryDelivery {
       const ackStarted = this.now();
       await this.ack(record, client, signal);
       ackMs = Math.max(0, this.now() - ackStarted);
+      if (record.outcome === "sent" && began?.allowed && began.closedCards) {
+        try {
+          await closeReceiptedCards(this.store, record, began.closedCards, payload.text, this.api.config,
+            () => !signal.aborted && isCurrent() && this.now() < Date.parse(issued.leaseExpiresAt));
+        } catch {
+          this.api.logger?.warn?.("AgentBridge Telegram card update unavailable after confirmed result delivery");
+        }
+      }
     } finally {
       const totalMs = Math.max(0, this.now() - startedAt);
       if (totalMs >= 2500) {

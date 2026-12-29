@@ -346,7 +346,7 @@ class WriteAuthorizationStore:
             ).fetchone()
             if existing is not None:
                 return _presentation_from_row(self._select_presentation(
-                    connection, authorization_id, existing["presentation_id"]
+                    connection, authorization_id, existing["presentation_id"], read_result=True
                 ))
             presentation_id = secrets.token_urlsafe(32)
             card_url = (
@@ -396,7 +396,7 @@ class WriteAuthorizationStore:
             row = self._select_presentation(
                 connection,
                 authorization_id,
-                presentation_id,
+                presentation_id, read_result=True,
             )
         return _presentation_from_row(row)
 
@@ -690,6 +690,7 @@ class WriteAuthorizationStore:
         connection: sqlite3.Connection,
         authorization_id: str,
         presentation_id: str,
+        *, read_result: bool = False,
     ) -> sqlite3.Row:
         row = connection.execute(
             """
@@ -700,7 +701,8 @@ class WriteAuthorizationStore:
         ).fetchone()
         from .conversation_task_scope import presentation_allowed
         if row is None or not presentation_allowed(
-            connection, row["user_subject"], row["endpoint_id"], "execution_authorization", authorization_id
+            connection, row["user_subject"], row["endpoint_id"], "execution_authorization", authorization_id,
+            read_result=read_result and row["state"] == "decided",
         ):
             raise WriteAuthorizationNotFound(
                 "write authorization presentation not found"

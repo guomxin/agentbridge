@@ -290,3 +290,32 @@ def test_pruned_history_can_confirm_exact_original_receipt_without_recreating_te
     state["override_digest"] = "0" * 64
     with pytest.raises(web.HTTPServiceUnavailable):
         asyncio.run(publish_timeline(host,record,body))
+
+
+def test_completed_card_edits_only_confirmed_message_for_active_binding():
+    import time
+    from uuid import uuid4
+    from nanobot_agentbridge.workspace_query_delivery import WorkspaceQueries
+    original = str(uuid4())
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE telegram_card_deliveries(bot,chat,dedupe_key,delivery,state,receipt)")
+    db.execute("INSERT INTO telegram_card_deliveries VALUES(7,11,'notification_event:demo',?,'delivered',52)",
+               (original,))
+    edits = []
+    pilot = SimpleNamespace(db=db, bot_id=7, _binding=lambda chat: ({"account": "default"}, "proof"),
+                            api=SimpleNamespace(call=lambda method, **params: edits.append((method, params))))
+    claim = SimpleNamespace(entry=None, notification_kind="public_status", chat=11,
+                            binding={"account": "default"}, digest="proof")
+    target = SimpleNamespace(pilot=pilot)
+    issued = (dict(text="周报 · 办理成功。"), time.time()+30)
+    valid = dict(deliveryId=original, messageId=52)
+    cards = [dict(valid, messageId=53), dict(valid, deliveryId=str(uuid4())), valid, valid]
+    WorkspaceQueries._close_cards(target, claim, issued, cards)
+    assert len(edits) == 1
+    method, params = edits[0]
+    assert method == "editMessageText" and params["chat_id"] == 11 and params["message_id"] == 52
+    assert params["text"] == issued[0]["text"] and params["reply_markup"] == {"inline_keyboard": []}
+    claim.digest = "new-proof"
+    WorkspaceQueries._close_cards(target, claim, issued, cards)
+    assert len(edits) == 1
+    db.close()

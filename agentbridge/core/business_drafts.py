@@ -1089,7 +1089,8 @@ class BusinessDraftService:
             raise
         endpoint = None
         if presentation_id:
-            presentation = self.service.field_submissions._select_presentation(connection, source_id, presentation_id)
+            presentation = self.service.field_submissions._select_presentation(
+                connection, source_id, presentation_id, read_result=source["state"] == "consumed")
             if presentation["user_subject"] != source["user_subject"]:
                 raise BusinessDraftError("DRAFT_ACCESS_DENIED", "可信页面不属于此用户。", status=403)
             endpoint = presentation["endpoint_id"]

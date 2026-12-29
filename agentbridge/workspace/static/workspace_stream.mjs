@@ -172,6 +172,7 @@ export function createChatStream({ state, getScope, fetchChatStreamResponse, ado
             ? "AGENT_RUN_ABORTED"
             : "AGENT_RUN_FAILED";
         error.runId = runId;
+        error.details = {hadToolActivity: effectiveToolActivity};
         error.rendered = !shared;
         throw error;
       }

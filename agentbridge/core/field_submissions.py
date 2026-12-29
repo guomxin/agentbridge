@@ -393,7 +393,7 @@ class FieldSubmissionStore:
             row = self._select_presentation(
                 connection,
                 submission_id,
-                presentation_id,
+                presentation_id, read_result=True,
             )
         return _presentation_from_row(row)
 
@@ -659,6 +659,7 @@ class FieldSubmissionStore:
         connection: sqlite3.Connection,
         submission_id: str,
         presentation_id: str,
+        *, read_result: bool = False,
     ) -> sqlite3.Row:
         row = connection.execute(
             """
@@ -669,7 +670,8 @@ class FieldSubmissionStore:
         ).fetchone()
         from .conversation_task_scope import presentation_allowed
         if row is None or not presentation_allowed(
-            connection, row["user_subject"], row["endpoint_id"], "business_input", submission_id
+            connection, row["user_subject"], row["endpoint_id"], "business_input", submission_id,
+            read_result=read_result and row["state"] == "submitted",
         ):
             raise FieldSubmissionNotFound(
                 "field submission presentation not found"

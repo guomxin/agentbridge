@@ -137,8 +137,50 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
     return turn
 
 
+def failure_notice(db, turn):
+    """Fixed, non-quotable status. Never recover a discarded prompt, tool output or partial reply."""
+    if turn["state"] != "stopped" or turn["channel"] != "web" or not turn["dispatch"]:
+        return None
+    try:
+        limits = context_store.options_for(db, turn).get("turnLimits", {})
+    except (ValueError, TypeError):
+        return None
+    if limits.get("noHistory"):
+        return None
+    record = db.execute("""SELECT state,last_error_code,had_tool_activity FROM agent_host_dispatches
+        WHERE dispatch_id=? AND user_subject=? AND origin_endpoint_id=? AND idempotency_key=?
+        AND agent_host=? AND instance_id=? AND state IN
+        ('failed','failed_before_accept','acceptance_unknown','result_unknown')""",
+        (turn["dispatch"], turn["subject"], turn["endpoint"], turn["request_key"],
+         turn["host"], turn["instance"])).fetchone()
+    if not record:
+        return None
+    if record["state"] == "failed_before_accept":
+        return "本轮请求未被智能体接收。请检查连接后重新发送。"
+    if record["last_error_code"] == "HOST_MODEL_TIMEOUT":
+        # Only a native turn with no tools, tasks or effects can offer a manual retry.
+        untouched = not record["had_tool_activity"] and db.execute("""SELECT 1 FROM conversation_tool_runs r
+            WHERE r.turn=? AND r.phase='stopped'
+            AND NOT EXISTS (SELECT 1 FROM conversation_tool_calls WHERE turn=r.turn)
+            AND NOT EXISTS (SELECT 1 FROM conversation_actions WHERE turn=r.turn)
+            AND NOT EXISTS (SELECT 1 FROM conversation_task_turns WHERE turn=r.turn)""",
+            (turn["id"],)).fetchone()
+        if untouched:
+            return "模型响应超时，本轮尚未调用业务工具。可以手动重新发送。"
+        reason = "模型响应超时"
+    elif record["last_error_code"] in ("HOST_RUN_RESULT_TIMEOUT", "HOST_QUEUE_TIMEOUT", "HOST_ACCEPT_TIMEOUT"):
+        reason = "本轮执行超时未完成"
+    elif record["state"] == "failed":
+        reason = "本轮处理失败"
+    else:
+        reason = "本轮结果未确认"
+    return reason + "。如涉及办理，请先核对原任务状态，系统不会自动重发。"
+
+
 def terminal(db, dispatch, event):
     now = time.time()
+    if event.get("hadToolActivity") is True:
+        db.execute("UPDATE agent_host_dispatches SET had_tool_activity=1 WHERE dispatch_id=?", (dispatch,))
     timed_out = db.execute(
         "SELECT 1 FROM conversation_turns WHERE dispatch=? AND state IN ('queued','running','stopped') AND deadline<=? LIMIT 1",
         (dispatch, now),
@@ -147,11 +189,15 @@ def terminal(db, dispatch, event):
         (dispatch,),
     )
     from . import conversation_mirrors
-    for item in db.execute("SELECT id FROM conversation_turns WHERE dispatch=? AND state='stopped'",(dispatch,)):
-        conversation_mirrors.project(db,item[0])
+    notice = None
+    for item in db.execute("SELECT * FROM conversation_turns WHERE dispatch=? AND state='stopped'",(dispatch,)):
+        notice = failure_notice(db, item)
+        conversation_mirrors.project(db, item["id"])
     # Do not put shared text in retained private dispatch events.
     if event["state"] == "final":
         text = ""
+    elif notice:
+        text = notice
     elif timed_out:
         text = "本轮执行超时未完成，请缩小单次查询范围或分步提问后重试。"
     else:
@@ -161,6 +207,9 @@ def terminal(db, dispatch, event):
         runId=event.get("runId"),
         state=event["state"],
         text=text,
+        **(dict(safeToRetry=False, hadToolActivity=bool(db.execute(
+            "SELECT 1 FROM agent_host_dispatches WHERE dispatch_id=? AND had_tool_activity=1",
+            (dispatch,)).fetchone())) if event["state"] != "final" else {}),
     )
 
 

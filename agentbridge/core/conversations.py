@@ -347,7 +347,7 @@ def require(db, subject, cid, routes, eid):
 
 
 def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=False,
-           ordinary_sources=False, project_scope=None, selected_memory=(), native_route=None):
+           ordinary_sources=False, project_scope=None, selected_memory=(), native_route=None, web_status=False):
     # Direct replies and file operations do not consume the recent text window.
     # Filter before LIMIT, otherwise one confirmation disables early summaries.
     autonomy_media = bool(native_route and native_route.get("autonomy"))
@@ -384,6 +384,11 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
             json_type(c.options,'$.project') IS NOT NULL AND json_extract(c.options,'$.project') IS ?
             ELSE 0 END"""
         params.append(project_scope.get("project"))
+    states = "t.state='answered'"
+    if web_status and db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_host_dispatches'").fetchone():
+        states = """(t.state='answered' OR (t.state='stopped' AND t.channel='web'
+            AND EXISTS (SELECT 1 FROM agent_host_dispatches h WHERE h.dispatch_id=t.dispatch
+                AND h.state IN ('failed','failed_before_accept','acceptance_unknown','result_unknown'))))"""
     selected = []
     for row in db.execute(
         """SELECT t.*,d.skill,d.reply_hash,c.usage,
@@ -391,7 +396,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
         END AS declined_document FROM conversation_turns t
         LEFT JOIN conversation_decisions d ON d.turn=t.id
         LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
-        WHERE t.conversation=? AND t.epoch=? AND t.state='answered' AND t.ticket<? """ + filters + " ORDER BY ticket DESC LIMIT ?",
+        WHERE t.conversation=? AND t.epoch=? AND """ + states + " AND t.ticket<? " + filters + " ORDER BY ticket DESC LIMIT ?",
         (*params, -1 if ordinary_sources and native_route else limit),
     ):
         if len(selected) == limit:
@@ -400,7 +405,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
             from . import conversation_tool_store
             if not conversation_tool_store.can_receive(db, row["id"], native_route):
                 continue
-        budget -= len(row["prompt"]) + len(row["answer"])
+        budget -= len(row["prompt"]) + len(row["answer"] or "")
         if budget < 0:
             break
         selected.append(row)
@@ -449,7 +454,7 @@ def view(db, subject, routes, *, service=None, before=None):
         if valid and cid == status["active"]:
             from . import conversation_context, conversation_documents, conversation_document_output, conversation_cards
             visible, manifest = [], []
-            window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before))
+            window = list(recent(db, cid, row["epoch"], limit=100, budget=250000, before=before, web_status=True))
             # A 128 KiB presentation POST carries the signed and rendered
             # manifests. Allow 160 bytes per entry per copy, page whole turns.
             sizes = dict(db.execute("""SELECT turn,count(*) FROM conversation_actions
@@ -462,10 +467,19 @@ def view(db, subject, routes, *, service=None, before=None):
                     window = window[-max(count, 1):]
                     break
             if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
-                                     AND state='answered' AND ticket<? LIMIT 1""",
+                                     AND (state='answered' OR (state='stopped' AND channel='web'
+                                         AND dispatch IS NOT NULL)) AND ticket<? LIMIT 1""",
                                      (cid,row["epoch"],window[0]["ticket"])).fetchone():
                 earlier = window[0]["ticket"]
             for turn in window:
+                if turn["state"] == "stopped":
+                    from .conversation_turns import failure_notice
+                    if notice := failure_notice(db, turn):
+                        messages.append(dict(role="assistant", readOnlyHistory=True, text=notice,
+                            instanceId=turn["instance"], hostType=turn["host"], channel="web",
+                            seq=2 * turn["ticket"], createdAt=datetime.fromtimestamp(
+                                turn["created"], timezone.utc).isoformat()))
+                    continue
                 if not decisions.permitted(db, service, turn, cache):
                     # Display only the newly authorised projection. It does not
                     # issue a signature for, or acknowledge, the old list.

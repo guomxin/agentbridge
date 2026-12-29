@@ -45,7 +45,7 @@ def requires_presentation(db, subject, kind, resource):
     )
 
 
-def presentation_allowed(db, subject, endpoint, kind, resource):
+def presentation_allowed(db, subject, endpoint, kind, resource, *, read_result=False):
     """Recheck membership on use, including a link delivered before a revoke."""
     if not _available(db):
         return True
@@ -91,5 +91,5 @@ def presentation_allowed(db, subject, endpoint, kind, resource):
             # which had a view of the exact input interaction.
             from .conversation_task_views import decision_source
             iid = decision_source(db, subject, task["task_id"], None, iid)
-        return live_chat(db, subject, task["task_id"], endpoint, interaction=iid)
+        return live_chat(db, subject, task["task_id"], endpoint, interaction=iid, read_result=read_result)
     return routes[endpoint]["channel"] == "web"

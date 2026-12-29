@@ -161,7 +161,7 @@ def test_tail_does_not_forge_login_or_replace_a_later_authorized_card(lab, paire
     assert not claim()
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("changed", [False, True, "expired"])
 def test_weekly_report_direct_telegram_card_checks_original_authority(lab, paired, monkeypatch, ephemeral_key, changed):
     from agentbridge.core import conversation_execution as execution
     from agentbridge.core.business_drafts import BusinessDraftService, BusinessDraftError
@@ -197,6 +197,17 @@ def test_weekly_report_direct_telegram_card_checks_original_authority(lab, paire
     assert ack(item, outcome="sent", receipt=102)
     tid = item["sourceTaskId"]
     assert svc.tasks.get_task(tid, user_subject=OWNER)["summary"]["command"]["affairIds"] == ["synthetic-6"]
+    if changed == "expired":
+        from tests.test_conversation_lifecycle import expire
+        expire(svc, tid)
+        final, = claim()
+        assert "过期" in handle(final, "issue")["publicText"]
+        assert handle(final, "begin")["closedCards"] == [dict(deliveryId=item["deliveryId"], messageId=102)]
+        assert ack(final, outcome="sent", receipt=103)
+        assert not claim() and not lab.oa.writes
+        with svc.tasks._connect() as db:
+            assert db.execute("SELECT state FROM conversation_actions WHERE task_id=?", (tid,)).fetchone()[0] == "expired"
+        return
     _, _, sid = current(svc, tid)
     drafts = BusinessDraftService(svc)
     pid = issued["interaction"]["presentation"]["presentationId"]
@@ -220,12 +231,44 @@ def test_weekly_report_direct_telegram_card_checks_original_authority(lab, paire
             assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
         assert not lab.oa.writes
         return
-    assert drafts.confirm(**args)["receipt"]
+    from agentbridge.auth.flow import TrustedFlowApplication, flow_target
+    from agentbridge.auth.action_card import TrustedActionApplication
+    from agentbridge.auth.field_card import TrustedFieldApplication
+    receipt = drafts.confirm(**args)["receipt"]
+    kind, aid, apid, _ = flow_target(receipt["flowUrl"])
+    flow = TrustedFlowApplication(service=svc, field_application=TrustedFieldApplication(
+        submission_store=svc.field_submissions), action_application=TrustedActionApplication(
+            authorization_store=svc.write_authorizations))
+
+    def reopen(target=kind, target_id=aid, presentation=apid):
+        return flow.get_card(target, target_id, presentation_id=presentation, secure_cookie=True, csrf_cookie="")
+
+    landing = reopen()
+    assert landing.status == 200
+    token = landing.headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+
+    def poll():
+        response = flow.status(kind, aid, presentation_id=apid, token=token, csrf_cookie=token)
+        assert response.status == 200
+        return json.loads(response.body)["state"]
+
+    assert poll() == "authorized"
     assert not lab.oa.writes
     execution.cycle(svc)
     execution.cycle(svc)
     assert len(lab.oa.writes) == 1
     assert svc.tasks.get_task(tid, user_subject=OWNER)["status"] == "succeeded"
+    assert poll() == "completed"
+    assert reopen().status == reopen("input", sid, pid).status == 200
+    final, = claim()
+    assert handle(final, "issue")["publicText"] == "周报 · 办理成功。"
+    assert handle(final, "begin")["closedCards"] == [dict(deliveryId=item["deliveryId"], messageId=102)]
+    assert ack(final, outcome="sent", receipt=103)
+    assert not claim()
+    with store_transaction(svc.tasks) as db:
+        db.execute("UPDATE conversation_item_receipts SET state='revoked' WHERE message_id=102")
+    assert reopen().status == reopen("input", sid, pid).status == 403
+    assert len(lab.oa.writes) == 1
 
 
 def test_original_telegram_card_can_be_consumed_exactly_once(lab, paired, private):
@@ -283,3 +326,55 @@ def test_preempted_card_and_revoked_consumer_cannot_send(lab, paired, private):
         db.execute("UPDATE telegram_notification_consumers SET pair_proof='replacement'")
     assert not handle(item, "begin")["allowed"]
     assert not claim()
+
+
+def test_failed_web_turn_mirrors_only_the_bound_failure_status(lab, paired, monkeypatch):
+    from datetime import datetime, timezone
+    from tests.test_conversation_oa_flow import _receive_text
+    from tests.test_native_trusted_routes import make_start
+    svc = lab.service
+    _, view = make_start(lab, monkeypatch)("查询 OA 待办")
+    with store_transaction(svc.workspace) as db:
+        turn = db.execute("SELECT * FROM conversation_turns WHERE id=?", (view["turnId"],)).fetchone()
+        key = turn["request_key"]
+        row, _ = svc.workspace._create_host_dispatch_in_connection(
+            db, account_id=lab.account["account_id"], user_subject=OWNER, agent_host=turn["host"],
+            instance_id=turn["instance"], host_binding_ref="web", origin_endpoint_id=turn["endpoint"],
+            conversation_ref=f"conv:{key}", message_key=f"conversation:{key}", payload_hash=turn["input_hash"],
+            idempotency_key=key, attachment_refs=[], deadline_seconds=60)
+        db.execute("UPDATE conversation_turns SET dispatch=? WHERE id=?", (row["dispatch_id"], turn["id"]))
+        svc.workspace._finish_host_dispatch_in_connection(
+            db, row=row, state="result_unknown", error_code="HOST_MODEL_TIMEOUT",
+            event={"runId": key, "state": "error"}, now=datetime.now(timezone.utc).isoformat())
+    message = _receive_text(lab, paired[2], 91)
+    assert "模型响应超时" in message and "查询 OA 待办" not in message
+
+
+def test_mirrored_second_card_has_its_own_terminal_revision(lab, paired, monkeypatch, ephemeral_key):
+    from tests.support.web_items import present, post
+    from tests.test_native_trusted_routes import make_start
+    from tests.test_native_form_proposals import _autonomy
+    from agentbridge.core import conversation_mirrors as mirrors
+    svc = lab.service
+    start = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    op, view = start("准备两张会议核对卡")
+    calls = [dict(key=forms.KEYS[forms.MEETING], nativeId=uuid4().hex, callId=uuid4().hex,
+                  args=dict(mode="prepare", subject=name, **SLOT)) for name in ("周会", "月会")]
+    reply = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=calls)
+    _finish(op, reply, "请分别核对两张卡片。")
+    (a, _), (b, second) = present(svc, OWNER)
+    assert post(svc, OWNER, second, action="cancelItem", decision="confirm")["canceled"]
+    with store_transaction(svc.tasks) as db:
+        mirrors.changes(db, OWNER, paired[2])
+        rows = db.execute("""SELECT m.*,a.action_id FROM conversation_mirror_tasks m
+            JOIN conversation_actions a ON a.task_id=m.task WHERE m.turn=?""", (view["turnId"],)).fetchall()
+        assert len(rows) == 2
+        for row in rows:
+            if row["action_id"] == a["actionId"]:
+                assert row["revision"] == "0"
+            else:
+                assert row["action_id"] == b["actionId"] and row["revision"] != "0"
+                from agentbridge.core import workspace_text_delivery as text
+                message = db.execute(text._JOIN + """ WHERE d.question_id=? AND d.kind='update' AND d.entry_id=?""",
+                                     (row["turn"], row["revision"])).fetchone()
+                assert "取消" in mirrors.current(svc, db, message)

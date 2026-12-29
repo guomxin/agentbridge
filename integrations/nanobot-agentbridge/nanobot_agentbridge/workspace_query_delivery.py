@@ -271,7 +271,13 @@ async def handle_request(session, meta, req, path, body, origins):
         key = "recorded" if action == "ack" else "allowed"
         if type(value.get(key)) is not bool:
             raise web.HTTPBadGateway()
-        return {key: value[key]}
+        result = {key: value[key]}
+        if (action == "begin" and value[key] and
+                (mode == "workspace_text_v2" or body.get("notificationKind") == "public_status")):
+            cards = value.get("closedCards")
+            if isinstance(cards, list) and cards and all(_valid_card(c) for c in cards):
+                result["closedCards"] = cards
+        return result
     if value.get("available") is False:
         return {"available": False}
     if value.get("available") is not True or timestamp(value.get("leaseExpiresAt")) is None:
@@ -316,6 +322,12 @@ async def handle_request(session, meta, req, path, body, origins):
     if "publicText" not in result and "resultView" not in result:
         raise web.HTTPBadGateway()
     return result
+
+
+def _valid_card(card):
+    return (isinstance(card, dict) and set(card) == {"deliveryId", "messageId"}
+            and identifier(card["deliveryId"]) and type(card["messageId"]) is int
+            and 0 < card["messageId"] < 2**53)
 
 
 def compact_text(text):
@@ -596,6 +608,32 @@ class WorkspaceQueries:
                 self._clear_ack_failures(claim.chat, claim.delivery)
         return bool(inserted)
 
+    def _close_cards(self, claim, issued, cards):
+        # A separate, already receipted status owns the result. A failed edit
+        # must never change that receipt or cause another send.
+        from .telegram_errors import TelegramUnavailable
+        params, deadline = issued
+        if not (claim.entry or claim.notification_kind == "public_status") or not isinstance(cards, list):
+            return
+        seen = set()
+        for card in cards:
+            if not _valid_card(card) or card["messageId"] in seen:
+                continue
+            if not self.pilot.db.execute("""SELECT 1 FROM telegram_card_deliveries
+                    WHERE bot=? AND chat=? AND delivery=? AND receipt=? AND state='delivered'
+                    AND dedupe_key GLOB 'notification_event:*'""",
+                    (self.pilot.bot_id, claim.chat, card["deliveryId"], card["messageId"])).fetchone():
+                continue
+            seen.add(card["messageId"])
+            try:
+                if self.pilot._binding(claim.chat) != (claim.binding, claim.digest) or time.time() >= deadline:
+                    return
+                self.pilot.api.call("editMessageText", chat_id=claim.chat, message_id=card["messageId"],
+                                    text=params["text"], reply_markup={"inline_keyboard": []},
+                                    link_preview_options={"is_disabled": True})
+            except TelegramUnavailable:
+                return
+
     def _send(self, claim, issued):
         from .telegram_errors import TelegramRejected, TelegramUnavailable, numeric
 
@@ -745,7 +783,10 @@ class WorkspaceQueries:
                 self._state(claim, "unavailable")
             else:
                 self._send(claim, issued)
-            self._ack_known(claim, self._receipt(claim))
+            row = self._receipt(claim)
+            self._ack_known(claim, row)
+            if issued and row and row["state"] == "delivered" and isinstance(value, dict) and value.get("allowed") is True:
+                self._close_cards(claim, issued, value.get("closedCards"))
             return
         issued = self._message(claim, value) if isinstance(value, dict) else None
         if issued is None:

@@ -909,8 +909,7 @@ class WorkspaceDispatchMixin:
             dispatch["dispatch_id"],
             claim_token=dispatch["claim_token"],
             state="result_unknown",
-            error_code=("HOST_RUN_RESULT_TIMEOUT" if self.store.host_dispatch_result_deadline_passed(dispatch)
-                        else "HOST_RUN_RESULT_UNAVAILABLE"),
+            error_code=self._unknown_code(dispatch, evidence),
             event={
                 "type": "chat",
                 "runId": run_id,
@@ -924,6 +923,17 @@ class WorkspaceDispatchMixin:
             },
         )
         self.performance.record(dispatch, "workspace.host.terminal", status="unknown", terminal=True)
+
+    def _unknown_code(self, dispatch, evidence):
+        # A provider timeout may occur well before the central deadline. Preserve
+        # only the category, never the diagnostic payload or a replay permit.
+        diagnostic = (evidence or {}).get("diagnostic") or {}
+        if (isinstance(diagnostic, dict) and diagnostic.get("failureCategory") == "timeout"
+                and diagnostic.get("failureStage") in {"model_prepare", "model_request", "model_sent",
+                    "model_headers", "model_first_packet", "model_after_tool", "model_error"}):
+            return "HOST_MODEL_TIMEOUT"
+        return ("HOST_RUN_RESULT_TIMEOUT" if self.store.host_dispatch_result_deadline_passed(dispatch)
+                else "HOST_RUN_RESULT_UNAVAILABLE")
 
     def _verified_trial_event(self, dispatch: dict, item: dict) -> dict:
         # Even a host-supplied status object must never become a saved receipt.

@@ -204,3 +204,35 @@ def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversa
         db.execute("UPDATE conversation_turns SET state='running', deadline=? WHERE id=?", (time.time() + 300, tid))
         normal_ev = turns.terminal(db, dispatch_id, {"runId": "r1", "state": "error"})
         assert normal_ev["text"] == "共享会话已停止，请检查会话和入口后重试。"
+
+
+def test_timeout_is_visible_after_refresh_but_never_becomes_model_history(conversation, monkeypatch):
+    from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
+    service, start, visible = conversation
+    _enable_all_routes(monkeypatch)
+    for activity, private in [(False, False), (True, False), (False, True)]:
+        before = visible()
+        _, opened = start("nanobot-web", "查 OA 待办", capture_open=True, turn_limits={"noHistory": private})
+        stage = "model_after_tool" if activity else "model_first_packet"
+        evidence = {"diagnostic": {"failureCategory": "timeout", "failureStage": stage}}
+        code = WorkspaceDispatchMixin._unknown_code(None, {}, evidence)
+        assert code == "HOST_MODEL_TIMEOUT"
+        with store_transaction(service.workspace) as db:
+            row = db.execute("""SELECT d.* FROM agent_host_dispatches d JOIN conversation_turns t
+                ON t.dispatch=d.dispatch_id WHERE t.id=?""", (opened["turnId"],)).fetchone()
+            db.execute("UPDATE agent_host_dispatches SET had_tool_activity=? WHERE dispatch_id=?",
+                       (activity, row["dispatch_id"]))
+            service.workspace._finish_host_dispatch_in_connection(
+                db, row=row, state="result_unknown", error_code=code,
+                event={"runId": row["accepted_run_id"], "state": "error", "text": "partial-response"},
+                now=datetime.now(timezone.utc).isoformat())
+            turn = db.execute("SELECT * FROM conversation_turns WHERE id=?", (opened["turnId"],)).fetchone()
+            notice = turns.failure_notice(db, turn)
+            assert turn["state"] == "stopped"
+        if private:
+            assert notice is None and visible() == before
+        else:
+            assert notice and "模型响应超时" in notice
+            assert ("可以手动重新发送" in notice) == (not activity)
+            assert visible() == before + [notice]
+            assert visible() == before + [notice]
