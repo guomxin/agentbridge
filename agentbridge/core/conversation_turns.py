@@ -147,10 +147,12 @@ def failure_notice(db, turn):
         return None
     if limits.get("noHistory"):
         return None
+    # The shared gateway also records an explicit stop or late denial as
+    # "failed". Only dispatch uncertainty or non-acceptance is publishable.
     record = db.execute("""SELECT state,last_error_code,had_tool_activity FROM agent_host_dispatches
         WHERE dispatch_id=? AND user_subject=? AND origin_endpoint_id=? AND idempotency_key=?
         AND agent_host=? AND instance_id=? AND state IN
-        ('failed','failed_before_accept','acceptance_unknown','result_unknown')""",
+        ('failed_before_accept','acceptance_unknown','result_unknown')""",
         (turn["dispatch"], turn["subject"], turn["endpoint"], turn["request_key"],
          turn["host"], turn["instance"])).fetchone()
     if not record:
@@ -170,8 +172,6 @@ def failure_notice(db, turn):
         reason = "模型响应超时"
     elif record["last_error_code"] in ("HOST_RUN_RESULT_TIMEOUT", "HOST_QUEUE_TIMEOUT", "HOST_ACCEPT_TIMEOUT"):
         reason = "本轮执行超时未完成"
-    elif record["state"] == "failed":
-        reason = "本轮处理失败"
     else:
         reason = "本轮结果未确认"
     return reason + "。如涉及办理，请先核对原任务状态，系统不会自动重发。"
@@ -202,14 +202,18 @@ def terminal(db, dispatch, event):
         text = "本轮执行超时未完成，请缩小单次查询范围或分步提问后重试。"
     else:
         text = "共享会话已停止，请检查会话和入口后重试。"
+    flags = {}
+    if event["state"] != "final" and dispatch:
+        flags["safeToRetry"] = False
+        flags["hadToolActivity"] = bool(db.execute(
+            "SELECT 1 FROM agent_host_dispatches WHERE dispatch_id=? AND had_tool_activity=1",
+            (dispatch,)).fetchone())
     return dict(
         type="chat",
         runId=event.get("runId"),
         state=event["state"],
         text=text,
-        **(dict(safeToRetry=False, hadToolActivity=bool(db.execute(
-            "SELECT 1 FROM agent_host_dispatches WHERE dispatch_id=? AND had_tool_activity=1",
-            (dispatch,)).fetchone())) if event["state"] != "final" else {}),
+        **flags,
     )
 
 

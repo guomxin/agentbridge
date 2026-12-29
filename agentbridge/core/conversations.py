@@ -388,7 +388,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
     if web_status and db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_host_dispatches'").fetchone():
         states = """(t.state='answered' OR (t.state='stopped' AND t.channel='web'
             AND EXISTS (SELECT 1 FROM agent_host_dispatches h WHERE h.dispatch_id=t.dispatch
-                AND h.state IN ('failed','failed_before_accept','acceptance_unknown','result_unknown'))))"""
+                AND h.state IN ('failed_before_accept','acceptance_unknown','result_unknown'))))"""
     selected = []
     for row in db.execute(
         """SELECT t.*,d.skill,d.reply_hash,c.usage,

@@ -254,7 +254,8 @@ def current(service, db, row):
     routes = conv.endpoints(db, row["subject"])
     # A fixed failure notice contains no model text. Stopped runs cannot
     # authorize answer content, even when the original pairing is intact.
-    status_only = row["kind"] == "status" and source["state"] == "stopped"
+    from .conversation_turns import failure_notice
+    status_only = row["kind"] == "status" and failure_notice(db, source) is not None
     if (
         not conv.available(db, source["conversation"], routes)
         or conv.members(db, source["conversation"]).get(source["destination"]) != source["generation"]
