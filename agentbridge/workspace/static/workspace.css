@@ -1212,6 +1212,13 @@ code {
   line-height: 1.45;
 }
 
+.live-progress-elapsed {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: 20px;
+}
+
 .live-progress-dot {
   width: 7px;
   height: 7px;

@@ -390,6 +390,20 @@ def test_m5_telegram_pending_merges_legacy_and_native_actions_deduplicated(conve
         ).fetchone()[0]
         assert saved_answer_hash == conv.digest(merged["reply"])
 
+    with store_transaction(service.workspace) as db:
+        for i in range(10, 16):
+            actions._new(db, dict(t_row), existing_call_id, "login", "waiting", "additional",
+                         item=i, expires=time.time() + 600)
+        raw = db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?", (menu_turn_id,)).fetchone()[0]
+        older = commands._pending_page(db, service, row_99, merged, 2)
+        assert "2. 旧待办项　选 1234" in older["reply"]
+        assert json.loads(db.execute("SELECT options FROM conversation_turn_contexts WHERE turn=?",
+                                    (menu_turn_id,)).fetchone()[0])["taskMenu"]["positions"] == [None, "k1", None]
+        db.execute("UPDATE conversation_turn_contexts SET options=? WHERE turn=?", (raw, menu_turn_id))
+        page = commands._pending_page(db, service, row_99, merged, 1)
+        assert "待处理第2页" in page["reply"] and "选 1234" not in page["reply"]
+        assert page["reply"].count("仅在原卡或工作台处理") == 5
+
 
 # ---------------------------------------------------------------------------
 # M6: OA opinion prefill, _SNAPSHOTS + bounded yuque doc, skills, Web text upload
@@ -434,7 +448,13 @@ def test_m6_snapshots_expanded_and_yuque_document_read_bounded():
     ))
     bounded = resources._bounded_projection("yuque_document_read", huge)
     assert bounded["result"].get("snapshotTruncated") is True
-    assert len(catalog.encode(bounded["result"])) <= resources._YUQUE_DOC_MAX_BYTES
+    assert len(catalog.encode(bounded)) <= resources._YUQUE_DOC_MAX_BYTES
+    huge["result"]["structure"]["outline"] *= 1200
+    large = resources._bounded_projection("yuque_document_read", huge)
+    assert large["result"]["snapshotTruncated"]
+    assert len(catalog.encode(large)) <= resources._YUQUE_DOC_MAX_BYTES
+    huge["result"]["document"]["title"] *= 9000
+    assert resources._bounded_projection("yuque_document_read", huge) is None
     grant = {"permissions": ["oa.addressbook.read", "oa.addressbook.private.read", "oa.leave.draft"]}
     assert resources._snapshot_permissions("oa_addressbook_group_list", {}, grant) == (
         "oa.addressbook.read", "oa.addressbook.private.read",

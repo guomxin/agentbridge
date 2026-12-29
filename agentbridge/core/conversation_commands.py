@@ -10,7 +10,9 @@ SLASH = {
     "/continue": "show", "/stop": "cancel", "/cancel": "cancel",
     "/status": "status", "/agentbridge": "about", "/agentbridge status": "about", "/start": "about",
 }
-_HASHES = {sha256(text.encode()).hexdigest() for text in SLASH}
+# All three private adapters pass plain text. Avoid an unrecognised slash command.
+_PAGES = {f"待处理第{n}页": n for n in range(2, 101)}
+_HASHES = {sha256(text.encode()).hexdigest() for text in (*SLASH, *_PAGES)}
 _ALIASES = {
     "找回原卡": "list", "找回卡片": "list", "查看待处理任务": "list",
     "停止任务": "cancel", "取消任务": "cancel",
@@ -34,7 +36,7 @@ def resolve(store, service, host, token, claim, still_active):
     if row["channel"] != "telegram":
         return
     text = claim.message.strip()
-    action = SLASH.get(text)
+    action = "list" if text in _PAGES else SLASH.get(text)
     route = row.get("tool_route") or {}
     ctx = row["context"]
     reply = ctx["selection"] == "reply"
@@ -123,75 +125,97 @@ def resolve(store, service, host, token, claim, still_active):
         question = {"list": "选择事项", "show": "查看原任务", "cancel": "取消原任务"}[action]
     result = tasks.route(service, subject, token, host, claim, {"status": "ordinary"},
                          {"items": []}, question, None, still_active)
-    if action == "list":
-        import json as _json
-        import time as _time
-        from . import conversation_actions as actions
+    if action == "list" and result and result.get("reason") in ("task_menu", "task_menu_empty"):
         from .store_transactions import store_transaction
-        has_legacy_menu = bool(result and result.get("reason") == "task_menu")
         with store_transaction(store) as db:
-            seen_task_ids = set()
-            if has_legacy_menu:
-                menu_json = db.execute(
-                    "SELECT json_extract(options,'$.taskMenu') FROM conversation_turn_contexts WHERE turn=?",
-                    (row["id"],),
-                ).fetchone()
-                if menu_json and menu_json[0]:
-                    menu_data = _json.loads(menu_json[0])
-                    tickets = [pair[0] for pair in (menu_data.get("entries") or {}).values() if pair]
-                    if tickets:
-                        placeholders = ",".join("?" for _ in tickets)
-                        for (tid,) in db.execute(
-                            f"""SELECT DISTINCT l.task_id FROM conversation_turns t
-                                JOIN conversation_task_turns l ON l.turn=t.id
-                                WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket IN ({placeholders})""",
-                            (subject, row["conversation"], row["epoch"], *tickets),
-                        ).fetchall():
-                            seen_task_ids.add(tid)
-            pending_rows = db.execute(
-                """SELECT a.*, v.sealed AS output, t.id AS turn_id, t.subject, t.conversation, t.epoch
-                   FROM conversation_actions a
-                   JOIN conversation_turns t ON t.id=a.turn
-                   LEFT JOIN conversation_result_versions v ON v.turn=a.turn AND v.call_id=a.call_id
-                     AND v.result_id=a.action_id AND v.version=a.revision AND v.slot=1
-                   WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
-                     AND a.state='waiting' AND a.expires>? AND a.kind IN ('card','login','confirm','cancellation')
-                   ORDER BY a.created DESC LIMIT 10""",
-                (subject, row["conversation"], row["epoch"], _time.time()),
-            ).fetchall()
-            extra_lines = []
-            for a in pending_rows:
-                tid = a["task_id"]
-                if tid and tid in seen_task_ids:
-                    continue
-                if tid:
-                    seen_task_ids.add(tid)
-                info = actions.describe(service, a)
-                label = info.get("title") or a["kind"]
-                if tid:
-                    try:
-                        tdesc = tasks.describe(db, service, dict(id=a["turn_id"], subject=a["subject"],
-                                               conversation=a["conversation"], epoch=a["epoch"]), task_id=tid)
-                        label = f"{tdesc['title']}（编号 {tdesc['code']}）"
-                    except PermissionError:
-                        pass
-                extra_lines.append(label)
-                if len(extra_lines) >= 5:
-                    break
-            if extra_lines:
-                if has_legacy_menu:
-                    start_idx = len(menu_data.get("entries") or {}) + 1 if menu_json and menu_json[0] else 1
-                    merged = (
-                        result["reply"]
-                        + "\n\n另有以下待确认或待办理事项（请在安全卡片或工作台原会话处理）：\n"
-                        + "\n".join(f"{start_idx + i}. {label}" for i, label in enumerate(extra_lines))
-                    )
-                    db.execute(
-                        "UPDATE conversation_turn_contexts SET options=json_set(options,'$.taskMenu.answer',?) WHERE turn=?",
-                        (conv.digest(merged), row["id"]),
-                    )
-                    return {**result, "reply": merged}
-                numbered = "\n".join(f"{idx}. {label}" for idx, label in enumerate(extra_lines, 1))
-                return direct("本会话有以下待处理事项，请在安全卡片或工作台原会话继续：\n" + numbered,
-                              "continue", "task_status", purpose="task")
+            return _pending_page(db, service, row, result, _PAGES.get(text, 1))
     return result or deny()
+
+
+def _pending_page(db, service, row, result, page):
+    """Combine by task identity before page slicing. Only displayed legacy codes can select."""
+    import json
+    import time
+    from . import conversation_actions as actions, conversation_task_choices as choices, conversation_decisions
+    from . import conversation_tasks as tasks, conversations as conv
+    from .conversation_quality import direct
+
+    args = row["subject"], row["conversation"], row["epoch"]
+    raw = db.execute("SELECT json_extract(options,'$.taskMenu') FROM conversation_turn_contexts WHERE turn=?",
+                     (row["id"],)).fetchone()
+    menu = json.loads(raw[0]) if raw and raw[0] else {}
+    entries = menu.get("entries", {})
+    lines = result["reply"].splitlines()
+    items = {}
+    for i, (key, pair) in enumerate(entries.items(), 1):
+        linked = db.execute("""SELECT l.task_id,t.created FROM conversation_turns t
+                 JOIN conversation_task_turns l ON l.turn=t.id WHERE t.subject=? AND t.conversation=?
+                 AND t.epoch=? AND t.ticket=?""", (*args, pair[0])).fetchone()
+        if linked and len(lines) > i and lines[i].startswith(f"{i}. "):
+            items[linked[0]] = (linked[1], lines[i].split(". ", 1)[1], key, pair)
+    # Older eligible tasks may be beyond the original five-code window.
+    if len(entries) == 5:
+        for ticket, in choices._tickets(db, row, "task"):
+            try:
+                task, version, label = choices._item(db, service, row, ticket)
+            except (PermissionError, ValueError, KeyError):
+                continue
+            if task not in items:
+                stamp = db.execute("""SELECT created FROM conversation_turns WHERE subject=? AND conversation=?
+                                      AND epoch=? AND ticket=?""", (*args, ticket)).fetchone()[0]
+                items[task] = (stamp, label, None, [ticket, version])
+    seen = set(items)
+    for a in db.execute("""SELECT a.*, t.subject, t.conversation, t.epoch, NULL AS output
+            FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
+            WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
+            AND t.ticket<? AND a.state='waiting' AND a.expires>? AND a.kind IN ('card','login','confirm','cancellation')
+            ORDER BY a.created DESC, a.action_id""", (*args, row["ticket"], time.time())):
+        task = a["task_id"]
+        identity = task or a["action_id"]
+        if identity in items:
+            continue
+        source = db.execute("SELECT * FROM conversation_turns WHERE id=?", (a["turn"],)).fetchone()
+        if not conversation_decisions.permitted(db, service, source, {"audience": "telegram"}):
+            continue
+        label = actions.describe(service, a).get("title") or a["kind"]
+        if task:
+            try:
+                info = tasks.describe(db, service, source, task_id=task)
+                label = f"{info['title']}（编号 {info['code']}）"
+            except PermissionError:
+                continue
+        items[identity] = (a["created"], label + " · 仅在原卡或工作台处理", None, None)
+    if not items or page == 1 and set(items) == seen and len(items) <= 5:
+        return result
+    rows = sorted(items.values(), key=lambda r: -r[0])
+    start = (page - 1) * 5
+    shown = rows[start:start + 5]
+    if not shown:
+        return direct("本页暂无待处理事项，请发 /pending 查看最新清单。", "continue", "task_status", purpose="task")
+    title = choices._HEADER + "事项" if any(r[3] for r in shown) else "本会话待处理事项"
+    lines = [f"{title}（第 {page} 页，共 {len(rows)} 项）"]
+    mapping, order = {}, []
+    available = choices._codes(db, row) if any(not k and pair for _, _, k, pair in shown) else []
+    for n, (_, label, key, pair) in enumerate(shown, 1):
+        if pair and not key and available:
+            code = available.pop()
+            key = choices._key(db, row, code)
+            label += f"　选 {code}"
+        if key:
+            mapping[key] = pair
+        order.append(key)
+        lines.append(f"{n}. {label}")
+    if mapping:
+        lines.append("有选择码的条目可在 5 分钟内于本私聊下一条消息发送「选 四位码」，仅定位，不办理。")
+    if len(seen) >= 30:
+        lines.append("选择码只覆盖近期事项，较早事项请到工作台原会话查看。")
+    if start + 5 < len(rows):
+        lines.append(f"下一页请发「待处理第{page + 1}页」。" if page < 100 else "其余事项请在工作台原会话查看。")
+    reply = "\n".join(lines)
+    if menu:
+        menu.update(entries=mapping, positions=order, answer=conv.digest(reply))
+        db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.taskMenu',json(?)) WHERE turn=?",
+                   (json.dumps(menu), row["id"]))
+    if mapping:
+        return {**result, "reply": reply}
+    return direct(reply, "continue", "task_status", purpose="task")

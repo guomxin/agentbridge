@@ -110,13 +110,6 @@ def _snapshot_permissions(key, args, grant):
     return ()
 
 
-def _truncate_utf8(text, max_bytes):
-    raw = text.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return text, False
-    return raw[:max_bytes].decode("utf-8", errors="ignore"), True
-
-
 def _bounded_projection(key, output):
     from . import conversation_tool_resume as resume
     projected = resume.projection(output)
@@ -125,30 +118,43 @@ def _bounded_projection(key, output):
     res = projected.get("result")
     if not isinstance(res, dict):
         return projected
-    encoded = catalog.encode(res)
-    if len(encoded) <= _YUQUE_DOC_MAX_BYTES:
+    if len(catalog.encode(projected)) <= _YUQUE_DOC_MAX_BYTES:
         return projected
-    res = dict(res)
-    truncated = False
-    for field in ("content", "text", "body"):
-        if isinstance(res.get(field), str):
-            limit = max(2048, _YUQUE_DOC_MAX_BYTES - 4096)
-            clipped, did = _truncate_utf8(res[field], limit)
-            if did:
-                res[field] = clipped
-                truncated = True
-    if len(catalog.encode(res)) > _YUQUE_DOC_MAX_BYTES:
-        for field in ("content", "text", "body"):
-            if isinstance(res.get(field), str):
-                clipped, _ = _truncate_utf8(res[field], 4096)
-                res[field] = clipped
-                truncated = True
-        if isinstance(res.get("structure"), dict):
-            res["structure"] = {k: v for k, v in res["structure"].items() if k in ("kind", "linkCount", "outline")}
-            truncated = True
-    if truncated:
-        res["snapshotTruncated"] = True
-    return {**projected, "result": res}
+    res = dict(res, snapshotTruncated=True)
+    bounded = dict(projected, result=res)
+    # First reserve space for identity and metadata. Then add only complete
+    # outline entries and UTF-8 text that fit after JSON escaping.
+    fields = {k: res.pop(k) for k in ("content", "text", "body") if isinstance(res.get(k), str)}
+    outline = []
+    if isinstance(res.get("structure"), dict):
+        structure = res["structure"]
+        outline = structure.get("outline")
+        res["structure"] = {k: structure[k] for k in ("kind", "linkCount") if k in structure}
+    if len(catalog.encode(bounded)) > _YUQUE_DOC_MAX_BYTES:
+        return None
+    if isinstance(outline, list) and outline:
+        keep = []
+        for item in outline[:64]:
+            if len(catalog.encode([*keep, item])) > 2048:
+                break
+            keep.append(item)
+        res["structure"]["outline"] = keep
+        if not keep or len(catalog.encode(bounded)) > _YUQUE_DOC_MAX_BYTES:
+            del res["structure"]["outline"]
+    for key, text in fields.items():
+        lo, hi = 0, min(len(text), _YUQUE_DOC_MAX_BYTES)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            res[key] = text[:mid]
+            if len(catalog.encode(bounded)) <= _YUQUE_DOC_MAX_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo:
+            res[key] = text[:lo]
+        else:
+            res.pop(key, None)
+    return bounded if len(catalog.encode(bounded)) <= _YUQUE_DOC_MAX_BYTES else None
 
 
 def _context(row, pair, call_id, key, stamp, created, expires, sources):
@@ -216,7 +222,10 @@ def settle(db, service, row, state, token, call, output):
     pair = [result_id, version]
     # These are adapter results, not assistant instructions. The authenticated
     # call, source permissions and generations below are the actual dependencies.
-    value = dict(output=_bounded_projection(key, output), binding=state["binding"])
+    projected = _bounded_projection(key, output)
+    if projected is None:
+        return
+    value = dict(output=projected, binding=state["binding"])
     context = _context(row, pair, call_id, key, stamp, now, expires, sources)
     db.execute("INSERT INTO conversation_result_versions VALUES(?,?,?,?,0,?,?,?,?,?)",
                (*pair, tid, call_id, key, store.seal(service, context, value), stamp, now, expires))

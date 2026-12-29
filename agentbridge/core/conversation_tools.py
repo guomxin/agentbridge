@@ -238,10 +238,12 @@ def _emit_web_progress(db, row, *, kind, phase, label, had_tool=False):
                VALUES (?, ?, 'host_progress', ?, ?)""",
             (uuid4().hex, row["dispatch"], json.dumps(payload, ensure_ascii=False), now_iso),
         )
-        from .workspace_change_events import mark_transaction_change
+        from .commit_notifications import mark_transaction_change
         mark_transaction_change(db, user_subject=row["subject"], topics=("dispatch",))
-    except Exception:
-        return
+    except sqlite3.Error:
+        # Progress is optional, but a broken implementation must not be silently swallowed.
+        import logging
+        logging.getLogger(__name__).warning("Unable to append native dispatch progress")
 
 
 @dataclass(frozen=True)
@@ -337,10 +339,13 @@ def _initial_catalog(view, budget, *, pin=()):
         return
     room = min(raw_room - 4096, tools_cap)
     pin_set = set(pin)
-    keep = (catalog.NAVIGATION | {resources.LIST} | pin_set) & costs.keys()
-    # Always allow pinned tools even if they slightly exceed tools_cap, bounded by raw_room - 4096.
-    effective_room = max(room, min(raw_room - 4096, sum(costs[key] for key in keep)))
-    remaining = effective_room - sum(costs[key] for key in keep)
+    keep = (catalog.NAVIGATION | {resources.LIST}) & costs.keys()
+    remaining = room - sum(costs[key] for key in keep) - 2
+    # The latest request takes priority. Older definitions can always be described again.
+    for key in pin:
+        if key in costs and key not in keep and len(keep) < 128 and costs[key] <= remaining:
+            keep.add(key)
+            remaining -= costs[key]
     for key in sorted(costs, key=lambda k: (_tool_tier(k, pin_set), costs[k])):
         # When paging is active, defer management domains (authoring/plans) cleanly unless explicitly pinned
         # so partial domain fragments never mislead callers and maximum room stays available for data.
@@ -972,17 +977,18 @@ def _advance(db, service, state, claim, outputs):
                           AND p.input_hash=c.input_hash AND p.result_hash=c.result_hash))""",
                 (tid, step, *nav_keys),
             ).fetchone()[0])
+            if not cycled and any(c["key"] not in nav_keys and o.get("status") in ("succeeded", "partial")
+                                  for c, o in zip(claim.calls, outputs, strict=True)):
+                state["cycleCount"] = 0
     visible = catalog.visible(state)
     view["tools"] = [t for t in view["tools"] if t["name"] in visible]
     previous = {t["name"] for t in view["tools"]}
-    requested = {key for i, c in enumerate(claim.calls) if c["key"] == "describe"
-                 and i not in (claim.errors or {}) for key in c["args"]["keys"]}
-    pinned = set(state.get("pinnedTools", ())) | requested
-    if autonomous:
-        pinned |= _pending_prepare_keys(state, visible)
-    if pinned:
-        state["pinnedTools"] = sorted(pinned)
-    unlocked = (requested | (pinned if autonomous else set())) - previous
+    keys = [key for i, c in enumerate(claim.calls) if c["key"] == "describe"
+            and i not in (claim.errors or {}) for key in c["args"]["keys"] if key in visible]
+    requested = set(keys)
+    pending = sorted(_pending_prepare_keys(state, visible)) if autonomous else []
+    pinned = list(dict.fromkeys([*keys, *pending, *state.get("pinnedTools", ())]))
+    unlocked = (requested | (set(pinned) if autonomous else set())) - previous
     if unlocked:
         if requested - previous:
             repeated = False
@@ -994,6 +1000,19 @@ def _advance(db, service, state, claim, outputs):
             _initial_catalog(view, text_budget, pin=pinned)
         elif len(catalog.encode({**view, "history": []})) + 1024 > state["budget"]:
             view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION | {resources.LIST}]
+    if autonomous:
+        loaded = {t["name"] for t in view["tools"]}
+        state["pinnedTools"] = [k for k in pinned if k in loaded]
+        for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
+            if call["key"] == "describe" and output.get("status") == "succeeded":
+                missing = [k for k in call["args"]["keys"] if k not in loaded]
+                if missing:
+                    output = dict(output)
+                    output["notLoaded"] = missing
+                    output["hint"] = "未装入的函数请按需分批 describe。"
+                    outputs[i] = output
+    elif pinned:
+        state["pinnedTools"] = pinned
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
         if (call["key"] == "yuque_document_read" or call["key"] == "resolve_object"

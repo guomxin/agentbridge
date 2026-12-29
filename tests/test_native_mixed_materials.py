@@ -249,3 +249,23 @@ def test_skill_and_attachment_independently_authorized(shared, monkeypatch):
     skill["assigned"] = False
     with pytest.raises(ValueError):
         start("pi-web", "继续", attachment=documents)
+
+
+def test_confirmed_table_pages_are_local_and_cannot_expand_rows(shared):
+    def expand(parts):
+        rows = "".join(f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>记录{n}{"甲乙丙" * 22}</t></is></c></row>'
+                       for n in range(3, 202))
+        parts[sheet.PART] = parts[sheet.PART].replace("</sheetData>", rows + "</sheetData>")
+    op, opened = release(shared, "pi-web", [sheet._document(sheet.workbook(edit=expand))],
+                         [dict(slot=1, pages=[1], startRow=3, endRow=200)])
+    page, = opened["toolSession"]["materials"]
+    info = json.loads(page["text"])
+    assert info["count"] == 198 and info["startRow"] == 3 and info["endRow"] == 200
+    offset, text = 0, ""
+    while offset is not None:
+        opened, (body,) = _group(op, opened, ("read_result", dict(resultRef=info["resultRef"], offset=offset)))
+        text += body["text"]
+        offset = body["nextOffset"]
+    assert [r["row"] for r in json.loads(text)["result"]["rows"]] == list(range(3, 201))
+    assert "记录201" not in text and "004682" not in text
+    _finish(op, opened, "已核对指定范围。")

@@ -215,3 +215,20 @@ def test_group_rejected_before_downstream_when_any_member_is_invalid(shared, fau
     calls = [dict(key=key, args=item, callId=uuid4().hex, nativeId=uuid4().hex) for item in (args, other)]
     assert not op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=calls).get("allowed")
     wire.assert_not_called()
+
+
+def test_workbook_charges_expanded_utf8_across_sheets():
+    import io
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(survey())) as src, zipfile.ZipFile(out, "w") as dest:
+        for name in src.namelist():
+            raw = src.read(name)
+            if name.startswith("xl/worksheets/sheet"):
+                rows = "".join(f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>{"测试" * 85}</t></is></c></row>'
+                               for n in range(5, 80))
+                raw = raw.replace(b"</sheetData>", rows.encode() + b"</sheetData>")
+            dest.writestr(name, raw)
+    for mode in ("structure", "sheet"):
+        with pytest.raises(ValueError):
+            sheet.xlsx.process(out.getvalue(), 1, mode)

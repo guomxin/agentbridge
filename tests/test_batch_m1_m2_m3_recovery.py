@@ -72,6 +72,17 @@ def test_m1_full_catalog_budget_headroom_and_multi_step_describe(conversation, m
         opened, _ = _group(op, opened, ("describe", {"keys": [key_b]}))
         final_names = {t["name"] for t in opened["toolSession"]["tools"]}
         assert {key_a, key_b} <= final_names
+        from agentbridge.core import conversation_tool_store as store
+        with service.tasks._connect() as db:
+            index = store.unseal(service, store.run(db, opened["turnId"]))["index"]
+        for domain in ("oa", "authoring", "plans"):
+            keys = [k for k in index if catalog.domain(k) == domain]
+            assert keys
+            opened, _ = _group(op, opened, ("describe", {"keys": keys}))
+            session = opened["toolSession"]
+            shown = {t["name"] for t in session["tools"]}
+            assert keys[0] in shown and catalog.NAVIGATION <= shown
+            assert len(catalog.encode(session)) <= 88000 and len(shown) <= 128
         _finish(op, opened, "已完成检查。")
 
 
@@ -127,6 +138,20 @@ def test_m1_folding_keeps_result_ref_and_cycle_guard_stops_oscillation(conversat
     assert "已停止继续调用" in final_reply["toolSession"]["system"]
 
 
+def test_interleaved_new_pages_reset_cycle_guard(conversation, monkeypatch):
+    service, start_turn, _ = conversation
+    _enable_all_routes(monkeypatch)
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(
+        page=kw["arguments"]["page"], size=20, items=[dict(name="设备-" + str(kw["arguments"]["page"]))])))
+    op, opened = start_turn("nanobot-web", "翻页核对设备", capture_open=True)
+    for n in (1, 2, 1, 3, 2, 4, 3):
+        opened, (result,) = _group(op, opened, ("smartlight_rtu_status_list", {"page": n}))
+        assert result["status"] == "succeeded"
+    _finish(op, opened, "核对四页")
+
+
 def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch):
     service, start_turn, _ = conversation
     _enable_all_routes(monkeypatch)
@@ -177,7 +202,20 @@ def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversa
         else:
             db.execute("UPDATE agent_host_dispatches SET state='accepted' WHERE dispatch_id=?", (dispatch_id,))
 
+    from agentbridge.core.commit_notifications import current_version
+    import pytest
+    def version():
+        return current_version(service.workspace.db_path, user_subject=OWNER, topic="dispatch")
+    prior = version()
+    with pytest.raises(RuntimeError):
+        with store_transaction(service.workspace) as db:
+            ctools._emit_web_progress(db, dict(subject=OWNER, channel="web", dispatch=dispatch_id),
+                                      kind="tool", phase="tool", label="撤回")
+            assert version() == prior
+            raise RuntimeError
+    assert version() == prior
     view, _ = _group(op, view, ("oa_workflow_done_list", {}), ("smartlight_alarm_list", {}))
+    assert version() > prior
 
     with service.workspace._connect() as db:
         events = db.execute(

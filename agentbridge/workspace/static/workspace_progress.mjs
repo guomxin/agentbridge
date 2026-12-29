@@ -25,6 +25,7 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
       progress,
       text,
       actions,
+      startedAt: Date.now(),
       progressRow: null,
       progressDetails: null,
       progressDescription: null,
@@ -137,6 +138,28 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
       live.progress.prepend(row);
       live.progressRow = row;
     }
+    if (status === "active" && /^第\s*\d+\s*步/.test(label) && !live.clock) {
+      const elapsed = document.createElement("span");
+      elapsed.className = "live-progress-elapsed";
+      elapsed.setAttribute("aria-hidden", "true");
+      live.progress.append(elapsed);
+      live.elapsed = elapsed;
+      const update = () => {
+        if (!live.item.isConnected || !row.isConnected || !state.liveMessages.has(runId)) {
+          clearInterval(live.clock);
+          live.clock = null;
+          return;
+        }
+        elapsed.textContent = "已用 " + Math.max(0, Math.floor((Date.now() - live.startedAt) / 1000)) + " 秒";
+      };
+      live.clock = setInterval(update, 1000);
+      live.clock.unref?.();
+      update();
+    } else if (status !== "active" && live.clock) {
+      clearInterval(live.clock);
+      live.clock = null;
+      live.elapsed.hidden = true;
+    }
     if (row.className === `live-progress-row ${status}` &&
         row.lastElementChild.textContent === label) return;
     row.className = `live-progress-row ${status}`;
@@ -165,6 +188,8 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
       live.provisional = false;
       if (live.item?.dataset) delete live.item.dataset.provisional;
       renderSkillTrialStatus(document, live, payload.skillTrial || live.requestSkillTrial);
+      clearInterval(live.clock);
+      live.clock = null;
       live.progress.replaceChildren();
       live.actions.replaceChildren();
       live.item.classList.remove("live-message");
@@ -210,6 +235,7 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
     });
     state.liveMessages.forEach((live, key) => {
       if (!live?.restoredDispatch || activeKeys.has(key)) return;
+      clearInterval(live.clock);
       live.item.remove();
       state.liveMessages.delete(key);
     });

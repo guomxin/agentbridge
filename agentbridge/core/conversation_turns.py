@@ -671,7 +671,8 @@ def _open(db, row, data, run, service, host=None, token=None):
             return STOP
         if native and (limits or not (
                 decisions.media.confirmation(prompt)
-                or row["channel"] == "telegram" and conversation_commands.reserved(row["input_hash"]))):
+                or row["channel"] == "telegram" and (conversation_commands.reserved(row["input_hash"])
+                    or _menu_selection(options, prompt)))):
             if row["state"] != "queued":
                 return STOP
             db.execute("SAVEPOINT autonomous_open")
@@ -958,3 +959,7 @@ def host_call(store, subject, token, host, action, data, *, service=None):
     if isinstance(result, conversation_proposals.ProposalClaim):
         return conversation_proposals.resolve_proposal(store, service, host, token, result)
     return result
+
+def _menu_selection(options, prompt):
+    from . import conversation_task_choices
+    return bool(options.get("menuParent") and conversation_task_choices.command(prompt) == "pick")

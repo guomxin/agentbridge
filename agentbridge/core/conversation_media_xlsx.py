@@ -42,7 +42,7 @@ PARTS = {
 }
 MAX_SHEETS = 8
 MAX_ROWS = 200
-MAX_TOTAL_CHARS = 64 * 1024
+MAX_TEXT_BYTES = 64 * 1024
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _NUM_RE = re.compile(r"^-?(?:[0-9]+(?:\.[0-9]+)?|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 SHEETS = {f"xl/worksheets/sheet{i}.xml" for i in range(1, MAX_SHEETS + 1)}
@@ -175,7 +175,6 @@ def _rows(sheet, strings):
              and len(list(sheet.iter(MAIN + "c"))) == sum(map(len, rows)))
     entries = []
     last = 0
-    total_chars = 0
     for row in rows:
         n = int(row.attrib["r"])
         _require(row.tag == MAIN + "row" and last < n <= 99999 and 1 <= len(row) <= 26
@@ -209,8 +208,6 @@ def _rows(sheet, strings):
             else:
                 raise ValueError("unsupported cell type")
             _require(0 < len(value) <= 256 and not re.search(r"[\x00-\x1f\x7f]", value))
-            total_chars += len(value)
-            _require(total_chars <= MAX_TOTAL_CHARS)
             cells[ref[0]] = value
         if cells:
             entries.append((n, cells))
@@ -222,8 +219,8 @@ _IDENTIFIER = re.compile(r"(?:设备|终端|RTU)[ _-]{0,3}(?:编号|编码|代�
 _STATUS = re.compile(r"(?:设备|巡检|检查|运行|处理|检测)?(?:结果|状态|情况|结论)|是否异常|异常类型|异常现象")
 
 
-def _field(sheet, strings, number):
-    (head_row, headers), *rows = _rows(sheet, strings)
+def _field(table, number):
+    (head_row, headers), *rows = table
     # Retain the original horizontal, single-field workbook layout.
     if not rows and set(headers) == {"A", "B"}:
         rows, headers = [(head_row, {"B": headers["B"]})], {"A": headers["A"]}
@@ -255,13 +252,21 @@ def process(raw, page, operation):
         for item in parts[STRINGS]:
             _require(item.tag == MAIN + "si")
             strings.append(_text(item))
+    tables = []
+    size = 0
+    for path in order:
+        table = _rows(parts[path], strings)
+        # The expanded cell values, including repetitions of a shared string,
+        # are charged once per occurrence along with tab and row separators.
+        size += sum(len(v.encode("utf-8")) + 1 for _, cells in table for v in cells.values())
+        _require(size <= MAX_TEXT_BYTES)
+        tables.append(table)
+    _require(sum(len(t) - 1 for t in tables) <= MAX_ROWS)
     if operation in ("structure", "sheet"):
-        tables = [_rows(parts[path], strings) for path in order]
-        _require(sum(len(t) - 1 for t in tables) <= MAX_ROWS)
         if operation == "structure":
             return {"pages": len(order)}
         return dict(pages=len(order), method="xlsx", sheet=page, rows=tables[page - 1])
-    tables = [_field(parts[path], strings, i) for i, path in enumerate(order, 1)]
+    tables = [_field(table, i) for i, table in enumerate(tables, 1)]
     _require(sum(map(len, tables)) <= MAX_ROWS)
     if operation == "inspect":
         return {"pages": len(order)}

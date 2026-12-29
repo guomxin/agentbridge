@@ -164,8 +164,10 @@ test("generic OpenClaw thinking heartbeat does not overwrite central step progre
   const f = fixture();
   f.handleChatProgress({ runId: "r1", kind: "phase", phase: "thinking", label: "正在核验与思考" });
   const row = f.state.liveMessages.get("r1").progressRow;
+  f.state.liveMessages.get("r1").startedAt -= 3000;
   assert.equal(row.lastElementChild.textContent, "正在核验与思考");
   f.handleChatProgress({ runId: "r1", kind: "tool", phase: "tool", label: "第 1 步：正在查询 OA 已办…" });
+  assert.equal(f.state.liveMessages.get("r1").elapsed.textContent, "已用 3 秒");
   assert.equal(row.lastElementChild.textContent, "第 1 步：正在查询 OA 已办…");
   f.handleChatProgress({ runId: "r1", kind: "phase", phase: "thinking", label: "正在核验与思考" });
   assert.equal(row.lastElementChild.textContent, "第 1 步：正在查询 OA 已办…");

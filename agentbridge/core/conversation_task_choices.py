@@ -307,7 +307,8 @@ def pick(service, claim):
         elif (ordinal := _ORDINAL.fullmatch(text)) and ctx["selected"] == entry["ticket"]:
             raw = ordinal[1].replace("两", "二")
             n = int(raw) if raw.isascii() else "一二三四五".index(raw) + 1
-            code = list(entries)[n - 1] if n <= len(entries) else None
+            positions = menu.get("positions", list(entries))
+            code = positions[n - 1] if n <= len(positions) else None
         else:
             code = None
         if code not in entries:
