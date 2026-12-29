@@ -99,6 +99,12 @@ export function createChatProgress({ document, state, $, scrollChat, scheduleCha
       return;
     }
     if (payload.label) {
+      const live = ensureLiveMessage(payload.runId);
+      const isCentralStep = payload.kind === "tool" || /^第\s*\d+\s*步/.test(payload.label);
+      if (isCentralStep) live.hasCentralStep = true;
+      if (live.hasCentralStep && payload.label === "正在核验与思考" && payload.phase !== "error" && payload.phase !== "aborted") {
+        return;
+      }
       const complete =
         payload.phase === "result" || payload.phase === "end";
       addLiveProgress(

@@ -160,6 +160,23 @@ test("an explicit no-retry terminal event stays non-retryable without tool progr
   }
 });
 
+test("generic OpenClaw thinking heartbeat does not overwrite central step progress", () => {
+  const f = fixture();
+  f.handleChatProgress({ runId: "r1", kind: "phase", phase: "thinking", label: "正在核验与思考" });
+  const row = f.state.liveMessages.get("r1").progressRow;
+  assert.equal(row.lastElementChild.textContent, "正在核验与思考");
+  f.handleChatProgress({ runId: "r1", kind: "tool", phase: "tool", label: "第 1 步：正在查询 OA 已办…" });
+  assert.equal(row.lastElementChild.textContent, "第 1 步：正在查询 OA 已办…");
+  f.handleChatProgress({ runId: "r1", kind: "phase", phase: "thinking", label: "正在核验与思考" });
+  assert.equal(row.lastElementChild.textContent, "第 1 步：正在查询 OA 已办…");
+  f.handleChatProgress({ runId: "r1", kind: "phase", phase: "generating", label: "第 1 步完成，正在整理分析…" });
+  assert.equal(row.lastElementChild.textContent, "第 1 步完成，正在整理分析…");
+  f.handleChatProgress({ runId: "r1", kind: "phase", phase: "thinking", label: "正在核验与思考" });
+  assert.equal(row.lastElementChild.textContent, "第 1 步完成，正在整理分析…");
+  f.handleChatProgress({ runId: "r1", kind: "lifecycle", phase: "end", label: "智能体处理完成" });
+  assert.equal(row.lastElementChild.textContent, "正在整理处理结果");
+});
+
 test("refresh restores accepted result recovery without offering resend or cancel", () => {
   const f = fixture();
   const restore = f.restoreActiveDispatches;

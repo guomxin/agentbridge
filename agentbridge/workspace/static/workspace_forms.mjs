@@ -281,9 +281,12 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
 
   function normalizedImageType(file) {
     const supplied = String(file?.type || "").split(";", 1)[0].trim().toLowerCase();
-    if (supplied === "image/jpg") return "image/jpeg";
-    if (supplied) return supplied;
     const name = String(file?.name || "").toLowerCase();
+    if (supplied === "image/jpg") return "image/jpeg";
+    if (supplied === "text/x-markdown") return "text/markdown";
+    if (supplied === "application/x-yaml" || supplied === "text/x-yaml") return "text/yaml";
+    if (supplied === "application/vnd.ms-excel" && /\.csv$/.test(name)) return "text/csv";
+    if (supplied && supplied !== "application/octet-stream" && supplied !== "text/x-log") return supplied;
     if (/\.jpe?g$/.test(name)) return "image/jpeg";
     if (/\.png$/.test(name)) return "image/png";
     if (/\.pdf$/.test(name)) return "application/pdf";
@@ -297,7 +300,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     if (/\.tsv$/.test(name)) return "text/tab-separated-values";
     if (/\.html?$/.test(name)) return "text/html";
     if (/\.xml$/.test(name)) return "text/xml";
-    return "";
+    return supplied === "text/x-log" ? "text/plain" : "";
   }
 
   function readComposerImage(file, mimeType, scope = getScope(), shared = state.conversation?.activeId) {
@@ -372,6 +375,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         preview.className += " shared-file-chip";
         image.textContent = attachment.fileName;
         image.title = attachment.mimeType === XLSX ? "仅在本人确认后读取指定工作表，原件不会发给模型"
+          : SHARED_TEXT_TYPES.has(attachment.mimeType) ? "仅保存到本会话，按完整行分页，模型概括需另行确认"
           : "仅保存到本会话，需另选页码才能提取或发给模型";
       } else {
         image.src = attachment.dataUrl;

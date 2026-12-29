@@ -113,7 +113,7 @@ class WorkspaceDispatchMixin:
         shared = bool(isinstance(conversation,dict) and (conversation.get("id") or "create" in conversation))
         sheet = webp = False
         if (shared and conversation.get("id") and instance_id and isinstance(attachments, list)
-                and any(isinstance(item, dict) and item.get("mimeType") in (xlsx.MIME, "image/webp")
+                and any(isinstance(item, dict) and item.get("mimeType") not in ("image/png", "image/jpeg", "application/pdf")
                         for item in attachments)):
             from agentbridge.core import conversation_heads, conversation_media, conversations
 

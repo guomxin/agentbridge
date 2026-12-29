@@ -151,3 +151,32 @@ test("approved workspace keeps mixed workbook and PDF order", async () => {
   await composer.sendChat({currentTarget:$("#chat-form"),preventDefault(){}});
   assert.deepEqual(sends[0][2].map(a=>a.fileName),[doc.name,upload.name]);
 });
+
+test("shared text upload normalizes OS MIME aliases and syncs accept once hostChoices settle", async () => {
+  const {composer, state, $, sends} = fixture();
+  state.conversation.endpoints[0].sharedWebp = true;
+  state.hostChoices = null;
+  composer.renderComposerTrial();
+  assert.equal($("#image-input").accept, "image/jpeg,image/png,application/pdf");
+  state.hostChoices = {default_instance_id:"pi1"};
+  composer.renderComposerTrial();
+  assert.ok($("#image-input").accept.includes(".csv"));
+  assert.ok($("#image-input").accept.includes(".yaml"));
+  assert.ok($("#image-input").accept.includes(".xlsx"));
+  assert.ok($("#image-input").accept.includes("image/webp"));
+
+  const files = [
+    {name:"报表.csv", type:"application/vnd.ms-excel", size:20, content:btoa("a,b\n1,2\n")},
+    {name:"配置.yaml", type:"application/x-yaml", size:18, content:btoa("env: prod\n")},
+    {name:"说明.md", type:"text/x-markdown", size:16, content:btoa("# title\n")},
+    {name:"运行.log", type:"application/octet-stream", size:14, content:btoa("ok 200\n")},
+  ];
+  await composer.addComposerFiles(files);
+  assert.deepEqual(state.composerAttachments.map(a => a.mimeType), [
+    "text/csv", "text/yaml", "text/markdown", "text/plain",
+  ]);
+  const chips = descendants($("#composer-attachments")).filter(n => n.tag === "span" && n.title);
+  assert.ok(chips.every(c => c.title.includes("按完整行分页")));
+  await composer.sendChat({currentTarget:$("#chat-form"), preventDefault(){}});
+  assert.equal(sends[0][2].length, 4);
+});

@@ -154,6 +154,7 @@ const conversations = createConversations({
     closeImageViewer();
   },
   alignHost: () => { if (state.hostChoices) showHostChoices(state.hostChoices); },
+  syncComposer: () => renderComposerTrial(),
   restoreComposer: choice => { renderComposerAttachments(); if (choice) void skillPicker.expand(choice); },
   refreshPicker: () => skillPicker.refresh(),
   reload: switching => switching ? enterWorkspace(state.account) : reloadHostWorkspace(),

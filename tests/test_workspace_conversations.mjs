@@ -1896,3 +1896,51 @@ test("native action items render submit/continue/restore/detail buttons, link it
   f.ui.failSend("k2", "需要自动回填", { details: {} }, "失败");
   assert.equal(f.input.value, "需要自动回填");
 });
+
+test("confirming a read-only action with autoContinue awaits rev-3 present before sending and syncComposer runs on sync", async () => {
+  const items = [{
+    actionId: "a-detail", kind: "confirm", proof: "p-detail", position: 0, revision: 1,
+    expires: Date.now() / 1000 + 120, state: "waiting", title: "查看详情", summary: "读取正文",
+  }];
+  const refs = [[1, "a-detail", 0, 1, "p-detail"]];
+  const message = { ...active.messages[1], items };
+  const context = { viewProtocol: 2, window: 0, taskRevision: 1, viewId: "signed-v1", seen: [[1, "v1"]], items: refs };
+  let composerSynced = 0;
+  const f = await fixture({ ...active, messages: [message], context });
+  const { createConversations: makeConv } = await import("../agentbridge/workspace/static/workspace_conversations.mjs");
+  const probe = makeConv({
+    document: f.document, $: f.$, state: f.state, api: async () => f.data, getScope: () => f.scope,
+    reload() {}, messageElement() {}, switchView() {}, loadTaskDetail() {}, executeChatMessage() {},
+    scrollChat() {}, saveReading() {}, restoreReading() {}, toast() {}, restoreComposer() {},
+    resetComposer() {}, refreshPicker() {}, resetChat() {}, alignHost() {},
+    syncComposer: () => { composerSynced++; },
+  });
+  probe.sync();
+  assert.equal(composerSynced, 1);
+
+  const presentedViewIds = [];
+  f.respond = body => {
+    if (body.action === "present") {
+      presentedViewIds.push(body.context.viewId);
+      return { recorded: true, rendered: { ...body.context, viewId: "presented-" + body.context.viewId, page: body.render.page, sequence: body.render.sequence } };
+    }
+    if (body.action === "decideAction") {
+      const doneItems = [{ ...items[0], state: "completed", revision: 3, proof: "p-detail-v3", title: "已确认的结果" }];
+      const doneRefs = [[1, "a-detail", 0, 3, "p-detail-v3"]];
+      f.data = {
+        ...f.data,
+        messages: [{ ...active.messages[1], items: doneItems }],
+        context: { ...context, viewId: "signed-v3", items: doneRefs },
+      };
+      return { state: "completed", autoContinue: true };
+    }
+    return {};
+  };
+  f.ui.render();
+  await taskButton(f, "确认执行").events.click();
+  assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3"]);
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0][0], /已完成确认.*不要重复发起/);
+  assert.equal(f.sends[0][8].reply, 1);
+  assert.equal(f.sends[0][8].viewId, "signed-v3");
+});

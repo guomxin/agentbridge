@@ -454,3 +454,53 @@ def test_m6_web_plaintext_upload_parity():
         _validated_chat_attachments(spoof, shared=True, webp=True)
     prepared = media.prepare(normalized)
     assert len(prepared) == 2 and prepared[0]["content_type"] == "text/csv"
+
+
+def test_live_fix_dispatch_pipeline_checks_webp_allowed_for_text_csv_and_materials_notes_current_upload(
+    conversation, monkeypatch
+):
+    from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
+
+    service, start, _ = conversation
+    rules = [dict(r, autonomy=True, files=True, links=True) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    with store_transaction(service.workspace) as db:
+        cid = conv.cursor(db, OWNER)["active"]
+        routes = conv.endpoints(db, OWNER)
+        web = routes["pi-web"]
+        assert media.webp_allowed(db, OWNER, web) is True
+    csv_b64 = base64.b64encode("日期,数量\n2026-12-29,5\n".encode("utf-8")).decode("ascii")
+    # Verify dispatch_pipeline triggers webp_allowed lookup for text/csv (not just xlsx/webp).
+    captured = {}
+    pipe = WorkspaceDispatchMixin.__new__(WorkspaceDispatchMixin)
+    pipe.gateway = object()
+    pipe.host_routes = {}
+    pipe.service = service
+    pipe.store = service.workspace
+    monkeypatch.setattr(service.workspace, "accept_chat_request", lambda **kw: (captured.update(kw) or ({"dispatch_id": "d1", "instance_id": web["instanceId"]}, False)))
+    monkeypatch.setattr(pipe, "_ensure_dispatch_worker", lambda *a, **k: None)
+    monkeypatch.setattr(pipe, "_stream_host_dispatch", lambda **kw: iter(()))
+    monkeypatch.setattr("agentbridge.core.conversation_heads.enabled", lambda *a, **k: True)
+    account = dict(account_id="acc1", user_subject=OWNER, session_id="s1")
+    list(pipe.send_chat_stream(
+        account,
+        message="",
+        idempotency_key="csv-live-fix",
+        attachments=[dict(mimeType="text/csv", fileName="metrics.csv", content=csv_b64)],
+        instance_id=web["instanceId"],
+        conversation=dict(id=cid),
+    ))
+    assert captured["attachments"][0]["mimeType"] == "text/csv"
+    assert captured["attachments"][0]["type"] == "document"
+
+    # Also verify materials.present adds current-turn upload guidance only on the uploading turn.
+    raw = "日期,数量\n2026-12-29,5\n".encode("utf-8")
+    csv_doc = dict(mimeType="text/csv", fileName="metrics.csv", content=base64.b64encode(raw).decode("ascii"))
+    op, view = start("pi-web", "上传共享附件", attachment=csv_doc)
+    assert "本轮附件已成功保存到本会话" in view["toolSession"]["system"]
+    assert "勿声称无法上传" in view["toolSession"]["system"]
+    ans = "已收到 metrics.csv。"
+    _finish(op, view, ans)
+    # Subsequent turn without a new upload should NOT repeat the current-turn upload hint.
+    _, view2 = start("pi-web", "继续")
+    assert "本轮附件已成功保存到本会话" not in view2["toolSession"]["system"]

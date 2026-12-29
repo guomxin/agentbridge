@@ -108,7 +108,7 @@ export function syncComposerGuard(state, form, {saving = false} = {}) {
 
 export function createConversations({document, $, state, api, getScope, reload, messageElement,
   switchView, loadTaskDetail, executeChatMessage,
-  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, refreshPicker, resetChat, alignHost, syncSkillSources, appendSkillFeedback, confirm = message => globalThis.confirm(message)}) {
+  scrollChat, saveReading, restoreReading, toast, restoreComposer, resetComposer, refreshPicker, resetChat, alignHost, syncComposer, syncSkillSources, appendSkillFeedback, confirm = message => globalThis.confirm(message)}) {
   const panel = $("#conversation-panel");
   const status = $("#conversation-status");
   const title = $("#conversation-title");
@@ -230,6 +230,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       || (!state.conversation?.conversations.length && !state.conversation?.endpoints.some(e => e.channel === "web"));
     open.disabled = Boolean(saving || state.hostChanging || state.conversationSwitching || state.conversationBlocked);
     memory.sync();
+    syncComposer?.();
     syncSkillSources?.();
     directory?.update();
     const heading = $("#chat-title");
@@ -589,11 +590,26 @@ export function createConversations({document, $, state, api, getScope, reload, 
         }
         if (scope.current()) {
           if (historyPage && current()) $("#conversation-history").close();
-          await refresh();
+          let refreshed = await refresh();
+          if (autoContinue && scope.current()) {
+            const isStale = () => state.conversation?.context?.items?.some(
+              entry => entry[0] === ticket && entry[1] === actionId && entry[3] === revision);
+            for (let attempt = 0; attempt < 2 && (!refreshed || isStale()) && scope.current(); attempt++) {
+              refreshed = await refresh();
+            }
+          }
           if (autoContinue && scope.current() && selected()?.available && !state.activeStreams.size
               && !state.conversationBlocked && !state.hostBlocked && typeof executeChatMessage === "function") {
-            await executeChatMessage("继续", undefined, [], undefined, undefined, undefined, undefined, undefined,
-              state.conversation.context);
+            const ctx = state.conversation.context;
+            try {
+              await turn.prepare(ctx);
+            } catch {
+              return;
+            }
+            if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
+            const autoContext = ctx?.seen?.some(pair => pair[0] === ticket) ? {...ctx, reply: ticket} : ctx;
+            await executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
+              undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
           }
         }
       }
