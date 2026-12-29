@@ -73,6 +73,27 @@ def test_native_mixed_pages(shared, endpoint):
     assert "materials" not in start(endpoint, "另一个问题")[1]["toolSession"]
 
 
+@pytest.mark.parametrize("host", ["openclaw", "pi", "nanobot"])
+def test_session_slot_after_changing_host_is_not_upload_ordinal(shared, host):
+    service, start = shared
+    previous = "nanobot-web" if host == "pi" else "pi-web"
+    op, first = start(previous, "保留旧表。", attachment=sheet._document(survey()))
+    _finish(op, first, "旧表已收到。")
+    op, view = start(host + "-web", "核对这次上传的表。", attachment=sheet._document(survey()))
+    inspect = next(t for t in view["toolSession"]["tools"] if t["name"] == "inspect_material")
+    fields = inspect["parameters"]["properties"]["selections"]["items"]["properties"]
+    assert fields["slot"]["enum"] == [2]
+    assert "本轮上传顺序对应的 slot 为 2" in inspect["description"]
+    assert "RT-61" not in str(view)
+    for slot, expected in [(1, "unavailable"), (2, "confirmation_required")]:
+        args = dict(selections=[dict(slot=slot, pages=[1], startRow=2, endRow=2)])
+        view, (result,) = _group(op, view, ("inspect_material", args))
+        assert result["status"] == expected
+    _finish(op, view, "请确认本轮工作表。")
+    (item, _), = present(service, OWNER)
+    assert "文件 2 ·" in item["summary"] and "第 2 至 2 行" in item["summary"]
+
+
 @pytest.mark.parametrize("pages", [[2], [2, 1]])
 def test_multi_sheet_selective_with_pdf(shared, pages):
     op, opened = release(shared, "pi-web", [attachment(pdf("PDF text")), sheet._document(survey())],
@@ -107,6 +128,9 @@ def test_controlled_originals_in_order_and_revoke(shared, monkeypatch, host):
     _workspace(service, OWNER, dict(action="present", expectedRevision=page["revision"], context=ctx,
         render=dict(page=uuid4().hex, sequence=1, visible=[pair[0] for pair in ctx["seen"]], items=ctx.get("items",[]))))
     op, view = start(web, "请把第二份、第一份原件发到本人配对私聊。", attachment=docs[1])
+    send = next(t for t in view["toolSession"]["tools"] if t["name"] == "send_original")
+    assert send["parameters"]["properties"]["slots"]["items"]["enum"] == [1, 2]
+    assert "本轮可选图片按上传顺序对应的 slot 为 2" in send["description"]
     step, (proposal,) = _group(op, view, ("send_original", dict(slots=[2, 1])))
     assert proposal["status"] == "confirmation_required"
     _finish(op, step, "请本人核准。")

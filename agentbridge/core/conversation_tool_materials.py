@@ -18,16 +18,30 @@ def _array(item, count):
 def extend(tools, private):
     if not (index := private.get("materials")):
         return
+    # Stable conversation slots can have gaps. Give the model only eligible
+    # numbers, never file names, content or private references. Rebuild the
+    # same catalog from the sealed index on every subsequent step.
+    def numbering(images=False):
+        if "currentSlots" not in index:
+            return _NUMBER, ""  # a turn opened before slot hints were added
+        allowed = index["imageSlots"] if images else sorted(map(int, index["refs"]))
+        current = [str(n) for n in index["currentSlots"] if n in allowed]
+        label = "本轮可选图片按上传顺序对应的 slot" if images else "本轮上传顺序对应的 slot"
+        note = f"{label} 为 {', '.join(current)}。" if current else "本轮没有新上传的可选文件。"
+        return dict(_NUMBER, enum=allowed), "使用会话文件编号，不按本轮从 1 重新编号。" + note
+
     if index.get("model"):
+        slot, hint = numbering()
         selection = dict(type="object", required=["slot", "pages"], additionalProperties=False,
-                         properties=dict(slot=_NUMBER, pages=_array(_NUMBER, 8),
+                         properties=dict(slot=slot, pages=_array(_NUMBER, 8),
                                          startRow=_NUMBER, endRow=_NUMBER))
         tools.append(catalog._tool(INSPECT, "提议向本模型提供指定文件的页或工作表。合并为一次请求，最多 8 页。单张工作表可同时指定 startRow、endRow 限定原始行号。"
-                                   "本人确认后下次同入口提问供图文或表格。本轮未见内容。",
+                                   "本人确认后下次同入口提问供图文或表格。本轮未见内容。" + hint,
                                    ["selections"], selections=_array(selection, media.LIMIT)))
     if index.get("paired"):
-        tools.append(catalog._tool(SEND, "提议按顺序将所列 PNG、JPEG、WebP 原件发到本人已配对私聊，须另确认。",
-                                   ["slots"], slots=_array(_NUMBER, media.LIMIT)))
+        slot, hint = numbering(images=True)
+        tools.append(catalog._tool(SEND, "提议按顺序将所列 PNG、JPEG、WebP 原件发到本人已配对私聊，须另确认。" + hint,
+                                   ["slots"], slots=_array(slot, media.LIMIT)))
 
 
 def _numbers(values, limit):
@@ -175,6 +189,8 @@ def native(db, service, row, limits, tools):
     files = current + previous
     can_send = not any(limits.get(k) for k in ("noSend", "previewOnly", "noFetch"))
     index = dict(refs={str(i["slot"]): [i["id"], i["sha"]] for i in files},
+                 currentSlots=[i["slot"] for i in current],
+                 imageSlots=sorted(i["slot"] for i in files if i["mime"] in _IMAGE),
                  paired=can_send and row["channel"] == "web" and any(i["mime"] in _IMAGE for i in files))
     cap = row.get("media_capability") or {}
     if media.available(row) and cap.get("model") == route["model"]:
