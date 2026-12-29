@@ -295,7 +295,10 @@ def _direct(tid, snapshot, text):
 
 
 def _reply(tid, snapshot, view, mode):
-    return dict(mode=mode, turnId=tid, snapshotId=snapshot, history=[], streamable=False, toolSession=view)
+    reply = dict(mode=mode, turnId=tid, snapshotId=snapshot, history=[], streamable=False, toolSession=view)
+    if not view["tools"]:
+        reply["answerOnly"] = True
+    return reply
 
 
 def _fit(view, budget, *, reference=False, state=None, pin=()):
@@ -469,6 +472,10 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             state["domains"] = sorted(receipts.domains(db, tid))
             if "database" in state["domains"]:
                 state["private"]["databaseHistory"] = True
+    # A complete inline release has nothing left to fetch. Keep read_result
+    # available for paginated material and for old adapters.
+    if target and view.get("materials") and not state["refs"] and row["input_budget"] >= INPUT_BYTES:
+        view["tools"] = []
     payload = catalog.digest(view)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
     owner = catalog.digest([subject, token, row["conversation"], row["epoch"], row["endpoint"]])
@@ -563,6 +570,8 @@ def operate(db, service, row, host, token, record, action, data):
               "step", "attempt", "catalogRevision", "payloadDigest", "loadedHash"}
     if action in ("toolStep", "toolStatus"):
         fields.update(("calls", "batchId"))
+    if action == "provisional":
+        fields.add("text")
     if action == "finish":
         fields.update(("answer", "firstTokenAt", "firstTokenSource"))
     if set(data) - fields:
@@ -598,6 +607,26 @@ def operate(db, service, row, host, token, record, action, data):
     if phase != "generating" and not (
             phase == "direct" and action == "finish" and data.get("answer") == state["direct"]):
         return DENIED
+    if action == "provisional":
+        # Never stream from a step that could still call tools or issue a
+        # proposal. Revalidate authority, exact view and attempt on each prefix.
+        hub = getattr(service.workspace, "provisional_deltas", None)
+        if (hub is None or row["channel"] != "web" or not row["dispatch"]
+                or state["view"]["tools"] or state.get("analysis") or state.get("choice")
+                or state["private"].get("mediaLookup") or state["private"].get("chosenLink")
+                or state["private"].get("analysisRead")):
+            return DENIED
+        context = dict(db_path=service.workspace.db_path, user_subject=row["subject"], run_id=row["run"])
+        text = catalog.public_mirror_text(data.get("text"), maximum=40000)
+        if (not text or "[[AGENTBRIDGE" in text or "rowRef" in text or "resultRef" in text
+                or state.get("route", {}).get("database") and catalog.statement(text)):
+            hub.revoke(row["dispatch"], **context)
+            return DENIED
+        seq = hub.publish(row["dispatch"], text=text, **context)
+        if seq == 1:
+            db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(options,
+                '$.firstTokenAt',?,'$.firstTokenSource','host_delta') WHERE turn=?""", (time.time(), tid))
+        return {"allowed": True}
     if action == "finish" and isinstance(data.get("answer"), str):
         if state.get("analysis") and not progress.valid_answer(state, data["answer"]):
             return DENIED

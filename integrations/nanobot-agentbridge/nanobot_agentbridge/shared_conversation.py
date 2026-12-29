@@ -9,7 +9,7 @@ import inspect
 import time
 
 
-INPUT_BYTES = 88_000
+INPUT_BYTES = 240_000
 VERSION_META = "io.agentbridge/conversation-version"
 NATIVE_PROTOCOL = 1
 PROPOSAL_PROTOCOL = 1

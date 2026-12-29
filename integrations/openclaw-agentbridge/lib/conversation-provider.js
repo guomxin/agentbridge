@@ -244,7 +244,7 @@ function terminal(model, reply) {
 // Use the same host-provided network guard as the text route. Check each
 // physical attempt after assembling its body, including a rate-limit retry.
 async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurrent, signal }) {
-  const send = async (body, allowed, authorize) => {
+  const send = async (body, allowed, authorize, preview) => {
     for (let retry = 0; retry < 2; retry++) {
       await authorize();
       const fresh = resolveTarget();
@@ -256,7 +256,7 @@ async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurr
         init: { method: 'POST', headers: target.headers, body, redirect: 'error' },
       });
       try {
-        if (response.status === 200) return await readNativeCompletion(response, allowed);
+        if (response.status === 200) return await readNativeCompletion(response, allowed, preview);
         await response.body?.cancel();
         requireValid(response.status === 429 && retry === 0);
       } finally {

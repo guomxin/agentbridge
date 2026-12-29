@@ -122,6 +122,9 @@ def check_configured_models(pub, plan, mac):
         pi_model = read(private_file(pub.pi['modelConfigFile']))
         if isinstance(pi_model, dict) and pi_model.get('provider') and pi_model.get('id'):
             expected['pi'] = f"{pi_model['provider']}/{pi_model['id']}"
+    for host, provider in (("openclaw", "openai"), ("nanobot", "openai-codex")):
+        if host in expected and not re.fullmatch(provider + r"/[A-Za-z0-9][A-Za-z0-9._-]{0,95}", str(expected[host])):
+            plan['blockers'].append(f'{host} shared model provider or identifier is unsupported')
     unit_bytes = (getattr(pub, 'units', None) or {}).get('agentbridge.service')
     try:
         routes = _tool_routes_from_unit(unit_bytes)

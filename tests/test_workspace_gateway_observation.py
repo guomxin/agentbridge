@@ -128,3 +128,28 @@ def test_connection_loss_after_final_candidate_stays_read_only(fixture, monkeypa
     assert events[-1]["text"] == "authoritative late final" and events[-1]["runId"] == RUN
     assert sum(row["method"] == "chat.send" for row in requests(trace)) == 1
     assert not any(row["method"] == "chat.abort" and row["runId"] for row in requests(trace))
+
+
+def test_stop_requires_exact_run_and_does_not_abort_entire_session(fixture, monkeypatch):
+    from unittest.mock import Mock
+    from agentbridge.workspace.nanobot_gateway import NanoBotGatewayClient
+    client = Bridge(fixture[0], history={})
+    binding = {"session_key": SESSION}
+    dispatch = {"accepted_run_id": RUN, "conversation_ref": SESSION, "idempotency_key": "shared:original"}
+    abort = Mock(return_value={"aborted": True, "runIds": ["another-run"]})
+    monkeypatch.setattr(client, "abort_chat", abort)
+    assert client.stop_generation(binding, dispatch) == "unknown"
+    abort.assert_called_once_with(session_key=SESSION, run_id=RUN)
+    abort.return_value["runIds"] = [RUN]
+    assert client.stop_generation(binding, dispatch) == "stopped"
+    with pytest.raises(ValueError):
+        client.stop_generation(binding, dict(dispatch, accepted_run_id=""))
+    assert abort.call_count == 2
+    client = Mock()
+    client._binding.return_value = binding
+    client._request.return_value = {"runId": RUN, "state": "stopped"}
+    assert NanoBotGatewayClient.stop_generation(client, binding, dispatch) == "stopped"
+    client._request.assert_called_once_with("cancel", {"binding": binding, "runId": RUN, "requestKey": "shared:original"})
+    client._request.return_value = {"runId": "wrong", "state": "stopped"}
+    with pytest.raises(GatewayRequestError):
+        NanoBotGatewayClient.stop_generation(client, binding, dispatch)

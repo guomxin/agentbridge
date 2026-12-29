@@ -119,7 +119,8 @@ def test_m4_offline_idle_backup_endpoint_keeps_conversation_available(reads):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("late", [False, True])
-def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conversation, monkeypatch, late):
+@pytest.mark.parametrize("host", ["nanobot", "openclaw", "pi"])
+def test_m5_web_confirmed_export_queues_workspace_media_v2(conversation, monkeypatch, late, host):
     service, start, _ = conversation
     rules = [dict(r, autonomy=True, oa=True, files=True, links=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -141,11 +142,11 @@ def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conv
 
     monkeypatch.setattr(service, "invoke", fake_invoke)
 
-    web, tg = "nanobot-web", "nanobot-telegram"
+    web, tg = host + "-web", host + "-telegram"
     with service.workspace._connect() as db:
         target = conv.endpoints(db, OWNER)[tg]
     binding = dict(endpoint_key=target["key"], token_id=target["credential"], _binding_hash="paired")
-    scope = ("nanobot", target["instanceId"])
+    scope = (host, target["instanceId"])
     monkeypatch.setattr(media_delivery, "endpoint_instances", lambda *a: {web: scope, tg: scope})
     monkeypatch.setattr(media_delivery.query, "pair", lambda *a: (binding, "pair-proof"))
     monkeypatch.setattr(media_delivery.query, "registered", lambda *a: True)
@@ -167,10 +168,10 @@ def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conv
     res = post(service, OWNER, button, decision="confirm")
     assert res["state"] == "completed" and not res.get("autoContinue")
 
-    jobs = media_delivery.claim(service, OWNER, "nanobot", scope[1], target["key"], target["credential"], 4, 30)
+    jobs = media_delivery.claim(service, OWNER, host, scope[1], target["key"], target["credential"], 4, 30)
     assert len(jobs) == 1 and jobs[0]["deliveryMode"] == "workspace_media_v2"
     job = jobs[0]
-    info = dict(subject=OWNER, host="nanobot", instance=scope[1], endpoint_key=target["key"],
+    info = dict(subject=OWNER, host=host, instance=scope[1], endpoint_key=target["key"],
                 token_id=target["credential"], pairing_ref=job["pairingRef"],
                 delivery_id=job["deliveryId"], attempt_count=job["attemptCount"])
     issued = media_delivery.handle(service, **info, action="issue")
@@ -185,7 +186,7 @@ def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conv
     for _ in range(2):
         assert media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
     assert not media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9002)["recorded"]
-    assert not media_delivery.claim(service, OWNER, "nanobot", scope[1], target["key"], target["credential"], 4, 30)
+    assert not media_delivery.claim(service, OWNER, host, scope[1], target["key"], target["credential"], 4, 30)
     with service.workspace._connect() as db:
         assert db.execute("SELECT state, receipt FROM conversation_tool_files").fetchone()[:] == ("sent", "9001")
         assert db.execute("SELECT state, message_id FROM conversation_item_receipts WHERE kind='file'").fetchone()[:] == ("received", 9001)

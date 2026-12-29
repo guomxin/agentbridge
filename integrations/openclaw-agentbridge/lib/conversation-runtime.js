@@ -6,10 +6,10 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { readResponses } from './conversation-responses.js';
 
-export const RUNTIME_MODEL = 'openai/gpt-5.6-luna';
+export const runtimeModelSupported = value => typeof value === 'string'
+  && /^openai\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(value);
 const BASE = 'https://chatgpt.com/backend-api/codex';
 const URL = BASE + '/responses';
-const MODEL = RUNTIME_MODEL.split('/')[1];
 
 function check(ok) {
   if (!ok) throw new Error('Unverified OpenClaw model request');
@@ -38,16 +38,16 @@ export async function loadRuntimeSdk(entry = process.argv[1]) {
   };
 }
 
-async function prepare(api, sdk) {
+async function prepare(api, sdk, modelId) {
   check(api.runtime.version === '2026.7.1' && typeof api.runtime.llm?.complete === 'function');
   const cfg = api.runtime.config.current();
   const agentId = sdk.resolveDefaultAgentId(cfg);
   const { selection, model, auth } = await sdk.prepareSimpleCompletionModelForAgent({
     cfg, agentId, allowBundledStaticCatalogFallback: true, skipAgentDiscovery: true,
   });
-  check(selection?.provider === 'openai' && selection.modelId === MODEL && selection.agentDir
+  check(selection?.provider === 'openai' && selection.modelId === modelId && selection.agentDir
     && (!selection.runtimeProvider || selection.runtimeProvider === 'openai')
-    && model?.provider === 'openai' && model.id === MODEL
+    && model?.provider === 'openai' && model.id === modelId
     && model.api === 'openai-chatgpt-responses' && model.baseUrl === BASE
     && !Object.keys(model.headers ?? {}).length && !sdk.getModelProviderRequestTransport(model)
     && ['oauth', 'token'].includes(auth?.mode) && auth.profileId && auth.source === 'profile:' + auth.profileId
@@ -82,15 +82,16 @@ function retryResponse(response) {
 }
 
 export async function runtimeNativeReply(api, pinned, ticket, active, load = loadRuntimeSdk) {
-  check(pinned === RUNTIME_MODEL && active());
+  check(runtimeModelSupported(pinned) && active());
+  const modelId = pinned.split('/')[1];
   const sdk = await load();
   let identity, attempt = 0;
-  const send = async (body, allowed, authorize) => {
+  const send = async (body, allowed, authorize, preview) => {
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(90000)]);
     const current = () => active() && !signal.aborted;
     check(current());
-    const selected = await prepare(api, sdk);
+    const selected = await prepare(api, sdk, modelId);
     const { agentId, auth, headers } = selected;
     identity ??= { agentId, agentDir: selected.agentDir, mode: auth.mode, profile: auth.profileId, key: auth.apiKey };
     const sameAccount = value => value.agentId === identity.agentId && value.agentDir === identity.agentDir
@@ -99,7 +100,7 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
     let started = false, lease;
     const audit = (event, fields) => api.logger.info('AgentBridge shared model ' + event + ' ' + JSON.stringify({
       caller: 'agentbridge-interactions', purpose: 'agentbridge-shared', agentId, provider: 'openai',
-      model: MODEL, attempt, ...fields,
+      model: modelId, attempt, ...fields,
     }));
     const client = new sdk.OpenAI({
       baseURL: BASE, apiKey: auth.apiKey, defaultHeaders: headers,
@@ -113,7 +114,7 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
             && init.body === body && outgoing.get('authorization') === 'Bearer ' + auth.apiKey
             && outgoing.get('accept') === 'text/event-stream' && outgoing.get('content-type') === 'application/json');
           if (started) {
-            const fresh = await prepare(api, sdk);
+            const fresh = await prepare(api, sdk, modelId);
             check(sameAccount(fresh) && current());
           }
           started = true;
@@ -160,7 +161,7 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
       }).asResponse();
       check(current() && lease?.response === response);
       const usage = {};
-      const result = await readResponses(response, MODEL, allowed, usage);
+      const result = await readResponses(response, modelId, allowed, usage, preview);
       check(current());
       audit('completed', { usage });
       return result;

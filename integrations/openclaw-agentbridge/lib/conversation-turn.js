@@ -1,5 +1,5 @@
 // Private MCP calls. No turn ids, server responses or route metadata enter the model.
-import { RUNTIME_MODEL } from "./conversation-runtime.js";
+import { runtimeModelSupported } from "./conversation-runtime.js";
 import { validatePage } from "./conversation-page.js";
 import { nativeRequest, runNativeSession } from "./conversation-native.js";
 import { createHash } from "node:crypto";
@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { hostContextMeta, OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "./host-contract.js";
 import { telegramBotRouteRef } from "./telegram-identity.js";
 
-const INPUT_BYTES = 88000;
+const INPUT_BYTES = 240000;
 const PROPOSAL_PROTOCOL = 1;
 const PROPOSAL_TOOL_NAME = "agentbridge_propose_action";
 export const UNAVAILABLE = "共享会话暂时无法核验，已停止本次回复。请检查会话状态。";
@@ -245,12 +245,13 @@ export async function openConversation({client, scope, message, active, mediaCap
       }
       if ("toolSession" in reply) {
         const supported = (toolRoute?.protocol === "chat" && toolRoute.model?.startsWith("agentbridge-shared/")) ||
-          (toolRoute?.protocol === "responses" && toolRoute.model === RUNTIME_MODEL);
+          (toolRoute?.protocol === "responses" && runtimeModelSupported(toolRoute.model));
         if (!supported || toolRoute.mode !== "nativeStep" || reply.streamable !== false ||
             reply.history.length || "media" in reply || "proposals" in reply ||
             "skillSystem" in reply || "directReply" in reply) break;
         const request = nativeRequest(reply.toolSession, message, toolRoute.model.slice(toolRoute.model.indexOf("/") + 1), toolRoute.protocol);
-        if (request.proof.step !== 1 || reply.toolSession.groups.length || !request.allowed.size) break;
+        if (request.proof.step !== 1 || reply.toolSession.groups.length ||
+            (!request.allowed.size && !(reply.answerOnly === true && reply.toolSession.materials?.length))) break;
         projection = { native: true, request };
       } else if ("directReply" in reply) {
         if ("skillSystem" in reply || "proposals" in reply || reply.history.length || !valid(reply.directReply,24000)

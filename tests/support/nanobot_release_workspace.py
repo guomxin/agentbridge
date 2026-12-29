@@ -68,7 +68,7 @@ def _echo_context(data):
         and type(data["skillProtocol"]) is int and data["skillProtocol"] == 1
         and type(data["contextProtocol"]) is int and data["contextProtocol"] == 1
         and type(data["proposalProtocol"]) is int and data["proposalProtocol"] == 1
-        and type(data["inputBudget"]) is int and data["inputBudget"] == 88_000
+        and type(data["inputBudget"]) is int and data["inputBudget"] == 240_000
         and isinstance(media, dict) and set(media) == {"version", "model", "images", "protocol"}
         and type(media["version"]) is int and media["version"] == 1
         and media["model"] == "openai-codex/gpt-6.2-sol"

@@ -269,3 +269,33 @@ def test_confirmed_table_pages_are_local_and_cannot_expand_rows(shared):
     assert [r["row"] for r in json.loads(text)["result"]["rows"]] == list(range(3, 201))
     assert "记录201" not in text and "004682" not in text
     _finish(op, opened, "已核对指定范围。")
+
+
+def test_confirmed_range_visible_after_refresh(shared, monkeypatch):
+    from tests import test_conversation_proposals as base
+    from tests.support.web_items import _workspace
+    service, start = shared
+    op, view = start("pi-web", "请核对第 2 行", attachment=sheet._document(survey()))
+    selection = dict(slot=1, pages=[1], startRow=2, endRow=2)
+    step, (result,) = _group(op, view, ("inspect_material", dict(selections=[selection])))
+    assert result["status"] == "confirmation_required"
+    _finish(op, step, "请确认核对。")
+    (_, button), = present(service, OWNER)
+    assert post(service, OWNER, button, decision="confirm")["autoContinue"]
+    (item, shown), = present(service, OWNER)
+    ctx = dict(shown["context"], reply=shown["ticket"], confirmedItem=[item["actionId"], item["revision"]])
+    with monkeypatch.context() as patch:
+        host_call = turns.host_call
+
+        def current_client(store, subject, token, host, action, data, **kwargs):
+            if action == "open":
+                data = dict(data, inputBudget=240000)
+            return host_call(store, subject, token, host, action, data, **kwargs)
+
+        patch.setattr(turns, "host_call", current_client)
+        patch.setattr(base, "_signed_web_view", lambda *a, **kw: ctx)
+        op, view = start("pi-web", "继续", turn_limits={"noFetch": True, "noSend": True})
+    assert view["answerOnly"] and not view["toolSession"]["tools"]
+    assert len(view["toolSession"]["materials"]) == 1
+    _finish(op, view, "已核对指定行，合计 1815。")
+    assert _workspace(service, OWNER)["messages"][-1]["text"] == "已核对指定行，合计 1815。"

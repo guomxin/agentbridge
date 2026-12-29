@@ -198,7 +198,7 @@ class WorkspaceDispatchMixin:
                     "instanceId": dispatch["instance_id"],
                     "hostType": dispatch["agent_host"],
                     "hasPrivateCard": dispatch["has_private_card"] and dispatch["state"] == "accepted",
-                    **({"canStopGeneration": True} if dispatch["agent_host"] == "pi" and dispatch["state"] == "accepted" else {}),
+                    **({"canStopGeneration": True} if dispatch["agent_host"] in {"pi", "nanobot", "openclaw"} and dispatch["state"] == "accepted" else {}),
                     "cardRevision": dispatch.get("card_revision"),
                     "state": dispatch["state"],
                     "runId": dispatch["accepted_run_id"],
@@ -249,12 +249,17 @@ class WorkspaceDispatchMixin:
 
     def stop_chat_generation(self, account, dispatch_id):
         dispatch = self.store.get_host_dispatch(dispatch_id, user_subject=account["user_subject"])
-        if dispatch["account_id"] != account["account_id"] or dispatch["agent_host"] != "pi":
-            raise KeyError("此请求没有可停止的 Pi 运行。")
+        if dispatch["account_id"] != account["account_id"] or dispatch["agent_host"] not in {"pi", "nanobot", "openclaw"}:
+            raise KeyError("此请求没有可停止的运行。")
         if dispatch["state"] != "accepted" or not dispatch["accepted_run_id"]:
             raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
         binding = self.store.dispatch_binding(dispatch)
-        state = self._bound_client(binding).stop_generation(binding, dispatch)
+        if binding["instance_id"] == LEGACY_INSTANCE_ID:
+            if dispatch["agent_host"] != "openclaw" or binding["session_key"] != dispatch["conversation_ref"]:
+                raise PermissionError("原运行绑定不符。")
+            state = self._gateway().stop_generation(binding, dispatch)
+        else:
+            state = self._bound_client(binding).stop_generation(binding, dispatch)
         if state == "stopped":
             self._ephemeral_deltas.revoke(
                 dispatch_id,
@@ -404,10 +409,13 @@ class WorkspaceDispatchMixin:
         run_id: str,
         *,
         item_type: str | None,
+        aborted: bool = False,
     ) -> bool:
         """Check Central authority for an OpenClaw shared turn; return True if terminal."""
         from agentbridge.core.conversation_turns import gateway_result
         final = gateway_result(self.store, dispatch, run_id, service=self.service, ended=item_type == "chat")
+        if final and final["state"] == "error" and item_type == "chat" and aborted:
+            final["state"] = "aborted"
         if final:
             self._finish_accepted_dispatch(dispatch, account, final)
             return True
@@ -594,7 +602,7 @@ class WorkspaceDispatchMixin:
                     continue
                 if shared and accepted and dispatch["instance_id"] == LEGACY_INSTANCE_ID:
                     if self._handle_legacy_shared_item(
-                        dispatch, account, run_id, item_type=item_type
+                        dispatch, account, run_id, item_type=item_type, aborted=item.get("state") == "aborted"
                     ):
                         terminal = True
                         return
@@ -979,6 +987,10 @@ class WorkspaceDispatchMixin:
             text = web_text(self.store, dispatch, service=self.service, run=run_id)
             if state == "final" and text and text == item.get("text"):
                 terminal_state = "completed"
+            elif state == "aborted" and not text:
+                terminal_state = "stopped"
+                item = {"type": "chat", "state": "aborted", "safeToRetry": False}
+                text = ""
             else:
                 terminal_state = "failed"
                 item = {"type": "chat", "state": "error"}
@@ -1109,7 +1121,7 @@ class WorkspaceDispatchMixin:
 
         def public_event(event):
             payload = {key: value for key, value in event['payload'].items() if key not in {'skillTrial', 'agentbridgeWorkLogPreview'}}
-            if payload.get('type') == 'accepted' and dispatch["agent_host"] == "pi":
+            if payload.get('type') == 'accepted' and dispatch["agent_host"] in {"pi", "nanobot", "openclaw"}:
                 payload['canStopGeneration'] = True
             if payload.get('type') == 'chat' and payload.get('state') in {'final', 'error', 'aborted'}:
                 if is_shared:
@@ -1156,6 +1168,15 @@ class WorkspaceDispatchMixin:
             if is_shared:
                 delta = self._ephemeral_deltas.latest(dispatch_id, after_seq=ephemeral_seq)
                 if delta is not None:
+                    if not delta["reset"]:
+                        from agentbridge.core.conversation_turns import gateway_result
+                        outcome = gateway_result(self.store, dispatch, delta["run_id"], service=self.service)
+                        if outcome is not None:
+                            self._ephemeral_deltas.revoke(dispatch_id, db_path=self.store.db_path,
+                                user_subject=user_subject, run_id=delta["run_id"])
+                            delta = self._ephemeral_deltas.latest(dispatch_id, after_seq=ephemeral_seq)
+                            if delta is None:
+                                continue
                     ephemeral_seq = delta["seq"]
                     yield {
                         "type": "chat",

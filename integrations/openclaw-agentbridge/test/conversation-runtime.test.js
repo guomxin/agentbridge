@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { nativeRequest } from '../lib/conversation-native.js';
 import { readResponses } from '../lib/conversation-responses.js';
-import { RUNTIME_MODEL, loadRuntimeSdk, runtimeNativeReply } from '../lib/conversation-runtime.js';
+const RUNTIME_MODEL = 'openai/gpt-5.6-luna';
+import { loadRuntimeSdk, runtimeNativeReply } from '../lib/conversation-runtime.js';
 
 const model = RUNTIME_MODEL.split('/')[1];
 const tool = { name: 'search', description: '查询', parameters: { type: 'object' } };
@@ -187,3 +188,15 @@ test('N07: installed SDK retries a transient error, stops on changed identity, d
     assert.deepEqual(await exercise({ ...options, firstResponse: () => new Response(null, { status: 307 }) }),
       { result: 'stopped', actions: sent });
   });
+
+
+test('only an explicitly tool-free response may preview output text', async () => {
+  const frames = events([message]);
+  frames.splice(1, 0, {type:'response.output_text.delta', output_index:0, item_id:message.id, delta:'answer'});
+  for (const tools of [[], [tool.name]]) {
+    const seen = [];
+    const result = await readResponses(response(frames), model, new Set(tools), {}, value => seen.push(value));
+    assert.equal(result.answer, 'answer');
+    assert.deepEqual(seen, tools.length ? [] : ['answer']);
+  }
+});

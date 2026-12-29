@@ -115,7 +115,7 @@ test("shared web turns require an approved gateway route, fresh credentials and 
   assert.equal(ticket.history,undefined);
   assert.deepEqual(calls.map(a=>a.action),["open","check","check","finish"]);
   assert.deepEqual(calls[0].data,{endpointKey:"workspace:user",requestKey:ctx.runId,
-    runId:ctx.runId,message:MESSAGE,hasExtras:false,skillProtocol:1,inputBudget:88000,contextProtocol:1,proposalProtocol:1});
+    runId:ctx.runId,message:MESSAGE,hasExtras:false,skillProtocol:1,inputBudget:240000,contextProtocol:1,proposalProtocol:1});
 });
 
 for (const failure of ["provider","run","missing_engine","mixed_history","prompt"]) {
@@ -566,8 +566,8 @@ test("shared native quote passes only a consistent same-chat message number, nev
   }
 });
 test("recompute the byte budget before projecting shared input", async () => {
-  for (const projection of [{inputBytes:1}, {skillSystem:"雪".repeat(32000)},
-      {history:[{prompt:"云".repeat(15000),answer:"雨".repeat(16000)}]}]) {
+  for (const projection of [{inputBytes:1}, {skillSystem:"雪".repeat(80001)},
+      {history:[{prompt:"云".repeat(20000),answer:"雨".repeat(20000)},{prompt:"云".repeat(20000),answer:"雨".repeat(20000)}]}]) {
     const actions=[];
     const client={async callTool(_name, {action}) {
       actions.push(action);

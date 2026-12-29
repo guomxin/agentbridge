@@ -210,7 +210,8 @@ async def run(request: dict) -> None:
         if session_request.get("conversationVersion")==1 and hasattr(config,"resolve_preset"):
             chosen=config.resolve_preset().model
             target=chosen if "/" in chosen else "custom/"+chosen
-            if target in {"openai-codex/gpt-6.2-sol", "custom/agentbridge-sdk-probe"}:
+            from .provider import codex_model
+            if codex_model(target) or target == "custom/agentbridge-sdk-probe":
                 capability={"version":1,"model":target,"images":True,
                             "protocol":"responses" if target.startswith("openai-codex/") else "chat"}
                 if type(session_request.get("toolProtocol")) is int and session_request["toolProtocol"] == 1:
@@ -228,7 +229,7 @@ async def run(request: dict) -> None:
             trace("model")
             if native is not None:
                 from .native_provider import native_completion
-                return await native_completion(config, native_route, native, check)
+                return await native_completion(config, native_route, native, check, on_delta=on_delta)
             kwargs = {}
             if page is not None:
                 kwargs["page"] = page

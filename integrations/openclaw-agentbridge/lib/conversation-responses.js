@@ -38,7 +38,7 @@ async function* frames(response) {
   check(!(buffer + decoder.decode()).trim());
 }
 
-export async function readResponses(response, model, allowed, usage) {
+export async function readResponses(response, model, allowed, usage, preview) {
   const rows = new Map(), ids = new Set(), calls = [], seen = new Set();
   let complete, responseId, answer = '';
   for await (const event of frames(response)) {
@@ -87,11 +87,13 @@ export async function readResponses(response, model, allowed, usage) {
       }
       check(row.raw.length <= 88000);
     } else {
-      // Never publish a delta, reasoning, or a provisional answer. Only the
-      // matched, completed item below can contribute to the final text.
+      // Only matched answer text on a tool-free step may be previewed.
+      // The completed message remains the sole source for finish().
       check(row && !row.done && event.item_id === row.item.id && (
         (row.item.type === 'message' && /^response\.(content_part|output_text)\.(added|delta|done)$/u.test(type))
         || (row.item.type === 'reasoning' && type.startsWith('response.reasoning'))));
+      if (preview && !allowed.size && type === 'response.output_text.delta' && typeof event.delta === 'string')
+        await preview(event.delta);
     }
   }
   check(complete && complete.output.length === rows.size);

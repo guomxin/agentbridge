@@ -600,24 +600,30 @@ export function createConversations({document, $, state, api, getScope, reload, 
         }
         if (scope.current()) {
           if (historyPage && current()) $("#conversation-history").close();
-          let refreshed = await refresh();
-          if (!completed) return;
-          for (let attempt = 0; attempt < 2 && (!refreshed || !ready(state.conversation?.context)) && scope.current(); attempt++)
-            refreshed = await refresh();
-          if (refreshed && ready(state.conversation?.context) && scope.current() && selected()?.available && !state.activeStreams.size
-              && !state.conversationBlocked && !state.hostBlocked && typeof executeChatMessage === "function") {
-            const ctx = state.conversation.context;
+          // A concurrent invalidation may replace the signed view while its
+          // presentation is pending. Reacquire only that receipt, never the
+          // decision or a continuation that has already been submitted.
+          for (let attempt = 0; attempt < 3 && scope.current(); attempt++) {
+            const refreshed = await refresh();
+            if (!completed || !scope.current()) return;
+            const ctx = state.conversation?.context;
+            if (!refreshed || !ready(ctx)) continue;
+            if (!selected()?.available || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
             try {
-              if (!ready(await turn.prepare(ctx))) return;
+              if (!ready(await turn.prepare(ctx))) continue;
             } catch {
-              return;
+              continue;
             }
             if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked
-                || state.conversation?.context !== ctx || !ready(ctx)) return;
+                || !selected()?.available || state.hostChanging || state.conversationSwitching) return;
+            if (state.conversation?.context !== ctx || !ready(ctx)) continue;
             const autoContext = {...ctx, reply: ticket, confirmedItem: [actionId, completed]};
             await executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
               undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
+            return;
           }
+          if (completed && scope.current() && state.conversation?.activeId === activeId)
+            toast("已确认，但未取得最新展示回执。请核对结果后在原会话继续提问。", true);
         }
       }
       if (!expired && item.state === "waiting") {

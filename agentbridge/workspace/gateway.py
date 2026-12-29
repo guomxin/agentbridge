@@ -406,6 +406,15 @@ class OpenClawGatewayClient:
                 )
         return None, observed_tool_activity
 
+    def stop_generation(self, binding, dispatch):
+        run = dispatch["accepted_run_id"]
+        if not run or not run.strip() or run.strip() != run or binding["session_key"] != dispatch["conversation_ref"]:
+            raise ValueError("停止生成需要原会话和运行编号。")
+        reply = self.abort_chat(session_key=binding["session_key"], run_id=run)
+        if not reply or reply.get("aborted") is not True or reply.get("runIds", [run]) != [run]:
+            return "unknown"
+        return "stopped"
+
     def abort_chat(
         self,
         *,

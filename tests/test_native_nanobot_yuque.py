@@ -45,7 +45,7 @@ def _decide(results):
     return call(READ, book=item["book"]["slug"], document=item["slug"])
 
 
-def _sdk(monkeypatch, route, sends):
+def _sdk(monkeypatch, route, sends, *, answer_only=None):
     from nanobot.config.schema import Config
     from nanobot.providers import openai_codex_provider as codex
     from nanobot_agentbridge.native_provider import native_completion
@@ -72,7 +72,7 @@ def _sdk(monkeypatch, route, sends):
             assert users[-1]["content"][0]["text"] == PROMPT
             entries = [(m["call_id"], m["output"]) for m in data["input"] if m.get("type") == "function_call_output"]
         assert [i for i, _ in entries] == [f"call_{i}" for i in range(len(sends) - 1)]
-        decision = _decide([value for _, value in entries])
+        decision = answer_only or _decide([value for _, value in entries])
         answer = isinstance(decision, str)
         if not answer:
             item, = decision
@@ -94,8 +94,8 @@ def _sdk(monkeypatch, route, sends):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     monkeypatch.setattr(codex, "get_codex_token", lambda **_: SimpleNamespace(account_id="fixture", access="fixture"))
 
-    async def generate(system, history, check, *, native):
-        return await native_completion(config, route, native, check)
+    async def generate(system, history, check, *, native, on_delta=None):
+        return await native_completion(config, route, native, check, on_delta=on_delta)
 
     return generate
 
@@ -197,3 +197,17 @@ def _exercise(tmp_path, monkeypatch, host_name, route, device, document, limit, 
     delivered = base._host_op(service, OWNER, token, host, endpoint, key, "deliver",
                               answerHash=sha256(answer.encode()).hexdigest())
     assert delivered["allowed"] is True
+
+
+@pytest.mark.skipif(not find_spec("nanobot"), reason="Optional NanoBot SDK unavailable")
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+def test_tool_free_content_survives_sdk_callback_wrapping(monkeypatch, protocol):
+    from unittest.mock import AsyncMock
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/nanobot-agentbridge"))
+    model = MODELS["chat"] if protocol == "chat" else "openai-codex/test-reviewed"
+    generate = _sdk(monkeypatch, dict(model=model, protocol=protocol), [], answer_only="核对完成")
+    callback, check = AsyncMock(), AsyncMock()
+    view = dict(system="核对", prompt=PROMPT, history=[], tools=[], groups=[])
+    assert asyncio.run(generate("核对", [], check, native=view, on_delta=callback)) == "核对完成"
+    check.assert_awaited_once()
+    callback.assert_awaited_once_with("核对完成")

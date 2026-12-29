@@ -177,7 +177,7 @@ openclaw config set "mcp.servers.agentbridge.timeout" 150
 L3 受管入口须支持会话协议，协议不匹配时暂停办理。两种配置都使用标准内嵌 Gateway、本人 L3 身份绑定、按渠道与对端分开的私聊，以及下表中的两项 hooks 权限。
 
 使用 Gateway 已登录的模型时，把插件配置项 `conversationRuntimeModel` 设为当前默认的完整 `provider/model`，
-关闭模型回退，各 Agent 不另选模型。禁止同时配置 `conversationModel`。常规共享文本仍走
+关闭模型回退，各 Agent 不另选模型。发布预检核对受审环境中的默认模型、插件模型和中央路由。更换模型须重新实测，运行时继续核验提供方、接口类型及来源。禁止同时配置 `conversationModel`。常规共享文本仍走
 `api.runtime.llm.complete`，中央业务直答跳过模型。历史消息不自动迁入新会话。
 
 已登录模型的原生工具路线默认关闭。当前验证的组合为 OpenClaw 2026.7.1 自带的 OpenAI SDK 6.45.0、

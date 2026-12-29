@@ -168,6 +168,17 @@ def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch):
     assert reply2["mode"] == "final_only"
     assert reply2["toolSession"]["tools"] == []
     assert "查询步骤上限" in reply2["toolSession"]["system"]
+    from agentbridge.workspace.ephemeral_deltas import _EphemeralDeltaHub
+    hub = service.workspace.provisional_deltas = _EphemeralDeltaHub()
+    proof = _checked(op, reply2)
+    with service.workspace._connect() as db:
+        dispatch = db.execute("SELECT dispatch FROM conversation_turns WHERE id=?", (proof["turnId"],)).fetchone()[0]
+    assert op("provisional", **proof, text="正在归纳两个系统。")["allowed"]
+    assert hub.latest(dispatch, after_seq=0)["text"] == "正在归纳两个系统。"
+    assert not op("finish", **proof, answer="[[AGENTBRIDGE_PROPOSE:拒绝]]")["allowed"]
+    assert hub.latest(dispatch, after_seq=1)["reset"]
+    assert not op("provisional", **proof, text="Bearer synthetic-only")["allowed"]
+    assert op("finish", **proof, answer="未发现更多。")["allowed"]
 
 
 def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversation, monkeypatch):

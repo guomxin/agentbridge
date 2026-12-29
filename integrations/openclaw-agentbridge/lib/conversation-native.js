@@ -71,7 +71,7 @@ export function nativeRequest(session, prompt, model, protocol = 'chat') {
     }
     messages.at(-1).content = parts;
   }
-  requireValid(Buffer.byteLength(encoded) - images <= 88000);
+  requireValid(Buffer.byteLength(encoded) - images <= 240000);
   const seen = new Set();
   for (const group of session.groups) {
     requireValid(shape(group, 'calls,results') && Array.isArray(group.calls) && group.calls.length
@@ -155,7 +155,7 @@ function fragments(value, parts) {
   }
 }
 
-export async function readNativeCompletion(response, allowed) {
+export async function readNativeCompletion(response, allowed, preview) {
   requireValid(response.status === 200 && /^text\/event-stream\b/i.test(response.headers.get('content-type') || ''));
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0, buffer = '';
@@ -189,6 +189,7 @@ export async function readNativeCompletion(response, allowed) {
     if (delta.tool_calls != null) fragments(delta.tool_calls, parts);
     answer += delta.content ?? '';
     requireValid(answer.length <= 80000);
+    if (preview && !allowed.size && delta.content && !parts.size) await preview(delta.content);
     reason = choice.finish_reason ?? null;
     requireValid(reason === null || reason === 'stop' || reason === 'tool_calls');
   }
@@ -233,7 +234,20 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
       pending = false;
       sent = true;
     };
-    const output = await send(body, allowed, authorized);
+    let prefix = "", last = 0, muted = false;
+    const preview = async chunk => {
+      if (!sent || pending || muted || !active()) return;
+      prefix += chunk;
+      if (prefix.length > 80000) { muted = true; return; }
+      if (!prefix.trim() || Date.now() - last < 200) return;
+      last = Date.now();
+      try {
+        const ack = await call('provisional', { ...proof, attempt, text: prefix }, 2000);
+        muted = ack?.allowed !== true;
+      } catch { muted = true; }
+    };
+    const output = await send(body, allowed, authorized,
+      !allowed.size && scope.endpointKey?.startsWith("workspace:") ? preview : undefined);
     live();
     requireValid(sent && !pending);
     const receipt = { ...proof, attempt };

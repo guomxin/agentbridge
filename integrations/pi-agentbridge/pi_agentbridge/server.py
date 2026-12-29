@@ -24,7 +24,7 @@ from .cards import Cards
 from .central import connect, ControlSessions, PLAN
 from .coordinator import Coordinator
 from .ledger import Conflict, Ledger, UnconfirmedOperation
-from .runtime import PiRuntime, private_dir, private_file
+from .runtime import PiRuntime, TurnWorker, private_dir, private_file
 
 
 BINDING_FIELDS = ("user_subject", "endpoint_id", "endpoint_key", "session_key", "credential_ref")
@@ -242,6 +242,8 @@ class Host:
                         if not native_options:
                             raise PermissionError("Native route was not negotiated")
                         invoke_kwargs["native"] = native
+                        if isinstance(self.runtime, PiRuntime):
+                            invoke_kwargs["worker"] = worker
                     if page is not None:
                         invoke_kwargs["page"] = page
                     if proposal_tool is not None:
@@ -267,13 +269,14 @@ class Host:
                         return ProposalCall(action=prop["action"], arguments=prop.get("arguments") or {})
                     return event["text"]
 
-                answer = await shared_turn(
-                    central.session, central.meta, level=central.level, version=version,
-                    endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
-                    extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
-                    media_capability=capability, on_delta=emit_shared_delta,
-                    report_timeout=not record["endpoint_key"].startswith("telegram:"), **native_options,
-                )
+                async with TurnWorker(record["user_subject"], run) as worker:
+                    answer = await shared_turn(
+                        central.session, central.meta, level=central.level, version=version,
+                        endpoint=record["endpoint_key"], key=request_key, run=run, message=message,
+                        extras=trial is not None or bool(images or documents), generate=generate, require_shared=require_shared,
+                        media_capability=capability, on_delta=emit_shared_delta,
+                        report_timeout=not record["endpoint_key"].startswith("telegram:"), **native_options,
+                    )
                 if answer is not None:
                     self.ledger.exclude_from_history(run)
                     if not streamed_shared:

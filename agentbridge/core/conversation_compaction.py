@@ -18,7 +18,7 @@ from .conversation_controls import enabled
 POLICY = 1
 # UTF-8 bytes bound the text tokens for approved byte-fallback encoders.
 # Leave room for the system envelope, protocol, output and role separators.
-INPUT_BYTES = 88000
+INPUT_BYTES = 240_000
 ENVELOPE = 2048
 HISTORY_CHARS = 64000
 PAIRS = 20

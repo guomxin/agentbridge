@@ -7,6 +7,7 @@ import asyncio
 import base64
 from hashlib import sha256
 import json
+import time
 from uuid import uuid4
 
 from .shared_conversation import INPUT_BYTES, NATIVE_PROTOCOL, _call, _history, _text
@@ -111,7 +112,9 @@ async def native_turn(session, meta, scope, reply, message, generate):
     while True:
         _require(not {"proposals", "media", "skillSystem", "directReply"}.intersection(reply))
         view = reply["toolSession"]
-        names, seen, payload = _validate_view(view, message, step, previous_calls, reply["mode"] == "final_only")
+        final = reply["mode"] == "final_only" or (
+            step == 1 and reply.get("answerOnly") is True and bool(view.get("materials")))
+        names, seen, payload = _validate_view(view, message, step, previous_calls, final)
         proof = {
             "step": step, "catalogRevision": view["catalogRevision"],
             "loadedHash": sha256(view["system"].encode()).hexdigest(),
@@ -131,14 +134,39 @@ async def native_turn(session, meta, scope, reply, message, generate):
             _require(decision.get("allowed") is True)
             denied = False
 
-        outcome = await generate(view["system"], view["history"], check, native=view)
+        prefix = ""
+        last_at = 0.0
+        suppressed = False
+
+        async def preview(chunk):
+            nonlocal prefix, last_at, suppressed
+            if suppressed or attempt <= start or denied or not isinstance(chunk, str):
+                return
+            prefix += chunk
+            if len(prefix) > 40000:
+                suppressed = True
+                return
+            if not prefix.strip() or time.monotonic() - last_at < 0.2:
+                return
+            last_at = time.monotonic()
+            try:
+                async with asyncio.timeout(2):
+                    ack = await _call(session, meta, "provisional", {**scope, **proof, "text": prefix})
+                suppressed = ack.get("allowed") is not True
+            except Exception:
+                suppressed = True
+
+        kwargs = {}
+        if final and reply.get("answerOnly") is True and not scope["endpointKey"].startswith("telegram:"):
+            kwargs["on_delta"] = preview
+        outcome = await generate(view["system"], view["history"], check, native=view, **kwargs)
         _require(not denied and attempt > start and _encoded(view) == payload)
         if isinstance(outcome, str):
             _require(_text(outcome, 40_000))
             return outcome, proof
         _validate_calls(outcome, seen, names)
         previous_calls = _encoded(outcome)
-        _require(len(previous_calls) <= INPUT_BYTES)
+        _require(len(previous_calls) <= 88_000)
         request = {
             **scope, **proof, "batchId": uuid4().hex,
             "calls": [{**call, "callId": uuid4().hex} for call in outcome],

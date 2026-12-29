@@ -659,7 +659,7 @@ def _open(db, row, data, run, service, host=None, token=None):
         if type(data.get("skillProtocol")) is not int or data["skillProtocol"] != 1:
             conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
             return STOP
-        budget = data.get("inputBudget", decisions.compaction.INPUT_BYTES)
+        budget = data.get("inputBudget", 88_000)  # Legacy hosts did not advertise the larger window.
         protocol = data.get("contextProtocol", 0)
         proposal_protocol = data.get("proposalProtocol", 0)
         if (
@@ -932,6 +932,10 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                 db.execute("RELEASE media_part")
                 return {"allowed":allowed}
             result = _operate(db, row, action, data, service, host, token)
+    if (not tg and row and row["run"] == data.get("runId") and row["dispatch"]
+            and (action == "stop" or action in ("finish", "provisional") and not result.get("allowed"))
+            and (hub := getattr(store, "provisional_deltas", None))):
+        hub.revoke(row["dispatch"], db_path=store.db_path, user_subject=subject, run_id=row["run"])
     if stop_turn_id:
         with store_transaction(store) as db:
             conv.stop_turns(db, "id=?", (stop_turn_id,))

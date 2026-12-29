@@ -1,7 +1,7 @@
 // The provider, channel hooks and Context Engine can be registered by separate
 // plugin instances. Share the current, one-use route only in the Gateway process.
 import { randomUUID } from "node:crypto";
-import { RUNTIME_MODEL } from "./conversation-runtime.js";
+import { runtimeModelSupported } from "./conversation-runtime.js";
 import { capability } from "./conversation-page.js";
 import { sharedUpload, appendUpload } from "./conversation-media.js";
 import { registerConversationProvider, runtimeReply } from "./conversation-provider.js";
@@ -87,7 +87,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   function toolRoute(native) {
     if (!native) return;
     if (!runtimeModel) return {model:PROVIDER + "/" + modelId, mode:"nativeStep", protocol:"chat"};
-    if (runtimeModel === RUNTIME_MODEL && api.runtime?.version === "2026.7.1") {
+    if (runtimeModelSupported(runtimeModel) && api.runtime?.version === "2026.7.1") {
       return {model:runtimeModel, mode:"nativeStep", protocol:"responses"};
     }
   }

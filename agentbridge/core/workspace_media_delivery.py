@@ -13,16 +13,16 @@ from .store_transactions import store_transaction
 
 MODE='workspace_media_v2'
 TABLE='workspace_media_deliveries'
-_OPENCLAW_MEDIA_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
-_NANOBOT_PI_MEDIA_MIMES = _OPENCLAW_MEDIA_MIMES | frozenset({
+_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+_DOCUMENT_AND_IMAGE_MIMES = _IMAGE_MIMES | frozenset({
     "application/pdf", "text/plain", "text/csv", "text/html", "text/yaml",
     "application/yaml", "text/markdown", "text/tab-separated-values",
     "application/json", "text/xml", "application/xml",
 })
 _TOOL_FILE_MIMES = {
-    "openclaw": _OPENCLAW_MEDIA_MIMES,
-    "nanobot": _NANOBOT_PI_MEDIA_MIMES,
-    "pi": _NANOBOT_PI_MEDIA_MIMES,
+    "openclaw": _DOCUMENT_AND_IMAGE_MIMES,
+    "nanobot": _DOCUMENT_AND_IMAGE_MIMES,
+    "pi": _DOCUMENT_AND_IMAGE_MIMES,
 }
 _TOOL_FILE_MAX_BYTES = 6 * 1024 * 1024
 _JOIN='''SELECT d.*,p.subject,p.source,p.host,p.instance,p.endpoint_id,p.endpoint_key,

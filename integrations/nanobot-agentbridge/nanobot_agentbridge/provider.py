@@ -5,10 +5,15 @@ from contextvars import ContextVar
 from dataclasses import replace
 import inspect
 import json
+import re
 import time
 
 import httpx
 from nanobot.providers.factory import make_provider
+
+
+def codex_model(name):
+    return isinstance(name, str) and re.fullmatch(r"openai-codex/[A-Za-z0-9][A-Za-z0-9._-]{0,95}", name) is not None
 
 
 # Only the isolated worker installs an observer. Never forward packets or SDK error text.
@@ -196,7 +201,7 @@ async def conversation_completion(
         from nanobot.providers.openai_codex_provider import OpenAICodexProvider
 
         if (type(provider) is not OpenAICodexProvider or provider.provider_name != "openai_codex"
-                or model != "openai-codex/gpt-6.2-sol" or provider.get_default_model() != model):
+                or not codex_model(model) or provider.get_default_model() != model):
             raise ValueError("Unsupported shared conversation provider")
         options["tool_choice"] = "auto" if expected_tools is not None else "none"
     elif expected_tools is not None:

@@ -90,7 +90,8 @@ _OPENCLAW = r"""
 import fs from "node:fs";
 import assert from "node:assert/strict";
 import {nativeRequest} from "./lib/conversation-native.js";
-import {runtimeNativeReply, RUNTIME_MODEL, loadRuntimeSdk} from "./lib/conversation-runtime.js";
+import {runtimeNativeReply, loadRuntimeSdk} from "./lib/conversation-runtime.js";
+const RUNTIME_MODEL = "openai/test-reviewed";
 globalThis.fetch = assert.fail;
 const {view, digest, call} = JSON.parse(fs.readFileSync(0, "utf8"));
 const model = RUNTIME_MODEL.split("/")[1];

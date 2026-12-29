@@ -41,3 +41,18 @@ test('the full six MiB limit and Unicode filenames do not overflow validation or
  assert.equal(checkedWorkspaceMedia(large).byteSize,body.length);
  assert.throws(()=>checkedWorkspaceMedia({...large,contentBase64:large.contentBase64.slice(0,-1)+'='}),/MEDIA_SOURCE_INTEGRITY_FAILED/);
 });
+
+test('verified UTF-8 CSV and PDF are sent as original documents only',async()=>{
+ for(const [mimeType,fileName,text] of [['text/csv','清单.csv','列,值\n测试,7\n'],
+   ['application/pdf','清单.pdf','%PDF-1.7\n%%EOF\n']]) {
+   const body=Buffer.from(text);
+   const value={...source(),fileName,mimeType,byteSize:body.length,
+     contentBase64:body.toString('base64'),sha256:createHash('sha256').update(body).digest('hex')};
+   const saved=await materializeWorkspaceMedia(value,{ordinal:0,partCount:1,
+     saveMediaBuffer:async bytes=>({path:'/private/fixture/'+fileName,size:bytes.length})});
+   assert.equal(saved.forceDocument,true);
+   assert.deepEqual(await saved.mediaReadFile('/private/fixture/'+fileName),body);
+   assert.throws(()=>checkedWorkspaceMedia({...value,fileName:'错误.exe'}));
+   assert.throws(()=>checkedWorkspaceMedia({...value,sha256:'0'.repeat(64)}));
+ }
+});

@@ -1,4 +1,5 @@
-// One Pi SDK run per process. Only the parent owns MCP transport and business credentials.
+// One Pi turn per process. Only reuse SDK imports within that turn. Only the parent owns MCP transport and business credentials.
+import { setTimeout as backoff } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -343,7 +344,15 @@ async function nativeStep(request, model, runtime, input) {
       if (event.type === "error" || event.type === "response.failed") lastModelError = "model_provider";
       if (event.type === "response.incomplete") lastModelError = "model_incomplete";
       // The SDK wraps callback exceptions into an opaque stopReason=error.
-      try { collector.observe(event); }
+      try {
+        collector.observe(event);
+        if (request.native.answerOnly && !request.native.tools.length) {
+          const chunk = request.native.protocol === "responses"
+            ? (event.type === "response.output_text.delta" ? event.delta : null)
+            : event.choices?.[0]?.delta?.content;
+          if (typeof chunk === "string" && chunk) send("delta", {text:chunk});
+        }
+      }
       catch (error) { lastModelError = "invalid_data"; throw error; }
     },
     onPayload(candidate, selected) {
@@ -362,18 +371,30 @@ async function nativeStep(request, model, runtime, input) {
         ? zlib.zstdDecompressSync(options.body, {maxOutputLength: Buffer.byteLength(bodyJson)}).toString("utf8")
         : options.body;
       if (raw !== bodyJson) invalid();
-      send("conversation_check", {attempt:1});
-      const next = await input.next();
-      if (next.done) invalid();
-      const reply = JSON.parse(next.value);
-      if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== 1) invalid();
-      try {
-        const response = await globalThis.fetch(url, {...options, redirect:"error"});
+      // Retry only a definite HTTP rejection. Keep the SDK's broad transport
+      // retries off so a lost response or partial stream is never replayed.
+      const maxRetries = 2;
+      for (let attempt = 1; ; attempt++) {
+        send("conversation_check", {attempt});
+        const next = await input.next();
+        if (next.done) invalid();
+        const reply = JSON.parse(next.value);
+        if (reply.kind !== "conversation_allowed" || reply.runId !== runId || reply.attempt !== attempt) invalid();
+        let response;
+        try {
+          response = await globalThis.fetch(url, {...options, redirect:"error"});
+        } catch (error) {
+          lastModelError = error?.name === "TimeoutError" ? "timeout" : "transport";
+          throw error;
+        }
         httpStatus = response.status;
-        return response;
-      } catch (error) {
-        lastModelError = error?.name === "TimeoutError" ? "timeout" : "transport";
-        throw error;
+        if (httpStatus !== 429 || attempt > maxRetries || providerFrames) return response;
+        const retry = response.headers.get("retry-after");
+        const delay = retry && !Number.isFinite(Number(retry))
+          ? Date.parse(retry) - Date.now() : Number(retry) * 1000;
+        if (!Number.isFinite(delay) || delay > 15000) return response;
+        await response.body?.cancel();
+        await backoff(Math.max(delay, 500 * 2 ** (attempt - 1)), undefined, {signal:options.signal});
       }
     },
   });
@@ -384,7 +405,10 @@ async function nativeStep(request, model, runtime, input) {
     throw failWith("model_provider");
   }
   const nativeCalls = collector.finish(result);
-  if (nativeCalls.length) send("native_calls", {nativeCalls, usage:result.usage});
+  if (nativeCalls.length) {
+    send("native_calls", {nativeCalls, usage:result.usage});
+    return true;
+  }
   else {
     const text = result.content.filter(p => p.type === "text").map(p => p.text).join("\n");
     if (!nonempty(text)) throw failWith("model_incomplete");
@@ -394,10 +418,31 @@ async function nativeStep(request, model, runtime, input) {
 
 async function main() {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  let step = 1, pinned;
+  for (;;) {
+    currentStage = "startup";
+    lastModelError = null;
+    providerFrames = httpStatus = 0;
+    const request = await readRequest(input);
+    if (step === 1) {
+      runId = request.runId;
+      pinned = request.model;
+    }
+    if (request.runId !== runId || !isDeepStrictEqual(pinned, request.model) ||
+        (request.workerStep !== undefined && (!request.native || request.workerStep !== step)) ||
+        (step !== 1 && request.workerStep !== step)) invalid();
+    if (!await execute(request, input) || request.workerStep === undefined) return;
+    send("idle", {step: step++});
+  }
+}
+
+async function readRequest(input) {
   const first = await input.next();
   if (first.done) throw new Error("Missing request");
-  const request = JSON.parse(first.value);
-  runId = request.runId;
+  return JSON.parse(first.value);
+}
+
+async function execute(request, input) {
   if ((request.mode === "nativeStep") !== !!request.native) invalid();
   if (request.native) request.mode = "chat";
   const sdkDir = process.argv[2];

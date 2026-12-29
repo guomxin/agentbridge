@@ -9,7 +9,7 @@ from nanobot.providers.openai_codex_provider import OpenAICodexProvider
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 
 from .native_turn import _encoded, _require
-from .provider import _wire, check_timeout, model_attempt
+from .provider import _wire, codex_model, check_timeout, model_attempt
 from .turn_transport import category
 
 
@@ -122,7 +122,7 @@ def _read_calls(deltas, parsed, chat):
     return output
 
 
-async def native_completion(config, route, view, check):
+async def native_completion(config, route, view, check, *, on_delta=None):
     """Do not let SDK fallback, background tools, replay or raw deltas escape."""
     _require(version("nanobot-ai") == "0.4.2" and not os.environ.get("LANGFUSE_SECRET_KEY"))
     config.agents.defaults.fallback_models = []
@@ -133,8 +133,22 @@ async def native_completion(config, route, view, check):
     provider = make_provider(config)
     chat = route["protocol"] == "chat"
     choice = "auto" if tools else (None if chat else "none")
+    _require(on_delta is None or not tools)
     deltas = []
     sent = False
+    streamed = False
+
+    async def preview(text):
+        nonlocal streamed
+        _require(sent and not deltas and not tools)
+        streamed = True
+        token = _wire.set(None)
+        try:
+            await on_delta(text)
+        finally:
+            _wire.reset(token)
+
+    content = preview if on_delta is not None else None
     check_timed_out = False
 
     async def capture(event):
@@ -175,11 +189,14 @@ async def native_completion(config, route, view, check):
 
     async def checked_attempt(**kwargs):
         nonlocal sent
-        _require(not deltas and not provider._extra_body
+        _require(not streamed and not deltas and not provider._extra_body
                  and kwargs.get("messages") == messages and kwargs.get("model") == model
                  and kwargs.get("tools") == tools and kwargs.get("tool_choice") == choice
                  and kwargs.get("provider_context") is None and kwargs.get("on_tool_call_delta") is capture
-                 and kwargs.get("on_content_delta") is None and kwargs.get("on_thinking_delta") is None)
+                 and kwargs.get("on_thinking_delta") is None)
+        # NanoBot 0.4.2 wraps the content callback to record partial output.
+        delta_cb = kwargs.get("on_content_delta")
+        _require(delta_cb is None if content is None else callable(delta_cb))
         sent = False
         if chat:
             api = provider._model_api_capabilities(model, kwargs.get("reasoning_effort"))
@@ -198,11 +215,11 @@ async def native_completion(config, route, view, check):
             client._client.event_hooks["request"].append(check_wire)
         else:
             _require(type(provider) is OpenAICodexProvider and provider.provider_name == "openai_codex"
-                     and model == "openai-codex/gpt-6.2-sol")
+                     and codex_model(model))
         provider.chat_stream = checked_attempt
         result = await provider.chat_stream_with_retry(
             messages=deepcopy(messages), tools=deepcopy(tools), model=model,
-            tool_choice=choice, on_tool_call_delta=capture,
+            tool_choice=choice, on_tool_call_delta=capture, on_content_delta=content,
         )
         check_timeout(result)
         _require(sent and result.finish_reason in ("tool_calls", "stop"))

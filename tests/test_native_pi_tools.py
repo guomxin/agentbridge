@@ -133,10 +133,13 @@ globalThis.fetch = async (_url, options) => {
   const raw = options.body instanceof Uint8Array ? zlib.zstdDecompressSync(options.body).toString() : options.body;
   const sent = new URL("../sent", import.meta.url);
   fs.appendFileSync(sent, JSON.stringify(JSON.parse(raw))+"\n");
+  fs.appendFileSync(new URL("../pids", import.meta.url), process.pid+"\n");
   const data = JSON.parse(fs.readFileSync(new URL("../reply", import.meta.url)));
   if ("exitCode" in data) process.exit(data.exitCode);
   if (data.delay) await new Promise(resolve => setTimeout(resolve, data.delay));
   if (data.networkError) throw new Error("synthetic-private-network");
+  if (data.throttleFirst && fs.readFileSync(sent, "utf8").trim().split("\n").length === 1)
+    return new Response("Limited", {status:429});
   if (data.status) return new Response("Failed", {status:data.status});
   const body = (data.events ?? data).map(event => "data: "+JSON.stringify(event)+"\n\n").join("")+"data: [DONE]\n\n";
   return new Response(body, {headers:{"Content-Type":"text/event-stream"}});
@@ -246,8 +249,9 @@ def test_pi_worker_refuses_repairs_collisions_incomplete_or_retried_calls(tmp_pa
         write_private(tmp_path / "reply", reply)
         with pytest.raises((ValueError, WorkerFailure)):
             invoke(runtime, snapshot(), check)
-    assert check.await_count == len(replies)
-    assert len((tmp_path / "sent").read_text().splitlines()) == len(replies)
+    # Only the explicit HTTP 429 authorizes two additional model attempts.
+    assert check.await_count == len(replies) + 2
+    assert len((tmp_path / "sent").read_text().splitlines()) == len(replies) + 2
 
 
 def _after_two():
@@ -313,7 +317,7 @@ def test_pi_after_two_tools_no_replay_on_fault(tmp_path, monkeypatch, caplog, re
     with pytest.raises(WorkerFailure) as failure:
         invoke(runtime, _after_two(), check)
     assert (failure.value.stage, failure.value.category) == ("model_after_tool", category)
-    assert check.await_count == len((tmp_path / "sent").read_text().splitlines()) == 1
+    assert check.await_count == len((tmp_path / "sent").read_text().splitlines()) == (3 if category == "rate_limited" else 1)
     assert diagnostic in caplog.text and "step=3" in caplog.text and "elapsed_ms=" in caplog.text
     assert "synthetic-private" not in caplog.text
 
@@ -370,6 +374,7 @@ def test_pi_web_two_tools_then_delayed_final(tmp_path, trial):
     assert receipts == ["open", "check", "toolStep", "check", "toolStep", "check", "finish"]
     sent = (tmp_path / "sent").read_text().splitlines()
     assert len(sent) == 3
+    assert len(set((tmp_path / "pids").read_text().splitlines())) == 1
     assert [(m["call_id"], m["output"]) for m in json.loads(sent[-1])["input"]
             if m.get("type") == "function_call_output"] == [("call_0", "回包 0"), ("call_1", "回包 1")]
 
@@ -504,3 +509,34 @@ def test_native_pi_yuque(tmp_path, monkeypatch, protocol, device, document, limi
 
     _exercise(tmp_path, monkeypatch, "pi", route, device, document, limit, generate, channel)
     assert len((tmp_path / "sent").read_text().splitlines()) == 4
+
+
+@pytest.mark.skipif(not (SDK / "dist/index.js").is_file(), reason="Optional pinned Pi SDK unavailable")
+def test_rate_limit_rechecks_then_reuses_only_the_model_request(tmp_path):
+    runtime = recorded_runtime(tmp_path, "responses")
+    check = AsyncMock()
+    write_private(tmp_path / "reply", {"throttleFirst": True, "events": packets("responses", [], answer="完成")})
+    assert invoke(runtime, _after_two(), check)["text"] == "完成"
+    sent = (tmp_path / "sent").read_text().splitlines()
+    assert check.await_count == len(sent) == 2 and sent[0] == sent[1]
+
+
+@pytest.mark.skipif(not (SDK / "dist/index.js").is_file(), reason="Optional pinned Pi SDK unavailable")
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+def test_tool_free_native_preview_with_inline_material(tmp_path, protocol):
+    runtime = recorded_runtime(tmp_path, protocol)
+    events = packets(protocol, [], answer="核对完成")
+    if protocol == "responses":
+        events[1:1] = [
+            dict(type="response.content_part.added", output_index=0, content_index=0, item_id="msg_0",
+                 part=dict(type="output_text", text="", annotations=[])),
+            dict(type="response.output_text.delta", output_index=0, content_index=0, item_id="msg_0", delta="核对完成"),
+        ]
+    write_private(tmp_path / "reply", events)
+    view = dict(snapshot(), tools=[], materials=[dict(text="样本", image="")])
+    check, emit = AsyncMock(), AsyncMock()
+    result = asyncio.run(runtime.invoke("chat", system=view["system"], message=view["prompt"],
+        native=view, history=view["history"], conversation_check=check, emit=emit, streamable=True))
+    assert result["text"] == "核对完成"
+    check.assert_awaited_once()
+    emit.assert_awaited_once_with("delta", "核对完成")

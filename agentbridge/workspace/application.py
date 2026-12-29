@@ -97,6 +97,8 @@ class WorkspaceApplication(
         self._readiness_lock = threading.Lock()
         self._readiness_cache: tuple[float, dict] | None = None
         self._ephemeral_deltas = _EphemeralDeltaHub()
+        # The authenticated MCP handler and Workspace share this process.
+        self.store.provisional_deltas = self._ephemeral_deltas
         if gateway is not None or self.host_routes:
             for account_id, instance_id in self.store.recover_host_dispatches():
                 self._ensure_dispatch_worker(account_id, instance_id)

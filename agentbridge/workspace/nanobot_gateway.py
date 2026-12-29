@@ -543,6 +543,14 @@ class NanoBotGatewayClient:
             "complete": bool(result.get("complete")),
         }
 
+    def stop_generation(self, binding, dispatch):
+        run_id = dispatch["accepted_run_id"]
+        receipt = self._request("cancel", {"binding": self._binding(binding),
+            "requestKey": dispatch["idempotency_key"], "runId": run_id})
+        if receipt.get("runId") != run_id or receipt.get("state") not in {"stopped", "completed", "unknown"}:
+            raise GatewayRequestError("GATEWAY_RESPONSE_INVALID", "停止回复的原运行回执待核对。")
+        return receipt["state"]
+
 
 class PiGatewayClient(NanoBotGatewayClient):
     host_type = "pi"
@@ -565,14 +573,6 @@ class PiGatewayClient(NanoBotGatewayClient):
         if "adapterVersion" in result and result["adapterVersion"] != self.adapter_version:
             return {"available": False, "recoverable": False, "code": "PI_ADAPTER_VERSION_MISMATCH"}
         return result
-
-    def stop_generation(self, binding, dispatch):
-        run_id = dispatch["accepted_run_id"]
-        receipt = self._request("cancel", {"binding": self._binding(binding),
-            "requestKey": dispatch["idempotency_key"], "runId": run_id})
-        if receipt.get("runId") != run_id or receipt.get("state") not in {"stopped", "completed", "unknown"}:
-            raise GatewayRequestError("GATEWAY_RESPONSE_INVALID", "停止回复的原运行回执待核对。")
-        return receipt["state"]
 
 
 class WorkspacePiGatewayClient(PiGatewayClient):
