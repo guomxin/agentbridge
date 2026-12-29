@@ -333,15 +333,33 @@ def turn_generation(db, turn, route):
 
 
 def available(db, cid, routes):
-    # Text replies can derive from every previous participant. A stale route fences the whole
-    # conversation, including summaries, until the owner clears it or closes it.
+    # Rotated/re-paired members and missing members that contributed turns in
+    # the current epoch still fence the conversation. An offline idle backup
+    # member with zero turns in the current epoch does not kill remaining active routes.
     group = members(db, cid)
-    return bool(group) and all(_matches(routes.get(eid), gen) for eid, gen in group.items())
+    if not group:
+        return False
+    stale = [eid for eid, gen in group.items() if not _matches(routes.get(eid), gen)]
+    if not stale:
+        return True
+    if len(stale) == len(group) or any(eid in routes for eid in stale):
+        return False
+    row = db.execute("SELECT epoch FROM conversations WHERE id=?", (cid,)).fetchone()
+    if not row:
+        return False
+    placeholders = ",".join("?" for _ in stale)
+    return not db.execute(
+        f"""SELECT 1 FROM conversation_turns
+            WHERE conversation=? AND epoch=? AND endpoint IN ({placeholders}) AND state!='erased'
+            LIMIT 1""",
+        (cid, row["epoch"], *stale),
+    ).fetchone()
 
 
 def require(db, subject, cid, routes, eid):
     row = db.execute("SELECT * FROM conversations WHERE id=? AND subject=?", (cid, subject)).fetchone()
-    if row is None or eid not in members(db, cid) or not available(db, cid, routes):
+    group = members(db, cid)
+    if row is None or eid not in group or not _matches(routes.get(eid), group[eid]) or not available(db, cid, routes):
         changed()
     return row
 
@@ -427,7 +445,7 @@ def view(db, subject, routes, *, service=None, before=None):
     for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
         cid = row["id"]
         valid = available(db, cid, routes)
-        if unified and (not valid or not any(routes[e]["channel"] == "web" for e in members(db, cid))):
+        if unified and (not valid or not any(routes.get(e, {}).get("channel") == "web" for e in members(db, cid))):
             continue
         choice = decisions.preference(db, cid) if valid else None
         labels = {}
@@ -466,10 +484,14 @@ def view(db, subject, routes, *, service=None, before=None):
                 if remaining < 0:
                     window = window[-max(count, 1):]
                     break
-            if window and db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
-                                     AND (state='answered' OR (state='stopped' AND channel='web'
-                                         AND dispatch IS NOT NULL)) AND ticket<? LIMIT 1""",
-                                     (cid,row["epoch"],window[0]["ticket"])).fetchone():
+            earlier_states = "state='answered'"
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_host_dispatches'").fetchone():
+                earlier_states = """(state='answered' OR (state='stopped' AND channel='web'
+                    AND EXISTS (SELECT 1 FROM agent_host_dispatches h WHERE h.dispatch_id=conversation_turns.dispatch
+                        AND h.state IN ('failed_before_accept','acceptance_unknown','result_unknown'))))"""
+            if window and db.execute(f"""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
+                                     AND {earlier_states} AND ticket<? LIMIT 1""",
+                                     (cid, row["epoch"], window[0]["ticket"])).fetchone():
                 earlier = window[0]["ticket"]
             for turn in window:
                 if turn["state"] == "stopped":

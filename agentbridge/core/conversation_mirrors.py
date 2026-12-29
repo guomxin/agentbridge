@@ -37,12 +37,12 @@ def policy(db, subject, routes, body, item):
     ):
         conv.changed()
     members = conv.members(db, item["id"])
-    if mode != "off" and not any(routes[e]["channel"] == "telegram" for e in members):
+    if mode != "off" and not any(routes.get(e, {}).get("channel") == "telegram" for e in members):
         raise ValueError("请先在创建时选择本人已配对的 Telegram 入口。")
     modes = body.get("modes", {})
     if not isinstance(modes, dict):
         conv.changed()
-    eligible = {routes[e]["instanceId"] for e in members if routes[e]["channel"] == "telegram"}
+    eligible = {routes[e]["instanceId"] for e in members if routes.get(e, {}).get("channel") == "telegram"}
     if set(modes) - eligible or any(m not in ("off", "all", "results") for m in modes.values()):
         conv.changed()
     db.execute("DELETE FROM conversation_mirror_settings WHERE conversation=?", (item["id"],))
@@ -76,7 +76,7 @@ def pin(db, turn, routes):
     targets = [
         e
         for e in members
-        if routes[e]["channel"] == "telegram"
+        if routes.get(e, {}).get("channel") == "telegram"
         and (routes[e]["hostType"], routes[e]["instanceId"]) == (row["host"], row["instance"])
     ]
     if len(targets) != 1:

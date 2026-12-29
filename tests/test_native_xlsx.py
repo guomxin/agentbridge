@@ -126,16 +126,14 @@ def test_generic_media_operations_refused(op, page):
     _replace(PART, "<worksheet ", '<!DOCTYPE worksheet [<!ENTITY note "004682">]><worksheet '),
     _replace(PART, "<worksheet ", '<?xml-stylesheet href="external"?><worksheet '),
     _replace(PART, "<sheetData>", "<a>" * 26 + "</a>" * 26 + "<sheetData>"),
-    _replace(PART, "<sheetData>", "<a/>" * 2600 + "<sheetData>"),
+    _replace(PART, "<sheetData>", "<a/>" * 16000 + "<sheetData>"),
     _replace(PART, '<row r="2"', '<row hidden="1" r="2"'),
-    _replace(PART, '<c r="A2"', '<c r="A2" s="1"'),
     _replace(PART, "<is>", "<f>1+1</f><is>"),
     _replace(PART, "</sheetData>", "</sheetData><hyperlinks/>"),
     _replace(PART, 'r="A2"', 'r="A1"'),
     _replace(PART, "</sheetData>", '</sheetData><sheetData/>'),
     _replace(PART, "<sheetData>", '<sheetViews><c r="B1" t="s"><v>1</v></c></sheetViews><sheetData>'),
     _replace(PART, "</row>", '<c r="B1" t="inlineStr"><is><t>1</t></is></c></row>'),
-    _replace(PART, '<c r="A2" t="inlineStr"><is><t>004682</t></is>', '<c r="A2" t="n"><v>4682</v>'),
     _replace(PART, "004682", "=R1"),
     _replace(PART, "004682", "004682&#10;额外文字"),
     _replace(PART, "设备编号", "登录口令"),
@@ -148,6 +146,28 @@ def test_generic_media_operations_refused(op, page):
 def test_isolated_reader_rejects_unsupported_archives_without_partial_output(edit):
     with pytest.raises(files.Refused, match="单张工作表"):
         files._run(workbook(edit=edit), xlsx.MIME, 1, "inspect")
+
+
+def test_practical_styled_numeric_boolean_and_200_row_workbooks_succeed():
+    styled = workbook(edit=_replace(PART, '<c r="A2"', '<c r="A2" s="1"'))
+    assert files._run(styled, xlsx.MIME, 1, "lookup")["text"] == "设备编号: 004682"
+    numeric = workbook(edit=_replace(PART, '<c r="A2" t="inlineStr"><is><t>004682</t></is>', '<c r="A2" t="n"><v>4682</v>'))
+    assert files._run(numeric, xlsx.MIME, 1, "lookup")["text"] == "设备编号: 4682"
+    rows = "".join(
+        f'<row r="{i}"><c r="A{i}" s="2" t="n"><v>{1000 + i}</v></c><c r="B{i}" t="b"><v>{i % 2}</v></c><c r="C{i}"/></row>'
+        for i in range(2, 202)
+    )
+    large = workbook(edit=_replace(
+        PART,
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>设备编号</t></is></c></row>'
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>004682</t></is></c></row>',
+        '<row r="1"><c r="A1" s="1" t="inlineStr"><is><t xml:space="preserve">设备编号</t></is></c>'
+        '<c r="B1" s="1" t="inlineStr"><is><t>是否异常</t></is></c></row>' + rows,
+    ))
+    inv = xlsx.process(large, 1, "inventory")
+    assert len(inv["entries"]) == 200
+    assert inv["entries"][0]["code"] == "1002" and inv["entries"][0]["fields"][0]["value"] == "FALSE"
+    assert inv["entries"][-1]["code"] == "1201" and inv["entries"][-1]["fields"][0]["value"] == "TRUE"
 
 
 def test_web_gate_and_timeline_remain_separate():

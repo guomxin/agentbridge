@@ -94,7 +94,9 @@ def access(db, cid, routes, eid=None):
     if not conv.available(db, cid, routes):
         return False
     group = conv.members(db, cid)
-    return eid in group if eid else any(routes[e]["channel"] == "web" for e in group)
+    return (eid in group and conv._matches(routes.get(eid), group[eid])) if eid else any(
+        routes.get(e, {}).get("channel") == "web" for e in group
+    )
 
 
 def activate(db, subject, routes):

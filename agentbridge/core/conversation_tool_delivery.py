@@ -83,6 +83,7 @@ def save(db, service, row, state):
         endpoint, gen = ("web", conv.cursor(db, row["subject"])["revision"]) if row["channel"] == "web" else (
             row["endpoint"], conv.turn_generation(db, tid, conv.endpoints(db, row["subject"])[row["endpoint"]]))
     start = db.execute("SELECT coalesce(max(ordinal),-1)+1 FROM conversation_tool_files WHERE turn=?", (tid,)).fetchone()[0]
+    tg_queued = []
     for i, entry in enumerate(files.values()):
         if not can_send(db, tid, file=entry["kind"] != "database"):
             raise PermissionError
@@ -98,7 +99,16 @@ def save(db, service, row, state):
                                item=i+1, expires=entry["expires"])
             item = next(a for a in actions.rows(db, tid) if a["action_id"] == aid)
             actions.ensure_receipt(db, item, endpoint, gen, file_id=fid)
+            if row["channel"] == "telegram":
+                try:
+                    raw = _load(service, row["subject"], entry, db)
+                    tg_queued.append((fid, entry, raw))
+                except Exception:
+                    pass
     if origin:
+        if tg_queued:
+            from . import workspace_media_delivery
+            workspace_media_delivery.queue_tool_files(db, service, row, origin, tg_queued)
         proof = store.evidence(db, store.run(db, tid), row["answer"])
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
                    WHERE turn=?""", (proof, tid))

@@ -65,12 +65,90 @@ def _sources(db, pair):
         FROM conversation_result_sources WHERE result_id=? AND version=? ORDER BY source_key,permission""", pair)]
 
 
+_YUQUE_DOC_MAX_BYTES = 16 * 1024
+
+
 def _generation(service, subject, token, domain):
-    from .conversation_tool_field import _binding
-    binding = _binding(service, subject, token, domain)
+    from .conversation_tool_field import _Binding, _binding
+    from .conversation_tasks import _authorize
+    if domain == "oa":
+        try:
+            _authorize(service, subject, token, {"oa:read"})
+        except PermissionError:
+            _authorize(service, subject, token, {"oa:read:addressbook"})
+        service.user_grants.require_tool(subject, "oa_session_status", {})
+        session = service.sessions.find(user_subject=subject, system_id="oa") or {}
+        grant = service.user_grants.get(subject) or {}
+        binding = _Binding(subject, "oa", grant.get("revision", 0),
+                           session.get("session_id"), session.get("state"),
+                           session.get("expected_principal_ref"), session.get("downstream_principal_ref"),
+                           session.get("authority_generation"))
+    else:
+        binding = _binding(service, subject, token, domain)
     if (binding.state == "active" and binding.expected and binding.principal == binding.expected
             and binding.session and binding.generation):
         return binding._replace(revision=0).stamp()
+
+
+def _snapshot_permissions(key, args, grant):
+    if not grant:
+        return ()
+    selected = set(grant["permissions"])
+    if key in TOOL_PERMISSIONS:
+        perm = TOOL_PERMISSIONS[key]
+        return (perm,) if perm in selected else ()
+    if key in ("oa_addressbook_group_list", "oa_addressbook_group_members"):
+        group_type = args.get("group_type")
+        if group_type is None and key == "oa_addressbook_group_list":
+            req = ("oa.addressbook.read", "oa.addressbook.private.read")
+            return req if set(req) <= selected else ()
+        perm = "oa.addressbook.private.read" if group_type == "private" else "oa.addressbook.read"
+        return (perm,) if perm in selected else ()
+    if key == "oa_template_list":
+        perms = sorted(p for p in selected if p.startswith("oa.") and p.endswith((".draft", ".submit")))
+        return (perms[0],) if perms else ()
+    return ()
+
+
+def _truncate_utf8(text, max_bytes):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text, False
+    return raw[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _bounded_projection(key, output):
+    from . import conversation_tool_resume as resume
+    projected = resume.projection(output)
+    if key != "yuque_document_read" or not isinstance(projected, dict):
+        return projected
+    res = projected.get("result")
+    if not isinstance(res, dict):
+        return projected
+    encoded = catalog.encode(res)
+    if len(encoded) <= _YUQUE_DOC_MAX_BYTES:
+        return projected
+    res = dict(res)
+    truncated = False
+    for field in ("content", "text", "body"):
+        if isinstance(res.get(field), str):
+            limit = max(2048, _YUQUE_DOC_MAX_BYTES - 4096)
+            clipped, did = _truncate_utf8(res[field], limit)
+            if did:
+                res[field] = clipped
+                truncated = True
+    if len(catalog.encode(res)) > _YUQUE_DOC_MAX_BYTES:
+        for field in ("content", "text", "body"):
+            if isinstance(res.get(field), str):
+                clipped, _ = _truncate_utf8(res[field], 4096)
+                res[field] = clipped
+                truncated = True
+        if isinstance(res.get("structure"), dict):
+            res["structure"] = {k: v for k, v in res["structure"].items() if k in ("kind", "linkCount", "outline")}
+            truncated = True
+    if truncated:
+        res["snapshotTruncated"] = True
+    return {**projected, "result": res}
 
 
 def _context(row, pair, call_id, key, stamp, created, expires, sources):
@@ -114,13 +192,20 @@ def settle(db, service, row, state, token, call, output):
             for source in deps:
                 inherited[tuple(source[:2])] = source
         sources = sorted(inherited.values())
-    elif key in _SNAPSHOTS and key in TOOL_PERMISSIONS:
+    elif key in _SNAPSHOTS:
         subject, domain = row["subject"], catalog.domain(key)
         grant = service.user_grants.get(subject)
-        generation = _generation(service, subject, token, domain)
-        if not generation or not grant or TOOL_PERMISSIONS[key] not in grant["permissions"]:
+        perms = _snapshot_permissions(key, args, grant)
+        if not perms:
             return
-        sources = [[domain, TOOL_PERMISSIONS[key], grant["revision"], catalog.digest(grant["permissions"]), generation]]
+        try:
+            generation = _generation(service, subject, token, domain)
+        except (PermissionError, KeyError, ValueError):
+            return
+        if not generation:
+            return
+        grant_digest = catalog.digest(grant["permissions"])
+        sources = [[domain, perm, grant["revision"], grant_digest, generation] for perm in perms]
     else:
         return
     if expires <= now:
@@ -131,14 +216,14 @@ def settle(db, service, row, state, token, call, output):
     pair = [result_id, version]
     # These are adapter results, not assistant instructions. The authenticated
     # call, source permissions and generations below are the actual dependencies.
-    value = dict(output=resume.projection(output), binding=state["binding"])
+    value = dict(output=_bounded_projection(key, output), binding=state["binding"])
     context = _context(row, pair, call_id, key, stamp, now, expires, sources)
     db.execute("INSERT INTO conversation_result_versions VALUES(?,?,?,?,0,?,?,?,?,?)",
                (*pair, tid, call_id, key, store.seal(service, context, value), stamp, now, expires))
     db.executemany("INSERT INTO conversation_result_sources VALUES(?,?,?,?,?,?,?)", [pair + dep for dep in sources])
 
 
-def projections(db, service, parent):
+def projections(db, service, parent, *, allow_same_principal=False):
     """Verify the stored call, owner, schema, grants and downstream generation before reuse."""
     from . import conversations as conv, conversation_tool_revalidation as grants
     from .session_secrets import SessionSecretError
@@ -166,10 +251,16 @@ def projections(db, service, parent):
         if "catalog" in value and value["catalog"] != service.skill_catalog_stamps(subject)["catalogVersion"]:
             return
         for domain, permission, revision, digest, generation in sources:
-            if (not grants.continuous(db, subject, grant, revision, digest, {permission})
-                    or _generation(service, subject, token, domain) != generation):
+            if not grants.continuous(db, subject, grant, revision, digest, {permission}):
                 return
-            pins[domain] = catalog.pin(service, subject, token, domain, parent["host"])
+            current_gen = _generation(service, subject, token, domain)
+            if current_gen != generation:
+                if (not allow_same_principal
+                        or not store._same_principal_generation(service, subject, token, domain, generation)):
+                    return
+                pins[domain] = None
+            else:
+                pins[domain] = catalog.pin(service, subject, token, domain, parent["host"])
         snapshots.append((item["kind"], catalog.encode(value["output"]).decode(), pair))
     return dict(snapshots=snapshots, binding=value["binding"], grant=grant["revision"],
                 observed={(r["kind"], r["digest"]) for r in records},

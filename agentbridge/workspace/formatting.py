@@ -83,11 +83,13 @@ def _may_have_reached_host(error: GatewayRequestError) -> bool:
         "GATEWAY_TIMEOUT",
     }
 
-def _validated_chat_attachments(values: list[dict] | None, *, shared=False, sheet=False, webp=False) -> list[dict]:
+def _validated_chat_attachments(values: list[dict] | None, *, shared=False, sheet=False, webp=False, text=None) -> list[dict]:
     if values is None:
         return []
     if not isinstance(values, list) or len(values) > MAX_CHAT_ATTACHMENTS:
         raise ValueError("chat attachments must contain at most 4 images")
+    from agentbridge.core import conversation_media as _media
+    allow_text = webp if text is None else bool(text)
     normalized = []
     total_bytes = 0
     for index, value in enumerate(values):
@@ -95,6 +97,7 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
             raise ValueError("chat attachment is invalid")
         mime_type = str(value.get("mimeType") or "").strip().lower()
         signature = _CHAT_IMAGE_TYPES.get(mime_type)
+        is_text_doc = bool(shared and allow_text and mime_type in _media.TEXT_TYPES)
         if shared and mime_type=="application/pdf":
             signature=(b"%PDF-",".pdf")
         if shared and sheet and mime_type == xlsx.MIME:
@@ -105,6 +108,8 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
                     or len(value["content"]) > 4 * ((xlsx.MAX_BYTES + 2) // 3)):
                 raise ValueError("每次可上传一份不超过 256 KiB 的 .xlsx 文件。")
             signature = (xlsx.SIGNATURE, ".xlsx")
+        elif is_text_doc:
+            signature = (b"", sorted(_media.TEXT_TYPES[mime_type])[0])
         elif shared and mime_type not in {"image/png","image/jpeg","application/pdf"} and not (
                 webp and mime_type == "image/webp"):
             raise ValueError("共享附件只支持 PNG、JPEG 或 PDF。")
@@ -119,16 +124,27 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
             raise ValueError("chat attachment content is invalid") from exc
         if not body or len(body) > (xlsx.MAX_BYTES if mime_type == xlsx.MIME else MAX_CHAT_ATTACHMENT_BYTES):
             raise ValueError("chat attachment exceeds the per-image size limit")
-        if mime_type == "image/webp":
-            magic_matches = (
-                body.startswith(signature[0])
-                and len(body) >= 12
-                and body[8:12] == b"WEBP"
-            )
+        if is_text_doc:
+            if (b"\x00" in body or body.startswith((b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"PK\x03\x04"))
+                    or (body.startswith(b"RIFF") and len(body) >= 12 and body[8:12] == b"WEBP")):
+                raise ValueError("chat attachment content does not match its document type")
+            try:
+                decoded_text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("chat attachment content must be valid UTF-8 text") from exc
+            if not decoded_text.strip():
+                raise ValueError("chat attachment content is empty")
         else:
-            magic_matches = body.startswith(signature[0])
-        if not magic_matches:
-            raise ValueError("chat attachment content does not match its image type")
+            if mime_type == "image/webp":
+                magic_matches = (
+                    body.startswith(signature[0])
+                    and len(body) >= 12
+                    and body[8:12] == b"WEBP"
+                )
+            else:
+                magic_matches = body.startswith(signature[0])
+            if not magic_matches:
+                raise ValueError("chat attachment content does not match its image type")
         total_bytes += len(body)
         if total_bytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES:
             raise ValueError("chat attachments exceed the total size limit")
@@ -138,7 +154,7 @@ def _validated_chat_attachments(values: list[dict] | None, *, shared=False, shee
             supplied_name = f"image-{index + 1}{signature[1]}"
         normalized.append(
             {
-                "type": "document" if mime_type in ("application/pdf", xlsx.MIME) else "image",
+                "type": "document" if (mime_type in ("application/pdf", xlsx.MIME) or is_text_doc) else "image",
                 "mimeType": mime_type,
                 "fileName": supplied_name[:120],
                 "content": content,

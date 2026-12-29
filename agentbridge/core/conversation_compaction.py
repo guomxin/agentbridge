@@ -194,7 +194,8 @@ def index(db, row, answer):
         return
     try:
         spans = _positions(row["prompt"], answer)
-        if not _OMIT.search(row["prompt"]) and not only_current(row["prompt"]):
+        autonomous = opts.get("toolReceiptVersion") == 2 or opts.get("turnLimits") is not None
+        if not _OMIT.search(row["prompt"]) and (autonomous or not only_current(row["prompt"])):
             facts.record(db, dict(row, answer=answer), opts)
     except (ValueError, TypeError, TimeoutError):
         return

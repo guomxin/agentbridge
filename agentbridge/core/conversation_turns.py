@@ -245,7 +245,7 @@ def _current(db, row, routes, *, service=None):
     return (
         pages.live(db,row,pointer)
         and conv.available(db, row["conversation"], routes)
-        and decisions.permitted(db, service, row)
+        and decisions.permitted(db, service, row, {"strictSelf": True, "strictTurn": row["id"]})
         and db.execute(
             "SELECT 1 FROM conversations WHERE subject=? AND id=? AND epoch=?",
             (row["subject"], row["conversation"], row["epoch"]),

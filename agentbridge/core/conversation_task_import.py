@@ -82,12 +82,12 @@ def _candidate(db, service, subject, cid, head, routes, item):
     tid, eid, iid = item["task_id"], item["origin_endpoint_id"], item["current_interaction_id"]
     host, instance = item["agent_host"], item["host_instance_id"]
     prepare = item["capability_name"]
-    if prepare not in _TRUSTED_WRITE_DEFINITIONS or eid not in conv.members(db, cid):
+    if prepare not in _TRUSTED_WRITE_DEFINITIONS or eid not in conv.members(db, cid) or eid not in routes:
         return
     route = routes[eid]
     if (route["hostType"], route["instanceId"]) != instance_key(host, instance):
         return
-    web = [routes[e] for e in conv.members(db, cid) if routes[e]["channel"] == "web"
+    web = [routes[e] for e in conv.members(db, cid) if routes.get(e, {}).get("channel") == "web"
            and (routes[e]["hostType"], routes[e]["instanceId"]) == instance_key(host, instance)]
     if len(web) != 1:
         return

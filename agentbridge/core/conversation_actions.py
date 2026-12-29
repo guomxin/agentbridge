@@ -139,7 +139,8 @@ def erase(db, cid):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_media_deliveries'").fetchone():
         for table in ("workspace_media_deliveries", "workspace_query_destinations"):
             db.execute(f"""DELETE FROM {table} WHERE question_id IN (SELECT 'original:'||action_id
-                FROM conversation_actions WHERE turn IN ({turns}))""", (cid,))
+                FROM conversation_actions WHERE turn IN ({turns})
+                UNION SELECT 'toolfile:'||action_id FROM conversation_actions WHERE turn IN ({turns}))""", (cid, cid))
     db.execute(f"DELETE FROM conversation_item_receipts WHERE turn IN ({turns}) OR action_id IN ({ids})", (cid, cid))
     db.execute(f"""UPDATE conversation_effects SET action_id=NULL, state=CASE WHEN state='executing'
         THEN 'unknown' ELSE state END WHERE action_id IN ({ids})""", (cid,))
@@ -498,7 +499,7 @@ def describe(service, action):
         return dict(title=title, summary="")
     if action["expires"] <= time.time():
         return dict(title=title, summary="已过期，请重新发起。")
-    if action["output"]:
+    if "output" in action.keys() and action["output"]:
         from .conversation_tool_resume import projection
         result = _result(service, action)["result"]
         return dict(title="已确认的结果", summary=_format_result(projection(result)))
@@ -526,7 +527,7 @@ def _check(db, service, aid, *, waiting=False):
     state, key, args = payload["state"], payload["key"], payload["args"]
     row = db.execute("SELECT * FROM conversation_turns WHERE id=? AND state='answered'", (a["turn"],)).fetchone()
     if (not row or a["request_hash"] != catalog.digest([key, args])
-            or not decisions.permitted(db, service, row, {"audience": "web"})):
+            or not decisions.permitted(db, service, row, {"audience": "web", "strictSelf": True, "strictTurn": row["id"]})):
         raise PermissionError
     subject, host = row["subject"], state["binding"]
     endpoint = conv.endpoints(db, subject)[row["endpoint"]]
@@ -640,7 +641,11 @@ def decide(workspace, service, subject, body):
         db.execute("UPDATE conversation_effects SET state=?,updated=? WHERE action_id=? AND state='executing' AND operation_id IS NULL",
                    (outcome, time.time(), aid))
         mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
-        return dict(state=outcome, result=output)
+        auto_continue = outcome == "completed" and key in (
+            "oa_workflow_detail_get", "oa_workflow_opinions_list",
+            "oa_workflow_history_query", "inspect_material",
+        )
+        return dict(state=outcome, result=output, **({"autoContinue": True} if auto_continue else {}))
 
 
 def _trace(exc):

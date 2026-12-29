@@ -13,6 +13,19 @@ const SUPPORTED_COMPOSER_IMAGE_TYPES = new Set([
   "image/png",
   "image/webp",
 ]);
+const SHARED_TEXT_TYPES = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+  "text/yaml",
+  "application/yaml",
+  "text/tab-separated-values",
+  "text/html",
+  "text/xml",
+  "application/xml",
+]);
+const SHARED_TEXT_ACCEPT = ".txt,.md,.csv,.json,.yaml,.yml,.log,text/plain,text/markdown,text/csv,application/json,text/yaml";
 
 export function bindComposerKeyboard(form, touch = globalThis.matchMedia?.("(pointer: coarse)")) {
   const input = form.elements.message;
@@ -103,10 +116,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     attach.title = shared ? "添加共享附件，仅保存到本会话" : "添加图片";
     attach.setAttribute("aria-label", shared ? "添加共享附件" : "添加图片");
     picker.accept = shared ? "image/jpeg,image/png,application/pdf" : "image/jpeg,image/png,image/webp";
-    if (shared && webpEntry(state)) picker.accept += ",image/webp";
+    if (shared && webpEntry(state)) picker.accept += ",image/webp," + SHARED_TEXT_ACCEPT;
     if (sheetEntry(state)) {
       picker.accept += ",.xlsx," + XLSX;
-      attach.title += "。Excel 限 256 KiB、8 张可见工作表、共 32 行数据，纯文本，无公式。";
+      attach.title += "。Excel 限 256 KiB、8 张可见工作表、共 200 行数据，无公式。";
     }
     attach.disabled = picker.disabled = Boolean(trial || input.disabled);
     if (shared) attach.setAttribute("aria-disabled", String(attach.disabled));
@@ -149,8 +162,10 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     input.focus();
   }
   function acceptsFile(item) {
+    const mime = normalizedImageType(item);
     return item.type.startsWith("image/") || state.conversation?.activeId && item.type === "application/pdf"
-      || sheetEntry(state) && normalizedImageType(item) === XLSX;
+      || state.conversation?.activeId && webpEntry(state) && SHARED_TEXT_TYPES.has(mime)
+      || sheetEntry(state) && mime === XLSX;
   }
 
   async function handleComposerPaste(event) {
@@ -227,7 +242,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
         toast("请添加一份不超过 256 KiB 的 .xlsx 文件。", true, "image-size");
         continue;
       }
-      const webpHost = mimeType === "image/webp" && webpEntry(state);
+      const webpHost = (mimeType === "image/webp" || SHARED_TEXT_TYPES.has(mimeType)) && webpEntry(state);
       if (shared ? !sheet && !webpHost && !["image/png", "image/jpeg", "application/pdf"].includes(mimeType) : !SUPPORTED_COMPOSER_IMAGE_TYPES.has(mimeType)) {
         toast(shared ? "当前入口不支持这种共享附件。" : "仅支持 JPEG、PNG 和 WebP 图片。", true, "image-type");
         continue;
@@ -265,7 +280,7 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
   }
 
   function normalizedImageType(file) {
-    const supplied = String(file?.type || "").toLowerCase();
+    const supplied = String(file?.type || "").split(";", 1)[0].trim().toLowerCase();
     if (supplied === "image/jpg") return "image/jpeg";
     if (supplied) return supplied;
     const name = String(file?.name || "").toLowerCase();
@@ -274,6 +289,14 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
     if (/\.pdf$/.test(name)) return "application/pdf";
     if (/\.xlsx$/.test(name)) return XLSX;
     if (/\.webp$/.test(name)) return "image/webp";
+    if (/\.(?:txt|log)$/.test(name)) return "text/plain";
+    if (/\.md$/.test(name)) return "text/markdown";
+    if (/\.csv$/.test(name)) return "text/csv";
+    if (/\.json$/.test(name)) return "application/json";
+    if (/\.ya?ml$/.test(name)) return "text/yaml";
+    if (/\.tsv$/.test(name)) return "text/tab-separated-values";
+    if (/\.html?$/.test(name)) return "text/html";
+    if (/\.xml$/.test(name)) return "text/xml";
     return "";
   }
 
@@ -304,6 +327,16 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
           else if (shared && header.startsWith("%PDF-")) actualType = "application/pdf";
           else if (shared && sheetEntry(state) && header.startsWith("PK\x03\x04")) actualType = XLSX;
           else if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") actualType = "image/webp";
+          else if (shared && webpEntry(state) && SHARED_TEXT_TYPES.has(mimeType)) {
+            const binary = atob(content);
+            const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
+            const hasBinaryMagic = header.startsWith("%PDF-") || header.startsWith("\x89PNG\r\n\x1a\n")
+              || header.startsWith("\xff\xd8\xff") || header.startsWith("PK\x03\x04");
+            if (!hasBinaryMagic && !bytes.includes(0)) {
+              const decoded = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+              if (decoded.trim()) actualType = mimeType;
+            }
+          }
         } catch { /* Invalid base64 is rejected like an unsupported signature. */ }
         if (!actualType || (shared && actualType !== mimeType)) {
           const error = new Error("unsupported image content");
@@ -317,7 +350,9 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
           fileName: String(file.name || "pasted-image").slice(0, 120),
           mimeType: actualType,
           content,
-          ...(actualType === XLSX ? {sheetHost:sheetEntry(state)} : {dataUrl:"data:" + actualType + ";base64," + content}),
+          ...(actualType === XLSX ? {sheetHost:sheetEntry(state)}
+            : SHARED_TEXT_TYPES.has(actualType) ? {textHost:webpEntry(state)}
+            : {dataUrl:"data:" + actualType + ";base64," + content}),
           size: file.size,
         });
       });
@@ -409,8 +444,8 @@ export function createComposer({ document, state, $, toast, getScope, executeCha
       toast("本轮限制仅用于会话文字提问，请移除附件或取消短试用。", true);
       return;
     }
-    if (shared && !webpEntry(state) && attachments.some(item => item.mimeType === "image/webp")) {
-      toast("当前入口不支持共享 WebP 图片，请返回原入口或移除后重新选择。", true);
+    if (shared && !webpEntry(state) && attachments.some(item => item.mimeType === "image/webp" || SHARED_TEXT_TYPES.has(item.mimeType))) {
+      toast("当前入口不支持共享 WebP 图片或文本附件，请返回原入口或移除后重新选择。", true);
       return;
     }
     if (attachments.some(item => item.mimeType === XLSX && (!sheetEntry(state) || sheetEntry(state) !== item.sheetHost))) {

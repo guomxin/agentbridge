@@ -13,6 +13,18 @@ from .store_transactions import store_transaction
 
 MODE='workspace_media_v2'
 TABLE='workspace_media_deliveries'
+_OPENCLAW_MEDIA_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+_NANOBOT_PI_MEDIA_MIMES = _OPENCLAW_MEDIA_MIMES | frozenset({
+    "application/pdf", "text/plain", "text/csv", "text/html", "text/yaml",
+    "application/yaml", "text/markdown", "text/tab-separated-values",
+    "application/json", "text/xml", "application/xml",
+})
+_TOOL_FILE_MIMES = {
+    "openclaw": _OPENCLAW_MEDIA_MIMES,
+    "nanobot": _NANOBOT_PI_MEDIA_MIMES,
+    "pi": _NANOBOT_PI_MEDIA_MIMES,
+}
+_TOOL_FILE_MAX_BYTES = 6 * 1024 * 1024
 _JOIN='''SELECT d.*,p.subject,p.source,p.host,p.instance,p.endpoint_id,p.endpoint_key,
     p.token_id,p.pair_proof,p.endpoint_hash,p.question_hash
     FROM workspace_media_deliveries d JOIN workspace_query_destinations p USING(question_id)'''
@@ -125,16 +137,142 @@ def _shared_original(db, service, row, read_body):
         return
 
 
+def tool_file_target(db, service, row):
+    """Resolve the paired Telegram destination for a confirmed Telegram-originated tool file."""
+    from . import conversations as conv
+    if row["channel"] != "telegram":
+        return None
+    subject, eid = row["subject"], row["endpoint"]
+    members = conv.members(db, row["conversation"])
+    routes = conv.endpoints(db, subject)
+    if not conv._matches(routes.get(eid), members.get(eid)):
+        return None
+    webs = [r for mid, r in routes.items() if r["channel"] == "web"
+            and r["hostType"] == row["host"] and r["instanceId"] == row["instance"]
+            and conv._matches(r, members.get(mid))]
+    if len(webs) != 1:
+        return None
+    source = webs[0]["id"]
+    ownership = endpoint_instances(db, subject)
+    pair = query.pair(db, subject, source, eid, ownership)
+    if not pair or not query.registered(db, subject, row["host"], (row["host"], row["instance"]), pair[0]["token_id"]):
+        return None
+    return dict(source=source, endpoint=eid, generation=members[eid], binding=pair[0]["_binding_hash"],
+                proof=pair[1], token=pair[0]["token_id"])
+
+
+def queue_tool_files(db, service, row, origin, items):
+    """Queue eligible confirmed tool export files for automatic Telegram delivery via workspace_media_v2."""
+    if not items or row["channel"] != "telegram":
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_media_deliveries'").fetchone():
+        return
+    allowed_mimes = _TOOL_FILE_MIMES.get(row["host"], frozenset())
+    now_ts = actions._now().timestamp()
+    eligible = []
+    for fid, entry, raw in items:
+        body = raw.get("body") or b""
+        mime = str(raw.get("content_type") or "").split(";", 1)[0].strip().lower()
+        if (mime in allowed_mimes and 0 < len(body) <= _TOOL_FILE_MAX_BYTES
+                and entry["expires"] > now_ts):
+            eligible.append((fid, entry, mime, body))
+    if not eligible:
+        return
+    dest = tool_file_target(db, service, row)
+    if not dest:
+        return
+    qid, subject = "toolfile:" + origin["action_id"], row["subject"]
+    ownership = endpoint_instances(db, subject)
+    candidates = [(dest["endpoint"], row["host"], dest["token"])]
+    if not query._pin_destination(db, qid, subject, dest["source"], candidates, ownership):
+        return
+    dispatch = dict(user_subject=subject, origin_endpoint_id=dest["source"], agent_host=row["host"],
+                    dispatch_id=row["dispatch"] or row["id"])
+    manifests = [
+        dict(attachment_id=fid, ordinal=i, filename=entry["filename"], byte_size=entry["size"],
+             content_type=mime, content_hash=entry["digest"],
+             expires_at=datetime.fromtimestamp(entry["expires"], timezone.utc).isoformat())
+        for i, (fid, entry, mime, _body) in enumerate(eligible)
+    ]
+    enqueue(db, dispatch, dict(entry_id=qid), manifests)
+
+
+def _shared_tool_file(db, service, row, read_body):
+    from . import conversation_decisions as decisions, conversation_tool_delivery as tool_delivery
+    aid = row["question_id"][9:]
+    f = db.execute("SELECT * FROM conversation_tool_files WHERE id=?", (row["attachment_id"],)).fetchone()
+    if not f or f["state"] not in ("ready", "claimed") or f["expires"] <= actions._now().timestamp():
+        return
+    turn = db.execute(
+        """SELECT t.* FROM conversation_turns t
+           JOIN conversation_actions p ON p.turn=t.id
+           WHERE t.id=? AND t.state='answered' AND t.channel='telegram'
+             AND t.subject=? AND t.endpoint=? AND p.action_id=? AND p.state='completed'""",
+        (f["turn"], row["subject"], row["endpoint_id"], aid),
+    ).fetchone()
+    if not turn or not decisions.permitted(db, service, turn, {"audience": "telegram"}):
+        return
+    try:
+        dest = tool_file_target(db, service, turn)
+        if not dest or (dest["source"], dest["endpoint"], dest["proof"], dest["binding"]) != (
+            row["source"], row["endpoint_id"], row["pair_proof"], row["endpoint_hash"]
+        ):
+            return
+        entry = tool_delivery._entry(service, turn, f)
+        material = tool_delivery._materialize(db, service, turn, f, entry["host"])
+        mime = str(material["contentType"] or "").split(";", 1)[0].strip().lower()
+        if mime not in _TOOL_FILE_MIMES.get(row["host"], frozenset()):
+            return
+        manifest = _manifest(dict(
+            filename=material["filename"], content_type=mime, byte_size=entry["size"],
+            content_hash=material["sha256"],
+            expires_at=datetime.fromtimestamp(entry["expires"], timezone.utc).isoformat(),
+        ))
+        if row["resource_json"] != json.dumps(manifest, sort_keys=True):
+            return
+        if read_body:
+            manifest["contentBase64"] = material["contentBase64"]
+        return manifest
+    except (ValueError, PermissionError, KeyError):
+        return
+
+
 def _receipt(db, did):
-    row = db.execute("SELECT state,receipt FROM workspace_media_deliveries WHERE delivery_id=?", (did,)).fetchone()
-    if row["state"] in ("sent", "rejected", "unavailable", "unknown"):
-        params = (row["state"], row["receipt"], actions._now().timestamp(), did)
-        db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=?
-            WHERE proof=? AND kind='original' AND state='pending'""", params)
-        for table in ("conversation_actions", "conversation_effects"):
-            db.execute(f"""UPDATE {table} SET state=?,updated=? WHERE action_id IN
-                (SELECT action_id FROM conversation_item_receipts WHERE proof=? AND kind='original')""",
-                (row["state"], params[2], did))
+    row = db.execute(
+        """SELECT d.question_id,d.attachment_id,d.state,d.receipt,p.endpoint_id
+           FROM workspace_media_deliveries d JOIN workspace_query_destinations p USING(question_id)
+           WHERE d.delivery_id=?""",
+        (did,),
+    ).fetchone()
+    if not row or row["state"] not in ("sent", "rejected", "unavailable", "unknown"):
+        return
+    now_ts = actions._now().timestamp()
+    if row["question_id"].startswith("toolfile:"):
+        if row["state"] == "sent" and row["receipt"] is not None:
+            db.execute(
+                """UPDATE OR IGNORE conversation_tool_files SET state='sent',receipt=?
+                   WHERE id=? AND state IN ('ready','claimed')""",
+                (str(row["receipt"]), row["attachment_id"]),
+            )
+            db.execute(
+                """UPDATE conversation_item_receipts SET state='received',message_id=?,updated=?
+                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued')""",
+                (row["receipt"], now_ts, row["attachment_id"], row["endpoint_id"]),
+            )
+        else:
+            db.execute(
+                """UPDATE conversation_item_receipts SET state=?,updated=?
+                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued')""",
+                (row["state"], now_ts, row["attachment_id"], row["endpoint_id"]),
+            )
+        return
+    params = (row["state"], row["receipt"], now_ts, did)
+    db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=?
+        WHERE proof=? AND kind='original' AND state='pending'""", params)
+    for table in ("conversation_actions", "conversation_effects"):
+        db.execute(f"""UPDATE {table} SET state=?,updated=? WHERE action_id IN
+            (SELECT action_id FROM conversation_item_receipts WHERE proof=? AND kind='original')""",
+            (row["state"], params[2], did))
 
 
 def _handoff(db,row):
@@ -179,6 +317,8 @@ def _current(db,row,*,read_body,service):
         return None
     if row["question_id"].startswith("original:"):
         return _shared_original(db, service, row, read_body)
+    if row["question_id"].startswith("toolfile:"):
+        return _shared_tool_file(db, service, row, read_body)
     image=db.execute('''SELECT i.*,q.payload_json,q.text FROM timeline_attachments i
         JOIN agent_host_dispatches d ON d.dispatch_id=? AND d.user_subject=i.user_subject
             AND d.message_key=i.message_key AND d.agent_host=? AND d.instance_id=? AND d.origin_endpoint_id=?
@@ -228,7 +368,7 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
             (SELECT question_id FROM workspace_query_destinations WHERE subject=? AND host=? AND instance=? AND endpoint_key=? AND token_id=?) RETURNING delivery_id,question_id''',
             (now.isoformat(),subject,host,scope[1],endpoint,token))
         for did, qid in expired.fetchall():
-            if qid.startswith("original:"):
+            if qid.startswith(("original:", "toolfile:")):
                 _receipt(db, did)
         rows=db.execute(_JOIN+''' WHERE p.subject=? AND p.host=? AND p.instance=? AND p.endpoint_key=? AND p.token_id=?
             AND d.state IN ('pending','leased','retry_wait') AND d.due<=?
@@ -241,10 +381,10 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
                 continue
             if row['attempt']>=5 or not _current(db,row,read_body=False,service=service):
                 db.execute("UPDATE workspace_media_deliveries SET state='unavailable' WHERE delivery_id=?",(row['delivery_id'],))
-                if row["question_id"].startswith("original:"):
+                if row["question_id"].startswith(("original:", "toolfile:")):
                     _receipt(db, row["delivery_id"])
                 continue
-            if not row["question_id"].startswith("original:") and row['attempt']==0 and not _handoff(db,row):
+            if not row["question_id"].startswith(("original:", "toolfile:")) and row['attempt']==0 and not _handoff(db,row):
                 db.execute("UPDATE workspace_media_deliveries SET state='legacy' WHERE delivery_id=?",(row['delivery_id'],))
                 continue
             due=(now+timedelta(seconds=max(5,min(300,lease)))).isoformat()
@@ -263,9 +403,9 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
         if not row or tuple(row[x] for x in ('subject','host','instance','endpoint_key','token_id','pair_proof','attempt'))!=expected:
             return {key:False}
         if action=='ack':
-            shared = row["question_id"].startswith("original:")
+            shared = row["question_id"].startswith(("original:", "toolfile:"))
             if shared and receipt is not None and db.execute("""SELECT 1 FROM conversation_item_receipts
-                    WHERE endpoint=? AND message_id=? AND proof<>?""", (row["endpoint_id"], receipt, delivery_id)).fetchone():
+                    WHERE endpoint=? AND message_id=? AND (proof IS NULL OR proof<>?)""", (row["endpoint_id"], receipt, delivery_id)).fetchone():
                 return {key: False}
             settled = query.settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)
             if settled and shared:

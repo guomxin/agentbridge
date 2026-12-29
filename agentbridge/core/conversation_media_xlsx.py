@@ -41,7 +41,10 @@ PARTS = {
                           "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}coreProperties"),
 }
 MAX_SHEETS = 8
-MAX_ROWS = 32
+MAX_ROWS = 200
+MAX_TOTAL_CHARS = 64 * 1024
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_NUM_RE = re.compile(r"^-?(?:[0-9]+(?:\.[0-9]+)?|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 SHEETS = {f"xl/worksheets/sheet{i}.xml" for i in range(1, MAX_SHEETS + 1)}
 PARTS.update(dict.fromkeys(SHEETS, PARTS[SHEET]))
 REQUIRED = {MANIFEST, ROOT_REL, BOOK_REL, BOOK, SHEET}
@@ -66,7 +69,7 @@ def _xml(data):
     while stack:
         element, depth = stack.pop()
         count += 1
-        _require(depth <= 24 and count <= 2500 and len(element.attrib) <= 40)
+        _require(depth <= 24 and count <= 15000 and len(element.attrib) <= 40)
         tag = element.tag.rsplit("}", 1)[-1].lower()
         _require(tag not in {"f", "formula", "formula1", "formula2", "hyperlink", "hyperlinks", "oleobjects",
                              "externalreferences", "externalreference", "externalbook", "externaldata", "extlst",
@@ -87,16 +90,16 @@ def _archive(raw):
     parts = {}
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         entries = archive.infolist()
-        _require(len(entries) == n and sum(item.file_size for item in entries) <= 512 * 1024)
+        _require(len(entries) == n and sum(item.file_size for item in entries) <= 1024 * 1024)
         for item in entries:
             name = item.filename
             _require(name in REQUIRED | PARTS.keys() and name not in parts and name == item.orig_filename
                      and not item.extra and not item.comment and not item.flag_bits & ~0x800
                      and (item.external_attr >> 16) & 0o170000 in (0, 0o100000)
                      and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                     and 0 < item.file_size <= min(128 * 1024, item.compress_size * 100))
+                     and 0 < item.file_size <= min(512 * 1024, item.compress_size * 100))
             with archive.open(item) as source:
-                data = source.read(128 * 1024 + 1)
+                data = source.read(512 * 1024 + 1)
             _require(len(data) == item.file_size)
             parts[name] = _xml(data)
     _require(REQUIRED <= parts.keys())
@@ -158,39 +161,60 @@ def _package(parts):
 
 def _text(container):
     node, = container
-    _require(node.tag == MAIN + "t" and len(node) == 0 and not node.attrib and node.text)
+    _require(node.tag == MAIN + "t" and len(node) == 0 and set(node.attrib) <= {_XML_SPACE} and node.text)
     return node.text
 
 
 def _rows(sheet, strings):
     _require(all(node.tag in {MAIN + tag for tag in ("sheetPr", "dimension", "sheetViews", "sheetFormatPr",
-                                                      "sheetData", "pageMargins")} for node in sheet))
-    _require(not any(node.get("zeroHeight", "0") not in ("0", "false") for node in sheet.iter()))
+                                                      "cols", "sheetData", "pageMargins")} for node in sheet))
+    _require(not any(node.get("zeroHeight", "0") not in ("0", "false")
+                     or node.get("hidden", "0") not in ("0", "false") for node in sheet.iter()))
     rows, = sheet.findall(MAIN + "sheetData")
     _require(1 <= len(rows) <= MAX_ROWS + 1 and list(sheet.iter(MAIN + "row")) == list(rows)
              and len(list(sheet.iter(MAIN + "c"))) == sum(map(len, rows)))
     entries = []
     last = 0
+    total_chars = 0
     for row in rows:
         n = int(row.attrib["r"])
         _require(row.tag == MAIN + "row" and last < n <= 99999 and 1 <= len(row) <= 26
-                 and set(row.attrib) <= {"r", "spans"})
+                 and set(row.attrib) <= {"r", "spans", "ht", "customHeight", "s", "customFormat"})
         last = n
         cells = {}
         for cell in row:
             ref = cell.attrib["r"]
+            style = cell.get("s")
             _require(cell.tag == MAIN + "c" and re.fullmatch(r"[A-Z]" + str(n), ref)
-                     and ref[0] not in cells and cell.get("s", "0") == "0" and set(cell.attrib) <= {"r", "s", "t"})
+                     and ref[0] not in cells and (style is None or re.fullmatch(r"[0-9]{1,5}", style))
+                     and set(cell.attrib) <= {"r", "s", "t"})
+            if len(cell) == 0:
+                continue
             data, = cell
-            if cell.get("t") == "s":
-                _require(data.tag == MAIN + "v" and len(data) == 0 and re.fullmatch("[0-9]{1,4}", data.text))
+            ctype = cell.get("t")
+            if ctype == "s":
+                _require(data.tag == MAIN + "v" and len(data) == 0 and data.text is not None
+                         and re.fullmatch("[0-9]{1,5}", data.text))
                 value = strings[int(data.text)]
-            else:
-                _require(cell.get("t") == "inlineStr" and data.tag == MAIN + "is")
+            elif ctype == "inlineStr":
+                _require(data.tag == MAIN + "is")
                 value = _text(data)
+            elif ctype in (None, "n"):
+                _require(data.tag == MAIN + "v" and len(data) == 0 and data.text is not None
+                         and _NUM_RE.fullmatch(data.text.strip()))
+                value = data.text.strip()
+            elif ctype == "b":
+                _require(data.tag == MAIN + "v" and len(data) == 0 and data.text in ("0", "1"))
+                value = "TRUE" if data.text == "1" else "FALSE"
+            else:
+                raise ValueError("unsupported cell type")
             _require(0 < len(value) <= 256 and not re.search(r"[\x00-\x1f\x7f]", value))
+            total_chars += len(value)
+            _require(total_chars <= MAX_TOTAL_CHARS)
             cells[ref[0]] = value
-        entries.append((n, cells))
+        if cells:
+            entries.append((n, cells))
+    _require(bool(entries))
     return entries
 
 

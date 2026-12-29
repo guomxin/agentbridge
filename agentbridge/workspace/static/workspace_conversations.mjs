@@ -574,18 +574,27 @@ export function createConversations({document, $, state, api, getScope, reload, 
         if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
         choices.forEach(b => { b.disabled = true; });
         const scope = getScope();
+        let autoContinue = false;
         try {
           const action = kind === "confirm" ? "decideAction" : "cancelItem";
           const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:60000,
             body:{action, decision, ...await control.fields()}});
           if (scope.current() && response?.state === "unknown")
             toast("结果未知，请先核验原业务状态，勿重复操作。",true);
+          if (scope.current() && kind === "confirm" && decision === "confirm"
+              && response?.state === "completed" && response?.autoContinue === true)
+            autoContinue = true;
         } catch {
           if (scope.current()) toast("未能确认处理结果，请核对该项状态，勿重复操作。",true);
         }
         if (scope.current()) {
           if (historyPage && current()) $("#conversation-history").close();
           await refresh();
+          if (autoContinue && scope.current() && selected()?.available && !state.activeStreams.size
+              && !state.conversationBlocked && !state.hostBlocked && typeof executeChatMessage === "function") {
+            await executeChatMessage("继续", undefined, [], undefined, undefined, undefined, undefined, undefined,
+              state.conversation.context);
+          }
         }
       }
       if (!expired && item.state === "waiting") {

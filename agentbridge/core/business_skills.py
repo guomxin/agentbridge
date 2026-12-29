@@ -222,10 +222,10 @@ class SkillStore:
         return {**self.registry.items, **authored}
 
     def record_load(self, subject, sid, profile, resource, result, *, agent_host=None,
-                    accepted_level=None, skill_run=None):
+                    accepted_level=None, skill_run=None, connection=None):
         if result.get("status") == "succeeded" and resource != "SKILL.md":
             return  # Loading a reference does not trigger another assistant.
-        item = self.all_items().get(sid) if sid in self.registry.items or sid in self.config("user:" + subject)["value"] else None
+        item = self.all_items().get(sid) if sid in self.registry.items or sid in self.config("user:" + subject, connection)["value"] else None
         payload = {"skill_id": sid[:80], "name": item["manifest"]["name"] if item else "未知业务助手",
                    "profile": profile[:80], "status": result.get("status"),
                    "version": result.get("version"), "error_code": (result.get("error") or {}).get("code"),
@@ -241,7 +241,7 @@ class SkillStore:
             payload["skillRun"] = dict(skill_run)
         event_id = str(uuid4())
         dedupe = result.get("binding_id") or event_id
-        with self._connect() as db:
+        with store_transaction(self, connection) as db:
             db.execute("INSERT OR IGNORE INTO skill_load_events VALUES (?,?,?,?,?)",
                        (event_id, subject, dedupe, _json(payload), datetime.now(timezone.utc).isoformat()))
 

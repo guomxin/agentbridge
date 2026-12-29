@@ -140,7 +140,7 @@ export function createWorkspaceRequests({ fetch = globalThis.fetch, document, ge
         ...(skillTrial ? {skillTrial: skillTrialBinding(skillTrial)} : {}),
         ...(skillChoice ? {skillChoice: skillChoiceBinding(skillChoice)} : {}),
         attachments: attachments.map((item) => ({
-          type: item.mimeType === "application/pdf" || item.mimeType === XLSX ? "document" : "image",
+          type: item.mimeType?.startsWith("image/") ? "image" : "document",
           mimeType: item.mimeType,
           fileName: item.fileName,
           content: item.content,

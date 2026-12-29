@@ -59,8 +59,11 @@ def _definition(key):
                 "读取详情可能标为已读，须本人在卡上确认才提交。")
         if cap in prepare.SINGLES:
             fields.update(rowRef=_REF)
+            required = list(fields)
+            if cap != "oa.meeting.reply.prepare":
+                fields["opinion"] = dict(type="string", minLength=1, maxLength=1000)
             return catalog._tool(key, label(cap) + "，选同一待办清单的一项。" + note,
-                                 list(fields), **fields)
+                                 required, **fields)
         schema = PENDING_BATCH_INPUT_SCHEMA["properties"]
         fields.update(rowRefs=dict(type="array", items=_REF, minItems=1, maxItems=100),
                       keyword=schema["keyword"], max_items=schema["max_items"])
@@ -192,7 +195,10 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
     from . import conversation_tools as native
     source, selected = _selection(key, args, state)
     if preview:
-        return dict(status="succeeded", result=dict(items=_display(selected), preview=True, submitted=False))
+        preview_result = dict(items=_display(selected), preview=True, submitted=False)
+        if args.get("opinion"):
+            preview_result["opinion"] = args["opinion"]
+        return dict(status="succeeded", result=preview_result)
     owner, aid = row["subject"], state.get("actionId")
     _require(aid)
     registration = service.require_host_registration(user_subject=owner, agent_host=host["agentHost"],
@@ -208,6 +214,8 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
             operation = source["operation"]
             keys = {v["affair_id"]: actions._target_key(operation, v) for v in source["original"]["items"]}
             request = dict(operationId=operation, requestKey=aid, targetKeys=[keys[i["resource_ref"]] for i in selected])
+            if args.get("opinion") and PENDING[key] in prepare.SINGLES and PENDING[key] != "oa.meeting.reply.prepare":
+                request["opinion"] = args["opinion"]
             receipt = actions._queue_preparation(service, owner, source["task"], request, workspace, db)
             if receipt["status"] != "queued":
                 return dict(status="unavailable", submitted=False)

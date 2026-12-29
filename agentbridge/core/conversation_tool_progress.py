@@ -28,10 +28,17 @@ _READS = {
 _SNAPSHOTS = _READS | {
     "oa_workflow_pending_list", "oa_workflow_sent_list", "oa_workflow_done_list", "oa_workflow_tracked_list",
     "oa_meeting_room_availability_list", "oa_meeting_room_my_applications_list",
+    "oa_addressbook_department_members", "oa_addressbook_group_list", "oa_addressbook_group_members",
+    "oa_addressbook_organization_tree", "oa_addressbook_person_get", "oa_addressbook_person_search",
+    "oa_addressbook_private_contact_get", "oa_addressbook_private_contact_search",
+    "oa_certificate_search", "oa_template_list", "oa_observation_progress",
     "taihua_work_log_my_list", "taihua_work_log_team_list", "smartlight_asset_search",
     "smartlight_asset_detail", "smartlight_energy_analysis", "smartlight_energy_record_list",
-    "smartlight_inspection_log_list", "smartlight_inspection_task_list", "smartlight_lamp_alarm_list",
-    "smartlight_lamp_alarm_analysis", "smartlight_lamp_status_list", "smartlight_lamppost_list",
+    "smartlight_inspection_log_list", "smartlight_inspection_task_list", "smartlight_inspection_task_detail",
+    "smartlight_lamp_alarm_list", "smartlight_lamp_alarm_analysis", "smartlight_lamp_status_list",
+    "smartlight_lamppost_list", "smartlight_rtu_leakage_alarm_list", "smartlight_rtu_leakage_analysis",
+    "smartlight_off_hours_current_list", "smartlight_rtu_survey_records", "smartlight_lamp_survey_records",
+    "smartlight_alarm_remark_get", "yuque_document_read",
 }
 _RESUME = re.compile(r"(?:请)?(?:接着|继续)(?:刚才的?|上一轮的?|上次的?)?(?:只读)?分析[。！!]?")
 _RTU = "smartlight_rtu_status_list"

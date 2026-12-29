@@ -68,15 +68,15 @@ def continuous(db, subject, grant, original, permissions, required):
     return revision == grant["revision"] and permissions == catalog.digest(grant["permissions"])
 
 
-def renew(db, service, row, record, options, stamps):
+def renew(db, service, row, record, options, stamps, *, allow_same_principal=False):
     """Reauthorize only an already presented answer and a fresh projection."""
-    if (row["state"] != "answered" or options.get("toolReceiptVersion") != 2 or options["historySources"]
+    if (row["state"] != "answered" or options.get("toolReceiptVersion") != 2
             or not enabled("presentation-use") or not enabled("derived-read")):
         return
     tid, subject = row["id"], row["subject"]
     from .conversation_tool_resources import projections
     from .conversation_tool_progress import _SNAPSHOTS
-    value = projections(db, service, row)
+    value = projections(db, service, row, allow_same_principal=allow_same_principal)
     if value:
         # Never use proof of a subset of calls to renew a complete answer.
         host = value["binding"]
@@ -92,6 +92,8 @@ def renew(db, service, row, record, options, stamps):
         origin = conv.endpoints(db, subject)[row["endpoint"]]
         catalog.verify(service, subject, host, origin["credential"])
         return value
+    if options["historySources"]:
+        return
     saved = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=? AND expires>?", (tid, time.time())).fetchone()
     if not saved:
         return
@@ -104,10 +106,17 @@ def renew(db, service, row, record, options, stamps):
             or not presentation.origin(db, row)):
         return
     grant = service.user_grants.get(subject)
-    if (not continuous(db, subject, grant, value["grant"], proof["permissions"],
-                       {p for _, _, p in proof["requirements"]["reads"]})
-            or proof["requirements"] != _requirements(db, service, row, record, value)):
+    req = _requirements(db, service, row, record, value)
+    if not continuous(db, subject, grant, value["grant"], proof["permissions"],
+                      {p for _, _, p in proof["requirements"]["reads"]}):
         return
+    if proof["requirements"] != req:
+        if not (allow_same_principal and req is not None
+                and proof["requirements"].get("reads") == req.get("reads")
+                and store._same_principal_generation(
+                    service, subject, conv.endpoints(db, subject)[row["endpoint"]]["credential"],
+                    store.scope_of(record["session_pin"]), proof["requirements"].get("session"))):
+            return
     host = value["binding"]
     if not any(rule.get("links") and catalog.digest(rule) == record["route_hash"]
                for rule in catalog.approved(subject, host)):

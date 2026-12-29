@@ -85,7 +85,10 @@ def test_expiry_cannot_rebind_an_inherited_read(lab, monkeypatch):
     monkeypatch.setattr(adapter, "invoke_capability", invoke)
     assert op("toolStep", **_request(op, view, RTU))["mode"] == "stop"
     invoke.assert_called_once()
-    assert not visible()
+    # The inherited in-flight turn stops and never rebinds, while the earlier
+    # answered turn remains visible under same-principal cookie expiry.
+    shown = visible()
+    assert "没有匹配的设备。" in shown and "继续查看刚才的设备" not in shown
     with service.workspace._connect() as db:
         assert db.execute("SELECT count(DISTINCT session_pin) FROM conversation_tool_runs").fetchone()[0] == 1
 

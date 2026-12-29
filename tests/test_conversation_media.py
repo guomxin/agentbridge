@@ -107,13 +107,21 @@ def test_source_changes_invalidate_history_and_never_select_a_same_named_replace
             )
         if fault == "expired":
             db.execute("UPDATE conversation_media_refs SET expires=0 WHERE id=?", (ref,))
+            media.sweep(db)
         if fault == "replaced":
             db.execute("UPDATE conversation_media_bytes SET body=? WHERE ref=?", (pdf("FORGED!"), ref))
         if fault == "unpair":
             chat.routes["pi"]["generation"] = "new"
     if fault == "clear":
         chat.management("clear")
-    assert "ONLY IN FIRST" not in str(visible(chat))
+    if fault == "expired":
+        # Natural 24h expiry purges binary bytes and blocks re-reading, but preserves answered Q&A text.
+        assert "ONLY IN FIRST" in str(visible(chat))
+        with chat.store._connect() as db:
+            assert not db.execute("SELECT 1 FROM conversation_media_bytes WHERE ref=?", (ref,)).fetchone()
+            assert db.execute("SELECT state FROM conversation_media_refs WHERE id=?", (ref,)).fetchone()[0] == "expired"
+    else:
+        assert "ONLY IN FIRST" not in str(visible(chat))
     if fault not in ("unpair", "clear"):
         answer = send(chat, 30, "提取第一个文件第 1 页", host="nanobot")
         assert media.UNAVAILABLE in answer["directReply"]

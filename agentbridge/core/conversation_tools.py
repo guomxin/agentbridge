@@ -724,6 +724,13 @@ def resolve(store, service, host, token, claim):
         if db.execute("""SELECT 1 FROM conversation_tool_calls WHERE turn=?
                          AND name GLOB ? AND state='done'""", (tid, change.domain + "_*")).fetchone():
             raise PermissionError
+        if db.execute("""SELECT 1 FROM conversation_provenance p
+                         LEFT JOIN conversation_tool_runs r ON r.turn=p.source
+                         LEFT JOIN conversation_tool_links l ON l.turn=p.source AND l.domain=?
+                         WHERE p.turn=? AND p.source<>?
+                           AND (r.session_pin LIKE ? OR l.turn IS NOT NULL)""",
+                      (change.domain, tid, tid, change.domain + ":%")).fetchone():
+            raise PermissionError
         primary = db.execute("""UPDATE conversation_tool_runs SET session_pin=?
                                 WHERE turn=? AND session_pin=?""", (change.current, tid, change.previous))
         if not primary.rowcount:

@@ -149,8 +149,16 @@ def test_explicit_method_choice_overrides_default_without_auto_loading(client, m
     choice = dict(skill_id=method["id"], profile="use", version=method["version"])
     with store_transaction(client.store) as db:
         decisions.set_preference(db, OWNER, client.cid, choice)
-    monkeypatch.setattr(conversation_skills, "_load", _forbidden)
+    if disabled:
+        monkeypatch.setattr(conversation_skills, "_load", _forbidden)
     view = client.open("查询照明告警", choice={"disabled": True} if disabled else choice)["toolSession"]
     assert ("本轮选择助手 " + method["id"] + "@" + method["version"] in view["system"]) is not disabled
     assert "偏好助手 " not in view["system"] and not view["groups"]
     assert "smartlight_alarm_list" in {t["name"] for t in view["tools"]}
+    if not disabled:
+        assert "已授权只读方法说明" in view["system"]
+    # Conversation default preference (without explicit per-turn choice) still never auto-loads.
+    client.finish("已核对。")
+    monkeypatch.setattr(conversation_skills, "_load", _forbidden)
+    pref_view = client.open("查询照明告警")["toolSession"]
+    assert "偏好助手 " + method["id"] + "@" + method["version"] in pref_view["system"]

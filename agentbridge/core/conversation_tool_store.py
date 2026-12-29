@@ -263,7 +263,115 @@ def evidence(db, record, answer):
                            steps, calls, documents, answer])
 
 
-def permitted(db, service, cur, options, proofs):
+def _session_history_matches(service, subject, domain, predicate):
+    """Verify same-principal session continuity backwards via audited session_events."""
+    session = service.sessions.find(user_subject=subject, system_id=domain)
+    if not session:
+        return False
+    sid = session.get("session_id")
+    expected = session.get("expected_principal_ref")
+    principal = session.get("downstream_principal_ref")
+    cur_state = session.get("state")
+    cur_gen = session.get("authority_generation")
+    if (not sid or not expected or principal != expected
+            or cur_state not in ("active", "expired", "awaiting_login")
+            or type(cur_gen) is not int or cur_gen < 0):
+        return False
+    if predicate(sid, cur_state, expected, principal, cur_gen):
+        return True
+    with service.sessions._connect() as sdb:
+        events = sdb.execute(
+            """SELECT previous_state, new_state, source FROM session_events
+               WHERE session_id=? AND user_subject=? AND system_id=?
+                 AND event_type='state_changed'
+               ORDER BY created_at DESC, rowid DESC""",
+            (sid, subject, domain),
+        ).fetchall()
+    for ev in events:
+        if (ev["source"] in ("admin_rebind", "identity_validation")
+                or ev["new_state"] != cur_state
+                or ev["previous_state"] == "quarantined"
+                or ev["new_state"] == "quarantined"):
+            return False
+        cur_state = ev["previous_state"]
+        cur_gen -= 1
+        if cur_gen < 0:
+            return False
+        if predicate(sid, cur_state, expected, principal, cur_gen):
+            return True
+    return False
+
+
+def _same_principal_pin(service, subject, identity, scope, recorded_pin, *, grant_revision=None):
+    """Allow answered history text across same-principal cookie expiry/re-login, never rebind/revocation."""
+    from hashlib import sha256
+    domain = scope_domain(scope)
+    if domain not in ("smartlight", "taihua", "oa", "yuque"):
+        return False
+    if domain == "yuque":
+        service.user_grants.require(subject, "yuque.content.read")
+        conversation_tasks._authorize(service, subject, identity, {"yuque:read"})
+    elif domain in ("smartlight", "taihua"):
+        conversation_tasks._authorize(service, subject, identity, {domain + ":read"})
+        service.user_grants.require_tool(subject, domain + "_session_status", {})
+    grant = service.user_grants.get(subject)
+    if not grant:
+        return False
+    rev = grant["revision"] if grant_revision is None else grant_revision
+
+    def _matches(sid, state, expected, principal, gen):
+        if state != "active" or gen < 1:
+            return False
+        if domain == "yuque":
+            payload = [subject, "yuque", sid, state, expected, principal, gen]
+        else:
+            payload = [subject, domain, rev, sid, state, expected, principal, gen]
+        return sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest() == recorded_pin
+
+    return _session_history_matches(service, subject, domain, _matches)
+
+
+def _same_principal_generation(service, subject, identity, domain, recorded_generation):
+    """Match a revision-0 projection generation across audited same-principal session transitions."""
+    from hashlib import sha256
+    if domain not in ("smartlight", "taihua", "oa", "yuque"):
+        return False
+    if domain == "yuque":
+        service.user_grants.require(subject, "yuque.content.read")
+        conversation_tasks._authorize(service, subject, identity, {"yuque:read"})
+    elif domain in ("smartlight", "taihua"):
+        conversation_tasks._authorize(service, subject, identity, {domain + ":read"})
+        service.user_grants.require_tool(subject, domain + "_session_status", {})
+    elif domain == "oa":
+        try:
+            conversation_tasks._authorize(service, subject, identity, {"oa:read"})
+        except PermissionError:
+            conversation_tasks._authorize(service, subject, identity, {"oa:read:addressbook"})
+        service.user_grants.require_tool(subject, "oa_session_status", {})
+
+    def _matches(sid, state, expected, principal, gen):
+        if state != "active" or gen < 1:
+            return False
+        payload = [subject, domain, 0, sid, state, expected, principal, gen]
+        return sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest() == recorded_generation
+
+    return _session_history_matches(service, subject, domain, _matches)
+
+
+def _is_tool_free_answered(db, tid, record):
+    if record["session_pin"] is not None:
+        return False
+    return not db.execute(
+        """SELECT 1 FROM conversation_tool_calls WHERE turn=?1
+           UNION ALL SELECT 1 FROM conversation_tool_links WHERE turn=?1
+           UNION ALL SELECT 1 FROM conversation_tool_files WHERE turn=?1
+           UNION ALL SELECT 1 FROM conversation_actions WHERE turn=?1
+           LIMIT 1""",
+        (tid,),
+    ).fetchone()
+
+
+def permitted(db, service, cur, options, proofs, *, strict=False):
     tid = cur["id"]
     record = run(db, tid)
     if record is None:
@@ -306,16 +414,21 @@ def permitted(db, service, cur, options, proofs):
         stamps = service.skill_catalog_stamps(subject)
         if (options["toolStamp"] != catalog.digest(stamps)
                 and options["toolStamp"] != catalog.digest(stamps["permissionVersion"])):
+            if not strict and cur["state"] == "answered" and _is_tool_free_answered(db, tid, record) and service.user_grants.get(subject):
+                return True
             from .conversation_tool_revalidation import renew
-            return bool(renew(db, service, cur, record, options, stamps))
+            return bool(renew(db, service, cur, record, options, stamps,
+                              allow_same_principal=not strict and cur["state"] == "answered"))
         from .conversation_tool_links import dependencies
         for name, key, stamp in dependencies(db, tid):
-            if (catalog.domain(key) != (scope_domain(name) if multi else name)
-                    or catalog.pin(service, subject, identity, name, route["hostType"]) != stamp):
+            if catalog.domain(key) != (scope_domain(name) if multi else name):
                 return False
             if name == "oa":
                 from .conversation_tool_oa import _scope
                 conversation_tasks._authorize(service, subject, identity, {_scope(key)})
+            if catalog.pin(service, subject, identity, name, route["hostType"]) != stamp:
+                if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, name, stamp):
+                    return False
         if record["session_pin"] is not None:
             scope = scope_of(record["session_pin"])
             expected = catalog.pin(service, subject, identity, scope, route["hostType"])
@@ -324,8 +437,10 @@ def permitted(db, service, cur, options, proofs):
                 names = db.execute("SELECT DISTINCT name FROM conversation_tool_calls WHERE turn=?", (tid,))
                 scopes = {_scope(r[0]) for r in names if catalog.domain(r[0]) == "oa"}
                 conversation_tasks._authorize(service, subject, identity, scopes)
-            if record["session_pin"].split(":", 1)[-1] != expected:
-                return False
+            recorded = record["session_pin"].split(":", 1)[-1]
+            if recorded != expected:
+                if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, scope, recorded):
+                    return False
         return True
     except Exception:
         return False

@@ -125,7 +125,7 @@ export function createMemory({document, $, state, api, getScope, refresh}) {
     if (data.currentProject) scopes.project="本项目的关联会话";
     const target=select("范围",scopes,project ? "project" : undefined);
     const audience=select("可用入口",hasPrivate() ? audiences : {web:audiences.web},
-      hasPrivate() ? item?.audience || "web" : "web");
+      hasPrivate() ? item?.audience || "both" : "web");
     const days=select("有效期",Object.fromEntries(data.days.map(d=>[d,d+" 天"])), "30");
     box.append(named("用途",field),valueSlot);
     if (!item && !project) box.append(named("会话范围",target));

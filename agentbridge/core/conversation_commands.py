@@ -123,32 +123,75 @@ def resolve(store, service, host, token, claim, still_active):
         question = {"list": "选择事项", "show": "查看原任务", "cancel": "取消原任务"}[action]
     result = tasks.route(service, subject, token, host, claim, {"status": "ordinary"},
                          {"items": []}, question, None, still_active)
-    if action == "list" and (not result or "没有待处理" in result.get("reply", "") or result.get("reason") == "task_empty"):
+    if action == "list":
+        import json as _json
         import time as _time
         from . import conversation_actions as actions
-        with store._connect() as db:
-            db.execute("BEGIN")
+        from .store_transactions import store_transaction
+        has_legacy_menu = bool(result and result.get("reason") == "task_menu")
+        with store_transaction(store) as db:
+            seen_task_ids = set()
+            if has_legacy_menu:
+                menu_json = db.execute(
+                    "SELECT json_extract(options,'$.taskMenu') FROM conversation_turn_contexts WHERE turn=?",
+                    (row["id"],),
+                ).fetchone()
+                if menu_json and menu_json[0]:
+                    menu_data = _json.loads(menu_json[0])
+                    tickets = [pair[0] for pair in (menu_data.get("entries") or {}).values() if pair]
+                    if tickets:
+                        placeholders = ",".join("?" for _ in tickets)
+                        for (tid,) in db.execute(
+                            f"""SELECT DISTINCT l.task_id FROM conversation_turns t
+                                JOIN conversation_task_turns l ON l.turn=t.id
+                                WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket IN ({placeholders})""",
+                            (subject, row["conversation"], row["epoch"], *tickets),
+                        ).fetchall():
+                            seen_task_ids.add(tid)
             pending_rows = db.execute(
-                """SELECT a.*, t.id AS turn_id, t.subject, t.conversation, t.epoch FROM conversation_actions a
+                """SELECT a.*, v.sealed AS output, t.id AS turn_id, t.subject, t.conversation, t.epoch
+                   FROM conversation_actions a
                    JOIN conversation_turns t ON t.id=a.turn
+                   LEFT JOIN conversation_result_versions v ON v.turn=a.turn AND v.call_id=a.call_id
+                     AND v.result_id=a.action_id AND v.version=a.revision AND v.slot=1
                    WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.state='answered'
                      AND a.state='waiting' AND a.expires>? AND a.kind IN ('card','login','confirm','cancellation')
-                   ORDER BY a.created DESC LIMIT 5""",
+                   ORDER BY a.created DESC LIMIT 10""",
                 (subject, row["conversation"], row["epoch"], _time.time()),
             ).fetchall()
-            if pending_rows:
-                lines = []
-                for idx, a in enumerate(pending_rows, 1):
-                    info = actions.describe(service, a)
-                    label = info.get("title") or a["kind"]
-                    if a["task_id"]:
-                        try:
-                            tdesc = tasks.describe(db, service, dict(id=a["turn_id"], subject=a["subject"],
-                                                   conversation=a["conversation"], epoch=a["epoch"]), task_id=a["task_id"])
-                            label = f"{tdesc['title']}（编号 {tdesc['code']}）"
-                        except PermissionError:
-                            pass
-                    lines.append(f"{idx}. {label}")
-                return direct("本会话有以下待处理事项，请在安全卡片或工作台原会话继续：\n" + "\n".join(lines),
+            extra_lines = []
+            for a in pending_rows:
+                tid = a["task_id"]
+                if tid and tid in seen_task_ids:
+                    continue
+                if tid:
+                    seen_task_ids.add(tid)
+                info = actions.describe(service, a)
+                label = info.get("title") or a["kind"]
+                if tid:
+                    try:
+                        tdesc = tasks.describe(db, service, dict(id=a["turn_id"], subject=a["subject"],
+                                               conversation=a["conversation"], epoch=a["epoch"]), task_id=tid)
+                        label = f"{tdesc['title']}（编号 {tdesc['code']}）"
+                    except PermissionError:
+                        pass
+                extra_lines.append(label)
+                if len(extra_lines) >= 5:
+                    break
+            if extra_lines:
+                if has_legacy_menu:
+                    start_idx = len(menu_data.get("entries") or {}) + 1 if menu_json and menu_json[0] else 1
+                    merged = (
+                        result["reply"]
+                        + "\n\n另有以下待确认或待办理事项（请在安全卡片或工作台原会话处理）：\n"
+                        + "\n".join(f"{start_idx + i}. {label}" for i, label in enumerate(extra_lines))
+                    )
+                    db.execute(
+                        "UPDATE conversation_turn_contexts SET options=json_set(options,'$.taskMenu.answer',?) WHERE turn=?",
+                        (conv.digest(merged), row["id"]),
+                    )
+                    return {**result, "reply": merged}
+                numbered = "\n".join(f"{idx}. {label}" for idx, label in enumerate(extra_lines, 1))
+                return direct("本会话有以下待处理事项，请在安全卡片或工作台原会话继续：\n" + numbered,
                               "continue", "task_status", purpose="task")
     return result or deny()

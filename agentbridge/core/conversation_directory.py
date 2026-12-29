@@ -299,7 +299,7 @@ def directory(db, subject, routes, body, service):
     for row in rows:
         cid = row["id"]
         if not conv.available(db, cid, routes) or not any(
-            routes[e]["channel"] == "web" for e in conv.members(db, cid)
+            routes.get(e, {}).get("channel") == "web" for e in conv.members(db, cid)
         ):
             continue
         hit = None
@@ -338,7 +338,7 @@ def owner(db, subject, routes, item):
     if (
         not row
         or not conv.available(db, row["id"], routes)
-        or not any(routes[e]["channel"] == "web" for e in conv.members(db, row["id"]))
+        or not any(routes.get(e, {}).get("channel") == "web" for e in conv.members(db, row["id"]))
     ):
         conv.changed()
     return row

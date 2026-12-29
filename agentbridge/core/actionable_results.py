@@ -1086,6 +1086,11 @@ def _queue_preparation(service, subject, source_task_id, body, workspace, connec
     bundle = skill_bundle(binding)
     capability = selected[0]["display_summary"]["prepare_capability"] if profile == "single" else PENDING_BATCH_PREPARE_CAPABILITY
     arguments = {"affair_id": affair_ids[0]} if profile == "single" else {"affair_ids": affair_ids, "max_items": len(affair_ids)}
+    if profile == "single" and capability != "oa.meeting.reply.prepare" and body.get("opinion") is not None:
+        opinion_text = body["opinion"].strip() if isinstance(body["opinion"], str) else ""
+        if not opinion_text or len(opinion_text) > 1000 or "\x00" in opinion_text:
+            _fail("ACTION_REQUEST_INVALID", "预填处理意见长度须在 1 至 1000 字之间。")
+        arguments["opinion"] = opinion_text
     command = {"kind": COMMAND_KIND, "commandKey": str(uuid4()), "requestIdentity": request_identity,
         "sourceTaskId": source_task_id, "operationIdSource": operation["operation_id"], "sourceHash": _hash(pending),
         "selectedItems": selected, "affairIds": affair_ids, "capabilityName": capability,

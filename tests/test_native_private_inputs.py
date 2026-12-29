@@ -349,8 +349,10 @@ def test_inert_document_allowlist_and_bounded_decoding():
         assert media._name(name, mime) == name
         msg = dict(document=dict(file_id="file", file_name=name, mime_type=mime))
         assert shared_intake(msg)[0]["extendedMedia"] is True
+        prepared = media.prepare([attachment(b"ok", name, mime)])
+        assert prepared[0]["content_type"] == mime and prepared[0]["filename"] == name
         with pytest.raises(media.Refused):
-            media.prepare([attachment(b"ok", name, mime)])
+            media.prepare([attachment(b"\x00binary", name, mime)])
     assert shared_intake({"sticker": dict(is_animated=False, is_video=False)})[0]["extendedMedia"]
     assert shared_intake({"sticker": dict(is_animated=True, is_video=False)})[0]["kind"] == "unsupported"
     with pytest.raises(media.Refused):

@@ -126,12 +126,24 @@ def _revoke(db, ref):
     conv.stop_turns(db, "id IN (SELECT turn FROM conversation_media_uses WHERE ref=?)", (ref,), revoke=True)
 
 
+def _expire(db, ref):
+    """Delete expired binary bytes after 24h retention while preserving answered Q&A text."""
+    db.execute("DELETE FROM conversation_media_bytes WHERE ref=?", (ref,))
+    db.execute("UPDATE conversation_media_refs SET state='expired' WHERE id=? AND state='ready'", (ref,))
+
+
 def sweep(db, now=None):
     now = time.time() if now is None else now
     for (ref,) in db.execute(
         """SELECT r.id FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
-            WHERE r.state!='revoked' AND (r.expires<=? OR t.state='stopped'
-            OR r.state='pending' AND (t.state='answered' OR t.deadline<=?)) LIMIT 128""",
+            WHERE r.state='ready' AND r.expires<=? AND t.state='answered' LIMIT 128""",
+        (now,),
+    ).fetchall():
+        _expire(db, ref)
+    for (ref,) in db.execute(
+        """SELECT r.id FROM conversation_media_refs r JOIN conversation_turns t ON t.id=r.turn
+            WHERE r.state NOT IN ('revoked','expired') AND (t.state='stopped'
+            OR r.state='pending' AND (r.expires<=? OR t.state='answered' OR t.deadline<=?)) LIMIT 128""",
         (now, now),
     ).fetchall():
         _revoke(db, ref)
@@ -194,7 +206,7 @@ def _run(body, mime, page, op):
 
 def _name(value, mime, *, web=False):
     if (not isinstance(value, str) or not isinstance(mime, str)
-            or mime not in FORMATS and not (web and mime == xlsx.MIME) and not (not web and mime in TEXT_TYPES)):
+            or mime not in FORMATS and mime not in TEXT_TYPES and not (web and mime == xlsx.MIME)):
         raise Refused(ERRORS["type"])
     name = unicodedata.normalize("NFC", value.strip())
     if (
@@ -245,6 +257,17 @@ def prepare(attachments):
             entry = dict(ordinal=i, content_type=xlsx.MIME, body=raw, content_hash=_hash(raw))
         else:
             entry = _prepared_attachment(value, i, allow_documents=True)
+            if entry["content_type"] in TEXT_TYPES:
+                raw = entry["body"]
+                if (b"\x00" in raw or raw.startswith((b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"PK\x03\x04"))
+                        or (raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP")):
+                    raise Refused(ERRORS["invalid"])
+                try:
+                    decoded = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise Refused(ERRORS["invalid"]) from None
+                if not decoded.strip():
+                    raise Refused(ERRORS["invalid"])
         body = entry["body"]
         if len(body) > MAX_BYTES or sum(len(f["body"]) for f in prepared) + len(body) > MAX_TOTAL:
             raise Refused(ERRORS["size"])
@@ -339,7 +362,6 @@ def web_upload(db, turn, route, files):
     row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()
     if any(item["content_type"] in EXTENDED for item in files):
         if (row["channel"] != "web" or row["endpoint"] != route["id"]
-                or any(item["content_type"] in TEXT_TYPES for item in files)
                 or not webp_allowed(db, row["subject"], route)):
             raise Refused(ERRORS["type"])
     if any(item["content_type"] == xlsx.MIME for item in files):
@@ -464,26 +486,27 @@ def telegram_part(db, row, data, route):
     return True
 
 
-def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, caption=False):
+def _source(db, row, *, slot=None, ref=None, pending=False, removing=False, caption=False, allow_expired=False):
+    state_clause = "r.state IN ('ready','expired')" if allow_expired and not pending else "r.state=? AND r.expires>?"
+    params = [
+        row["subject"],
+        row["conversation"],
+        row["epoch"],
+        ref,
+        slot,
+    ]
+    if not (allow_expired and not pending):
+        params.extend(("pending" if pending else "ready", time.time()))
+    params.extend(("running" if pending else "answered", row["id"] if caption or pending else None))
     source = db.execute(
-        """SELECT r.*,t.ticket,t.endpoint,t.state AS turn_state,t.host,t.channel,
+        f"""SELECT r.*,t.ticket,t.endpoint,t.state AS turn_state,t.host,t.channel,
         o.generation,o.album,o.platform_message FROM conversation_media_refs r
         JOIN conversation_media_origins o ON r.turn=o.turn JOIN conversation_turns t ON t.id=r.turn
         JOIN conversation_members m ON t.conversation=m.conversation AND t.endpoint=m.endpoint
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND r.subject=t.subject AND r.conversation=t.conversation
-        AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND r.expires>?
-        AND r.state=? AND (t.state=? OR (t.id=? AND t.state IN ('queued','running')))""",
-        (
-            row["subject"],
-            row["conversation"],
-            row["epoch"],
-            ref,
-            slot,
-            time.time(),
-            "pending" if pending else "ready",
-            "running" if pending else "answered",
-            row["id"] if caption or pending else None,
-        ),
+        AND r.epoch=t.epoch AND o.generation=m.generation AND (r.id=? OR r.slot=?) AND {state_clause}
+        AND (t.state=? OR (t.id=? AND t.state IN ('queued','running')))""",
+        tuple(params),
     ).fetchone()
     if not source:
         raise Refused.source_unavailable()
@@ -526,9 +549,9 @@ def valid(db, row, cache=None):
                 if not available(row) or not db.execute("""SELECT 1 FROM conversation_actions a
                         JOIN conversation_turns t ON t.id=a.turn WHERE a.action_id=? AND a.state='completed'
                         AND a.sealed IS NULL AND t.state='answered' AND t.conversation=? AND t.epoch=?
-                        AND t.subject=? AND t.host=? AND t.instance=? AND (a.expires>? OR ?='answered')""",
+                        AND t.subject=? AND (a.expires>? OR ?='answered')""",
                         (proof["action"], row["conversation"], row["epoch"], row["subject"],
-                         row["host"], row["instance"], time.time(), row["state"])).fetchone():
+                         time.time(), row["state"])).fetchone():
                     return False
             if use["purpose"] in ("lookup-offer", "lookup"):
                 from . import conversation_media_lookup
@@ -543,7 +566,8 @@ def valid(db, row, cache=None):
                         return False
             if use["purpose"] == "local" and not enabled("extraction"):
                 return False
-            item = _source(db, row, ref=use["ref"], caption=use["purpose"] in ("lookup-offer", "proposal"))
+            item = _source(db, row, ref=use["ref"], caption=use["purpose"] in ("lookup-offer", "proposal"),
+                           allow_expired=row["state"] == "answered")
             if item["mime"] in EXTENDED and use["purpose"] == "model":
                 route = conv.endpoints(db, row["subject"]).get(row["endpoint"])
                 approved = conv.approved_tool_route(db, row["subject"], route, "files",
@@ -557,9 +581,17 @@ def valid(db, row, cache=None):
                 return False
             if item["sha"] != use["source_sha"] or not 0 <= use["page"] <= item["pages"]:
                 return False
-            key = ("file-verified", item["id"], item["sha"], item["size"])
+            expired = item["state"] == "expired" or item["expires"] <= time.time()
+            key = ("file-verified", item["id"], item["sha"], item["size"], expired)
             if key not in cache:
-                _read(db, item)
+                if expired:
+                    # Naturally expired attachments keep answered Q&A text after bytes
+                    # are swept, but any remaining bytes must still match the original SHA.
+                    data = db.execute("SELECT body FROM conversation_media_bytes WHERE ref=?", (item["id"],)).fetchone()
+                    if data and (len(data[0]) != item["size"] or _hash(data[0]) != item["sha"]):
+                        raise Refused.source_unavailable()
+                else:
+                    _read(db, item)
                 cache[key] = True
     except Refused:
         return False

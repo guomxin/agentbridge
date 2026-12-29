@@ -107,6 +107,17 @@ def test_reauthorization_requires_continuity_and_original_receipts(reads, monkey
         item = service.sessions.find(user_subject=OWNER, system_id="smartlight")
         service.sessions.mark_expired(item["session_id"])
         service.sessions.activate(item["session_id"], observed_principal_ref=OWNER)
+        # Same-principal re-login preserves answered Q&A text while strictly invalidating
+        # old operation/projection handles (old resultRef and list_results).
+        assert ANSWER in reads.visible()
+        op, view = reads.start("openclaw-telegram", "找之前的记录。")
+        assert ANSWER in str(view["toolSession"]["history"])
+        assert old not in str(view)
+        view, (listed, stale) = _group(op, view, ("list_results", {}), ("read_result", dict(resultRef=old)))
+        assert not listed["result"]["items"]
+        assert stale["status"] == "invalid_arguments" and stale["executed"] is False
+        assert len(reads.calls) == 1
+        return
     elif scenario == "catalog_change":
         stamps = service.skill_catalog_stamps(OWNER)
         monkeypatch.setattr(service, "skill_catalog_stamps", lambda _: dict(stamps, catalogVersion="changed"))

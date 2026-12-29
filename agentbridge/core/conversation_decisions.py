@@ -196,7 +196,8 @@ def _check_single_permitted(db, service, cur, cache):
         except (TypeError, ValueError):
             return False, ()
 
-    if not tool_store.permitted(db, service, cur, options, prov_rows):
+    if not tool_store.permitted(db, service, cur, options, prov_rows,
+                                strict=bool(cache.get("strictSelf") and cache.get("strictTurn") == cur["id"])):
         return False, ()
     if "methodBindings" in options:
         methods = options["methodBindings"]
@@ -444,7 +445,8 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
         frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (tid,)).fetchone()
         preferred = json.loads(frozen[0]) if frozen else preference(db, row["conversation"])
     claim = Claim(row, run, message, json.loads(choice[0]) if choice else None, preferred)
-    history, notes = [], skills.preferred_method(service, claim)
+    explicit_note = skills.explicit_method_reference(db, service, claim) if claim.choice else ""
+    history, notes = [], explicit_note or skills.preferred_method(service, claim)
     on_history_fit = None
     if no_history:
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(

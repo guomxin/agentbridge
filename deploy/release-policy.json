@@ -2,5 +2,5 @@
   "schemaVersion": "agentbridge.release-policy.v1",
   "dataCompatibility": "no-migration",
   "compatibleFrom": "ancestor",
-  "reason": "Fixes native 4-system login cards, autonomous action UX, attachment continuity, 3-host protocol alignment and workspace/Telegram interactions without changing database schemas."
+  "reason": "Batch 2 unified conversation capability recovery (M4 history/handle/media decoupling, M5 Telegram export delivery & /pending merge & cross-host polish, M6 OA opinion prefill, snapshot expansion, skill loading & Web text/xlsx attachments) without schema migrations."
 }

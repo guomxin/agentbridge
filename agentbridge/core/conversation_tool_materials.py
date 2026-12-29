@@ -72,7 +72,7 @@ def freeze(db, service, row, private, args):
         lines.append(f"目标：本人 {row['host']} 已配对的 Telegram 私聊。")
     else:
         content = "页面图像与文字" if index["images"] else "页面文字"
-        lines.append(f"目标：{row['host']} · {index['model']}，本会话同宿主下次提问一次使用。"
+        lines.append(f"目标：本会话已授权宿主模型，下次提问一次使用。"
                      f"提供原题、{content}或指定表全部单元格，可结合已授权内部只读查询。")
     return "\n".join(lines)
 
@@ -169,8 +169,8 @@ def native(db, service, row, limits, tools):
     cap = row.get("media_capability") or {}
     if media.available(row) and cap.get("model") == route["model"]:
         index.update(model=cap["model"], images=cap["images"], destination=catalog.digest([
-            row["subject"], row["conversation"], row["epoch"], row["host"], row["instance"],
-            service.user_grants.get(row["subject"])["revision"], cap["model"], cap["images"], bool(route.get("files"))]))
+            row["subject"], row["conversation"], row["epoch"],
+            service.user_grants.get(row["subject"])["revision"], bool(cap["images"]), bool(route.get("files"))]))
     private = dict(materials=index)
     extend(tools, private)
     return private
@@ -193,9 +193,9 @@ def present(db, service, row, state):
     offer = db.execute("""SELECT a.* FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
            JOIN conversation_tool_calls c ON c.turn=a.turn AND c.call_id=a.call_id
            WHERE a.kind='confirm' AND a.state='completed' AND a.sealed IS NOT NULL AND a.expires>?
-           AND c.name='inspect_material' AND t.host=? AND t.instance=? AND t.state='answered'
+           AND c.name='inspect_material' AND t.state='answered'
            AND t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
-           ORDER BY a.updated,a.action_id LIMIT 1""", (time.time(), row["host"], row["instance"], row["subject"],
+           ORDER BY a.updated,a.action_id LIMIT 1""", (time.time(), row["subject"],
                                                       row["conversation"], row["epoch"], row["ticket"])).fetchone()
     if not offer:
         return

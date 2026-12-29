@@ -28,6 +28,9 @@ def _step(op, view, key, args):
         return reply, value
     if "text" in value:
         value = json.loads(value["text"])
+    if key == "describe":
+        assert "items" in value
+        return reply, value
     assert value["status"] == "succeeded"
     return reply, value["result"]
 
