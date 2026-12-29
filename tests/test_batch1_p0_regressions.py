@@ -473,3 +473,141 @@ def test_native_login_card_reconciles_completed_state_and_survives_expiry(route,
         expired_row = db.execute("SELECT * FROM conversation_actions WHERE action_id=?", (action_id,)).fetchone()
     assert actions.describe(service, expired_row) == {"title": "安全登录", "summary": "已完成登录"}
     assert conversation_login.reconcile_native_actions(service) == 0
+
+
+def test_m3_prepare_login_required_triggers_login_card_and_pending_avoids_unknown(route, monkeypatch):
+    if route.host != "openclaw":
+        pytest.skip("tested on openclaw host route")
+    from agentbridge.core import conversation_pending as pending, conversation_tool_prepare as prepare
+
+    service = route.service
+    _setup_system(service, monkeypatch, "oa", active=True)
+    taihua_sid, _ = _setup_system(service, monkeypatch, "taihua", active=True)
+
+    # 1a) Direct-card prepare when invoke transitions active -> expired with LOGIN_REQUIRED -> issues real login card!
+    def invoke_login_required(**kw):
+        if kw["capability_name"] == "taihua.work_log.create.prepare":
+            service.sessions.mark_expired(taihua_sid, "expired")
+            return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED", message="请先登录泰华"))
+        return dict(status="succeeded", result={})
+
+    monkeypatch.setattr(service, "invoke", invoke_login_required)
+    op, view = _start(route, "web", monkeypatch, "帮我准备今天的泰华工作日志", taihua=True, oa=True, trustedPrepare=True)
+    view, (out,) = _group(op, view, ("taihua_work_log_create_prepare", {
+        "mode": "prepare", "log_date": "2026-12-29", "content": "研发联调", "hours": 8,
+    }))
+    assert view["mode"] == "continue"
+    assert out["status"] == "login_required"
+    assert out.get("loginCardPrepared") is True
+    with service.workspace._connect() as db:
+        login_row = db.execute(
+            "SELECT kind, state, task_id FROM conversation_actions WHERE turn=? AND kind='login'",
+            (view["turnId"],),
+        ).fetchone()
+        assert login_row is not None and login_row["task_id"] is not None
+    assert op("finish", **_checked(op, view), answer="请先在泰华安全登录卡完成登录。")["allowed"] is True
+
+    # 1b) Direct-card prepare when taihua session is ALREADY expired before call -> still issues login card!
+    op2, view2 = _start(route, "web", monkeypatch, "再准备一篇泰华工作日志", taihua=True, oa=True, trustedPrepare=True)
+    view2, (out2,) = _group(op2, view2, ("taihua_work_log_create_prepare", {
+        "mode": "prepare", "log_date": "2026-12-28", "content": "复盘", "hours": 4,
+    }))
+    assert view2["mode"] == "continue"
+    assert out2["status"] == "login_required"
+    assert out2.get("loginCardPrepared") is True
+    assert op2("finish", **_checked(op2, view2), answer="请先登录泰华。")["allowed"] is True
+
+    # 2) OA page form _template() hitting LOGIN_REQUIRED raises _LoginRequired("oa"), not unavailable.
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(
+        status="requires_user_action", error=dict(code="LOGIN_REQUIRED", message="OA session expired")
+    ))
+    with pytest.raises(prepare._LoginRequired) as exc_info:
+        prepare._template(service, OWNER, route.state["identity"]["token_id"], "oa.leave.prepare",
+                          dict(user_subject=OWNER, host_type="openclaw", host_instance_id="inst",
+                               host_run_id="run1", origin_endpoint_id="ep1", request_id="req1"))
+    assert exc_info.value.domain == "oa"
+
+    # 3) pending._prepare raises PendingError(oa_login) even when prepare_host_task returns status=requires_user_action + LOGIN_REQUIRED.
+    monkeypatch.setattr(service, "prepare_host_task", lambda **kw: dict(
+        status="requires_user_action", error=dict(code="LOGIN_REQUIRED", message="OA login expired")
+    ))
+    with pytest.raises(pending.PendingError) as pe:
+        pending._prepare(
+            service, OWNER,
+            dict(agentHost="openclaw", hostInstanceId="inst", hostVersion="0.4.161"),
+            "t1", dict(commandKey="ck1", selectedItems=[]),
+            dict(openclaw_session_key="sk", endpoint_key="ek", endpoint_id="ep1"),
+            1, "aid1", "run1",
+        )
+    assert pe.value.reason == "oa_login"
+
+
+def test_m3_web_bind_task_mirrors_to_telegram_and_tool_labels_accurate(route, monkeypatch):
+    if route.host != "openclaw":
+        pytest.skip("tested on openclaw host route")
+    import time
+    from agentbridge.core import conversation_notifications
+
+    service = route.service
+    _setup_system(service, monkeypatch, "oa", active=False)
+    op, view = _start(route, "web", monkeypatch, "测试卡片镜像", oa=True, trustedPrepare=True)
+    tid = view["turnId"]
+    assert op("finish", **_checked(op, view), answer="已准备核对卡。")["allowed"] is True
+
+    called_answered = []
+    monkeypatch.setattr(conversation_notifications, "answered", lambda db, turn_id: called_answered.append(turn_id))
+
+    aid = uuid4().hex
+    with store_transaction(service.workspace) as db:
+        db.execute(
+            "INSERT INTO conversation_tool_calls VALUES(?, 1, 0, 'cid1', 'nid1', 'ih1', 'oa_leave_approval_prepare', 'done', 'rh1')",
+            (tid,),
+        )
+        db.execute(
+            "INSERT INTO conversation_actions VALUES(?, ?, 'cid1', 0, 'confirm', 'rq1', 'executing', NULL, ?, NULL, NULL, 1, ?, ?)",
+            (aid, tid, time.time() + 600, time.time(), time.time()),
+        )
+        ep_row = db.execute(
+            "SELECT endpoint_id, conversation_ref FROM client_endpoints WHERE user_subject=? LIMIT 1",
+            (OWNER,),
+        ).fetchone()
+        task, _ = service.tasks.ensure_task(
+            user_subject=OWNER,
+            agent_host=route.host,
+            host_task_key="card:" + aid,
+            origin_endpoint_id=ep_row["endpoint_id"],
+            active_conversation_ref=ep_row["conversation_ref"],
+            title="请假审批",
+            summary={},
+            connection=db,
+        )
+        task_id = task["task_id"]
+
+    service.start_login(
+        user_subject=OWNER, expected_principal_ref=None, system_id="oa", task_id=task_id,
+        card_base_url=service.trusted_card_base_url, continue_after_login=False, workspace_login=None,
+    )
+    with store_transaction(service.workspace) as db:
+        interaction_id = db.execute(
+            "SELECT current_interaction_id FROM agent_tasks WHERE task_id=?", (task_id,)
+        ).fetchone()[0]
+        actions.bind_task(db, aid, task_id, interaction_id, kind="card")
+
+    assert called_answered == [tid]
+
+    for key in (
+        "oa_workflow_opinions_list",
+        "oa_workflow_history_query",
+        "oa_workflow_history_next",
+        "oa_workflow_state_get",
+        "oa_workflow_pending_batch_prepare",
+        "oa_missed_punch_approval_batch_prepare",
+        "oa_certificate_prepare_download",
+        "oa_certificate_prepare_downloads",
+        "agentbridge_business_watch_create",
+        "agentbridge_business_watch_update",
+        "agentbridge_skill_authoring_save",
+        "oa_leave_approval_prepare",
+        "oa_weekly_report_acknowledgement_prepare",
+    ):
+        assert actions._tool_label(key) != "业务操作", key

@@ -217,10 +217,23 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
             lease = tasks._attach(db, service, host, claim, tid, kind, request_hash=source["authority"])
     except (actions.ActionableResultError, pending.PendingError):
         return dict(status="unavailable", submitted=False)
+    before_pin = catalog.pin(service, owner, token, "oa", host["agentHost"])
     try:
         pending._skill(service, owner, host, binding, command)
         pending._prepare(service, owner, registration, tid, command, workspace, lease, aid, row["run"])
     except pending.PendingError as exc:
+        if exc.reason == "oa_login":
+            after_pin = catalog.pin(service, owner, token, "oa", host["agentHost"])
+            with store_transaction(service.tasks) as db:
+                db.execute(
+                    "DELETE FROM conversation_actions WHERE action_id=? AND task_id=? AND state='reserved' AND interaction_id IS NULL",
+                    (aid, tid),
+                )
+            if before_pin and after_pin != before_pin:
+                from .conversation_tool_field import ReadExpired
+                raise ReadExpired(before_pin, after_pin, domain="oa")
+            return dict(status="login_required", nextStep="登录OA", message=str(exc),
+                        result=dict(cardPrepared=False, submitted=False))
         # Only a definitive failure can close this reservation. Never offer
         # another attempt as an argument correction after queuing the task.
         with store_transaction(service.tasks) as db:
@@ -351,6 +364,14 @@ def execute(service, host, token, row, state, key, args, call_id, *, check_curre
     with store_transaction(service.tasks) as db:
         claim = _claim(db, row)
         verify(db, service, host, token, claim)
+        domain = cap.split(".", 1)[0]
+        session = service.sessions.find(user_subject=row["subject"], system_id=domain)
+        if not session or session.get("state") != "active":
+            from .conversation_login import SYSTEMS
+            db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'",
+                       (state["actionId"],))
+            return dict(status="login_required", nextStep="登录" + SYSTEMS.get(domain, "对应系统"),
+                        result=dict(cardPrepared=False, submitted=False))
         binding = prepare.bind(db, service, token, claim.row, proposed)
     try:
         return prepare.start(service, host, token, claim, binding, verify, action_id=state["actionId"])

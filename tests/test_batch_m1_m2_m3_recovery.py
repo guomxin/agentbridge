@@ -1,0 +1,206 @@
+"""Regression tests for Batch 1 M1 (budget/folding/oscillation/step-cap) and M2 (sanitized live SSE progress & timeout text)."""
+from datetime import datetime, timezone
+import json
+import os
+import time
+from uuid import uuid4
+
+from agentbridge.core import (
+    conversation_tool_catalog as catalog,
+    conversation_tools as ctools,
+    conversation_turns as turns,
+)
+from agentbridge.core.store_transactions import store_transaction
+from tests.support.native_tool_scenarios import OWNER
+from tests.test_native_cross_endpoint import _checked, _finish, conversation
+from tests.test_native_multisource import _group
+from tests.test_native_parity import (
+    CAPABILITIES,
+    PERMISSIONS,
+    IndependentDatabase,
+    _bind_tasks,
+    base,
+    grant_permissions,
+)
+
+
+def _enable_all_routes(monkeypatch):
+    routes = [dict(r, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))
+              for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+
+
+def test_m1_full_catalog_budget_headroom_and_multi_step_describe(conversation, monkeypatch):
+    service, start_turn, _ = conversation
+    _enable_all_routes(monkeypatch)
+    with base.scenario(service, OWNER, expanded=True) as scenario:
+        scenario.select({})
+        grant_permissions(service.user_grants, OWNER, PERMISSIONS)
+        for sys_id in ("oa", "yuque", "taihua", "smartlight"):
+            s = service.sessions.get_or_create(user_subject=OWNER, system_id=sys_id, expected_principal_ref=OWNER)
+            service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
+        IndependentDatabase(service.home).grants.set(OWNER, list(CAPABILITIES), source_id=base.SOURCE)
+        _bind_tasks(service, monkeypatch)
+
+        op, opened = start_turn("openclaw-web", "先查待办和四系统概况", capture_open=True)
+        first = opened["toolSession"]
+        tools_bytes = len(catalog.encode(first["tools"]))
+        view_bytes = len(catalog.encode(first))
+        names = {t["name"] for t in first["tools"]}
+
+        assert tools_bytes <= ctools.TOOLS_CAP + 1024
+        assert 88_000 - view_bytes >= 30_000
+        assert {"oa_workflow_pending_list", "yuque_public_books_list", "taihua_work_log_my_list",
+                "smartlight_runtime_overview", "discover", "describe", "read_result"} <= names
+        assert "oa_leave_approval_prepare" not in names
+
+        opened, (found,) = _group(op, opened, ("discover", {"domain": "authoring"}))
+        if "text" in found:
+            text = found["text"]
+            while found.get("nextOffset"):
+                opened, (found,) = _group(op, opened, ("read_result", {
+                    "resultRef": found["resultRef"], "offset": found["nextOffset"],
+                }))
+                text += found["text"]
+            found = json.loads(text)
+        items = (found.get("result") or found).get("items") or []
+        authoring_keys = [i["name"] for i in items if i["name"] not in names]
+        assert len(authoring_keys) >= 2
+        key_a, key_b = authoring_keys[0], authoring_keys[1]
+        opened, _ = _group(op, opened, ("describe", {"keys": [key_a]}))
+        assert key_a in {t["name"] for t in opened["toolSession"]["tools"]}
+        opened, _ = _group(op, opened, ("describe", {"keys": [key_b]}))
+        final_names = {t["name"] for t in opened["toolSession"]["tools"]}
+        assert {key_a, key_b} <= final_names
+        _finish(op, opened, "已完成检查。")
+
+
+def test_m1_folding_keeps_result_ref_and_cycle_guard_stops_oscillation(conversation, monkeypatch):
+    service, start_turn, _ = conversation
+    _enable_all_routes(monkeypatch)
+    for sys_id in ("oa", "yuque", "taihua", "smartlight"):
+        s = service.sessions.get_or_create(user_subject=OWNER, system_id=sys_id, expected_principal_ref=OWNER)
+        service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
+
+    big_rows = [{"id": f"r-{i}", "name": f"设备-{i}", "note": "详情描述" * 20} for i in range(45)]
+
+    def invoke(**kw):
+        cap = kw["capability_name"]
+        if cap == "smartlight.rtu.status.list":
+            return dict(status="succeeded", result=dict(page=1, size=45, items=big_rows))
+        return dict(status="succeeded", result=dict(items=[dict(id=1, title="条目1")]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    op, view = start_turn("nanobot-web", "查看照明设备状态并分析", capture_open=True)
+
+    view, (res1,) = _group(op, view, ("smartlight_rtu_status_list", {}))
+    assert "resultRef" in res1
+    ref1 = res1["resultRef"]
+
+    synthetic_view = {
+        "version": 1, "step": 3, "catalogRevision": "rev", "system": "sys", "prompt": "p",
+        "history": [], "tools": [],
+        "groups": [
+            {"calls": [{"nativeId": "c1", "key": "smartlight_rtu_status_list", "args": {}}],
+             "results": [{"nativeId": "c1", "content": json.dumps({"status": "succeeded", "resultRef": ref1,
+                                                                   "returnedItemCount": 45, "data": "x" * 2500})}]},
+            {"calls": [{"nativeId": "c2", "key": "read_result", "args": {"resultRef": ref1}}],
+             "results": [{"nativeId": "c2", "content": json.dumps({"status": "succeeded", "text": "y" * 800})}]},
+        ],
+    }
+    synthetic_state = {"route": {"autonomy": True}, "refs": {}}
+    ctools._fit(synthetic_view, 2200, state=synthetic_state)
+    assert len(synthetic_view["groups"]) == 2
+    folded = json.loads(synthetic_view["groups"][0]["results"][0]["content"])
+    assert folded["folded"] is True and folded["resultRef"] == ref1 and folded["returnedItemCount"] == 45
+
+    view, _ = _group(op, view, ("read_result", {"resultRef": ref1, "offset": 0}))
+    view, _ = _group(op, view, ("smartlight_rtu_status_list", {}))
+    assert "不要重复调用相同查询" in view["toolSession"]["system"]
+    view, _ = _group(op, view, ("read_result", {"resultRef": ref1, "offset": 0}))
+    view, _ = _group(op, view, ("smartlight_rtu_status_list", {}))
+    view, _ = _group(op, view, ("read_result", {"resultRef": ref1, "offset": 0}))
+    final_call = [dict(key="smartlight_rtu_status_list", args={}, nativeId=uuid4().hex, callId=uuid4().hex)]
+    final_reply = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=final_call)
+    assert final_reply["mode"] == "final_only"
+    assert final_reply["toolSession"]["tools"] == []
+    assert "已停止继续调用" in final_reply["toolSession"]["system"]
+
+
+def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch):
+    service, start_turn, _ = conversation
+    _enable_all_routes(monkeypatch)
+    for sys_id in ("yuque", "smartlight"):
+        s = service.sessions.get_or_create(user_subject=OWNER, system_id=sys_id, expected_principal_ref=OWNER)
+        service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
+    monkeypatch.setattr(ctools, "MAX_AUTONOMOUS_STEPS", 2)
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(items=[])))
+    op, view = start_turn("openclaw-web", "查一下语雀和照明", capture_open=True)
+    view, _ = _group(op, view, ("yuque_public_books_list", {}))
+    assert view["mode"] == "continue"
+    call2 = [dict(key="smartlight_alarm_list", args={}, nativeId=uuid4().hex, callId=uuid4().hex)]
+    reply2 = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=call2)
+    assert reply2["mode"] == "final_only"
+    assert reply2["toolSession"]["tools"] == []
+    assert "查询步骤上限" in reply2["toolSession"]["system"]
+
+
+def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversation, monkeypatch):
+    service, start_turn, _ = conversation
+    _enable_all_routes(monkeypatch)
+    for sys_id in ("oa", "smartlight"):
+        s = service.sessions.get_or_create(user_subject=OWNER, system_id=sys_id, expected_principal_ref=OWNER)
+        service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(
+        collection="done", items=[dict(affair_id="secret-id-999", title="机密标题", date="2026-12-28")])))
+
+    op, view = start_turn("nanobot-web", "查 OA 已办和照明", capture_open=True)
+    tid = view["turnId"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with store_transaction(service.workspace) as db:
+        dispatch_id = db.execute("SELECT dispatch FROM conversation_turns WHERE id=?", (tid,)).fetchone()[0]
+        if not dispatch_id:
+            dispatch_id = "disp-" + uuid4().hex[:8]
+            db.execute("UPDATE conversation_turns SET dispatch=? WHERE id=?", (dispatch_id, tid))
+        existing = db.execute("SELECT 1 FROM agent_host_dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+        if not existing:
+            db.execute(
+                """INSERT INTO agent_host_dispatches (
+                    dispatch_id, account_id, user_subject, agent_host, instance_id, host_binding_ref,
+                    origin_endpoint_id, conversation_ref, message_key, payload_hash, idempotency_key,
+                    attachment_refs_json, state, had_tool_activity, attempt_count, retry_count,
+                    next_attempt_at, created_at, updated_at, deadline_at
+                ) VALUES (?, 'acc1', ?, 'nanobot', 'nb-1', 'bind-1', 'ep1', 'conv1', 'msg1', 'ph1', ?,
+                          '[]', 'accepted', 0, 1, 0, ?, ?, ?, ?)""",
+                (dispatch_id, OWNER, "shared:" + dispatch_id, now_iso, now_iso, now_iso, now_iso),
+            )
+        else:
+            db.execute("UPDATE agent_host_dispatches SET state='accepted' WHERE dispatch_id=?", (dispatch_id,))
+
+    view, _ = _group(op, view, ("oa_workflow_done_list", {}), ("smartlight_alarm_list", {}))
+
+    with service.workspace._connect() as db:
+        events = db.execute(
+            "SELECT event_name, payload_json FROM agent_host_dispatch_events WHERE dispatch_id=? AND event_name='host_progress' ORDER BY sequence",
+            (dispatch_id,),
+        ).fetchall()
+        had_tool = db.execute(
+            "SELECT had_tool_activity FROM agent_host_dispatches WHERE dispatch_id=?",
+            (dispatch_id,),
+        ).fetchone()[0]
+    assert had_tool == 1
+    assert len(events) >= 2
+    p1 = json.loads(events[-2]["payload_json"])
+    p2 = json.loads(events[-1]["payload_json"])
+    assert p1["kind"] == "tool" and "第 1 步：正在查询" in p1["label"] and "OA 已办" in p1["label"] and "照明系统" in p1["label"]
+    assert p2["kind"] == "phase" and "第 1 步完成" in p2["label"]
+    raw_all = events[-2]["payload_json"] + events[-1]["payload_json"]
+    assert "secret-id-999" not in raw_all and "机密标题" not in raw_all
+
+    with store_transaction(service.workspace) as db:
+        db.execute("UPDATE conversation_turns SET deadline=? WHERE id=?", (time.time() - 5, tid))
+        timeout_ev = turns.terminal(db, dispatch_id, {"runId": "r1", "state": "error"})
+        assert "超时未完成" in timeout_ev["text"]
+        db.execute("UPDATE conversation_turns SET state='running', deadline=? WHERE id=?", (time.time() + 300, tid))
+        normal_ev = turns.terminal(db, dispatch_id, {"runId": "r1", "state": "error"})
+        assert normal_ev["text"] == "共享会话已停止，请检查会话和入口后重试。"

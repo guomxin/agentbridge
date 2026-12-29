@@ -184,6 +184,24 @@ def bind(db, service, token, row, parsed):
     return parsed._replace(identity=identity)
 
 
+class _LoginRequired(Exception):
+    def __init__(self, domain):
+        super().__init__(domain)
+        self.domain = domain
+
+
+def _is_login_required(response):
+    if not isinstance(response, dict):
+        return False
+    err = response.get("error") or {}
+    code = str(err.get("code") or "").upper()
+    if code in {"LOGIN_REQUIRED", "SESSION_EXPIRED", "AUTH_REQUIRED"}:
+        return True
+    if response.get("status") == "requires_user_action" and response.get("requires_login"):
+        return True
+    return False
+
+
 def _template(service, subject, token, capability, details):
     from agentbridge.adapters import seeyon_business_trip, seeyon_leave, seeyon_missed_punch
 
@@ -194,6 +212,8 @@ def _template(service, subject, token, capability, details):
     service.user_grants.require_tool(subject, "oa_template_list")
     tasks._authorize(service, subject, token, service.planning_required_scopes("oa.template.list"))
     response = service.invoke(**details, capability_name="oa.template.list", arguments={})
+    if _is_login_required(response):
+        raise _LoginRequired("oa")
     _require(response.get("status") == "succeeded")
     adapter._resolve_template(service.user_grants.filter_templates(subject, response["result"]))
 
@@ -253,6 +273,14 @@ def start(service, host, token, claim, binding, verify, *, action_id=None):
                    host_run_id=claim.run, origin_endpoint_id=row["endpoint"])
     try:
         _template(service, subject, token, name, dict(details, request_id="template:" + request))
+    except _LoginRequired as exc:
+        from .conversation_login import SYSTEMS
+        label = SYSTEMS.get(exc.domain, "对应系统")
+        if action_id:
+            return dict(status="login_required", nextStep="登录" + label,
+                        result=dict(cardPrepared=False, submitted=False))
+        return quality.direct(f"需要本人登录{label}。请发送「登录{label}」完成登录后再试，本次未建卡。",
+                              "decline", "login_required")
     except (KeyError, ValueError, RuntimeError, PermissionError):
         if action_id:
             return dict(status="unavailable", result=dict(cardPrepared=False, submitted=False))
@@ -277,21 +305,46 @@ def start(service, host, token, claim, binding, verify, *, action_id=None):
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         recheck(db)
+    domain = name.split(".", 1)[0]
+    before_pin = None
+    if action_id:
+        from . import conversation_tool_catalog as catalog
+        before_pin = catalog.pin(service, subject, token, domain, host["agentHost"])
     response = service.invoke(**details, task_id=tid, capability_name=name, arguments=args,
                               request_id=request, idempotency_key="card:" + request)
+    expired_transition = None
     with store_transaction(service.tasks) as db:
-        recheck(db)
-        task = tasks.describe(db, service, row, task_id=tid)
-        if action_id:
-            if task["status"] == "failed" and response.get("status") in ("failed", "rejected"):
-                # Only a definitive failure from both ledgers is a local, non-retriable notice.
-                db.execute("""UPDATE conversation_actions SET kind='notice',state='failed',updated=?
-                            WHERE action_id=? AND task_id=? AND state='reserved'""", (now(), action_id, tid))
-                return dict(status="unavailable", result=dict(cardPrepared=False, submitted=False))
-            _require(response.get("status") == "requires_user_action" and task["status"] == "waiting_user"
-                     and task.get("card", {}).get("action") == "open")
-            tasks.bind_card(db, action_id, tid)
-            return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
+        if action_id and _is_login_required(response):
+            from . import conversation_tool_catalog as catalog
+            from .conversation_login import SYSTEMS
+            after_pin = catalog.pin(service, subject, token, domain, host["agentHost"])
+            db.execute("DELETE FROM conversation_actions WHERE action_id=? AND task_id=? AND state='reserved'",
+                       (action_id, tid))
+            if before_pin and after_pin != before_pin:
+                expired_transition = (before_pin, after_pin)
+            else:
+                verify(db, service, host, token, claim)
+                task = tasks.describe(db, service, row, task_id=tid)
+                if task["status"] != "waiting_user":
+                    label = SYSTEMS.get(domain, "对应系统")
+                    return dict(status="login_required", nextStep="登录" + label,
+                                result=dict(cardPrepared=False, submitted=False))
+        if expired_transition is None:
+            recheck(db)
+            task = tasks.describe(db, service, row, task_id=tid)
+            if action_id:
+                if task["status"] == "failed" and response.get("status") in ("failed", "rejected"):
+                    # Only a definitive failure from both ledgers is a local, non-retriable notice.
+                    db.execute("""UPDATE conversation_actions SET kind='notice',state='failed',updated=?
+                                WHERE action_id=? AND task_id=? AND state='reserved'""", (now(), action_id, tid))
+                    return dict(status="unavailable", result=dict(cardPrepared=False, submitted=False))
+                _require(response.get("status") == "requires_user_action" and task["status"] == "waiting_user"
+                         and task.get("card", {}).get("action") == "open")
+                tasks.bind_card(db, action_id, tid)
+                return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
+    if expired_transition is not None:
+        from .conversation_tool_field import ReadExpired
+        raise ReadExpired(expired_transition[0], expired_transition[1], domain=domain)
     if (response.get("status") != "requires_user_action" or task["status"] != "waiting_user"
             or task.get("card", {}).get("action") != "open"):
         return tasks._reply(service, claim, tid, "未能核实安全卡状态，请在工作台查看原任务，勿重复办理。",

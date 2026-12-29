@@ -1001,13 +1001,13 @@ def _prepare(service, subject, registration, task_id, command, workspace, lease_
             "requestId": turn,
         },
     )
+    err = result.get("error") or {}
+    code = str(err.get("code") or "").strip().upper()
+    if code == "LOGIN_REQUIRED":
+        raise PendingError("OA 登录状态已失效，请发送「登录 OA」验证后重新核对待办（本次未提交）。", outcome="decline", reason="oa_login")
     if result["status"] not in {"succeeded", "requires_user_action"}:
-        err = result.get("error") or {}
-        code = str(err.get("code") or "").strip().upper()
         if code == "WORKFLOW_NOT_SUPPORTED":
             raise PendingError(_UNSUPPORTED_WORKFLOW, outcome="decline", reason="pending_unsupported")
-        if code == "LOGIN_REQUIRED":
-            raise PendingError("OA 登录状态已失效，请发送「登录 OA」验证后重新核对待办（本次未提交）。", outcome="decline", reason="oa_login")
         raise PendingError("本次准备未完成，请查看原任务，未提交办理。", outcome="decline", reason="pending_incomplete")
     return f"已为所选 {len(command['selectedItems'])} 项 OA 待办发起核对，尚未提交。"
 

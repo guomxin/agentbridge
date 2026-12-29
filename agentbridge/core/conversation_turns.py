@@ -138,6 +138,11 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
 
 
 def terminal(db, dispatch, event):
+    now = time.time()
+    timed_out = db.execute(
+        "SELECT 1 FROM conversation_turns WHERE dispatch=? AND state IN ('queued','running','stopped') AND deadline<=? LIMIT 1",
+        (dispatch, now),
+    ).fetchone() is not None
     conv.stop_turns(db, "dispatch=? AND state IN ('queued','running')",
         (dispatch,),
     )
@@ -145,11 +150,17 @@ def terminal(db, dispatch, event):
     for item in db.execute("SELECT id FROM conversation_turns WHERE dispatch=? AND state='stopped'",(dispatch,)):
         conversation_mirrors.project(db,item[0])
     # Do not put shared text in retained private dispatch events.
+    if event["state"] == "final":
+        text = ""
+    elif timed_out:
+        text = "本轮执行超时未完成，请缩小单次查询范围或分步提问后重试。"
+    else:
+        text = "共享会话已停止，请检查会话和入口后重试。"
     return dict(
         type="chat",
         runId=event.get("runId"),
         state=event["state"],
-        text="" if event["state"] == "final" else "共享会话已停止，请检查会话和入口后重试。",
+        text=text,
     )
 
 

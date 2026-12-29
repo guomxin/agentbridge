@@ -98,7 +98,7 @@ def bind_task(db, action_id, task_id, interaction_id, *, kind="card"):
             AND (task_id IS NULL OR task_id=?)""", (task_id, interaction_id, kind, expires, time.time(), action_id, task_id)).rowcount:
         raise PermissionError
     answered = db.execute("""SELECT t.id FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
-            WHERE a.action_id=? AND t.state='answered' AND t.channel='telegram'""", (action_id,)).fetchone()
+            WHERE a.action_id=? AND t.state='answered' AND t.channel IN ('telegram','web')""", (action_id,)).fetchone()
     if answered:
         from . import conversation_notifications
         conversation_notifications.answered(db, answered[0])
@@ -188,9 +188,15 @@ def _risk(key, args, state):
 
 _TOOL_LABELS = {
     "oa_workflow_detail_get": "查看 OA 流程详情",
+    "oa_workflow_opinions_list": "查看 OA 审批意见",
     "oa_workflow_opinions_get": "查看 OA 审批意见",
+    "oa_workflow_state_get": "查看 OA 流程状态",
     "oa_workflow_attachments_list": "查看 OA 附件列表",
+    "oa_workflow_history_query": "查询 OA 历史记录",
+    "oa_workflow_history_next": "查询 OA 历史续页",
     "oa_workflow_history_list": "查询 OA 历史记录",
+    "oa_workflow_pending_batch_prepare": "准备 OA 批量待办核对卡",
+    "oa_missed_punch_approval_batch_prepare": "准备 OA 补签批办核对卡",
     "oa_workflow_pending_prepare": "准备 OA 待办核对卡",
     "oa_workflow_batch_prepare": "准备 OA 批量待办核对卡",
     "oa_business_trip_prepare": "准备 OA 出差申请",
@@ -199,10 +205,14 @@ _TOOL_LABELS = {
     "oa_leave_submit_prepare": "准备 OA 请假提交",
     "oa_missed_punch_prepare": "准备 OA 补签申请",
     "oa_addressbook_export": "导出 OA 通讯录",
+    "oa_certificate_prepare_download": "下载 OA 证照",
+    "oa_certificate_prepare_downloads": "批量下载 OA 证照",
     "oa_certificate_download": "下载 OA 证照",
     "oa_certificates_download": "批量下载 OA 证照",
     "smartlight_report_export": "导出照明报表",
     "database_execute": "数据库报表操作",
+    "agentbridge_business_watch_create": "创建业务关注",
+    "agentbridge_business_watch_update": "管理业务关注",
     "business_watch_create": "创建业务关注",
     "business_watch_manage": "管理业务关注",
     "agentbridge_task_plan_prepare": "启动持久任务计划",
@@ -239,7 +249,11 @@ def _tool_label(key, args=None):
             return "回填审批意见草稿"
     if key in _TOOL_LABELS:
         return _TOOL_LABELS[key]
-    if key.startswith("skill_authoring_"):
+    from . import conversation_tool_proposal as proposal
+    if key in proposal.PENDING:
+        from .conversation_task_import import label
+        return "准备 " + label(proposal.PENDING[key])
+    if key.startswith(("agentbridge_skill_authoring_", "skill_authoring_")):
         return "助手配置操作"
     return "业务操作"
 

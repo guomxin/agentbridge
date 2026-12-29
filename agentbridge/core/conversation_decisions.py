@@ -445,6 +445,7 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
         preferred = json.loads(frozen[0]) if frozen else preference(db, row["conversation"])
     claim = Claim(row, run, message, json.loads(choice[0]) if choice else None, preferred)
     history, notes = [], skills.preferred_method(service, claim)
+    on_history_fit = None
     if no_history:
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
                       options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
@@ -470,10 +471,30 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
             batch.usage["memoryFields"] = [memory.FIELDS[m["field"]][0] for m in batch.items]
         _record_history(db, tid, batch, reference)
         history, notes = batch.history, (batch.system or "").removeprefix(compaction.GUARD)
+
+        def _record_fitted_history(kept_count):
+            if kept_count >= len(batch.history):
+                return
+            db.execute("DELETE FROM conversation_dependencies WHERE turn=?", (tid,))
+            db.execute("DELETE FROM conversation_provenance WHERE turn=?", (tid,))
+            db.execute("DELETE FROM conversation_summary_reads WHERE turn=?", (tid,))
+            sources = batch.sources[-kept_count:] if kept_count else []
+            usage = dict(batch.usage, historyPairs=len(sources))
+            fitted = compaction.Assembly(
+                batch.history[-kept_count:] if kept_count else [],
+                batch.system,
+                sources,
+                batch.summary,
+                usage,
+                batch.items,
+            )
+            _record_history(db, tid, fitted, reference)
+
+        on_history_fit = _record_fitted_history
     if not permitted(db, service, row, memory.scope(row)):
         raise PermissionError
     quality.record(db, claim, {}, {}, None, None)
-    return conversation_tools.start(db, service, claim, history, notes)
+    return conversation_tools.start(db, service, claim, history, notes, on_history_fit=on_history_fit)
 
 
 def _prepare(db, service, claim, decision):

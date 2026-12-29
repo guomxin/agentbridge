@@ -574,3 +574,26 @@ def test_pending_batch_uses_original_contract_limits_without_truncation():
     for refs in ([uuid4().hex], [next(iter(rows))] * 2):
         with pytest.raises(ValueError):
             proposals._selection(key, dict(args, rowRefs=refs), state)
+
+
+def test_m1_pending_list_auto_pins_matching_single_approval_prepare(lab, open_proposals, monkeypatch):
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+
+    policy = json.loads(os.environ[catalog.ROUTES])
+    for r in policy["routes"]:
+        r.update(dict.fromkeys(catalog.SWITCHES, True))
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    grant_permissions(lab.service.user_grants, OWNER, PERMISSIONS)
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-leave-1", profile="leave")
+
+    op, view = open_proposals("查一下待办再决定处理。")
+    step1_names = {t["name"] for t in view["toolSession"]["tools"]}
+    assert "oa_workflow_pending_list" in step1_names
+    assert "oa_leave_approval_prepare" not in step1_names
+
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+    step2_names = {t["name"] for t in view["toolSession"]["tools"]}
+    assert "oa_leave_approval_prepare" in step2_names
+    assert "oa_resignation_approval_prepare" not in step2_names
+    _finish(op, view, f"共 {len(source['items'])} 条待办。")

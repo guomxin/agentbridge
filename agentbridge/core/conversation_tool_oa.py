@@ -156,9 +156,7 @@ def definitions(service, subject, credential, route):
             if key in _MAY_MARK_READ:
                 description += " 仅提议读取，可能标为已读，待本人在工作台核对确认后才会查询。"
             if route.get("autonomy") and key in _DATE_LISTS:
-                description += " 每次可单独指定 temporal（按受理时刻换算）或 start_date/end_date，比较多个周期可并查。"
-            if route.get("autonomy") and key.startswith("oa_workflow_") and key not in {_DETAIL, _OPINIONS, _STATE}:
-                description += " rowRef 是内部定位引用，禁止展示或当作 OA 编号。答复中以标题和日期标明依据。"
+                description += " 可传 temporal 或 start_date/end_date，多周期可并查。"
             tools.append(dict(name=key, description=description,
                               parameters=_schema(key, types, autonomous=route.get("autonomy"))))
     return tools
