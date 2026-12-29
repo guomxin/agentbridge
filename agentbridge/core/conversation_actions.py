@@ -1,6 +1,5 @@
 """Native actions survive the run. Only a signed owner decision can consume a proposal."""
 from datetime import datetime
-import json
 import time
 from uuid import uuid4
 
@@ -151,8 +150,6 @@ def _risk(key, args, state):
     from . import conversation_tool_watches as watches, conversation_tool_reports as reports
 
     if key in proposal.KEYS and args["mode"] == "prepare" and not proposal._preview_only(state):
-        if key in proposal.PENDING:
-            return "读取所列待办可能标为已读，逐项准备核对卡，不会提交"
         return "打开 OA 表单可能改变草稿状态，随后仍须核对卡片，不会提交" if proposal.KEYS[key] in proposal.PAGE_FORMS else "card"
     if key == "agentbridge_interaction_get" and "action" in args:
         if args["action"] == "refreshLog":
@@ -341,11 +338,7 @@ def _failure_summary(key, output):
 
 
 def _summary(row, key, args, state):
-    from . import conversation_tool_proposal as proposal, conversation_tool_plans as plans
-    if key in proposal.PENDING:
-        raw = json.loads(proposal.pending_summary(key, args, state))
-        items = raw.pop("items", [])
-        return _format_summary(items, raw)
+    from . import conversation_tool_plans as plans
     from . import conversation_tool_files as files, conversation_tool_oa as oa
     from . import conversation_tool_watches as watches, conversation_tool_authoring as authoring
     # Show resolved business objects, never transport handles or customer credentials.

@@ -1,6 +1,7 @@
 """Prepare independent cards from structured model suggestions. Never authorize a write."""
 from datetime import date, datetime, timedelta
 import json
+import time
 from types import SimpleNamespace
 
 from agentbridge.adapters.seeyon_pending_batch import (
@@ -54,9 +55,11 @@ def _definition(key):
     cap = KEYS[key]
     if key in PENDING:
         fields = dict(listRef=_REF, **_SPECIAL)
+        note = ("preview 仅本地筛选。用户明确要求办理时用 prepare 直接生成核对卡，"
+                "读取详情可能标为已读，须本人在卡上确认才提交。")
         if cap in prepare.SINGLES:
             fields.update(rowRef=_REF)
-            return catalog._tool(key, label(cap) + "，选同一待办清单的一项。preview 筛选，prepare 待本人确认读取后建卡。",
+            return catalog._tool(key, label(cap) + "，选同一待办清单的一项。" + note,
                                  list(fields), **fields)
         schema = PENDING_BATCH_INPUT_SCHEMA["properties"]
         fields.update(rowRefs=dict(type="array", items=_REF, minItems=1, maxItems=100),
@@ -64,8 +67,7 @@ def _definition(key):
         if cap == prepare.BATCH:
             fields.update(workflow_types=dict(schema["workflow_types"], maxItems=len(PENDING_BATCH_TYPES)))
         return catalog._tool(key, ("批办 OA 待办" if cap == prepare.BATCH else "批办补签待办") +
-                             "，按原清单筛选，指定项按 rowRefs 顺序。默认上限20，超限不截断。"
-                             "preview 本地预览，prepare 待本人确认读取后建卡，不提交。",
+                             "，按原清单筛选，指定项按 rowRefs 顺序。默认上限20，超限不截断。" + note,
                              ["listRef", "mode"], **fields)
     result = {k: dict(type="string", minLength=1, maxLength=v) if type(v) is int else v
               for k, v in _FIELDS[cap].items()}
@@ -186,27 +188,21 @@ def _display(selected):
             for item in selected]
 
 
-def pending_summary(key, args, state):
-    _, selected = _selection(key, args, state)
-    items = [dict(item, affair_id=row["resource_ref"]) for row, item in zip(selected, _display(selected))]
-    return json.dumps(dict(items=items, **{k: v for k, v in args.items() if k in
-                      ("workflow_types", "keyword", "max_items")}), ensure_ascii=False)
-
-
-def _approve(service, host, token, row, state, key, args, preview):
+def _prepare_pending(service, host, token, row, state, key, args, preview):
     from . import conversation_tools as native
     source, selected = _selection(key, args, state)
     if preview:
         return dict(status="succeeded", result=dict(items=_display(selected), preview=True, submitted=False))
-    owner, aid = row["subject"], state["actionId"]
-    _require(state.get("confirmed") and aid)
+    owner, aid = row["subject"], state.get("actionId")
+    _require(aid)
     registration = service.require_host_registration(user_subject=owner, agent_host=host["agentHost"],
         host_instance_id=host["hostInstanceId"], host_version=host["hostVersion"], minimum_level="L3")
     try:
         with store_transaction(service.tasks) as db:
             accepted = _claim(db, row)
             group = native.Claim(row["id"], state["view"]["step"], [], row["snapshot"])
-            claim = native.NativeEffect(accepted.row, service, host, token, group, accepted.message, accepted.run, aid)
+            claim = native.NativeEffect(accepted.row, service, host, token, group, accepted.message, accepted.run, aid,
+                                        reserved_card_hash=catalog.digest([key, args]))
             workspace = pending._workspace(db, owner, registration, row)
             _require(claim.live(db) and source["authority"] == pending._authority(service, db, owner))
             operation = source["operation"]
@@ -221,8 +217,21 @@ def _approve(service, host, token, row, state, key, args, preview):
             lease = tasks._attach(db, service, host, claim, tid, kind, request_hash=source["authority"])
     except (actions.ActionableResultError, pending.PendingError):
         return dict(status="unavailable", submitted=False)
-    pending._skill(service, owner, host, binding, command)
-    pending._prepare(service, owner, registration, tid, command, workspace, lease, aid, row["run"])
+    try:
+        pending._skill(service, owner, host, binding, command)
+        pending._prepare(service, owner, registration, tid, command, workspace, lease, aid, row["run"])
+    except pending.PendingError as exc:
+        # Only a definitive failure can close this reservation. Never offer
+        # another attempt as an argument correction after queuing the task.
+        with store_transaction(service.tasks) as db:
+            _require(claim.live(db))
+            _require(db.execute("""UPDATE conversation_actions SET state='failed',updated=?
+                WHERE action_id=? AND task_id=? AND state='reserved' AND interaction_id IS NULL
+                AND EXISTS (SELECT 1 FROM agent_tasks WHERE task_id=? AND user_subject=? AND status='failed')""",
+                (time.time(), aid, tid, tid, owner)).rowcount == 1)
+        return dict(status="unavailable", message=str(exc), result=dict(cardPrepared=False, submitted=False))
+    except ValueError as exc:
+        raise PermissionError from exc
     with store_transaction(service.tasks) as db:
         _require(claim.live(db))
         task = tasks.describe(db, service, row, task_id=tid)
@@ -320,7 +329,7 @@ def execute(service, host, token, row, state, key, args, call_id, *, check_curre
     _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == state.get("bodyHash", row["input_hash"]))
     preview = args["mode"] == "preview" or _preview_only(state)
     if key in PENDING:
-        return _approve(service, host, token, row, state, key, args, preview)
+        return _prepare_pending(service, host, token, row, state, key, args, preview)
     try:
         proposed = _form(cap, state, args)
     except ValueError:

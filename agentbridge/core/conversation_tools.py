@@ -47,15 +47,22 @@ class NativeEffect:
     message: str
     run: str
     action_id: str = ""
+    reserved_card_hash: str = ""
 
     def live(self, db):
         from .conversation_decisions import digest
         from .conversation_tool_proposal import _claim
-        if self.action_id:
+        if self.action_id and not self.reserved_card_hash:
             current, state, token, *_ = actions._check(db, self.service, self.action_id)
             if token != self.credential or current["id"] != self.group.turn:
                 return False
         else:
+            # A direct preparation belongs to the live group until its card is bound.
+            if self.reserved_card_hash and not db.execute("""SELECT 1 FROM conversation_actions
+                WHERE action_id=? AND turn=? AND kind='card' AND state='reserved'
+                AND request_hash=? AND expires>?""",
+                (self.action_id, self.group.turn, self.reserved_card_hash, time.time())).fetchone():
+                return False
             current, state = _live(db, self.service, self.host, self.credential, self.group)
         return (state["route"].get("autonomy") and not state.get("analysisTools")
                 and current["run"] == self.run and current["prompt"] == self.message

@@ -407,13 +407,15 @@ def _managed(db, subject, owner, row, *, consuming):
     if not presentation_allowed(db, subject, endpoint, "execution_authorization", row["authorization_id"]):
         raise PermissionError("Decision endpoint revoked")
     if task["kind"] in ("single", "batch"):
+        from .conversation_pending import task_source
+
         session = actions._oa_session(db, subject)
         revision = db.execute("SELECT revision FROM user_business_grants WHERE user_subject=?", (subject,)).fetchone()
         if not revision:
             raise PermissionError("Original OA identity changed")
         proof = actions._hash([actions._oa_identity(session), revision[0]])
-        if not db.execute("SELECT 1 FROM conversation_pending WHERE task=? AND subject=? AND authority=?",
-                          (owner, subject, proof)).fetchone():
+        source = task_source(db, subject, owner)
+        if not source or source["profile"] != task["kind"] or source["authority"] != proof:
             raise PermissionError("Original OA identity changed")
 
 

@@ -48,12 +48,13 @@ def finish(lab, op, data, *, owner=OWNER):
     assert set(result) == {"nativeId", "content"}
     output = json.loads(result["content"])
     question = output["status"] == "confirmation_required"
+    if data["calls"][0]["key"] in proposals.PENDING:
+        assert not question
     answer = "请本人在工作台核对操作，尚未提交。" if question else "请核对卡片，尚未提交。"
     _finish(op, reply, answer)
     if question:
         with service.tasks._connect() as db:
-            expected = ["query"] if data["calls"][0]["key"] in proposals.PENDING else []
-            assert [r[0] for r in db.execute("SELECT kind FROM conversation_business_tasks")] == expected
+            assert not db.execute("SELECT 1 FROM conversation_business_tasks").fetchone()
         (item, body), = present(service, owner)
         assert item["kind"] == "confirm"
         decision = post(service, owner, body, decision="confirm")
@@ -446,7 +447,7 @@ def test_coordinator_failure_does_not_discard_sibling_card(lab, open_proposals, 
 
 
 @pytest.mark.parametrize("single", [False, True])
-def test_confirm_exact_pending_list_before_opening_any_workflow(lab, open_proposals, single, monkeypatch):
+def test_prepare_exact_pending_list_directly_without_authorizing(lab, open_proposals, single, monkeypatch):
     from agentbridge.core.conversation_tool_operations import INTERACTION
     policy = json.loads(os.environ[catalog.ROUTES])
     policy["routes"][0]["operations"] = True
@@ -454,7 +455,7 @@ def test_confirm_exact_pending_list_before_opening_any_workflow(lab, open_propos
     lab.oa.data["affairs"].clear()
     for pos, profile in enumerate(("leave", "missed_punch", "leave")):
         lab.oa.add_affair("synthetic-" + str(pos), profile=profile)
-    op, view = open_proposals("帮我对照下原清单。")
+    op, view = open_proposals("办理第一项待办" if single else "按第二项、第一项的顺序办理待办")
     view, source = _step(op, view, "oa_workflow_pending_list", {})
     refs = [item["rowRef"] for item in source["items"]]
     assert len(refs) == 3 and "synthetic-" not in str(source)
@@ -487,7 +488,7 @@ def test_confirm_exact_pending_list_before_opening_any_workflow(lab, open_propos
     _finish(op, view, "已查看，未操作。")
 
 
-def test_prior_pending_list_retains_exact_rows_and_reject_does_not_touch_oa(lab, open_proposals):
+def test_prior_pending_list_preview_does_not_open_details_or_create_cards(lab, open_proposals):
     lab.oa.data["affairs"].clear()
     for i in range(2):
         lab.oa.add_affair(f"synthetic-{i}", profile="leave")
@@ -497,17 +498,63 @@ def test_prior_pending_list_retains_exact_rows_and_reject_does_not_touch_oa(lab,
     op, view = open_proposals("只看这两份是否符合要求。")
     assert source["listRef"] in view["toolSession"]["system"]
     key = forms.KEYS[forms.BATCH]
-    args = dict(listRef=source["listRef"], workflow_types=["leave"], mode="prepare")
-    response = op("toolStep", **_request(op, view, key, **args))
-    value = json.loads(response["toolSession"]["groups"][-1]["results"][0]["content"])
-    assert value["status"] == "confirmation_required" and not value["executed"]
-    _finish(op, response, "请确认是否打开两份待办。")
-    (item, body), = present(lab.service, OWNER)
-    assert "synthetic-0" in item["summary"] and "synthetic-1" in item["summary"]
-    assert post(lab.service, OWNER, body, decision="reject")["state"] == "rejected"
+    args = dict(listRef=source["listRef"], workflow_types=["leave"], mode="preview")
+    response, result = _step(op, view, key, args)
+    assert result["preview"] and not result["submitted"] and len(result["items"]) == 2
+    _finish(op, response, "符合条件的有两份，尚未办理。")
     with lab.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_actions").fetchone()
         assert [r[0] for r in db.execute("SELECT capability_name FROM operations")] == ["oa.workflow.pending.list"]
         assert [r[0] for r in db.execute("SELECT kind FROM conversation_business_tasks")] == ["query"]
+
+
+def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa, monkeypatch, ephemeral_key):
+    from agentbridge.core import conversation_execution
+    from tests.test_conversation_cards import batch
+    from tests.test_conversation_controlled_actions import decide
+
+    begin = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    lab.oa.data["affairs"].clear()
+    for i in range(2):
+        lab.oa.add_affair(f"weekly-{i}", profile="weekly_report")
+    op, view = begin("查询 OA 待办")
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+    _finish(op, view, "\n".join(f"{n}. {item['title']}" for n, item in enumerate(source["items"], 1)))
+    op, view = begin("办理上面两条周报")
+    data = _request(op, view, forms.KEYS[forms.BATCH], mode="prepare", listRef=source["listRef"],
+                    rowRefs=[item["rowRef"] for item in source["items"]])
+    _, tid = finish(lab, op, data)
+    for count in range(2):
+        (item, body), = present(lab.service, OWNER)
+        assert item["kind"] == "card" and item["task"]["kind"] == "batch"
+        pid = post(lab.service, OWNER, body, action="openCard")["url"].rsplit("/", 1)[-1]
+        _, _, sid = current(lab.service, tid)
+        decide(lab.service, dict(input_id=sid), pid)
+        assert len(lab.oa.writes) == count
+        conversation_execution.cycle(lab.service)
+        conversation_execution.cycle(lab.service)
+        assert len(lab.oa.writes) == count + 1
+        assert batch(lab, tid)[2:] == (count + 1, 0)
+
+
+def test_missing_weekly_field_closes_preparation_without_inviting_a_retry(lab, open_proposals):
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-week", profile="weekly_report")
+    op, view = open_proposals("办理这条周报")
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+
+    fields = lab.oa.data["affairs"]["synthetic-week"]["detail"]["fields"]
+    fields[:] = [field for field in fields if field["name"].strip() != "下周 工作计划"]
+    lab.oa.persist()
+    key = forms.KEYS["oa.weekly_report.acknowledgement.prepare"]
+    data = _request(op, view, key, mode="prepare", listRef=source["listRef"], rowRef=source["items"][0]["rowRef"])
+    reply = op("toolStep", **data)
+    value = json.loads(reply["toolSession"]["groups"][-1]["results"][0]["content"])
+    assert value["status"] == "unavailable" and "暂不支持自动办理" in value["message"]
+    assert value["result"] == dict(cardPrepared=False, submitted=False)
+    _finish(op, reply, "未能建卡，未提交。")
+    (item, _), = present(lab.service, OWNER)
+    assert item["state"] == "failed" and item["task"]["card"].get("action") != "open"
 
 
 def test_pending_batch_uses_original_contract_limits_without_truncation():

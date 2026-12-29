@@ -11,16 +11,18 @@ from agentbridge.core import conversation_turns as turns, telegram_notification_
 from agentbridge.core.store_transactions import store_transaction
 from tests.test_conversation_cards import chats, paired
 from tests.test_native_trusted_routes import OWNER, ROUTE, ephemeral_key, lab, shared_oa
-from tests.test_native_cross_endpoint import _checked, _hash
+from tests.test_native_cross_endpoint import _checked, _finish, _hash, _step
 from tests.test_native_form_proposals import SLOT, _request
 
 
-@pytest.fixture
-def private(lab, paired, monkeypatch, ephemeral_key):
+def _private_session(lab, monkeypatch, *, include_web=False):
     rule = dict(ROUTE, host=lab.host["agentHost"], instance=lab.host["hostInstanceId"],
                 version=lab.host["hostVersion"], channel="telegram", subject=OWNER, trustedPrepare=True,
                 trustedCards=True, oa=True, smartlight=True, autonomy=True, links=True)
-    monkeypatch.setenv(catalog.ROUTES, json.dumps([rule]))
+    rules = [rule]
+    if include_web:
+        rules.append(dict(rule, channel="web", taihua=True))
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
     service = lab.service
     with store_transaction(service.tasks) as db:
         routes = conv.endpoints(db, OWNER)
@@ -37,12 +39,20 @@ def private(lab, paired, monkeypatch, ephemeral_key):
             token_id=route["credential"], endpoint_key=route["key"], pairing_ref=item["pairingRef"],
             delivery_id=item["deliveryId"], attempt_count=item["attemptCount"], action="ack", **fields)["recorded"]
 
-    text = "请按两个主题拟稿，另查会议室。"
-    assert op("receive", kind="text", headProtocol=1, inputHash=_hash(text), receivedAt=int(time.time()) + 2)["mode"] == "shared"
-    scope["runId"] = uuid4().hex
-    view = op("open", message=text, skillProtocol=1, hasExtras=False, toolProtocol=1, toolRoute=ROUTE)
-    assert view["mode"] == "shared"
-    return op, view, ack
+    def begin(text):
+        assert op("receive", kind="text", headProtocol=1, inputHash=_hash(text),
+                  receivedAt=int(time.time()) + 2)["mode"] == "shared"
+        scope["runId"] = uuid4().hex
+        view = op("open", message=text, skillProtocol=1, hasExtras=False, toolProtocol=1, toolRoute=ROUTE)
+        assert view["mode"] == "shared"
+        return op, view, ack
+
+    return begin
+
+
+@pytest.fixture
+def private(lab, paired, monkeypatch, ephemeral_key):
+    return _private_session(lab, monkeypatch)("请按两个主题拟稿，另查会议室。")
 
 
 def test_complete_receipt_unlocks_each_wait_once(lab, paired, private):
@@ -149,6 +159,73 @@ def test_tail_does_not_forge_login_or_replace_a_later_authorized_card(lab, paire
     item, = claim()
     assert item["notificationKind"] == "trusted_interaction"
     assert not claim()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_weekly_report_direct_telegram_card_checks_original_authority(lab, paired, monkeypatch, ephemeral_key, changed):
+    from agentbridge.core import conversation_execution as execution
+    from agentbridge.core.business_drafts import BusinessDraftService, BusinessDraftError
+    from tests.test_conversation_lifecycle import current
+    from tests.test_conversation_task_choices import displayed
+    from tests.test_native_trusted_routes import make_start
+
+    svc = lab.service
+    claim, handle, _ = paired
+    web = make_start(lab, monkeypatch)
+    telegram = _private_session(lab, monkeypatch, include_web=True)
+    lab.oa.data["affairs"].clear()
+    for n in range(1, 7):
+        lab.oa.add_affair(f"synthetic-{n}", profile="weekly_report" if n == 6 else "leave")
+    op, view = web("查询 OA 待办")
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+    _finish(op, view, "\n".join(f"{n}. {item['title']}" for n, item in enumerate(source["items"], 1)))
+    displayed(lab)
+    op, view, ack = telegram("处理上面的第6条")
+    assert source["listRef"] in view["toolSession"]["system"]
+    key = forms.KEYS["oa.weekly_report.acknowledgement.prepare"]
+    view, result = _step(op, view, key, dict(mode="prepare", listRef=source["listRef"],
+                                           rowRef=source["items"][5]["rowRef"]))
+    assert result == dict(cardPrepared=True, submitted=False)
+    answer = "请在卡片中核对周报，尚未提交。"
+    assert op("finish", **_checked(op, view), answer=answer)["allowed"]
+    proof = dict(answerHash=_hash(answer), presentationVersion=3)
+    assert op("deliver", **proof)["tails"] == []
+    assert op("present", **proof, complete=True, messageIds=[101], displayHash=_hash(answer), partCount=1)["allowed"]
+    item, = claim()
+    issued = handle(item, "issue")
+    assert issued["available"] and handle(item, "begin")["allowed"]
+    assert ack(item, outcome="sent", receipt=102)
+    tid = item["sourceTaskId"]
+    assert svc.tasks.get_task(tid, user_subject=OWNER)["summary"]["command"]["affairIds"] == ["synthetic-6"]
+    _, _, sid = current(svc, tid)
+    drafts = BusinessDraftService(svc)
+    pid = issued["interaction"]["presentation"]["presentationId"]
+    page = drafts.open(sid, presentation_id=pid)
+    args = dict(source_submission_id=sid, presentation_id=pid, csrf_token=page["csrfToken"],
+                csrf_cookie=page["csrfToken"])
+    saved = drafts.save(**args, expected_revision=page["state"]["revision"], values={"opinion": "已阅"})
+    args.update(expected_revision=saved["revision"], review_id=saved["confirmation"]["reviewId"],
+                request_key="synthetic-weekly-confirm")
+    with store_transaction(svc.tasks) as db:
+        assert not db.execute("SELECT 1 FROM conversation_pending WHERE task=?", (tid,)).fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        if changed:
+            db.execute("UPDATE conversation_business_tasks SET request_hash='other' WHERE task_id=?", (tid,))
+    assert not lab.oa.writes
+    if changed:
+        with pytest.raises(BusinessDraftError) as rejected:
+            drafts.confirm(**args)
+        assert rejected.value.code == "DRAFT_CONTEXT_CHANGED"
+        with svc.tasks._connect() as db:
+            assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not lab.oa.writes
+        return
+    assert drafts.confirm(**args)["receipt"]
+    assert not lab.oa.writes
+    execution.cycle(svc)
+    execution.cycle(svc)
+    assert len(lab.oa.writes) == 1
+    assert svc.tasks.get_task(tid, user_subject=OWNER)["status"] == "succeeded"
 
 
 def test_original_telegram_card_can_be_consumed_exactly_once(lab, paired, private):
