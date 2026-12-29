@@ -137,29 +137,42 @@ async def native_turn(session, meta, scope, reply, message, generate):
         prefix = ""
         last_at = 0.0
         suppressed = False
+        in_flight = None
+
+        async def publish(data):
+            nonlocal suppressed
+            try:
+                async with asyncio.timeout(2):
+                    ack = await _call(session, meta, "provisional", data)
+                if ack.get("allowed") is not True:
+                    suppressed = True
+            except Exception:
+                suppressed = True
 
         async def preview(chunk):
-            nonlocal prefix, last_at, suppressed
+            nonlocal prefix, last_at, suppressed, in_flight
             if suppressed or attempt <= start or denied or not isinstance(chunk, str):
                 return
             prefix += chunk
             if len(prefix) > 40000:
                 suppressed = True
                 return
+            # Coalesce while the last cumulative prefix is on the wire.
+            if in_flight is not None and not in_flight.done():
+                return
             if not prefix.strip() or time.monotonic() - last_at < 0.2:
                 return
             last_at = time.monotonic()
-            try:
-                async with asyncio.timeout(2):
-                    ack = await _call(session, meta, "provisional", {**scope, **proof, "text": prefix})
-                suppressed = ack.get("allowed") is not True
-            except Exception:
-                suppressed = True
+            in_flight = asyncio.create_task(publish({**scope, **proof, "text": prefix}))
 
         kwargs = {}
         if final and reply.get("answerOnly") is True and not scope["endpointKey"].startswith("telegram:"):
             kwargs["on_delta"] = preview
-        outcome = await generate(view["system"], view["history"], check, native=view, **kwargs)
+        try:
+            outcome = await generate(view["system"], view["history"], check, native=view, **kwargs)
+        finally:
+            if in_flight is not None:
+                await in_flight
         _require(not denied and attempt > start and _encoded(view) == payload)
         if isinstance(outcome, str):
             _require(_text(outcome, 40_000))

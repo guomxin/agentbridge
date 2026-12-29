@@ -234,20 +234,30 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
       pending = false;
       sent = true;
     };
-    let prefix = "", last = 0, muted = false;
-    const preview = async chunk => {
+    // Previews carry the cumulative prefix, so a busy transport can skip
+    // intermediate frames. Drain the one bounded request before settlement.
+    let prefix = "", last = 0, muted = false, inFlight;
+    const publish = async data => {
+      try {
+        const ack = await call("provisional", data, 2000);
+        if (ack?.allowed !== true) muted = true;
+      } catch { muted = true; }
+    };
+    const preview = chunk => {
       if (!sent || pending || muted || !active()) return;
       prefix += chunk;
       if (prefix.length > 80000) { muted = true; return; }
-      if (!prefix.trim() || Date.now() - last < 200) return;
+      if (inFlight || !prefix.trim() || Date.now() - last < 200) return;
       last = Date.now();
-      try {
-        const ack = await call('provisional', { ...proof, attempt, text: prefix }, 2000);
-        muted = ack?.allowed !== true;
-      } catch { muted = true; }
+      inFlight = publish({ ...proof, attempt, text: prefix }).finally(() => { inFlight = undefined; });
     };
-    const output = await send(body, allowed, authorized,
-      !allowed.size && scope.endpointKey?.startsWith("workspace:") ? preview : undefined);
+    let output;
+    try {
+      output = await send(body, allowed, authorized,
+        !allowed.size && scope.endpointKey?.startsWith("workspace:") ? preview : undefined);
+    } finally {
+      if (inFlight) await inFlight;
+    }
     live();
     requireValid(sent && !pending);
     const receipt = { ...proof, attempt };

@@ -26,6 +26,45 @@ PROMPT = dict(QUESTIONS)["B08"]
 MODELS = {"chat": "custom/agentbridge-sdk-probe", "responses": "openai-codex/gpt-6.2-sol"}
 
 
+def test_slow_preview_does_not_block_model_or_escape_turn(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/nanobot-agentbridge"))
+    from nanobot_agentbridge import native_turn as native
+
+    async def verify():
+        ack, started, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        previews = []
+
+        async def call(session, meta, action, data):
+            if action == "check":
+                return {"allowed": True}
+            previews.append((action, data["text"], data["attempt"]))
+            started.set()
+            await ack.wait()
+            return {"allowed": True}
+
+        async def generate(system, history, check, *, native, on_delta):
+            await check()
+            for part in "一二三":
+                await on_delta(part)
+            drained.set()
+            return "一二三"
+
+        monkeypatch.setattr(native, "_call", call)
+        view = dict(version=1, step=1, catalogRevision="test", prompt="合计", system="核对",
+                    tools=[], history=[], groups=[], materials=[dict(text="数量", image="")])
+        reply = dict(mode="shared", answerOnly=True, history=[], streamable=False, toolSession=view)
+        task = asyncio.create_task(native.native_turn(None, {}, {"endpointKey": "workspace:test"},
+                                                      reply, "合计", generate))
+        await asyncio.wait_for(started.wait(), 1)
+        observed = drained.is_set(), task.done()
+        ack.set()
+        answer, _ = await task
+        assert observed == (True, False)
+        assert answer == "一二三" and previews == [("provisional", "一", 1)]
+
+    asyncio.run(verify())
+
+
 def _decide(results):
     """Only the synthetic Yuque side knows which device and document are relevant."""
     def call(key, **args):

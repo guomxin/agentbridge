@@ -10,6 +10,35 @@ import { OPENCLAW_HOST_INSTANCE_ID, OPENCLAW_HOST_VERSION } from "../lib/host-co
 import { openConversation, digest, UNAVAILABLE } from "../lib/conversation-turn.js";
 import { parseProposalSentinel } from "../lib/conversation-provider.js";
 
+import { runNativeSession } from "../lib/conversation-native.js";
+
+test("slow preview never stalls provider chunks or outlives the final answer", async () => {
+  const ack = Promise.withResolvers();
+  const previews = [];
+  let drained = false, settled = false;
+  const run = runNativeSession({
+    request: { proof: {step: 1}, allowed: new Set(), body: {} },
+    scope: {endpointKey: "workspace:test"}, active: () => true,
+    async call(action, data) {
+      if (action === "check") return { allowed: true };
+      previews.push([action, data.text, data.attempt]);
+      return ack.promise;
+    },
+    async send(body, allowed, check, preview) {
+      await check();
+      for (const part of ["一", "二", "三"]) await preview(part);
+      drained = true;
+      return { answer: "一二三" };
+    },
+  }).finally(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  const observed = [drained, settled];
+  ack.resolve({allowed: true});
+  assert.equal((await run).answer, "一二三");
+  assert.deepEqual(observed, [true, false]);
+  assert.deepEqual(previews, [["provisional", "一", 1]]);
+});
+
 const WEB = "agent:main:agentbridge-workspace:direct:entry";
 const TG = "agent:main:telegram:direct:501";
 const GATEWAY = "agentbridge-shared";
