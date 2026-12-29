@@ -362,3 +362,41 @@ def test_central_scope_can_require_fresh_pi_despite_unchanged_mac(fixture):
     assert plan['blockers'] and not plan['piPilot']['compatibility']['approved']
     assert plan['hostObservations']['pi']['status'] == 'required'
     assert [a['action'] for a in plan['nextActions']] == ['provide_candidate_qualification']
+
+
+def test_blocks_mismatched_tool_routes_and_openclaw_runtime_model(fixture):
+    f = fixture
+    f.pin('openclaw')
+    f.pin('nanobot')
+    routes = {
+        'version': 2,
+        'subjects': ['alice'],
+        'routes': [
+            {'host': 'openclaw', 'instance': 'openclaw-gateway', 'version': '0.4.161',
+             'model': 'openai/stale', 'channel': 'web', 'protocol': 'responses', 'mode': 'nativeStep'},
+            {'host': 'nanobot', 'instance': 'nanobot-office', 'version': '0.3.24',
+             'model': 'openai-codex/stale', 'channel': 'web', 'protocol': 'responses', 'mode': 'nativeStep'},
+        ],
+    }
+    f.pub.units = {'agentbridge.service': f"[Service]\nEnvironment='AGENTBRIDGE_CONVERSATION_TOOL_ROUTES={json.dumps(routes)}'\n".encode()}
+    plan = f.plan([])
+    checks.review(f.pub, plan, f.pkg, f.mac)
+    assert 'openclaw AGENTBRIDGE_CONVERSATION_TOOL_ROUTES model differs from configured host model' in plan['blockers']
+    assert 'nanobot AGENTBRIDGE_CONVERSATION_TOOL_ROUTES model differs from configured host model' in plan['blockers']
+
+    # Align routes to match configured models -> passes cleanly.
+    routes['routes'][0]['model'] = 'openai/test'
+    routes['routes'][1]['model'] = 'openai-codex/test'
+    f.pub.units = {'agentbridge.service': f"[Service]\nEnvironment='AGENTBRIDGE_CONVERSATION_TOOL_ROUTES={json.dumps(routes)}'\n".encode()}
+    plan = f.plan([])
+    checks.review(f.pub, plan, f.pkg, f.mac)
+    assert not plan['blockers']
+
+    # Mismatched OpenClaw conversationRuntimeModel -> blocked before deploy.
+    common.save(f.mac['configPath'], {
+        'agents': {'defaults': {'model': 'openai/test'}},
+        'plugins': {'entries': {'agentbridge-interactions': {'config': {'conversationRuntimeModel': 'openai/other'}}}},
+    })
+    plan = f.plan([])
+    checks.review(f.pub, plan, f.pkg, f.mac)
+    assert 'openclaw conversationRuntimeModel differs from agents.defaults.model' in plan['blockers']

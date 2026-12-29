@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 import shlex
 
-from common import external, read
-from host_observation import HOSTS, header, inputs
+from common import external, private_file, read
+from host_observation import HOSTS, configured_model, header, inputs
 from pi_qualification_inputs import pi_relevant_wheel_members
 from pi_release import pinned, qualification_next_steps
 from publish_progress import digest
@@ -73,8 +73,80 @@ def check_receipt(ref, host, spec, commit, wheel_hash, seen):
     return {'qualificationCommit': commit, 'wheelSha256': wheel_hash, 'receiptSha256': ref['sha256']}
 
 
+def _tool_routes_from_unit(unit_bytes):
+    if not unit_bytes:
+        return None
+    text = unit_bytes.decode('utf-8') if isinstance(unit_bytes, (bytes, bytearray)) else str(unit_bytes)
+    raw = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith('Environment='):
+            continue
+        rhs = stripped.split('=', 1)[1].strip()
+        try:
+            tokens = shlex.split(rhs)
+        except ValueError:
+            continue
+        for token in tokens:
+            if token.startswith('AGENTBRIDGE_CONVERSATION_TOOL_ROUTES='):
+                raw = token.split('=', 1)[1]
+    if raw is None:
+        return None
+    parsed = json.loads(raw)
+    if isinstance(parsed, dict) and isinstance(parsed.get('routes'), list):
+        return parsed['routes']
+    if isinstance(parsed, list):
+        return parsed
+    raise ValueError('Invalid AGENTBRIDGE_CONVERSATION_TOOL_ROUTES JSON in agentbridge.service')
+
+
+def check_configured_models(pub, plan, mac):
+    """Fail closed before deployment if host configs and central tool routes disagree on models."""
+    enabled = set((plan.get('hostScope') or {}).get('enabled') or ())
+    expected = {}
+    if 'openclaw' in enabled and isinstance(mac, dict) and mac.get('configPath'):
+        model = configured_model('openclaw', mac)
+        expected['openclaw'] = model
+        cfg = read(mac['configPath'])
+        plugin_cfg = (cfg.get('plugins', {}).get('entries', {})
+                      .get('agentbridge-interactions', {}).get('config', {}))
+        runtime_model = plugin_cfg.get('conversationRuntimeModel') if isinstance(plugin_cfg, dict) else None
+        if isinstance(runtime_model, str) and runtime_model.strip() and runtime_model.strip() != model:
+            plan['blockers'].append('openclaw conversationRuntimeModel differs from agents.defaults.model')
+            plan.setdefault('nextActions', []).append({
+                'component': 'openclaw', 'action': 'align_openclaw_runtime_model',
+            })
+    if 'nanobot' in enabled and getattr(pub, 'nanobot', None):
+        expected['nanobot'] = configured_model('nanobot', pub.nanobot)
+    if 'pi' in enabled and isinstance(getattr(pub, 'pi', None), dict) and pub.pi.get('modelConfigFile'):
+        pi_model = read(private_file(pub.pi['modelConfigFile']))
+        if isinstance(pi_model, dict) and pi_model.get('provider') and pi_model.get('id'):
+            expected['pi'] = f"{pi_model['provider']}/{pi_model['id']}"
+    unit_bytes = (getattr(pub, 'units', None) or {}).get('agentbridge.service')
+    try:
+        routes = _tool_routes_from_unit(unit_bytes)
+    except (ValueError, UnicodeDecodeError):
+        plan['blockers'].append('agentbridge.service has invalid AGENTBRIDGE_CONVERSATION_TOOL_ROUTES')
+        return
+    if not routes:
+        return
+    mismatched = set()
+    for item in routes:
+        if not isinstance(item, dict):
+            continue
+        host = item.get('host')
+        if host in expected and item.get('model') != expected[host]:
+            mismatched.add(host)
+    for host in sorted(mismatched):
+        plan['blockers'].append(f'{host} AGENTBRIDGE_CONVERSATION_TOOL_ROUTES model differs from configured host model')
+        plan.setdefault('nextActions', []).append({
+            'component': host, 'action': 'align_conversation_tool_routes',
+        })
+
+
 def review(pub, plan, artifact, mac):
     """Preserve the original attribution on reuse. Legacy releases have no client proofs."""
+    check_configured_models(pub, plan, mac)
     scope = plan['hostScope']
     previous_checks = previous(pub, plan['currentRelease'])
     refs = read(external(pub.args.profile)).get('acceptance', {}).get('hostObservations', {})
