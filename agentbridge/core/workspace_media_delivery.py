@@ -250,13 +250,13 @@ def _receipt(db, did):
     if row["question_id"].startswith("toolfile:"):
         if row["state"] == "sent" and row["receipt"] is not None:
             db.execute(
-                """UPDATE OR IGNORE conversation_tool_files SET state='sent',receipt=?
+                """UPDATE conversation_tool_files SET state='sent',receipt=?
                    WHERE id=? AND state IN ('ready','claimed')""",
                 (str(row["receipt"]), row["attachment_id"]),
             )
             db.execute(
                 """UPDATE conversation_item_receipts SET state='received',message_id=?,updated=?
-                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued')""",
+                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued','unknown')""",
                 (row["receipt"], now_ts, row["attachment_id"], row["endpoint_id"]),
             )
         else:
@@ -268,7 +268,7 @@ def _receipt(db, did):
         return
     params = (row["state"], row["receipt"], now_ts, did)
     db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=?
-        WHERE proof=? AND kind='original' AND state='pending'""", params)
+        WHERE proof=? AND kind='original' AND state IN ('pending','unknown')""", params)
     for table in ("conversation_actions", "conversation_effects"):
         db.execute(f"""UPDATE {table} SET state=?,updated=? WHERE action_id IN
             (SELECT action_id FROM conversation_item_receipts WHERE proof=? AND kind='original')""",
@@ -404,9 +404,23 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
             return {key:False}
         if action=='ack':
             shared = row["question_id"].startswith(("original:", "toolfile:"))
-            if shared and receipt is not None and db.execute("""SELECT 1 FROM conversation_item_receipts
-                    WHERE endpoint=? AND message_id=? AND (proof IS NULL OR proof<>?)""", (row["endpoint_id"], receipt, delivery_id)).fetchone():
+            if shared and row["state"] == "leased" and outcome == "delivery_unknown":
+                # A lease or an issued payload alone is not permission to send.
                 return {key: False}
+            if shared and receipt is not None:
+                existing = db.execute("""SELECT kind,file_id,proof FROM conversation_item_receipts
+                    WHERE endpoint=? AND message_id=?""", (row["endpoint_id"], receipt)).fetchall()
+                if row["question_id"].startswith("toolfile:"):
+                    # File receipts use a per-item proof. Match the actual file, not that proof.
+                    if (any(r["kind"] != "file" or r["file_id"] != row["attachment_id"] for r in existing)
+                            or db.execute("""SELECT 1 FROM conversation_tool_files f
+                               WHERE f.id=? AND ((f.receipt IS NOT NULL AND f.receipt<>?) OR EXISTS
+                               (SELECT 1 FROM conversation_tool_files p WHERE p.turn=f.turn
+                                AND p.id<>f.id AND p.receipt=?))""",
+                               (row["attachment_id"], str(receipt), str(receipt))).fetchone()):
+                        return {key: False}
+                elif any(r["proof"] != delivery_id for r in existing):
+                    return {key: False}
             settled = query.settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)
             if settled and shared:
                 _receipt(db, delivery_id)

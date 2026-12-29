@@ -1897,7 +1897,8 @@ test("native action items render submit/continue/restore/detail buttons, link it
   assert.equal(f.input.value, "需要自动回填");
 });
 
-test("confirming a read-only action with autoContinue awaits rev-3 present before sending and syncComposer runs on sync", async () => {
+for (const phase of ["stale", "missing", "presented"])
+test("autoContinue requires the presented completion revision, " + phase, async () => {
   const items = [{
     actionId: "a-detail", kind: "confirm", proof: "p-detail", position: 0, revision: 1,
     expires: Date.now() / 1000 + 120, state: "waiting", title: "查看详情", summary: "读取正文",
@@ -1932,12 +1933,15 @@ test("confirming a read-only action with autoContinue awaits rev-3 present befor
         messages: [{ ...active.messages[1], items: doneItems }],
         context: { ...context, viewId: "signed-v3", items: doneRefs },
       };
-      return { state: "completed", autoContinue: true };
+      if (phase !== "presented") f.data.context = {...context, items: phase === "stale" ? refs : []};
+      return { state: "completed", autoContinue: true, resultRevision: 3 };
     }
     return {};
   };
   f.ui.render();
   await taskButton(f, "确认执行").events.click();
+  if (phase !== "presented") return assert.equal(f.sends.length, 0);
+  assert.deepEqual(f.sends[0]?.[8]?.confirmedItem, ["a-detail", 3]);
   assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3"]);
   assert.equal(f.sends.length, 1);
   assert.match(f.sends[0][0], /已完成确认.*不要重复发起/);

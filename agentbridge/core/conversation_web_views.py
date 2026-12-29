@@ -90,7 +90,7 @@ def presented(db, subject, routes, body):
 def capture(db, row, view, options):
     if not isinstance(view, dict) or set(view) - {
         "seen", "viewId", "focus", "reply", "detached", "skipMemory", "quotation",
-        "viewProtocol", "window", "page", "sequence", "taskRevision", "items",
+        "viewProtocol", "window", "page", "sequence", "taskRevision", "items", "confirmedItem",
     }:
         conv.changed()
     args = (db, row["subject"], row["conversation"], row["epoch"], row["cursor_revision"])

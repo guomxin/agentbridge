@@ -1,7 +1,7 @@
 """Renew the facts of a completed single-source read, never its authority.
 
 The normal grant stamp is still mandatory for running turns and all handles.
-Only the expiring sealed projection can prove that a past read is independent.
+A separate receipt can preserve text visibility after projections expire.
 """
 import json
 import time
@@ -127,3 +127,96 @@ def renew(db, service, row, record, options, stamps, *, allow_same_principal=Fal
     pin = catalog.pin(service, subject, origin["credential"], scope, origin["hostType"])
     return dict(binding=host, expires=value["expires"], grant=grant["revision"],
                 renewedPin=(scope, pin), snapshots=value["snapshots"])
+
+
+def _binding(db, row, record, answer):
+    # Adding a file later changes toolEvidence, but never changes the settled reads.
+    return catalog.digest([row["subject"], row["conversation"], row["epoch"], row["endpoint"], row["id"],
+                           row["input_hash"], record["route_hash"], store.evidence(db, record, answer, with_files=False)])
+
+
+def retain_text_proof(db, service, row, record, answer):
+    """Freeze only verified source requirements. Never persist result data here."""
+    from base64 import b64encode
+    from . import conversation_tool_resources as resources
+    from .conversation_tool_progress import _SNAPSHOTS
+    from .session_secrets import SessionSecretError
+
+    tid = row["id"]
+    observed = {tuple(r) for r in db.execute("""SELECT name,result_hash FROM conversation_tool_calls
+        WHERE turn=? AND name NOT IN ('discover','describe','read_result','list_results')""", (tid,))}
+    if not observed or not all(k in _SNAPSHOTS or k == "analyze_results" for k, _ in observed):
+        return
+    records = db.execute("""SELECT v.* FROM conversation_result_versions v
+        JOIN conversation_tool_calls c USING(turn,call_id)
+        WHERE v.turn=? AND v.slot=0 AND v.kind=c.name AND v.digest=c.result_hash AND c.state='done'""",
+                         (tid,)).fetchall()
+    if observed != {(v["kind"], v["digest"]) for v in records}:
+        return
+    required = set()
+    host = None
+    for v in records:
+        pair = (v["result_id"], v["version"])
+        sources = resources._sources(db, pair)
+        if not sources:
+            return
+        scope = resources._context(row, pair, v["call_id"], v["kind"], v["digest"],
+                                   v["created"], v["expires"], sources)
+        try:
+            value = store.unseal(service, dict(turn=scope, sealed=v["sealed"]))
+        except (SessionSecretError, ValueError, TypeError):
+            return
+        if "catalog" in value or (host and host != value["binding"]):
+            return
+        host = value["binding"]
+        required.update(map(tuple, sources))
+    proof = dict(binding=host, sources=sorted(required), expires=max(v["expires"] for v in records))
+    sealed = store.seal(service, "history/v1/" + _binding(db, row, record, answer), proof)
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(options,'$.historyReadProof',?)
+                  WHERE turn=? AND json_extract(options,'$.toolReceiptVersion')=2""",
+               (b64encode(sealed).decode("ascii"), tid))
+
+
+def retain_legacy(db, service, now):
+    """One opportunity to verify intact legacy records before the ordinary sweep."""
+    for row in db.execute("""SELECT t.*,json_extract(x.options,'$.toolEvidence') AS evidence
+        FROM conversation_turns t JOIN conversation_turn_contexts x ON x.turn=t.id
+        WHERE t.id IN (SELECT turn FROM conversation_result_versions WHERE slot=0 AND expires<=?)
+        AND t.state='answered' AND json_extract(x.options,'$.toolReceiptVersion')=2
+        AND json_extract(x.options,'$.historyReadProof') IS NULL""", (now,)):
+        record = store.run(db, row["id"])
+        if not record or not row["evidence"]:
+            continue
+        try:
+            if store.evidence(db, record, row["answer"]) == row["evidence"]:
+                retain_text_proof(db, service, row, record, row["answer"])
+        except (PermissionError, ValueError, KeyError, TypeError):
+            continue
+
+
+def text_permitted(db, service, row, record, options):
+    """Only for rendered text after expiry. Never return pins, handles or snapshots."""
+    from base64 import b64decode
+    from .conversation_tool_resources import _generation
+    sealed = options.get("historyReadProof")
+    if (not sealed or options.get("toolReceiptVersion") != 2 or not enabled("presentation-use")
+            or not enabled("derived-read") or not presentation.origin(db, row)):
+        return False
+    subject, tid = row["subject"], row["id"]
+    proof = store.unseal(service, dict(turn="history/v1/" + _binding(db, row, record, row["answer"]),
+                                      sealed=b64decode(sealed, validate=True)))
+    if time.time() < proof["expires"] or not proof["sources"]:
+        return False
+    host = proof["binding"]
+    if not any(r.get("links") and catalog.digest(r) == record["route_hash"] for r in catalog.approved(subject, host)):
+        return False
+    token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
+    catalog.verify(service, subject, host, token)
+    grant = service.user_grants.get(subject)
+    for domain, permission, revision, digest, generation in proof["sources"]:
+        if not continuous(db, subject, grant, revision, digest, {permission}):
+            return False
+        if (_generation(service, subject, token, domain) != generation
+                and not store._same_principal_generation(service, subject, token, domain, generation)):
+            return False
+    return True

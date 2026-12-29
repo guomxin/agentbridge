@@ -575,7 +575,16 @@ export function createConversations({document, $, state, api, getScope, reload, 
         if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
         choices.forEach(b => { b.disabled = true; });
         const scope = getScope();
-        let autoContinue = false;
+        const epoch = state.conversation.epoch;
+        const host = state.hostChoices?.default_instance_id;
+        let completed = null;
+        const ready = ctx => state.conversation?.activeId === activeId && state.conversation.epoch === epoch
+          && state.conversation.revision === expectedRevision && state.hostChoices?.default_instance_id === host
+          && ctx?.seen?.some(pair => pair[0] === ticket)
+          && ctx.items?.some(entry => entry[0] === ticket && entry[1] === actionId
+            && entry[2] === position && entry[3] === completed)
+          && state.conversation.messages?.some(msg => msg.seq === 2 * ticket && msg.items?.some(
+            i => i.actionId === actionId && i.revision === completed && i.state === "completed"));
         try {
           const action = kind === "confirm" ? "decideAction" : "cancelItem";
           const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:60000,
@@ -583,31 +592,29 @@ export function createConversations({document, $, state, api, getScope, reload, 
           if (scope.current() && response?.state === "unknown")
             toast("结果未知，请先核验原业务状态，勿重复操作。",true);
           if (scope.current() && kind === "confirm" && decision === "confirm"
-              && response?.state === "completed" && response?.autoContinue === true)
-            autoContinue = true;
+              && response?.state === "completed" && response?.autoContinue === true
+              && response.resultRevision === revision + 2)
+            completed = response.resultRevision;
         } catch {
           if (scope.current()) toast("未能确认处理结果，请核对该项状态，勿重复操作。",true);
         }
         if (scope.current()) {
           if (historyPage && current()) $("#conversation-history").close();
           let refreshed = await refresh();
-          if (autoContinue && scope.current()) {
-            const isStale = () => state.conversation?.context?.items?.some(
-              entry => entry[0] === ticket && entry[1] === actionId && entry[3] === revision);
-            for (let attempt = 0; attempt < 2 && (!refreshed || isStale()) && scope.current(); attempt++) {
-              refreshed = await refresh();
-            }
-          }
-          if (autoContinue && scope.current() && selected()?.available && !state.activeStreams.size
+          if (!completed) return;
+          for (let attempt = 0; attempt < 2 && (!refreshed || !ready(state.conversation?.context)) && scope.current(); attempt++)
+            refreshed = await refresh();
+          if (refreshed && ready(state.conversation?.context) && scope.current() && selected()?.available && !state.activeStreams.size
               && !state.conversationBlocked && !state.hostBlocked && typeof executeChatMessage === "function") {
             const ctx = state.conversation.context;
             try {
-              await turn.prepare(ctx);
+              if (!ready(await turn.prepare(ctx))) return;
             } catch {
               return;
             }
-            if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
-            const autoContext = ctx?.seen?.some(pair => pair[0] === ticket) ? {...ctx, reply: ticket} : ctx;
+            if (!scope.current() || state.activeStreams.size || state.conversationBlocked || state.hostBlocked
+                || state.conversation?.context !== ctx || !ready(ctx)) return;
+            const autoContext = {...ctx, reply: ticket, confirmedItem: [actionId, completed]};
             await executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
               undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
           }

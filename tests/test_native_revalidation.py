@@ -374,3 +374,29 @@ def test_unrelated_skill_edit_does_not_stop_live_native_read(reads, monkeypatch)
     assert "X-174" in str(result)
     _finish(op, view, ANSWER)
     assert ANSWER in reads.visible()
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_history_text_outlives_snapshots_but_not_revoke_and_regrant(reads, monkeypatch, sweep):
+    import time
+    _change(reads, OTHER)
+    _read(reads)
+    op, view = reads.start("pi-web", "总结刚才的结论")
+    _finish(op, view, "合成总结 X-175")
+    _change(reads)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 901)
+    if sweep:
+        with store_transaction(reads.store) as db:
+            db.execute("DELETE FROM conversation_result_versions WHERE expires<=?", (time.time(),))
+            db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (time.time(),))
+            assert not db.execute("SELECT 1 FROM conversation_result_sources").fetchone()
+    assert ANSWER in reads.visible() and "合成总结 X-175" in reads.visible()
+    op, view = reads.start("pi-web", "列出已有结果")
+    view, (listed,) = _group(op, view, ("list_results", {}))
+    assert not listed["result"]["items"]
+    _finish(op, view, "暂无可复查的结果。")
+    _change(reads, NEEDED)
+    assert ANSWER not in reads.visible() and "合成总结 X-175" not in reads.visible()
+    _change(reads)
+    assert ANSWER not in reads.visible() and "合成总结 X-175" not in reads.visible()

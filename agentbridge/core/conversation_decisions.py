@@ -448,7 +448,13 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
     explicit_note = skills.explicit_method_reference(db, service, claim) if claim.choice else ""
     history, notes = [], explicit_note or skills.preferred_method(service, claim)
     on_history_fit = None
-    if no_history:
+    if options.get("confirmedItem"):
+        from . import conversation_confirmed_read
+        tools = tool_catalog.definitions(service, subject, token, route)
+        row["tool_history"] = tool_catalog.audience(service, token, tools, route)
+        conversation_confirmed_read.bind(db, service, row, row["tool_history"])
+        notes = ""
+    if no_history or options.get("confirmedItem"):
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
                       options,'$.historySources',json('{}')) WHERE turn=?""", (tid,))
     else:

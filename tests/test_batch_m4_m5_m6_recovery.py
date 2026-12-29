@@ -118,7 +118,8 @@ def test_m4_offline_idle_backup_endpoint_keeps_conversation_available(reads):
 # M5: Telegram file delivery, /pending merge, memory audience, cross-host images & autoContinue
 # ---------------------------------------------------------------------------
 
-def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conversation, monkeypatch):
+@pytest.mark.parametrize("late", [False, True])
+def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conversation, monkeypatch, late):
     service, start, _ = conversation
     rules = [dict(r, autonomy=True, oa=True, files=True, links=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -176,8 +177,15 @@ def test_m5_web_confirmed_export_file_queues_workspace_media_v2_for_nanobot(conv
     assert issued["available"] is True
     assert issued["resource"]["mimeType"] == "text/csv"
     assert "张三" in base64.b64decode(issued["resource"]["contentBase64"]).decode("utf-8-sig")
+    assert not media_delivery.handle(service, **info, action="ack", outcome="delivery_unknown")["recorded"]
+    assert not media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
     assert media_delivery.handle(service, **info, action="begin")["allowed"] is True
-    assert media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"] is True
+    if late:
+        assert media_delivery.handle(service, **info, action="ack", outcome="delivery_unknown")["recorded"]
+    for _ in range(2):
+        assert media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
+    assert not media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9002)["recorded"]
+    assert not media_delivery.claim(service, OWNER, "nanobot", scope[1], target["key"], target["credential"], 4, 30)
     with service.workspace._connect() as db:
         assert db.execute("SELECT state, receipt FROM conversation_tool_files").fetchone()[:] == ("sent", "9001")
         assert db.execute("SELECT state, message_id FROM conversation_item_receipts WHERE kind='file'").fetchone()[:] == ("received", 9001)
@@ -240,12 +248,16 @@ def test_m5_cross_host_inspect_material_and_web_auto_continue(conversation, monk
     assert "materials" not in opened3["toolSession"]
 
 
-def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relogin", [False, True])
+def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch, relogin):
+    from tests import test_conversation_proposals as base
     from tests.support.native_tool_scenarios import workspace
     with workspace(tmp_path) as lab:
         client = _client(lab, monkeypatch)
         service = client.service
         monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True, oa=True, links=True)]))
+        sid = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)["session_id"]
+        service.sessions.activate(sid, observed_principal_ref=OWNER)
         client.open("查询已发事项详情" + CONSENT)
         with patch.object(service, "invoke", return_value=_ok(collection="sent", items=[ITEM])):
             listed, = client.call((SENT, {}))
@@ -266,6 +278,28 @@ def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch):
         with patch.object(service, "invoke", return_value=detail_raw):
             res = post(service, OWNER, body, decision="confirm")
         assert res["state"] == "completed" and res.get("autoContinue") is True
+        (item, shown), = present(service, OWNER)
+        if relogin:
+            service.sessions.mark_expired(sid)
+            service.sessions.activate(sid, observed_principal_ref=OWNER)
+            client.open("看看已有结果")
+            listed, = client.call(("list_results", {}))
+            assert not listed["result"]["items"]
+            return
+        ctx = dict(shown["context"], reply=shown["ticket"], confirmedItem=[item["actionId"], item["revision"]])
+        with patch.object(base, "_signed_web_view", return_value=ctx), patch.object(
+                service, "invoke", side_effect=AssertionError("must not query again")):
+            opened = client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
+            assert {x["name"] for x in opened["toolSession"]["tools"]} == {"list_results", "read_result"}
+            listed, = client.call(("list_results", {}))
+            entry, = listed["result"]["items"]
+            assert entry["source"] == DETAIL
+            body, = client.call(("read_result", {"resultRef": entry["resultRef"]}))
+            assert "正文内容" in str(body)
+            client.finish("已整理正文内容")
+            from agentbridge.workspace.stores import WorkspaceConflictError
+            with pytest.raises(WorkspaceConflictError):
+                client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
 
 
 def test_m5_telegram_pending_merges_legacy_and_native_actions_deduplicated(conversation, monkeypatch):

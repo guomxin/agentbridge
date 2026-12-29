@@ -177,7 +177,7 @@ def test_approved_read_keeps_host_choice_and_unfiltered_results(shared, monkeypa
     _finish(op, step, "核对到两个编码。")
 
 
-def test_separate_one_time_releases_and_withdrawal(shared):
+def test_separate_one_time_releases_and_withdrawal(shared, monkeypatch):
     service, start = shared
     op, view = start("pi-web", "比较两页内容", attachment=attachment(pdf("FIRST", "SECOND")))
     step, offers = _group(op, view, *(("inspect_material", dict(selections=[dict(slot=1, pages=[p])]))
@@ -187,8 +187,16 @@ def test_separate_one_time_releases_and_withdrawal(shared):
     buttons = present(service, OWNER)
     for _, button in buttons:
         assert post(service, OWNER, button, decision="confirm")["state"] == "completed"
-    for expected in ("SECOND", "FIRST"):
-        op, view = start("pi-web", "继续")
+    op, view = start("pi-web", "继续")
+    assert "materials" not in view["toolSession"]
+    _finish(op, view, "请指定材料。")
+    from tests import test_conversation_proposals as base
+    for index, expected in ((1, "FIRST"), (0, "SECOND")):
+        item, shown = present(service, OWNER)[index]
+        ctx = dict(shown["context"], reply=shown["ticket"], confirmedItem=[item["actionId"], item["revision"]])
+        with monkeypatch.context() as patch:
+            patch.setattr(base, "_signed_web_view", lambda *a, **kw: ctx)
+            op, view = start("pi-web", "继续", turn_limits={"noFetch": True, "noSend": True})
         page, = view["toolSession"]["materials"]
         assert json.loads(page["text"])["text"] == expected
         _finish(op, view, expected)

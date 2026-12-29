@@ -238,7 +238,7 @@ def sources(db, service, tid, budget):
     return items
 
 
-def evidence(db, record, answer):
+def evidence(db, record, answer, *, with_files=True):
     """Commit to every settled call and the delivered answer, including after the payload expires."""
     tid = record["turn"]
     steps = [tuple(r) for r in db.execute(
@@ -257,7 +257,7 @@ def evidence(db, record, answer):
         documents.append(("linked", extra))
     files = [tuple(r) for r in db.execute(
         "SELECT id,hex(sealed) FROM conversation_tool_files WHERE turn=? ORDER BY ordinal", (tid,))]
-    if files:
+    if with_files and files:
         documents.append(("files", files))
     return catalog.digest([tid, record["owner_hash"], record["revision"], record["session_pin"],
                            steps, calls, documents, answer])
@@ -371,6 +371,16 @@ def _is_tool_free_answered(db, tid, record):
     ).fetchone()
 
 
+def _closing_oa(service, cur, record, identity, name, stamp, expected):
+    # The exact central login notice may finish, never another generation or a tool call.
+    if name != "oa" or cur["state"] != "running" or record["phase"] != "direct":
+        return False
+    state = unseal(service, record)
+    return (state.get("expiredPreparation") == [stamp, expected] and
+            _same_principal_pin(service, cur["subject"], identity, name, stamp) and
+            service.sessions.find(user_subject=cur["subject"], system_id=name)["state"] == "expired")
+
+
 def permitted(db, service, cur, options, proofs, *, strict=False):
     tid = cur["id"]
     record = run(db, tid)
@@ -416,9 +426,10 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                 and options["toolStamp"] != catalog.digest(stamps["permissionVersion"])):
             if not strict and cur["state"] == "answered" and _is_tool_free_answered(db, tid, record) and service.user_grants.get(subject):
                 return True
-            from .conversation_tool_revalidation import renew
-            return bool(renew(db, service, cur, record, options, stamps,
-                              allow_same_principal=not strict and cur["state"] == "answered"))
+            from .conversation_tool_revalidation import renew, text_permitted
+            text_only = not strict and cur["state"] == "answered"
+            return bool(renew(db, service, cur, record, options, stamps, allow_same_principal=text_only)
+                        or text_only and text_permitted(db, service, cur, record, options))
         from .conversation_tool_links import dependencies
         for name, key, stamp in dependencies(db, tid):
             if catalog.domain(key) != (scope_domain(name) if multi else name):
@@ -426,7 +437,8 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
             if name == "oa":
                 from .conversation_tool_oa import _scope
                 conversation_tasks._authorize(service, subject, identity, {_scope(key)})
-            if catalog.pin(service, subject, identity, name, route["hostType"]) != stamp:
+            expected = catalog.pin(service, subject, identity, name, route["hostType"])
+            if expected != stamp and not _closing_oa(service, cur, record, identity, name, stamp, expected):
                 if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, name, stamp):
                     return False
         if record["session_pin"] is not None:
@@ -438,7 +450,7 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                 scopes = {_scope(r[0]) for r in names if catalog.domain(r[0]) == "oa"}
                 conversation_tasks._authorize(service, subject, identity, scopes)
             recorded = record["session_pin"].split(":", 1)[-1]
-            if recorded != expected:
+            if recorded != expected and not _closing_oa(service, cur, record, identity, scope, recorded, expected):
                 if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, scope, recorded):
                     return False
         return True

@@ -597,3 +597,56 @@ def test_m1_pending_list_auto_pins_matching_single_approval_prepare(lab, open_pr
     assert "oa_leave_approval_prepare" in step2_names
     assert "oa_resignation_approval_prepare" not in step2_names
     _finish(op, view, f"共 {len(source['items'])} 条待办。")
+
+
+def test_login_interrupted_after_read_keeps_original_pin(lab, open_proposals, monkeypatch):
+    from agentbridge.core import conversation_pending as pending
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-1", profile="leave")
+    op, view = open_proposals("办理第一项待办")
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+    service = lab.service
+    sid = service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"]
+    with service.tasks._connect() as db:
+        before = db.execute("SELECT session_pin FROM conversation_tool_runs WHERE turn=?", (view["turnId"],)).fetchone()[0]
+
+    def expired(*args, **kwargs):
+        service.sessions.mark_expired(sid)
+        raise pending.PendingError("登录已失效", outcome="decline", reason="oa_login")
+
+    monkeypatch.setattr(pending, "_prepare", expired)
+    data = _request(op, view, forms.KEYS["oa.leave.approval.prepare"], mode="prepare",
+                    listRef=source["listRef"], rowRef=source["items"][0]["rowRef"])
+    reply = op("toolStep", **data)
+    assert reply["mode"] == "direct"
+    assert "登录" in reply["directReply"] and "未提交" in reply["directReply"]
+    fields = {k: v for k, v in data.items() if k not in ("batchId", "calls", "snapshotId")}
+    assert op("finish", **fields, snapshotId=reply["snapshotId"], answer=reply["directReply"])["allowed"]
+    with service.tasks._connect() as db:
+        assert before and before == db.execute(
+            "SELECT session_pin FROM conversation_tool_runs WHERE turn=?", (view["turnId"],)).fetchone()[0]
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE state='reserved'").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+def test_login_interrupted_page_confirmation(lab, open_proposals, monkeypatch):
+    service = lab.service
+    op, view = open_proposals("准备请假草稿")
+    data = _request(op, view, forms.KEYS[proposals.LEAVE], mode="prepare", reason="合成原因", leave_type="事假", **SLOT)
+    reply = op("toolStep", **data)
+    _finish(op, reply, "请确认是否准备表单。")
+    (_, body), = present(service, OWNER)
+    def expire(**kw):
+        service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+        return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED"))
+    monkeypatch.setattr(service, "invoke", expire)
+    result = post(service, OWNER, body, decision="confirm")
+    assert result["state"] == "failed" and result["result"]["status"] == "login_required"
+    assert result["result"]["loginCardPrepared"]
+    with service.tasks._connect() as db:
+        assert db.execute("""SELECT COUNT(*) FROM conversation_actions WHERE kind='login' AND state='waiting'
+                          AND interaction_id IS NOT NULL""").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()

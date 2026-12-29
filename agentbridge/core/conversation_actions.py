@@ -345,7 +345,8 @@ def _failure_summary(key, output):
     if status == "login_required":
         from .conversation_login import SYSTEMS
         label = SYSTEMS.get(catalog.domain(key), "对应系统")
-        return f"需要本人登录{label}后再重新发起，请勿在对话中输入凭据。"
+        entry = "请使用安全登录卡" if output.get("loginCardPrepared") else f"请发送“登录{label}”"
+        return f"本次未提交。{entry}，登录后重新核对并发起。请勿在对话中输入凭据。"
     for field in ("message", "constraint", "nextStep"):
         val = output.get(field)
         if isinstance(val, str) and val.strip() and "http://" not in val and "https://" not in val:
@@ -601,15 +602,48 @@ def decide(workspace, service, subject, body):
         with store_transaction(workspace) as writer:
             return recheck(writer)
 
+    from .conversation_tool_field import ReadExpired
+    from . import conversation_tool_proposal as proposal
+    page = proposal.KEYS.get(key) in proposal.PAGE_FORMS
     try:
         recheck()
         output = catalog.execute(service, state["binding"], token, row, state, key, args, aid, recheck)
         outcome = "completed" if output["status"] in ("succeeded", "partial") else "failed"
         if output["status"] in ("unknown", "outcome_unknown"):
             outcome = "unknown"
+    except ReadExpired as exc:
+        if page and exc.domain == "oa":
+            output, outcome = dict(status="login_required", result=dict(submitted=False)), "failed"
+        else:
+            output, outcome = {}, "unknown"
     except Exception as exc:
         _trace(exc)
         output, outcome = {}, "unknown"
+    if page and output.get("status") == "login_required" and "oa_session_login" in state["index"]:
+        from . import conversation_login, conversation_decisions
+
+        def login_only(db):
+            # A login challenge has no authority to resume or submit this form.
+            cursor = conv.cursor(db, subject)
+            if (cursor["active"] != row["conversation"] or cursor["revision"] != body["expectedRevision"]
+                    or not conversation_decisions.permitted(db, service, row, {"audience": "web"})
+                    or not db.execute("""SELECT 1 FROM conversation_actions WHERE turn=? AND action_id=?
+                        AND state='executing' AND expires>?""", (row["id"], aid, time.time())).fetchone()
+                    or not any(catalog.digest(r) == store.run(db, row["id"])["route_hash"]
+                               for r in catalog.approved(subject, state["binding"]))):
+                raise PermissionError
+            catalog.verify(service, subject, state["binding"], token)
+
+        try:
+            with store_transaction(workspace) as db:
+                login_only(db)
+                login_id = _new(db, row, action["call_id"], "login", "reserved",
+                                catalog.digest(["login", "oa"]), item=1, expires=time.time() + 86400)
+            login = conversation_login.start_native(service, state["binding"], token, row, state, "oa",
+                                                      login_only, action_id=login_id)
+            output["loginCardPrepared"] = bool(login.get("cardPrepared"))
+        except Exception as exc:
+            _trace(exc)
     with store_transaction(workspace) as db:
         current = db.execute("SELECT * FROM conversation_actions WHERE action_id=?", (aid,)).fetchone()
         if not current or current["state"] not in ("executing", "waiting"):
@@ -641,11 +675,10 @@ def decide(workspace, service, subject, body):
         db.execute("UPDATE conversation_effects SET state=?,updated=? WHERE action_id=? AND state='executing' AND operation_id IS NULL",
                    (outcome, time.time(), aid))
         mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
-        auto_continue = outcome == "completed" and key in (
-            "oa_workflow_detail_get", "oa_workflow_opinions_list",
-            "oa_workflow_history_query", "inspect_material",
-        )
-        return dict(state=outcome, result=output, **({"autoContinue": True} if auto_continue else {}))
+        from .conversation_confirmed_read import SOURCES
+        follow = (dict(autoContinue=True, resultRevision=current["revision"] + 1)
+                  if outcome == "completed" and key in SOURCES else {})
+        return dict(state=outcome, result=output, **follow)
 
 
 def _trace(exc):
@@ -689,6 +722,19 @@ def _publish(db, service, row, state, token, action, key, result):
                    (aid, version, domain, permission, grant["revision"], catalog.digest(grant["permissions"]), generation))
 
 
+def current_oa_result(db, service, row, action, value):
+    from . import conversation_tool_resources as resources, conversations as conv
+    from .user_grants import TOOL_PERMISSIONS
+    sources = resources._sources(db, [action["action_id"], action["revision"]])
+    subject = row["subject"]
+    token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
+    grant = service.user_grants.get(subject)
+    permission = TOOL_PERMISSIONS.get(value["source"])
+    return bool(grant and permission and permission in grant["permissions"] and
+                sources == [["oa", permission, grant["revision"], catalog.digest(grant["permissions"]),
+                             catalog.pin(service, subject, token, "oa", row["host"])]])
+
+
 def restore(db, service, row, state, original, *, reports_only=False):
     from . import conversation_tool_resume as resume
     shown = []
@@ -699,6 +745,8 @@ def restore(db, service, row, state, original, *, reports_only=False):
             continue
         value = _result(service, a)
         if value["grant"] != service.user_grants.get(row["subject"])["revision"]:
+            continue
+        if catalog.domain(value["source"]) == "oa" and not current_oa_result(db, service, row, a, value):
             continue
         if value.get("resume") and state["route"].get("database"):
             for report in value["hints"]["database"]["reports"]:

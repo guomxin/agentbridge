@@ -170,6 +170,9 @@ def capture(db, turn, route, context=None, *, incoming=None, turn_limits=None):
     frozen = dict(turnLimits=limits, limitsDigest=conv.digest(turn, row["input_hash"], limits, body))
     if body:
         frozen["bodyHash"] = body
+    confirmed = isinstance(context, dict) and "confirmedItem" in context
+    if confirmed and (incoming is not None or limits.get("noHistory")):
+        conv.changed()
     if limits.get("noHistory"):
         # The origin receipt of this reply still needs the current endpoint generation.
         if incoming:
@@ -193,6 +196,9 @@ def capture(db, turn, route, context=None, *, incoming=None, turn_limits=None):
         seen, selected, selection = web.capture(db, row, context, options)
     if not enabled("presentation-use"):
         seen, selected, selection = [], None, "unavailable" if selected else "unavailable_view"
+    if confirmed:
+        from . import conversation_confirmed_read
+        conversation_confirmed_read.capture(db, row, context, selected, selection, options)
     task_focus.capture(db, row, options)
     if selection in (None, "reply") and seen:
         from . import conversation_task_choices

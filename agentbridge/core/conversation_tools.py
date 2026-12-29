@@ -370,6 +370,11 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     stamps = service.skill_catalog_stamps(subject)
     stamp = catalog.digest(stamps["permissionVersion"] if route.get("autonomy") else stamps)
     private = materials.native(db, service, row, limits, tools) if route.get("autonomy") else {}
+    target = options.get("confirmedItem")
+    if target:
+        from . import conversation_confirmed_read as confirmed
+        value = confirmed.check(db, service, row, target, token, route)
+        tools = confirmed.local(tools)
     revision = catalog.revision(service, subject, token, route, tools)
     view = dict(version=1, step=1, catalogRevision=revision, system=SYSTEM + notes, prompt=claim.message,
                 history=list(history), tools=tools, groups=[])
@@ -392,8 +397,12 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     state = dict(view=view, binding={k: row["tool_host"][k] for k in catalog.MAPPING.values()}, budget=budget, refs={}, index={t["name"]: t for t in tools},
                  route={k: v for k, v in route.items() if k in catalog.ROUTE_OPTIONS or k in ("host", "channel")},
                  private=private, limits=limits, domain=next(iter(sorted(domains)), None))
-    if "materials" in private:
+    if target:
+        state["confirmedItem"] = target
+        confirmed.load(db, service, row, state, value)
+    elif "materials" in private:
         materials.present(db, service, row, state)
+    if "materials" in private:
         # The raster limit is independent of the native text budget.
         budget += sum(len(p["image"]) for p in view.get("materials", ()))
     if autonomy:
@@ -414,7 +423,9 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     if limits:
         labels = dict(noHistory="禁历史", noFetch="禁回源，仅能使用本地结果", noSend="禁外发", previewOnly="仅预览")
         view["system"] += "\n本人为本轮设置了" + "、".join(labels[k] for k in limits) + "。"
-    if row.get("media_lookup"):
+    if target:
+        pass  # Only the exact decision loaded above is eligible.
+    elif row.get("media_lookup"):
         from . import conversation_media_lookup
         conversation_media_lookup.restrict(state, row["media_lookup"])
     elif not autonomy and progress.start(db, service, row, state, audience):
@@ -491,6 +502,12 @@ def _active(db, service, row, record, host, token):
     if "materials" in state["private"]:
         from . import conversation_tool_materials
         conversation_tool_materials.extend(tools, state["private"])
+    if state.get("confirmedItem") != frozen.get("confirmedItem"):
+        raise PermissionError
+    if target := state.get("confirmedItem"):
+        from . import conversation_confirmed_read as confirmed
+        confirmed.check(db, service, row, target, token, route)
+        tools = confirmed.local(tools)
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):
@@ -594,7 +611,7 @@ def operate(db, service, row, host, token, record, action, data):
             conversation_documents.draft(db, service, row, state["private"]["draftParent"])
         if state.get("analysis"):
             progress.save(db, service, row, state, data["answer"])
-        else:
+        elif not state.get("expiredPreparation"):
             resume.save(db, service, row, state, data["answer"])
             if reads.enabled(state) and state["route"].get("trustedPrepare"):
                 from . import conversation_tool_proposal
@@ -603,6 +620,9 @@ def operate(db, service, row, host, token, record, action, data):
         if phase != "direct":
             tool_decision(db, tid, state["view"], answer="model")
         proof = receipts.evidence(db, record, data["answer"])
+        if reads.enabled(state):
+            from .conversation_tool_revalidation import retain_text_proof
+            retain_text_proof(db, service, row, record, data["answer"])
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
                    WHERE turn=?""", (proof, tid))
         return None
@@ -837,7 +857,20 @@ def resolve(store, service, host, token, claim):
             if not change and output.get("status") != "invalid_arguments":
                 private = state["private"]
             if change:
+                from . import conversation_tool_proposal as proposal
                 with store_transaction(store) as db:
+                    if (change.domain == "oa" and call["key"] in proposal.PENDING and len(claim.calls) == 1
+                            and "oa" in state["private"].get("readDomains", ())):
+                        from .conversation_turns import _current
+                        state["expiredPreparation"] = [p.split(":", 1)[1] for p in (change.previous, change.current)]
+                        resources.settle(db, service, row, state, token, call, output)
+                        result = _advance(db, service, state, claim, [output])
+                        current = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+                        if (result.get("mode") != "direct" or not current or current["state"] != "running"
+                                or current["deadline"] <= time.time() or
+                                not _current(db, current, conv.endpoints(db, row["subject"]), service=service)):
+                            raise PermissionError
+                        return result
                     expired(db, change, state)
                     check_current(db)
             output = ensure_login_card(row, state, call, output)
@@ -895,7 +928,9 @@ def _advance(db, service, state, claim, outputs):
         if unbound:
             state["dependencyHash"] = reads.stamp(db, tid)
         state["domains"] = sorted(receipts.domains(db, tid))
-    if needs_login and not state["route"].get("autonomy"):
+    if needs_login and state.get("expiredPreparation"):
+        text = "OA 登录已失效，本次未提交。请发送“登录 OA”完成安全登录，再重新查询待办并核对所选事项。"
+    elif needs_login and not state["route"].get("autonomy"):
         from .conversation_login import SYSTEMS
         label = SYSTEMS[catalog.domain(claim.calls[outputs.index(needs_login)]["key"])]
         text = f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"

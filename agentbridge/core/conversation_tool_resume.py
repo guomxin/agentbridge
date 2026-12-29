@@ -130,6 +130,9 @@ def save(db, service, row, state, answer):
         return
     tid = row["id"]
     value = dict(resume=resume or {}, hints=hints or {}, expires=expires, answer=catalog.digest(answer))
+    if "oa" in value["resume"]:
+        from . import conversation_tool_oa
+        value["oaPin"] = conversation_tool_oa.pin(service, row["subject"], None, state["route"])
     if "database" in value["resume"] and not private.get("localReport"):
         # A report can be generated and then collected on two different
         # endpoints. Preserve the original route as well as the last one.
@@ -215,6 +218,8 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
 def restore(db, service, row, state, *, audience=None):
     now = time.time()
     db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (now,))
+    from .conversation_tool_revalidation import retain_legacy
+    retain_legacy(db, service, now)
     db.execute("DELETE FROM conversation_result_versions WHERE expires<=?", (now,))
     route, domain = state["route"], state["domain"]
     active = route.get("autonomy") and audience
@@ -255,10 +260,12 @@ def _restore_handles(db, service, row, state, original, value, domain, *, explic
     route = state["route"]
     data = value["resume"].get(domain, {})
     saved = {k: v for k, v in data.items() if _permitted(route, domain, k) and v}
-    if "pending" in saved:
+    if domain == "oa":
         from . import conversation_tool_oa
         pin = conversation_tool_oa.pin(service, row["subject"], None, route)
-        if any(src["pin"] != pin for src in saved["pending"].values()):
+        if not pin or value.get("oaPin") != pin:
+            return
+        if any(src["pin"] != pin for src in saved.get("pending", {}).values()):
             del saved["pending"]
     hints = {k: v for k, v in value["hints"].get(domain, {}).items() if k in saved}
     if not hints:

@@ -991,7 +991,8 @@ async function executeChatMessage(
     const hostSelection = continuationTaskId ? { continuationTaskId }
       : { instanceId: choices.default_instance_id, expectedRevision: choices.revision };
     if (!skillTrial && !continuationTaskId) {
-      const limits = original?.activeId && !contextOverride ? conversations.turn.limits() : {};
+      const limits = contextOverride?.confirmedItem ? {noFetch:true, noSend:true}
+        : original?.activeId && !contextOverride ? conversations.turn.limits() : {};
       const context = await conversations.turn.prepare(contextOverride);
       scope.assertCurrent();
       if (original?.capabilities?.unified && (original.revision !== state.conversation?.revision ||
