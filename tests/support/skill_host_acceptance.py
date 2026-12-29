@@ -757,7 +757,7 @@ def main():
     parser.add_argument('--node', type=Path, required=True)
     parser.add_argument('--openclaw', type=Path, required=True)
     parser.add_argument('--provider-plugin', type=Path, required=True)
-    parser.add_argument('--model', default='openai/gpt-6.2-sol')
+    parser.add_argument('--model', default='openai/gpt-5.6-luna')
     parser.add_argument('--ca', type=Path)
     parser.add_argument('--source-config', type=Path)
     parser.add_argument('--source-agent-dir', type=Path)

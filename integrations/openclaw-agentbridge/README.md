@@ -181,7 +181,7 @@ L3 受管入口须支持会话协议，协议不匹配时暂停办理。两种�
 `api.runtime.llm.complete`，中央业务直答跳过模型。历史消息不自动迁入新会话。
 
 已登录模型的原生工具路线默认关闭。当前验证的组合为 OpenClaw 2026.7.1 自带的 OpenAI SDK 6.45.0、
-`openai/gpt-6.2-sol` 和 ChatGPT 登录的 Responses 服务。仅当中央按本人、OpenClaw 实例与插件版本、渠道、
+`openai/gpt-5.6-luna` 和 ChatGPT 登录的 Responses 服务。仅当中央按本人、OpenClaw 实例与插件版本、渠道、
 完整模型名、`protocol=responses`、`mode=nativeStep` 精确准入，并且本轮返回工具会话时才启用。
 Web 和 Telegram 分别准入。语雀还需中央开通 `yuque` 并验证本人权限及业务会话。
 [验收记录](../../docs/测试与验收/统一会话自主调用业务工具验收矩阵.md#L195)列出开关与回退方式。

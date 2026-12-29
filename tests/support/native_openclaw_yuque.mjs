@@ -50,8 +50,8 @@ async function loadRuntimeSdk() {
     resolveProviderRequestHeaders: () => ({}),
     shouldUseEnvHttpProxyForUrl: () => false,
     prepareSimpleCompletionModelForAgent: async () => ({
-      selection: { provider: 'openai', modelId: 'gpt-6.2-sol', agentDir: '/synthetic' },
-      model: { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-chatgpt-responses', baseUrl: runtimeBase },
+      selection: { provider: 'openai', modelId: 'gpt-5.6-luna', agentDir: '/synthetic' },
+      model: { provider: 'openai', id: 'gpt-5.6-luna', api: 'openai-chatgpt-responses', baseUrl: runtimeBase },
       auth: { mode: 'oauth', apiKey: 'fixture', profileId: 'openai:fixture', source: 'profile:openai:fixture' },
     }),
   };
@@ -95,7 +95,7 @@ async function run({ message, endpoint, key, channel, runtime }) {
   const binding = { key: endpoint, channel, accountId: 'default', senderId: '7' };
   const router = { enabled: true, resolvePinnedSession: () => ({ bound: true, client, binding }),
     endpointKeyForSession: () => endpoint };
-  const provider = runtime ? 'openai' : 'agentbridge-shared', modelId = runtime ? 'gpt-6.2-sol' : 'test-model';
+  const provider = runtime ? 'openai' : 'agentbridge-shared', modelId = runtime ? 'gpt-5.6-luna' : 'test-model';
   const model = { id: modelId, provider, api: 'openai-completions', baseUrl: 'https://synthetic.invalid/v1' };
   const hooks = {}, sharedState = {}, sent = [];
   let textCompletions = 0;

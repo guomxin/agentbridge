@@ -101,7 +101,7 @@ test("Pi sharedPayload allows only the single virtual proposal tool and rejects 
 });
 
 test("OpenClaw standard media SDK verifies the selected model and transforms exactly once", async ()=>{
-  const model="gpt-6.2-sol", pinned="openai/"+model, api={config:{}};
+  const model="gpt-5.6-luna", pinned="openai/"+model, api={config:{}};
   const selected={provider:"openai",id:model,input:["text","image"],api:"openai-responses"};
   const media=make(pinned,"gateway"), checks=[];
   const ticket={media,history:[],skillSystem:system,check:async(...args)=>{checks.push(args);return true;}};
@@ -134,7 +134,7 @@ test("OpenClaw standard media SDK verifies the selected model and transforms exa
 
 
 test("OpenClaw OAuth media uses the pinned ChatGPT Responses route with exactly the approved image", async () => {
-  const model = "gpt-6.2-sol";
+  const model = "gpt-5.6-luna";
   const pinned = "openai/" + model;
   const selection = {
     provider: "openai", id: model, input: ["text", "image"],

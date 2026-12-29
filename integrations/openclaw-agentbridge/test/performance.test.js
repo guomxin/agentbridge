@@ -51,7 +51,7 @@ test("queue, serializer and numeric budgets reject arbitrary details without blo
   perf.record("arbitrary stage", {}, context);
   for (let i = 0; i < 300; i += 1) perf.record("host.model_call", {
     durationMs: i, timeToFirstByteMs: Infinity, inputTokens: -1,
-    provider: "openai", model: "gpt-6.2-sol", apiKey: "Bearer SECRET_TOKEN",
+    provider: "openai", model: "gpt-5.6-luna", apiKey: "Bearer SECRET_TOKEN",
     prompt: "PRIVATE_BODY", outcome: "completed", operationId: "operation-1",
   }, context);
   assert.deepEqual(perf.status(), { queued: 256, dropped: 44 });
@@ -137,9 +137,9 @@ test("2026.7.1 native model hooks record TTFB and usage, never synthesize first 
   };
   registerAgentBridgeInteractions(api, { sharedState, identityRouter });
   const context = { sessionKey: "session-a", runId: "run-a" };
-  hooks.model_call_started({ callId: "model-1", provider: "openai", model: "gpt-6.2-sol" }, context);
+  hooks.model_call_started({ callId: "model-1", provider: "openai", model: "gpt-5.6-luna" }, context);
   hooks.model_call_ended({ callId: "model-1", durationMs: 1200, timeToFirstByteMs: 350,
-    outcome: "completed", provider: "openai", model: "gpt-6.2-sol", prompt: "PRIVATE_BODY" }, context);
+    outcome: "completed", provider: "openai", model: "gpt-5.6-luna", prompt: "PRIVATE_BODY" }, context);
   hooks.llm_output({ usage: { input: 100, output: 20, cacheRead: 80 }, assistantTexts: ["PRIVATE_BODY"] }, context);
   const events = sharedState.hostPerformance.take("identity-a");
   assert.equal(events[1].timeToFirstByteMs, 350);
