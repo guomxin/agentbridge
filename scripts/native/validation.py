@@ -87,6 +87,8 @@ NATIVE_TESTS = {
     'agentbridge/core/conversation_tool_resources.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_plan_log.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_actions.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_confirmed_read.py': (
+        'tests/test_batch_m4_m5_m6_recovery.py', 'tests/test_native_mixed_materials.py', *SHARED_TOOL_TESTS),
     'agentbridge/core/write_authorizations.py': ('tests/test_write_authorizations.py', 'tests/test_native_form_proposals.py'),
     'tests/support/native_actions.py': SHARED_TOOL_TESTS,
     'tests/support/web_items.py': SHARED_TOOL_TESTS,
