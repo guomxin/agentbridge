@@ -40,6 +40,59 @@ from agentbridge.workspace.stores import WorkspaceConflictError, normalize_skill
 _LOG = logging.getLogger(__name__)
 
 
+class SharedStopNotifications:
+    """Best-effort, run-specific aborts after a durable shared stop. Never queue or retry."""
+
+    LIMIT = 4
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._workers = set()
+        self._closed = False
+
+    def send(self, gateway, binding, dispatch):
+        did = dispatch["dispatch_id"]
+        # Keep no request content, credentials or references to mutable dispatch state.
+        session = binding["session_key"]
+        run = dispatch["accepted_run_id"]
+        if not gateway or not run or not run.strip() or session != dispatch["conversation_ref"]:
+            _LOG.warning("Shared stop notification unavailable dispatch_id=%s", did)
+            return
+
+        def notify():
+            try:
+                outcome = gateway.stop_generation(
+                    {"session_key": session}, {"conversation_ref": session, "accepted_run_id": run})
+                if outcome != "stopped":
+                    _LOG.warning("Shared stop notification unconfirmed dispatch_id=%s", did)
+            except Exception as exc:
+                _LOG.warning("Shared stop notification failed dispatch_id=%s error=%s", did, type(exc).__name__)
+            finally:
+                with self._lock:
+                    self._workers.discard(threading.current_thread())
+
+        with self._lock:
+            if self._closed or len(self._workers) >= self.LIMIT:
+                # Central generationStatus already tells the host to terminate.
+                _LOG.warning("Shared stop notification skipped dispatch_id=%s", did)
+                return
+            worker = threading.Thread(target=notify, name="workspace-shared-stop", daemon=True)
+            self._workers.add(worker)
+            try:
+                worker.start()
+            except RuntimeError:
+                self._workers.discard(worker)
+                _LOG.warning("Shared stop worker unavailable dispatch_id=%s", did)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            workers = tuple(self._workers)
+        deadline = time.monotonic() + 2
+        for worker in workers:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+
+
 class WorkspaceDispatchMixin:
     def chat_history(self, account: dict, *, limit: int = 100) -> dict:
         try:
@@ -276,11 +329,7 @@ class WorkspaceDispatchMixin:
                                         terminal=True, user_cancelled=True)
                 # Central has already ended the shared turn, so a late or
                 # missing Gateway reply cannot extend the generation lease.
-                try:
-                    self._gateway().stop_generation(binding, dispatch)
-                except GatewayRequestError as exc:
-                    _LOG.warning("OpenClaw abort unconfirmed after shared stop dispatch_id=%s code=%s",
-                                 dispatch_id, exc.code)
+                self._stop_notifications.send(self.gateway, binding, dispatch)
             else:
                 # The stream worker owns the final outcome and may have already
                 # recorded it. A successful stop receipt only proves user intent.

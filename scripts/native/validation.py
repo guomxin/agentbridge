@@ -106,6 +106,10 @@ NATIVE_TESTS = {
     'tests/support/legacy_material_offer.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_continuation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_media_xlsx.py': ('tests/test_native_xlsx.py', 'tests/test_native_media_lookup.py'),
+    'agentbridge/workspace/application.py': (
+        'tests/test_workspace.py', 'tests/test_workspace_host_dispatch_routing.py',
+        'tests/test_batch_m1_m2_m3_recovery.py', 'tests/test_workspace_performance.py',
+    ),
     'agentbridge/workspace/dispatch_pipeline.py': (
         'tests/test_native_xlsx.py', 'tests/test_workspace_host_dispatch_routing.py',
         'tests/test_workspace_attachment_text_delivery.py', 'tests/test_workspace_preparation_dispatch.py',

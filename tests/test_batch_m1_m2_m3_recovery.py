@@ -380,7 +380,9 @@ def test_openclaw_generation_status_is_read_only_and_bound_to_current_turn(conve
 @pytest.mark.parametrize("outcome", ["stopped", "unknown", "timeout", "answered", "different-run"])
 def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer(conversation, monkeypatch, outcome):
     from types import SimpleNamespace
-    from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
+    import threading
+    from agentbridge.workspace.dispatch_pipeline import SharedStopNotifications, WorkspaceDispatchMixin
+    from agentbridge.workspace.performance import WorkspacePerformance
     from agentbridge.workspace.ephemeral_deltas import _EphemeralDeltaHub
     from agentbridge.workspace.gateway import GatewayRequestError
     from agentbridge.workspace.stores import WorkspaceConflictError
@@ -389,8 +391,9 @@ def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer
     _enable_all_routes(monkeypatch)
     app = WorkspaceDispatchMixin()
     app.store = service.workspace
-    from agentbridge.workspace.performance import WorkspacePerformance
+    app.service = service
     app.performance = WorkspacePerformance(service.runtime_governance)
+    app._stop_notifications = SharedStopNotifications()
     app._ephemeral_deltas = _EphemeralDeltaHub()
     op, opened = start("openclaw-web", "停止测试", capture_open=True)
     scope = dict(turnId=opened["turnId"], snapshotId=opened["snapshotId"])
@@ -410,16 +413,23 @@ def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer
     app._ephemeral_deltas.publish(did, db_path=app.store.db_path, user_subject=OWNER, run_id=run, text="未完成的预览")
     calls = []
 
+    started, release = threading.Event(), threading.Event()
+
     def gateway_stop(binding, dispatch):
-        calls.append(dispatch["accepted_run_id"])
         # Even if the RPC blocks or times out, the plugin and Web reader
         # must already observe a single, durable stop for the accepted run.
-        assert not op("generationStatus", **scope)["running"]
-        assert app.store.get_host_dispatch(did)["state"] == "stopped"
-        assert app._ephemeral_deltas.latest(did, after_seq=1)["reset"]
+        calls.append((dispatch["accepted_run_id"], binding["session_key"], dispatch["conversation_ref"],
+                      op("generationStatus", **scope)["running"], app.store.get_host_dispatch(did)["state"],
+                      app._ephemeral_deltas.latest(did, after_seq=1)["reset"]))
+        started.set()
+        if not release.wait(3):
+            calls.append("stop response waited on gateway")
         if outcome == "timeout":
             raise GatewayRequestError("TIMEOUT", "no reply")
         return outcome
+
+    def trace():
+        return service.runtime_governance.trace_for_request("workspace:" + d["idempotency_key"], user_subject=OWNER)
 
     app.gateway = SimpleNamespace(stop_generation=gateway_stop)
     with pytest.raises(KeyError):
@@ -430,13 +440,23 @@ def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer
         with pytest.raises(WorkspaceConflictError):
             app.stop_chat_generation(account, did)
         assert not calls and app.store.get_host_dispatch(did)["state"] == "accepted"
+        assert trace() is None
         return
     if outcome == "answered":
         assert app.stop_chat_generation(account, did)["runState"] == "completed"
         assert not calls and visible()[-1] == "已正常完成"
+        assert trace() is None
         return
-    assert app.stop_chat_generation(account, did) == {"dispatchId": did, "runState": "stopped"}
-    assert calls == [run]
+    try:
+        assert app.stop_chat_generation(account, did) == {"dispatchId": did, "runState": "stopped"}
+        assert started.wait(3)
+        assert not op("generationStatus", **scope)["running"]
+    finally:
+        release.set()
+        app._stop_notifications.close()
+    assert calls == [(run, d["conversation_ref"], d["conversation_ref"], False, "stopped", True)]
+    from tests.test_workspace_performance import _check_cancelled
+    _check_cancelled(app, d, "stopped")
     assert op("finish", **proof, answer="迟到的答案").get("allowed") is not True
     with pytest.raises(WorkspaceConflictError):
         app.store.finish_host_dispatch(did, claim_token="worker", state="completed",
@@ -445,3 +465,36 @@ def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer
     terminal = [e["payload"] for e in events if e["payload"].get("state") == "aborted"]
     assert len(terminal) == 1 and not terminal[0]["safeToRetry"]
     assert "未完成的预览" not in str(events) and not visible()
+
+
+def test_shared_stop_notifications_bound_concurrency_without_replaying_or_leaking(caplog):
+    import threading
+    from types import SimpleNamespace
+    from agentbridge.workspace.dispatch_pipeline import SharedStopNotifications
+    pool = SharedStopNotifications()
+    calls = []
+    release = threading.Event()
+    busy = threading.Barrier(pool.LIMIT + 1)
+
+    def abort(binding, dispatch):
+        calls.append(dispatch["accepted_run_id"])
+        busy.wait(timeout=3)
+        release.wait(timeout=3)
+        raise RuntimeError("private gateway response")
+
+    def send(i):
+        pool.send(SimpleNamespace(stop_generation=abort), {"session_key": "a"},
+                  dict(dispatch_id=str(i), accepted_run_id=str(i), conversation_ref="a"))
+
+    try:
+        for i in range(pool.LIMIT):
+            send(i)
+        busy.wait(timeout=3)
+        send(99)
+    finally:
+        release.set()
+        pool.close()
+    send(100)
+    assert sorted(calls) == [str(i) for i in range(pool.LIMIT)]
+    assert not pool._workers
+    assert "private gateway response" not in caplog.text

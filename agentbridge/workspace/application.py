@@ -18,7 +18,7 @@ from agentbridge.core.central_service import CentralCapabilityService
 from agentbridge.core.session_secrets import SessionSecretError
 from agentbridge.core.user_grants import UserGrantConflict
 from agentbridge.workspace.business_actions import WorkspaceBusinessActionsMixin
-from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
+from agentbridge.workspace.dispatch_pipeline import SharedStopNotifications, WorkspaceDispatchMixin
 from agentbridge.workspace.ephemeral_deltas import _EphemeralDeltaHub
 from agentbridge.workspace.formatting import (
     MAX_CHAT_ATTACHMENTS,
@@ -90,6 +90,7 @@ class WorkspaceApplication(
         self._comparing: set[str] = set()
         self._dispatch_instance_id = f"workspace-{uuid4()}"
         self._dispatch_stop = threading.Event()
+        self._stop_notifications = SharedStopNotifications()
         self._dispatch_workers_lock = threading.Lock()
         self._dispatch_workers: dict[tuple[str, str], threading.Thread] = {}
         self._preparation_workers: dict[str, threading.Thread] = {}
@@ -461,6 +462,7 @@ class WorkspaceApplication(
     def close(self) -> None:
         self.service.skill_authoring.workbench.close()
         self._dispatch_stop.set()
+        self._stop_notifications.close()
         with self._dispatch_workers_lock:
             self._preparation_queue.clear()
             workers = [*self._dispatch_workers.values(), *self._preparation_workers.values()]
