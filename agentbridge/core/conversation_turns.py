@@ -127,6 +127,10 @@ def _enqueue(db, subject, cid, routes, eid, key, input_hash, prompt="", dispatch
         if route["channel"] == "telegram":
             db.execute("INSERT INTO conversation_bound_turns VALUES(?,?)", (turn,source))
     context_store.capture(db, turn, route, context, incoming=incoming, turn_limits=limits)
+    if route["channel"] == "telegram" and heads.paused(db, subject, eid):
+        # Resuming private push applies to new requests only.
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.receivedPaused',1)
+                      WHERE turn=?""", (turn,))
     if business_reply:
         from .conversation_inbox import bind
         bind(db, turn, pointer["active"])
@@ -856,6 +860,9 @@ def _operate(db, row, action, data, service, host=None, token=None):
         if row["channel"]=="web":
             from . import conversation_mirrors
             conversation_mirrors.project(db,row["id"])
+            if native and context_store.options_for(db, row).get("confirmedItem"):
+                from . import conversation_oa_notice
+                conversation_oa_notice.completed(db, service, row["id"])
         from . import conversation_notifications
         conversation_notifications.answered(db, row["id"])
         mark_transaction_change(db, user_subject=row["subject"], topics=("conversation", "notifications"))

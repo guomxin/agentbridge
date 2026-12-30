@@ -389,7 +389,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     target = options.get("confirmedItem")
     if target:
         from . import conversation_confirmed_read as confirmed
-        value = confirmed.check(db, service, row, target, token, route)
+        value = confirmed.check(db, service, row, target, token, route, options)
         tools = confirmed.local(tools)
     revision = catalog.revision(service, subject, token, route, tools)
     view = dict(version=1, step=1, catalogRevision=revision, system=SYSTEM + notes, prompt=claim.message,
@@ -415,6 +415,8 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
                  private=private, limits=limits, domain=next(iter(sorted(domains)), None))
     if target:
         state["confirmedItem"] = target
+        if "confirmedItems" in options:
+            state["confirmedItems"] = options["confirmedItems"]
         confirmed.load(db, service, row, state, value)
         state["pendingReads"] = sorted(state["refs"])
     elif "materials" in private:
@@ -436,6 +438,9 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
                                "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
+            if {"oa_workflow_detail_get", "oa_workflow_opinions_list"} <= state["index"].keys():
+                view["system"] += ("\n本人明确要求同一单的正文和意见时，用同一 rowRef 在本轮分别申请两项读取。"
+                                   "先复用已取结果，缺哪项只申请哪项。待确认不等于已查到，不重复申请，不扩大范围。")
     if "bodyHash" in options:
         state["bodyHash"] = options["bodyHash"]
     if limits:
@@ -524,11 +529,11 @@ def _active(db, service, row, record, host, token):
     if "materials" in state["private"]:
         from . import conversation_tool_materials
         conversation_tool_materials.extend(tools, state["private"])
-    if state.get("confirmedItem") != frozen.get("confirmedItem"):
+    if any(state.get(k) != frozen.get(k) for k in ("confirmedItem", "confirmedItems")):
         raise PermissionError
     if target := state.get("confirmedItem"):
         from . import conversation_confirmed_read as confirmed
-        confirmed.check(db, service, row, target, token, route)
+        confirmed.check(db, service, row, target, token, route, frozen)
         tools = confirmed.local(tools)
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError

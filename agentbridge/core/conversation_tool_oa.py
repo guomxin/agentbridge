@@ -109,6 +109,10 @@ def _schema(key, group_types=_GROUP_TYPES, *, autonomous=False):
             fields[name].update(format="date", maxLength=10)
     if autonomous and key in _DATE_LISTS:
         fields["temporal"] = oa_query_temporal_schema()
+    if autonomous and key in {_DETAIL, _HISTORY, _NEXT}:
+        fields["readThrough"] = dict(type="boolean", description=(
+            "需要完整正文或跨页历史时传 true，提议本人一次确认有界续读，最多 3 次。"
+            "只看单页时省略。text_limit 和 limit 分别约束每段字数和每页条数。"))
     if autonomous and key == lists.PENDING:
         fields["recheckRef"] = dict(_REF, description="本人允许补查原选择时单独传，沿用原条件查全并比对，禁止按新位置替换。")
         fields["rowRefs"] = dict(type="array", items=_REF, minItems=1, maxItems=100)
@@ -201,6 +205,8 @@ def validate(key, args):
     if key not in KEYS:
         raise PermissionError
     _validate(args, _schema(key, autonomous=True))
+    if args.get("readThrough") and args.get("text_limit") == 0:
+        raise ValueError
     if key == _CERTIFICATES:
         _validated_document_requests(args, document_type=args.get("document_type", "all"))
     elif key == "oa_meeting_room_availability_list":
@@ -236,6 +242,7 @@ def _arguments(row, state, key, args):
     if key == lists.PENDING and ("recheckRef" in args or "rowRefs" in args):
         return lists.recheck_arguments(state, args)
     data = dict(args)
+    data.pop("readThrough", None)
     for name, alias in _RENAME.items():
         if alias not in data:
             continue
@@ -262,6 +269,9 @@ def _arguments(row, state, key, args):
 
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
+    if args.get("readThrough") and (not state["route"].get("autonomy")
+            or any(state.get("limits", {}).get(k) for k in ("noFetch", "previewOnly"))):
+        raise PermissionError
     if state["route"].get("oa") is not True or row["subject"] != subject:
         raise PermissionError
     _authorize(service, subject, credential, {_scope(key)})
@@ -297,7 +307,7 @@ def _query_task(service, host, row, key, state, args, call_id):
     return task
 
 
-def execute(service, host, credential, row, state, key, args, call_id):
+def execute(service, host, credential, row, state, key, args, call_id, *, before_page=None):
     subject, route = row["subject"], state["route"]
     if route["host"] != host["agentHost"]:
         raise PermissionError
@@ -320,10 +330,13 @@ def execute(service, host, credential, row, state, key, args, call_id):
     else:
         if pending or host["agentHost"] == "pi" and key in {_HISTORY, _NEXT}:
             task = _query_task(service, host, row, key, state, args, call_id)
+        if before_page:
+            before_page(data, task)
         response = service.invoke(
             user_subject=subject, capability_name=_READS[key], arguments=data, request_id=call_id,
             host_type=host["agentHost"], host_instance_id=host["hostInstanceId"], host_run_id=row["run"],
-            origin_endpoint_id=row["endpoint"], task_id=task["task_id"] if task else None)
+            origin_endpoint_id=row["endpoint"], task_id=task["task_id"] if task else None,
+            **({"idempotency_key": call_id} if before_page else {}))
     if pending:
         service.finish_host_task(user_subject=subject, task_id=task["task_id"],
                                  outcome="succeeded" if response["status"] == "succeeded" else "failed")

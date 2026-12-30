@@ -156,6 +156,11 @@ def reconcile(service, identities):
         conversation_login.reconcile_native_actions(service)
     except Exception as exc:
         logging.getLogger(__name__).warning("Native login action reconciliation deferred (%s)", type(exc).__name__)
+    try:
+        from . import conversation_oa_pages
+        conversation_oa_pages.recover(service)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("OA read reconciliation deferred (%s)", type(exc).__name__)
 
 
 def observe_until_stopped(service, identities, stop: threading.Event):

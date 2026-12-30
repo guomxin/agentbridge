@@ -2019,3 +2019,49 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.equal(f.sends[0][8].reply, 1);
   assert.equal(f.sends[0][8].viewId, phase === "repaint" ? "repainted-v3" : "signed-v3");
 });
+
+function scopedOARead(overrides) {
+  const item = {actionId:"oa-reader", kind:"confirm", position:0, proof:"proof-one", revision:1, state:"waiting",
+    expires:Date.now()/1000+120, title:"OA 正文确认", summary:"仅该事项，可能标为已读", ...overrides};
+  return {...active, messages:[{...active.messages[1], items:[item]}],
+    context:{viewProtocol:2, window:0, taskRevision:1, viewId:"oa-view", seen:[[1,"v1"]],
+      items:[[1,item.actionId,0,item.revision,item.proof]]}};
+}
+function scopedResponse(f) {
+  f.respond = body => {
+    if (body.action === "present")
+      return {recorded:true, rendered:{...body.context, viewId:"signed", page:body.render.page, sequence:body.render.sequence}};
+    if (body.action === "decideAction") return {state:"completed"};
+    return {};
+  };
+}
+for (const opt of ["declined","unchecked","checked","not-offered"]) test("OA confirmation scopes " + opt, async () => {
+  const f = await fixture(scopedOARead({oaRead:true, canNotifyOrigin:opt !== "not-offered",
+    readProgress:{completed:0, total:2, pending:2}}));
+  scopedResponse(f);
+  f.ui.render();
+  const check = descendants(f.$("#chat-messages")).find(e=>e.tag==="input" && e.type==="checkbox");
+  assert.equal(!!check, opt!=="not-offered");
+  if (check) {
+    assert.equal(check.checked, false);
+    check.checked = opt === "checked" || opt === "declined";
+  }
+  await taskButton(f, opt==="declined" ? "拒绝" : "确认读取此项").events.click();
+  const writes=f.posts.filter(p=>p.action==="decideAction");
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].notifyOrigin,opt==="checked" ? true : undefined);
+  assert.equal(writes[0].resumeAnswer,opt==="declined" ? undefined : true);
+  assert.equal(f.sends.length,0);
+});
+for (const mode of ["resume","draft","old"]) test("OA page reopened with a delivered read " + mode, async () => {
+  const f = await fixture(scopedOARead({state:"completed", canSummarize:true, revision:3, resumeAnswer:mode!=="old"}));
+  scopedResponse(f);
+  if (mode==="draft") f.input.value = "先不要动我的输入";
+  f.ui.render();
+  f.ui.render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.posts.filter(p=>p.action==="decideAction").length,0);
+  assert.equal(f.sends.length,mode==="resume" ? 1 : 0);
+  if (mode==="resume") assert.deepEqual(f.sends[0][8].confirmedItem, ["oa-reader",3]);
+  if (mode==="draft") assert.equal(f.input.value, "先不要动我的输入");
+});

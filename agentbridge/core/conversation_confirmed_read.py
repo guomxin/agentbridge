@@ -1,13 +1,14 @@
-"""One presented decision, one local-only continuation. Never resume the original query."""
+"""One signed selection of presented results, one local-only continuation."""
 import json
 import time
 from uuid import uuid4
 
 from . import conversation_actions as actions, conversation_tool_catalog as catalog, conversations as conv
+from . import conversation_read_groups as groups
 
 _HISTORY = frozenset(("oa_workflow_history_query", "oa_workflow_history_next"))
-SOURCES = _HISTORY | {"oa_workflow_detail_get", "oa_workflow_opinions_list",
-                      "oa_workflow_state_get", "inspect_material"}
+OA_SOURCES = _HISTORY | frozenset(groups.LABELS)
+SOURCES = OA_SOURCES | {"inspect_material"}
 
 
 def capture(db, row, view, selected, selection, options):
@@ -17,15 +18,21 @@ def capture(db, row, view, selected, selection, options):
             or not isinstance(target, list) or len(target) != 2 or not isinstance(target[0], str)
             or type(target[1]) is not int or not 0 < target[1] < 2**53):
         conv.changed()
-    aid, version = target
     parent = _parent(db, row, target)
     from .conversation_web_items import _proof
-    a = next((a for a in actions.rows(db, parent["id"]) if a["action_id"] == aid), None)
-    if (parent["ticket"] != selected or not a or not a["output"] or
-            [selected, aid, a["position"], version, _proof(db, parent, a, row["cursor_revision"])]
-            not in view.get("quotation", view).get("items", ()) or not available(db, parent, a)):
+    items = {a["action_id"]: a for a in actions.rows(db, parent["id"])}
+    anchor = items.get(target[0])
+    if parent["ticket"] != selected or not anchor or not available(db, parent, anchor):
         conv.changed()
-    options.update(confirmedItem=target, skipMemory=True)
+    group = groups.snapshot(db, parent, anchor, at=row["created"])
+    for pair in group.get("confirmedItems", [target]):
+        aid, version = pair
+        a = items[aid]
+        if (pair != target and _parent(db, row, pair)["id"] != parent["id"] or
+                [selected, aid, a["position"], version, _proof(db, parent, a, row["cursor_revision"])]
+                not in view.get("quotation", view).get("items", ())):
+            conv.changed()
+    options.update(confirmedItem=target, confirmedQuestion=catalog.digest(parent["prompt"]), skipMemory=True, **group)
 
 
 def available(db, turn, action):
@@ -37,15 +44,15 @@ def available(db, turn, action):
                       (turn["id"], action["call_id"])).fetchone()
     if not call or call[0] not in SOURCES or call[0] == "inspect_material" and not action["sealed"]:
         return False
+    pair = catalog.encode([action["action_id"], action["revision"]]).decode()
     return not db.execute("""SELECT 1 FROM conversation_turn_contexts c
         JOIN conversation_turns t ON t.id=c.turn WHERE t.subject=? AND t.conversation=? AND t.epoch=?
-        AND t.ticket>? AND json_extract(c.options,'$.confirmedItem[0]')=?
-        AND json_extract(c.options,'$.confirmedItem[1]')=?
+        AND t.ticket>? AND (json_extract(c.options,'$.confirmedItem')=? OR EXISTS (
+            SELECT 1 FROM json_each(c.options,'$.confirmedItems') AS item WHERE item.value=?))
         AND (t.state!='stopped' OR EXISTS (SELECT 1 FROM conversation_tool_calls r
              WHERE r.turn=t.id AND r.name='read_result' AND r.state!='skipped')
              OR EXISTS (SELECT 1 FROM conversation_media_uses m WHERE m.turn=t.id AND m.purpose='native')) LIMIT 1""",
-        (turn["subject"], turn["conversation"], turn["epoch"], turn["ticket"],
-         action["action_id"], action["revision"])).fetchone()
+        (turn["subject"], turn["conversation"], turn["epoch"], turn["ticket"], pair, pair)).fetchone()
 
 
 def _parent(db, row, target):
@@ -75,31 +82,49 @@ def local(tools):
     return [t for t in tools if t["name"] in ("list_results", "read_result")]
 
 
-def check(db, service, row, target, token, route):
+def check(db, service, row, target, token, route, options):
     from . import conversation_decisions
     parent = _parent(db, row, target)
     if not route.get("autonomy") or not conversation_decisions.permitted(
             db, service, parent, dict(audience="web", strictSelf=True, strictTurn=parent["id"])):
         raise PermissionError
-    a = next(a for a in actions.rows(db, parent["id"]) if a["action_id"] == target[0])
-    if not a["output"]:
+    items = {a["action_id"]: a for a in actions.rows(db, parent["id"])}
+    frozen = groups.snapshot(db, parent, items[target[0]], at=row["created"])
+    if (options.get("confirmedQuestion") != catalog.digest(parent["prompt"])
+            or any(frozen.get(k) != options.get(k) for k in ("confirmedItems", "confirmedSteps", "confirmedIdentity"))):
         raise PermissionError
-    value = actions._result(service, a)
-    source = value["source"]
-    if (source not in SOURCES or value["expires"] <= time.time()
-            or value["grant"] != service.user_grants.get(row["subject"])["revision"]):
-        raise PermissionError
-    if source == "inspect_material":
-        if not route.get("files"):
+    definitions = None
+    grant = service.user_grants.get(row["subject"])["revision"]
+    values = []
+    for pair in frozen.get("confirmedItems", [target]):
+        a = items[pair[0]]
+        if not a["output"] or pair != target and _parent(db, row, pair)["id"] != parent["id"]:
             raise PermissionError
-    elif (not actions.current_oa_result(db, service, row, a, value) or
-          source not in {t["name"] for t in catalog.definitions(service, row["subject"], token, route)}):
-        raise PermissionError
-    return dict(value, originalQuestion=parent["prompt"])
+        value = actions._result(service, a)
+        source = value["source"]
+        if source not in SOURCES or value["expires"] <= time.time() or value["grant"] != grant:
+            raise PermissionError
+        if source == "inspect_material":
+            if not route.get("files") or frozen:
+                raise PermissionError
+        else:
+            if definitions is None:
+                definitions = {t["name"] for t in catalog.definitions(service, row["subject"], token, route)}
+            if source not in definitions or not actions.current_oa_result(db, service, row, a, value):
+                raise PermissionError
+        values.append(value)
+    if frozen:
+        anchor = values[frozen["confirmedItems"].index(target)]
+        return dict(source=anchor["source"], expires=min(v["expires"] for v in values),
+                    originalQuestion=parent["prompt"], result=groups.combine(parent, frozen, values))
+    return dict(values[0], originalQuestion=parent["prompt"])
 
 
 def scope_note(source, result):
     """Describe OA coverage separately from local paging. Never include handles or source prose."""
+    progress = result.get("readThrough")
+    if isinstance(progress, dict) and isinstance(progress.get("notice"), str) and progress["notice"]:
+        return progress["notice"]
     if source in _HISTORY:
         coverage = result.get("coverage", {})
         delivery = result.get("delivery", {})
@@ -129,6 +154,21 @@ def scope_note(source, result):
             or result.get("workflow_state") in (None, "unknown")):
         return "OA 流程信息未完全核实，请在 OA 核对缺项或另行请求复查状态。"
     return ""
+
+
+def _group_note(steps):
+    status = {"waiting": "本次未读，可回原问题单独确认", "executing": "执行中，尚无结果",
+              "rejected": "本人已拒绝，未读取", "expired": "已过期，本次不可用",
+              "unknown": "结果未知，请核验，勿重复执行"}
+    notes = []
+    for step in steps:
+        source = step["source"]
+        note = (scope_note(source, step["result"]) or "已取回") if "result" in step else status.get(
+            step["status"], "未完成，无可用结果")
+        notes.append(groups.LABELS[source] + "：" + note)
+    return ("同一事项的独立确认结果在 result.steps。按各项实际范围回答，明确缺项及原因。"
+            "正文内附的意见不能证明已另行核对意见清单。"
+            + "。".join(notes))
 
 
 def coverage(state, group):
@@ -185,7 +225,8 @@ def load(db, service, row, state, value):
                                              result=projection(value["result"]), status="succeeded")).decode()
     state["confirmedRead"] = dict(ref=ref, spans=[])
     resources.restored(state, [dict(resultRef=ref, source=value["source"], version=state["confirmedItem"][1])])
-    scope = scope_note(value["source"], value["result"])
+    scope = (_group_note(value["result"]["steps"]) if state.get("confirmedItems")
+             else scope_note(value["source"], value["result"]))
     state["view"]["system"] += (
         f"\n必须先用 read_result 从偏移 0 读取刚确认的结果及原题，resultRef={ref}。"
         "不带 fields，按 nextOffset 续读并补齐本地缺口。原题移出窗口可从偏移 0 复查。勿执行其他操作。"

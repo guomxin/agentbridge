@@ -226,6 +226,53 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False)
     restored(state, summary)
 
 
+def _confirmed_followup(db, service, row, state, audience):
+    """A reply to a local answer references exactly the items used for that answer.
+
+    A local-only turn has no ordinary source pin of its own. Searching backwards
+    for the last pinned turn would restore unrelated results from the original
+    request, including decisions that completed *after* the local answer.
+    """
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from . import conversation_actions, conversation_compaction as compact, conversation_confirmed_read as confirmed
+    from . import conversation_context as context, conversation_tool_continuation as prior
+
+    ticket = context.previous_ticket(row)
+    if not ticket:
+        return False
+    summary = db.execute("""SELECT t.*, r.name AS read_source
+        FROM conversation_turns t JOIN conversation_turn_contexts c ON c.turn=t.id
+        JOIN conversation_actions a ON a.action_id=json_extract(c.options,'$.confirmedItem[0]')
+        JOIN conversation_tool_calls r ON r.turn=a.turn AND r.call_id=a.call_id
+        WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket=? AND t.ticket<? AND t.state='answered'""",
+        (row["subject"], row["conversation"], row["epoch"], ticket, row["ticket"])).fetchone()
+    if not summary or summary["read_source"] not in confirmed.OA_SOURCES:
+        return False
+    if (not state["route"].get("oa") or not context.source(db, row, ticket)
+            or not row["context"].get("selected") and prior.previous(db, row)["ticket"] != ticket
+            or not presentation.delivered(db, row, summary) or not prior._same_project(db, row, summary)
+            or not store.can_receive(db, summary["id"], audience)
+            or not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=? AND digest=?",
+                              (row["id"], summary["id"], compact._hash(summary))).fetchone()):
+        return True
+    options = context.options_for(db, summary)
+    targets = options.get("confirmedItems", [options["confirmedItem"]])
+    try:
+        parent = confirmed._parent(db, summary, options["confirmedItem"])
+        if any(pair != options["confirmedItem"] and confirmed._parent(db, summary, pair)["id"] != parent["id"]
+               for pair in targets):
+            return True
+    except WorkspaceConflictError:
+        return True  # Expired, revoked or no longer presented. Never substitute a different result.
+    if (not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=? AND digest=?",
+                       (row["id"], parent["id"], compact._hash(parent))).fetchone()
+            or not presentation.origin(db, parent, as_of=row["created"])
+            or not store.can_receive(db, parent["id"], audience)):
+        return True
+    conversation_actions.restore(db, service, row, state, parent, selected_items={tuple(p) for p in targets})
+    return True
+
+
 def restore(db, service, row, state, *, audience=None):
     now = time.time()
     db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (now,))
@@ -238,6 +285,8 @@ def restore(db, service, row, state, *, audience=None):
         return
     if active:
         from . import conversation_workflow_lists
+        if _confirmed_followup(db, service, row, state, audience):
+            return
         conversation_workflow_lists.restore(db, service, row, state, audience)
     # Never fall back to a different result when the selected one is missing
     # or expired. Dependencies already incorporate exact reply selection.

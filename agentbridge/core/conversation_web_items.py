@@ -16,6 +16,46 @@ def _proof(db, turn, action, revision):
     return hmac.digest(key, scope.encode(), "sha256").hex()
 
 
+def _oa_read(db, a):
+    if a["kind"] != "confirm":
+        return False
+    from .conversation_confirmed_read import SOURCES
+    call = db.execute("SELECT name FROM conversation_tool_calls WHERE turn=? AND call_id=?",
+                      (a["turn"], a["call_id"])).fetchone()
+    return bool(call and call[0] in SOURCES and call[0].startswith("oa_workflow_"))
+
+
+def _read_controls(db, service, turn, a, item):
+    """Only the latest completed request can offer a resumed answer after a disconnect."""
+    from . import conversation_oa_notice, conversation_read_groups as groups
+    if (a["state"] not in ("completed", "waiting") or a["expires"] <= time.time() or not _oa_read(db, a)):
+        return
+    parts = groups.members(db, turn, a)
+    if len(parts) > 1:
+        done = sum(p["state"] == "completed" for p in parts)
+        waiting = sum(p["state"] in ("waiting", "executing") and p["expires"] > time.time() for p in parts)
+        item["readProgress"] = dict(total=len(parts), completed=done, pending=waiting)
+        if a["state"] == "completed" and any(
+                p["state"] == "completed" and (p["updated"], p["position"]) > (a["updated"], a["position"])
+                for p in parts):
+            # The newest member represents the group for both manual and automatic summaries.
+            item.pop("canSummarize", None)
+            return
+    if a["state"] == "waiting":
+        item["oaRead"] = True
+        if turn["channel"] == "telegram" and conversation_oa_notice.offer(db, service, turn, a):
+            item["canNotifyOrigin"] = True
+        return
+    if (not item.get("canSummarize") or time.time() - a["updated"] > 180
+            or not all(p["state"] == "completed" for p in parts)
+            or any(p["updated"] > a["updated"] for p in parts)
+            or db.execute("""SELECT 1 FROM conversation_turns WHERE conversation=? AND epoch=?
+                             AND ticket>? LIMIT 1""", (turn["conversation"], turn["epoch"], turn["ticket"])).fetchone()):
+        return
+    if actions._result(service, a).get("resumeAnswer") is True:
+        item["resumeAnswer"] = True
+
+
 def projection(db, service, turn, revision, manifest):
     from . import conversation_tool_delivery, conversation_confirmed_read
 
@@ -47,6 +87,7 @@ def projection(db, service, turn, revision, manifest):
                     item.update(state="failed", summary="登录未完成，请重新发起。")
         if conversation_confirmed_read.available(db, turn, a):
             item["canSummarize"] = True
+        _read_controls(db, service, turn, a, item)
         if a["kind"] == "file":
             item.update(conversation_tool_delivery.buttons(db, service, turn, action=a))
         manifest.append([turn["ticket"], item["actionId"], item["position"], item["revision"], item["proof"]])
@@ -80,6 +121,8 @@ def verify(db, service, subject, body):
               "position", "revision", "context"}
     if op in ("decideAction", "cancelItem"):
         fields.add("decision")
+    if op == "decideAction" and body.get("decision") == "confirm":
+        fields.update(k for k in ("notifyOrigin", "resumeAnswer") if body.get(k) is True)
     if op in ("toolFile", "toolFileAck"):
         fields.add("id")
     if op == "toolFileAck":
@@ -113,6 +156,10 @@ def verify(db, service, subject, body):
         conv.changed()
     if op == "decideAction":
         if a["kind"] != "confirm" or a["state"] != "waiting" or body.get("decision") not in ("confirm", "reject"):
+            conv.changed()
+        if (body.get("resumeAnswer") or body.get("notifyOrigin")) and not _oa_read(db, a):
+            conv.changed()
+        if body.get("notifyOrigin") and turn["channel"] != "telegram":
             conv.changed()
     elif op in ("openCard", "cancelItem"):
         task = context._task_version(db, a["task_id"])

@@ -197,10 +197,12 @@ def _workflow_list(state, key, args, data, raw, task):
             dates = scope.get("temporal", {})
             if "date_basis" in dates:
                 dates = dict(dateBasis=dates["date_basis"], absoluteRange=_project(dates, "start end"))
+            delivery = public.get("delivery", {})
             public["cursorRef"] = _issue(state, "cursorRef", cursor=raw["next_cursor"],
                 collection=collection, query_id=raw["query_id"], task=task, **_project(scope, "keyword limit"),
                 temporal=public["temporal"] if public["temporal"]["absoluteRange"] else dates,
-                selection=public.get("selection", scope.get("selection", {})), delivery=public.get("delivery", {}))
+                selection=public.get("selection", scope.get("selection", {})), delivery=delivery,
+                nextOffset=delivery.get("offset", 0) + len(raw["items"]))
     items = []
     for row in raw["items"]:
         entry = _workflow_row(row)
@@ -249,6 +251,9 @@ def _workflow_detail(state, key, args, data, raw):
 
 
 def project(state, key, args, data, raw, task):
+    if "oaPage" in state:
+        from . import conversation_oa_pages
+        conversation_oa_pages.validate_page(state, key, args, data, raw)
     if key.startswith("oa_addressbook_"):
         return _directory(state, key, args, data, raw)
     if key.startswith("oa_meeting_room_"):

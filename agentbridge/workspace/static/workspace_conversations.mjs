@@ -140,6 +140,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
   // The foreground and every connected tab can announce the same decision.
   // A background read must not abort the read acquiring its signed receipt.
   let receiptReads = 0;
+  // Per-tab suppression only. Central checks the exact result versions across tabs.
+  const handledReads = new Set();
   const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
   const currentWeb = () => state.conversation?.endpoints.find(endpoint =>
     endpoint.channel === "web" && endpoint.instanceId === state.hostChoices?.default_instance_id);
@@ -566,6 +568,26 @@ export function createConversations({document, $, state, api, getScope, reload, 
         summary.textContent = item.summary;
         group.append(summary);
       }
+      const progress = item.readProgress;
+      if (progress && !expired) {
+        const note = document.createElement("span");
+        note.className = "item-summary";
+        note.textContent = "同一事项已读取 " + progress.completed + "/" + progress.total + " 项。" +
+          (progress.pending ? "请分别核对，最后一项确认后按原问题合并整理。" :
+            progress.completed < progress.total ? "仅可整理已取得的内容。" : "已按原问题收齐确认结果。");
+        group.append(note);
+      }
+      let notify;
+      if (!expired && item.oaRead && item.state === "waiting" && item.canNotifyOrigin === true) {
+        const option = document.createElement("label");
+        notify = document.createElement("input");
+        notify.type = "checkbox";
+        notify.checked = false;
+        const caption = document.createElement("span");
+        caption.textContent = "整理后只向发起问题的本人 TG 私聊发送完成提醒，不含正文";
+        option.append(notify, caption);
+        group.append(option);
+      }
       const current = () => selected()?.available && !saving && !state.hostChanging && !state.conversationBlocked &&
         state.conversation.activeId === activeId && state.conversation.revision === expectedRevision &&
         (historyPage ? $("#conversation-history").open && $("#history-page").contains(group) : chat.contains(group));
@@ -584,6 +606,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return b;
       }
       const choices = [];
+      const readKey = actionId + ":" + (item.state === "waiting" ? revision + 2 : revision);
+      const composing = () => turn.hasDraft() || state.composerAttachments?.length || state.composerSkillChoice
+        || state.composerSkillTrial || state.turnNeedsReview;
       function summarize(context) {
         return executeChatMessage("我已完成确认。请根据本次确认的结果逐项完成原问题中的答复要求，包括计算、格式和后续内容。不要重复发起同一查询或执行其他操作。",
           undefined, [], undefined, undefined, undefined, undefined, undefined, context);
@@ -595,10 +620,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const scope = getScope();
         const epoch = selected()?.epoch;
         const host = state.hostChoices?.default_instance_id;
+        const recovered = decision === "resume";
         const manual = decision === "summarize";
-        let completed = manual ? revision : null;
-        const composing = () => turn.hasDraft() || state.composerAttachments?.length || state.composerSkillChoice
-          || state.composerSkillTrial || state.turnNeedsReview;
+        if (item.oaRead || item.resumeAnswer) handledReads.add(readKey);
+        const notifyOrigin = notify?.checked === true;
+        if (notify) notify.disabled = true;
+        let completed = manual || recovered ? revision : null;
         const ready = ctx => state.conversation?.activeId === activeId && selected()?.epoch === epoch
           && state.conversation.revision === expectedRevision && state.hostChoices?.default_instance_id === host
           && ctx?.seen?.some(pair => pair[0] === ticket)
@@ -620,10 +647,12 @@ export function createConversations({document, $, state, api, getScope, reload, 
             return;
           }
         }
-        if (!manual) try {
+        if (!manual && !recovered) try {
           const action = kind === "confirm" ? "decideAction" : "cancelItem";
-          const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:60000,
-            body:{action, decision, ...await control.fields()}});
+          const read = item.oaRead && decision === "confirm";
+          const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:read ? 90000 : 60000,
+            body:{action, decision, ...await control.fields(), ...(read ? {resumeAnswer:true} : {}),
+              ...(read && notifyOrigin ? {notifyOrigin:true} : {})}});
           if (scope.current() && response?.state === "unknown")
             toast("结果未知，请先核验原业务状态，勿重复操作。",true);
           if (scope.current() && kind === "confirm" && decision === "confirm"
@@ -675,13 +704,23 @@ export function createConversations({document, $, state, api, getScope, reload, 
             toast("已确认，但未取得最新展示回执。刷新后请在原确认项点击“整理本次确认结果”。", true);
         }
       }
-      if (!expired && item.state === "completed" && kind === "confirm" && item.canSummarize === true)
+      if (!expired && item.state === "completed" && kind === "confirm" && item.canSummarize === true) {
         choices.push(button("整理本次确认结果", () => decide("summarize")));
+        if (!historyPage && item.resumeAnswer === true) queueMicrotask(() => {
+          if (!current() || document.hidden || handledReads.has(readKey) || receiptReads ||
+              state.activeStreams.size || state.hostBlocked || state.conversationSwitching ||
+              state.conversation.pendingTurns?.length || composing()) return;
+          // A closed tab may have lost the decision response. Only resume the
+          // local answer after obtaining a newly rendered receipt. Never re-post a decision.
+          void decide("resume").catch(() => toast("结果已保留。请在原确认项选择整理。", true));
+        });
+      }
       if (!expired && item.state === "waiting") {
         if (card?.action === "open" && kind !== "cancellation")
           button(card.label, b => openCard({task, seq:message.seq}, b, control), true);
         if (kind === "confirm" || kind === "cancellation" && task?.canCancel) {
-          choices.push(button(kind === "confirm" ? "确认执行" : "确认取消原任务", () => decide("confirm"), true),
+          choices.push(button(kind === "confirm" ? (item.oaRead ?
+            (progress?.pending > 1 ? "确认读取此项" : "确认读取并整理") : "确认执行") : "确认取消原任务", () => decide("confirm"), true),
             button(kind === "confirm" ? "拒绝" : "保留原任务", () => decide("reject")));
         } else if (kind === "card" && task?.canCancel) {
           choices.push(button("取消原任务", () => decide("confirm")));

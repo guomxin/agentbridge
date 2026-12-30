@@ -182,8 +182,12 @@ def _extra_sources(db, service, row, state, names):
         if not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=?",
                           (row["id"], parent["id"])).fetchone():
             return
-        action = next(a for a in actions.rows(db, parent["id"]) if a["action_id"] == target[0])
-        names.add(actions._result(service, action)["source"])
+        items = {a["action_id"]: a for a in actions.rows(db, parent["id"])}
+        for pair in state.get("confirmedItems", [target]):
+            action = items[pair[0]]
+            if action["revision"] != pair[1] or not action["output"]:
+                return
+            names.add(actions._result(service, action)["source"])
     subject = row["subject"]
     grant = service.user_grants.get(subject)
     if not grant:

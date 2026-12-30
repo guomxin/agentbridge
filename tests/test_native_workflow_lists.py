@@ -163,6 +163,25 @@ def test_selection_is_atomic_and_does_not_acquire_unseen_items(setup, mode, faul
     _only_queries(setup, 1)
 
 
+def test_recheck_after_bulleted_explanation_and_repeated_limit(setup):
+    _seed(setup)
+    source = _query(setup, select=[3, 1], limit=5)
+    op, view = setup.start(LAST, "不重查，能预览吗？", turn_limits={"noFetch": True, "previewOnly": True})
+    shown = [item["title"] for item in _hint(view)["items"]]
+    assert shown == [source["items"][n]["title"] for n in (3, 1)]
+    _end(setup.service, LAST, op, view, "还缺 2 项。原候选如下。\n" + "\n".join("- " + title for title in shown))
+    op, view = setup.start(LAST, "允许查全，只预览短名单。", turn_limits={"previewOnly": True})
+    ref = _hint(view)["recheckRef"]
+    assert "只传该清单的 recheckRef" in view["toolSession"]["system"]
+    view, (refused,) = _group(op, view, (lists.PENDING, dict(recheckRef=ref, keyword="新条件")))
+    assert not refused["executed"] and "只传" in refused["constraint"]
+    _only_queries(setup, 1)
+    view, fresh = _step(op, view, lists.PENDING, dict(recheckRef=ref, limit=100))
+    view, preview = _step(op, view, BATCH, dict(mode="preview", listRef=fresh["listRef"]))
+    assert [r["title"] for r in preview["items"]] == shown
+    _only_queries(setup, 2)
+
+
 @pytest.mark.parametrize("change", ["removed", "changed", "still_partial"])
 def test_recheck_never_substitutes_a_different_target(setup, change):
     _seed(setup)

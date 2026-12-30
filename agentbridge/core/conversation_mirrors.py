@@ -111,7 +111,7 @@ def _source(db, turn):
         """SELECT t.*,m.label,m.destination,m.generation,m.mode FROM conversation_mirrors m
         JOIN conversation_turns t ON t.id=m.turn JOIN conversations c ON c.id=t.conversation
         AND c.subject=t.subject AND c.epoch=t.epoch JOIN conversation_directory d ON c.id=d.conversation
-        WHERE m.turn=? AND m.paused=0 AND d.archived=0 AND d.sync_revision=m.policy
+        WHERE m.turn=? AND m.mode IN ('all','results') AND m.paused=0 AND d.archived=0 AND d.sync_revision=m.policy
         AND t.ticket>d.sync_after""",
         (turn,),
     ).fetchone()
@@ -220,10 +220,12 @@ def project(db, turn):
 
 def current(service, db, row):
     """Reauthorize at lease, issue and immediately before the adapter sends."""
-    from . import conversation_decisions as decisions
+    from . import conversation_decisions as decisions, conversation_oa_notice
 
     if not enabled("shared-mirror"):
         return None
+    if row["kind"] == conversation_oa_notice.KIND:
+        return conversation_oa_notice.current(db, service, row)
     source = _source(db, row["question_id"])
     shared_login_read = bool(
         source

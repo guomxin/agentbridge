@@ -260,6 +260,11 @@ _FIELD_LABELS = {
     "comparison": "对比", "status": "状态", "fileCount": "文件数", "message": "提示",
     "action": "操作", "opinion": "建议意见", "原卡": "原卡", "goal": "目标",
     "queried_at": "查询时间", "partial": "局部结果", "workflow_types": "流程类型", "max_items": "最多条数",
+    "text_limit": "每段字数上限", "continueText": "接着读正文",
+    "handler": "处理人", "mayMarkRead": "可能标为已读", "source_item": "来源事项",
+    "count": "数量", "items": "项目", "detail": "详情", "text": "正文", "fields": "字段",
+    "textOffset": "起始位置", "textLength": "总字数", "returnedTextLength": "已取字数",
+    "textTruncated": "仅含部分正文", "nextTextOffset": "下次读取位置",
 }
 
 
@@ -359,6 +364,25 @@ def _format_result(data):
     return text or "已完成。"
 
 
+def _read_preview(data):
+    """Keep the end of the approved text visible on long, locally summarized results."""
+    data = dict(data)
+    data.pop("readThrough", None)  # scope_note already renders the measured coverage.
+    labels = {"sent": "已发", "done": "已办", "pending": "待办", "tracked": "跟踪"}
+    if data.get("collection") in labels:
+        data["collection"] = labels[data["collection"]]
+    if isinstance(data.get("detail"), dict) and isinstance(data["detail"].get("text"), str):
+        detail = data.pop("detail")
+        text = detail["text"]
+        if len(text) > 680:
+            text = text[:340] + "\n…（此处仅展示本次所取内容首尾）…\n" + text[-340:]
+        data = {"detail": {"text": text, **{k: v for k, v in detail.items() if k != "text"}}, **data}
+    if isinstance(data.get("items"), list):
+        data["items"] = [dict({"处理意见": v["opinion"]}, **{k: t for k, t in v.items() if k != "opinion"})
+                         if isinstance(v, dict) and "opinion" in v else v for v in data["items"]]
+    return data
+
+
 def _failure_summary(key, output):
     if not isinstance(output, dict):
         return "前置条件未满足，未执行。"
@@ -421,6 +445,8 @@ def _summary(row, key, args, state):
     if public:
         data = {k: v for k, v in data.items() if k not in {"candidateRef", "candidateRefs", "rowRef",
                                                            "cursorRef", "watchRef", "departmentRef", "groupRef"}}
+    if key in oa._MAY_MARK_READ:
+        data = {k: v for k, v in data.items() if k != "readThrough"}
     return _format_summary(public, data)
 
 
@@ -470,14 +496,24 @@ def reserve(db, service, row, state, call, args, token):
     else:
         summary = _summary(row, key, args, state)
     aid = uuid4().hex
+    from . import conversation_oa_pages, conversation_read_groups
+    response = dict(status="confirmation_required", submitted=False, executed=False,
+                    nextStep="请本人到原会话工作台核对后确认或拒绝。" + reason + "。")
+    if conversation_read_groups.reserve(db, row, state, key, args, aid):
+        return response
+    if pages := conversation_oa_pages.plan(state, key, args):
+        pages["authority"] = catalog.pin(service, row["subject"], token, "oa", row["host"])
+        if not pages["authority"]:
+            raise PermissionError
+        private["oaPages"] = pages
+        summary += "\n" + pages["notice"]
     snapshot = {k: state[k] for k in ("route", "binding", "limits", "bodyHash", "analysisTools", "domain") if k in state}
     snapshot.update(private=private, view=dict(step=state["view"]["step"]))
     payload = dict(reason=reason, summary=summary, key=key, args=args, state=snapshot,
                    grant=service.user_grants.get(row["subject"])["revision"])
     _new(db, row, cid, "confirm", "waiting", digest, aid=aid,
          sealed=store.seal(service, "action/" + aid, payload), expires=min(time.time() + 900, private.get("resumeExpiry", float("inf"))))
-    return dict(status="confirmation_required", submitted=False, executed=False,
-                nextStep="请本人到原会话工作台核对后确认或拒绝。" + reason + "。")
+    return response
 
 
 def settle(db, service, row, state, call, output):
@@ -536,7 +572,10 @@ def describe(service, action):
             # one-use material is gone. Keep the approved range, not the offer.
             result = dict(result, 状态="本次材料已提供，不能重复整理。")
         note = scope_note(value.get("source"), result)
-        summary = _format_result(projection(result))
+        projected = projection(result)
+        if value.get("source", "").startswith("oa_workflow_") and isinstance(projected, dict):
+            projected = _read_preview(projected)
+        summary = _format_result(projected)
         return dict(title="已确认的结果", summary=note + "\n" + summary if note else summary)
     if action["sealed"]:
         detail = _load(service, action)
@@ -575,6 +614,9 @@ def _check(db, service, aid, *, waiting=False):
             or state["private"].get("resumeExpiry", float("inf")) <= time.time()):
         raise PermissionError
     catalog.verify(service, subject, host, token)
+    if pages := state["private"].get("oaPages"):
+        if not pages.get("authority") or pages["authority"] != catalog.pin(service, subject, token, "oa", row["host"]):
+            raise PermissionError
     tools = catalog.definitions(service, subject, token, route, limits=state.get("limits"))
     if "materials" in state["private"]:
         from . import conversation_tool_materials
@@ -601,7 +643,7 @@ def record_effect(db, subject, aid, event, kind, plan, *, operation=None, state=
 
 
 def decide(workspace, service, subject, body):
-    from . import conversation_web_items, conversations as conv
+    from . import conversation_web_items, conversations as conv, conversation_oa_pages, conversation_read_groups
     stale = None
     with store_transaction(workspace) as db:
         action = conversation_web_items.verify(db, service, subject, body)
@@ -623,6 +665,15 @@ def decide(workspace, service, subject, body):
                          WHERE action_id=? AND state='waiting'""", (note, time.time(), aid))
             mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
         if not stale:
+            if body.get("resumeAnswer"):
+                state["resumeAnswer"] = True
+            if body.get("notifyOrigin"):
+                from . import conversation_oa_notice
+                state["oaNotice"] = conversation_oa_notice.capture(db, service, row, action)
+            if state["private"].get("oaPages"):
+                # Newer instructions or a different active conversation stop subsequent reads.
+                ceiling = db.execute("SELECT MAX(ticket) FROM conversation_turns WHERE conversation=? AND epoch=?",
+                                     (row["conversation"], row["epoch"])).fetchone()[0]
             kind = args["action"] if key == "agentbridge_interaction_get" else key
             record_effect(db, subject, aid, [aid, action["revision"]], kind, action["request_hash"])
             db.execute("""UPDATE conversation_actions SET state='executing',revision=revision+1,updated=?
@@ -632,6 +683,13 @@ def decide(workspace, service, subject, body):
 
     def recheck(db=None):
         if db is not None:
+            if state["private"].get("oaPages"):
+                cursor = conv.cursor(db, subject)
+                if (cursor["active"] != row["conversation"] or cursor["revision"] != body["expectedRevision"]
+                        or db.execute("""SELECT 1 FROM conversation_turns
+                            WHERE conversation=? AND epoch=? AND ticket>? LIMIT 1""",
+                            (row["conversation"], row["epoch"], ceiling)).fetchone()):
+                    raise PermissionError
             return _check(db, service, aid)[:2]
         with store_transaction(workspace) as writer:
             return recheck(writer)
@@ -641,7 +699,8 @@ def decide(workspace, service, subject, body):
     page = proposal.KEYS.get(key) in proposal.PAGE_FORMS
     try:
         recheck()
-        output = catalog.execute(service, state["binding"], token, row, state, key, args, aid, recheck)
+        execute = conversation_oa_pages.execute if state["private"].get("oaPages") else catalog.execute
+        output = execute(service, state["binding"], token, row, state, key, args, aid, recheck)
         outcome = "completed" if output["status"] in ("succeeded", "partial") else "failed"
         if output["status"] in ("unknown", "outcome_unknown"):
             outcome = "unknown"
@@ -711,11 +770,11 @@ def decide(workspace, service, subject, body):
                 finally:
                     db.execute("RELEASE confirmed_result")
         db.execute("UPDATE conversation_effects SET state=?,updated=? WHERE action_id=? AND state='executing' AND operation_id IS NULL",
-                   (outcome, time.time(), aid))
+                   ("unknown" if output.get("effectUnknown") else outcome, time.time(), aid))
         mark_transaction_change(db, user_subject=subject, topics=("conversation", "notifications"))
         from .conversation_confirmed_read import SOURCES
         follow = (dict(autoContinue=True, resultRevision=current["revision"] + 1)
-                  if outcome == "completed" and key in SOURCES else {})
+                  if outcome == "completed" and key in SOURCES and conversation_read_groups.ready(db, row, current) else {})
         return dict(state=outcome, result=output, **follow)
 
 
@@ -740,6 +799,10 @@ def _publish(db, service, row, state, token, action, key, result):
     aid, version = action["action_id"], action["revision"] + 1
     grant = service.user_grants.get(row["subject"])
     value = dict(result=result, source=key, grant=grant["revision"], expires=action["expires"])
+    if state.get("resumeAnswer"):
+        value["resumeAnswer"] = True
+    if state.get("oaNotice"):
+        value["oaNotice"] = state["oaNotice"]
     if ref := result.get("reportRef"):
         report = private["resume"]["database"]["reports"][ref]
         value.update(resume={"database": {"reports": {ref: report}}}, hints={"database": {"reports": [report["public"]]}},
@@ -773,10 +836,12 @@ def current_oa_result(db, service, row, action, value):
                              catalog.pin(service, subject, token, "oa", row["host"])]])
 
 
-def restore(db, service, row, state, original, *, reports_only=False):
+def restore(db, service, row, state, original, *, reports_only=False, selected_items=None):
     from . import conversation_tool_resume as resume
     shown = []
     for a in rows(db, original["id"]):
+        if selected_items is not None and (a["action_id"], a["revision"]) not in selected_items:
+            continue
         if (not a["output"] or a["expires"] <= time.time() or not db.execute("""SELECT 1 FROM
                 conversation_item_receipts WHERE action_id=? AND revision IN (?,?) AND endpoint='web'
                 AND state='presented' AND updated<=?""", (a["action_id"], a["revision"], a["revision"] - 1, row["created"])).fetchone()):
@@ -809,8 +874,13 @@ def restore(db, service, row, state, original, *, reports_only=False):
             hints = {r: {k: obj[k] for k in ("title", "date", "collection", "kind", "version") if k in obj}
                      for r, obj in value["objects"].items()}
             text = catalog.encode(dict(resultRef=ref, objects=hints)).decode()
-            p.setdefault("oa", {}).update(value["objects"])
             for obj_ref, obj in value["objects"].items():
+                previous = p.setdefault("oa", {}).get(obj_ref, {})
+                if (source != "oa_workflow_detail_get" and obj["kind"] == "rowRef" and previous.get("next")
+                        and obj.get("affair_id") and obj["affair_id"] == previous.get("affair_id")
+                        and obj.get("collection") == previous.get("collection")):
+                    obj = previous
+                p["oa"][obj_ref] = obj
                 group = {"rowRef": "rows", "watchRef": "watches"}.get(obj["kind"])
                 if group:
                     p.setdefault("resume", {}).setdefault("oa", {}).setdefault(group, {})[obj_ref] = obj

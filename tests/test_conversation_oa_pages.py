@@ -1,0 +1,309 @@
+"""One signed decision, real operation/idempotency store, synthetic OA page responses."""
+import json
+from unittest.mock import patch
+
+import pytest
+
+from agentbridge.core import conversation_oa_pages as pages
+from agentbridge.core import conversation_tool_oa as oa
+from tests import test_conversation_oa_notice as notices, test_conversation_proposals as base
+from tests.support.native_tool_scenarios import OWNER
+from tests.support.web_items import post, present
+from tests.test_conversation_confirmed_oa_read import client, _local, _read
+from tests.test_conversation_oa_notice import route, lab, paired, shared_oa, chats, ephemeral_key
+from tests.test_native_tool_oa import DETAIL, ITEM, NEXT, QUERY, SENT, STATE, TEMPORAL, _ok, _pages
+
+
+def _offer(client, *, key=DETAIL, **args):
+    client.open("请逐段核对同一版正文" if key == DETAIL else "查上月已发事项，包括后续结果页")
+    if key == DETAIL:
+        with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM])):
+            listed, = client.call((SENT, {}))
+        args = dict({"rowRef": listed["result"]["items"][0]["rowRef"], "text_limit": 2}, **args)
+    elif key == QUERY:
+        args = dict(TEMPORAL, **args)
+    args.setdefault("readThrough", True)
+    with patch.object(client.service, "invoke") as downstream:
+        offer, = client.call((key, args))
+        assert offer["status"] == "confirmation_required"
+        client.finish("请核对范围。")
+        (item, button), = present(client.service, OWNER)
+        assert ("调用" in item["summary"]) is args["readThrough"]
+        downstream.assert_not_called()
+    return button
+
+
+def _part(text, offset=0, total=6, revision="private-version"):
+    end = offset + len(text)
+    return dict(collection="sent", source_item=ITEM, detail=dict(
+        title=ITEM["title"], text=text, textTruncated=offset > 0 or end < total,
+        textOffset=offset, returnedTextLength=len(text), textLength=total, textRevision=revision,
+        nextTextOffset=end if end < total else None))
+
+
+def _saved(client):
+    (item, shown), = present(client.service, OWNER)
+    assert item["canSummarize"]
+    with patch.object(client.service, "invoke", side_effect=AssertionError("no OA in local turn")) as downstream:
+        entry = _local(client, item, shown)
+        text, offset = "", 0
+        while offset is not None:
+            page = _read(client, entry["resultRef"], offset=offset)
+            text += page["text"]
+            offset = page["nextOffset"]
+        assert "private-" not in text and "secret-" not in text
+        client.finish("仅核对本次取得的内容。")
+        downstream.assert_not_called()
+    return json.loads(text)["result"]
+
+
+def _confirm(client, button, responses):
+    with patch.object(client.service, "_invoke_adapter", side_effect=responses) as downstream:
+        res = post(client.service, OWNER, button, decision="confirm")
+    assert res["state"] == "completed" and res["autoContinue"]
+    return res["result"], [c.kwargs["arguments"] for c in downstream.call_args_list]
+
+
+def test_same_edition_detail_and_one_local_answer(client):
+    button = _offer(client)
+    out, requests = _confirm(client, button, [_part("正文"), _part("第二", 2), _part("段落", 4)])
+    assert out["status"] == "succeeded" and len(requests) == 3
+    assert "readThrough" not in str(requests)
+    assert requests[0] == dict(collection="sent", affair_id=ITEM["affair_id"], text_limit=2)
+    for i in (1, 2):
+        assert requests[i] == dict(requests[0], text_offset=2 * i, expected_text_revision="private-version")
+    operations = client.rows("SELECT request_id, idempotency_key FROM operations WHERE capability_name='oa.workflow.detail.get'")
+    assert len({op["idempotency_key"] for op in operations}) == 3
+    assert all(op["request_id"] == op["idempotency_key"] for op in operations)
+    result = _saved(client)
+    assert result["detail"]["text"] == "正文第二段落" and not result["detail"]["textTruncated"]
+    assert result["readThrough"]["complete"] and result["readThrough"]["count"] == 6
+
+
+def test_no_opt_in_still_one_call(client):
+    out, requests = _confirm(client, _offer(client, readThrough=False), [_part("正文")])
+    assert len(requests) == 1 and "readThrough" not in requests[0]
+    assert "readThrough" not in out["result"]
+    assert _saved(client)["detail"]["text"] == "正文"
+
+
+@pytest.mark.parametrize("fault", ["version", "identity", "offset", "length", "failure"])
+def test_no_unproven_page_appended(client, fault):
+    button = _offer(client)
+    second = _part("错误", 2)
+    if fault == "identity":
+        second["source_item"] = dict(ITEM, affair_id="another")
+    elif fault == "version":
+        second["detail"]["textRevision"] = "private-other"
+    elif fault == "offset":
+        second["detail"]["textOffset"] = 3
+    elif fault == "length":
+        second["detail"]["returnedTextLength"] = 1
+    else:
+        second = ValueError("private-error")
+    out, requests = _confirm(client, button, [_part("首段"), second])
+    assert out["status"] == "partial" and len(requests) == 2
+    result = _saved(client)
+    assert result["detail"]["text"] == "首段" and result["detail"]["textTruncated"]
+    assert result["readThrough"]["pages"] == 1 and not result["readThrough"]["complete"]
+
+
+def _history():
+    first, end = _pages()
+    middle = dict(end, delivery=dict(offset=0, complete=False), has_more=True,
+                  total=2, next_cursor="secret-next", replay_cursor=first["next_cursor"])
+    end = dict(end, delivery=dict(offset=1, complete=True), total=2, replay_cursor=middle["next_cursor"],
+               items=[dict(ITEM, title="合成流程另一记录")])
+    return [first, middle, end]
+
+
+def test_history_distinguishes_scan_and_delivery_and_preserves_records(client):
+    button = _offer(client, key=QUERY, keyword="合成")
+    out, requests = _confirm(client, button, _history())
+    assert [r.get("cursor") for r in requests] == [None, "secret-cursor", "secret-next"]
+    assert requests[0]["keyword"] == "合成" and "readThrough" not in requests[0]
+    assert out["status"] == "succeeded" and "cursorRef" not in out["result"]
+    result = _saved(client)
+    assert result["delivery"] == dict(offset=0, complete=True)
+    assert result["readThrough"]["pages"] == 3
+    assert [i["title"] for i in result["items"]] == [ITEM["title"], "合成流程另一记录"]
+
+
+@pytest.mark.parametrize("fault", ["source", "repeat", "gap", "limit"])
+def test_history_stops_at_proven_boundary(client, fault):
+    first, middle, last = _history()
+    if fault == "source":
+        last["query_id"] = "private-another"
+    elif fault == "repeat":
+        last.update(has_more=True, total=3, next_cursor=first["next_cursor"])
+    elif fault == "gap":
+        last["delivery"]["offset"] = 2
+    else:
+        middle["total"] = 3
+        last.update(has_more=True, total=3, next_cursor="secret-more", delivery=dict(offset=1, complete=False))
+    out, requests = _confirm(client, _offer(client, key=QUERY), [first, middle, last])
+    assert out["status"] == "partial" and len(requests) == 3
+    result = _saved(client)
+    assert len(result["items"]) == (2 if fault == "limit" else 1)
+    assert result["has_more"] and not result["delivery"]["complete"]
+    assert result["readThrough"]["stopReason"] == (pages.CALL_LIMIT if fault == "limit" else pages.SOURCE_CHANGED)
+
+
+class _Crash(BaseException):
+    pass
+
+
+def _age(client):
+    with client.store._connect() as db:
+        db.execute("UPDATE conversation_actions SET updated=updated-100 WHERE state='executing'")
+
+
+@pytest.mark.parametrize("fault", ["before", "after", "lost", "expired"])
+def test_interruption_reconciles_only_recorded_pages_and_never_reissues(client, fault):
+    service = client.service
+    button = _offer(client)
+    invoke = service.invoke
+
+    def interrupt(**kwargs):
+        if kwargs["arguments"].get("text_offset"):
+            if fault == "before":
+                raise _Crash
+            invoke(**kwargs)
+            if fault == "lost":
+                raise TimeoutError
+            raise _Crash
+        return invoke(**kwargs)
+
+    with patch.object(service, "_invoke_adapter", side_effect=[_part("首段"), _part("二段", 2)]) as downstream, \
+            patch.object(service, "invoke", side_effect=interrupt):
+        if fault == "lost":
+            response = post(service, OWNER, button, decision="confirm")
+            assert response["state"] == "completed" and response["result"]["status"] == "partial"
+        else:
+            with pytest.raises(_Crash):
+                post(service, OWNER, button, decision="confirm")
+            assert pages.recover(service) == 0
+            if fault == "expired":
+                service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+            _age(client)
+            assert pages.recover(service) == 1
+        assert pages.recover(service) == 0
+        assert downstream.call_count == (1 if fault == "before" else 2)
+    effect, = client.rows("SELECT state FROM conversation_effects WHERE kind='oa_workflow_detail_get'")
+    assert effect["state"] == ("unknown" if fault in ("before", "expired") else "completed")
+    if fault == "expired":
+        assert not client.rows("SELECT * FROM conversation_result_versions WHERE slot=1")
+        return
+    result = _saved(client)
+    assert result["detail"]["text"] == ("首段" if fault == "before" else "首段二段")
+    assert result["readThrough"]["stopReason"] == (pages.UNKNOWN if fault == "before" else pages.INTERRUPTED)
+
+
+def test_lost_unknown_followup_marks_effect_unknown(client):
+    button = _offer(client)
+    with patch.object(client.service, "invoke", side_effect=[_ok(**_part("首段")), RuntimeError()]) as downstream:
+        response = post(client.service, OWNER, button, decision="confirm")
+        assert response["state"] == "completed" and response["result"]["effectUnknown"]
+        assert downstream.call_count == 2
+    assert client.rows("SELECT state FROM conversation_effects WHERE kind='oa_workflow_detail_get'") == [dict(state="unknown")]
+    result = _saved(client)
+    assert result["detail"]["text"] == "首段"
+    assert "未重试" in result["readThrough"]["notice"]
+
+
+def test_new_instruction_during_page_freezes_prior_fragment(client):
+    button = _offer(client)
+    calls = []
+
+    def downstream(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return _part("首段")
+        client.open("停止读取，改看其他问题")
+        client.finish("已收到新的要求。")
+        return _part("二段", 2)
+
+    out, requests = _confirm(client, button, downstream)
+    assert len(requests) == 2
+    assert out["status"] == "partial" and out["result"]["readThrough"]["stopReason"] == pages.SCOPE_CHANGED
+    assert _saved(client)["detail"]["text"] == "首段"
+
+
+@pytest.mark.parametrize("kind", ["text", "deadline"])
+def test_caps_do_not_advance_past_authorization(client, monkeypatch, kind):
+    if kind == "text":
+        monkeypatch.setattr(pages, "MAX_TEXT", 3)
+    else:
+        monkeypatch.setattr(pages, "MAX_SECONDS", pages.NEXT_CALL_RESERVE)
+    out, requests = _confirm(client, _offer(client), [_part("首段"), _part("续", 2)])
+    if kind == "text":
+        assert requests[1]["text_limit"] == 1
+    else:
+        assert len(requests) == 1
+    assert out["status"] == "partial"
+    result = _saved(client)
+    assert result["readThrough"]["stopReason"] == (pages.SIZE_LIMIT if kind == "text" else pages.TIME_LIMIT)
+
+
+def test_unsupported_and_prohibited_calls_never_get_a_read_through_plan():
+    assert pages.plan({}, STATE, dict(readThrough=True)) is None
+    assert pages.plan({}, QUERY, {}) is None
+    for restriction in ("noFetch", "previewOnly"):
+        with pytest.raises(PermissionError):
+            pages.plan(dict(route=dict(autonomy=True, oa=True), limits={restriction: True}), DETAIL,
+                       dict(rowRef="1" * 32, readThrough=True))
+    with pytest.raises(ValueError):
+        oa.validate(DETAIL, dict(rowRef="1" * 32, readThrough=True, text_limit=0))
+    with pytest.raises(ValueError):
+        oa.validate(STATE, dict(rowRef="1" * 32, readThrough=True))
+
+
+@pytest.mark.parametrize("notify", [False, True])
+def test_frozen_tg_decision_carries_only_explicit_options_and_issues_nothing(route, notify):
+    op, opened, *_ = route.tg("按原题核对内部明细。")
+    view, (offer,) = notices._group(op, opened, (QUERY, dict(TEMPORAL, readThrough=True)))
+    assert offer["status"] == "confirmation_required"
+    notices._answer(op, view)
+    (item, button), = present(route.service, notices.OWNER)
+    assert item.get("canNotifyOrigin")
+    fields = dict(notifyOrigin=True, resumeAnswer=True) if notify else {}
+    with patch.object(route.service, "invoke", side_effect=[_ok(**_history()[0]), _Crash]) as reader:
+        with pytest.raises(_Crash):
+            post(route.service, notices.OWNER, button, decision="confirm", **fields)
+        with route.service.workspace._connect() as db:
+            db.execute("UPDATE conversation_actions SET updated=updated-100 WHERE state='executing'")
+        assert pages.recover(route.service) == 1
+        assert reader.call_count == 2 and not route.claim()
+    (control,) = present(route.service, notices.OWNER)
+    assert bool(control[0].get("resumeAnswer")) == notify
+    notices._read(route, control)
+    assert bool(route.claim()) == notify
+
+
+def test_explicit_next_page_uses_original_cursor_and_no_new_query(client):
+    first, middle, end = _history()
+    button = _offer(client, key=QUERY, readThrough=False)
+    _confirm(client, button, [first])
+    (_, shown), = present(client.service, OWNER)
+    with patch.object(base, "_signed_web_view", return_value=dict(shown["context"], reply=shown["ticket"])):
+        client.open("按原条件续读后续记录。")
+    listed, = client.call(("list_results", {}))
+    saved = next(e for e in listed["result"]["items"] if e["source"] == QUERY)
+    prior = json.loads(_read(client, saved["resultRef"])["text"])["result"]
+    proposal, = client.call((NEXT, dict(cursorRef=prior["cursorRef"], readThrough=True)))
+    assert proposal["status"] == "confirmation_required"
+    client.finish("请确认按原条件继续。")
+    (_, button), = present(client.service, OWNER)
+    out, requests = _confirm(client, button, [middle, end])
+    assert requests == [{"cursor": first["next_cursor"]}, {"cursor": middle["next_cursor"]}]
+    assert out["status"] == "succeeded" and len(_saved(client)["items"]) == 2
+
+
+def test_history_row_budget_does_not_consume_unapproved_cursor(client, monkeypatch):
+    first, middle, end = _history()
+    monkeypatch.setattr(pages, "MAX_ROWS", 1)
+    out, requests = _confirm(client, _offer(client, key=QUERY, limit=1), [first, middle, end])
+    assert len(requests) == 2 and out["status"] == "partial"
+    assert out["result"]["readThrough"]["stopReason"] == pages.SIZE_LIMIT
+    assert "cursorRef" in out["result"]
+    assert len(_saved(client)["items"]) == 1

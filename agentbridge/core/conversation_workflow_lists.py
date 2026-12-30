@@ -33,10 +33,27 @@ def _selected(state, args):
 
 
 def recheck_arguments(state, args):
-    if set(args) - {"recheckRef", "rowRefs"}:
-        raise ValueError
     _, source, _ = _selected(state, args)
-    return dict(source["query"], limit=100)
+    query = dict(source["query"], limit=100)
+    # Providers sometimes repeat the original filters or the full-page limit.
+    # These must match the frozen request, never replace or narrow it.
+    for name in args.keys() - {"recheckRef", "rowRefs"}:
+        if name not in query or args[name] != query[name]:
+            raise ValueError
+    return query
+
+
+def recheck_hint(state, args):
+    """Explain how to retry a failed preflight without guessing a selection or issuing a read."""
+    ref = args.get("recheckRef")
+    private = state["private"]
+    source = (private.get("workflowLists", {}).get(private.get("recheckRefs", {}).get(ref))
+              if isinstance(ref, str) else None)
+    if not source or state.get("limits", {}).get("noFetch"):
+        return "只用当前已展示清单提供的 recheckRef 核对原选择，无法定位时停止并请本人核对。"
+    if "rowRefs" in args or not _ordered(source["rows"]):
+        return "保留用户原选项和次序，核对同一展示清单中的 rowRefs，只传它与 recheckRef。引用缺失或有歧义先请本人核对。"
+    return "本次没有查询。本人同意按整份已展示短名单查全时，只传该清单的 recheckRef，不要另传范围或条数。"
 
 
 def check_locator(state, locator):
@@ -197,6 +214,11 @@ def freeze(state, answer):
                 matches.append(dict(item, displayPosition=position))
         if matches:
             matches.sort(key=lambda item: item["displayPosition"] or answer.index(item["title"]))
+            if (view.get("shown") and not positions and _ordered(view["rows"])
+                    and [v["rowRef"] for v in matches] == [v["rowRef"] for v in view["rows"]]):
+                # A bullet-list restatement of the *same* known sequence preserves
+                # its order. Neither a subset nor a reorder inherits ordinals.
+                matches = view["rows"]
             expires = view["expires"] if view.get("shown") else time.time() + resume.LIFETIME
             shown[ref] = dict(view, rows=matches, expires=expires, shown=True, fixed=False)
     if not shown and not fresh and not any(item["title"] in answer for item in rows.values()):
@@ -312,5 +334,7 @@ def restore(db, service, row, state, audience, *, parent=None):
         state["view"]["system"] += (
             "\n已展示的 OA 清单。按 displayPosition 选择，sourcePosition 仅表示原查询位置。"
             "只使用本人选定的行，不能按后台顺序猜测。无 listRef 只能核对摘要，"
-            "经本人允许可用 recheckRef 补查待办。\n" + catalog.encode(hints).decode())
+            "本人同意按整个短名单补查时，调用 oa_workflow_pending_list 只传该清单的 recheckRef，"
+            "省略 limit、筛选条件和 rowRefs。只选部分时加同一清单的 rowRefs。"
+            "核对成功后仅用新 listRef 及本次匹配的行按原顺序预览，禁止改用原行号。\n" + catalog.encode(hints).decode())
     return hints

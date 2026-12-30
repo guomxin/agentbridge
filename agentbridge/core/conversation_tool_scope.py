@@ -33,7 +33,10 @@ def _invalid(state, call):
     fields = spec.get("properties", {})
     missing = set(spec.get("required", ())) - args.keys()
     text = "检查参数的类型、范围、格式及组合，按函数定义修改后再试。"
-    if missing:
+    if call["key"] == "oa_workflow_pending_list" and ("recheckRef" in args or "rowRefs" in args):
+        from . import conversation_workflow_lists
+        text = conversation_workflow_lists.recheck_hint(state, args)
+    elif missing:
         text = "缺少必填字段 " + "、".join(sorted(missing))
     elif fields and args.keys() - fields.keys():
         text = "包含未定义参数，只能使用 " + "、".join(sorted(fields))

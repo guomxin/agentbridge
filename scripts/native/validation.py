@@ -90,7 +90,17 @@ NATIVE_TESTS = {
     'agentbridge/core/conversation_tool_plan_log.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_actions.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_confirmed_read.py': (
-        'tests/test_batch_m4_m5_m6_recovery.py', 'tests/test_native_mixed_materials.py', *SHARED_TOOL_TESTS),
+        'tests/test_batch_m4_m5_m6_recovery.py', 'tests/test_native_mixed_materials.py',
+        'tests/test_conversation_read_groups.py', 'tests/test_conversation_oa_notice.py',
+        'tests/test_conversation_oa_pages.py', *SHARED_TOOL_TESTS),
+    'agentbridge/core/conversation_read_groups.py': (
+        'tests/test_conversation_read_groups.py', 'tests/test_conversation_oa_notice.py', *SHARED_TOOL_TESTS),
+    'agentbridge/core/conversation_oa_notice.py': (
+        'tests/test_conversation_oa_notice.py', 'tests/test_conversation_read_groups.py', *SHARED_TOOL_TESTS),
+    'agentbridge/core/conversation_oa_pages.py': (
+        'tests/test_conversation_oa_pages.py', 'tests/test_conversation_read_groups.py', *SHARED_TOOL_TESTS),
+    'agentbridge/core/workspace_oa_login.py': (
+        'tests/test_workspace_oa_login.py', 'tests/test_conversation_oa_pages.py', 'tests/test_conversation_oa_flow.py'),
     'agentbridge/core/write_authorizations.py': ('tests/test_write_authorizations.py', 'tests/test_native_form_proposals.py'),
     'tests/support/native_actions.py': SHARED_TOOL_TESTS,
     'tests/support/web_items.py': SHARED_TOOL_TESTS,

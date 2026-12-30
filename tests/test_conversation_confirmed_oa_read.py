@@ -209,3 +209,38 @@ def test_only_visible_pending_rows_pin_approval_tools():
     assert tools._pending_prepare_keys(state, visible) == {"oa_meeting_reply_prepare"}
     source["selection"] = []
     assert not tools._pending_prepare_keys(state, visible)
+
+
+@pytest.mark.parametrize("opted", [False, True])
+def test_web_resume_requires_new_decision_and_is_local_and_single_use(client, opted):
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    client.open("原问题，查看指定正文。")
+    with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM])):
+        listed, = client.call((SENT, {}))
+    row = listed["result"]["items"][0]["rowRef"]
+    result = _ok(collection="sent", source_item=ITEM,
+                 detail=dict(text="正文", textLength=2, returnedTextLength=2, textOffset=0, textTruncated=False))
+    with patch.object(client.service, "invoke", return_value=result) as oa:
+        offered, = client.call((DETAIL, dict(rowRef=row)))
+        assert offered["status"] == "confirmation_required"
+        client.finish("请本人确认。")
+        (question, button), = present(client.service, OWNER)
+        assert question["oaRead"] is True and not question.get("canNotifyOrigin")
+        for invalid in ({"notifyOrigin": True}, {"resumeAnswer": 1}, {"resumeAnswer": "true"}):
+            with pytest.raises(WorkspaceConflictError):
+                post(client.service, OWNER, button, decision="confirm", **invalid)
+        oa.assert_not_called()
+        answer = post(client.service, OWNER, button, decision="confirm", **({"resumeAnswer":True} if opted else {}))
+        assert answer["autoContinue"]
+        with pytest.raises(WorkspaceConflictError):
+            post(client.service, OWNER, button, decision="confirm", resumeAnswer=True)
+        for _ in range(2):
+            (item, shown), = present(client.service, OWNER)
+            assert item["canSummarize"] and bool(item.get("resumeAnswer")) == opted
+        entry = _local(client, item, shown)
+        page = _read(client, entry["resultRef"])
+        assert json.loads(page["text"])["originalQuestion"] == "原问题，查看指定正文。"
+        client.finish("已核对正文。")
+        (after, _), = present(client.service, OWNER)
+        assert "resumeAnswer" not in after and not after.get("canSummarize")
+        oa.assert_called_once()
