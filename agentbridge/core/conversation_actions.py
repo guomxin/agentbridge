@@ -461,10 +461,11 @@ def reserve(db, service, row, state, call, args, token):
             task_id = state["private"]["taskRefs"][args["taskRef"]][0]
             try:
                 proof = conversation_opinions.proposal(db, service, row, token, task_id, args["opinion"])
-            except PermissionError:
-                return dict(status="unavailable", executed=False)
+            except (ValueError, PermissionError):
+                return dict(status="invalid_arguments", executed=False,
+                            message="无法确认原卡建议来源或草稿版本，未覆盖意见。请回原卡核对。")
             private["adoption"] = proof
-            shown["原卡"] = proof["summary"]
+            shown = {"原卡": proof["summary"], "opinion": args["opinion"], "后果": shown["后果"]}
         summary = _format_mapping(shown)
     else:
         summary = _summary(row, key, args, state)
@@ -524,14 +525,19 @@ def describe(service, action):
             return dict(title="已完成确认", summary="本次确认已完成，临时结果已到期。")
         return dict(title=title, summary="已过期，请重新发起。")
     if "output" in action.keys() and action["output"]:
+        from .conversation_confirmed_read import scope_note
         from .conversation_tool_resume import projection
         value = _result(service, action)
         result = value["result"]
+        if value.get("source") == "agentbridge_interaction_get" and result == {"updated": True, "submitted": False}:
+            return dict(title="已确认的结果", summary="原卡已更新，尚未提交。请回原卡核对。")
         if value.get("source") == "inspect_material" and not action["sealed"]:
             # The signed result describes the first release, even after its
             # one-use material is gone. Keep the approved range, not the offer.
             result = dict(result, 状态="本次材料已提供，不能重复整理。")
-        return dict(title="已确认的结果", summary=_format_result(projection(result)))
+        note = scope_note(value.get("source"), result)
+        summary = _format_result(projection(result))
+        return dict(title="已确认的结果", summary=note + "\n" + summary if note else summary)
     if action["sealed"]:
         detail = _load(service, action)
         if action["state"] == "failed" and "failure" in detail:
@@ -693,6 +699,10 @@ def decide(workspace, service, subject, body):
                 try:
                     conversation_tool_delivery.save(db, service, row, state)
                     _publish(db, service, row, state, token, current, key, output.get("result", {}))
+                    if (key in {"oa_workflow_history_query", "oa_workflow_history_next"}
+                            and output["status"] == "succeeded" and isinstance(output.get("result"), dict)):
+                        from .conversation_directory import record_topic
+                        record_topic(db, row, key)
                 except Exception as exc:
                     db.execute("ROLLBACK TO confirmed_result")
                     _trace(exc)

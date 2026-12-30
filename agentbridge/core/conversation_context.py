@@ -112,6 +112,8 @@ def completed(db, row, answer):
         "UPDATE conversation_turn_contexts SET completed=?,version=? WHERE turn=?",
         (time.time(), version, row["id"]),
     )
+    from .conversation_directory import name_first
+    name_first(db, row["conversation"], row["subject"], row["epoch"], answered=row["id"])
 
 
 LIMIT_KEYS = {"noHistory", "noFetch", "noSend", "previewOnly"}

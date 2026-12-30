@@ -21,8 +21,8 @@ def _permitted(route, domain, name):
     if domain == "database":
         return route.get("reports") and route.get("database") and name in ("queries", "reports")
     if domain == "oa" and route.get("oa"):
-        if name == "pending":
-            return route.get("trustedPrepare") and route.get("autonomy")
+        # Legacy pending handles were based on the complete query, not the
+        # rows actually displayed. Only workflowLists has that evidence.
         return route.get("watches") if name in ("rows", "watches") else (
             name == "certificates" and route.get("files"))
     return False
@@ -115,21 +115,32 @@ def save(db, service, row, state, answer):
     if joined and not state["route"].get("autonomy"):
         return
     _selected(private, state["route"], answer)
+    views = {}
     if state["route"].get("autonomy"):
+        from . import conversation_workflow_lists
         _positions(private, answer)
+        views = conversation_workflow_lists.freeze(state, answer)
     resume, hints = private.get("resume"), private.get("hints")
     # A joined run can carry evidence with every original pin revalidated,
     # never a previous turn's business or file handles.
     if joined:
         resume = hints = None
-    if not resume or not hints:
+        views = {}
+    if not views and (not resume or not hints):
         return
     now = time.time()
     expires = min(private.get("resumeExpiry", now + LIFETIME), now + LIFETIME)
+    if views and not hints:
+        # A deliberate recheck starts a new source. Reading the old display
+        # alone cannot renew it, nor should it shorten an independent new one.
+        expires = max(view["expires"] for view in views.values())
     if expires <= now:
         return
     tid = row["id"]
     value = dict(resume=resume or {}, hints=hints or {}, expires=expires, answer=catalog.digest(answer))
+    if views:
+        value.update(workflowLists=views, binding=state["binding"],
+                     grant=service.user_grants.get(row["subject"])["revision"])
     if "oa" in value["resume"]:
         from . import conversation_tool_oa
         value["oaPin"] = conversation_tool_oa.pin(service, row["subject"], None, state["route"])
@@ -225,6 +236,9 @@ def restore(db, service, row, state, *, audience=None):
     active = route.get("autonomy") and audience
     if domain not in {"oa", "database"} and not active:
         return
+    if active:
+        from . import conversation_workflow_lists
+        conversation_workflow_lists.restore(db, service, row, state, audience)
     # Never fall back to a different result when the selected one is missing
     # or expired. Dependencies already incorporate exact reply selection.
     original = db.execute("""SELECT t.* FROM conversation_dependencies d

@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 
 from agentbridge.adapters.seeyon_pending_batch import (
-    PENDING_BATCH_INPUT_SCHEMA, PENDING_BATCH_TYPES, pending_workflow, select_pending_batch_items,
+    PENDING_BATCH_INPUT_SCHEMA, PENDING_BATCH_TYPES, select_pending_batch_items,
 )
 from . import actionable_results as actions, conversation_pending as pending, conversation_tasks as tasks
 from . import conversation_tool_catalog as catalog, conversation_tool_prepare as prepare
@@ -70,7 +70,7 @@ def _definition(key):
         if cap == prepare.BATCH:
             fields.update(workflow_types=dict(schema["workflow_types"], maxItems=len(PENDING_BATCH_TYPES)))
         return catalog._tool(key, ("批办 OA 待办" if cap == prepare.BATCH else "批办补签待办") +
-                             "，按原清单筛选，指定项按 rowRefs 顺序。默认上限20，超限不截断。" + note,
+                             "，跨轮只筛选已展示项，指定项按 rowRefs 顺序。默认上限20，超限不截断。" + note,
                              ["listRef", "mode"], **fields)
     result = {k: dict(type="string", minLength=1, maxLength=v) if type(v) is int else v
               for k, v in _FIELDS[cap].items()}
@@ -147,32 +147,10 @@ def preflight(service, subject, credential, row, state, key, args):
         _require(expected and expected == _stamp(service, credential, row, domain))
 
 
-def pending_source(service, row, state, tid, operation, public):
-    """Seal the original complete operation. Only opaque list and row handles go to the model."""
-    with store_transaction(service.tasks) as db:
-        original = pending.checked_query(db, row["subject"], tid, operation)
-        if not original or not original["items"] or not all("rowRef" in v for v in public["items"]):
-            return
-        authority = pending._authority(service, db, row["subject"])
-    ref = public["listRef"] = oa.results._issue(state, "listRef", operation=operation)
-    rows, hints = {}, []
-    for raw, item in zip(original["items"], public["items"], strict=True):
-        record = oa.results.resolve(state, item["rowRef"], "rowRef")
-        _require(record["affair_id"] == raw["affair_id"] and record["title"] == raw["title"])
-        rows[item["rowRef"]] = raw["affair_id"]
-        item["workflow"] = pending_workflow(raw)
-        hints.append({k: item[k] for k in ("rowRef", "title", "date", "sender", "workflow") if k in item})
-    private = state["private"]
-    private.setdefault("resume", {}).setdefault("oa", {}).setdefault("pending", {})[ref] = dict(
-        authority=authority, task=tid, operation=operation, original=original, rows=rows,
-        pin=oa.pin(service, row["subject"], None, state["route"]))
-    private.setdefault("hints", {}).setdefault("oa", {}).setdefault("pending", {})[ref] = dict(
-        listRef=ref, items=hints)
-
-
 def _selection(key, args, state):
     source = state["private"].get("resume", {}).get("oa", {}).get("pending", {}).get(args["listRef"])
-    if not source:
+    if (not source or source.get("until", float("inf")) <= time.time()
+            or args["listRef"] in state["private"].get("supersededLists", {})):
         raise ValueError
     criteria = {k: args[k] for k in ("workflow_types", "keyword", "max_items") if k in args}
     if PENDING[key] == prepare.MISSED:
@@ -180,7 +158,15 @@ def _selection(key, args, state):
     refs = [args["rowRef"]] if "rowRef" in args else args.get("rowRefs")
     if refs:
         criteria["affair_ids"] = [source["rows"].get(ref) for ref in refs]
-    selected = select_pending_batch_items(source["original"], criteria, oa._REGISTERED)
+    original = source["original"]
+    if "selection" in source:
+        # The adapter may apply additional filters, but only within this display.
+        # Never turn an absent rowRefs argument into the entire original query.
+        by_id = {item["affair_id"]: item for item in original["items"]}
+        original = dict(original, items=[by_id[uid] for uid in source["selection"]])
+        if not original["items"] or not refs and not source["ordered"]:
+            raise ValueError
+    selected = select_pending_batch_items(original, criteria, oa._REGISTERED)
     if PENDING[key] in prepare.SINGLES and selected[0]["display_summary"]["prepare_capability"] != PENDING[key]:
         raise ValueError
     return source, selected
@@ -196,6 +182,8 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
     source, selected = _selection(key, args, state)
     if preview:
         preview_result = dict(items=_display(selected), preview=True, submitted=False)
+        if source.get("scope"):
+            preview_result["scope"] = source["scope"]
         if args.get("opinion"):
             preview_result["opinion"] = args["opinion"]
         return dict(status="succeeded", result=preview_result)

@@ -719,7 +719,7 @@ def propose(db, row, message, field, value):
     return direct("已生成一条待确认建议。请在网页「记忆与偏好」核对使用范围和有效期。确认前不会用于回答。", "continue", "memory_proposed", purpose="memory")
 
 
-def describe(db, subject, cid):
+def describe(db, subject, cid, *, service=None):
     status = settings(db, subject)
     suspended = [
         label for key, label in (("memory-read", "读取"), ("memory-write", "新增与修改")) if not enabled(key)
@@ -743,9 +743,15 @@ def describe(db, subject, cid):
             "SELECT id,label FROM conversation_memory_projects WHERE subject=? ORDER BY rowid", (subject,)
         )
     ]
+    from . import conversation_heads as heads
+    from .conversation_directory import display_title
+    title_cache = {"audience": "web"}
+    routes = common.endpoints(db, subject)
     conversations = {
-        r["id"]: r["title"]
-        for r in db.execute("SELECT id,title FROM conversations WHERE subject=?", (subject,))
+        row["id"]: display_title(db, service, row, title_cache)
+        for row in db.execute("""SELECT c.*,d.source FROM conversations c JOIN conversation_directory d
+                                 ON c.id=d.conversation WHERE c.subject=?""", (subject,))
+        if heads.access(db, row["id"], routes)
     }
     items = []
     cache = {}
@@ -766,7 +772,7 @@ def describe(db, subject, cid):
         if source:
             origin = {
                 "type": "proposal",
-                "title": conversations[source["conversation"]],
+                "title": conversations.get(source["conversation"], "新对话"),
                 "seq": 2 * source["ticket"] - 1,
                 "excerpt": source["prompt"][:120],
             }
@@ -972,7 +978,7 @@ def _change(db, subject, cid, status, action, data):
         )
 
 
-def manage(db, subject, routes, body):
+def manage(db, subject, routes, body, *, service=None):
     pointer = common.cursor(db, subject)
     cid = pointer["active"]
     if (
@@ -989,7 +995,7 @@ def manage(db, subject, routes, body):
     action = body.get("operation")
     expected = {"action", "expectedRevision", "conversationId", "operation"}
     if action == "list" and set(body) == expected:
-        return describe(db, subject, cid)
+        return describe(db, subject, cid, service=service)
     if set(body) != expected | {"memoryRevision", "requestId", "data"}:
         common.changed()
     request = body["requestId"]
@@ -1008,9 +1014,9 @@ def manage(db, subject, routes, body):
     if old:
         if old[0] != digest:
             common.changed()
-        return describe(db, subject, cid)
+        return describe(db, subject, cid, service=service)
     if type(body["memoryRevision"]) is not int or body["memoryRevision"] != status["revision"]:
         common.changed()
     _change(db, subject, cid, status, action, body["data"])
     _advance(db, subject, status, action, request, digest)
-    return describe(db, subject, cid)
+    return describe(db, subject, cid, service=service)

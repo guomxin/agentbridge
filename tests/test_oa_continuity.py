@@ -1,0 +1,126 @@
+"""Synthetic OA. Exercise the actual form, proposal, signed decision and history paths."""
+import json
+import os
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog, conversation_decisions as decisions
+from agentbridge.core.business_drafts import BusinessDraftService
+from agentbridge.core.conversation_tool_operations import INTERACTION
+from tests.support.web_items import post, present
+from tests.test_native_form_proposals import (
+    lab, start, shared_oa, ephemeral_key, open_proposals, _step, _finish,
+    _request, finish, OWNER, current, SLOT, forms,
+)
+from tests.test_native_opinion_context import _open
+
+
+def _create(lab, begin, monkeypatch, *, meeting=False, prefill="", prompt="准备请假审批核对卡"):
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    if meeting:
+        op, view = begin("准备会议核对卡")
+        args = _request(op, view, forms.KEYS[forms.MEETING], mode="prepare", subject="周报", **SLOT)
+    else:
+        lab.oa.data["affairs"].clear()
+        lab.oa.add_affair("fixture-approval", profile="leave")
+        op, view = begin(prompt)
+        view, source = _step(op, view, "oa_workflow_pending_list", {})
+        key = forms.KEYS["oa.leave.approval.prepare"]
+        args = _request(op, view, key, mode="prepare", listRef=source["listRef"],
+                        rowRef=source["items"][0]["rowRef"], **({"opinion": prefill} if prefill else {}))
+    _, tid = finish(lab, op, args)
+    (_, button), = present(lab.service, OWNER)
+    _, _, sid = current(lab.service, tid)
+    return tid, sid, button
+
+
+@pytest.mark.parametrize("prefill", ["", "建议核对假期。", "本人意见，照此办理。"])
+@pytest.mark.parametrize("opened", [True, False])
+def test_adopt_native_suggestion_with_or_without_editor(lab, open_proposals, monkeypatch, prefill, opened):
+    service = lab.service
+    supplied = prefill.startswith("本人")
+    prompt = "准备请假审批核对卡" + ("，意见写「本人意见 照此办理」" if supplied else "")
+    tid, sid, button = _create(lab, open_proposals, monkeypatch, prefill=prefill, prompt=prompt)
+    app = BusinessDraftService(service)
+    pid = post(service, OWNER, button, action="openCard")["url"].rsplit("/", 1)[-1]
+    if opened:
+        assert app.open(sid, presentation_id=pid)["state"]["values"] == {"opinion": prefill}
+    client, _ = _open(lab, monkeypatch, "帮我改一下审批建议。")
+    seen, = client.call(("search_context", {"kind": "approval"}))
+    assert seen["status"] == "succeeded"
+    listing, = client.call((INTERACTION, {}))
+    entry, = listing["result"]["items"]
+    opinion = "建议复核起止日期。"
+    proposal, = client.call((INTERACTION, dict(taskRef=entry["taskRef"], action="adoptOpinion", opinion=opinion)))
+    if supplied:
+        assert proposal["status"] == "invalid_arguments" and not proposal["executed"]
+        assert "未覆盖" in proposal["message"]
+        assert app.open(sid, presentation_id=pid)["state"]["values"] == {"opinion": prefill}
+        return
+    assert proposal["status"] == "confirmation_required", proposal
+    client.finish("请核对建议。")
+    item, body = next((i, b) for i, b in present(service, OWNER) if i["kind"] == "confirm")
+    assert opinion in item["summary"] and prefill in item["summary"]
+    assert "不提交" in item["summary"] and "originTicket" not in item["summary"]
+    result = post(service, OWNER, body, decision="confirm")
+    assert result["state"] == "completed", result
+    assert result["result"]["result"] == {"updated": True, "submitted": False}
+    page = app.open(sid, presentation_id=pid)
+    assert page["state"]["values"] == {"opinion": opinion}
+    assert page["state"]["revision"] == 2
+
+
+def _visible(service, *turns):
+    with service.tasks._connect() as db:
+        return [decisions.permitted(db, service, db.execute(
+            "SELECT * FROM conversation_turns WHERE id=?", (turn,)).fetchone()) for turn in turns]
+
+
+@pytest.mark.parametrize("meeting", [True, False])
+def test_original_status_survives_save_and_relogin_only_for_same_principal(
+        lab, open_proposals, monkeypatch, meeting):
+    service = lab.service
+    tid, sid, button = _create(lab, open_proposals, monkeypatch, meeting=meeting)
+    op, view = open_proposals("有哪些核对卡？")
+    view, listing = _step(op, view, INTERACTION, {})
+    assert len(listing["items"]) == 1
+    _finish(op, view, "核对卡需要本人确认。")
+    op, reply = open_proposals("复述刚才的结果")
+    _finish(op, reply, "先前有一项待确认。")
+    turns = (view["turnId"], reply["turnId"])
+    assert _visible(service, *turns) == [True, True]
+    app = BusinessDraftService(service)
+    pid = post(service, OWNER, button, action="openCard")["url"].rsplit("/", 1)[-1]
+    page = app.open(sid, presentation_id=pid)
+    app.save(sid, presentation_id=pid, csrf_cookie=page["csrfToken"], csrf_token=page["csrfToken"],
+             expected_revision=page["state"]["revision"], values=page["state"]["values"])
+    assert _visible(service, *turns) == [True, True]
+    session = service.sessions.find(user_subject=OWNER, system_id="oa")
+    service.sessions.mark_expired(session["session_id"])
+    service.sessions.activate(session["session_id"], observed_principal_ref=session["downstream_principal_ref"])
+    assert _visible(service, *turns) == [True, True]
+    for person in ("other-fixture", session["downstream_principal_ref"]):
+        service.sessions.rebind_expected_principal(session["session_id"], expected_principal_ref=person, reason="历史检查")
+        service.sessions.activate(session["session_id"], observed_principal_ref=person)
+        assert _visible(service, *turns) == [False, False]
+
+
+def test_status_visibility_preserves_only_continuously_granted_item(lab, open_proposals, monkeypatch):
+    from tests.authorization_fixtures import grant_permissions
+
+    service = lab.service
+    _create(lab, open_proposals, monkeypatch)
+    op, view = open_proposals("回看请假审批")
+    view, listing = _step(op, view, INTERACTION, {})
+    assert listing["items"]
+    _finish(op, view, "有一张请假核对卡。")
+    turn = view["turnId"]
+    from tests.test_native_trusted_routes import displayed
+    displayed(lab)
+    perms = set(service.user_grants.get(OWNER)["permissions"])
+    assert "oa.leave.approve" in perms
+    for removed, allowed in [({"smartlight.energy.read"}, True), ({"oa.leave.approve"}, False), (set(), False)]:
+        grant_permissions(service.user_grants, OWNER, perms - removed)
+        assert _visible(service, turn) == [allowed]

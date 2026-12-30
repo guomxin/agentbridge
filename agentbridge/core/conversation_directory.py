@@ -4,7 +4,8 @@ import re
 import json
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from . import conversations as conv, conversation_heads as heads
 from .commit_notifications import mark_transaction_change
@@ -95,35 +96,161 @@ def title(value):
     return cleaned
 
 
-def topic(text, created):
-    fallback = datetime.fromtimestamp(created, timezone.utc).astimezone().strftime("新对话 · %m月%d日 %H:%M")
-    return fallback
+_TOPICS = {
+    "oa": "OA 查询",
+    "oa_pending": "OA 待办",
+    "oa_done": "OA 已办",
+    "oa_sent": "OA 已发",
+    "oa_tracked": "OA 跟踪",
+    "oa_history": "OA 历史",
+    "oa_contacts": "OA 通讯录",
+    "taihua": "泰华查询",
+    "taihua_logs": "工作日志",
+    "smartlight": "智慧照明",
+    "yuque": "语雀查询",
+    "database": "数据库查询",
+    "mixed": "跨系统查询",
+}
+_OA_TOPICS = {
+    "oa_workflow_pending_list": "oa_pending",
+    "oa_workflow_done_list": "oa_done",
+    "oa_workflow_sent_list": "oa_sent",
+    "oa_workflow_tracked_list": "oa_tracked",
+    "oa_workflow_history_query": "oa_history",
+    "oa_workflow_history_next": "oa_history",
+}
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
-def name_first(db, cid, subject, epoch):
-    if not enabled("auto-title"):
+def topic(category, created):
+    name = _TOPICS.get(category, "新对话")
+    stamp = datetime.fromtimestamp(created, _SHANGHAI).strftime("%m月%d日 %H:%M")
+    return f"{name} · {stamp}"
+
+
+def record_topic(db, row, key):
+    """Only successful, projected reads reach here. Never classify user or model text."""
+    if not enabled("auto-title") or not enabled("derived-read"):
         return
-    first = db.execute(
-        """SELECT prompt,created FROM conversation_turns WHERE conversation=? AND
-        subject=? AND epoch=? ORDER BY ticket LIMIT 1""",
+    category = _OA_TOPICS.get(key, key.partition("_")[0])
+    if key.startswith("oa_addressbook_"):
+        category = "oa_contacts"
+    elif key.startswith("taihua_work_log_"):
+        category = "taihua_logs"
+    first = _first_answer(db, row["conversation"], row["subject"], row["epoch"])
+    if category not in _TOPICS or (first and first["anchor"] != "pending"):
+        return
+    # Bind the hint to the original turn, including when the owner has manually
+    # named this conversation and later asks to preview an automatic name.
+    db.execute(
+        """UPDATE conversation_turn_contexts SET options=json_set(options,?,1)
+           WHERE turn=?
+           AND COALESCE(json_extract(options,'$.turnLimits.noHistory'),0)=0
+           AND COALESCE(json_extract(options,'$.turnLimits.noSend'),0)=0""",
+        ("$.titleKinds." + category, row["id"]),
+    )
+    if first and row["state"] == "answered":
+        # A confirmed history query can finish after its original chat reply.
+        name_first(db, row["conversation"], row["subject"], row["epoch"], answered=row["id"])
+
+
+def _first_answer(db, cid, subject, epoch):
+    return db.execute(
+        """SELECT t.id,t.created,CASE WHEN json_valid(c.options) THEN
+                  json_extract(c.options,'$.titleSource') END AS anchor
+           FROM conversation_turns t LEFT JOIN conversation_turn_contexts c ON c.turn=t.id
+           WHERE t.conversation=? AND t.subject=? AND t.epoch=?
+           AND t.state='answered' ORDER BY t.ticket LIMIT 1""",
         (cid, subject, epoch),
     ).fetchone()
-    if (
-        first
-        and db.execute(
-            """UPDATE conversation_directory SET source='auto',title_revision=title_revision+1
-        WHERE conversation=? AND source='placeholder' AND EXISTS(SELECT 1 FROM conversations
-        WHERE id=? AND subject=? AND epoch=?)""",
-            (cid, cid, subject, epoch),
-        ).rowcount
-    ):
-        db.execute("UPDATE conversations SET title=? WHERE id=?", (topic(*first), cid))
+
+
+def display_title(db, service, row, cache, *, suggest=False):
+    """Display-only projection. Persist only the neutral automatic title."""
+    if not suggest and row["source"] != "auto":
+        return row["title"]
+    first = _first_answer(db, row["id"], row["subject"], row["epoch"])
+    if not first:
+        return "新对话"
+    # Unmarked older conversations retain their name. Never mine their history.
+    if first["anchor"] is None and not suggest:
+        return row["title"]
+    fallback = topic(None, first["created"])
+    anchor = first["anchor"]
+    if not anchor or anchor == "pending" or not service or not enabled("auto-title") or not enabled("derived-read"):
+        return fallback
+    from . import conversation_decisions as decisions, conversation_tool_store as store
+    turn = db.execute(
+        """SELECT * FROM conversation_turns WHERE id=? AND subject=? AND conversation=?
+           AND epoch=? AND state='answered'""", (anchor, row["subject"], row["id"], row["epoch"]),
+    ).fetchone()
+    if not turn or decisions.media.restricted(db, anchor) or not decisions.permitted(db, service, turn, cache):
+        return fallback
+    kinds = {
+        key for key, in db.execute(
+            """SELECT j.key FROM conversation_turn_contexts c, json_each(
+               CASE WHEN json_valid(c.options) THEN c.options END,'$.titleKinds') j
+               WHERE c.turn=? AND j.value=1""", (anchor,)
+        )
+    }
+    if not kinds or not kinds <= _TOPICS.keys():
+        return fallback
+    domains = {kind.partition("_")[0] for kind in kinds}
+    if not domains <= store.domains(db, anchor):
+        return fallback
+    category = "mixed" if len(domains) > 1 else next(iter(kinds if len(kinds) == 1 else domains))
+    return topic(category, first["created"])
+
+
+def name_first(db, cid, subject, epoch, *, answered=None):
+    if not enabled("auto-title"):
+        return
+    if answered is None:
+        # Show an immediate neutral name without consuming the first answer.
+        first = db.execute(
+            """SELECT created FROM conversation_turns WHERE conversation=? AND subject=? AND epoch=?
+               ORDER BY ticket LIMIT 1""", (cid, subject, epoch),
+        ).fetchone()
+        if first:
+            db.execute(
+                """UPDATE conversations SET title=? WHERE id=? AND subject=? AND epoch=? AND title='新对话'
+                   AND EXISTS (SELECT 1 FROM conversation_directory WHERE conversation=? AND source='placeholder')""",
+                (topic(None, first["created"]), cid, subject, epoch, cid),
+            )
+        return
+    first = _first_answer(db, cid, subject, epoch)
+    if not first or first["anchor"] not in (None, "pending"):
+        return
+    if first["anchor"] is None and first["id"] != answered:
+        return
+    # A greeting or login may precede the first business read. Pin exactly one
+    # source, and never reclassify after revocation, retries or a topic change.
+    evidence = db.execute(
+        """SELECT json_type(c.options,'$.titleKinds') FROM conversation_turns t
+           JOIN conversation_turn_contexts c ON c.turn=t.id WHERE t.id=? AND t.subject=?
+           AND t.conversation=? AND t.epoch=? AND t.state='answered'""",
+        (answered, subject, cid, epoch),
+    ).fetchone()
+    if not evidence or (first["anchor"] == "pending" and not evidence[0]):
+        return
+    changed = db.execute(
+        """UPDATE conversation_turn_contexts SET options=json_set(options,'$.titleSource',?)
+           WHERE turn=? AND json_extract(options,'$.titleSource') IS ?""",
+        (answered if evidence[0] else "pending", first["id"], first["anchor"]),
+    )
+    if changed.rowcount and db.execute(
+        """UPDATE conversation_directory SET source='auto',title_revision=title_revision+1
+           WHERE conversation=? AND source IN ('placeholder','auto') AND EXISTS(SELECT 1 FROM conversations
+           WHERE id=? AND subject=? AND epoch=?)""",
+        (cid, cid, subject, epoch),
+    ).rowcount:
+        db.execute("UPDATE conversations SET title=? WHERE id=?", (topic(None, first["created"]), cid))
 
 
 def reset(db, cid):
     if db.execute(
         """UPDATE conversation_directory SET source='placeholder',title_revision=title_revision+1
-        WHERE conversation=? AND source='auto'""",
+        WHERE conversation=? AND source IN ('placeholder','auto')""",
         (cid,),
     ).rowcount:
         db.execute("UPDATE conversations SET title='新对话' WHERE id=?", (cid,))
@@ -232,11 +359,11 @@ def _match(db, service, row, query, cache):
     }
 
 
-def entry(db, row):
+def entry(db, row, visible_title):
     """Metadata for one already authorized web conversation, independent of list filters."""
     return dict(
         id=row["id"],
-        title=row["title"],
+        title=visible_title,
         source=row["source"],
         epoch=row["epoch"],
         titleRevision=row["title_revision"],
@@ -257,7 +384,7 @@ def active_entry(db, subject, cid, routes, items):
     item = next((i for i in items if i["id"] == cid and i["available"]), None)
     if not item or not any(routes[e]["channel"] == "web" for e in item["endpointIds"]):
         return None
-    return entry(db, owner(db, subject, routes, item))
+    return entry(db, owner(db, subject, routes, item), item["title"])
 
 
 def directory(db, subject, routes, body, service):
@@ -302,14 +429,15 @@ def directory(db, subject, routes, body, service):
             routes.get(e, {}).get("channel") == "web" for e in conv.members(db, cid)
         ):
             continue
+        visible_title = display_title(db, service, row, cache)
         hit = None
         if query:
-            title_hit = query in row["title"].casefold()
+            title_hit = query in visible_title.casefold()
             hit = _match(db, service, row, query, cache)
             if not title_hit and not hit:
                 continue
         item_out = {
-            **entry(db, row),
+            **entry(db, row, visible_title),
             "activity": row["activity"],
             "ticket": hit["ticket"] if hit else None,
         }
@@ -399,22 +527,21 @@ def handle(db, subject, routes, body, service):
         if auto:
             if not enabled("auto-title"):
                 conv.changed()
-            first = db.execute(
-                """SELECT prompt,created FROM conversation_turns WHERE conversation=?
-                AND epoch=? AND state='answered' ORDER BY ticket LIMIT 1""",
-                (row["id"], row["epoch"]),
-            ).fetchone()
-            name = topic(*first) if first else "新对话"
+            name = display_title(db, service, row, {"audience": "web"}, suggest=True)
             if action == "suggest":
                 return dict(title=name)
             if body.get("title") != name:
                 conv.changed()
+            first = _first_answer(db, row["id"], subject, row["epoch"])
+            name = topic(None, first["created"]) if first else "新对话"
+            source = "auto" if first else "placeholder"
         else:
             name = title(body.get("title"))
+            source = "manual"
         db.execute("UPDATE conversations SET title=? WHERE id=?", (name, row["id"]))
         db.execute(
             "UPDATE conversation_directory SET source=?,title_revision=title_revision+1 WHERE conversation=?",
-            ("auto" if auto else "manual", row["id"]),
+            (source, row["id"]),
         )
         mark_transaction_change(db, user_subject=subject, topics=("conversation",))
     elif action in ("pin", "archive"):

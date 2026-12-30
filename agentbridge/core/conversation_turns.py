@@ -391,7 +391,9 @@ def record_first_token(store, dispatch, run_id, first_token_at, *, source="works
         return False
 
 
-def _command(db, subject, routes, eid, text, message_id):
+def _command(db, subject, routes, eid, text, message_id, service=None):
+    from .conversation_directory import display_title
+    cache = {"audience": "telegram"}
     status = conv.cursor(db, subject, eid)
     generation = routes[eid]["generation"]
     key = conv.digest(generation, message_id)
@@ -405,7 +407,7 @@ def _command(db, subject, routes, eid, text, message_id):
 
         db.execute("DELETE FROM conversation_choices WHERE endpoint=? AND subject=?", (eid, subject))
         rows = db.execute(
-            """SELECT c.* FROM conversations c JOIN conversation_members m ON c.id=m.conversation
+            """SELECT c.*,d.source FROM conversations c JOIN conversation_members m ON c.id=m.conversation
             JOIN conversation_directory d ON d.conversation=c.id
             WHERE subject=? AND endpoint=? AND d.archived=0
             ORDER BY d.pinned DESC,
@@ -427,7 +429,7 @@ def _command(db, subject, routes, eid, text, message_id):
             db.execute("INSERT INTO conversation_head_choices VALUES(?,?,?,?)",
                        (subject, eid, code, status["revision"]))
             prefix = "当前 · " if status["active"] == row["id"] else ""
-            lines.append(prefix + row["title"] + "  /use " + code)
+            lines.append(prefix + display_title(db, service, row, cache) + "  /use " + code)
         lines.append("/newchat 名称 新建并切换全局会话。/pause 暂停此私聊推送，/resume 恢复。")
         lines.append("选中会话后可回复原待办清单，发送「处理上面的所有补签申请」先看候选。准备核对后仍需单独授权。")
         return "\n".join(lines)
@@ -455,7 +457,7 @@ def _command(db, subject, routes, eid, text, message_id):
         (subject,eid,text[5:],status["revision"])).fetchone():
         return "会话选择已更新，请发 /threads 重新选择。"
     target = db.execute(
-        """SELECT c.* FROM conversation_choices t JOIN conversations c
+        """SELECT c.*,d.source FROM conversation_choices t JOIN conversations c
         ON c.id=t.conversation AND c.subject=t.subject AND c.epoch=t.epoch
         JOIN conversation_directory d ON d.conversation=c.id AND d.archived=0
         WHERE t.endpoint=? AND t.subject=? AND t.code=? AND t.generation=? AND t.expires>?""",
@@ -467,7 +469,7 @@ def _command(db, subject, routes, eid, text, message_id):
     before = heads.prepare(db, subject, eid, key, status["revision"], [generation,text])
     if before:
         heads.move(db, before, target["id"], "select", message_id)
-    return "已切换至文字会话「" + target["title"] + "」。"
+    return "已切换至文字会话「" + display_title(db, service, target, cache) + "」。"
 
 
 def _receive(db, subject, routes, route, data, service=None):
@@ -551,7 +553,7 @@ def _receive(db, subject, routes, route, data, service=None):
         # grant must not turn a previously declined update into a new action.
         result = dict(mode="stop", reason=denied)
     elif kind == "command" and isinstance(data.get("command"), str):
-        result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id))
+        result = dict(mode="stop", reason=_command(db, subject, routes, eid, data["command"], message_id, service))
     elif kind in ("text", "media") and not re.fullmatch("[0-9a-f]{64}", str(data.get("inputHash"))):
         result = STOP
     elif kind == "media" and not decisions.media.enabled("files"):
@@ -824,8 +826,6 @@ def _operate(db, row, action, data, service, host=None, token=None):
         db.execute(
             "UPDATE conversation_turns SET state='answered',answer=? WHERE id=?", (data["answer"], row["id"])
         )
-        from .conversation_directory import name_first
-        name_first(db, row["conversation"], row["subject"], row["epoch"])
         if native and native["step"] == 1:
             conversation_tool_store.release_plain(db, row["id"])
         context_store.completed(db, row, data["answer"])

@@ -273,6 +273,68 @@ def valid_observation(db, service, row, expected):
         return False
 
 
+def _protect_owner_text(db, source_turn, value):
+    """A native tool can copy the owner's wording. Keep such text owner-controlled."""
+    from .conversation_decisions import digest as text_hash
+    import unicodedata
+
+    def normalized(text):
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text)).casefold()
+
+    supplied = db.execute("""SELECT t.prompt,t.input_hash FROM conversation_turns o
+        JOIN conversation_turn_contexts c ON c.turn=o.id
+        JOIN conversation_turns t ON t.subject=o.subject AND t.conversation=o.conversation
+          AND t.epoch=o.epoch AND t.ticket<=o.ticket
+        WHERE o.id=? AND (t.id=o.id OR t.ticket IN
+            (SELECT json_extract(value,'$[0]') FROM json_each(c.sources)))""", (source_turn,)).fetchall()
+    words = normalized(value)
+    _require(words and supplied and all(p and text_hash(p.strip()) == stamp and words not in normalized(p)
+                                         for p, stamp in supplied))
+
+
+def _adoptable_value(db, row, card):
+    """Opening an editor must not change whether the same suggestion can be replaced."""
+    from . import actionable_results as actions, conversation_pending as pending
+
+    draft, task, source = card.draft, card.task, card.source
+    initial = BusinessDraftService.initial_values(source)
+    if draft:
+        _require(draft["state"] == "editing" and not draft["preview_id"])
+        current = json.loads(draft["values_json"])
+        if draft["revision"] != 1 or draft["version"] != 1:
+            # A manual save (including saving identical text) changes the revision.
+            prior = db.execute("""SELECT t.id,json_extract(c.options,'$.adoptedOpinion')
+                FROM conversation_turn_contexts c JOIN conversation_turns t ON t.id=c.turn
+                JOIN conversation_actions a ON a.turn=t.id
+                WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
+                  AND t.state='answered' AND a.kind='confirm' AND a.state='completed'
+                  AND json_extract(c.options,'$.adoptedOpinionTask')=?
+                ORDER BY t.ticket DESC LIMIT 1""",
+                (row["subject"], row["conversation"], row["epoch"], row["ticket"], task["task_id"])).fetchone()
+            if prior and prior[1] == _receipt(prior[0], task, source, draft)["opinion"]:
+                _protect_owner_text(db, prior[0], current["opinion"])
+            else:
+                _require(_generated(db, row, task, source, draft))
+            return current["opinion"]
+        _require(current == initial)
+    value = initial["opinion"]
+    if value:
+        # Only native, frozen, single-item assistant prefills may be replaced.
+        origin = pending.task_source(db, row["subject"], task["task_id"])
+        turn = db.execute("""
+            SELECT t.id FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
+            JOIN conversation_tool_calls c ON c.turn=t.id AND c.call_id=a.call_id
+            WHERE a.task_id=? AND a.kind='card' AND t.subject=? AND t.conversation=? AND t.epoch=?
+              AND t.state='answered' AND c.state='done' AND c.name=?""",
+            (task["task_id"], row["subject"], row["conversation"], row["epoch"],
+             card.profile.prepare.replace(".", "_"))).fetchone()
+        _require(task["kind"] == "single" and origin and turn)
+        _protect_owner_text(db, turn[0], value)
+        _, command = actions._load_command(db, row["subject"], task["task_id"], origin["command"])
+        _require(command["arguments"].get("opinion") == value)
+    return value
+
+
 def _candidate(db, service, row, token, task_id, opinion):
     options = context.options_for(db, row)
     limits = options.get("turnLimits", {})
@@ -280,13 +342,15 @@ def _candidate(db, service, row, token, task_id, opinion):
     scope, observed = _observations(db, service, row, token, options.get("approvalObservation"))
     card = next((c for cards in observed.values() for c in cards if c.task["task_id"] == task_id), None)
     _require(card and card.profile.action_kind == "approval"
-             and (row["channel"] != "web" or card.receipt["ticket"] in options.get("webRendered", ()))
-             and not _can_edit(db, row, card.task, card.source, "拟写", card.draft))
+             and (row["channel"] != "web" or card.receipt["ticket"] in options.get("webRendered", ())))
+    previous = _adoptable_value(db, row, card)
     _require(isinstance(opinion, str) and opinion.strip() and
              BusinessDraftService._schema_values(card.source, {"opinion": opinion}) == {"opinion": opinion})
     summary = f"第 {card.receipt['ticket']} 轮 · {card.task['code']} · {card.task['title']}"
+    if previous:
+        summary += f" · 确认后替换原卡建议「{previous}」，仅更新草稿"
     before = _revision(card.draft) if card.draft and card.draft["revision"] > 1 else None
-    proof = dict(summary=summary, stamp=digest(card.stamp, before, opinion))
+    proof = dict(summary=summary, stamp=digest(card.stamp, before, previous, opinion))
     return proof, card, scope, observed
 
 
@@ -298,9 +362,9 @@ def proposal(db, service, row, token, task_id, opinion):
         raise ValueError from None
 
 
-def _initial_editor(db, app, source, interaction, task_id):
+def _initial_editor(db, app, source, interaction, task_id, *, initial=None):
     draft = app._ensure_draft(db, source, interaction, task_id)
-    _require(json.loads(draft["values_json"]) == {"opinion": ""})
+    _require(json.loads(draft["values_json"]) == (initial if initial is not None else {"opinion": ""}))
     confirmation.ensure_initial(db, source, draft, app.store.clock())
     return draft
 
@@ -310,8 +374,12 @@ def adopt(db, service, row, token, task_id, opinion, proposal):
     expected, card, scope, observed = _candidate(db, service, row, token, task_id, opinion)
     _require(proposal == expected)
     app = BusinessDraftService(service)
-    draft = card.draft or _initial_editor(db, app, card.source, card.interaction, task_id)
-    app._replace_values(db, draft, {"opinion": opinion})
+    draft = card.draft or _initial_editor(db, app, card.source, card.interaction, task_id,
+                                          initial=app.initial_values(card.source))
+    updated = app._replace_values(db, draft, {"opinion": opinion})
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
+        options,'$.adoptedOpinionTask',?,'$.adoptedOpinion',?) WHERE turn=?""",
+        (task_id, _receipt(row["id"], card.task, card.source, updated)["opinion"], row["id"]))
 
     # Keep intake immutable. Only this opinion's observations follow this exact edit.
     versions = scope["options"].get("approvalRevisions", {})

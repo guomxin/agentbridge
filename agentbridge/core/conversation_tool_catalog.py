@@ -709,6 +709,12 @@ def page(state, ref, offset, size=4096, fields=None):
     result = dict(resultRef=ref, availableFields=sorted(available), fields=fields,
                   offset=offset, text=value[offset:end], length=len(value),
                   nextOffset=end if end < len(value) else None)
+    if offset and not fields and state.get("confirmedRead", {}).get("ref") == ref:
+        # The first slice may have been evicted. Keep a short original question
+        # with subsequent slices as data, never as part of the system prompt.
+        question = parsed["originalQuestion"]
+        if len(encode(question)) <= min(2048, state["budget"] // 8):
+            result["originalQuestion"] = question
     if rows is not None and state.get("route", {}).get("autonomy"):
         result["returnedItemCount"] = len(rows)
     return result

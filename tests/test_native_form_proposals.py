@@ -492,9 +492,11 @@ def test_prior_pending_list_preview_does_not_open_details_or_create_cards(lab, o
     lab.oa.data["affairs"].clear()
     for i in range(2):
         lab.oa.add_affair(f"synthetic-{i}", profile="leave")
+        lab.oa.data["affairs"][f"synthetic-{i}"]["source"]["date"] = f"2026-10-1{i}"
+    lab.oa.persist()
     op, view = open_proposals("待办有哪些？")
     view, source = _step(op, view, "oa_workflow_pending_list", {})
-    _finish(op, view, "\n".join(f"{n}. {item['title']}" for n, item in enumerate(source["items"], 1)))
+    _finish(op, view, "\n".join(f"{n}. {item['title']} {item['date']}" for n, item in enumerate(source["items"], 1)))
     op, view = open_proposals("只看这两份是否符合要求。")
     assert source["listRef"] in view["toolSession"]["system"]
     key = forms.KEYS[forms.BATCH]
@@ -517,9 +519,11 @@ def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa
     lab.oa.data["affairs"].clear()
     for i in range(2):
         lab.oa.add_affair(f"weekly-{i}", profile="weekly_report")
+        lab.oa.data["affairs"][f"weekly-{i}"]["source"]["date"] = f"2026-10-1{i}"
+    lab.oa.persist()
     op, view = begin("查询 OA 待办")
     view, source = _step(op, view, "oa_workflow_pending_list", {})
-    _finish(op, view, "\n".join(f"{n}. {item['title']}" for n, item in enumerate(source["items"], 1)))
+    _finish(op, view, "\n".join(f"{n}. {item['title']} {item['date']}" for n, item in enumerate(source["items"], 1)))
     op, view = begin("办理上面两条周报")
     data = _request(op, view, forms.KEYS[forms.BATCH], mode="prepare", listRef=source["listRef"],
                     rowRefs=[item["rowRef"] for item in source["items"]])

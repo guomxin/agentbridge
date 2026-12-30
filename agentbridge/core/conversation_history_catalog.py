@@ -170,7 +170,7 @@ def _task_sources(db, service, row, fact, required):
     return evidence
 
 
-def _authority(db, service, row, token, fact):
+def _authority(db, service, row, token, fact, *, text_only=False):
     subject, key, source = row["subject"], fact["key"], fact["source"]
     required, evidence = set(), []
     if catalog.domain(key) == "authoring":
@@ -181,7 +181,9 @@ def _authority(db, service, row, token, fact):
     if key in _PUBLISHED:
         evidence.extend(_published(db, service, subject, source["skills"], fact["assignments"], required))
     elif catalog.domain(key) == "operations":
-        evidence.extend(operations.history_authority(db, service, row, token, key, source, required))
+        grant = (fact["revision"], fact["permissions"]) if text_only and row["state"] == "answered" else None
+        evidence.extend(operations.history_authority(db, service, row, token, key, source, required,
+                                                    text_grant=grant))
     elif catalog.domain(key) == "plans":
         evidence.extend(plans.history_authority(db, service, subject, token, key, source, required))
         if source.get("counts"):
@@ -237,14 +239,14 @@ def freeze(db, service, row, state, token):
         return frozen
 
 
-def permitted(db, service, row, token, facts):
+def permitted(db, service, row, token, facts, *, text_only=False):
     from .conversation_tool_revalidation import continuous
     try:
         subject = row["subject"]
         grant = service.user_grants.get(subject) if facts else None
         for call, fact in zip(_ledger(db, row), facts, strict=True):
             _check(tuple(call) == (fact["key"], fact["input"], fact["result"], "done", fact["call"]))
-            required, stamp = _authority(db, service, row, token, fact)
+            required, stamp = _authority(db, service, row, token, fact, text_only=text_only)
             _check(stamp == fact["evidence"] and required == fact["required"])
             _check(continuous(db, subject, grant, fact["revision"], fact["permissions"], required))
         return True

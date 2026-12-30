@@ -61,6 +61,13 @@ def check(db, service, task):
     else:
         proof = _identity(db, subject, tid, system)
         tasks._require(proof == task["content_hash"])
+    _check_grants(db, service, task)
+
+
+def _check_grants(db, service, task):
+    """Shared only after the caller has verified the appropriate principal binding."""
+    subject, tid, prepare = task["subject"], task["task_id"], task["request_hash"]
+    tasks._require(prepare in _TRUSTED_WRITE_DEFINITIONS)
     service.user_grants.require_capability(subject, prepare)
     if prepare == "oa.workflow.pending.batch.prepare":
         # The batch registry default does not represent each selected row.

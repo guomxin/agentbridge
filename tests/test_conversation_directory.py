@@ -4,12 +4,250 @@ import pytest
 from agentbridge.core import conversations as conv, conversation_directory as directory
 from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.test_conversation_oa_selection import OWNER, lab, shared_oa
+from tests.test_native_cross_endpoint import ENDS, conversation
+from tests.test_native_multisource import (
+    ALARM, OA, OWNER as NATIVE_OWNER, PERMISSIONS, _finish, _group, _result, grant_permissions, shared,
+)
 
 
 def invoke(lab, action="directory", **kwargs):
     return conv.workspace(
         lab.service.workspace, lab.account, dict(desktop=1, action=action, **kwargs), service=lab.service
     )
+
+
+@pytest.fixture
+def named_chat(shared, monkeypatch):
+    service, start, _ = shared
+    with service.workspace._connect() as db:
+        db.execute("UPDATE conversation_directory SET source='placeholder'")
+        db.execute("UPDATE conversations SET title='新对话'")
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=_result(kw["capability_name"])))
+    return service, start
+
+
+def _directory(service, action="directory", **args):
+    with service.workspace._connect() as db:
+        routes = conv.endpoints(db, NATIVE_OWNER)
+        return directory.handle(db, NATIVE_OWNER, routes, dict(desktop=1, action=action, **args), service)
+
+
+def _visible_title(service):
+    from agentbridge.core import conversation_memory, conversation_turns
+    item = _directory(service)["items"][0]
+    with service.workspace._connect() as db:
+        routes = conv.endpoints(db, NATIVE_OWNER)
+        view = conv.view(db, NATIVE_OWNER, routes, service=service)
+        assert item["title"] == view["activeDirectory"]["title"] == view["conversations"][0]["title"]
+        memory = conversation_memory.describe(db, NATIVE_OWNER, item["id"], service=service)
+        assert memory["conversations"][item["id"]] == item["title"]
+        menu = conversation_turns._command(db, NATIVE_OWNER, routes, "pi-telegram", "/threads", 101, service)
+        assert item["title"] + "  /use " in menu
+    return item
+
+
+def test_title_clock_uses_shanghai():
+    assert directory.topic(None, 0) == "新对话 · 01月01日 08:00"
+
+
+@pytest.mark.parametrize(("collection", "label"), [("done", "已办"), ("sent", "已发"), ("tracked", "跟踪")])
+def test_only_first_substantive_read_after_greeting_or_failure_names_chat(named_chat, monkeypatch, collection, label):
+    service, start = named_chat
+    op, opened = start("pi-telegram", "你好")
+    _finish(op, opened, "你好！")
+    first = _visible_title(service)
+    assert first["title"].startswith("新对话 · ")
+    op, opened = start("nanobot-web", "查询")
+    view, (result,) = _group(op, opened, ("oa_workflow_sent_list", dict(
+        start_date="2026-12-15", end_date="2026-12-01")))
+    assert result["status"] == "invalid_arguments"
+    _finish(op, view, "日期错误。")
+    assert _visible_title(service)["titleRevision"] == first["titleRevision"]
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(collection=collection, items=[])))
+        op, opened = start("nanobot-web", "重新查询")
+        view, (result,) = _group(op, opened, ("oa_workflow_" + collection + "_list", {}))
+        assert result["status"] == "succeeded"
+        _finish(op, view, "已查询。")
+    item = _visible_title(service)
+    assert item["title"].startswith("OA " + label + " · ")
+    assert item["titleRevision"] == first["titleRevision"] + 1
+    op, opened = start("pi-telegram", "再查另一个系统")
+    view, _ = _group(op, opened, (ALARM, {}))
+    _finish(op, view, "已查询。")
+    assert _visible_title(service)["title"] == item["title"]
+
+
+def test_legacy_auto_title_is_not_reclassified(named_chat):
+    service, start = named_chat
+    op, opened = start("pi-telegram", "你好")
+    _finish(op, opened, "你好！")
+    with service.workspace._connect() as db:
+        db.execute("UPDATE conversation_turn_contexts SET options=json_remove(options,'$.titleSource')")
+        db.execute("UPDATE conversations SET title='旧会话名'")
+    op, opened = start("nanobot-web", "新的问题")
+    view, _ = _group(op, opened, (OA, {}))
+    _finish(op, view, "查完了。")
+    assert _visible_title(service)["title"] == "旧会话名"
+
+
+def test_history_query_names_chat_after_confirmation_only(named_chat, monkeypatch):
+    from tests.support.web_items import present, post
+    service, start = named_chat
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(collection="sent", items=[])))
+    op, opened = start("nanobot-web", "查询历史")
+    view, (result,) = _group(op, opened, ("oa_workflow_history_query", dict(
+        collection="sent", temporal=dict(kind="previous_calendar_month"))))
+    assert result["status"] == "confirmation_required"
+    _finish(op, view, "请先确认。")
+    assert _visible_title(service)["title"].startswith("新对话 · ")
+    _, body = next((item, body) for item, body in present(service, NATIVE_OWNER) if item["kind"] == "confirm")
+    assert post(service, NATIVE_OWNER, body, decision="confirm")["state"] == "completed"
+    assert _visible_title(service)["title"].startswith("OA 历史 · ")
+
+
+def test_telegram_select_checks_title_permissions_again_after_menu(named_chat):
+    import time
+    service, start = named_chat
+    op, opened = start("pi-telegram", "查询")
+    view, _ = _group(op, opened, (OA, {}))
+    _finish(op, view, "已查询。")
+    with service.workspace._connect() as db:
+        endpoint = conv.endpoints(db, NATIVE_OWNER)["pi-telegram"]["key"]
+
+    def command(text):
+        return op("receive", requestKey=f"tg:{endpoint[9:]}:{start.next_message()}", kind="command",
+                  command=text, headProtocol=1, receivedAt=int(time.time()) + 2)["reason"]
+
+    menu = command("/threads")
+    assert "OA 待办" in menu
+    code = menu.split("/use ")[1].splitlines()[0]
+    grant_permissions(service.user_grants, NATIVE_OWNER, set(PERMISSIONS) - {"oa.workflow.read"})
+    result = command("/use " + code)
+    assert "新对话 · " in result and "OA 待办" not in result
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_automatic_name_uses_verified_read_only_and_rechecks_title_search(named_chat, endpoint):
+    service, start = named_chat
+    op, opened = start(endpoint, "请查一下，不要修改文稿，不要查询工作日志")
+    view, _ = _group(op, opened, (OA, {}))
+    assert not _directory(service, query="OA 待办")["items"]
+    _finish(op, view, "设备巡检，共一项。")
+    item = _visible_title(service)
+    assert item["source"] == "auto" and item["title"].startswith("OA 待办 · ")
+    assert len(item["title"]) <= 20
+    assert _directory(service, query="OA 待办")["items"][0]["ticket"] is None
+    with service.workspace._connect() as db:
+        assert db.execute("SELECT title FROM conversations").fetchone()[0].startswith("新对话 · ")
+    grant_permissions(service.user_grants, NATIVE_OWNER, set(PERMISSIONS) - {"oa.workflow.read"})
+    assert _visible_title(service)["title"].startswith("新对话 · ")
+    assert not _directory(service, query="OA 待办")["items"]
+
+
+@pytest.mark.parametrize("order", [(OA, ALARM), (ALARM, OA)])
+def test_cross_system_name_requires_both_sources_after_snapshots_expire(named_chat, order):
+    service, start = named_chat
+    op, opened = start("nanobot-web", "分开列出两组，不修改文稿")
+    view, _ = _group(op, opened, *((key, {}) for key in order))
+    _finish(op, view, "已核对两组。")
+    with service.workspace._connect() as db:
+        db.execute("DELETE FROM conversation_result_versions")
+        db.execute("DELETE FROM conversation_tool_resume")
+    item = _visible_title(service)
+    assert item["title"].startswith("跨系统查询 · ")
+    grant_permissions(service.user_grants, NATIVE_OWNER, set(PERMISSIONS) - {"smartlight.alarm.read"})
+    assert _visible_title(service)["title"].startswith("新对话 · ")
+    assert not _directory(service, query="跨系统查询")["items"]
+
+
+def test_rename_wins_late_answer_and_automatic_suggestion_is_rechecked(named_chat):
+    service, start = named_chat
+    op, opened = start("pi-telegram", "查一下")
+    view, _ = _group(op, opened, (ALARM, {}))
+    before = _directory(service)["items"][0]
+    _directory(service, "rename", **{**before, "title": "我的核对事项"})
+    _finish(op, view, "核对完成。")
+    saved = _visible_title(service)
+    assert (saved["source"], saved["title"]) == ("manual", "我的核对事项")
+    name = _directory(service, "suggest", **saved)["title"]
+    assert name.startswith("智慧照明 · ")
+    with pytest.raises(WorkspaceConflictError):
+        _directory(service, "rename", **{**before, "auto": True, "title": name})
+    grant_permissions(service.user_grants, NATIVE_OWNER, set(PERMISSIONS) - {"smartlight.alarm.read"})
+    with pytest.raises(WorkspaceConflictError):
+        _directory(service, "rename", **{**saved, "auto": True, "title": name})
+    assert _visible_title(service)["title"] == "我的核对事项"
+
+
+def test_first_stopped_read_does_not_name_later_chat_and_manual_restore_is_safe(named_chat):
+    service, start = named_chat
+    op, opened = start("pi-telegram", "先查这个")
+    view, _ = _group(op, opened, (OA, {}))
+    assert op("stop", turnId=view["turnId"], snapshotId=view["snapshotId"])["allowed"]
+    op, opened = start("pi-web", "改查这个")
+    view, _ = _group(op, opened, (ALARM, {}))
+    _finish(op, view, "查完了。")
+    item = _visible_title(service)
+    assert item["title"].startswith("智慧照明 · ")
+    _directory(service, "rename", **{**item, "title": "手动"})
+    manual = _visible_title(service)
+    proposed = _directory(service, "suggest", **manual)["title"]
+    assert proposed == item["title"]
+    _directory(service, "rename", **{**manual, "title": proposed, "auto": True})
+    assert _visible_title(service)["title"] == proposed
+    with service.workspace._connect() as db:
+        assert db.execute("SELECT title FROM conversations").fetchone()[0].startswith("新对话 · ")
+
+
+def test_history_free_turn_has_no_business_title(named_chat):
+    service, start = named_chat
+    op, opened = start("pi-telegram", "查一下", turn_limits={"noHistory": True})
+    view, _ = _group(op, opened, (ALARM, {}))
+    _finish(op, view, "核对完成。")
+    assert _visible_title(service)["title"].startswith("新对话 · ")
+
+
+def test_mirror_rechecks_visible_title_and_never_freezes_business_label(named_chat, monkeypatch):
+    from agentbridge.core import conversation_mirrors as mirrors
+    service, start = named_chat
+    with service.workspace._connect() as db:
+        db.execute("UPDATE conversation_directory SET sync='results'")
+    monkeypatch.setattr(mirrors.query, "_pin_destination", lambda *a: True)
+    op, opened = start("pi-web", "核对")
+    view, _ = _group(op, opened, (ALARM, {}))
+    _finish(op, view, "核对完成。")
+    with service.workspace._connect() as db:
+        tid = view["turnId"]
+        source = mirrors._source(db, tid)
+        assert source["label"].startswith("新对话 · ")
+        row = dict(db.execute("SELECT * FROM workspace_text_deliveries WHERE question_id=? AND kind='assistant'",
+                              (tid,)).fetchone())
+        row.update(subject=NATIVE_OWNER, endpoint_id=source["destination"], instance=source["instance"],
+                   host=source["host"], source=source["endpoint"])
+        assert mirrors.current(service, db, row).startswith("「智慧照明 · ")
+        monkeypatch.setenv("AGENTBRIDGE_CONTEXT_DISABLED", "auto-title")
+        assert mirrors.current(service, db, row).startswith("「新对话 · ")
+
+
+def test_clear_discards_automatic_source_and_stale_suggestions(named_chat):
+    from uuid import uuid4
+    service, start = named_chat
+    op, opened = start("openclaw-web", "核对")
+    view, _ = _group(op, opened, (ALARM, {}))
+    _finish(op, view, "核对完成。")
+    item = _visible_title(service)
+    assert item["title"].startswith("智慧照明 · ")
+    with service.workspace._connect() as db:
+        routes = conv.endpoints(db, NATIVE_OWNER)
+        conv.handle_web(db, NATIVE_OWNER, None, None, routes, dict(
+            action="clear", conversationId=item["id"], epoch=item["epoch"], requestKey=uuid4().hex,
+            expectedRevision=conv.cursor(db, NATIVE_OWNER)["revision"]), service=service)
+        assert not db.execute("SELECT 1 FROM conversation_turn_contexts WHERE turn=?", (view["turnId"],)).fetchone()
+        directory.name_first(db, item["id"], NATIVE_OWNER, item["epoch"], answered=view["turnId"])
+    assert _visible_title(service)["title"] == "新对话"
+    with pytest.raises(WorkspaceConflictError):
+        _directory(service, "rename", **item, auto=True)
 
 
 def test_migrate_idempotent_and_directory(lab, shared_oa, monkeypatch):

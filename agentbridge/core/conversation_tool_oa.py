@@ -11,6 +11,7 @@ from agentbridge.adapters.seeyon_meeting_room import (
     _normalize_availability_arguments, _normalize_my_applications_arguments,
 )
 from . import conversation_tool_oa_results as results
+from . import conversation_workflow_lists as lists
 from .conversation_tasks import _authorize, register_task
 from .input_validation import ValidationProfile, schema_value_issue
 from .oa_observation_query import read_progress
@@ -47,7 +48,7 @@ _HINTS = {
     "oa.meeting_room.availability.list": "查会议室容量、空闲和占用时段内可见的预订人及部门。指定起止时间 YYYY-MM-DD HH:MM，仅查空闲时用 only_available。别名匹配多个候选时请本人选择。",
     "oa.meeting_room.my_applications.list": "按申请日期、使用日期或审核状态查本人会议室申请。",
     "oa.template.list": "查可用 OA 表单模板，只返回本人有创建权限的模板。",
-    "oa.workflow.pending.list": "查本人待办列表和来源引用。",
+    "oa.workflow.pending.list": "查本人待办，按 coverage 说明已取及未覆盖范围。部分清单不能办理。",
     "oa.workflow.sent.list": "按发起日期查本人已发流程。按 coverage 说明范围，列表状态不等于已核验当前节点。",
     "oa.workflow.done.list": "按本人处理日期查已办流程，按 coverage 说明范围。",
     "oa.workflow.tracked.list": "查本人跟踪的流程。",
@@ -108,6 +109,9 @@ def _schema(key, group_types=_GROUP_TYPES, *, autonomous=False):
             fields[name].update(format="date", maxLength=10)
     if autonomous and key in _DATE_LISTS:
         fields["temporal"] = oa_query_temporal_schema()
+    if autonomous and key == lists.PENDING:
+        fields["recheckRef"] = dict(_REF, description="本人允许补查原选择时单独传，沿用原条件查全并比对，禁止按新位置替换。")
+        fields["rowRefs"] = dict(type="array", items=_REF, minItems=1, maxItems=100)
     return schema
 
 
@@ -229,11 +233,15 @@ def _dates(row, key, data):
 
 
 def _arguments(row, state, key, args):
+    if key == lists.PENDING and ("recheckRef" in args or "rowRefs" in args):
+        return lists.recheck_arguments(state, args)
     data = dict(args)
     for name, alias in _RENAME.items():
         if alias not in data:
             continue
         source = results.resolve(state, data.pop(alias), alias)
+        if source.get("displayExpires"):
+            lists.check_locator(state, source)
         if name in {"target_ref", "affair_id"}:
             name = "target_ref" if key == _STATE else "affair_id"
             if key != _STATE:
@@ -360,9 +368,9 @@ def execute(service, host, credential, row, state, key, args, call_id):
             from . import service_events
             with service.tasks._connect() as db:
                 service_events.digest_positions(service, db, row, raw["items"], public)
-        if pending:
-            proposal.pending_source(service, row, state, task["task_id"], response["operationId"], public)
-        elif task and raw.get("has_more") is False:
+        if route.get("autonomy") and key in lists.KEYS:
+            lists.capture(service, row, state, key, args, data, raw, public, task, response.get("operationId"))
+        if not pending and task and raw.get("has_more") is False:
             service.finish_host_task(user_subject=subject, task_id=task["task_id"], outcome="succeeded")
         return {"status": "succeeded", "result": public}
     code = (response.get("error") or {}).get("code")

@@ -84,6 +84,8 @@ def _pending_prepare_keys(state, visible):
     for source in pending.values():
         items = (source.get("original") or {}).get("items") or []
         for item in items:
+            if "selection" in source and item.get("affair_id") not in source["selection"]:
+                continue
             cap = (item.get("display_summary") or {}).get("prepare_capability")
             if not cap and _supports_pending_category(item):
                 cap = (_profile(item) or {}).get("prepare_capability")
@@ -301,6 +303,10 @@ def _reply(tid, snapshot, view, mode):
     return reply
 
 
+class _InputBudgetExceeded(ValueError):
+    pass
+
+
 def _fit(view, budget, *, reference=False, state=None, pin=()):
     while len(catalog.encode(view)) > budget:
         if _fold_older_result(view, state):
@@ -316,7 +322,7 @@ def _fit(view, budget, *, reference=False, state=None, pin=()):
             keep = catalog.NAVIGATION | {resources.LIST} | set(pin)
             view["tools"] = [t for t in view["tools"] if t["name"] in keep]
         else:
-            raise ValueError("native turn exceeds model input budget")
+            raise _InputBudgetExceeded("native turn exceeds model input budget")
 
 
 def _initial_catalog(view, budget, *, pin=()):
@@ -426,9 +432,10 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             state["private"]["databaseHistory"] = True
         if state["reference"]:
             state["private"]["contextSource"] = True
-        view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
-                           "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
-                           "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
+        if not target:
+            view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
+                               "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
+                               "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
     if "bodyHash" in options:
         state["bodyHash"] = options["bodyHash"]
     if limits:
@@ -631,7 +638,7 @@ def operate(db, service, row, host, token, record, action, data):
                 '$.firstTokenAt',?,'$.firstTokenSource','host_delta') WHERE turn=?""", (time.time(), tid))
         return {"allowed": True}
     if action == "finish" and isinstance(data.get("answer"), str):
-        if state.get("pendingReads"):
+        if state.get("pendingReads") and not state.get("partialRead"):
             return DENIED
         if state.get("analysis") and not progress.valid_answer(state, data["answer"]):
             return DENIED
@@ -942,6 +949,19 @@ def resolve(store, service, host, token, claim):
         return DENIED
 
 
+def _settle_direct(db, service, state, claim, text):
+    tid, step = claim.turn, claim.step
+    state["direct"] = text
+    snapshot = conv.digest(claim.snapshot, step, text)
+    db.execute("UPDATE conversation_decisions SET reply_hash=? WHERE turn=?",
+               (sha256(text.encode()).hexdigest(), tid))
+    db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
+    db.execute("""UPDATE conversation_tool_runs SET step=step+1,phase='direct',sealed=? WHERE turn=?""",
+               (receipts.seal(service, tid, state), tid))
+    db.execute("UPDATE conversation_tool_steps SET state='done' WHERE turn=? AND step=?", (tid, step))
+    return _direct(tid, snapshot, text)
+
+
 def _advance(db, service, state, claim, outputs):
     tid, step = claim.turn, claim.step
     if reads.enabled(state):
@@ -996,15 +1016,7 @@ def _advance(db, service, state, claim, outputs):
     tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),
                   parallel=claim.concurrent, answer="central" if text else None)
     if text:
-        state["direct"] = text
-        snapshot = conv.digest(claim.snapshot, step, text)
-        db.execute("UPDATE conversation_decisions SET reply_hash=? WHERE turn=?",
-                   (sha256(text.encode()).hexdigest(), tid))
-        db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
-        db.execute("""UPDATE conversation_tool_runs SET step=step+1,phase='direct',sealed=? WHERE turn=?""",
-                   (receipts.seal(service, tid, state), tid))
-        db.execute("UPDATE conversation_tool_steps SET state='done' WHERE turn=? AND step=?", (tid, step))
-        return _direct(tid, snapshot, text)
+        return _settle_direct(db, service, state, claim, text)
     repeated = db.execute("""SELECT NOT EXISTS(
         SELECT 1 FROM conversation_tool_calls c WHERE turn=? AND step=? AND NOT EXISTS(
           SELECT 1 FROM conversation_tool_calls p WHERE p.turn=c.turn AND p.step=c.step-1
@@ -1087,7 +1099,8 @@ def _advance(db, service, state, claim, outputs):
                 and (call["args"].get("purpose") == "read" or call["args"].get("targetTool") == links.READ)
                 ) and output.get("status") == "succeeded":
             receipts.remember(db, service, tid, step, i, output["result"])
-        if (call["key"] == "read_result" and output.get("resultRef") in state.get("pendingReads", ())
+        if (not state.get("confirmedRead") and call["key"] == "read_result"
+                and output.get("resultRef") in state.get("pendingReads", ())
                 and output.get("text") and output.get("offset") == 0 and not output.get("fields")):
             state["pendingReads"].remove(output["resultRef"])
         ref = reads.remember(state, call, output) if autonomous else None
@@ -1115,6 +1128,8 @@ def _advance(db, service, state, claim, outputs):
         group["results"].append(dict(nativeId=call["nativeId"], content=catalog.encode(output).decode()))
     view["groups"].append(group)
     view["step"] += 1
+    if track := state.get("confirmedRead"):
+        view["system"] = view["system"].removesuffix(track.get("progress", ""))
     force_final = False
     if repeated and autonomous:
         count = state.get("repeatCount", 0) + 1
@@ -1147,7 +1162,21 @@ def _advance(db, service, state, claim, outputs):
                      if (repeated or state.get(cycle_key, 0) >= 3)
                      else "\n本轮已达到查询步骤上限，已停止继续调用。请直接基于已获取的全部证据汇总回复，明确说明已核对的范围和未完成的部分。")
         view["system"] += stop_note
-    _fit_group(view, state, outputs)
+    try:
+        _fit_group(view, state, outputs)
+    except _InputBudgetExceeded:
+        if not track:
+            raise
+        # There is no room even for the group's required call/receipt structure.
+        # Keep the previous signed view and count none of the undelivered group.
+        state = receipts.unseal(service, receipts.run(db, tid))
+        track = state["confirmedRead"]
+        size = len(state["refs"][track["ref"]])
+        count = sum(end - start for start, end in track["spans"])
+        state["partialRead"] = True
+        text = (f"受本轮容量限制，本地确认结果及原题已提供 {count}/{size} 字符，无法完成整理。"
+                "本轮没有重新查询 OA。请查看原确认项，分段询问所需内容。")
+        return _settle_direct(db, service, state, claim, text)
     payload = catalog.digest(view)
     snapshot = conv.digest(claim.snapshot, step, payload)
     db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
@@ -1177,11 +1206,23 @@ def _fit_group(view, state, outputs):
     budget = state["budget"] + sum(len(p["image"]) for p in view.get("materials", ()))
     pinned = set(state.get("pinnedTools", ()))
     group = view["groups"][-1]
+    system = view["system"]
+    track = state.get("confirmedRead")
     while True:
+        if track:
+            from . import conversation_confirmed_read as confirmed
+            spans, hint, complete = confirmed.coverage(state, group)
+            view["system"] = system + hint
         try:
             _fit(view, budget, reference=state.get("reference", False), state=state, pin=pinned)
+            if track:
+                track.update(spans=spans, progress=hint)
+                if complete:
+                    state["pendingReads"] = []
+                elif not view["tools"]:
+                    state["partialRead"] = True
             return
-        except ValueError:
+        except _InputBudgetExceeded:
             sizes = [len(catalog.encode(r["content"])) for r in group["results"]]
             index = sizes.index(max(sizes))
             result = group["results"][index]

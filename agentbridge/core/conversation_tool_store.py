@@ -448,7 +448,7 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                         or text_only and text_permitted(db, service, cur, record, options))
         if dynamic:
             from .conversation_tool_revalidation import dynamic_permitted
-            if not dynamic_permitted(db, service, cur, record, options, identity):
+            if not dynamic_permitted(db, service, cur, record, options, identity, text_only=not strict):
                 return False
 
         def history_matches(name, stamp):

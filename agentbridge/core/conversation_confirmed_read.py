@@ -1,11 +1,13 @@
 """One presented decision, one local-only continuation. Never resume the original query."""
+import json
 import time
 from uuid import uuid4
 
 from . import conversation_actions as actions, conversation_tool_catalog as catalog, conversations as conv
 
-SOURCES = frozenset(("oa_workflow_detail_get", "oa_workflow_opinions_list",
-                     "oa_workflow_history_query", "inspect_material"))
+_HISTORY = frozenset(("oa_workflow_history_query", "oa_workflow_history_next"))
+SOURCES = _HISTORY | {"oa_workflow_detail_get", "oa_workflow_opinions_list",
+                      "oa_workflow_state_get", "inspect_material"}
 
 
 def capture(db, row, view, selected, selection, options):
@@ -47,13 +49,14 @@ def available(db, turn, action):
 
 
 def _parent(db, row, target):
-    parent = db.execute("""SELECT t.* FROM conversation_turns t JOIN conversation_actions a ON a.turn=t.id
+    allowed = ",".join("?" for _ in SOURCES)
+    parent = db.execute(f"""SELECT t.* FROM conversation_turns t JOIN conversation_actions a ON a.turn=t.id
         JOIN conversation_item_receipts r ON r.action_id=a.action_id AND r.turn=t.id AND r.revision=a.revision
         JOIN conversation_tool_calls c ON c.turn=t.id AND c.call_id=a.call_id
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND t.state='answered'
         AND a.action_id=? AND a.revision=? AND a.kind='confirm' AND a.state='completed' AND a.expires>?
         AND r.endpoint='web' AND r.generation=? AND r.state='presented' AND r.updated<=? AND r.expires>?
-        AND c.name IN (?,?,?,?)""", (row["subject"], row["conversation"], row["epoch"], row["ticket"],
+        AND c.name IN ({allowed})""", (row["subject"], row["conversation"], row["epoch"], row["ticket"],
         *target, time.time(), str(row["cursor_revision"]), row["created"], time.time(), *sorted(SOURCES))).fetchone()
     if not parent:
         conv.changed()
@@ -95,6 +98,72 @@ def check(db, service, row, target, token, route):
     return dict(value, originalQuestion=parent["prompt"])
 
 
+def scope_note(source, result):
+    """Describe OA coverage separately from local paging. Never include handles or source prose."""
+    if source in _HISTORY:
+        coverage = result.get("coverage", {})
+        delivery = result.get("delivery", {})
+        notes = []
+        if (coverage.get("status") != "complete" or result.get("state") != "complete"
+                or coverage.get("scan_complete") is False or coverage.get("details_complete") is False
+                or result.get("selection", {}).get("selection_complete") is False):
+            notes.append("OA 尚未证实查询范围已完整核对，不能据此判断全部结果或没有匹配项。")
+        if result.get("has_more") or delivery.get("complete") is False:
+            notes.append("OA 还有后续结果未取回，可在原查询下另行请求继续并确认。")
+        elif notes:
+            notes.append("可在 OA 核对缺项，或缩小范围后另行查询。")
+        if type(delivery.get("offset")) is int and delivery["offset"] > 0:
+            notes.append("本次仅含续页，之前各页请查看原查询。")
+        return "".join(notes)
+    if source == "oa_workflow_detail_get":
+        detail = result.get("detail", {})
+        start, count = detail.get("textOffset", 0), detail.get("returnedTextLength", 0)
+        total = detail.get("textLength")
+        measured = all(type(n) is int and 0 <= n < 2**53 for n in (start, count, total))
+        if start or detail.get("textTruncated") or detail.get("nextTextOffset") is not None or (
+                measured and start + count < total):
+            span = f"共 {total} 字，本次从偏移 {start} 取得 {count} 字。" if measured else ""
+            return "本次未取得 OA 完整正文。" + span + "可在原事项下另行请求查看缺少的正文并确认。"
+    if source == "oa_workflow_state_get" and (
+            result.get("completeness") != "complete" or result.get("unavailable_fields")
+            or result.get("workflow_state") in (None, "unknown")):
+        return "OA 流程信息未完全核实，请在 OA 核对缺项或另行请求复查状态。"
+    return ""
+
+
+def coverage(state, group):
+    """Merge only the unfiltered slices in the fitted wire group, including nonsequential reads."""
+    track = state["confirmedRead"]
+    ref = track["ref"]
+    value = state["refs"][ref]
+    spans = list(track["spans"])
+    for call, result in zip(group["calls"], group["results"], strict=True):
+        if call["key"] != "read_result" or call["args"].get("resultRef") != ref or call["args"].get("fields"):
+            continue
+        page = json.loads(result["content"])
+        start = call["args"].get("offset", 0)
+        text = page.get("text")
+        if (page.get("resultRef") == ref and not page.get("fields") and page.get("offset") == start
+                and text and value.startswith(text, start)):
+            spans.append([start, start + len(text)])
+    merged = []
+    for start, end in sorted(spans):
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    first = merged[0][1] if merged and merged[0][0] == 0 else 0
+    count = sum(end - start for start, end in merged)
+    hint = f"\n本地结果及原题已提供 {count}/{len(value)} 字符。"
+    if first == len(value):
+        hint += "本地已读完，请按原题作答。"
+    elif state["view"]["tools"]:
+        hint += f"尚有缺口，请用 read_result 不带 fields 从 offset={first} 补读，读完再答。"
+    else:
+        hint += "本轮已停止读取。请说明上述覆盖范围、未读部分和可核实的结论，提示可在原确认项下另行询问缺项。"
+    return merged, hint, first == len(value)
+
+
 def load(db, service, row, state, value):
     from . import conversation_tool_materials as materials, conversation_tool_resources as resources
     from .conversation_tool_resume import projection
@@ -114,8 +183,12 @@ def load(db, service, row, state, value):
     # data alongside the confirmed result, never as a system instruction.
     state["refs"][ref] = catalog.encode(dict(originalQuestion=value["originalQuestion"],
                                              result=projection(value["result"]), status="succeeded")).decode()
+    state["confirmedRead"] = dict(ref=ref, spans=[])
     resources.restored(state, [dict(resultRef=ref, source=value["source"], version=state["confirmedItem"][1])])
+    scope = scope_note(value["source"], value["result"])
     state["view"]["system"] += (
-        f"\n必须先用 read_result 从偏移 0 读取刚确认的结果及原题，resultRef={ref}。勿执行其他操作。"
-        "仅此结果的" + answer_requirements
+        f"\n必须先用 read_result 从偏移 0 读取刚确认的结果及原题，resultRef={ref}。"
+        "不带 fields，按 nextOffset 续读并补齐本地缺口。原题移出窗口可从偏移 0 复查。勿执行其他操作。"
+        f"本地读完只代表这份结果已提供。如 OA 信息有缺口，答复须说明范围及继续办法。{scope}"
+        f"仅此结果的{answer_requirements}"
     )

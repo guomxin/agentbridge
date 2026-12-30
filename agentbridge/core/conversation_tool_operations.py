@@ -172,7 +172,58 @@ def history_source(state, key, args, result):
             for i, stamp in zip(items, stamps, strict=True)]
 
 
-def _task_authority(db, service, row, tid, version, required):
+def _oa_text_binding(db, service, task, grant):
+    """Recover the original authority for an already sealed status answer, never a card."""
+    from . import actionable_results as actions, conversation_pending as pending
+    from . import conversation_task_import as imported, conversation_tool_store as store
+    from .business_content_identity import principal_binding
+    from .conversations import digest as task_digest
+    from .conversation_history_catalog import capability
+    from .conversation_tool_revalidation import continuous
+
+    owner, tid = task["subject"], task["task_id"]
+    revision, stamp = grant
+    controlled = task["kind"] == "controlled"
+    if controlled:
+        imported._check_grants(db, service, task)
+        binding = None
+    else:
+        source = pending.task_source(db, owner, tid)
+        tasks._require(source and source["profile"] == task["kind"] and pending._check_source(service, db, source))
+        _, command = actions._load_command(db, owner, tid, source["command"])
+        binding = tasks._binding(service, db, owner, tid, task["kind"])
+        tasks._require(binding and binding["binding_id"] == task["binding"]
+                       and binding["snapshot"]["content_hash"] == task["content_hash"])
+        # Validate the exact items in addition to the manifest's any-of profile.
+        # Keep the original proof format for answers issued before this check.
+        permissions = {"oa.workflow.read"}
+        for item in command["selectedItems"]:
+            for name in ("prepare_capability", "commit_capability"):
+                capability(service, owner, item["display_summary"][name], {}, permissions)
+        tasks._require(continuous(db, owner, service.user_grants.get(owner), revision, stamp, permissions))
+    original = []
+
+    def matches(sid, state, expected, principal, generation):
+        if state != "active":
+            return False
+        session = dict(system_id="oa", expected_principal_ref=expected, downstream_principal_ref=principal,
+                       session_id=sid, authority_generation=generation)
+        if controlled:
+            identity_hash = task_digest(owner, tid, principal_binding(session), sid, generation, revision)
+            if identity_hash != task["content_hash"]:
+                return False
+        else:
+            identity = actions._oa_identity(session)
+            if identity != command["oaIdentity"] or actions._hash([identity, revision]) != source["authority"]:
+                return False
+        original.extend([sid, generation])
+        return True
+
+    tasks._require(store._session_history_matches(service, owner, "oa", matches))
+    return binding, original
+
+
+def _task_authority(db, service, row, tid, version, required, text_grant):
     from .conversation_context import _task_version
     from .conversation_history_catalog import capability
     from .write_catalog import _TRUSTED_WRITE_DEFINITIONS
@@ -180,8 +231,14 @@ def _task_authority(db, service, row, tid, version, required):
     owner = row["subject"]
     task = db.execute(tasks._JOIN + " WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?",
                       (tid, owner, row["conversation"], row["epoch"])).fetchone()
-    tasks._require(task and digest(_task_version(db, tid)) == version)
-    binding = tasks._check(db, service, task)
+    tasks._require(task)
+    controlled_oa = task["kind"] == "controlled" and task["request_hash"].startswith("oa.")
+    original = None
+    if text_grant is not None and (controlled_oa or task["kind"] in ("single", "batch")):
+        binding, original = _oa_text_binding(db, service, task, text_grant)
+    else:
+        tasks._require(digest(_task_version(db, tid)) == version)
+        binding = tasks._check(db, service, task)
     if task["kind"] == "controlled":
         prepare = task["request_hash"]
         capability(service, owner, prepare, {}, required)
@@ -192,6 +249,8 @@ def _task_authority(db, service, row, tid, version, required):
                     capability(service, owner, json.loads(summary)[field], {}, required)
         else:
             capability(service, owner, _TRUSTED_WRITE_DEFINITIONS[prepare]["commit_capability"], {}, required)
+        if original:
+            return [task["content_hash"], *original]
         session = service.sessions.find(user_subject=owner, system_id=prepare.partition(".")[0])
         return [task["content_hash"], session["session_id"], session["authority_generation"]]
     tasks._require(binding and task["kind"] in ("single", "batch", "fill"))
@@ -199,12 +258,10 @@ def _task_authority(db, service, row, tid, version, required):
     required.update(policy.get("all", []))
     if options := policy.get("any"):
         required.add("any:" + "|".join(sorted(options)))
-    # For pending approvals _check also verifies the exact original command,
-    # selection and grant revision. Never issue a new card from this proof.
     return [binding["binding_id"], task["content_hash"], task["request_hash"]]
 
 
-def history_authority(db, service, row, token, key, source, required):
+def history_authority(db, service, row, token, key, source, required, *, text_grant=None):
     from .conversation_history_catalog import capability
 
     owner = row["subject"]
@@ -212,7 +269,7 @@ def history_authority(db, service, row, token, key, source, required):
     tasks._require(scopes)
     if key == INTERACTION:
         tasks._require(enabled("presentation-use"))
-        return [_task_authority(db, service, row, tid, version, required) for tid, version in source]
+        return [_task_authority(db, service, row, tid, version, required, text_grant) for tid, version in source]
     tasks._require(key == LIST or key == GET and len(source) == 1)
     evidence = []
     for oid, name, created, stamp in source:
@@ -393,6 +450,14 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     subject = row["subject"]
     service.user_grants.require_tool(subject, key, args)
     if key == INTERACTION and "action" in args:
+        if args.get("action") == "adoptOpinion":
+            from .conversation_opinions import _UNAVAILABLE
+            try:
+                return _change(service, host, credential, row, state, args, check_current)
+            except _UNAVAILABLE:
+                # The local editor transaction was rolled back. No OA call was made.
+                return dict(status="stale", message="意见未更新，未提交 OA。请在原卡核对当前草稿。",
+                            result=dict(updated=False, submitted=False))
         return _change(service, host, credential, row, state, args, check_current)
     if key in (INTERACTION, CANCEL):
         return _interactions(service, row, state, key, args)

@@ -31,6 +31,8 @@ def restored(state, summary):
         register(state, ref, source, step=0, ordinal=ordinal, historical=True)
         if "version" in item:
             state["resultIndex"][ref]["version"] = item["version"]
+        if item.get("displayedRows"):
+            state["resultIndex"][ref]["displayedRows"] = True
 
 
 def bounded_page(entries, offset):
@@ -194,10 +196,15 @@ def settle(db, service, row, state, token, call, output):
         WHERE turn=? AND call_id=? AND name=? AND state='running'""", (stamp, tid, call_id, key))
     if changed.rowcount != 1:
         raise PermissionError
-    if (not state["route"].get("autonomy") or not state["route"].get("links")
+    if (not state["route"].get("autonomy")
             or call["callId"] in state["private"].get("reused", {})
             or output.get("status") != "succeeded" or not isinstance(output.get("result"), dict)
             or state["private"].get("mediaLookup") or not enabled("derived-read")):
+        return
+    if key in _SNAPSHOTS or key in {"database_execute", "oa_workflow_history_query", "oa_workflow_history_next"}:
+        from .conversation_directory import record_topic
+        record_topic(db, row, key)
+    if not state["route"].get("links"):
         return
     now = time.time()
     expires = now + resume.LIFETIME

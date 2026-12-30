@@ -315,7 +315,7 @@ def _open_proof(db, service, row, record, options):
                                       sealed=b64decode(options["historyReadProof"], validate=True)))
 
 
-def dynamic_permitted(db, service, row, record, options, token, *, proof=None):
+def dynamic_permitted(db, service, row, record, options, token, *, proof=None, text_only=False):
     """Even an unchanged grant cannot attest to an unpinned login or a mutable object."""
     if proof is None:
         proof = _open_proof(db, service, row, record, options)
@@ -327,7 +327,7 @@ def dynamic_permitted(db, service, row, record, options, token, *, proof=None):
             return False
     if proof["facts"]:
         from . import conversation_history_catalog
-        if not conversation_history_catalog.permitted(db, service, row, token, proof["facts"]):
+        if not conversation_history_catalog.permitted(db, service, row, token, proof["facts"], text_only=text_only):
             return False
     return True
 
@@ -351,7 +351,8 @@ def text_permitted(db, service, row, record, options):
         return False
     token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
     catalog.verify(service, subject, host, token)
-    if proof.get("version") == 3 and not dynamic_permitted(db, service, row, record, options, token, proof=proof):
+    if proof.get("version") == 3 and not dynamic_permitted(
+            db, service, row, record, options, token, proof=proof, text_only=True):
         return False
     grant = service.user_grants.get(subject)
     if not grant or any(catalog.pin(service, subject, token, scope, row["host"]) != pin

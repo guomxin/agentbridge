@@ -27,7 +27,7 @@ def _day(item):
     return match[0] if match else None
 
 
-def _positioned(rows, answer):
+def _positioned(rows, answer, *, allow_partial=False):
     """Ordinal references require a complete ordered presentation, even if the query had another order."""
     numbers = list(re.finditer(r"(?:^|[。；\n])\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*", answer))
     if not numbers or [int(m[1]) for m in numbers] != list(range(1, len(numbers) + 1)):
@@ -42,15 +42,19 @@ def _positioned(rows, answer):
             dates = _DAY.findall(line)
             if len(dates) == 1 and all(_day(rows[r]) for r in matches):
                 matches = [r for r in matches if _day(rows[r]) == dates[0]]
+        if len(matches) != 1 and allow_partial:
+            refs.append(None)  # Keep the other ordinals, never shift them to fill gaps.
+            continue
         if len(matches) != 1 or matches[0] in refs:
             return {}
         refs.extend(matches)
-    return {r: i for i, r in enumerate(refs, 1)}
+    return {r: i for i, r in enumerate(refs, 1) if r is not None}
 
 
 def _shown(state, answer):
     candidates = {r: entry for r, entry in state["private"].get("oa", {}).items()
                   if entry["kind"] in _ALLOWED and entry.get("title")
+                  and not entry.get("displaySource")
                   and entry.get("collection") in ("sent", "my_applications")
                   and set(_ALLOWED[entry["kind"]][:2]) <= state["index"].keys()}
     titles = Counter(v["title"] for v in candidates.values())
@@ -157,7 +161,7 @@ def target(state, ref, kind):
     """Use the exact typed owner-scoped reference, including a same-turn list result."""
     private = state["private"]
     item = private.get("proposalRows", {}).get(ref) or private.get("oa", {}).get(ref)
-    if not item or item["kind"] != kind:
+    if not item or item["kind"] != kind or item.get("displaySource"):
         raise ValueError
     value = item.get("target") or item.get(_ALLOWED[kind][2])
     if not value:

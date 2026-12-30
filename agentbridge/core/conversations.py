@@ -433,6 +433,7 @@ def recent(db, cid, epoch, *, limit=20, budget=64000, before=None, ordinary=Fals
 def view(db, subject, routes, *, service=None, before=None):
     from . import conversation_decisions as decisions
     from . import conversation_task_cancellation as cancellation
+    from .conversation_directory import display_title
 
     cache = {"audience":"web"}
     catalog = None
@@ -442,7 +443,8 @@ def view(db, subject, routes, *, service=None, before=None):
         status["active"] = status["activeId"]
     context = earlier = None
     items, messages = [], []
-    for row in db.execute("SELECT * FROM conversations WHERE subject=? ORDER BY created DESC", (subject,)):
+    for row in db.execute("""SELECT c.*,d.source FROM conversations c
+            JOIN conversation_directory d ON c.id=d.conversation WHERE c.subject=? ORDER BY c.created DESC""", (subject,)):
         cid = row["id"]
         valid = available(db, cid, routes)
         if unified and (not valid or not any(routes.get(e, {}).get("channel") == "web" for e in members(db, cid))):
@@ -460,7 +462,7 @@ def view(db, subject, routes, *, service=None, before=None):
         items.append(
             dict(
                 id=cid,
-                title=row["title"] if valid else "成员已失效",
+                title=display_title(db, service, row, cache) if valid else "成员已失效",
                 endpointIds=list(members(db, cid)),
                 epoch=row["epoch"],
                 available=valid,
@@ -858,7 +860,7 @@ def _workspace(store,account,body,*,service=None):
             return conversation_media.delete(db,subject,routes,body)
         if isinstance(body,dict) and body.get("action")=="memory":
             from . import conversation_memory
-            return conversation_memory.manage(db,subject,routes,body)
+            return conversation_memory.manage(db,subject,routes,body,service=service)
         if isinstance(body, dict) and body.get("action") == "history":
             status = cursor(db, subject)
             before = body.get("before")

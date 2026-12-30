@@ -263,6 +263,8 @@ def execute(service, row, state, key, args, *, token=None):
                         if reports:
                             selected["reports"] = reports
                     targets = conversation_tool_targets.historical(db, service, row, state, item, audience)
+                    from . import conversation_workflow_lists
+                    targets.extend(conversation_workflow_lists.restore(db, service, row, state, audience, parent=item))
                     if targets:
                         selected["displayedTargets"] = targets
                 return dict(status="succeeded", result=selected)

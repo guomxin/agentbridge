@@ -194,6 +194,16 @@ class BusinessDraftService:
             result["version"] = batch["version"]
         return result
 
+    @staticmethod
+    def initial_values(source):
+        """Read the original editor values without creating a draft or presentation."""
+        values = {name: "" for name in profile_for_source(source).fields}
+        for field in source["form_schema"]["fields"]:
+            if field["name"] in values:
+                value = field.get("value", field.get("default", ""))
+                values[field["name"]] = str(value).lower() if isinstance(value, bool) else str(value)
+        return values
+
     def _ensure_draft(self, connection, source, interaction, task_id):
         """Find or initialise the editable values without opening a browser session."""
         source_submission_id = source["submission_id"]
@@ -202,11 +212,7 @@ class BusinessDraftService:
             if source["state"] != "pending":
                 raise BusinessDraftError("DRAFT_UNAVAILABLE", "该字段版本已提交，请查看原任务。", status=409)
             binding = self._authority(connection, source, interaction, task_id)
-            values = {name: "" for name in profile_for_source(source).fields}
-            for field in source["form_schema"]["fields"]:
-                if field["name"] in values:
-                    value = field.get("value", field.get("default", ""))
-                    values[field["name"]] = str(value).lower() if isinstance(value, bool) else str(value)
+            values = self.initial_values(source)
             now = self.store.clock().isoformat()
             connection.execute("INSERT INTO business_drafts VALUES (?,?,?,?,?,1,1,'editing',?,NULL,?,?,?,?)",
                 (secrets.token_urlsafe(24), source_submission_id, interaction["interaction_id"], source["user_subject"],

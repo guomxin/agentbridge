@@ -277,7 +277,19 @@ def current(service, db, row):
         return None
     kind = {"user": "提问", "assistant": "回复", "status": "状态", "update": "任务进度"}[row["kind"]]
     index = f" {row['part_index']}/{row['part_count']}" if row["part_count"] > 1 else ""
-    return f"「{source['label']}」· 工作台{kind}{index}\n{part}"
+    # Never freeze a derived business label into an outbox entry. Keep the
+    # original label if the owner has since renamed the conversation.
+    label = source["label"]
+    if not status_only:
+        named = db.execute(
+            """SELECT c.*,d.source FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+               WHERE c.id=? AND c.subject=? AND c.epoch=? AND c.title=? AND d.source='auto'""",
+            (source["conversation"], source["subject"], source["epoch"], label),
+        ).fetchone()
+        if named:
+            from .conversation_directory import display_title
+            label = display_title(db, service, named, {"audience": "telegram"})
+    return f"「{label}」· 工作台{kind}{index}\n{part}"
 
 
 def receipt(db, row):
