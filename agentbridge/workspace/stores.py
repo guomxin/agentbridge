@@ -2206,6 +2206,40 @@ class WorkspaceStore:
     def host_dispatch_deadline_passed(self, dispatch: dict) -> bool:
         return _parse_time(str(dispatch["deadline_at"])) <= self._now()
 
+    def stop_shared_openclaw(self, dispatch: dict) -> str:
+        """Close the exact shared Web run before contacting a potentially busy Gateway."""
+        run = dispatch["accepted_run_id"]
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT * FROM agent_host_dispatches WHERE dispatch_id=? AND account_id=?
+                   AND user_subject=? AND agent_host='openclaw' AND instance_id=?
+                   AND origin_endpoint_id=? AND host_binding_ref=? AND conversation_ref=?
+                   AND accepted_run_id=? AND idempotency_key=? AND request_sent_at IS NOT NULL""",
+                (dispatch["dispatch_id"], dispatch["account_id"], dispatch["user_subject"], LEGACY_INSTANCE_ID,
+                 dispatch["origin_endpoint_id"], dispatch["host_binding_ref"], dispatch["conversation_ref"], run, run),
+            ).fetchone()
+            if not row or not run.startswith("shared:") or row["state"] not in ("accepted", "completed"):
+                raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
+            turns = db.execute("SELECT * FROM conversation_turns WHERE dispatch=?", (row["dispatch_id"],)).fetchall()
+            if len(turns) != 1:
+                raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
+            turn = turns[0]
+            if (turn["channel"] != "web" or turn["host"] != "openclaw" or turn["instance"] != row["instance_id"]
+                    or turn["endpoint"] != row["origin_endpoint_id"] or turn["subject"] != row["user_subject"]
+                    or turn["request_key"] != run or turn["run"] not in (None, run)):
+                raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
+            if turn["state"] == "answered" and turn["run"] == run:
+                return "completed"
+            if row["state"] != "accepted" or turn["state"] not in ("queued", "running"):
+                raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
+            self._finish_host_dispatch_in_connection(
+                db, row=row, state="stopped", error_code=None, now=_format_time(self._now()),
+                event={"type": "chat", "runId": run, "state": "aborted", "safeToRetry": False},
+            )
+            mark_transaction_change(db, user_subject=row["user_subject"], topics=("conversation",))
+        return "stopped"
+
     def cancel_host_dispatch(
         self,
         dispatch_id: str,

@@ -525,7 +525,12 @@ def describe(service, action):
         return dict(title=title, summary="已过期，请重新发起。")
     if "output" in action.keys() and action["output"]:
         from .conversation_tool_resume import projection
-        result = _result(service, action)["result"]
+        value = _result(service, action)
+        result = value["result"]
+        if value.get("source") == "inspect_material" and not action["sealed"]:
+            # The signed result describes the first release, even after its
+            # one-use material is gone. Keep the approved range, not the offer.
+            result = dict(result, 状态="本次材料已提供，不能重复整理。")
         return dict(title="已确认的结果", summary=_format_result(projection(result)))
     if action["sealed"]:
         detail = _load(service, action)

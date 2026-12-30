@@ -254,10 +254,12 @@ class WorkspaceDispatchMixin:
         if dispatch["state"] != "accepted" or not dispatch["accepted_run_id"]:
             raise WorkspaceConflictError("HOST_DISPATCH_CANCEL_NOT_ALLOWED")
         binding = self.store.dispatch_binding(dispatch)
+        shared_gateway = binding["instance_id"] == LEGACY_INSTANCE_ID and dispatch["idempotency_key"].startswith("shared:")
         if binding["instance_id"] == LEGACY_INSTANCE_ID:
             if dispatch["agent_host"] != "openclaw" or binding["session_key"] != dispatch["conversation_ref"]:
                 raise PermissionError("原运行绑定不符。")
-            state = self._gateway().stop_generation(binding, dispatch)
+            state = (self.store.stop_shared_openclaw(dispatch) if shared_gateway
+                     else self._gateway().stop_generation(binding, dispatch))
         else:
             state = self._bound_client(binding).stop_generation(binding, dispatch)
         if state == "stopped":
@@ -267,6 +269,14 @@ class WorkspaceDispatchMixin:
                 user_subject=account["user_subject"],
                 run_id=dispatch["accepted_run_id"],
             )
+            if shared_gateway:
+                # Central has already ended the shared turn, so a late or
+                # missing Gateway reply cannot extend the generation lease.
+                try:
+                    self._gateway().stop_generation(binding, dispatch)
+                except GatewayRequestError as exc:
+                    _LOG.warning("OpenClaw abort unconfirmed after shared stop dispatch_id=%s code=%s",
+                                 dispatch_id, exc.code)
         return {"dispatchId": dispatch_id, "runState": state}
 
     def _ensure_dispatch_worker(self, account_id: str, instance_id: str) -> None:
@@ -306,6 +316,13 @@ class WorkspaceDispatchMixin:
                 try:
                     self._process_host_dispatch(dispatch)
                 except Exception as exc:
+                    if (isinstance(exc, WorkspaceConflictError) and str(exc) == "HOST_DISPATCH_CLAIM_LOST"
+                            and dispatch["instance_id"] == LEGACY_INSTANCE_ID
+                            and dispatch["idempotency_key"].startswith("shared:")
+                            and self.store.get_host_dispatch(dispatch["dispatch_id"])["state"] == "stopped"):
+                        # An explicit stop terminated the dispatch while the
+                        # worker was still waiting for the Gateway stream.
+                        continue
                     _LOG.exception(
                         "Workspace durable dispatch failed dispatch_id=%s "
                         "error=%s",

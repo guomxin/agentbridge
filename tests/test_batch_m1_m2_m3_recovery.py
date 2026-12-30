@@ -375,3 +375,71 @@ def test_openclaw_generation_status_is_read_only_and_bound_to_current_turn(conve
     assert state() == before
     assert op("stop", **scope)["allowed"]
     assert op("generationStatus", **scope) == {"running": False}
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "unknown", "timeout", "answered", "different-run"])
+def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer(conversation, monkeypatch, outcome):
+    from types import SimpleNamespace
+    from agentbridge.workspace.dispatch_pipeline import WorkspaceDispatchMixin
+    from agentbridge.workspace.ephemeral_deltas import _EphemeralDeltaHub
+    from agentbridge.workspace.gateway import GatewayRequestError
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    service, start, visible = conversation
+    _enable_all_routes(monkeypatch)
+    app = WorkspaceDispatchMixin()
+    app.store = service.workspace
+    app._ephemeral_deltas = _EphemeralDeltaHub()
+    op, opened = start("openclaw-web", "停止测试", capture_open=True)
+    scope = dict(turnId=opened["turnId"], snapshotId=opened["snapshotId"])
+    if outcome == "answered":
+        _finish(op, opened, "已正常完成")
+    else:
+        proof = _checked(op, opened)
+    with store_transaction(app.store) as db:
+        db.execute("""UPDATE agent_host_dispatches SET state='accepted', claim_token='worker'
+            WHERE dispatch_id=(SELECT dispatch FROM conversation_turns WHERE id=?)""", (scope["turnId"],))
+        d = dict(db.execute("""SELECT d.* FROM agent_host_dispatches d JOIN conversation_turns t
+            ON t.dispatch=d.dispatch_id WHERE t.id=?""", (scope["turnId"],)).fetchone())
+    did, run = d["dispatch_id"], d["accepted_run_id"]
+    account = app.store.get_account(d["account_id"])
+    monkeypatch.setattr(app.store, "dispatch_binding", lambda row: dict(
+        instance_id=row["instance_id"], session_key=row["conversation_ref"]))
+    app._ephemeral_deltas.publish(did, db_path=app.store.db_path, user_subject=OWNER, run_id=run, text="未完成的预览")
+    calls = []
+
+    def gateway_stop(binding, dispatch):
+        calls.append(dispatch["accepted_run_id"])
+        # Even if the RPC blocks or times out, the plugin and Web reader
+        # must already observe a single, durable stop for the accepted run.
+        assert not op("generationStatus", **scope)["running"]
+        assert app.store.get_host_dispatch(did)["state"] == "stopped"
+        assert app._ephemeral_deltas.latest(did, after_seq=1)["reset"]
+        if outcome == "timeout":
+            raise GatewayRequestError("TIMEOUT", "no reply")
+        return outcome
+
+    app.gateway = SimpleNamespace(stop_generation=gateway_stop)
+    with pytest.raises(KeyError):
+        app.stop_chat_generation(dict(account, account_id="other"), did)
+    if outcome == "different-run":
+        with store_transaction(app.store) as db:
+            db.execute("UPDATE agent_host_dispatches SET accepted_run_id='other' WHERE dispatch_id=?", (did,))
+        with pytest.raises(WorkspaceConflictError):
+            app.stop_chat_generation(account, did)
+        assert not calls and app.store.get_host_dispatch(did)["state"] == "accepted"
+        return
+    if outcome == "answered":
+        assert app.stop_chat_generation(account, did)["runState"] == "completed"
+        assert not calls and visible()[-1] == "已正常完成"
+        return
+    assert app.stop_chat_generation(account, did) == {"dispatchId": did, "runState": "stopped"}
+    assert calls == [run]
+    assert op("finish", **proof, answer="迟到的答案").get("allowed") is not True
+    with pytest.raises(WorkspaceConflictError):
+        app.store.finish_host_dispatch(did, claim_token="worker", state="completed",
+            event=dict(type="chat", runId=run, state="final", text="迟到的答案"))
+    events = app.store.list_host_dispatch_events(did, after_sequence=0, limit=10)
+    terminal = [e["payload"] for e in events if e["payload"].get("state") == "aborted"]
+    assert len(terminal) == 1 and not terminal[0]["safeToRetry"]
+    assert "未完成的预览" not in str(events) and not visible()
