@@ -90,13 +90,22 @@ def _generation(service, subject, token, domain):
         return binding._replace(revision=0).stamp()
 
 
-def _snapshot_permissions(key, args, grant):
+def _snapshot_permissions(key, args, grant, templates=None):
     if not grant:
         return ()
     selected = set(grant["permissions"])
     if key in TOOL_PERMISSIONS:
-        perm = TOOL_PERMISSIONS[key]
-        return (perm,) if perm in selected else ()
+        perms = {TOOL_PERMISSIONS[key]}
+        if key in {"oa_certificate_prepare_download", "oa_certificate_prepare_downloads"}:
+            perms.add("oa.certificate.read")
+        elif key == "smartlight_report_export":
+            from .user_grants import REPORT_DEPENDENCIES
+            perms.add(REPORT_DEPENDENCIES.get(args.get("report_type")))
+        elif key == "oa_addressbook_export":
+            private = (args.get("source") == "private_contacts"
+                       or args.get("source") == "group_members" and args.get("group_type") == "private")
+            perms.add("oa.addressbook.private.read" if private else "oa.addressbook.read")
+        return tuple(sorted(perms)) if perms <= selected else ()
     if key in ("oa_addressbook_group_list", "oa_addressbook_group_members"):
         group_type = args.get("group_type")
         if group_type is None and key == "oa_addressbook_group_list":
@@ -105,8 +114,14 @@ def _snapshot_permissions(key, args, grant):
         perm = "oa.addressbook.private.read" if group_type == "private" else "oa.addressbook.read"
         return (perm,) if perm in selected else ()
     if key == "oa_template_list":
-        perms = sorted(p for p in selected if p.startswith("oa.") and p.endswith((".draft", ".submit")))
-        return (perms[0],) if perms else ()
+        if templates is None:
+            return ()
+        if templates:
+            return tuple(templates)
+        # An empty filtered listing still requires access to the tool.
+        from .user_grants import PERMISSIONS
+        return ("any:" + "|".join(sorted(p for p in PERMISSIONS
+                                         if p.startswith("oa.") and p.endswith((".draft", ".submit")))),)
     return ()
 
 
@@ -201,7 +216,7 @@ def settle(db, service, row, state, token, call, output):
     elif key in _SNAPSHOTS:
         subject, domain = row["subject"], catalog.domain(key)
         grant = service.user_grants.get(subject)
-        perms = _snapshot_permissions(key, args, grant)
+        perms = _snapshot_permissions(key, args, grant, state["private"].get("templateAccess"))
         if not perms:
             return
         try:
@@ -251,6 +266,8 @@ def projections(db, service, parent, *, allow_same_principal=False):
         sources = _sources(db, pair)
         if not sources:
             return
+        if item["kind"] == "oa_template_list" and any(not p[1].startswith("any:") for p in sources):
+            return  # Legacy first-permission guesses cannot authorize a renewal.
         context = _context(parent, pair, item["call_id"], item["kind"], item["digest"],
                            item["created"], item["expires"], sources)
         try:

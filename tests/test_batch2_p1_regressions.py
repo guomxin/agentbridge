@@ -152,7 +152,8 @@ def test_attachment_turn_limits_cross_endpoint_confirm_and_history_visibility(co
     assert post(service, OWNER, button, decision="confirm")["state"] == "completed"
 
     # 2. Immediately continue on Web (different endpoint, same host/instance/model!) -> receives the released page!
-    op_web, opened_web = start("pi-web", "继续分析这份 PDF")
+    from tests.support.web_items import summarize
+    op_web, opened_web = summarize(service, OWNER, start, "pi-web", "继续分析这份 PDF")
     assert "materials" in opened_web["toolSession"]
     assert "SPEC-9001 CONTENT" in opened_web["toolSession"]["materials"][0]["text"]
     _finish(op_web, opened_web, "PDF 中包含编号 SPEC-9001。")

@@ -573,6 +573,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return b;
       }
       const choices = [];
+      function summarize(context) {
+        return executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
+          undefined, [], undefined, undefined, undefined, undefined, undefined, context);
+      }
       async function decide(decision) {
         if (!current() || state.activeStreams.size || choices.some(b => b.disabled)) return;
         if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
@@ -580,7 +584,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
         const scope = getScope();
         const epoch = selected()?.epoch;
         const host = state.hostChoices?.default_instance_id;
-        let completed = null;
+        const manual = decision === "summarize";
+        let completed = manual ? revision : null;
+        const composing = () => turn.hasDraft() || state.composerAttachments?.length || state.composerSkillChoice
+          || state.composerSkillTrial || state.turnNeedsReview;
         const ready = ctx => state.conversation?.activeId === activeId && selected()?.epoch === epoch
           && state.conversation.revision === expectedRevision && state.hostChoices?.default_instance_id === host
           && ctx?.seen?.some(pair => pair[0] === ticket)
@@ -588,7 +595,21 @@ export function createConversations({document, $, state, api, getScope, reload, 
             && entry[2] === position && entry[3] === completed)
           && state.conversation.messages?.some(msg => msg.seq === 2 * ticket && msg.items?.some(
             i => i.actionId === actionId && i.revision === completed && i.state === "completed"));
-        try {
+        if (manual && historyPage) {
+          try {
+            const {context:quotation} = await control.fields();
+            const latest = await turn.prepare(state.conversation.context);
+            if (!current() || !scope.current() || state.activeStreams.size || state.hostBlocked
+                || !latest || composing() || latest.page !== quotation.page
+                || state.hostChoices?.default_instance_id !== host) return;
+            $("#conversation-history").close();
+            return summarize({...latest, quotation, reply:ticket, confirmedItem:[actionId, revision]});
+          } catch {
+            if (scope.current()) toast("未能取得原事项的展示回执，请刷新后核对。", true);
+            return;
+          }
+        }
+        if (!manual) try {
           const action = kind === "confirm" ? "decideAction" : "cancelItem";
           const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:60000,
             body:{action, decision, ...await control.fields()}});
@@ -615,6 +636,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
               if (!scope.current()) return;
               const ctx = state.conversation?.context;
               if (!refreshed || !ready(ctx)) continue;
+              if (!manual && ctx.seen.some(([seq]) => seq > ticket)) return;
               if (!selected()?.available || state.activeStreams.size || state.conversationBlocked || state.hostBlocked) return;
               try {
                 if (!ready(await turn.prepare(ctx))) continue;
@@ -632,13 +654,18 @@ export function createConversations({document, $, state, api, getScope, reload, 
             receiptReads--;
           }
           if (autoContext) {
-            return executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
-              undefined, [], undefined, undefined, undefined, undefined, undefined, autoContext);
+            if (composing()) {
+              toast("已保留输入内容。请处理草稿后，在原确认项点击“整理本次确认结果”。");
+              return;
+            }
+            return summarize(autoContext);
           }
           if (scope.current() && state.conversation?.activeId === activeId)
-            toast("已确认，但未取得最新展示回执。请核对结果后在原会话继续提问。", true);
+            toast("已确认，但未取得最新展示回执。刷新后请在原确认项点击“整理本次确认结果”。", true);
         }
       }
+      if (!expired && item.state === "completed" && kind === "confirm" && item.canSummarize === true)
+        choices.push(button("整理本次确认结果", () => decide("summarize")));
       if (!expired && item.state === "waiting") {
         if (card?.action === "open" && kind !== "cancellation")
           button(card.label, b => openCard({task, seq:message.seq}, b, control), true);

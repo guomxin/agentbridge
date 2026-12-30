@@ -56,7 +56,8 @@ def release(shared, endpoint, docs, selections):
     assert post(service, OWNER, button, decision="confirm")["state"] == "completed"
     with pytest.raises(WorkspaceConflictError):
         post(service, OWNER, button, decision="confirm")
-    return start(endpoint, "继续按原题处理。")
+    from tests.support.web_items import summarize
+    return summarize(service, OWNER, start, endpoint.replace("-telegram", "-web"))
 
 
 @pytest.mark.parametrize("endpoint", ENDS)
@@ -177,7 +178,7 @@ def test_controlled_originals_in_order_and_revoke(shared, monkeypatch, host):
 
 
 def test_approved_read_keeps_host_choice_and_unfiltered_results(shared, monkeypatch):
-    service, _ = shared
+    service, start = shared
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(r, smartlight=True, links=True)
                                                   for r in json.loads(os.environ[catalog.ROUTES])]))
     sid = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight",
@@ -195,6 +196,10 @@ def test_approved_read_keeps_host_choice_and_unfiltered_results(shared, monkeypa
     doc = attachment(pdf("RTU CODE: RT-63\nRTU CODE: RT-631"))
     op, opened = release(shared, "pi-web", [doc], [dict(slot=1, pages=[1])])
     assert not reads
+    assert {t["name"] for t in opened["toolSession"]["tools"]} <= {"list_results", "read_result"}
+    _finish(op, opened, "已按原题读取 RT-63 和 RT-631。")
+    op, opened = start("pi-web", "再查询这两个设备的维修记录。")
+    assert "materials" not in opened["toolSession"]
     args = dict(keyword="RT-", page=2, size=20, last_days=45)
     step, (result,) = _group(op, opened, ("smartlight_maintenance_record_list", args))
     assert reads == [args] and [i["deviceCode"] for i in result["result"]["items"]] == ["RT-63", "RT-631"]
@@ -323,3 +328,37 @@ def test_confirmed_range_visible_after_refresh(shared, monkeypatch):
     assert len(view["toolSession"]["materials"]) == 1
     _finish(op, view, "已核对指定行，合计 1815。")
     assert _workspace(service, OWNER)["messages"][-1]["text"] == "已核对指定行，合计 1815。"
+
+
+@pytest.mark.parametrize("loss", ["expiry", "withdraw", "consumed"])
+def test_one_pending_release_never_reaches_a_different_question(shared, loss):
+    import time
+    from agentbridge.core import conversation_actions
+    from tests.support.web_items import summarize
+    from tests.authorization_fixtures import grant_permissions, PERMISSIONS
+    from tests.support.web_items import _workspace
+    service, start = shared
+    grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"smartlight.energy.read"})
+    op, view = start("pi-web", "原题核对", attachment=sheet._document(survey()))
+    view, _ = _group(op, view, ("inspect_material", dict(selections=[dict(slot=1, pages=[1])])))
+    _finish(op, view, "请确认原题。")
+    (_, button), = present(service, OWNER)
+    assert post(service, OWNER, button, decision="confirm")["autoContinue"]
+    op, ordinary = start("pi-web", "另一个问题")
+    assert "materials" not in ordinary["toolSession"]
+    _finish(op, ordinary, "没有处理材料。")
+    if loss == "consumed":
+        op, local = summarize(service, OWNER, start, "pi-web")
+        assert local["toolSession"]["materials"]
+        _finish(op, local, "核对了原题。")
+        assert not present(service, OWNER)[0][0].get("canSummarize")
+        grant_permissions(service.user_grants, OWNER, set(PERMISSIONS))
+        messages = [m["text"] for m in _workspace(service, OWNER)["messages"]]
+        assert "请确认原题。" in messages and "核对了原题。" in messages
+    with store_transaction(service.workspace) as db:
+        if loss == "withdraw":
+            conversation_media._revoke(db, db.execute("SELECT id FROM conversation_media_refs").fetchone()[0])
+        else:
+            conversation_actions.expire(db, time.time() + 100000)
+        status, cleared = db.execute("SELECT state,sealed IS NULL FROM conversation_actions WHERE kind='confirm'").fetchone()
+        assert cleared and status == ("completed" if loss == "consumed" else "expired")

@@ -350,6 +350,11 @@ def execute(service, host, credential, row, state, key, args, call_id):
         raw = response["result"]
         if key == "oa_template_list":
             raw = service.user_grants.filter_templates(subject, raw)
+            # Template ids are removed by project(). Preserve the alternatives
+            # for each returned template before that information is lost.
+            state["private"]["templateAccess"] = sorted({
+                "any:" + "|".join(sorted(service.user_grants.template_permissions(item)))
+                for item in raw["items"]})
         public = results.project(state, key, args, data, raw, task)
         if key == "oa_workflow_pending_list" and route.get("autonomy"):
             from . import service_events

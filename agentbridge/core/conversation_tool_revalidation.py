@@ -1,4 +1,4 @@
-"""Renew the facts of a completed single-source read, never its authority.
+"""Separate reusable result authorization from completed text visibility.
 
 The normal grant stamp is still mandatory for running turns and all handles.
 A separate receipt can preserve text visibility after projections expire.
@@ -53,16 +53,22 @@ def _context(row, record, options, evidence):
                            options["project"], options["projectRevision"], options["toolStamp"], evidence])
 
 
+def _covers(selected, required):
+    selected = set(selected)
+    return all(bool(selected.intersection(p[4:].split("|"))) if p.startswith("any:") else p in selected
+               for p in required)
+
+
 def continuous(db, subject, grant, original, permissions, required):
     """Every revision must preserve the permission and continue the exact audited chain."""
-    if not grant or not required.issubset(grant["permissions"]) or not 0 < original <= grant["revision"]:
+    if not grant or not _covers(grant["permissions"], required) or not 0 < original <= grant["revision"]:
         return False
     revision = original
     for step, before, after in db.execute("""SELECT revision,before_json,after_json FROM user_business_grant_events
             WHERE user_subject=? AND revision>? ORDER BY revision""", (subject, original)):
         selected = json.loads(after)
         if (step != revision + 1 or catalog.digest(json.loads(before)) != permissions
-                or not isinstance(selected, list) or not required.issubset(selected)):
+                or not isinstance(selected, list) or not _covers(selected, required)):
             return False
         revision, permissions = step, catalog.digest(selected)
     return revision == grant["revision"] and permissions == catalog.digest(grant["permissions"])
@@ -135,7 +141,73 @@ def _binding(db, row, record, answer):
                            row["input_hash"], record["route_hash"], store.evidence(db, record, answer, with_files=False)])
 
 
-def retain_text_proof(db, service, row, record, answer):
+def _edges(db, tid):
+    return catalog.digest([list(r) for r in db.execute("""SELECT source,digest
+        FROM conversation_dependencies WHERE turn=? ORDER BY source""", (tid,))])
+
+
+def _projection_stamp(v, sources):
+    from hashlib import sha256
+    return catalog.digest([v["call_id"], v["kind"], v["digest"], v["created"], v["expires"],
+                           sha256(v["sealed"]).hexdigest(), sources])
+
+
+def _intact(db, tid, proof):
+    """Missing short-lived projections are normal only after their own deadline."""
+    from . import conversation_tool_resources as resources
+    if _edges(db, tid) != proof["edges"]:
+        return False
+    now = time.time()
+    for rid, version, until, digest in proof["projections"]:
+        v = db.execute("""SELECT * FROM conversation_result_versions
+            WHERE turn=? AND result_id=? AND version=? AND slot=0""", (tid, rid, version)).fetchone()
+        if v is None:
+            if now < until:
+                return False
+        elif _projection_stamp(v, resources._sources(db, (rid, version))) != digest:
+            return False
+    return True
+
+
+def _extra_sources(db, service, row, state, names):
+    """Capture direct calls without a reusable result. Local pages inherit the
+    exact source turn, and confirmed OA reads also require the decision's grant.
+    Never synthesize authority from a later grant or a model-provided name.
+    """
+    from . import conversation_tool_resources as resources
+    local = {"inspect_material", "send_original", "search_context", catalog.PROFILE}
+    if target := state.get("confirmedItem"):
+        from . import conversation_actions as actions, conversation_confirmed_read as confirmed
+        parent = confirmed._parent(db, row, target)
+        if not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=?",
+                          (row["id"], parent["id"])).fetchone():
+            return
+        action = next(a for a in actions.rows(db, parent["id"]) if a["action_id"] == target[0])
+        names.add(actions._result(service, action)["source"])
+    subject = row["subject"]
+    grant = service.user_grants.get(subject)
+    if not grant:
+        return
+    token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
+    result = set()
+    for key in names - local:
+        domain = catalog.domain(key)
+        if domain == "database":
+            continue  # independent grants are checked by the recorded database pin
+        if domain not in {"oa", "taihua", "yuque", "smartlight"}:
+            return
+        perms = state.get("directPermissions", {}).get(key) or [TOOL_PERMISSIONS.get(key)]
+        if not all(perms) or not _covers(grant["permissions"], perms):
+            return
+        generation = resources._generation(service, subject, token, domain)
+        if not generation:
+            return
+        result.update((domain, p, grant["revision"], catalog.digest(grant["permissions"]), generation)
+                      for p in perms)
+    return result
+
+
+def retain_text_proof(db, service, row, record, answer, *, state=None):
     """Freeze only verified source requirements. Never persist result data here."""
     from base64 import b64encode
     from . import conversation_tool_resources as resources
@@ -145,16 +217,29 @@ def retain_text_proof(db, service, row, record, answer):
     tid = row["id"]
     observed = {tuple(r) for r in db.execute("""SELECT name,result_hash FROM conversation_tool_calls
         WHERE turn=? AND name NOT IN ('discover','describe','read_result','list_results')""", (tid,))}
-    if not observed or not all(k in _SNAPSHOTS or k == "analyze_results" for k, _ in observed):
+    if state is None and (not observed or not all(k in _SNAPSHOTS or k == "analyze_results" for k, _ in observed)):
+        return
+    if not observed and not (state.get("confirmedItem") or db.execute(
+            "SELECT 1 FROM conversation_tool_calls WHERE turn=?", (tid,)).fetchone()):
         return
     records = db.execute("""SELECT v.* FROM conversation_result_versions v
         JOIN conversation_tool_calls c USING(turn,call_id)
         WHERE v.turn=? AND v.slot=0 AND v.kind=c.name AND v.digest=c.result_hash AND c.state='done'""",
                          (tid,)).fetchall()
-    if observed != {(v["kind"], v["digest"]) for v in records}:
-        return
-    required = set()
-    host = None
+    missing = observed - {(v["kind"], v["digest"]) for v in records}
+    required, projections = set(), []
+    host = state["binding"] if state else None
+    if state is None:
+        if missing or any(k == "oa_template_list" for k, _ in observed):
+            return
+    else:
+        try:
+            extra = _extra_sources(db, service, row, state, {k for k, _ in missing})
+        except (KeyError, ValueError, PermissionError):
+            return
+        if extra is None:
+            return
+        required.update(extra)
     for v in records:
         pair = (v["result_id"], v["version"])
         sources = resources._sources(db, pair)
@@ -170,7 +255,16 @@ def retain_text_proof(db, service, row, record, answer):
             return
         host = value["binding"]
         required.update(map(tuple, sources))
-    proof = dict(binding=host, sources=sorted(required), expires=max(v["expires"] for v in records))
+        projections.append([*pair, v["expires"], _projection_stamp(v, sources)])
+    from .conversation_tool_links import dependencies
+    pins = [(scope, pin) for scope, _, pin in dependencies(db, tid)]
+    if record["session_pin"]:
+        pins.append((store.scope_of(record["session_pin"]), record["session_pin"].split(":")[-1]))
+    domains = {"database"} | {s[0] for s in required}
+    if any(store.scope_domain(scope) not in domains for scope, _ in pins):
+        return
+    proof = dict(version=2, binding=host, sources=sorted(required), edges=_edges(db, tid),
+                 projections=projections, pins=[p for p in pins if store.scope_domain(p[0]) == "database"])
     sealed = store.seal(service, "history/v1/" + _binding(db, row, record, answer), proof)
     db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(options,'$.historyReadProof',?)
                   WHERE turn=? AND json_extract(options,'$.toolReceiptVersion')=2""",
@@ -195,7 +289,7 @@ def retain_legacy(db, service, now):
 
 
 def text_permitted(db, service, row, record, options):
-    """Only for rendered text after expiry. Never return pins, handles or snapshots."""
+    """Only for rendered text. Never return pins, handles or snapshots."""
     from base64 import b64decode
     from .conversation_tool_resources import _generation
     sealed = options.get("historyReadProof")
@@ -205,14 +299,21 @@ def text_permitted(db, service, row, record, options):
     subject, tid = row["subject"], row["id"]
     proof = store.unseal(service, dict(turn="history/v1/" + _binding(db, row, record, row["answer"]),
                                       sealed=b64decode(sealed, validate=True)))
-    if time.time() < proof["expires"] or not proof["sources"]:
+    if proof.get("version") == 2:
+        if not _intact(db, tid, proof):
+            return False
+    elif (not proof["sources"] or db.execute(
+            "SELECT 1 FROM conversation_tool_calls WHERE turn=? AND name='oa_template_list'", (tid,)).fetchone()):
         return False
     host = proof["binding"]
-    if not any(r.get("links") and catalog.digest(r) == record["route_hash"] for r in catalog.approved(subject, host)):
+    if not any(r.get("autonomy") and catalog.digest(r) == record["route_hash"] for r in catalog.approved(subject, host)):
         return False
     token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
     catalog.verify(service, subject, host, token)
     grant = service.user_grants.get(subject)
+    if not grant or any(catalog.pin(service, subject, token, scope, row["host"]) != pin
+                        for scope, pin in proof.get("pins", ())):
+        return False
     for domain, permission, revision, digest, generation in proof["sources"]:
         if not continuous(db, subject, grant, revision, digest, {permission}):
             return False

@@ -104,7 +104,28 @@ def bind_task(db, action_id, task_id, interaction_id, *, kind="card"):
         conversation_notifications.answered(db, answered[0])
 
 
+def discard_releases(db, now, *, ref=None):
+    """Discard unclaimed page contents without touching consumed decisions."""
+    match = "a.expires<=?"
+    params = (now,)
+    if ref is not None:
+        # Older unclaimed releases lack the attachment map. Invalidate those
+        # only within this file's conversation and epoch.
+        match = """EXISTS (SELECT 1 FROM conversation_turn_contexts x
+            JOIN conversation_turns t ON t.id=x.turn JOIN conversation_media_refs m
+            ON t.subject=m.subject AND t.conversation=m.conversation AND t.epoch=m.epoch
+            WHERE t.id=a.turn AND m.id=? AND (json_extract(x.options,'$.releasedRefs.'||a.action_id) IS NULL
+            OR m.id IN (SELECT value FROM json_each(x.options,'$.releasedRefs.'||a.action_id))))"""
+        params = (ref,)
+    db.execute(f"""UPDATE conversation_actions AS a
+        SET sealed=NULL,state='expired',revision=revision+1,updated=?
+        WHERE a.state='completed' AND a.kind='confirm' AND a.sealed IS NOT NULL AND {match}
+        AND EXISTS (SELECT 1 FROM conversation_tool_calls c
+          WHERE c.turn=a.turn AND c.call_id=a.call_id AND c.name='inspect_material')""", (now, *params))
+
+
 def expire(db, now):
+    discard_releases(db, now)
     # Bound cards have no sealed proposal. Reconcile older missed expiration
     # events from the task ledger without creating notifications or commands.
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_tasks'").fetchone():

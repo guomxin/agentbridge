@@ -408,6 +408,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     if target:
         state["confirmedItem"] = target
         confirmed.load(db, service, row, state, value)
+        state["pendingReads"] = sorted(state["refs"])
     elif "materials" in private:
         materials.present(db, service, row, state)
     if "materials" in private:
@@ -628,6 +629,8 @@ def operate(db, service, row, host, token, record, action, data):
                 '$.firstTokenAt',?,'$.firstTokenSource','host_delta') WHERE turn=?""", (time.time(), tid))
         return {"allowed": True}
     if action == "finish" and isinstance(data.get("answer"), str):
+        if state.get("pendingReads"):
+            return DENIED
         if state.get("analysis") and not progress.valid_answer(state, data["answer"]):
             return DENIED
         if (state["private"].get("mediaLookup") or state["private"].get("chosenLink")
@@ -656,7 +659,7 @@ def operate(db, service, row, host, token, record, action, data):
         proof = receipts.evidence(db, record, data["answer"])
         if reads.enabled(state):
             from .conversation_tool_revalidation import retain_text_proof
-            retain_text_proof(db, service, row, record, data["answer"])
+            retain_text_proof(db, service, row, record, data["answer"], state=state)
         db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,'$.toolEvidence',?)
                    WHERE turn=?""", (proof, tid))
         return None
@@ -934,6 +937,19 @@ def resolve(store, service, host, token, claim):
 
 def _advance(db, service, state, claim, outputs):
     tid, step = claim.turn, claim.step
+    if reads.enabled(state):
+        # Dynamic permissions must be resolved while the original arguments
+        # and filtered template listing are still available in this sealed run.
+        for call in claim.calls:
+            key = call["key"]
+            if key in ("oa_addressbook_group_list", "oa_addressbook_group_members", "oa_template_list",
+                       "oa_certificate_prepare_download", "oa_certificate_prepare_downloads",
+                       "smartlight_report_export", "oa_addressbook_export"):
+                subject, = db.execute("SELECT subject FROM conversation_turns WHERE id=?", (tid,)).fetchone()
+                perms = resources._snapshot_permissions(key, call["args"], service.user_grants.get(subject),
+                                                        state["private"].get("templateAccess"))
+                previous = state.setdefault("directPermissions", {}).get(key, [])
+                state["directPermissions"][key] = sorted(set(previous).union(perms))
     history_results = state["private"].pop("historyResults", {})
     if history_results:
         state["refs"].update(history_results)
@@ -1048,6 +1064,9 @@ def _advance(db, service, state, claim, outputs):
                 and (call["args"].get("purpose") == "read" or call["args"].get("targetTool") == links.READ)
                 ) and output.get("status") == "succeeded":
             receipts.remember(db, service, tid, step, i, output["result"])
+        if (call["key"] == "read_result" and output.get("resultRef") in state.get("pendingReads", ())
+                and output.get("text") and output.get("offset") == 0 and not output.get("fields")):
+            state["pendingReads"].remove(output["resultRef"])
         ref = reads.remember(state, call, output) if autonomous else None
         raw = catalog.encode(output).decode()
         if len(raw) > 4096 and call["key"] != "read_result":

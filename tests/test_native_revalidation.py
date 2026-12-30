@@ -400,3 +400,31 @@ def test_history_text_outlives_snapshots_but_not_revoke_and_regrant(reads, monke
     assert ANSWER not in reads.visible() and "合成总结 X-175" not in reads.visible()
     _change(reads)
     assert ANSWER not in reads.visible() and "合成总结 X-175" not in reads.visible()
+
+
+def test_directory_and_local_page_history_survive_grant_change(reads, monkeypatch):
+    import time
+    _change(reads, OTHER)
+    op, view = reads.start("pi-web", "列出功能")
+    view, _ = _group(op, view, ("discover", {"domain": "smartlight"}))
+    view, _ = _group(op, view, ("describe", {"keys": [READ]}))
+    _finish(op, view, "可以查设备状态。")
+    reads.reply = view
+    mark_rendered(reads)
+    _read(reads)
+    op, view = reads.start("pi-web", "按提供的结果核对")
+    view, (items,) = _group(op, view, ("list_results", {}))
+    ref = items["result"]["items"][0]["resultRef"]
+    view, (body,) = _group(op, view, ("read_result", {"resultRef": ref}))
+    assert "X-174" in body["text"]
+    _finish(op, view, "核对无误 X-174")
+    reads.reply = view
+    mark_rendered(reads)
+    _change(reads)
+    now = time.time()
+    for seconds in (0, 899, 901):
+        monkeypatch.setattr(time, "time", lambda: now + seconds)
+        visible = reads.visible()
+        assert all(x in visible for x in ["可以查设备状态。", ANSWER, "核对无误 X-174"])
+    _change(reads, NEEDED)
+    assert ANSWER not in reads.visible() and "核对无误 X-174" not in reads.visible()

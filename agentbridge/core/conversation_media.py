@@ -118,7 +118,14 @@ def erase(db, cid):
     db.execute("DELETE FROM conversation_media_refs WHERE conversation=?", (cid,))
 
 
+def _discard_releases(db, ref):
+    from . import conversation_actions
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_actions'").fetchone():
+        conversation_actions.discard_releases(db, time.time(), ref=ref)
+
+
 def _revoke(db, ref):
+    _discard_releases(db, ref)
     db.execute("DELETE FROM conversation_media_bytes WHERE ref=?", (ref,))
     db.execute("UPDATE conversation_media_refs SET name=NULL,state='revoked' WHERE id=?", (ref,))
     # Purge the text of derived turns, including pending confirmations. Never
@@ -128,6 +135,7 @@ def _revoke(db, ref):
 
 def _expire(db, ref):
     """Delete expired binary bytes after 24h retention while preserving answered Q&A text."""
+    _discard_releases(db, ref)
     db.execute("DELETE FROM conversation_media_bytes WHERE ref=?", (ref,))
     db.execute("UPDATE conversation_media_refs SET state='expired' WHERE id=? AND state='ready'", (ref,))
 

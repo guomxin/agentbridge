@@ -10,7 +10,7 @@ SOURCES = frozenset(("oa_workflow_detail_get", "oa_workflow_opinions_list",
 
 def capture(db, row, view, selected, selection, options):
     target = view["confirmedItem"]
-    if (row["channel"] != "web" or not view.get("page") or view.get("window") or "quotation" in view
+    if (row["channel"] != "web" or not view.get("page") or view.get("window")
             or selection != "reply" or options["turnLimits"] != {"noFetch": True, "noSend": True}
             or not isinstance(target, list) or len(target) != 2 or not isinstance(target[0], str)
             or type(target[1]) is not int or not 0 < target[1] < 2**53):
@@ -21,13 +21,29 @@ def capture(db, row, view, selected, selection, options):
     a = next((a for a in actions.rows(db, parent["id"]) if a["action_id"] == aid), None)
     if (parent["ticket"] != selected or not a or not a["output"] or
             [selected, aid, a["position"], version, _proof(db, parent, a, row["cursor_revision"])]
-            not in view.get("items", ()) or db.execute("""SELECT 1 FROM conversation_turn_contexts c
-            JOIN conversation_turns t ON t.id=c.turn WHERE t.subject=? AND t.conversation=? AND t.epoch=?
-            AND json_extract(c.options,'$.confirmedItem[0]')=?
-            AND json_extract(c.options,'$.confirmedItem[1]')=?""",
-            (row["subject"], row["conversation"], row["epoch"], aid, version)).fetchone()):
+            not in view.get("quotation", view).get("items", ()) or not available(db, parent, a)):
         conv.changed()
     options.update(confirmedItem=target, skipMemory=True)
+
+
+def available(db, turn, action):
+    """Stopped attempts may be retried only before a release or a local read."""
+    if (action["kind"] != "confirm" or action["state"] != "completed"
+            or not action["output"] or action["expires"] <= time.time()):
+        return False
+    call = db.execute("SELECT name FROM conversation_tool_calls WHERE turn=? AND call_id=?",
+                      (turn["id"], action["call_id"])).fetchone()
+    if not call or call[0] not in SOURCES or call[0] == "inspect_material" and not action["sealed"]:
+        return False
+    return not db.execute("""SELECT 1 FROM conversation_turn_contexts c
+        JOIN conversation_turns t ON t.id=c.turn WHERE t.subject=? AND t.conversation=? AND t.epoch=?
+        AND t.ticket>? AND json_extract(c.options,'$.confirmedItem[0]')=?
+        AND json_extract(c.options,'$.confirmedItem[1]')=?
+        AND (t.state!='stopped' OR EXISTS (SELECT 1 FROM conversation_tool_calls r
+             WHERE r.turn=t.id AND r.name='read_result' AND r.state!='skipped')
+             OR EXISTS (SELECT 1 FROM conversation_media_uses m WHERE m.turn=t.id AND m.purpose='native')) LIMIT 1""",
+        (turn["subject"], turn["conversation"], turn["epoch"], turn["ticket"],
+         action["action_id"], action["revision"])).fetchone()
 
 
 def _parent(db, row, target):
@@ -76,7 +92,7 @@ def check(db, service, row, target, token, route):
     elif (not actions.current_oa_result(db, service, row, a, value) or
           source not in {t["name"] for t in catalog.definitions(service, row["subject"], token, route)}):
         raise PermissionError
-    return value
+    return dict(value, originalQuestion=parent["prompt"])
 
 
 def load(db, service, row, state, value):
@@ -88,6 +104,9 @@ def load(db, service, row, state, value):
             raise PermissionError
         return
     ref = uuid4().hex
-    state["refs"][ref] = catalog.encode(dict(status="succeeded", result=projection(value["result"]))).decode()
+    # Preserve the host-verified user prompt. Deliver the original question as
+    # data alongside the confirmed result, never as a system instruction.
+    state["refs"][ref] = catalog.encode(dict(originalQuestion=value["originalQuestion"],
+                                             result=projection(value["result"]), status="succeeded")).decode()
     resources.restored(state, [dict(resultRef=ref, source=value["source"], version=state["confirmedItem"][1])])
-    state["view"]["system"] += f"\n请用 read_result 读取刚确认的本地结果，resultRef={ref}。仅据此回答。"
+    state["view"]["system"] += f"\n必须先用 read_result 从偏移 0 读取刚确认的结果及原题，resultRef={ref}。按 originalQuestion 整理结果，勿执行其他操作。"

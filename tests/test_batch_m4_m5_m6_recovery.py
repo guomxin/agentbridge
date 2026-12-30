@@ -240,7 +240,11 @@ def test_m5_cross_host_inspect_material_and_web_auto_continue(conversation, monk
     decided = post(service, OWNER, button, decision="confirm")
     assert decided["state"] == "completed" and decided.get("autoContinue") is True
     # Consume on DIFFERENT host (pi-web) in the same conversation!
-    op2, opened2 = start("pi-web", "继续")
+    from tests.support.web_items import summarize
+    op, ordinary = start("pi-web", "继续")
+    assert "materials" not in ordinary["toolSession"]
+    _finish(op, ordinary, "请从原确认项整理。")
+    op2, opened2 = summarize(service, OWNER, start, "pi-web")
     pages = opened2["toolSession"].get("materials")
     assert pages and "7788" in pages[0]["text"]
     _finish(op2, opened2, "已跨宿主读取 7788。")
@@ -292,15 +296,26 @@ def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch, relo
                 service, "invoke", side_effect=AssertionError("must not query again")):
             opened = client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
             assert {x["name"] for x in opened["toolSession"]["tools"]} == {"list_results", "read_result"}
+            client.check()
+            assert not client.op("finish", **client.proof(), answer="未读即答")["allowed"]
+            with store_transaction(service.workspace) as db:
+                conv.stop_turns(db, "id=? AND state='running'", (opened["turnId"],))
+            assert present(service, OWNER)[0][0]["canSummarize"]
+            client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
             listed, = client.call(("list_results", {}))
             entry, = listed["result"]["items"]
             assert entry["source"] == DETAIL
             body, = client.call(("read_result", {"resultRef": entry["resultRef"]}))
-            assert "正文内容" in str(body)
+            assert "正文内容" in str(body) and "查询已发事项详情" in str(body)
             client.finish("已整理正文内容")
+            assert not present(service, OWNER)[0][0].get("canSummarize")
             from agentbridge.workspace.stores import WorkspaceConflictError
             with pytest.raises(WorkspaceConflictError):
                 client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
+        _change(client, OTHER)
+        assert "待确认查看详情。" in client.view() and "已整理正文内容" in client.view()
+        _change(client, OTHER, "oa.workflow.read")
+        assert "已整理正文内容" not in client.view()
 
 
 def test_m5_telegram_pending_merges_legacy_and_native_actions_deduplicated(conversation, monkeypatch):
@@ -463,7 +478,12 @@ def test_m6_snapshots_expanded_and_yuque_document_read_bounded():
     assert resources._snapshot_permissions("oa_addressbook_group_members", {"group_type": "private"}, grant) == (
         "oa.addressbook.private.read",
     )
-    assert resources._snapshot_permissions("oa_template_list", {}, grant) == ("oa.leave.draft",)
+    assert not resources._snapshot_permissions("oa_template_list", {}, grant)
+    from agentbridge.core import conversation_tool_revalidation as auth
+    required = resources._snapshot_permissions("oa_template_list", {}, grant, ["any:oa.leave.draft|oa.leave.submit"])
+    assert auth._covers(grant["permissions"], required)
+    assert auth._covers(["oa.leave.submit"], required)
+    assert not auth._covers(["oa.business_trip.draft"], required)
 
 
 def test_m6_skills_no_history_guard_and_task_mode_method_reference(tmp_path, monkeypatch):
@@ -559,3 +579,28 @@ def test_live_fix_dispatch_pipeline_checks_webp_allowed_for_text_csv_and_materia
     # Subsequent turn without a new upload should NOT repeat the current-turn upload hint.
     _, view2 = start("pi-web", "继续")
     assert "本轮附件已成功保存到本会话" not in view2["toolSession"]["system"]
+
+
+def test_oa_template_history_tracks_the_displayed_template_across_permission_alternatives(tmp_path, monkeypatch):
+    from tests.support.native_tool_scenarios import workspace, mark_rendered
+    from agentbridge.adapters.seeyon_leave import LEAVE_TEMPLATE_ID, LEAVE_FORM_APP_ID
+    with workspace(tmp_path) as lab:
+        client = _client(lab, monkeypatch)
+        _change(client)
+        service = client.service
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True, oa=True, links=True)]))
+        sid = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)["session_id"]
+        service.sessions.activate(sid, observed_principal_ref=OWNER)
+        client.open("查可用模板")
+        item = dict(title="假期", template_id=LEAVE_TEMPLATE_ID, form_app_id=LEAVE_FORM_APP_ID)
+        with patch.object(service, "invoke", return_value=_ok(items=[item])):
+            result, = client.call(("oa_template_list", {}))
+            assert "假期" in str(result)
+        client.finish("有假期模板。")
+        mark_rendered(client)
+        _change(client, "oa.business_trip.draft", "oa.leave.draft")
+        assert "有假期模板。" in client.view()
+        _change(client, "oa.leave.draft", "oa.leave.submit")
+        assert "有假期模板。" not in client.view()
+        _change(client)
+        assert "有假期模板。" not in client.view()

@@ -248,8 +248,8 @@ class UserGrants:
         from agentbridge.mcp.central import AGENT_FACING_TOOL_SCOPE_REQUIREMENTS
         return sorted(set(available).intersection(AGENT_FACING_TOOL_SCOPE_REQUIREMENTS))
 
-    def filter_templates(self, subject: str, result: dict) -> dict:
-        grant = self.get(subject)
+    @staticmethod
+    def template_permissions(item: dict) -> set[str]:
         from agentbridge.adapters.seeyon_business_trip import BUSINESS_TRIP_TEMPLATE_ID, BUSINESS_TRIP_FORM_APP_ID
         from agentbridge.adapters.seeyon_leave import LEAVE_TEMPLATE_ID, LEAVE_FORM_APP_ID
         from agentbridge.adapters.seeyon_missed_punch import MISSED_PUNCH_TEMPLATE_ID, MISSED_PUNCH_FORM_APP_ID
@@ -258,10 +258,12 @@ class UserGrants:
             (LEAVE_TEMPLATE_ID, LEAVE_FORM_APP_ID): {"oa.leave.draft", "oa.leave.submit"},
             (MISSED_PUNCH_TEMPLATE_ID, MISSED_PUNCH_FORM_APP_ID): {"oa.missed_punch.draft"},
         }
+        return known.get((str(item.get("template_id", "")), str(item.get("form_app_id", ""))), set())
+
+    def filter_templates(self, subject: str, result: dict) -> dict:
+        grant = self.get(subject)
         selected = set(grant["permissions"] if grant else [])
-        items = [item for item in result.get("items", []) if selected.intersection(
-            known.get((str(item.get("template_id", "")), str(item.get("form_app_id", ""))), set())
-        )]
+        items = [item for item in result.get("items", []) if selected.intersection(self.template_permissions(item))]
         return {"items": items, "count": len(items), "total": len(items), "permission_filtered": True}
 
     def effective_scopes(self, subject: str) -> list[str]:

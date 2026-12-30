@@ -1900,7 +1900,7 @@ test("native action items render submit/continue/restore/detail buttons, link it
   assert.equal(f.input.value, "需要自动回填");
 });
 
-for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed"])
+for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed", "draft"])
 test("autoContinue requires the presented completion revision, " + phase, async () => {
   const items = [{
     actionId: "a-detail", kind: "confirm", proof: "p-detail", position: 0, revision: 1,
@@ -1957,7 +1957,8 @@ test("autoContinue requires the presented completion revision, " + phase, async 
       return { recorded: true, rendered: { ...body.context, viewId: "presented-" + body.context.viewId, page: body.render.page, sequence: body.render.sequence } };
     }
     if (body.action === "decideAction") {
-      const doneItems = [{ ...items[0], state: "completed", revision: 3, proof: "p-detail-v3", title: "已确认的结果" }];
+      if (phase === "draft") f.state.composerAttachments = [{name:"另一张表"}];
+      const doneItems = [{ ...items[0], state: "completed", canSummarize:true, revision: 3, proof: "p-detail-v3", title: "已确认的结果" }];
       const doneRefs = [[1, "a-detail", 0, 3, "p-detail-v3"]];
       f.data = {
         ...f.data,
@@ -1973,6 +1974,14 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   await taskButton(f, "确认执行").events.click();
   assert.equal(f.posts.filter(p => p.action === "decideAction").length, 1);
   if (["stale","missing","host-changed"].includes(phase)) return assert.equal(f.sends.length, 0);
+  if (phase === "draft") {
+    assert.equal(f.sends.length, 0);
+    f.state.composerAttachments = [];
+    await taskButton(f, "整理本次确认结果").events.click();
+    assert.equal(f.posts.filter(p => p.action === "decideAction").length, 1);
+    assert.equal(f.sends.length, 1);
+    return assert.deepEqual(f.sends[0][8].confirmedItem, ["a-detail", 3]);
+  }
   assert.deepEqual(f.sends[0]?.[8]?.confirmedItem, ["a-detail", 3]);
   assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3", ...(phase === "repaint" ? ["repainted-v3"] : [])]);
   assert.equal(f.sends.length, 1);

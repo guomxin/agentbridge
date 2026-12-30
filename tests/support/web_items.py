@@ -28,3 +28,13 @@ def present(service, subject, *, ticket=None):
 
 def post(service, subject, body, *, action="decideAction", **fields):
     return _workspace(service, subject, dict(body, action=action, **fields))
+
+
+def summarize(service, subject, start, endpoint, message="继续按原题处理。"):
+    from unittest.mock import patch
+    from tests import test_conversation_proposals as base
+    (item, shown), = present(service, subject)
+    assert item["canSummarize"]
+    ctx = dict(shown["context"], reply=shown["ticket"], confirmedItem=[item["actionId"], item["revision"]])
+    with patch.object(base, "_signed_web_view", return_value=ctx):
+        return start(endpoint, message, turn_limits={"noFetch": True, "noSend": True})

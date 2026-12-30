@@ -17,7 +17,7 @@ def _proof(db, turn, action, revision):
 
 
 def projection(db, service, turn, revision, manifest):
-    from . import conversation_tool_delivery
+    from . import conversation_tool_delivery, conversation_confirmed_read
 
     result = []
     for a in actions.rows(db, turn["id"]):
@@ -45,6 +45,8 @@ def projection(db, service, turn, revision, manifest):
                     item.update(state="expired", summary="已过期，请重新发起。")
                 elif cstate in ("failed", "canceled", "rejected"):
                     item.update(state="failed", summary="登录未完成，请重新发起。")
+        if conversation_confirmed_read.available(db, turn, a):
+            item["canSummarize"] = True
         if a["kind"] == "file":
             item.update(conversation_tool_delivery.buttons(db, service, turn, action=a))
         manifest.append([turn["ticket"], item["actionId"], item["position"], item["revision"], item["proof"]])
