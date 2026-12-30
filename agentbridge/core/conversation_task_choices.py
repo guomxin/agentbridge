@@ -194,7 +194,7 @@ def _tickets(db, row, family):
              AND t.state='answered' AND c.completed<=? AND d.reply_hash IS NOT NULL
              AND b.kind IN (SELECT value FROM json_each(?))
              AND (b.kind!='query' OR (p.turn=t.id AND t.ticket IN (SELECT value FROM json_each(?))))
-           GROUP BY l.task_id ORDER BY ticket DESC LIMIT 30""",
+           GROUP BY l.task_id ORDER BY ticket DESC""",
         (row["subject"], row["conversation"], row["epoch"], row["ticket"], row["created"],
          json.dumps(kinds.get(family, kinds["oa"] + kinds["log"] + ["controlled"])), json.dumps(list(seen))),
     )

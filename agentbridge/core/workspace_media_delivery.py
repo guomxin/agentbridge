@@ -246,6 +246,8 @@ def _receipt(db, did):
     ).fetchone()
     if not row or row["state"] not in ("sent", "rejected", "unavailable", "unknown"):
         return
+    # Expiry closes issuance, not the outcome of a send already permitted.
+    # Only settle() may promote the exact attempt to sent. Never reissue bytes.
     now_ts = actions._now().timestamp()
     if row["question_id"].startswith("toolfile:"):
         if row["state"] == "sent" and row["receipt"] is not None:
@@ -256,7 +258,7 @@ def _receipt(db, did):
             )
             db.execute(
                 """UPDATE conversation_item_receipts SET state='received',message_id=?,updated=?
-                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued','unknown')""",
+                   WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued','unknown','expired')""",
                 (row["receipt"], now_ts, row["attachment_id"], row["endpoint_id"]),
             )
         else:
@@ -268,11 +270,28 @@ def _receipt(db, did):
         return
     params = (row["state"], row["receipt"], now_ts, did)
     db.execute("""UPDATE conversation_item_receipts SET state=?,message_id=?,updated=?
-        WHERE proof=? AND kind='original' AND state IN ('pending','unknown')""", params)
+        WHERE proof=? AND kind='original' AND (state IN ('pending','unknown')
+          OR (state='expired' AND ?='sent'))""", (*params, row["state"]))
     for table in ("conversation_actions", "conversation_effects"):
         db.execute(f"""UPDATE {table} SET state=?,updated=? WHERE action_id IN
             (SELECT action_id FROM conversation_item_receipts WHERE proof=? AND kind='original')""",
             (row["state"], params[2], did))
+
+
+def _sent_consistent(db, row, message):
+    """Only acknowledge an actual send once all of its owner-facing records agree."""
+    if row["question_id"].startswith("toolfile:"):
+        return db.execute("""SELECT 1 FROM conversation_item_receipts r
+            JOIN conversation_tool_files f ON f.id=r.file_id AND f.turn=r.turn
+            WHERE r.kind='file' AND r.file_id=? AND r.endpoint=? AND r.state='received'
+              AND r.message_id=? AND f.state='sent' AND f.receipt=?""",
+            (row["attachment_id"], row["endpoint_id"], message, str(message))).fetchone() is not None
+    return db.execute("""SELECT 1 FROM conversation_item_receipts r
+        JOIN conversation_actions a ON a.action_id=r.action_id AND a.turn=r.turn
+        JOIN conversation_effects e ON e.action_id=a.action_id AND e.subject=?
+        WHERE r.kind='original' AND r.proof=? AND r.endpoint=? AND r.message_id=?
+          AND r.state='sent' AND a.state='sent' AND e.state='sent'""",
+        (row["subject"], row["delivery_id"], row["endpoint_id"], message)).fetchone() is not None
 
 
 def _handoff(db,row):
@@ -421,9 +440,17 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
                         return {key: False}
                 elif any(r["proof"] != delivery_id for r in existing):
                     return {key: False}
+            verify = shared and outcome == "sent"
+            if verify:
+                db.execute("SAVEPOINT media_ack")
             settled = query.settle(db,row,outcome,receipt,retry_after_seconds,table=TABLE)
             if settled and shared:
                 _receipt(db, delivery_id)
+            if verify:
+                if settled and not _sent_consistent(db, row, receipt):
+                    db.execute("ROLLBACK TO media_ack")
+                    settled = False
+                db.execute("RELEASE media_ack")
             return {key: settled}
         if (any(x is not None for x in (outcome,receipt,retry_after_seconds)) or row['state']!='leased'
                 or not permits_delivery(db, host, subject, instance, endpoint_key, token_id, pairing_protocol)

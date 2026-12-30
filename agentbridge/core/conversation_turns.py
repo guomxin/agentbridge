@@ -923,8 +923,8 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                     stop_turn_id = row["id"]
                 else:
                     conv.stop_turns(db, "id=?", (row["id"],))
-            if not stop_turn_id:
-                return STOP
+            # A stale finish must still retract this run's in-memory Web preview.
+            result = STOP
         else:
             if tg and action=="mediaPart":
                 db.execute("SAVEPOINT media_part")

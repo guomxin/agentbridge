@@ -36,7 +36,7 @@ def extend(tools, private):
                          properties=dict(slot=slot, pages=_array(_NUMBER, 8),
                                          startRow=_NUMBER, endRow=_NUMBER))
         tools.append(catalog._tool(INSPECT, "提议向本模型提供指定文件的页或工作表。合并为一次请求，最多 8 页。单张工作表可同时指定 startRow、endRow 限定原始行号。"
-                                   "本人确认后下次同入口提问供图文或表格。本轮未见内容。" + hint,
+                                   "本人确认后可自动整理一次，未自动整理时可在原确认项点击“整理本次确认结果”。本轮未见内容。" + hint,
                                    ["selections"], selections=_array(selection, media.LIMIT)))
     if index.get("paired"):
         slot, hint = numbering(images=True)

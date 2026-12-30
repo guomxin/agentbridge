@@ -173,7 +173,7 @@ def _risk(key, args, state):
     if key == "send_original":
         return "发送完整原件，收件人仅限本人已配对私聊"
     if key == "inspect_material" and state["private"].get("materials"):
-        return "允许指定材料在下一轮发给原宿主模型"
+        return "允许本会话已授权的宿主模型使用指定材料整理本次结果，限一次"
     from . import conversation_tool_oa as oa, conversation_tool_proposal as proposal
     from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
     from . import conversation_tool_watches as watches, conversation_tool_reports as reports

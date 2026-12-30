@@ -181,7 +181,21 @@ def test_m5_web_confirmed_export_queues_workspace_media_v2(conversation, monkeyp
     assert not media_delivery.handle(service, **info, action="ack", outcome="delivery_unknown")["recorded"]
     assert not media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
     assert media_delivery.handle(service, **info, action="begin")["allowed"] is True
+    if not late:
+        # A missing linkage must not produce a partial success receipt.
+        with store_transaction(service.workspace) as db:
+            db.execute("UPDATE conversation_item_receipts SET file_id=NULL WHERE kind='file'")
+        assert not media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
+        with store_transaction(service.workspace) as db:
+            assert db.execute("SELECT state FROM workspace_media_deliveries").fetchone()[0] == "sending"
+            assert db.execute("SELECT receipt FROM conversation_tool_files").fetchone()[0] is None
+            db.execute("UPDATE conversation_item_receipts SET file_id=(SELECT id FROM conversation_tool_files) WHERE kind='file'")
     if late:
+        from agentbridge.core import conversation_actions
+        with store_transaction(service.workspace) as db:
+            db.execute("UPDATE conversation_item_receipts SET expires=0 WHERE kind='file'")
+            conversation_actions.expire(db, time.time())
+            assert db.execute("SELECT state FROM conversation_item_receipts WHERE kind='file'").fetchone()[0] == "expired"
         assert media_delivery.handle(service, **info, action="ack", outcome="delivery_unknown")["recorded"]
     for _ in range(2):
         assert media_delivery.handle(service, **info, action="ack", outcome="sent", receipt=9001)["recorded"]
@@ -604,3 +618,38 @@ def test_oa_template_history_tracks_the_displayed_template_across_permission_alt
         assert "有假期模板。" not in client.view()
         _change(client)
         assert "有假期模板。" not in client.view()
+
+
+def test_pending_older_tasks_survive_thirty_newer_ineligible_entries(conversation, monkeypatch):
+    from agentbridge.core import conversation_commands as commands, conversation_task_choices as choices
+
+    service, _, _ = conversation
+    row = dict(subject=OWNER, conversation="example", epoch=1, id="menu", ticket=50, created=time.time(),
+               context={"seen": []})
+    with store_transaction(service.workspace) as db:
+        for n in range(1, 40):
+            tid = str(n)
+            db.execute("""INSERT INTO conversation_turns(id,subject,conversation,epoch,ticket,channel,host,instance,
+                endpoint,request_key,run,state,prompt,answer,created,input_hash,deadline,snapshot,cursor_revision)
+                VALUES(?,?,'example',1,?,'telegram','nanobot','i','tg',?,?,'answered','p','a',?,'h',1,'s',1)""",
+                (tid, OWNER, n, tid, tid, n))
+            db.execute("INSERT INTO conversation_turn_contexts(turn,sources,options,completed) VALUES(?,'[]','{}',1)", (tid,))
+            db.execute("INSERT INTO conversation_decisions(turn,reply_hash) VALUES(?,'reply')", (tid,))
+            db.execute("INSERT INTO conversation_task_turns VALUES(?,?)", (tid, tid))
+            db.execute("""INSERT INTO conversation_business_tasks(task_id,subject,conversation,epoch,code,kind,endpoint,host,instance)
+                VALUES(?,?,'example',1,?,'controlled','tg','nanobot','i')""", (tid, OWNER, tid))
+
+        def source(db, service, row, ticket):
+            status = "outcome_unknown" if ticket == 1 else "waiting_user" if 3 <= ticket <= 6 else "succeeded"
+            return dict(taskId=str(ticket), title=f"事项{ticket}", kind="controlled",
+                        status=status, canRestore=ticket == 2), "v"
+
+        monkeypatch.setattr(choices, "_source", source)
+        menu = dict(entries={str(n): [n, "v"] for n in range(6, 1, -1)})
+        db.execute("INSERT INTO conversation_turn_contexts(turn,sources,options) VALUES('menu','[]',?)",
+                   (json.dumps({"taskMenu": menu}),))
+        result = dict(reply="请选择" + "".join(f"\n{i}. 事项{7-i}" for i in range(1, 6)))
+        page = commands._pending_page(db, service, row, result, 2)
+        assert "共 6 项" in page["reply"] and "事项1" in page["reply"] and "选 " in page["reply"]
+        saved = json.loads(db.execute("SELECT options FROM conversation_turn_contexts WHERE turn='menu'").fetchone()[0])
+        assert list(saved["taskMenu"]["entries"].values()) == [[1, "v"]]

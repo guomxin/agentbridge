@@ -207,8 +207,6 @@ def _pending_page(db, service, row, result, page):
         lines.append(f"{n}. {label}")
     if mapping:
         lines.append("有选择码的条目可在 5 分钟内于本私聊下一条消息发送「选 四位码」，仅定位，不办理。")
-    if len(seen) >= 30:
-        lines.append("选择码只覆盖近期事项，较早事项请到工作台原会话查看。")
     if start + 5 < len(rows):
         lines.append(f"下一页请发「待处理第{page + 1}页」。" if page < 100 else "其余事项请在工作台原会话查看。")
     reply = "\n".join(lines)

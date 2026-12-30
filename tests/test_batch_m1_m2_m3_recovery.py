@@ -5,6 +5,8 @@ import os
 import time
 from uuid import uuid4
 
+import pytest
+
 from agentbridge.core import (
     conversation_tool_catalog as catalog,
     conversation_tools as ctools,
@@ -83,6 +85,23 @@ def test_m1_full_catalog_budget_headroom_and_multi_step_describe(conversation, m
             shown = {t["name"] for t in session["tools"]}
             assert keys[0] in shown and catalog.NAVIGATION <= shown
             assert len(catalog.encode(session)) <= 88000 and len(shown) <= 128
+        # Exercise the real catalog response (items, without a status field).
+        for keys in (list(index), list(reversed(index))):
+            opened, (page,) = _group(op, opened, ("describe", {"keys": keys}))
+            session = opened["toolSession"]
+            missing = [k for k in keys if k not in {t["name"] for t in session["tools"]}]
+            assert missing and page["notLoaded"] == missing
+            assert "分批" in page["hint"] and page["nextOffset"]
+            assert len(catalog.encode(session)) <= 88000
+        # A short inline response has the same contract as a paged one.
+        initial = ctools._initial_catalog
+        monkeypatch.setattr(ctools, "_initial_catalog", lambda view, budget, *, pin: initial(view, 8192, pin=pin))
+        key = next(k for k in index if k not in {t["name"] for t in opened["toolSession"]["tools"]})
+        opened, (inline,) = _group(op, opened, ("describe", {"keys": [key]}))
+        assert inline["notLoaded"] == [key] and inline["items"][0]["name"] == key
+        monkeypatch.setattr(ctools, "_initial_catalog", initial)
+        opened, (loaded,) = _group(op, opened, ("describe", {"keys": [key]}))
+        assert "notLoaded" not in loaded and key in {t["name"] for t in opened["toolSession"]["tools"]}
         _finish(op, opened, "已完成检查。")
 
 
@@ -152,7 +171,8 @@ def test_interleaved_new_pages_reset_cycle_guard(conversation, monkeypatch):
     _finish(op, opened, "核对四页")
 
 
-def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch):
+@pytest.mark.parametrize("stale", [False, True])
+def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch, stale):
     service, start_turn, _ = conversation
     _enable_all_routes(monkeypatch)
     for sys_id in ("yuque", "smartlight"):
@@ -175,6 +195,11 @@ def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch):
         dispatch = db.execute("SELECT dispatch FROM conversation_turns WHERE id=?", (proof["turnId"],)).fetchone()[0]
     assert op("provisional", **proof, text="正在归纳两个系统。")["allowed"]
     assert hub.latest(dispatch, after_seq=0)["text"] == "正在归纳两个系统。"
+    if stale:
+        monkeypatch.setattr(turns, "_current", lambda *a, **kw: False)
+        assert op("finish", **proof, answer="已失效")["mode"] == "stop"
+        assert hub.latest(dispatch, after_seq=1)["reset"]
+        return
     assert not op("finish", **proof, answer="[[AGENTBRIDGE_PROPOSE:拒绝]]")["allowed"]
     assert hub.latest(dispatch, after_seq=1)["reset"]
     assert not op("provisional", **proof, text="Bearer synthetic-only")["allowed"]
@@ -305,3 +330,26 @@ def test_timeout_is_visible_after_refresh_but_never_becomes_model_history(conver
             assert ("可以手动重新发送" in notice) == (not activity)
             assert visible() == before + [notice]
             assert visible() == before + [notice]
+
+
+def test_local_navigation_loop_stops_but_new_pages_advance(conversation, monkeypatch):
+    service, start, _ = conversation
+    _enable_all_routes(monkeypatch)
+    s = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight", expected_principal_ref=OWNER)
+    service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
+    rows = [dict(id=str(i), name="设备" + str(i), note="详情描述" * 20) for i in range(45)]
+    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(page=1, size=45, items=rows)))
+    op, view = start("nanobot-web", "查看照明设备状态并分析", capture_open=True)
+    view, (data,) = _group(op, view, ("smartlight_rtu_status_list", {}))
+    ref = data["resultRef"]
+    for offset in (0, 1, 2, 3):
+        view, _ = _group(op, view, ("list_results", {}))
+        args = dict(resultRef=ref, offset=offset)
+        view, (page,) = _group(op, view, ("read_result", args))
+        assert page["offset"] == offset
+    view, _ = _group(op, view, ("list_results", {}))
+    view, _ = _group(op, view, ("read_result", args))
+    call = dict(key="list_results", args={}, nativeId=uuid4().hex, callId=uuid4().hex)
+    final = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=[call])
+    assert final["mode"] == "final_only" and not final["toolSession"]["tools"]
+    assert "重复取得相同结果" in final["toolSession"]["system"]

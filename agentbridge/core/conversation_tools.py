@@ -311,8 +311,10 @@ def _fit(view, budget, *, reference=False, state=None, pin=()):
             view["history"].pop(0)
         elif len(view["groups"]) > 1:
             view["groups"].pop(0)
-        elif reference and any(item["name"] not in catalog.NAVIGATION | {resources.LIST} for item in view["tools"]):
-            view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION | {resources.LIST}]
+        elif reference and any(item["name"] not in catalog.NAVIGATION | {resources.LIST} | set(pin)
+                               for item in view["tools"]):
+            keep = catalog.NAVIGATION | {resources.LIST} | set(pin)
+            view["tools"] = [t for t in view["tools"] if t["name"] in keep]
         else:
             raise ValueError("native turn exceeds model input budget")
 
@@ -1003,6 +1005,7 @@ def _advance(db, service, state, claim, outputs):
           SELECT 1 FROM conversation_tool_calls p WHERE p.turn=c.turn AND p.step=c.step-1
           AND p.input_hash=c.input_hash AND p.result_hash=c.result_hash))""", (tid, step)).fetchone()[0]
     cycled = False
+    cycle_key = "cycleCount"
     if autonomous and not repeated and step >= 3:
         # Detect non-adjacent oscillation cycles (e.g. step 1 calls -> step 2 read_result -> step 3 repeats step 1).
         nav_keys = tuple(sorted(catalog.NAVIGATION | {resources.LIST}))
@@ -1011,7 +1014,20 @@ def _advance(db, service, state, claim, outputs):
             f"SELECT 1 FROM conversation_tool_calls WHERE turn=? AND step=? AND name NOT IN ({placeholders}) LIMIT 1",
             (tid, step, *nav_keys),
         ).fetchone()
-        if has_business:
+        if not has_business:
+            # Re-reading the same page interleaved with list_results is still a loop.
+            # A changed offset, fields, or underlying result is real progress.
+            cycle_key = "navigationCycles"
+            cycled = bool(db.execute("""SELECT NOT EXISTS(
+                SELECT 1 FROM conversation_tool_calls c WHERE c.turn=? AND c.step=?
+                  AND NOT EXISTS(
+                    SELECT 1 FROM conversation_tool_calls p WHERE p.turn=c.turn AND p.step<c.step
+                      AND p.input_hash=c.input_hash AND p.result_hash=c.result_hash))""",
+                (tid, step)).fetchone()[0])
+            if not cycled:
+                state[cycle_key] = 0
+        else:
+            state["navigationCycles"] = 0
             cycled = bool(db.execute(
                 f"""SELECT NOT EXISTS(
                     SELECT 1 FROM conversation_tool_calls c
@@ -1035,9 +1051,6 @@ def _advance(db, service, state, claim, outputs):
     pinned = list(dict.fromkeys([*keys, *pending, *state.get("pinnedTools", ())]))
     unlocked = (requested | (set(pinned) if autonomous else set())) - previous
     if unlocked:
-        if requested - previous:
-            repeated = False
-            cycled = False
         keep = previous | unlocked | catalog.NAVIGATION | {resources.LIST}
         view["tools"] = [t for key, t in visible.items() if key in keep]
         if autonomous:
@@ -1047,9 +1060,12 @@ def _advance(db, service, state, claim, outputs):
             view["tools"] = [t for key, t in visible.items() if key in requested | catalog.NAVIGATION | {resources.LIST}]
     if autonomous:
         loaded = {t["name"] for t in view["tools"]}
+        if (requested & loaded) - previous:
+            repeated = cycled = False
+            state["navigationCycles"] = 0
         state["pinnedTools"] = [k for k in pinned if k in loaded]
         for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
-            if call["key"] == "describe" and output.get("status") == "succeeded":
+            if call["key"] == "describe" and isinstance(output.get("items"), list):
                 missing = [k for k in call["args"]["keys"] if k not in loaded]
                 if missing:
                     output = dict(output)
@@ -1057,6 +1073,8 @@ def _advance(db, service, state, claim, outputs):
                     output["hint"] = "未装入的函数请按需分批 describe。"
                     outputs[i] = output
     elif pinned:
+        if requested - previous:
+            repeated = False
         state["pinnedTools"] = pinned
     group = dict(calls=[], results=[])
     for i, (call, output) in enumerate(zip(claim.calls, outputs, strict=True)):
@@ -1072,7 +1090,7 @@ def _advance(db, service, state, claim, outputs):
         if len(raw) > 4096 and call["key"] != "read_result":
             ref = ref or uuid4().hex
             state["refs"][ref] = raw
-            output = catalog.page(state, ref, 0)
+            output = _result_page(state, ref, 0, output)
         elif ref:
             output = dict(output, resultRef=ref)
         if ref and autonomous:
@@ -1107,8 +1125,8 @@ def _advance(db, service, state, claim, outputs):
     elif not repeated and state.get("repeatCount"):
         state["repeatCount"] = 0
     if cycled and autonomous and not force_final:
-        cycles = state.get("cycleCount", 0) + 1
-        state["cycleCount"] = cycles
+        cycles = state.get(cycle_key, 0) + 1
+        state[cycle_key] = cycles
         if cycles < 3:
             if cycles == 1:
                 note = "\n相同条件的只读结果已取得，请直接基于已有结果或 resultRef 作答，不要重复调用相同查询。"
@@ -1121,7 +1139,7 @@ def _advance(db, service, state, claim, outputs):
     if repeated or force_final:
         view["tools"] = []
         stop_note = ("\n本轮重复取得相同结果，已停止继续调用。请说明已核对的范围和未完成的部分。"
-                     if (repeated or state.get("cycleCount", 0) >= 3)
+                     if (repeated or state.get(cycle_key, 0) >= 3)
                      else "\n本轮已达到查询步骤上限，已停止继续调用。请直接基于已获取的全部证据汇总回复，明确说明已核对的范围和未完成的部分。")
         view["system"] += stop_note
     _fit_group(view, state, outputs)
@@ -1140,6 +1158,13 @@ def _advance(db, service, state, claim, outputs):
                           else f"第 {step} 步完成，正在整理分析…")
             _emit_web_progress(db, dict(turn_row), kind="phase", phase="generating", label=done_label)
     return _reply(tid, snapshot, view, "final_only" if (repeated or force_final) else "continue")
+
+
+def _result_page(state, ref, offset, output, size=4096, *, fields=None):
+    page = catalog.page(state, ref, offset, size, fields=fields)
+    if output.get("notLoaded"):
+        page.update(notLoaded=output["notLoaded"], hint=output["hint"])
+    return page
 
 
 def _fit_group(view, state, outputs):
@@ -1162,7 +1187,7 @@ def _fit_group(view, state, outputs):
                 ref = uuid4().hex
                 state["refs"][ref] = catalog.encode(outputs[index]).decode()
             text = current.get("text", state["refs"][ref])
-            smaller = catalog.page(state, ref, offset, max(1, len(text) // 2), fields=current.get("fields"))
+            smaller = _result_page(state, ref, offset, current, max(1, len(text) // 2), fields=current.get("fields"))
             value = catalog.encode(smaller).decode()
             if len(catalog.encode(value)) >= sizes[index]:
                 raise

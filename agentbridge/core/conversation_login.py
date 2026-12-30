@@ -245,57 +245,90 @@ def start_native(service, host, token, row, state, system, check_current, *, act
             )
             tasks.register_task(db, row, host, tid, "login", lease["version"], request=system)
             tasks.reserve(db, row, aid, tid)
-        response = service.start_login(
-            user_subject=subject,
-            expected_principal_ref=None,
-            system_id=system,
-            task_id=tid,
-            card_base_url=service.trusted_card_base_url,
-            continue_after_login=False,
-            workspace_login=None,
-        )
-        if response.get("interaction"):
-            with store_transaction(service.tasks) as db:
-                if callable(check_current):
-                    check_current(db)
-                described = tasks.describe(db, service, row, task_id=tid)
-                if described["status"] != "waiting_user" or (described.get("card") or {}).get("action") != "open":
-                    raise PermissionError
-                tasks.bind_card(db, aid, tid, kind="login")
+        before = service.sessions.find(user_subject=subject, system_id=system)
+        try:
+            response = service.start_login(
+                user_subject=subject,
+                expected_principal_ref=None,
+                system_id=system,
+                task_id=tid,
+                card_base_url=service.trusted_card_base_url,
+                continue_after_login=False,
+                workspace_login=None,
+            )
+        except Exception:
+            # The coordinator may already have committed the interaction. Resolve
+            # the original task below, never call start_login a second time.
+            response = {}
+        verified = isinstance(response, dict) and not response.get("interaction") and response.get("status") == "succeeded"
+        with service._task_call_lock(tid), store_transaction(service.tasks) as db:
+            if callable(check_current):
+                check_current(db)
+            if (_check(service, db, row, system, False) != token
+                    or not _authorized(service, subject, token, host)):
+                raise PermissionError
+            task = db.execute("""SELECT status,current_interaction_id FROM agent_tasks
+                    WHERE task_id=? AND user_subject=? AND origin_endpoint_id=?""",
+                    (tid, subject, row["endpoint"])).fetchone()
+            if not task:
+                raise PermissionError
+            if not response and before and not task["current_interaction_id"]:
+                # Reuse is a read-only check. A stale active flag alone is not a new verification.
+                after = service.sessions.find(user_subject=subject, system_id=system)
+                verified = (after and after["state"] == "active" and after["session_id"] == before["session_id"]
+                            and after.get("expected_principal_ref") == before.get("expected_principal_ref")
+                            and after.get("downstream_principal_ref") == before.get("expected_principal_ref")
+                            and after.get("last_verified_at") and after["last_verified_at"] != before.get("last_verified_at"))
+            if task["status"] == "succeeded" or (verified and task["status"] == "active" and not task["current_interaction_id"]):
+                if task["status"] == "active":
+                    service.tasks.complete_task(user_subject=subject, task_id=tid, reason="session_verified",
+                                                causation_ref=row["id"], connection=db)
+                db.execute("DELETE FROM conversation_actions WHERE action_id=? AND task_id=? AND state='reserved'", (aid, tid))
+                return {
+                    "status": "active",
+                    "system": system,
+                    "message": f"本人{label}登录已验证，当前会话有效，可直接继续。",
+                }
+            live = db.execute("""SELECT 1 FROM agent_tasks t
+                JOIN conversation_business_tasks b ON b.task_id=t.task_id
+                JOIN conversation_actions a ON a.task_id=t.task_id
+                JOIN interactions i ON i.user_subject=t.user_subject AND i.interaction_id=t.current_interaction_id
+                JOIN auth_challenges c ON c.challenge_id=json_extract(i.resume_json,'$.challengeId')
+                    AND c.user_subject=i.user_subject AND c.session_id=i.session_id AND c.system_id=i.system_id
+                WHERE t.task_id=? AND t.user_subject=? AND t.origin_endpoint_id=? AND t.status='waiting_user'
+                  AND b.kind='login' AND b.request_hash=? AND i.system_id=? AND i.interaction_type='credential'
+                  AND a.turn=? AND a.action_id=? AND a.state='reserved' AND a.expires>?
+                  AND c.state IN ('pending','processing') AND julianday(c.expires_at)>julianday('now')
+                  AND julianday(i.expires_at)>julianday('now')""",
+                (tid, subject, row["endpoint"], system, system, row["id"], aid, time.time())).fetchone()
+            if not live:
+                raise PermissionError
+            described = tasks.describe(db, service, row, task_id=tid)
+            if described["status"] != "waiting_user" or (described.get("card") or {}).get("action") != "open":
+                raise PermissionError
+            tasks.bind_card(db, aid, tid, kind="login")
             return {
                 "status": "login_card_prepared",
                 "cardPrepared": True,
                 "system": system,
                 "nextStep": f"已在本人安全卡片中提供{label}登录入口，请提示用户点击安全登录卡片完成登录。请勿在对话中输入密码或验证码。",
             }
-        if response.get("status") == "succeeded":
-            service.tasks.complete_task(
-                user_subject=subject,
-                task_id=tid,
-                reason="session_verified",
-                causation_ref=row["id"],
-            )
-            with store_transaction(service.tasks) as db:
-                db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'", (aid,))
-            return {
-                "status": "active",
-                "system": system,
-                "message": f"本人{label}登录已验证，当前会话有效，可直接继续。",
-            }
     except Exception as exc:
         from agentbridge.adapters.base import AdapterSessionCheckUnavailable
         if not isinstance(exc, (ValueError, KeyError, PermissionError, AdapterSessionCheckUnavailable)):
             raise
     if tid:
-        service.fail_host_task(
-            user_subject=subject,
-            task_id=tid,
-            error_code="LOGIN_UNAVAILABLE",
-            message=unavailable["message"],
-            causation_ref=row["id"],
-        )
-    with store_transaction(service.tasks) as db:
-        db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'", (aid,))
+        with service._task_call_lock(tid), store_transaction(service.tasks) as db:
+            current = db.execute("SELECT status FROM agent_tasks WHERE task_id=? AND user_subject=?",
+                                 (tid, subject)).fetchone()
+            if current and current[0] in tasks.ACTIVE_TASK_STATUSES:
+                service.tasks.fail_task(user_subject=subject, task_id=tid, error_code="LOGIN_UNAVAILABLE",
+                                        message=unavailable["message"], causation_ref=row["id"], connection=db)
+            db.execute("""DELETE FROM conversation_actions WHERE action_id=? AND turn=?
+                       AND (task_id=? OR task_id IS NULL) AND state='reserved'""", (aid, row["id"], tid))
+    else:
+        with store_transaction(service.tasks) as db:
+            db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved'", (aid,))
     return unavailable
 
 

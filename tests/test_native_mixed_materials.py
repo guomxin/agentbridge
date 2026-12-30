@@ -158,9 +158,23 @@ def test_controlled_originals_in_order_and_revoke(shared, monkeypatch, host):
             break
         assert delivery.handle(service, **info, action="begin")["allowed"]
         assert not delivery.handle(service, **info, action="begin")["allowed"]
+        if i == 1 and host != "pi":
+            from agentbridge.core import conversation_actions
+            import time
+            with store_transaction(service.workspace) as db:
+                db.execute("UPDATE conversation_item_receipts SET expires=0 WHERE proof=?", (job["deliveryId"],))
+                conversation_actions.expire(db, time.time())
+                assert db.execute("SELECT state FROM conversation_item_receipts WHERE proof=?",
+                                  (job["deliveryId"],)).fetchone()[0] == "expired"
+            wrong = dict(info, attempt_count=info["attempt_count"] + 1)
+            assert not delivery.handle(service, **wrong, action="ack", outcome="sent", receipt=501)["recorded"]
+            if host == "nanobot":
+                assert delivery.handle(service, **info, action="ack", outcome="delivery_unknown")["recorded"]
         outcome = dict(outcome="sent", receipt=501) if i == 1 else dict(outcome="delivery_unknown")
         assert delivery.handle(service, **info, action="ack", **outcome)["recorded"]
         assert delivery.handle(service, **info, action="ack", **outcome)["recorded"]
+        assert not delivery.handle(service, **info, action="ack", outcome="sent",
+                                   receipt=502 if i == 1 else 501)["recorded"]
     assert not claim()
     with store_transaction(service.workspace) as db:
         receipts = db.execute("""SELECT state,message_id FROM conversation_item_receipts

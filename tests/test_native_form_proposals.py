@@ -650,3 +650,106 @@ def test_login_interrupted_page_confirmation(lab, open_proposals, monkeypatch):
         assert db.execute("""SELECT COUNT(*) FROM conversation_actions WHERE kind='login' AND state='waiting'
                           AND interaction_id IS NOT NULL""").fetchone()[0] == 1
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+@pytest.mark.parametrize("entry", ["form", "direct", "query"])
+@pytest.mark.parametrize("lost", [False, True])
+def test_native_login_interrupted_before_or_after_creation(lab, open_proposals, monkeypatch, entry, lost):
+    service = lab.service
+    op, view = open_proposals("准备请假草稿" if entry == "form" else "登录办公系统")
+    if entry == "form":
+        data = _request(op, view, forms.KEYS[proposals.LEAVE], mode="prepare", reason="合成原因", leave_type="事假", **SLOT)
+        _finish(op, op("toolStep", **data), "请确认是否准备表单。")
+        (_, body), = present(service, OWNER)
+
+    def expire(**kw):
+        service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+        return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED"))
+
+    original = service.start_login
+    calls = []
+
+    def interrupt(**kw):
+        calls.append(kw["task_id"])
+        if lost:
+            assert original(**kw)["interaction"]
+            raise TimeoutError
+        raise RuntimeError
+
+    monkeypatch.setattr(service, "invoke", expire)
+    monkeypatch.setattr(service, "start_login", interrupt)
+    if entry == "form":
+        result = post(service, OWNER, body, decision="confirm")
+        assert result["state"] == "failed" and result["result"]["loginCardPrepared"] is lost
+    else:
+        if entry == "direct":
+            expire()
+        data = _request(op, view, "oa_session_login" if entry == "direct" else "oa_workflow_pending_list")
+        result = op("toolStep", **data)
+        assert result["mode"] == "continue" and result == op("toolStep", **data)
+        content = json.loads(result["toolSession"]["groups"][-1]["results"][0]["content"])
+        assert bool(content.get("cardPrepared") or content.get("loginCardPrepared")) is lost
+    tid, = calls
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE state='reserved'").fetchone()
+        assert db.execute("SELECT count(*) FROM auth_challenges").fetchone()[0] == int(lost)
+        assert db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0] == (
+            "waiting_user" if lost else "failed")
+        assert db.execute("""SELECT count(*) FROM conversation_actions a JOIN agent_tasks t ON t.task_id=a.task_id
+            WHERE a.task_id=? AND a.kind='login' AND a.state='waiting'
+              AND a.interaction_id=t.current_interaction_id""", (tid,)).fetchone()[0] == int(lost)
+
+
+def test_login_response_lost_after_stop_does_not_reopen_card(lab, open_proposals, monkeypatch):
+    from agentbridge.core import conversations as conv
+    from agentbridge.core.store_transactions import store_transaction
+
+    service = lab.service
+    op, view = open_proposals("登录办公系统")
+    service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+    original = service.start_login
+    created = []
+
+    def interrupt(**kw):
+        assert original(**kw)["interaction"]
+        created.append(kw["task_id"])
+        with store_transaction(service.tasks) as db:
+            conv.stop_turns(db, "id=?", (view["turnId"],))
+        raise TimeoutError
+
+    monkeypatch.setattr(service, "start_login", interrupt)
+    op("toolStep", **_request(op, view, "oa_session_login"))
+    tid, = created
+    with service.tasks._connect() as db:
+        assert db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0] == "failed"
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE state IN ('reserved','waiting')").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+@pytest.mark.parametrize("outcome", ["verified", "unknown", "stale"])
+def test_native_login_lost_verification_uses_current_evidence_only(lab, open_proposals, monkeypatch, outcome):
+    service = lab.service
+    op, view = open_proposals("验证登录状态")
+    calls = []
+
+    def interrupt(**kw):
+        calls.append(kw["task_id"])
+        if outcome == "verified":
+            session = service.sessions.find(user_subject=OWNER, system_id="oa")
+            service.sessions.activate(session["session_id"], observed_principal_ref=session["expected_principal_ref"],
+                                      source="login_reuse")
+        if outcome == "unknown":
+            service.tasks.mark_task_outcome_unknown(user_subject=OWNER, task_id=kw["task_id"], error_code="UNKNOWN")
+        raise TimeoutError
+
+    monkeypatch.setattr(service, "start_login", interrupt)
+    data = _request(op, view, "oa_session_login")
+    result = op("toolStep", **data)
+    assert result == op("toolStep", **data)
+    tid, = calls
+    with service.tasks._connect() as db:
+        assert db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0] == {
+            "verified": "succeeded", "unknown": "outcome_unknown", "stale": "failed"}[outcome]
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE state='reserved'").fetchone()
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
