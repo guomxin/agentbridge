@@ -753,3 +753,201 @@ def test_native_login_lost_verification_uses_current_evidence_only(lab, open_pro
             "verified": "succeeded", "unknown": "outcome_unknown", "stale": "failed"}[outcome]
         assert not db.execute("SELECT 1 FROM conversation_actions WHERE state='reserved'").fetchone()
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+@pytest.mark.parametrize("entry", ["form", "direct", "query"])
+@pytest.mark.parametrize("fault", ["before", "before_cleanup", "lookup", "bind", "persistent", "cleanup"])
+def test_login_reservation_recovery(lab, open_proposals, monkeypatch, entry, fault):
+    """Only local settlement may repeat. A writer outage must not strand an invisible login task."""
+    import sqlite3
+    from agentbridge.core import conversation_login as login, conversation_tasks as tasks
+
+    service = lab.service
+    op, view = open_proposals("准备请假草稿" if entry == "form" else "登录办公系统")
+    if entry == "form":
+        data = _request(op, view, forms.KEYS[proposals.LEAVE], mode="prepare", reason="合成原因", leave_type="事假", **SLOT)
+        _finish(op, op("toolStep", **data), "请确认是否准备表单。")
+        (_, body), = present(service, OWNER)
+
+    def expire(**kw):
+        service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+        return dict(status="requires_user_action", error=dict(code="LOGIN_REQUIRED"))
+
+    original = service.start_login
+    reserve, find, describe, bind = tasks.reserve, service.sessions.find, tasks.describe, tasks.bind_card
+    reserved, started, attempts, observed = [], [], [], []
+    preflight, deferred = fault.startswith("before"), fault.endswith("cleanup")
+
+    def before_read(**kw):
+        monkeypatch.setattr(service.sessions, "find", find)
+        raise sqlite3.OperationalError("preflight unavailable")
+
+    def hold(db, row, aid, tid):
+        reserve(db, row, aid, tid)
+        reserved.append(tid)
+        if preflight:
+            monkeypatch.setattr(service.sessions, "find", before_read)
+
+    def lookup(*a, **kw):
+        if kw.get("task_id") not in started:
+            return describe(*a, **kw)
+        monkeypatch.setattr(tasks, "describe", describe)
+        attempts.append("lookup")
+        raise sqlite3.OperationalError("lookup interrupted")
+
+    def start(**kw):
+        started.append(kw["task_id"])
+        response = original(**kw)
+        # A normal observation in the middle of an open call or executing
+        # confirmation cannot touch the reservation, even after card creation.
+        observed.append(login.reconcile_native_actions(service))
+        if fault == "lookup":
+            monkeypatch.setattr(tasks, "describe", lookup)
+            raise TimeoutError
+        return response
+
+    def link(*a, **kw):
+        attempts.append("bind")
+        bind(*a, **kw)
+        if fault in ("persistent", "cleanup") or (fault == "bind" and len(attempts) == 1):
+            raise sqlite3.OperationalError("binding interrupted")
+
+    def offline(**kw):
+        if kw.get("task_id") not in reserved:
+            return fail_task(**kw)
+        raise sqlite3.OperationalError("writer unavailable")
+
+    monkeypatch.setattr(service, "invoke", expire)
+    monkeypatch.setattr(service, "start_login", start)
+    monkeypatch.setattr(tasks, "reserve", hold)
+    monkeypatch.setattr(tasks, "bind_card", link)
+    fail_task = service.tasks.fail_task
+    if deferred:
+        monkeypatch.setattr(service.tasks, "fail_task", offline)
+    if entry == "form":
+        result = post(service, OWNER, body, decision="confirm")
+        assert result["state"] == "failed"
+        content = result["result"]
+    else:
+        if entry == "direct":
+            expire()
+        data = _request(op, view, "oa_session_login" if entry == "direct" else "oa_workflow_pending_list")
+        result = op("toolStep", **data)
+        assert result["mode"] == "continue" and result == op("toolStep", **data)
+        content = json.loads(result["toolSession"]["groups"][-1]["results"][0]["content"])
+
+    tid, = reserved
+    prepared = fault in ("lookup", "bind")
+    assert bool(content.get("loginCardPrepared") or content.get("cardPrepared")) is prepared
+    assert observed == ([] if preflight else [0])
+    assert attempts == ([] if preflight else ["lookup" if fault == "lookup" else "bind", "bind"])
+    if deferred:
+        assert login.reconcile_native_actions(service) == 0
+        monkeypatch.setattr(service.tasks, "fail_task", fail_task)
+        assert login.reconcile_native_actions(service) == 1
+    assert login.reconcile_native_actions(service) == 0
+    assert started == ([] if preflight else [tid])
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE state='reserved'").fetchone()
+        assert db.execute("SELECT count(*) FROM auth_challenges").fetchone()[0] == len(started)
+        assert db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()[0] == (
+            "waiting_user" if prepared else "failed")
+        assert db.execute("""SELECT count(*) FROM conversation_actions a JOIN agent_tasks t ON t.task_id=a.task_id
+            WHERE a.task_id=? AND a.kind='login' AND a.state='waiting'
+              AND a.interaction_id=t.current_interaction_id""", (tid,)).fetchone()[0] == int(prepared)
+
+
+def test_stop_during_login_preflight_does_not_issue_challenge(lab, open_proposals, monkeypatch):
+    from agentbridge.core import conversations, conversation_tasks as tasks
+    from agentbridge.core.store_transactions import store_transaction
+
+    service = lab.service
+    op, view = open_proposals("登录办公系统")
+    reserve, find = tasks.reserve, service.sessions.find
+    service.sessions.mark_expired(find(user_subject=OWNER, system_id="oa")["session_id"])
+
+    def interrupt(**kw):
+        monkeypatch.setattr(service.sessions, "find", find)
+        with store_transaction(service.tasks) as db:
+            conversations.stop_turns(db, "id=?", (view["turnId"],))
+        return find(**kw)
+
+    def hold(*a, **kw):
+        reserve(*a, **kw)
+        monkeypatch.setattr(service.sessions, "find", interrupt)
+
+    monkeypatch.setattr(tasks, "reserve", hold)
+    monkeypatch.setattr(service, "start_login", lambda **kw: pytest.fail("login started after stop"))
+    op("toolStep", **_request(op, view, "oa_session_login"))
+    with service.tasks._connect() as db:
+        action, = db.execute("""SELECT a.state, t.status FROM conversation_actions a
+            JOIN agent_tasks t ON t.task_id=a.task_id WHERE a.turn=? AND a.kind='login'""", (view["turnId"],))
+        assert tuple(action) == ("canceled", "failed")
+        assert not db.execute("SELECT 1 FROM auth_challenges").fetchone()
+
+
+@pytest.mark.parametrize("race", ["commit_ack_lost", "stop"])
+def test_login_local_settlement_race(lab, open_proposals, monkeypatch, race):
+    from contextlib import contextmanager
+    import sqlite3
+    from agentbridge.core import conversations, conversation_login as login
+
+    service = lab.service
+    op, view = open_proposals("登录办公系统")
+    service.sessions.mark_expired(service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"])
+    original = service.start_login
+    transaction = login.store_transaction
+    fail = service.tasks.fail_task
+    started, commits = [], []
+
+    def interrupt(**kw):
+        started.append(kw["task_id"])
+        return original(**kw)
+
+    @contextmanager
+    def lost_receipt(*a, **kw):
+        rollback = False
+        try:
+            with transaction(*a, **kw) as db:
+                yield db
+                if not started or commits:
+                    return
+                bound = db.execute("""SELECT revision FROM conversation_actions
+                    WHERE task_id=? AND kind='login' AND state='waiting'""", (started[0],)).fetchone()
+                if not bound:
+                    return
+                commits.append(bound[0])
+                if race == "stop":
+                    rollback = True
+                    raise sqlite3.OperationalError("binding interrupted")
+        finally:
+            if rollback:
+                with transaction(service.tasks) as db:
+                    conversations.stop_turns(db, "id=?", (view["turnId"],))
+        raise sqlite3.OperationalError("ack lost after commit")
+
+    def unavailable(**kw):
+        raise sqlite3.OperationalError("settlement offline")
+
+    monkeypatch.setattr(service, "start_login", interrupt)
+    monkeypatch.setattr(login, "store_transaction", lost_receipt)
+    if race == "stop":
+        monkeypatch.setattr(service.tasks, "fail_task", unavailable)
+    response = op("toolStep", **_request(op, view, "oa_session_login"))
+    tid, = started
+    assert commits == [2]
+    if race == "stop":
+        monkeypatch.setattr(service.tasks, "fail_task", fail)
+        assert login.reconcile_native_actions(service) == 1
+    else:
+        assert response["mode"] == "continue"
+        content = json.loads(response["toolSession"]["groups"][-1]["results"][0]["content"])
+        assert content["cardPrepared"]
+    assert login.reconcile_native_actions(service) == 0
+    with service.tasks._connect() as db:
+        actual = db.execute("""SELECT t.status,a.state,a.revision,a.interaction_id IS NOT NULL
+            FROM agent_tasks t JOIN conversation_actions a ON a.task_id=t.task_id WHERE t.task_id=?""", (tid,)).fetchone()
+        assert tuple(actual) == (("failed", "canceled", 2, 0) if race == "stop" else ("waiting_user", "waiting", 2, 1))
+        assert db.execute("SELECT count(*) FROM auth_challenges").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
