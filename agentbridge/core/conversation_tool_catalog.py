@@ -382,7 +382,9 @@ def audience(service, token, tools, route, message=None):
     if route.get("autonomy"):
         result["autonomy"] = True
     if "agentbridge_operation_list" in keys:
-        result["operations"] = pin(service, route["subject"], token, "operations", route["host"])
+        result["operations"], scope = _adapter("operations").audience(service, route["subject"], token)
+        if route.get("autonomy"):
+            result["operationAudience"] = scope
     return result
 
 
@@ -575,6 +577,17 @@ def _visible(state):
 
 
 def execute(service, host, token, row, state, key, args, call_id, check_current):
+    from . import conversation_history_catalog as history
+    start = None
+    if state.get("route", {}).get("autonomy") and history.handles(key):
+        start = history.begin(service, row, token, key)
+    output = _execute(service, host, token, row, state, key, args, call_id, check_current)
+    if start:
+        history.remember(service, row, state, token, key, args, output, start)
+    return output
+
+
+def _execute(service, host, token, row, state, key, args, call_id, check_current):
     subject = row["subject"]
     tools = visible(state)
     validate(tools, key, args)

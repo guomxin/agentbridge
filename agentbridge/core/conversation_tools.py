@@ -924,6 +924,11 @@ def resolve(store, service, host, token, claim):
                     else:
                         receipts.bind(db, service, row, token, host["agentHost"], receipts.run(db, tid), "freeSql")
                 resources.settle(db, service, row, state, token, call, output)
+                if change and "sessionReads" in state["private"]:
+                    # Retain only the login notice from the discarded expired read.
+                    if private is None:
+                        private = current["private"]
+                    private["sessionReads"] = state["private"]["sessionReads"]
             outputs.append(output)
         with store_transaction(store) as db:
             _, state = check_current(db)

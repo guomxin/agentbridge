@@ -1,5 +1,6 @@
 """Shared entry to the central planning compiler and the owning user's durable plans."""
 from datetime import datetime, timezone
+import json
 import re
 from copy import deepcopy
 
@@ -331,6 +332,72 @@ def _status(plan):
         result["preview"] = {k: public[k] for k in ("included_count", "source_count") if type(public.get(k)) is int}
         result["preview"]["nextStep"] = "仅在工作台原任务核对草稿正文，未提交。"
     return result
+
+
+def history_source(state, key, args, result):
+    if key == GET:
+        plan = result["plan"]
+        counts = "report" in plan or "preview" in plan
+        if counts and {s["systemId"] for s in plan["steps"] if s["capabilityName"]} != {"oa"}:
+            raise PermissionError
+        steps = [[s["stepKey"], s["capabilityName"], s["transformName"]] for s in plan["steps"]]
+        return dict(plan=plan["planId"], steps=steps, counts=counts)
+    if key == CATALOG and result.get("view") in ("summary", "detail"):
+        entries = result["entries"] if result["view"] == "summary" else [
+            {**result["contract"], "kind": result["kind"]}]
+    elif key == PREVIEW and result.get("compiled"):
+        entries = [dict(kind=s["kind"], name=s.get("capabilityName") or s["transformName"]) for s in args["steps"]]
+    else:
+        raise PermissionError
+    caps, transforms = set(), set()
+    for entry in entries:
+        if entry["kind"] == "capability":
+            caps.add(entry["name"])
+        elif entry["kind"] == "transform":
+            transforms.add(entry["name"])
+            caps.update(entry.get("allowedSourceCapabilities", []))
+        else:
+            raise PermissionError
+    route = {k: state["route"].get(k, False) for k in ("autonomy", "plans", "trustedPrepare", "oa", "taihua")}
+    return dict(capabilities=sorted(caps), transforms=sorted(transforms), route=route, log=log.forms.LOG in caps)
+
+
+def history_authority(db, service, owner, token, key, source, required):
+    from .conversation_history_catalog import capability
+
+    _identity(service, owner, token)
+    if key == GET:
+        steps = db.execute("""SELECT step_key,capability_name,transform_name,arguments_json,plan_hash
+            FROM task_plan_steps JOIN task_plans USING(plan_id)
+            WHERE plan_id=? AND user_subject=? ORDER BY ordinal""", (source["plan"], owner)).fetchall()
+        if not steps or [list(s[:3]) for s in steps] != source["steps"]:
+            raise PermissionError
+        for _, name, _, args, _ in steps:
+            if name:
+                _identity(service, owner, token, service.planning_required_scopes(name))
+                capability(service, owner, name, json.loads(args), required)
+        return [digest([list(s) for s in steps])]
+    if key not in (CATALOG, PREVIEW):
+        raise PermissionError
+    current = _catalog(service, owner, token, source["route"])
+    caps = {c["name"]: c for c in current["capabilities"]}
+    transforms = {t["name"]: t for t in current["transforms"]}
+    if key == PREVIEW:
+        _identity(service, owner, token, {"oa:read"})
+    evidence = []
+    for name in source["capabilities"]:
+        capability(service, owner, name, {}, required)
+        evidence.append(caps[name]["version"])
+    if source["log"]:
+        capability(service, owner, log.forms.commit_for(log.forms.LOG), {}, required)
+        evidence.append(service.skills.available_item(owner, "oa-work-log", "fill")["content_hash"])
+    for name in source["transforms"]:
+        evidence.append(transforms[name]["version"])
+    if source["transforms"] and not source["capabilities"]:
+        # Generic transforms are visible only alongside an eligible source.
+        from .user_grants import CAPABILITY_PERMISSIONS
+        required.add("any:" + "|".join(sorted({CAPABILITY_PERMISSIONS[c] for c in caps})))
+    return evidence
 
 
 def execute(service, host, credential, row, state, key, args, call_id, *, check_current):

@@ -428,3 +428,99 @@ def test_directory_and_local_page_history_survive_grant_change(reads, monkeypatc
         assert all(x in visible for x in ["可以查设备状态。", ANSWER, "核对无误 X-174"])
     _change(reads, NEEDED)
     assert ANSWER not in reads.visible() and "核对无误 X-174" not in reads.visible()
+
+
+def _answered(lab, op, view, answer=ANSWER):
+    _finish(op, view, answer)
+    lab.reply = view
+    mark_rendered(lab)
+
+
+@pytest.mark.parametrize("host", ["openclaw", "nanobot", "pi"])
+def test_session_read_and_summary_after_sweep_keep_only_continuous_authority(reads, monkeypatch, host):
+    import time
+    _change(reads, OTHER)
+    monkeypatch.setattr(reads.service, "session_status", lambda **kw: dict(status="active"))
+    op, view = reads.start(host + "-web", "核对办公系统的待办清单")
+    view, (status,) = _group(op, view, ("oa_session_status", {}))
+    assert status == {"status": "active"}
+    view, (items,) = _group(op, view, (OA, {}))
+    assert "X-174" in str(items) and items["resultRef"]
+    _answered(reads, op, view)
+    op, view = reads.start("pi-web", "总结上一轮的内容。")
+    _answered(reads, op, view, "合成总结 X-175")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 901)
+    with store_transaction(reads.store) as db:
+        db.execute("DELETE FROM conversation_result_versions WHERE expires<=?", (time.time(),))
+        db.execute("DELETE FROM conversation_tool_resume WHERE expires<=?", (time.time(),))
+        assert not db.execute("SELECT 1 FROM conversation_result_sources").fetchone()
+    _change(reads)
+    assert len(reads.visible()) == 4
+    sid = reads.service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"]
+    reads.service.sessions.mark_expired(sid)
+    reads.service.sessions.activate(sid, observed_principal_ref=OWNER)
+    assert len(reads.visible()) == 4
+    op, view = reads.start("openclaw-web", "复查之前的依据")
+    assert ANSWER in str(view["toolSession"]["history"])
+    view, (listed,) = _group(op, view, ("list_results", {}))
+    assert not listed["result"]["items"]
+    _finish(op, view, "没有可复查的快照。")
+    for missing in (["oa.workflow.read"], []):
+        _change(reads, *missing)
+        assert ANSWER not in reads.visible() and "合成总结 X-175" not in reads.visible()
+
+
+@pytest.mark.parametrize("domain", ["oa", "taihua", "smartlight", "yuque"])
+def test_status_requires_continuous_system_access_not_every_original_grant(reads, monkeypatch, domain):
+    monkeypatch.setattr(reads.service, "session_status", lambda **kw: dict(status="active"))
+    _change(reads, OTHER)
+    op, view = reads.start("pi-web", "检查系统的登录情况")
+    view, (result,) = _group(op, view, (domain + "_session_status", {}))
+    assert result == {"status": "active"}
+    _answered(reads, op, view)
+    _change(reads)
+    assert ANSWER in reads.visible()
+    if domain == "oa":
+        _change(reads, "oa.workflow.read")
+        assert ANSWER in reads.visible()
+    _change(reads, *(p for p in PERMISSIONS if p.startswith(domain + ".")))
+    assert ANSWER not in reads.visible()
+    _change(reads)
+    assert ANSWER not in reads.visible()
+
+
+@pytest.mark.parametrize("primary", ["operations", "plans"])
+def test_mixed_catalog_receivers_check_original_credential_scopes(reads, monkeypatch, primary):
+    from tests.test_batch_m1_m2_m3_recovery import _enable_all_routes
+    from agentbridge.core import conversation_tool_operations as operations, conversation_tool_plans as plans
+    _enable_all_routes(monkeypatch)
+    _change(reads, OTHER)
+    op, view = reads.start("openclaw-web", "查看可用的查询动作和我的操作记录")
+    keys = (operations.LIST, plans.CATALOG)
+    if primary == "plans":
+        keys = keys[::-1]
+    view, _ = _group(op, view, ("describe", {"keys": list(keys)}))
+    for key in keys:
+        view, (page,) = _group(op, view, (key, {}))
+        if "text" in page:
+            page = json.loads(page["text"])
+        assert page["status"] == "succeeded"
+    _answered(reads, op, view)
+    sid = reads.service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"]
+    reads.service.sessions.mark_expired(sid)
+    reads.service.sessions.activate(sid, observed_principal_ref=OWNER)
+    assert ANSWER in reads.visible()
+    _change(reads)
+    assert ANSWER in reads.visible()
+    op, nxt = reads.start("pi-web", "总结刚才查到的记录")
+    assert ANSWER in str(nxt["toolSession"]["history"])
+    _finish(op, nxt, "已核对。")
+    with reads.store._connect() as db:
+        endpoint = conversations.endpoints(db, OWNER)["pi-web"]
+        audience = catalog.audience(reads.service, endpoint["credential"], view["toolSession"]["tools"],
+                                    dict(subject=OWNER, host="pi", autonomy=True))
+        assert receipts.can_receive(db, view["turnId"], audience)
+        subject, scopes = audience["operationAudience"]
+        narrower = dict(audience, operationAudience=(subject, scopes[:-1]))
+        assert not receipts.can_receive(db, view["turnId"], narrower)

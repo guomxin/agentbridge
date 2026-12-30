@@ -228,12 +228,24 @@ def retain_text_proof(db, service, row, record, answer, *, state=None):
                          (tid,)).fetchall()
     missing = observed - {(v["kind"], v["digest"]) for v in records}
     required, projections = set(), []
+    sessions, facts = [], []
     host = state["binding"] if state else None
     if state is None:
         if missing or any(k == "oa_template_list" for k, _ in observed):
             return
     else:
         try:
+            from . import conversation_history_catalog, conversation_history_sessions
+            token = conv.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
+            sessions = conversation_history_sessions.freeze(db, service, row, state, token)
+            if sessions is None:
+                return
+            missing.difference_update((f["key"], f["result"]) for f in sessions)
+            if any(conversation_history_catalog.handles(k) for k, _ in observed):
+                facts = conversation_history_catalog.freeze(db, service, row, state, token)
+                if facts is None:
+                    return
+                missing.difference_update((f["key"], f["result"]) for f in facts)
             extra = _extra_sources(db, service, row, state, {k for k, _ in missing})
         except (KeyError, ValueError, PermissionError):
             return
@@ -261,10 +273,19 @@ def retain_text_proof(db, service, row, record, answer, *, state=None):
     if record["session_pin"]:
         pins.append((store.scope_of(record["session_pin"]), record["session_pin"].split(":")[-1]))
     domains = {"database"} | {s[0] for s in required}
+    domains.update(catalog.domain(f["key"]) for f in sessions + facts)
     if any(store.scope_domain(scope) not in domains for scope, _ in pins):
         return
     proof = dict(version=2, binding=host, sources=sorted(required), edges=_edges(db, tid),
                  projections=projections, pins=[p for p in pins if store.scope_domain(p[0]) == "database"])
+    if sessions or facts:
+        revision = (sessions or facts)[0]["revision"]
+        if any(item["revision"] != revision for item in sessions + facts):
+            return
+        proof.update(version=3, sessions=sessions, facts=facts, grantRevision=revision)
+        db.execute("""UPDATE conversation_turn_contexts
+                      SET options=json_insert(options,'$.historyGrantRevision',?)
+                      WHERE turn=? AND json_extract(options,'$.toolReceiptVersion')=2""", (revision, tid))
     sealed = store.seal(service, "history/v1/" + _binding(db, row, record, answer), proof)
     db.execute("""UPDATE conversation_turn_contexts SET options=json_insert(options,'$.historyReadProof',?)
                   WHERE turn=? AND json_extract(options,'$.toolReceiptVersion')=2""",
@@ -288,18 +309,38 @@ def retain_legacy(db, service, now):
             continue
 
 
+def _open_proof(db, service, row, record, options):
+    from base64 import b64decode
+    return store.unseal(service, dict(turn="history/v1/" + _binding(db, row, record, row["answer"]),
+                                      sealed=b64decode(options["historyReadProof"], validate=True)))
+
+
+def dynamic_permitted(db, service, row, record, options, token, *, proof=None):
+    """Even an unchanged grant cannot attest to an unpinned login or a mutable object."""
+    if proof is None:
+        proof = _open_proof(db, service, row, record, options)
+    if proof.get("version") != 3 or proof["grantRevision"] != options.get("historyGrantRevision"):
+        return False
+    if proof["sessions"]:
+        from . import conversation_history_sessions
+        if not conversation_history_sessions.permitted(db, service, row, token, proof["sessions"]):
+            return False
+    if proof["facts"]:
+        from . import conversation_history_catalog
+        if not conversation_history_catalog.permitted(db, service, row, token, proof["facts"]):
+            return False
+    return True
+
+
 def text_permitted(db, service, row, record, options):
     """Only for rendered text. Never return pins, handles or snapshots."""
-    from base64 import b64decode
     from .conversation_tool_resources import _generation
-    sealed = options.get("historyReadProof")
-    if (not sealed or options.get("toolReceiptVersion") != 2 or not enabled("presentation-use")
-            or not enabled("derived-read") or not presentation.origin(db, row)):
+    if (not options.get("historyReadProof") or options.get("toolReceiptVersion") != 2
+            or not enabled("presentation-use") or not enabled("derived-read") or not presentation.origin(db, row)):
         return False
     subject, tid = row["subject"], row["id"]
-    proof = store.unseal(service, dict(turn="history/v1/" + _binding(db, row, record, row["answer"]),
-                                      sealed=b64decode(sealed, validate=True)))
-    if proof.get("version") == 2:
+    proof = _open_proof(db, service, row, record, options)
+    if proof.get("version") in (2, 3):
         if not _intact(db, tid, proof):
             return False
     elif (not proof["sources"] or db.execute(
@@ -310,6 +351,8 @@ def text_permitted(db, service, row, record, options):
         return False
     token = conv.endpoints(db, subject)[row["endpoint"]]["credential"]
     catalog.verify(service, subject, host, token)
+    if proof.get("version") == 3 and not dynamic_permitted(db, service, row, record, options, token, proof=proof):
+        return False
     grant = service.user_grants.get(subject)
     if not grant or any(catalog.pin(service, subject, token, scope, row["host"]) != pin
                         for scope, pin in proof.get("pins", ())):

@@ -344,6 +344,51 @@ def _read(authoring, owner, key, args, state):
             "expected_report_job_id": report.get("job_id"), "evaluation": _report(report)}
 
 
+def history_source(state, key, result):
+    """Freeze identifiers, never draft material, job outputs or shared links."""
+    if key == LIST:
+        return [[i["draft_id"], i["revision"]] for i in result["items"]]
+    if key in (GET, INSPECT, evaluations.PENDING):
+        return [[result["draft_id"], result["revision"]]]
+    if key == JOBS:
+        return [j["job_id"] for j in (result["items"] if "items" in result else [result])]
+    if key == preferences.REQUESTS:
+        return [[r["request_id"], r["draft_id"], r["draft_revision"]] for r in result["items"]]
+    if key == preferences.RECIPIENTS:
+        return [digest(state["private"]["reviewChoices"][r["recipientRef"]]) for r in result["items"]]
+    if key in (preferences.PREFERENCES_GET, preferences.SCOPES_GET, preferences.METRICS):
+        return []
+    raise PermissionError
+
+
+def history_authority(db, service, owner, key, source):
+    if key in (LIST, GET, INSPECT, evaluations.PENDING):
+        records = [db.execute("""SELECT d.skill_id,r.content_hash FROM skill_drafts d
+            JOIN skill_draft_revisions r USING(draft_id)
+            WHERE d.owner_subject=? AND d.draft_id=? AND r.revision=?""",
+                              (owner, draft, revision)).fetchone() for draft, revision in source]
+    elif key == JOBS:
+        records = [db.execute("SELECT input_hash FROM skill_jobs WHERE owner_subject=? AND job_id=?",
+                              (owner, job)).fetchone() for job in source]
+    elif key == preferences.REQUESTS:
+        records = [db.execute("""SELECT content_hash FROM skill_review_requests WHERE owner_subject=?
+            AND request_id=? AND draft_id=? AND draft_revision=?""",
+                              (owner, *request)).fetchone() for request in source]
+    elif key == preferences.RECIPIENTS:
+        if not set(source) <= {digest(item) for item in choices._directory(service, owner)}:
+            raise PermissionError
+        return source
+    elif key == preferences.SCOPES_GET:
+        return [preferences._scope(db, owner)[0]]
+    elif key in (preferences.PREFERENCES_GET, preferences.METRICS):
+        return [owner]
+    else:
+        raise PermissionError
+    if not all(records):
+        raise PermissionError
+    return [list(record) for record in records]
+
+
 def _save(authoring, owner, data):
     if "draft_id" in data:
         # Never erase them as a side effect of a simple instruction edit.

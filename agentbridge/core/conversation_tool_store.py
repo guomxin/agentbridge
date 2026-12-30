@@ -110,6 +110,19 @@ def domains(db, tid):
     return result
 
 
+def _operations_match(db, source, audience, pin):
+    if audience.get("operations") == pin:
+        return True
+    if not audience.get("autonomy") or not audience.get("operationAudience"):
+        return False
+    # Match the receiving endpoint's complete scope set at the original revision.
+    # permitted() separately authenticates that revision and every intervening grant.
+    row = db.execute("""SELECT json_extract(options,'$.historyGrantRevision')
+        FROM conversation_turn_contexts WHERE turn=?""", (source,)).fetchone()
+    subject, scopes = audience["operationAudience"]
+    return bool(row and row[0] and catalog.digest([subject, row[0], scopes]) == pin)
+
+
 def can_receive(db, tid, audience):
     if not audience:
         return not inherited(db, tid)
@@ -124,7 +137,7 @@ def can_receive(db, tid, audience):
             if audience.get("autonomy"):
                 for extra, key, pin in linked:
                     if (key not in audience["keys"] or extra == "freeSql" and not audience.get("freeSql")
-                            or extra == "operations" and audience.get("operations") != pin):
+                            or extra == "operations" and not _operations_match(db, source, audience, pin)):
                         return False
             else:
                 if linked and (audience.get("topic") or "resolve_object" not in audience["keys"]
@@ -134,7 +147,7 @@ def can_receive(db, tid, audience):
             name = scope_domain(scope)
             if (not audience.get("autonomy") and audience.get("topic") not in (None, name)
                     or scope == "freeSql" and not audience.get("freeSql")
-                    or name == "operations" and audience.get("operations") != stamp.split(":", 1)[-1]):
+                    or name == "operations" and not _operations_match(db, source, audience, stamp.split(":", 1)[-1])):
                 return False
             keys = {r[0] for r in db.execute("SELECT name FROM conversation_tool_calls WHERE turn=?", (source,))}
             if not keys or not keys <= audience["keys"]:
@@ -422,14 +435,32 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
         ):
             return False
         stamps = service.skill_catalog_stamps(subject)
+        dynamic = multi and cur["state"] == "answered" and "historyGrantRevision" in options
         if (options["toolStamp"] != catalog.digest(stamps)
                 and options["toolStamp"] != catalog.digest(stamps["permissionVersion"])):
             if not strict and cur["state"] == "answered" and _is_tool_free_answered(db, tid, record) and service.user_grants.get(subject):
                 return True
             from .conversation_tool_revalidation import renew, text_permitted
             text_only = not strict and cur["state"] == "answered"
+            if dynamic:
+                return text_only and text_permitted(db, service, cur, record, options)
             return bool(renew(db, service, cur, record, options, stamps, allow_same_principal=text_only)
                         or text_only and text_permitted(db, service, cur, record, options))
+        if dynamic:
+            from .conversation_tool_revalidation import dynamic_permitted
+            if not dynamic_permitted(db, service, cur, record, options, identity):
+                return False
+
+        def history_matches(name, stamp):
+            if strict or cur["state"] != "answered":
+                return False
+            if name == "plans" and dynamic:
+                # A plan pin includes the entire OA session, even for the
+                # public contract catalogue. Only actual, verified reads count.
+                from .conversation_tool_revalidation import text_permitted
+                return text_permitted(db, service, cur, record, options)
+            return _same_principal_pin(service, subject, identity, name, stamp)
+
         from .conversation_tool_links import dependencies
         for name, key, stamp in dependencies(db, tid):
             if catalog.domain(key) != (scope_domain(name) if multi else name):
@@ -439,7 +470,7 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                 conversation_tasks._authorize(service, subject, identity, {_scope(key)})
             expected = catalog.pin(service, subject, identity, name, route["hostType"])
             if expected != stamp and not _closing_oa(service, cur, record, identity, name, stamp, expected):
-                if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, name, stamp):
+                if not history_matches(name, stamp):
                     return False
         if record["session_pin"] is not None:
             scope = scope_of(record["session_pin"])
@@ -451,7 +482,7 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                 conversation_tasks._authorize(service, subject, identity, scopes)
             recorded = record["session_pin"].split(":", 1)[-1]
             if recorded != expected and not _closing_oa(service, cur, record, identity, scope, recorded, expected):
-                if strict or cur["state"] != "answered" or not _same_principal_pin(service, subject, identity, scope, recorded):
+                if not history_matches(scope, recorded):
                     return False
         return True
     except Exception:

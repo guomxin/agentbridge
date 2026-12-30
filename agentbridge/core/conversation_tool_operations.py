@@ -70,9 +70,14 @@ def definitions(service, subject, credential, route):
     return tools
 
 
-def pin(service, subject, credential, route):
+def audience(service, subject, credential):
     grants = service.user_grants.get(subject) or {}
-    return digest([subject, grants.get("revision"), list(_scopes(service, subject, credential))])
+    scopes = list(_scopes(service, subject, credential))
+    return digest([subject, grants.get("revision"), scopes]), (subject, scopes)
+
+
+def pin(service, subject, credential, route):
+    return audience(service, subject, credential)[0]
 
 
 def validate(key, args):
@@ -118,6 +123,10 @@ def validate(key, args):
             raise ValueError
 
 
+def _scope(capability, system):
+    return "oa:read:addressbook" if capability.startswith("oa.addressbook.") else system + ":read"
+
+
 def _rows(service, subject, credential, args, after):
     scopes = set(_scopes(service, subject, credential))
     where, params = ["user_subject=?"], [subject]
@@ -142,13 +151,80 @@ def _rows(service, subject, credential, args, after):
                 spec = service.registry.get(capability)
                 if spec.system not in _SYSTEMS or args.get("system", spec.system) != spec.system:
                     continue
-                required = "oa:read:addressbook" if capability.startswith("oa.addressbook.") else spec.system + ":read"
-                if required not in scopes:
+                if _scope(capability, spec.system) not in scopes:
                     continue
-                service.user_grants.require_capability(subject, capability, json.loads(item.pop("input_summary_json")))
+                summary = item.pop("input_summary_json")
+                service.user_grants.require_capability(subject, capability, json.loads(summary))
             except (KeyError, PermissionError, ValueError):
                 continue
-            yield item
+            yield item, digest(summary)
+
+
+def history_source(state, key, args, result):
+    if key == INTERACTION and "action" not in args:
+        refs = state["private"]["taskRefs"]
+        return [refs[i["taskRef"]][:2] for i in result["items"]]
+    if key not in (GET, LIST):
+        raise PermissionError
+    items = result["items"] if key == LIST else [result["operation"]]
+    stamps = state["private"]["operations"].pop("summaries")
+    return [[i["operation_id"], i["capability_name"], i["created_at"], stamp]
+            for i, stamp in zip(items, stamps, strict=True)]
+
+
+def _task_authority(db, service, row, tid, version, required):
+    from .conversation_context import _task_version
+    from .conversation_history_catalog import capability
+    from .write_catalog import _TRUSTED_WRITE_DEFINITIONS
+
+    owner = row["subject"]
+    task = db.execute(tasks._JOIN + " WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?",
+                      (tid, owner, row["conversation"], row["epoch"])).fetchone()
+    tasks._require(task and digest(_task_version(db, tid)) == version)
+    binding = tasks._check(db, service, task)
+    if task["kind"] == "controlled":
+        prepare = task["request_hash"]
+        capability(service, owner, prepare, {}, required)
+        if prepare == "oa.workflow.pending.batch.prepare":
+            for (summary,) in db.execute("""SELECT i.display_summary_json FROM task_batch_items i JOIN task_batches b
+                    USING(batch_id) WHERE b.parent_task_id=? AND b.user_subject=?""", (tid, owner)):
+                for field in ("prepare_capability", "commit_capability"):
+                    capability(service, owner, json.loads(summary)[field], {}, required)
+        else:
+            capability(service, owner, _TRUSTED_WRITE_DEFINITIONS[prepare]["commit_capability"], {}, required)
+        session = service.sessions.find(user_subject=owner, system_id=prepare.partition(".")[0])
+        return [task["content_hash"], session["session_id"], session["authority_generation"]]
+    tasks._require(binding and task["kind"] in ("single", "batch", "fill"))
+    policy = binding["snapshot"]["manifest"]["profiles"][binding["profile"]]
+    required.update(policy.get("all", []))
+    if options := policy.get("any"):
+        required.add("any:" + "|".join(sorted(options)))
+    # For pending approvals _check also verifies the exact original command,
+    # selection and grant revision. Never issue a new card from this proof.
+    return [binding["binding_id"], task["content_hash"], task["request_hash"]]
+
+
+def history_authority(db, service, row, token, key, source, required):
+    from .conversation_history_catalog import capability
+
+    owner = row["subject"]
+    scopes = set(_scopes(service, owner, token))
+    tasks._require(scopes)
+    if key == INTERACTION:
+        tasks._require(enabled("presentation-use"))
+        return [_task_authority(db, service, row, tid, version, required) for tid, version in source]
+    tasks._require(key == LIST or key == GET and len(source) == 1)
+    evidence = []
+    for oid, name, created, stamp in source:
+        item = db.execute("""SELECT input_summary_json,capability_version FROM operations
+            WHERE operation_id=? AND user_subject=? AND capability_name=? AND created_at=?""",
+                          (oid, owner, name, created)).fetchone()
+        system = service.registry.get(name).system
+        scope = _scope(name, system)
+        tasks._require(item and digest(item[0]) == stamp and system in _SYSTEMS and scope in scopes)
+        capability(service, owner, name, json.loads(item[0]), required)
+        evidence.append([scope, item[1]])
+    return evidence
 
 
 def _page(private, args):
@@ -321,19 +397,24 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if key in (INTERACTION, CANCEL):
         return _interactions(service, row, state, key, args)
     private = state["private"].setdefault("operations", {"pages": {}})
+    stamps = []
+    if state.get("route", {}).get("autonomy"):
+        private["summaries"] = stamps
     if key == GET:
-        item = next(_rows(service, subject, credential, args, None), None)
+        item, stamp = next(_rows(service, subject, credential, args, None), (None, None))
         if not item:
             return {"status": "not_found"}
+        stamps.append(stamp)
         return {"status": "succeeded", "result": {"operation": item}}
     scope, after = _page(private, args)
     items = []
     cursor = None
-    for item in _rows(service, subject, credential, args, after):
+    for item, stamp in _rows(service, subject, credential, args, after):
         if len(items) == args.get("limit", 20):
             cursor = uuid4().hex
             last = items[-1]
             private["pages"][cursor] = dict(scope=scope, after=[last["created_at"], last["operation_id"]])
             break
         items.append(item)
+        stamps.append(stamp)
     return {"status": "succeeded", "result": dict(items=items, next_cursor=cursor, count=len(items))}
