@@ -62,9 +62,10 @@ export async function authorizeConversation(config, client, binding) {
     native: result.toolProtocol === 1 };
 }
 
-export function conversationCall(client, action, data, timeout = 8000) {
+export function conversationCall(client, action, data, timeout = 8000, parent) {
+  const deadline = AbortSignal.timeout(timeout);
   return client.callTool("agentbridge_host_conversation", {action, data}, {
-    meta: hostContextMeta(), signal: AbortSignal.timeout(timeout), retry: {delaysMs: []},
+    meta: hostContextMeta(), signal: parent ? AbortSignal.any([deadline, parent]) : deadline, retry: {delaysMs: []},
   });
 }
 
@@ -99,7 +100,12 @@ export async function openConversation({client, scope, message, active, mediaCap
   let projection = {};
   let reserved = false, completed = false, refused = false, proposed = false, attempts = 0, minAttempt = 1;
   const deadline = Date.now() + 120_000;
-  const call = (action, data, timeout) => conversationCall(client, action, {...scope, ...data}, timeout);
+  const generation = new AbortController();
+  const call = (action, data, timeout, signal) => conversationCall(client, action, {...scope, ...data}, timeout, signal);
+  const generationStatus = scope.endpointKey?.startsWith("workspace:") ? async signal => {
+    const status = await call("generationStatus", {}, 2000, signal);
+    return status?.running === true;
+  } : undefined;
   // Reconcile a missing response only with Central's read-only, run-bound
   // answer hash. Never retry a finish, business call or Telegram send.
   async function deliveryProof(answer, recovery = false) {
@@ -125,6 +131,7 @@ export async function openConversation({client, scope, message, active, mediaCap
     return null;
   }
   async function stop() {
+    generation.abort();
     refused = true;
     projection = {};
     if (!reserved || completed) return;
@@ -200,7 +207,7 @@ export async function openConversation({client, scope, message, active, mediaCap
     delete projection.request;
     const result = await runNativeSession({
       request, prompt: message, protocol: toolRoute.protocol, model: model.slice(model.indexOf("/") + 1), send, call, scope,
-      active: () => active() && current() && !refused && !completed, touch,
+      active: () => active() && current() && !refused && !completed, touch, signal: generation.signal,
     });
     projection = { native: true, directReply: result.answer, receipt: result.receipt };
     return result.answer;
@@ -277,6 +284,7 @@ export async function openConversation({client, scope, message, active, mediaCap
         if (charged > INPUT_BYTES || ("inputBytes" in reply && charged !== reply.inputBytes)) break;
       }
       return {mode:"shared", message, history:reply.history, ...(projection.native ? {nativeReply} : projection), check, propose, finish, stop,
+        generationSignal: generation.signal, generationStatus,
         async deliver(answer, onDisplay) {
           if (!active() || !completed || !valid(answer, 80000)) return false;
           const result = await deliveryProof(answer);

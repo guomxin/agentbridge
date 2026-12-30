@@ -94,7 +94,7 @@ test('Responses stream accepts omitted added arguments with direct output_item.d
 const baseUrl = 'https://chatgpt.com/backend-api/codex';
 const sdkFile = process.env.AGENTBRIDGE_TEST_OPENCLAW_SSRF_MODULE;
 const endpoint = baseUrl + '/responses';
-async function exercise({ change, fail, deny, useSdk, twice, firstResponse }) {
+async function exercise({ change, fail, deny, useSdk, twice, firstResponse, active = () => true, control }) {
   const actions = [], logs = [], requests = [];
   const api = { runtime: { version: '2026.7.1', config: { current: () => ({}) }, llm: { complete: assert.fail } },
     logger: { info: line => logs.push(line) } };
@@ -125,12 +125,12 @@ async function exercise({ change, fail, deny, useSdk, twice, firstResponse }) {
     async fetchWithSsrFGuard(opts) {
       actions.push('send');
       requests.push(opts);
-      const res = firstResponse && requests.length === 1 ? firstResponse() : response(events([message]));
+      const res = firstResponse && requests.length === 1 ? firstResponse(opts.signal) : response(events([message]));
       return { response: res, release: async () => actions.push('release') };
     },
   };
   if (useSdk) sdk.OpenAI = (await loadRuntimeSdk(sdkFile)).OpenAI;
-  const ticket = { async nativeReply(pinned, send) {
+  const ticket = { ...control, async nativeReply(pinned, send) {
     assert.equal(pinned, RUNTIME_MODEL);
     const run = () => send(body, allowed, async () => {
       actions.push('check');
@@ -140,7 +140,7 @@ async function exercise({ change, fail, deny, useSdk, twice, firstResponse }) {
     return twice ? run() : value;
   } };
   let result;
-  try { result = await runtimeNativeReply(api, RUNTIME_MODEL, ticket, () => true, async () => sdk); }
+  try { result = await runtimeNativeReply(api, RUNTIME_MODEL, ticket, active, async () => sdk); }
   catch { result = 'stopped'; }
   assert.doesNotMatch(JSON.stringify(logs), /unit-secret|profile|central|question|response"|answer/);
   for (const opts of requests) {
@@ -200,3 +200,32 @@ test('only an explicitly tool-free response may preview output text', async () =
     assert.deepEqual(seen, tools.length ? [] : ['answer']);
   }
 });
+
+
+for (const trigger of ['route', 'stop', 'central']) {
+  test('stopping an in-flight native response aborts transport and releases once: ' + trigger, async () => {
+    const stop = new AbortController();
+    let current = true, probes = 0, aborted = false, fallback;
+    const control = { generationSignal: stop.signal, async generationStatus() { probes++; return false; } };
+    const firstResponse = signal => new Response(new ReadableStream({
+      start(stream) {
+        const end = () => stream.error(new Error('transport ended'));
+        fallback = setTimeout(end, 4500);
+        signal.addEventListener('abort', () => {
+          aborted = true;
+          clearTimeout(fallback);
+          end();
+        }, { once: true });
+        setImmediate(() => {
+          if (trigger === 'route') current = false;
+          if (trigger === 'stop') stop.abort();
+        });
+      },
+    }));
+    const { result, actions } = await exercise({ firstResponse, active: () => current, control });
+    assert.equal(result, 'stopped');
+    assert.equal(aborted, true);
+    assert.deepEqual(actions, ['check', 'send', 'release']);
+    assert.equal(probes, trigger === 'central' ? 1 : 0);
+  });
+}

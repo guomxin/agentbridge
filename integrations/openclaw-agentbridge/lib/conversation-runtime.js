@@ -5,6 +5,7 @@ import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { readResponses } from './conversation-responses.js';
+import { watchGeneration } from './conversation-native.js';
 
 export const runtimeModelSupported = value => typeof value === 'string'
   && /^openai\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(value);
@@ -86,9 +87,9 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
   const modelId = pinned.split('/')[1];
   const sdk = await load();
   let identity, attempt = 0;
-  const send = async (body, allowed, authorize, preview) => {
+  const send = (body, allowed, authorize, preview) => watchGeneration(ticket, active, async parent => {
     const abort = new AbortController();
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(90000)]);
+    const signal = AbortSignal.any([parent, abort.signal, AbortSignal.timeout(90000)]);
     const current = () => active() && !signal.aborted;
     check(current());
     const selected = await prepare(api, sdk, modelId);
@@ -169,6 +170,6 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
       abort.abort();
       await lease?.release();
     }
-  };
+  });
   return ticket.nativeReply(pinned, send, active);
 }

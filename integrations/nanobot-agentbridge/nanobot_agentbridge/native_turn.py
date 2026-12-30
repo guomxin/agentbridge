@@ -170,9 +170,15 @@ async def native_turn(session, meta, scope, reply, message, generate):
             kwargs["on_delta"] = preview
         try:
             outcome = await generate(view["system"], view["history"], check, native=view, **kwargs)
-        finally:
+        except BaseException:
+            # On abort, stop the optional prefix transport with the generator.
+            # Reap the child without swallowing the caller's cancellation.
             if in_flight is not None:
-                await in_flight
+                in_flight.cancel()
+                await asyncio.gather(in_flight, return_exceptions=True)
+            raise
+        if in_flight is not None:
+            await in_flight
         _require(not denied and attempt > start and _encoded(view) == payload)
         if isinstance(outcome, str):
             _require(_text(outcome, 40_000))

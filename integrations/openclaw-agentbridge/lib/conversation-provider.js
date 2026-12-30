@@ -1,6 +1,6 @@
 import { runtimeNativeReply } from "./conversation-runtime.js";
 import { describePage } from "./conversation-page.js";
-import { readNativeCompletion, StopReasonError } from "./conversation-native.js";
+import { readNativeCompletion, StopReasonError, watchGeneration } from "./conversation-native.js";
 import { digest } from "./conversation-turn.js";
 
 // OpenClaw's embedded runner remains in charge of the run. Only the final
@@ -82,11 +82,15 @@ export async function runtimeReply(api, pinned, ticket, active, loadRuntimeSdk) 
       const {messages} = JSON.parse(requestBody(pinned, ticket.media ? {...ticket,message:ticket.media.prompt} : ticket));
       const loaded = ticket.skillSystem ? digest(messages[0].content) : undefined;
       requireValid(await ticket.check(1, loaded) === true && active());
-      const signal = AbortSignal.timeout(90000);
-      const result = await api.runtime.llm.complete({
-        messages, signal, purpose: 'agentbridge-shared', maxTokens: 4096,
+      const complete = messages => watchGeneration(ticket, active, async parent => {
+        const signal = AbortSignal.any([parent, AbortSignal.timeout(90000)]);
+        const result = await api.runtime.llm.complete({
+          messages, signal, purpose: 'agentbridge-shared', maxTokens: 4096,
+        });
+        requireValid(!signal.aborted && active() && result.provider + '/' + result.model === pinned);
+        return result;
       });
-      requireValid(!signal.aborted && active() && result.provider + '/' + result.model === pinned);
+      const result = await complete(messages);
       answer = result.text;
       requireValid(validText(answer, 40000));
       const proposal = ticket.proposals ? parseProposalSentinel(answer) : null;
@@ -104,11 +108,7 @@ export async function runtimeReply(api, pinned, ticket, active, loadRuntimeSdk) 
           const synthTicket = { message: ticket.message, history: resolved.history, skillSystem: resolved.skillSystem };
           const { messages: synthMessages } = JSON.parse(requestBody(pinned, synthTicket));
           requireValid(await ticket.check(resolved.nextAttempt, digest(resolved.skillSystem)) === true && active());
-          const synthSignal = AbortSignal.timeout(90000);
-          const synthResult = await api.runtime.llm.complete({
-            messages: synthMessages, signal: synthSignal, purpose: 'agentbridge-shared', maxTokens: 4096,
-          });
-          requireValid(!synthSignal.aborted && active() && synthResult.provider + '/' + synthResult.model === pinned);
+          const synthResult = await complete(synthMessages);
           answer = synthResult.text;
           requireValid(validText(answer, 40000) && !parseProposalSentinel(answer));
         } else {
@@ -244,7 +244,7 @@ function terminal(model, reply) {
 // Use the same host-provided network guard as the text route. Check each
 // physical attempt after assembling its body, including a rate-limit retry.
 async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurrent, signal }) {
-  const send = async (body, allowed, authorize, preview) => {
+  const send = (body, allowed, authorize, preview) => watchGeneration(ticket, isCurrent, async parent => {
     for (let retry = 0; retry < 2; retry++) {
       await authorize();
       const fresh = resolveTarget();
@@ -252,7 +252,7 @@ async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurr
         fresh.headers.Authorization === target.headers.Authorization);
       const { response, release } = await sdk.fetchWithSsrFGuard({
         url: target.url, policy: target.policy, maxRedirects: 0, capture: false,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+        signal: AbortSignal.any([parent, signal, AbortSignal.timeout(90000)]),
         init: { method: 'POST', headers: target.headers, body, redirect: 'error' },
       });
       try {
@@ -264,7 +264,7 @@ async function nativeAnswer({ sdk, target, resolveTarget, ticket, pinned, isCurr
       }
     }
     throw new Error('Conversation model unavailable');
-  };
+  });
   return ticket.nativeReply(pinned, send, isCurrent);
 }
 

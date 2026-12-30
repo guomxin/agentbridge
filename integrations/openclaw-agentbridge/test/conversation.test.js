@@ -943,3 +943,45 @@ test("shared photo may reply to a verified message without importing its body", 
     assert.ok(!JSON.stringify(f.calls).includes("/stop"));
   }
 });
+
+
+test("a stopped model aborts a blocked preview and never settles an answer", {timeout: 1000}, async () => {
+  const calls = [];
+  const job = runNativeSession({
+    request: {proof: {step: 1}, allowed: new Set(), body: {}},
+    scope: {endpointKey: "workspace:test"}, active: () => true,
+    async call(action, data, timeout, signal) {
+      calls.push(action);
+      if (action === "check") return {allowed: true};
+      return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
+        calls.push("abort");
+        reject(new Error("aborted"));
+      }, {once: true}));
+    },
+    async send(body, allowed, check, preview) {
+      await check();
+      preview("暂存内容");
+      throw new Error("model stopped");
+    },
+  });
+  await assert.rejects(job, /model stopped/);
+  assert.deepEqual(calls, ["check", "provisional", "abort"]);
+});
+
+
+test("Web liveness carries the original turn and snapshot, stop aborts the ticket once", async () => {
+  const calls = [];
+  const client = { async callTool(name, {action, data}) {
+    calls.push({action, data});
+    if (action === "open") return SHARED;
+    return {running: action === "generationStatus"};
+  }};
+  const scope = {endpointKey:"workspace:user", runId:"shared:key", requestKey:"shared:key"};
+  const ticket = await openConversation({client, scope, message:MESSAGE, active:() => true});
+  assert.equal(await ticket.generationStatus(ticket.generationSignal), true);
+  assert.deepEqual(calls[1].data, {...scope, turnId:SHARED.turnId, snapshotId:SHARED.snapshotId});
+  await ticket.stop();
+  await ticket.stop();
+  assert.equal(ticket.generationSignal.aborted, true);
+  assert.deepEqual(calls.map(c => c.action), ["open", "generationStatus", "stop"]);
+});

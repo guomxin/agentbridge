@@ -885,8 +885,8 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         # Keep their receipt namespace distinct from Pi and NanoBot.
         key = "oc:" + key
         data = {**data, "requestKey": key}
-    # deliver checks perform no SQL writes; avoid taking the global writer lock.
-    read_only = action == "deliver"
+    # Delivery and generation checks don't need the global writer lock.
+    read_only = action in ("deliver", "generationStatus")
     stop_turn_id = None
     tx = store._connect() if read_only else store_transaction(store)
     with tx as db:
@@ -916,6 +916,15 @@ def host_call(store, subject, token, host, action, data, *, service=None):
                           AND request_key=?""",
             (subject, eid, route["instanceId"], key),
         ).fetchone()
+        if action == "generationStatus":
+            # The Gateway can acknowledge chat.abort without notifying a running
+            # before_agent_reply hook. This read never grants another attempt.
+            live = (gateway and not tg and row is not None and row["channel"] == "web"
+                    and row["state"] == "running" and row["deadline"] > time.time()
+                    and row["id"] == data.get("turnId") and row["run"] == data.get("runId")
+                    and row["snapshot"] and row["snapshot"] == data.get("snapshotId")
+                    and _current(db, row, routes, service=service))
+            return {"running": bool(live)}
         gate = _presentable if (tg and action == "present") else _current
         if not row or not gate(db, row, routes, service=service):
             if row and row["state"] == "running" and row["run"] == data.get("runId"):

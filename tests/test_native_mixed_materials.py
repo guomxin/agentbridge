@@ -376,3 +376,7 @@ def test_one_pending_release_never_reaches_a_different_question(shared, loss):
             conversation_actions.expire(db, time.time() + 100000)
         status, cleared = db.execute("SELECT state,sealed IS NULL FROM conversation_actions WHERE kind='confirm'").fetchone()
         assert cleared and status == ("completed" if loss == "consumed" else "expired")
+        if loss == "consumed":
+            action = dict(db.execute("SELECT * FROM conversation_actions WHERE kind='confirm'").fetchone())
+            expired = conversation_actions.describe(service, dict(action, expires=0))
+            assert expired == dict(title="已完成确认", summary="本次确认已完成，临时结果已到期。")

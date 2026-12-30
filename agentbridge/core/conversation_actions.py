@@ -520,6 +520,8 @@ def describe(service, action):
             return dict(title=title, summary="已过期，请重新发起。")
         return dict(title=title, summary="")
     if action["expires"] <= time.time():
+        if action["kind"] == "confirm" and action["state"] == "completed":
+            return dict(title="已完成确认", summary="本次确认已完成，临时结果已到期。")
         return dict(title=title, summary="已过期，请重新发起。")
     if "output" in action.keys() and action["output"]:
         from .conversation_tool_resume import projection

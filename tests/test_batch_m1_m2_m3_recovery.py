@@ -353,3 +353,25 @@ def test_local_navigation_loop_stops_but_new_pages_advance(conversation, monkeyp
     final = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=[call])
     assert final["mode"] == "final_only" and not final["toolSession"]["tools"]
     assert "重复取得相同结果" in final["toolSession"]["system"]
+
+
+def test_openclaw_generation_status_is_read_only_and_bound_to_current_turn(conversation, monkeypatch):
+    service, start, _ = conversation
+    _enable_all_routes(monkeypatch)
+    op, opened = start("openclaw-web", "只检查当前是否仍在生成", capture_open=True)
+    proof = _checked(op, opened)
+    scope = dict(turnId=proof["turnId"], snapshotId=proof["snapshotId"])
+
+    def state():
+        with service.workspace._connect() as db:
+            return tuple(db.execute("SELECT attempt,state,deadline FROM conversation_turns WHERE id=?",
+                                    (scope["turnId"],)).fetchone())
+
+    before = state()
+    for _ in range(2):
+        assert op("generationStatus", **scope) == {"running": True}
+    for key in ("turnId", "snapshotId", "runId"):
+        assert not op("generationStatus", **dict(scope, **{key: "stale"})).get("running")
+    assert state() == before
+    assert op("stop", **scope)["allowed"]
+    assert op("generationStatus", **scope) == {"running": False}

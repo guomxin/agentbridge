@@ -250,3 +250,51 @@ def test_tool_free_content_survives_sdk_callback_wrapping(monkeypatch, protocol)
     assert asyncio.run(generate("核对", [], check, native=view, on_delta=callback)) == "核对完成"
     check.assert_awaited_once()
     callback.assert_awaited_once_with("核对完成")
+
+
+@pytest.mark.parametrize("phase", ["generating", "draining", "provider_error"])
+def test_stopping_shared_native_turn_reaps_blocked_preview(monkeypatch, phase):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "integrations/nanobot-agentbridge"))
+    from nanobot_agentbridge import native_turn as native
+
+    async def verify():
+        started, closed = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def call(session, meta, action, data):
+            calls.append(action)
+            if action == "check":
+                return {"allowed": True}
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def generate(system, history, check, *, native, on_delta):
+            await check()
+            await on_delta("仅供预览")
+            await started.wait()
+            if phase == "generating":
+                await asyncio.Event().wait()
+            if phase == "provider_error":
+                raise RuntimeError("provider closed")
+            return "仅供预览"
+
+        monkeypatch.setattr(native, "_call", call)
+        view = dict(version=1, step=1, catalogRevision="test", prompt="合计", system="核对",
+                    tools=[], history=[], groups=[], materials=[dict(text="数量", image="")])
+        reply = dict(mode="shared", answerOnly=True, history=[], streamable=False, toolSession=view)
+        job = asyncio.create_task(native.native_turn(None, {}, {"endpointKey": "workspace:test"},
+                                                    reply, "合计", generate))
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.sleep(0)
+        if phase != "provider_error":
+            job.cancel()
+        done, pending = await asyncio.wait([job], timeout=0.5)
+        assert job in done and not pending and closed.is_set()
+        with pytest.raises(RuntimeError if phase == "provider_error" else asyncio.CancelledError):
+            await job
+        assert calls == ["check", "provisional"]
+
+    asyncio.run(verify())

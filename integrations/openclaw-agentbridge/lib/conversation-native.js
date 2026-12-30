@@ -213,9 +213,51 @@ export async function readNativeCompletion(response, allowed, preview) {
   return { calls };
 }
 
+// Watch only the current provider call. A status read cannot advance the
+// attempt counter, extend the lease, issue tools, or retry the model request.
+export async function watchGeneration(ticket, active, generate) {
+  const controller = new AbortController();
+  const signal = ticket.generationSignal
+    ? AbortSignal.any([ticket.generationSignal, controller.signal]) : controller.signal;
+  let checking = false, missed = false, nextCheck = Date.now() + 1500;
+  const poll = async () => {
+    if (signal.aborted) return;
+    try {
+      if (!active()) { controller.abort(); return; }
+      if (!ticket.generationStatus || checking || Date.now() < nextCheck) return;
+      checking = true;
+      try {
+        if (!await ticket.generationStatus(signal)) controller.abort();
+        missed = false;
+      } catch {
+        // One status transport timeout is inconclusive. The next poll only
+        // reads liveness and final settlement still requires Central's check.
+        if (missed) controller.abort();
+        missed = true;
+      } finally {
+        checking = false;
+        nextCheck = Date.now() + 1500;
+      }
+    } catch {
+      controller.abort();
+    }
+  };
+  const timer = setInterval(poll, 100);
+  timer.unref();
+  try {
+    requireValid(active() && !signal.aborted);
+    const value = await generate(signal);
+    requireValid(active() && !signal.aborted);
+    return value;
+  } finally {
+    clearInterval(timer);
+    controller.abort();
+  }
+}
+
 // This loop runs inside one approved provider call. It never hands a model
 // toolCall back to OpenClaw's general-purpose tool executor.
-export async function runNativeSession({ request, prompt, model, protocol, send, active, call, scope, touch }) {
+export async function runNativeSession({ request, prompt, model, protocol, send, active, call, scope, touch, signal }) {
   let attempt = 0;
   const live = () => requireValid(active());
   for (;;) {
@@ -237,14 +279,16 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
     // Previews carry the cumulative prefix, so a busy transport can skip
     // intermediate frames. Drain the one bounded request before settlement.
     let prefix = "", last = 0, muted = false, inFlight;
+    const previews = new AbortController();
+    const previewSignal = signal ? AbortSignal.any([signal, previews.signal]) : previews.signal;
     const publish = async data => {
       try {
-        const ack = await call("provisional", data, 2000);
+        const ack = await call("provisional", data, 2000, previewSignal);
         if (ack?.allowed !== true) muted = true;
       } catch { muted = true; }
     };
     const preview = chunk => {
-      if (!sent || pending || muted || !active()) return;
+      if (!sent || pending || muted || previewSignal.aborted || !active()) return;
       prefix += chunk;
       if (prefix.length > 80000) { muted = true; return; }
       if (inFlight || !prefix.trim() || Date.now() - last < 200) return;
@@ -255,8 +299,12 @@ export async function runNativeSession({ request, prompt, model, protocol, send,
     try {
       output = await send(body, allowed, authorized,
         !allowed.size && scope.endpointKey?.startsWith("workspace:") ? preview : undefined);
+    } catch (error) {
+      previews.abort();
+      throw error;
     } finally {
       if (inFlight) await inFlight;
+      previews.abort();
     }
     live();
     requireValid(sent && !pending);
