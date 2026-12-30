@@ -129,6 +129,9 @@ def test_generic_responses_and_hosted_tools_remain_blocked(sdk, search):
 
 
 def test_streamable_oauth_emits_first_delta_immediately_throttles_and_blocks_retry(sdk):
+    # All chunks in this burst arrive inside one window, even on a busy runner.
+    # Override the isolated provider's clock only, leaving asyncio's clock alone.
+    sdk.bridge.time = SimpleNamespace(monotonic=lambda: 10.0)
     emitted = []
 
     async def chat_stream_once(**options):
@@ -169,7 +172,28 @@ def test_streamable_oauth_emits_first_delta_immediately_throttles_and_blocks_ret
     assert sdk.events.count("check") == 1
 
 
+@pytest.mark.parametrize("gap", [0.064, 0.066])
+def test_streamable_flush_window_and_final_tail(sdk, gap):
+    now = 10.0
+    sdk.bridge.time = SimpleNamespace(monotonic=lambda: now)
+    emitted = []
+
+    async def burst():
+        nonlocal now
+        stream = sdk.bridge._DeltaCoalescer(emitted.append)
+        await stream.push("首")
+        now += gap
+        await stream.push("段")
+        assert emitted == (["首"] if gap < 0.065 else ["首", "段"])
+        await stream.push("后续")
+        await stream.close(flush=True)
+
+    asyncio.run(burst())
+    assert emitted == (["首", "段后续"] if gap < 0.065 else ["首", "段", "后续"])
+
+
 def test_streamable_drops_tail_on_incomplete_and_rejects_media_page(sdk):
+    sdk.bridge.time = SimpleNamespace(monotonic=lambda: 10.0)
     emitted = []
 
     async def incomplete_stream(**options):
