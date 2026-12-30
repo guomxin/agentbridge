@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { createViewScope, createTimerSlot } from '../agentbridge/admin/static/admin_lifecycle.mjs';
 import { createAdminApi, csrfToken, restoreAdminSession } from '../agentbridge/admin/static/admin_request.mjs';
 import { createModalController, skillReviewDecision } from '../agentbridge/admin/static/admin_forms.mjs';
-import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
+import { badge, sessionStateBadge, table, filteredTable, skillReviewQualityHtml, escapeHtml, fmtBytes, fmtDuration, fmtMetric, pendingCoverageHtml, messageLatencyHtml, unifiedConversationHtml } from '../agentbridge/admin/static/admin_presentation.mjs';
+
+test('confirmed workspace cancellations are displayed as an informational count', () => {
+  assert.match(badge('observed'), /仅统计/);
+  assert.equal(fmtMetric({ metricKey: 'workspace_user_cancelled_count', value: 3 }), '3');
+});
 
 test('latency distinguishes missing replies, fast measurements and complete mirror receipts', () => {
   const row = {host: 'nanobot', entry: 'workspace', stage: 'reply', sample_count: 2, unmeasured_count: 3};

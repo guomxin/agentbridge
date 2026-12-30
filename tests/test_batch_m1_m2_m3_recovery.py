@@ -389,6 +389,8 @@ def test_stop_shared_openclaw_commits_before_gateway_and_never_overwrites_answer
     _enable_all_routes(monkeypatch)
     app = WorkspaceDispatchMixin()
     app.store = service.workspace
+    from agentbridge.workspace.performance import WorkspacePerformance
+    app.performance = WorkspacePerformance(service.runtime_governance)
     app._ephemeral_deltas = _EphemeralDeltaHub()
     op, opened = start("openclaw-web", "停止测试", capture_open=True)
     scope = dict(turnId=opened["turnId"], snapshotId=opened["snapshotId"])

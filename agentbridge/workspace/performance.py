@@ -52,7 +52,7 @@ class WorkspacePerformance:
             self._record_drop("action", exc)
             _LOG.debug("Workspace action timing unavailable: %s", type(exc).__name__)
 
-    def record(self, dispatch, stage, *, started=None, status="succeeded", terminal=False):
+    def record(self, dispatch, stage, *, started=None, status="succeeded", terminal=False, user_cancelled=False):
         # Retry/refresh observation must not produce duplicate milestones. The
         # database dedupe key also protects process restart and multiple workers.
         key = (dispatch["dispatch_id"], stage)
@@ -74,18 +74,26 @@ class WorkspacePerformance:
             origin = datetime.fromisoformat(dispatch["created_at"].replace("Z", "+00:00"))
             elapsed = max(0, round((now - origin).total_seconds() * 1000))
             duration = elapsed if started is None else max(0, round((time.perf_counter()-started)*1000))
-            self.governance.record_timing(
+            extra = {}
+            if terminal and status in ("stopped", "canceled"):
+                extra["dispatchState"] = status
+                status = "cancelled"
+            if user_cancelled:
+                extra["userCancelled"] = True
+            record = self.governance.record_workspace_terminal if terminal else self.governance.record_timing
+            record(
                 trace_id=trace["trace_id"], stage=stage, status=status,
                 started_at=origin.isoformat() if started is None else (now-timedelta(milliseconds=duration)).isoformat(),
                 duration_ms=duration,
                 metadata={"dispatchId":dispatch["dispatch_id"], "requestId":dispatch["idempotency_key"],
                           "runId":dispatch.get("accepted_run_id") or dispatch["idempotency_key"],
                           "durationClock":"central.wall" if started is None else "central.monotonic",
-                          "measurementKind":"elapsed_since_durable_request" if started is None else "duration"},
+                          "measurementKind":"elapsed_since_durable_request" if started is None else "duration",
+                          **extra},
                 dedupe_key=dispatch["dispatch_id"] + ":" + stage)
-            if terminal:
-                self.governance.update_trace(trace["trace_id"], status=status, finished=True)
         except Exception as exc:
             # Telemetry cannot fail a request or disclose request contents.
+            with self._lock:
+                self._seen.discard(key)
             self._record_drop("dispatch", exc)
             _LOG.debug("Workspace timing unavailable: %s", type(exc).__name__)

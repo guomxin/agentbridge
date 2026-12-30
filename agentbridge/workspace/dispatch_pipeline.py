@@ -242,6 +242,8 @@ class WorkspaceDispatchMixin:
             dispatch_id,
             user_subject=account["user_subject"],
         )
+        self.performance.record(dispatch, "workspace.host.terminal", status=dispatch["state"],
+                                terminal=True, user_cancelled=True)
         return {
             "dispatchId": dispatch["dispatch_id"],
             "state": dispatch["state"],
@@ -270,6 +272,8 @@ class WorkspaceDispatchMixin:
                 run_id=dispatch["accepted_run_id"],
             )
             if shared_gateway:
+                self.performance.record(dispatch, "workspace.host.terminal", status=state,
+                                        terminal=True, user_cancelled=True)
                 # Central has already ended the shared turn, so a late or
                 # missing Gateway reply cannot extend the generation lease.
                 try:
@@ -277,6 +281,11 @@ class WorkspaceDispatchMixin:
                 except GatewayRequestError as exc:
                     _LOG.warning("OpenClaw abort unconfirmed after shared stop dispatch_id=%s code=%s",
                                  dispatch_id, exc.code)
+            else:
+                # The stream worker owns the final outcome and may have already
+                # recorded it. A successful stop receipt only proves user intent.
+                self.performance.record(dispatch, "workspace.host.stop_confirmed",
+                                        status="cancelled", user_cancelled=True)
         return {"dispatchId": dispatch_id, "runState": state}
 
     def _ensure_dispatch_worker(self, account_id: str, instance_id: str) -> None:

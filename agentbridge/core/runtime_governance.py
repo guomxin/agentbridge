@@ -700,6 +700,26 @@ class RuntimeGovernanceStore:
             # Diagnostic persistence must not change the business outcome.
             return None
 
+    def record_workspace_terminal(self, *, trace_id: str, status: str, **timing: Any) -> None:
+        """Settle only the Workspace dispatch trace and its single terminal span together."""
+        if status not in {"succeeded", "failed", "unknown", "cancelled"}:
+            raise ValueError("unsupported workspace terminal status")
+        now = self._now()
+        with self._connect(timeout=0.02) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                """UPDATE runtime_traces SET status=?, updated_at=?, finished_at=?
+                   WHERE trace_id=? AND host_type='workspace' AND request_id GLOB 'workspace:*'
+                     AND task_id IS NULL AND finished_at IS NULL AND status IN ('active','waiting')""",
+                (status, now, now, trace_id),
+            ).rowcount
+            if not changed:
+                return
+            span = self.record_timing(trace_id=trace_id, status=status, finished_at=now,
+                                      _connection=connection, **timing)
+            if not span or span["status"] != status:
+                raise RuntimeError("workspace terminal timing not recorded")
+
     @contextmanager
     def timing_batch(self) -> Iterator[None]:
         """Persist one invocation's diagnostic timings in one short-budget transaction.
@@ -1785,8 +1805,17 @@ class RuntimeGovernanceStore:
             trace_counts = connection.execute(
                 """
                 SELECT COUNT(*) AS samples,
-                       SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS successes
-                FROM runtime_traces
+                       SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS successes,
+                       SUM(CASE WHEN status = 'cancelled' AND host_type = 'workspace'
+                                AND task_id IS NULL AND request_id GLOB 'workspace:*'
+                                AND EXISTS (
+                                    SELECT 1 FROM runtime_spans s
+                                    WHERE s.trace_id=t.trace_id AND s.status='cancelled'
+                                      AND s.stage IN ('workspace.host.terminal','workspace.host.stop_confirmed')
+                                      AND json_valid(s.metadata_json)
+                                      AND json_extract(s.metadata_json,'$.userCancelled')=1
+                                ) THEN 1 ELSE 0 END) AS user_cancelled
+                FROM runtime_traces t
                 WHERE started_at >= ? AND started_at < ?
                   AND status IN ('succeeded', 'failed', 'unknown', 'cancelled')
                 """,
@@ -1839,7 +1868,10 @@ class RuntimeGovernanceStore:
                 (start_text, end_text),
             ).fetchall()
 
-        samples = int(trace_counts["samples"] or 0)
+        # A cancelled business interaction or an unsolicited host abort is
+        # not evidence of someone clicking Stop in Workspace.
+        user_cancelled = int(trace_counts["user_cancelled"] or 0)
+        samples = int(trace_counts["samples"] or 0) - user_cancelled
         successes = int(trace_counts["successes"] or 0)
         metrics.append(
             _slo_metric(
@@ -1851,6 +1883,8 @@ class RuntimeGovernanceStore:
                 higher_is_better=True,
             )
         )
+        metrics.append(dict(metricKey="workspace_user_cancelled_count", sampleCount=user_cancelled,
+                            successCount=None, value=float(user_cancelled), target=None, status="observed"))
         committed = int(verified["committed"] or 0)
         verified_count = int(verified["verified"] or 0)
         metrics.append(
@@ -2307,7 +2341,7 @@ class RuntimeGovernanceStore:
                         DELETE FROM runtime_traces
                         WHERE rowid IN (
                             SELECT t.rowid FROM runtime_traces t
-                            WHERE t.status IN ('succeeded','failed','canceled','expired')
+                            WHERE t.status IN ('succeeded','failed','canceled','cancelled','expired')
                               AND t.finished_at IS NOT NULL
                               AND t.finished_at < ?
                               AND NOT EXISTS (
@@ -2326,7 +2360,7 @@ class RuntimeGovernanceStore:
                         DELETE FROM runtime_traces
                         WHERE rowid IN (
                             SELECT rowid FROM runtime_traces
-                            WHERE status IN ('succeeded','failed','canceled','expired')
+                            WHERE status IN ('succeeded','failed','canceled','cancelled','expired')
                               AND finished_at IS NOT NULL
                               AND finished_at < ?
                             LIMIT ?

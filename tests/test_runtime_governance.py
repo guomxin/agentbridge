@@ -26,6 +26,50 @@ class MutableClock:
 
 
 class RuntimeGovernanceStoreTests(unittest.TestCase):
+    def test_slo_excludes_only_confirmed_workspace_cancellations(self) -> None:
+        clock = MutableClock()
+        with TemporaryDirectory() as tmp:
+            store = RuntimeGovernanceStore(Path(tmp) / "runtime.db", clock=clock)
+
+            def settle(key, status="cancelled", *, confirmed=True, task=None, host="workspace"):
+                trace, _ = store.ensure_trace(user_subject="owner", request_id="workspace:" + key,
+                                              host_type=host, task_id=task)
+                store.update_trace(trace["trace_id"], status=status, finished=True)
+                if confirmed:
+                    store.record_timing(trace_id=trace["trace_id"], stage="workspace.host.stop_confirmed",
+                                        started_at=clock().isoformat(), duration_ms=0, status="cancelled",
+                                        metadata={"userCancelled": True})
+
+            settle("user-stop")
+            settle("business", task="business-task")
+            settle("host-abort", confirmed=False)
+            settle("other-host", host="openclaw")
+            settle("late-receipt", status="succeeded")
+            settle("failure", status="failed", confirmed=False)
+            settle("unknown", status="unknown", confirmed=False)
+            clock.value += timedelta(seconds=1)
+            metrics = {m["metricKey"]: m for m in store.refresh_slo_rollups()["metrics"]}
+            self.assertEqual(metrics["trace_success_rate"]["sampleCount"], 6)
+            self.assertEqual(metrics["trace_success_rate"]["value"], 1 / 6)
+            observed = metrics["workspace_user_cancelled_count"]
+            self.assertEqual((observed["value"], observed["status"], observed["target"]), (1, "observed", None))
+
+    def test_retention_removes_both_cancellation_spellings_only_after_expiry(self) -> None:
+        clock = MutableClock()
+        with TemporaryDirectory() as tmp:
+            store = RuntimeGovernanceStore(Path(tmp) / "runtime.db", clock=clock)
+            for spelling in ("cancelled", "canceled"):
+                trace, _ = store.ensure_trace(user_subject="owner", request_id=spelling)
+                store.update_trace(trace["trace_id"], status="cancelled", finished=True)
+                if spelling == "canceled":
+                    with store._connect() as db:
+                        db.execute("UPDATE runtime_traces SET status='canceled' WHERE trace_id=?", (trace["trace_id"],))
+            active, _ = store.ensure_trace(user_subject="owner", request_id="active")
+            self.assertEqual(store.prune_storage_ledgers()["runtime_traces"], 0)
+            clock.value += timedelta(days=31)
+            self.assertEqual(store.prune_storage_ledgers()["runtime_traces"], 2)
+            self.assertEqual(store.get_trace(active["trace_id"])["status"], "active")
+
     def test_trace_spans_persist_and_sensitive_metadata_is_redacted(self) -> None:
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "agentbridge.db"
