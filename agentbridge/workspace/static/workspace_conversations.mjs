@@ -167,10 +167,20 @@ export function createConversations({document, $, state, api, getScope, reload, 
     sendError.textContent = "";
   }
 
-  function failSend(key, message, error, reason) {
+  function failSend(key, message, error, reason, confirmedItem) {
     // A rejected or uncertain request must not look like saved history.
     state.localMessages.delete(key);
     state.liveMessages.delete(error.runId || key);
+    if (confirmedItem) {
+      // A stop can land on either side of the one-time read. Until the next
+      // authoritative view, hide this offer without changing its signed receipt.
+      const [id, revision] = confirmedItem;
+      const messages = state.conversation.messages.map(m => !m.items ? m : {
+        ...m, items: m.items.map(i => i.actionId === id && i.revision === revision
+          ? {...i, canSummarize:false} : i),
+      });
+      state.conversation = {...state.conversation, messages};
+    }
     render();
     const input = $("#chat-form textarea[name='message']");
     if (!input.value && publicCommand(message) === message && error?.details?.hadToolActivity !== true) {
@@ -182,7 +192,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     sendError.textContent = reason;
     sendError.hidden = false;
-    if (error.code === "AGENT_RUN_FAILED") void refresh({reconcile:true});
+    if (confirmedItem || error.code === "AGENT_RUN_FAILED" || error.code === "AGENT_RUN_ABORTED")
+      return refresh({reconcile:true});
   }
 
   function reset() {
@@ -574,7 +585,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       const choices = [];
       function summarize(context) {
-        return executeChatMessage("我已完成确认，请直接根据刚确认取得的结果整理回复，不要重复发起同一查询。",
+        return executeChatMessage("我已完成确认。请根据本次确认的结果逐项完成原问题中的答复要求，包括计算、格式和后续内容。不要重复发起同一查询或执行其他操作。",
           undefined, [], undefined, undefined, undefined, undefined, undefined, context);
       }
       async function decide(decision) {

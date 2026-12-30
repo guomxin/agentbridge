@@ -310,6 +310,9 @@ def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch, relo
                 service, "invoke", side_effect=AssertionError("must not query again")):
             opened = client.open("整理刚确认的详情", turn_limits={"noFetch": True, "noSend": True})
             assert {x["name"] for x in opened["toolSession"]["tools"]} == {"list_results", "read_result"}
+            system = opened["toolSession"]["system"]
+            assert "顶层 originalQuestion" in system and "逐项完成原题" in system
+            assert "查询已发事项详情" not in system
             client.check()
             assert not client.op("finish", **client.proof(), answer="未读即答")["allowed"]
             with store_transaction(service.workspace) as db:

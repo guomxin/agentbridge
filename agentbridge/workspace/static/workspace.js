@@ -1070,7 +1070,8 @@ async function executeChatMessage(
       return;
     }
     if (state.conversation?.activeId) {
-      conversations.failSend(idempotencyKey, contextOverride ? "" : message, error, friendlyError(error));
+      conversations.failSend(idempotencyKey, contextOverride ? "" : message, error, friendlyError(error),
+        contextOverride?.confirmedItem);
       if (attachments.length && !state.composerAttachments.length && error.code === "INVALID_REQUEST") {
         state.composerAttachments = attachments;
         renderComposerAttachments();

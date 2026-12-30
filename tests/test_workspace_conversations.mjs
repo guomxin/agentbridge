@@ -1900,6 +1900,36 @@ test("native action items render submit/continue/restore/detail buttons, link it
   assert.equal(f.input.value, "需要自动回填");
 });
 
+for (const phase of ["consumed", "unread", "unknown"])
+test("stopped confirmation only restores a verified unread offer, " + phase, async () => {
+  const item = {
+    actionId:"a-detail", kind:"confirm", proof:"p-detail", position:0, revision:3,
+    state:"completed", canSummarize:true, expires:Date.now()/1000+120, title:"已确认", summary:"读取正文",
+  };
+  const other = {...item, actionId:"a-other", position:1};
+  const data = canSummarize => ({...active, messages:[{...active.messages[1], items:[{...item, canSummarize}, other]}],
+    context:{viewProtocol:2, window:0, taskRevision:1, viewId:"v", seen:[[1,"v"]],
+      items:[[1,item.actionId,0,3,item.proof],[1,other.actionId,1,3,other.proof]]}});
+  const f = await fixture(data(true));
+  f.ui.render();
+  const button = i => taskButton(f, "整理本次确认结果", i);
+  assert.ok(button(1));
+  const before = f.reads;
+  f.input.value = "保留草稿";
+  f.data = data(phase === "unread");
+  if (phase === "unknown") f.onRead = () => { throw new TypeError("offline"); };
+  const read = f.ui.failSend("k", "", {code:"AGENT_RUN_ABORTED"}, "已停止", ["a-detail",3]);
+  assert.ok(button(0));
+  assert.equal(button(1), undefined);
+  await read;
+  assert.equal(f.reads, before + 1);
+  assert.equal(Boolean(button(1)), phase === "unread");
+  assert.ok(button(0));
+  assert.equal(f.input.value, "保留草稿");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.posts.some(p => p.action === "decideAction"), false);
+});
+
 for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed", "draft"])
 test("autoContinue requires the presented completion revision, " + phase, async () => {
   const items = [{
@@ -1985,7 +2015,7 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.deepEqual(f.sends[0]?.[8]?.confirmedItem, ["a-detail", 3]);
   assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3", ...(phase === "repaint" ? ["repainted-v3"] : [])]);
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0][0], /已完成确认.*不要重复发起/);
+  assert.match(f.sends[0][0], /已完成确认.*逐项完成原问题.*后续内容.*不要重复发起/);
   assert.equal(f.sends[0][8].reply, 1);
   assert.equal(f.sends[0][8].viewId, phase === "repaint" ? "repainted-v3" : "signed-v3");
 });
